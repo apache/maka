@@ -4630,18 +4630,6 @@ export function createConversationUi(
                         overlay()?.instance === current.instance && selected() === current.sessionId
                       }
                       close={closeOverlay}
-                      changed={() => {
-                        const owner = handle();
-                        if (
-                          alive &&
-                          selected() === current.sessionId &&
-                          owner?.sessionId === current.sessionId
-                        ) {
-                          void owner.refresh().catch(report);
-                          void owner.refreshWorkspace().catch(report);
-                        }
-                        if (alive) void browsing.refresh().catch(report);
-                      }}
                       create={(workspace, label) => {
                         if (current.kind === 'workspaces' && current.purpose === 'project') {
                           if (workspace.kind === 'directory')

@@ -261,11 +261,6 @@ function settingsComposition(configuration: CompositionConfiguration) {
       ),
       settings: node('settings', {
         locale: configuration.locale,
-        workspaceLocations: {
-          agent: 'agent',
-          skills: configuration.skills ? 'skills' : null,
-          processes: configuration.processes ? 'workspace-processes' : null,
-        },
       }),
       'settings-authentication': node('settings-authentication'),
       'settings-setup': node('settings-setup'),

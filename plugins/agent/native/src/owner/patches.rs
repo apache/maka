@@ -303,12 +303,7 @@ impl Owner {
         {
             return Err("agent_patch_workspace_changed".into());
         }
-        workspace::validate(
-            &self.workspace_roots,
-            &current.workspace,
-            &self.managed_worktrees,
-        )
-        .await
+        workspace::validate(&current.workspace, &self.managed_worktrees).await
     }
     async fn patch_fence(&self, path: &str) -> Result<Option<Vec<PatchMember>>, String> {
         let selection = CatalogScope::Workspace(path.into());

@@ -326,10 +326,7 @@ export function createSettingsOperations(host: Host) {
                 await notifyRecovered(original, value, afterKnown);
                 continue;
               }
-              if (
-                original.endpoint === 'management' ||
-                (original.endpoint === 'settings' && original.method === 'updateWorkspaceLocations')
-              ) {
+              if (original.endpoint === 'management') {
                 if (!record(value) || value.status !== 'committed') {
                   if (record(value) && value.status === 'conflict')
                     throw new UiError(

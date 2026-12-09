@@ -247,7 +247,8 @@ pub(super) async fn synchronize(
     if !changes.is_empty() {
         let source = &loaded.source().reference;
         let previous = serde_json::from_value(record.configuration.clone())?;
-        super::migrate_host_peer_grants(store, source, &previous).await?;
+        maka_host_runtime::application::host::migrate_host_peer_grants(store, source, &previous)
+            .await?;
         if !store
             .compare_and_set_application_launch_configuration(
                 source.clone(),

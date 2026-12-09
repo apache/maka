@@ -41,14 +41,13 @@ use maka_config::{
     oauth::enrollment::{LoginCompletion, LoginPreparation},
 };
 use maka_event_log::root::{RootNamespaces, RootOwner, initialize};
-use maka_host_runtime::{DirectoryRootSpec, HostError};
+use maka_host_runtime::HostError;
 use maka_plugin_core::scope::Scope;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
-    path::{Component, Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -72,7 +71,6 @@ struct Settings {
     connections: Option<Vec<ConnectionSettings>>,
     default_target: Option<DefaultTargetSettings>,
     chat_defaults: Option<ChatDefaults>,
-    project_directory_roots: Option<Vec<DirectoryRootSpec>>,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +101,6 @@ struct PreparedSettings {
     connections: Vec<PreparedConnection>,
     default_target: Option<DefaultTargetSettings>,
     chat_defaults: Option<ChatDefaults>,
-    project_directory_roots: Option<Vec<DirectoryRootSpec>>,
 }
 
 struct PreparedConnection {
@@ -119,19 +116,6 @@ impl Init {
         let id = if self.settings_stdin {
             let settings = Settings::parse(&settings_input().await?)?;
             let prepared = settings.prepare().await?;
-            if let Some(roots) = &prepared.project_directory_roots {
-                let target_root = resolve_root_path(&self.root.root)
-                    .map_err(|_| "invalid initial settings: invalid project directory roots")?;
-                let control_root = resolve_root_path(&namespaces.control)?;
-                let ownership_root = resolve_root_path(&namespaces.ownership)?;
-                if roots.iter().any(|r| {
-                    r.path.starts_with(&target_root)
-                        || r.path.starts_with(&control_root)
-                        || r.path.starts_with(&ownership_root)
-                }) {
-                    return Err("invalid initial settings: invalid project directory roots".into());
-                }
-            }
             // Never reconfigure an existing root or race its running Host or updater.
             let _launch = crate::deployment::acquire_launch_lock(&self.root.root, &namespaces)?;
             let owner = Arc::new(RootOwner::create(&self.root.root, &namespaces)?);
@@ -307,9 +291,6 @@ impl Init {
                 }
             }
             store.shutdown().await?;
-            if let Some(roots) = prepared.project_directory_roots {
-                crate::application::configure_workspace_locations(owner, roots).await?;
-            }
             id
         } else {
             let _launch = crate::deployment::acquire_launch_lock(&self.root.root, &namespaces)?;
@@ -338,34 +319,6 @@ pub(crate) async fn validate_settings_input(bytes: &[u8]) -> std::io::Result<()>
         .await
         .map(|_| ())
         .map_err(|error| std::io::Error::other(error.to_string()))
-}
-
-fn resolve_root_path(path: &Path) -> std::io::Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut resolved = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::Prefix(prefix) => {
-                resolved.push(prefix.as_os_str());
-                continue;
-            }
-            Component::CurDir => continue,
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            other => resolved.push(other.as_os_str()),
-        }
-        match resolved.canonicalize() {
-            Ok(canonical) => resolved = canonical,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(resolved)
 }
 
 fn provider_identity(name: String) -> Identity {
@@ -546,25 +499,11 @@ impl Settings {
             }
             None => None,
         };
-        let project_directory_roots = match self.project_directory_roots {
-            Some(roots) => {
-                if roots.is_empty() {
-                    return Err("invalid initial settings: invalid project directory roots".into());
-                }
-                Some(
-                    tokio::task::spawn_blocking(move || DirectoryRootSpec::normalize(roots))
-                        .await?
-                        .map_err(|_| "invalid initial settings: invalid project directory roots")?,
-                )
-            }
-            None => None,
-        };
         Ok(PreparedSettings {
             proxy_update,
             connections,
             default_target,
             chat_defaults: self.chat_defaults,
-            project_directory_roots,
         })
     }
 

@@ -40,7 +40,6 @@ use maka_agent_ports::session::history::Role;
 use maka_agent_state::usage::{UsageActivityCursor, UsageFence};
 use maka_app_client::{Client, Journal, Mutation, Subscription, SubscriptionEvent};
 use maka_capabilities::call::Attachments;
-use maka_host_runtime::DirectoryRootSpec;
 use maka_host_runtime::application::host::Client as HostClient;
 use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, OperationReply, Receipt};
 use maka_sandbox::Mode as SandboxMode;
@@ -362,15 +361,7 @@ async fn execute(
     let command_path = prepend_binary_dir_to_path(&maka_bin)?;
 
     let result = async {
-        init_host(
-            &maka_bin,
-            &command_path,
-            &state_root,
-            &canonical_workspace,
-            &req,
-            budget,
-        )
-        .await?;
+        init_host(&maka_bin, &command_path, &state_root, &req, budget).await?;
         let mut host_proc = spawn_host_serve(
             &maka_bin,
             &command_path,
@@ -1198,7 +1189,7 @@ fn prepend_binary_dir_to_path(bin: &Path) -> Result<OsString, String> {
     crate::harbor::prepend_search_path(dir, existing.as_deref())
 }
 
-fn build_init_settings(req: &GuestRunRequest, canonical_workspace: &Path) -> Value {
+fn build_init_settings(req: &GuestRunRequest) -> Value {
     let mut connection = json!({
         "slug": EVAL_CONNECTION_SLUG,
         "name": "Eval Target",
@@ -1214,10 +1205,6 @@ fn build_init_settings(req: &GuestRunRequest, canonical_workspace: &Path) -> Val
         "chatDefaults": ChatDefaults {
             sandbox_mode: req.sandbox_mode,
         },
-        "projectDirectoryRoots": [DirectoryRootSpec {
-            label: "Harbor Workspace".into(),
-            path: canonical_workspace.to_path_buf(),
-        }],
         "connections": [connection],
         "defaultTarget": {
             "slug": EVAL_CONNECTION_SLUG,
@@ -1230,7 +1217,6 @@ async fn init_host(
     maka_bin: &Path,
     command_path: &OsStr,
     state_root: &Path,
-    canonical_workspace: &Path,
     req: &GuestRunRequest,
     budget: Budget,
 ) -> Result<(), String> {
@@ -1240,7 +1226,7 @@ async fn init_host(
         d.as_millis().clamp(1, 600_000) as u64
     });
     let init_timeout_arg = init_timeout_ms.to_string();
-    let settings = build_init_settings(req, canonical_workspace);
+    let settings = build_init_settings(req);
     let payload = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
 
     let run_init = async {

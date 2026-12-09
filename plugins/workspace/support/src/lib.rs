@@ -114,46 +114,26 @@ pub fn private_rules(
     }
     Ok(rules)
 }
+
 #[derive(Clone)]
 pub struct Root {
     name: String,
     directory: Arc<PublishedDirectory>,
-    temporary: Option<PathBuf>,
 }
 
 impl Root {
-    pub fn execution_basis(&self) -> std::io::Result<(&Path, serde_json::Value, Option<&Path>)> {
-        Ok((
-            self.directory.path(),
-            self.directory.execution_basis()?,
-            self.temporary.as_deref(),
-        ))
-    }
-
     pub fn validate(&self, path: &Path) -> std::io::Result<()> {
-        self.directory.validate(path)?;
-        #[cfg(unix)]
-        if let Some(protected) = &self.temporary {
-            let child = path
-                .strip_prefix(self.directory.path())
-                .ok()
-                .and_then(|relative| relative.components().next())
-                .map(|child| self.directory.path().join(child))
-                .ok_or(std::io::ErrorKind::PermissionDenied)?;
-            if path.starts_with(protected) || !maka_sandbox::is_private_account_directory(&child)? {
-                return Err(std::io::ErrorKind::PermissionDenied.into());
-            }
-        }
-        Ok(())
+        self.directory.validate(path)
     }
 }
 
-pub fn open(specs: Vec<DirectoryRootSpec>, managed: &Path) -> Result<Vec<Root>, String> {
+pub fn open(specs: Vec<DirectoryRootSpec>, excluded: &Path) -> Result<Vec<Root>, String> {
+    let excluded = canonicalize_prefix(excluded);
     let roots: Vec<_> = DirectoryRootSpec::normalize(specs)
         .map_err(|_| "agent_workspace_configuration_invalid")?
         .into_iter()
         .map(|spec| {
-            if spec.path.starts_with(managed) {
+            if spec.path.starts_with(&excluded) {
                 return Err("agent_workspace_configuration_invalid".into());
             }
             Ok(Root {
@@ -162,63 +142,31 @@ pub fn open(specs: Vec<DirectoryRootSpec>, managed: &Path) -> Result<Vec<Root>, 
                     PublishedDirectory::open(&spec.path)
                         .map_err(|_| "agent_workspace_configuration_invalid")?,
                 ),
-                temporary: None,
             })
         })
         .collect::<Result<_, String>>()?;
     Ok(roots)
 }
 
-pub fn open_projects(specs: Vec<DirectoryRootSpec>, managed: &Path) -> Result<Vec<Root>, String> {
-    let roots = open(specs, managed)?;
-    #[cfg(unix)]
-    let roots = {
-        let mut roots = roots;
-        if let Some(home) = std::env::home_dir() {
-            let namespace =
-                maka_sandbox::native_task_namespace().map_err(|error| error.to_string())?;
-            add_temporary_workspaces(&mut roots, &home, &std::env::temp_dir(), namespace)?;
-        }
-        roots
-    };
-    Ok(roots)
-}
-
-/// The default local locations include the account's private scratch directories.
-/// The system temporary directory itself is never a selectable workspace.
-#[cfg(unix)]
-fn add_temporary_workspaces(
-    roots: &mut Vec<Root>,
-    home: &Path,
-    temporary: &Path,
-    protected: PathBuf,
-) -> Result<(), String> {
-    let home = home.canonicalize().map_err(|error| error.to_string())?;
-    if !roots.iter().any(|root| root.directory.path() == home) {
-        return Ok(());
-    }
-    let directory = PublishedDirectory::open(temporary).map_err(|error| error.to_string())?;
-    if roots
-        .iter()
-        .any(|root| directory.path().starts_with(root.directory.path()))
-    {
-        return Ok(());
-    }
-    roots.push(Root {
-        name: "Temporary".into(),
-        directory: Arc::new(directory),
-        temporary: Some(protected),
-    });
-    Ok(())
-}
-/// A directory found within a configured location, with the identity captured
-/// as it was opened. Only a `Workspace` the Host persisted carries an identity
-/// to the wire; callers name directories by path.
+/// A directory with the identity captured as it was opened. Only a `Workspace`
+/// the Host persisted carries an identity to the wire; callers name directories by path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Located {
     pub name: String,
     pub path: String,
     pub identity: directory::Observation,
+}
+
+fn canonicalize_prefix(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = parent.canonicalize()
+    {
+        return canonical_parent.join(name);
+    }
+    path.to_path_buf()
 }
 
 /// A caller's path as the directory it names: a leading `~` replaced by `home`,
@@ -248,19 +196,15 @@ pub fn resolve_path(path: &str, home: Option<&Path>) -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// The most specific configured location holding the canonical `path`, and
-/// the directory as captured there.
 fn find<'a>(roots: &'a [Root], path: &Path) -> Option<(&'a Root, Located)> {
     let root = roots
         .iter()
         .filter(|root| path.starts_with(root.directory.path()))
         .max_by_key(|root| root.directory.path().as_os_str().len())?;
-    Some((root, capture(root, path)?))
+    Some((root, capture_in_root(root, path)?))
 }
 
-/// The directory at `path` under `root`, opened and identified in one step.
-/// Identity capture may use O_PATH; browsing also needs a readable directory.
-fn capture(root: &Root, path: &Path) -> Option<Located> {
+fn capture_in_root(root: &Root, path: &Path) -> Option<Located> {
     if path
         .strip_prefix(root.directory.path())
         .ok()?
@@ -289,36 +233,214 @@ fn capture(root: &Root, path: &Path) -> Option<Located> {
         identity,
     })
 }
+
+fn capture_directory_handle(
+    path: &Path,
+    label: Option<&str>,
+    excluded: &[PathBuf],
+) -> Option<(PathBuf, Located, cap_std::fs::Dir)> {
+    // Hazard: avoid eager readdir() on listed children; macOS autofs entries (e.g. /home)
+    // block for ~15s on readdir and TCC-protected folders trigger unwanted permission prompts.
+    let (canonical, directory, identity) = directory::capture_directory(path).ok()?;
+    if excluded.iter().any(|prefix| canonical.starts_with(prefix)) {
+        return None;
+    }
+    if canonical.components().any(|part| {
+        matches!(part, Component::Normal(_))
+            && part
+                .as_os_str()
+                .to_str()
+                .is_none_or(|s| s.chars().any(char::is_control))
+    }) {
+        return None;
+    }
+    let display = host_path(&canonical).ok()?;
+    let name = match label {
+        Some(label) => label.to_owned(),
+        None => canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| display.clone()),
+    };
+    Some((
+        canonical,
+        Located {
+            name,
+            path: display,
+            identity,
+        },
+        directory,
+    ))
+}
+
 fn host_path(path: &Path) -> Result<String, String> {
     let path = workspace::project::host_path(path).map_err(|_| "agent_directory_invalid")?;
     Ok(path.into())
 }
+
 fn entry(located: Located) -> Directory {
     Directory {
         name: located.name,
         path: located.path,
     }
 }
+
 fn root_page(roots: &[Root]) -> DirectoryPage {
     DirectoryPage::Roots {
         roots: roots
             .iter()
-            .filter_map(|root| capture(root, root.directory.path()))
+            .filter_map(|root| capture_in_root(root, root.directory.path()))
             .map(entry)
             .collect(),
     }
 }
+
+fn natural_roots(home: Option<&Path>, excluded: &[PathBuf]) -> Vec<Directory> {
+    let mut candidates: Vec<(Option<&str>, PathBuf)> = Vec::new();
+    if let Some(home) = home {
+        candidates.push((Some("~"), home.to_path_buf()));
+    }
+    #[cfg(unix)]
+    candidates.push((Some("/"), PathBuf::from("/")));
+    #[cfg(windows)]
+    for drive in b'A'..=b'Z' {
+        let drive_path = PathBuf::from(format!("{}:\\", drive as char));
+        if drive_path.is_dir() {
+            candidates.push((None, drive_path));
+        }
+    }
+    let mut seen = Vec::new();
+    let mut roots = Vec::new();
+    for (label, candidate) in candidates {
+        let Some((canonical, located, _)) = capture_directory_handle(&candidate, label, excluded)
+        else {
+            continue;
+        };
+        if seen.contains(&canonical) {
+            continue;
+        }
+        seen.push(canonical);
+        roots.push(entry(located));
+    }
+    roots
+}
+
 pub fn fits<T: serde::Serialize>(value: &T) -> bool {
     serde_json::to_value(value)
         .is_ok_and(|value| maka_plugin_core::json::check_delivery(&value, PAGE_BYTES).is_ok())
 }
-pub async fn query(
-    roots: Vec<Root>,
+
+/// Browse directories across the Host filesystem, excluding Maka private roots.
+pub async fn browse(
     input: Directories,
     home: Option<&Path>,
+    excluded: Vec<PathBuf>,
 ) -> Result<DirectoryPage, String> {
-    query_excluding(roots, input, home, None).await
+    let home = home.map(Path::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let excluded: Vec<PathBuf> = excluded
+            .into_iter()
+            .map(|p| canonicalize_prefix(&p))
+            .collect();
+        let Directories::Children { path, after } = input else {
+            return Ok(DirectoryPage::Roots {
+                roots: natural_roots(home.as_deref(), &excluded),
+            });
+        };
+        let path = resolve_path(&path, home.as_deref()).ok_or("agent_directory_unavailable")?;
+        if after.as_ref().is_some_and(|name| {
+            name.is_empty()
+                || name.contains(['/', '\\', '\0'])
+                || name.chars().any(char::is_control)
+        }) {
+            return Err("agent_directory_invalid".into());
+        }
+        let (path, selected, dir) = capture_directory_handle(&path, None, &excluded)
+            .ok_or("agent_directory_unavailable")?;
+        let mut entries = Vec::new();
+        for item in dir.entries().map_err(|_| "agent_directory_unavailable")? {
+            let Ok(item) = item else {
+                continue;
+            };
+            let Ok(kind) = item.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() && !kind.is_symlink() {
+                continue;
+            }
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            if name.contains(['/', '\\', '\0']) || name.chars().any(char::is_control) {
+                continue;
+            }
+            if after
+                .as_ref()
+                .is_some_and(|cursor| name.encode_utf16().cmp(cursor.encode_utf16()).is_le())
+            {
+                continue;
+            }
+            let child = if kind.is_dir() {
+                path.join(&name)
+            } else {
+                let Ok(target) = path.join(&name).canonicalize() else {
+                    continue;
+                };
+                if !target.is_dir() {
+                    continue;
+                }
+                target
+            };
+            if excluded.iter().any(|prefix| child.starts_with(prefix)) {
+                continue;
+            }
+            entries.push((name, child));
+        }
+        entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+        let mut children = Vec::new();
+        let mut remaining = entries.into_iter();
+        for (name, child) in remaining.by_ref() {
+            let Ok(display) = host_path(&child) else {
+                continue;
+            };
+            children.push(Directory {
+                name,
+                path: display,
+            });
+            if children.len() == 32 {
+                break;
+            }
+        }
+        let mut page = DirectoryPage::Children {
+            directory: entry(selected.clone()),
+            after: remaining
+                .next()
+                .is_some()
+                .then(|| children.last().expect("nonempty page").name.clone()),
+            children,
+        };
+        while !fits(&page) {
+            let DirectoryPage::Children {
+                children, after, ..
+            } = &mut page
+            else {
+                unreachable!()
+            };
+            if children.len() <= 1 {
+                break;
+            }
+            children.pop();
+            *after = children.last().map(|child| child.name.clone());
+        }
+        directory::open(&path, &selected.identity).map_err(|_| "agent_directory_unavailable")?;
+        Ok(page)
+    })
+    .await
+    .map_err(|_| "agent_directory_unavailable")?
 }
+
+/// Browse directories restricted to an explicit set of read-only roots (e.g. import sources).
 pub async fn query_excluding(
     roots: Vec<Root>,
     input: Directories,
@@ -327,6 +449,7 @@ pub async fn query_excluding(
 ) -> Result<DirectoryPage, String> {
     let home = home.map(Path::to_owned);
     tokio::task::spawn_blocking(move || {
+        let excluded = excluded.map(|p| canonicalize_prefix(&p));
         let Directories::Children { path, after } = input else {
             return Ok(root_page(&roots));
         };
@@ -374,7 +497,7 @@ pub async fn query_excluding(
         let mut children = Vec::new();
         let mut remaining = names.iter();
         for name in remaining.by_ref() {
-            let Some(child) = capture(root, &path.join(name)) else {
+            let Some(child) = capture_in_root(root, &path.join(name)) else {
                 continue;
             };
             children.push(entry(child));
@@ -412,59 +535,50 @@ pub async fn query_excluding(
 
 /// Resolve and authorize a user-selected directory without modifying the filesystem.
 pub async fn initialize(
-    roots: &[Root],
     path: &str,
     home: Option<&Path>,
     managed: &Path,
     private_root: &Path,
     control: &Path,
 ) -> Result<Option<Workspace>, String> {
-    initialize_observed(roots, path, home, managed, private_root, control)
+    initialize_observed(path, home, managed, private_root, control)
         .await
         .map(|selected| selected.map(|(workspace, _)| workspace))
 }
 
 pub async fn initialize_observed(
-    roots: &[Root],
     path: &str,
     home: Option<&Path>,
     managed: &Path,
     private_root: &Path,
     control: &Path,
 ) -> Result<Option<(Workspace, directory::Observation)>, String> {
-    let roots = roots.to_vec();
     let path = path.to_owned();
     let home = home.map(Path::to_owned);
     let managed = managed.to_owned();
     let private_root = private_root.to_owned();
     let control = control.to_owned();
     tokio::task::spawn_blocking(move || {
-        let private_root = private_root
-            .canonicalize()
-            .map_err(|_| "agent_workspace_unavailable".to_owned())?;
-        let control = control
-            .canonicalize()
-            .map_err(|_| "agent_workspace_unavailable".to_owned())?;
+        let excluded = vec![
+            canonicalize_prefix(&managed),
+            private_root
+                .canonicalize()
+                .map_err(|_| "agent_workspace_unavailable".to_owned())?,
+            control
+                .canonicalize()
+                .map_err(|_| "agent_workspace_unavailable".to_owned())?,
+        ];
         let Some(path) = resolve_path(&path, home.as_deref()) else {
             return Ok(None);
         };
-        if path.starts_with(&managed)
-            || path.starts_with(&private_root)
-            || path.starts_with(&control)
-        {
-            return Ok(None);
-        }
-        let Some((root, located)) = find(&roots, &path) else {
+        let Some((_, located, _)) = capture_directory_handle(&path, None, &excluded) else {
             return Ok(None);
         };
-        if root.validate(&path).is_err() || directory::open(&path, &located.identity).is_err() {
-            return Ok(None);
-        }
         Ok(Some((
             Workspace {
                 worktree: None,
                 project_id: None,
-                path: host_path(&path)?,
+                path: located.path,
             },
             located.identity,
         )))
@@ -489,94 +603,83 @@ pub fn capture_selected(
     Ok((path, directory, identity))
 }
 
-pub async fn validate(roots: &[Root], selected: &Workspace, managed: &Path) -> Result<(), String> {
-    open_workspace(roots, selected, managed).await.map(drop)
+pub async fn validate(selected: &Workspace, managed: &Path) -> Result<(), String> {
+    open_workspace(selected, managed).await.map(drop)
 }
 
 pub async fn open_workspace(
-    roots: &[Root],
     selected: &Workspace,
     managed: &Path,
 ) -> Result<cap_std::fs::Dir, String> {
-    open_workspace_observation(roots, selected, managed)
+    open_workspace_observation(selected, managed)
         .await
         .map(|(_, directory, _)| directory)
 }
 
 pub fn open_workspace_observation_sync(
-    roots: &[Root],
     selected: &Workspace,
     managed: &Path,
 ) -> Result<(PathBuf, cap_std::fs::Dir, directory::Observation), String> {
     let (path, directory, identity) = capture_selected(selected)?;
-    let authorized = if let Some(binding) = &selected.worktree {
-        maka_fs_tools::worktree::Worktrees::open(managed)
+    let managed = canonicalize_prefix(managed);
+    if let Some(binding) = &selected.worktree {
+        maka_fs_tools::worktree::Worktrees::open(&managed)
             .and_then(|worktrees| worktrees.inspect(binding))
             .map_err(|_| "agent_workspace_unavailable")?;
-        binding.source()
-    } else {
-        if path.starts_with(managed) {
-            return Err("agent_workspace_unavailable".into());
-        }
-        path.as_path()
-    };
-    let matched = if selected.worktree.is_some() {
-        roots.iter().any(|root| root.validate(authorized).is_ok())
-    } else {
-        roots
-            .iter()
-            .filter(|root| authorized.starts_with(root.directory.path()))
-            .any(|root| root.validate(authorized).is_ok())
-    };
-    if !matched {
+    } else if path.starts_with(&managed) {
         return Err("agent_workspace_unavailable".into());
     }
     Ok((path, directory, identity))
 }
 
 pub async fn open_workspace_observation(
-    roots: &[Root],
     selected: &Workspace,
     managed: &Path,
 ) -> Result<(PathBuf, cap_std::fs::Dir, directory::Observation), String> {
-    let roots = roots.to_vec();
     let selected = selected.clone();
     let managed = managed.to_owned();
-    tokio::task::spawn_blocking(move || {
-        open_workspace_observation_sync(&roots, &selected, &managed)
-    })
-    .await
-    .map_err(|_| "agent_workspace_unavailable")?
+    tokio::task::spawn_blocking(move || open_workspace_observation_sync(&selected, &managed))
+        .await
+        .map_err(|_| "agent_workspace_unavailable")?
 }
 
-/// Re-observe a published directory without modifying the filesystem.
+/// Re-observe a directory without modifying the filesystem; any path under `excluded` is rejected.
 pub async fn selected(
-    roots: Vec<Root>,
     path: &str,
     home: Option<&Path>,
-    managed: PathBuf,
+    excluded: &[PathBuf],
 ) -> Result<Option<Located>, String> {
-    observed(roots, path, home, managed).await
+    observed(path, home, excluded).await
 }
 
-/// A published directory as it is; `excluded` and below is not published.
+/// Observe a directory as it is; any path under `excluded` is rejected.
 pub async fn observed(
+    path: &str,
+    home: Option<&Path>,
+    excluded: &[PathBuf],
+) -> Result<Option<Located>, String> {
+    resolve_unscoped(path, home, excluded)
+        .await
+        .map(|directory| directory.map(|(located, _)| located))
+}
+
+/// Observe a directory restricted to explicit read-only roots (e.g. import sources).
+pub async fn observed_in_roots(
     roots: Vec<Root>,
     path: &str,
     home: Option<&Path>,
     excluded: PathBuf,
 ) -> Result<Option<Located>, String> {
-    resolve(roots, path, home, excluded)
+    resolve_in_roots(roots, path, home, excluded)
         .await
         .map(|directory| directory.map(|(located, _)| located))
 }
 
 pub async fn open_directory(
-    roots: &[Root],
     selected: &Located,
-    excluded: &Path,
+    excluded: &[PathBuf],
 ) -> Result<cap_std::fs::Dir, String> {
-    let (current, directory) = resolve(roots.to_vec(), &selected.path, None, excluded.to_owned())
+    let (current, directory) = resolve_unscoped(&selected.path, None, excluded)
         .await?
         .ok_or("agent_directory_unavailable")?;
     if current.path != selected.path || current.identity != selected.identity {
@@ -585,7 +688,28 @@ pub async fn open_directory(
     Ok(directory)
 }
 
-async fn resolve(
+async fn resolve_unscoped(
+    path: &str,
+    home: Option<&Path>,
+    excluded: &[PathBuf],
+) -> Result<Option<(Located, cap_std::fs::Dir)>, String> {
+    let path = path.to_owned();
+    let home = home.map(Path::to_owned);
+    let excluded = excluded.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let excluded: Vec<PathBuf> = excluded
+            .into_iter()
+            .map(|p| canonicalize_prefix(&p))
+            .collect();
+        let path = resolve_path(&path, home.as_deref())?;
+        let (_, located, directory) = capture_directory_handle(&path, None, &excluded)?;
+        Some((located, directory))
+    })
+    .await
+    .map_err(|_| "agent_directory_unavailable".into())
+}
+
+async fn resolve_in_roots(
     roots: Vec<Root>,
     path: &str,
     home: Option<&Path>,
@@ -594,6 +718,7 @@ async fn resolve(
     let path = path.to_owned();
     let home = home.map(Path::to_owned);
     tokio::task::spawn_blocking(move || {
+        let excluded = canonicalize_prefix(&excluded);
         let path = resolve_path(&path, home.as_deref())?;
         if path.starts_with(&excluded) {
             return None;

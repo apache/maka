@@ -2044,7 +2044,6 @@ function App(
                 target={{
                   name: root.name,
                   hostFs: root.hostFs,
-                  manageLocations: root.kind === 'local',
                   query: rootClient(root.rootId).query,
                 }}
                 current={() =>
@@ -2059,7 +2058,6 @@ function App(
                   return true;
                 }}
                 create={(workspace) => createScoped(root, workspace)}
-                changed={rootCatalog.refresh}
               />
             );
           }}

@@ -143,14 +143,11 @@ impl Owner {
                     .await?
                     .configuration
                     .workspace;
-                let session_canonical = workspace::open_workspace_observation(
-                    &owner.workspace_roots,
-                    &session_ws,
-                    &owner.managed_worktrees,
-                )
-                .await
-                .ok()
-                .map(|(resolved_path, _, _)| resolved_path);
+                let session_canonical =
+                    workspace::open_workspace_observation(&session_ws, &owner.managed_worktrees)
+                        .await
+                        .ok()
+                        .map(|(resolved_path, _, _)| resolved_path);
                 if let Some(ref mut r) = rev {
                     let mut allowed = Vec::with_capacity(r.worktrees.len());
                     for mut wt in r.worktrees.drain(..) {
@@ -167,13 +164,9 @@ impl Owner {
                             worktree: None,
                             project_id: None,
                         };
-                        if workspace::open_workspace_observation(
-                            &owner.workspace_roots,
-                            &probe,
-                            &owner.managed_worktrees,
-                        )
-                        .await
-                        .is_ok()
+                        if workspace::open_workspace_observation(&probe, &owner.managed_worktrees)
+                            .await
+                            .is_ok()
                         {
                             allowed.push(wt);
                         }
@@ -293,12 +286,8 @@ impl Owner {
                 project_id: None,
             });
         let effective_ws = override_ws.as_ref().unwrap_or(&original.workspace).clone();
-        let (_, _, observed) = workspace::open_workspace_observation(
-            &self.workspace_roots,
-            &effective_ws,
-            &self.managed_worktrees,
-        )
-        .await?;
+        let (_, _, observed) =
+            workspace::open_workspace_observation(&effective_ws, &self.managed_worktrees).await?;
         let current = self.session(session_id).await?.configuration;
         if current.workspace != original.workspace
             || current.permission_basis() != original.permission_basis()
@@ -343,12 +332,8 @@ impl Owner {
         {
             return Err("agent_git_changed".into());
         }
-        let (_, _, after) = workspace::open_workspace_observation(
-            &self.workspace_roots,
-            &effective_ws,
-            &self.managed_worktrees,
-        )
-        .await?;
+        let (_, _, after) =
+            workspace::open_workspace_observation(&effective_ws, &self.managed_worktrees).await?;
         if after != observed {
             return Err("agent_git_changed".into());
         }

@@ -8364,8 +8364,6 @@ dependencies = [
  "maka-plugin-core",
  "maka-providers",
  "maka-sandbox",
- "maka-skills-api",
- "maka-workspace-api",
  "reqwest",
  "rusqlite",
  "schemars 1.2.3",
@@ -8405,7 +8403,6 @@ version = "0.3.0"
 dependencies = [
  "maka-agent-api",
  "maka-agent-facts",
- "maka-host-runtime",
  "maka-plugin-core",
  "maka-sandbox",
  "maka-skills",

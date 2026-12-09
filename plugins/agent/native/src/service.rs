@@ -1314,13 +1314,10 @@ impl Handler for Agent {
                 )
             }),
             "directories" => json_rpc(&mut args, |owner, input, _context| async move {
+                let excluded = owner.private_exclusions()?;
                 encode(
-                    maka_workspace_support::query(
-                        owner.workspace_roots.clone(),
-                        decode(input)?,
-                        owner.home.as_deref(),
-                    )
-                    .await?,
+                    maka_workspace_support::browse(decode(input)?, owner.home.as_deref(), excluded)
+                        .await?,
                 )
             }),
             "listFiles" => json_rpc(&mut args, |owner, input, context| async move {

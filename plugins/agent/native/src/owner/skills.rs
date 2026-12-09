@@ -171,12 +171,8 @@ impl Owner {
         let (method, payload) = match &input.target {
             CompletionTarget::Session { session_id } => {
                 let session = session.expect("session target has its scoped configuration");
-                workspace::validate(
-                    &self.workspace_roots,
-                    &session.configuration.workspace,
-                    &self.managed_worktrees,
-                )
-                .await?;
+                workspace::validate(&session.configuration.workspace, &self.managed_worktrees)
+                    .await?;
                 let catalog = self
                     .mcp_projects
                     .observed(Some(&session.configuration.workspace))

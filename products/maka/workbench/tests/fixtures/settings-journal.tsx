@@ -267,18 +267,6 @@ function BroadcastScenario() {
       >
         <Text>Broadcast management rejection</Text>
       </Button>
-      <Button
-        accessibilityLabel="Broadcast workspace locations conflict"
-        onPress={() =>
-          void triggerRecovery(
-            'workspace-locations',
-            op('op-wl', 'settings', 'updateWorkspaceLocations'),
-            async () => recordedReply({ status: 'conflict' }),
-          )
-        }
-      >
-        <Text>Broadcast workspace locations conflict</Text>
-      </Button>
       <Button accessibilityLabel="Unmount settings owner" onPress={() => mountSettings.set(false)}>
         <Text>Unmount settings owner</Text>
       </Button>

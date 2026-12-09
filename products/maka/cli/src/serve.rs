@@ -213,12 +213,6 @@ pub(super) async fn run_owned(
                 .map(|deployment| deployment.generation()),
             ..Default::default()
         },
-        deployment
-            .as_ref()
-            .map(|deployment| {
-                crate::application::Roots::Configured(deployment.project_directory_roots.clone())
-            })
-            .unwrap_or(crate::application::Roots::Saved),
         None,
         Some(router.clone()),
     )

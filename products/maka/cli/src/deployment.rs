@@ -18,7 +18,6 @@
  */
 
 mod activation;
-mod configuration;
 mod connect;
 mod control;
 mod diagnostics;
@@ -61,7 +60,7 @@ pub(super) use update::{Expected, Update};
 
 use clap::{Args, ValueEnum};
 use maka_event_log::root::{self, FileLease, RootLocation, RootNamespaces, RootOwner};
-use maka_host_runtime::{DirectoryRootSpec, HostError};
+use maka_host_runtime::HostError;
 use serde::{Deserialize, Serialize};
 use std::{
     net::SocketAddr,
@@ -107,8 +106,6 @@ pub(super) struct Install {
     /// Loopback listener for a new installation (defaults to 127.0.0.1:0).
     #[arg(long)]
     websocket: Option<SocketAddr>,
-    #[command(flatten)]
-    directories: configuration::Directories,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,11 +124,9 @@ pub(super) struct Deployment {
     root_id: String,
     root_path: PathBuf,
     pub executable: PathBuf,
-    sha256: String,
+    pub(super) sha256: String,
     pub mode: Mode,
     pub websocket: SocketAddr,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_directory_roots: Option<Vec<DirectoryRootSpec>>,
     admission: Admission,
 }
 
@@ -208,8 +203,6 @@ impl Install {
         if websocket.ip() != std::net::Ipv4Addr::LOCALHOST {
             return Err("managed Host listener must use 127.0.0.1".into());
         }
-        let directories_specified = self.directories.is_specified();
-        let project_directory_roots = self.directories.resolve(None).await?;
         let root_path = match self.root {
             Some(root) => root,
             None => RootNamespaces::for_current_account()?
@@ -240,8 +233,6 @@ impl Install {
                     || self
                         .websocket
                         .is_some_and(|websocket| websocket != existing.websocket)
-                    || (directories_specified
-                        && project_directory_roots != existing.project_directory_roots)
                 {
                     return Err("deployment configuration changes require an update".into());
                 }
@@ -250,10 +241,7 @@ impl Install {
                 lease.validate()?;
                 return Ok((existing.clone(), lease));
             }
-            if existing.mode != mode
-                || existing.websocket != websocket
-                || existing.project_directory_roots != project_directory_roots
-            {
+            if existing.mode != mode || existing.websocket != websocket {
                 return Err("deployment configuration changes require an update".into());
             }
             if existing.executable == std::env::current_exe()?.canonicalize()? {
@@ -279,7 +267,6 @@ impl Install {
             sha256,
             mode,
             websocket,
-            project_directory_roots,
             admission: Admission::Active,
         };
         requested.validate(&root, &directory)?;
@@ -293,13 +280,6 @@ impl Install {
                 // Remove the old projection before granting a new installation:
                 // an old login trigger must not resurrect it across the cut.
                 service::remove(existing.clone(), lease.clone(), owner.clone()).await?;
-                if directories_specified {
-                    crate::application::configure_workspace_locations(
-                        owner.clone(),
-                        crate::application::directories(requested.project_directory_roots.clone())?,
-                    )
-                    .await?;
-                }
                 store::change(
                     &directory,
                     lease.clone(),
@@ -330,13 +310,6 @@ impl Install {
                 return Err("State Root changed during installation".into());
             }
             let owner = Arc::new(owner);
-            if directories_specified {
-                crate::application::configure_workspace_locations(
-                    owner.clone(),
-                    crate::application::directories(requested.project_directory_roots.clone())?,
-                )
-                .await?;
-            }
             store::install(&directory, lease.clone(), owner, requested).await?
         };
         lease.validate()?;

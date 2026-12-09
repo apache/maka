@@ -42,7 +42,7 @@ impl SourceRead {
             .map_err(|_| Failure::Unavailable)?
             .canonical_path()
             .to_owned();
-        let selected = workspace::observed(
+        let selected = workspace::observed_in_roots(
             owner.import_roots.clone(),
             source.location.path(),
             owner.home.as_deref(),
@@ -117,7 +117,7 @@ impl SourceRead {
             .map_err(|_| Failure::Unavailable)?
             .canonical_path()
             .to_owned();
-        let observed = workspace::observed(
+        let observed = workspace::observed_in_roots(
             owner.import_roots.clone(),
             self.source.location.path(),
             owner.home.as_deref(),

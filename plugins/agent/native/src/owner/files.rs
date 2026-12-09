@@ -95,12 +95,8 @@ impl Owner {
             if !self.project_accepts_session(&workspace).await? {
                 return Err("agent_workspace_unavailable".into());
             }
-            let (_, _, identity) = workspace::open_workspace_observation(
-                &self.workspace_roots,
-                &workspace,
-                &self.managed_worktrees,
-            )
-            .await?;
+            let (_, _, identity) =
+                workspace::open_workspace_observation(&workspace, &self.managed_worktrees).await?;
             return Ok(Some(DraftWorkspace::Session {
                 workspace: Box::new(workspace),
                 identity,
@@ -118,14 +114,10 @@ impl Owner {
             }
             WorkspaceSelection::Session { .. } => unreachable!("session workspace handled above"),
         };
-        let observed = workspace::observed(
-            self.workspace_roots.clone(),
-            &path,
-            self.home.as_deref(),
-            self.managed_worktrees.clone(),
-        )
-        .await?
-        .ok_or("agent_workspace_unavailable")?;
+        let excluded = self.private_exclusions()?;
+        let observed = workspace::observed(&path, self.home.as_deref(), &excluded)
+            .await?
+            .ok_or("agent_workspace_unavailable")?;
         Ok(Some(DraftWorkspace::Directory {
             path: observed.path,
             identity: observed.identity,
@@ -643,12 +635,9 @@ impl Owner {
             .map_err(|_| "agent_root_unavailable")?;
         let private = root.canonical_path().to_owned();
         let control = root.control_directory().to_owned();
-        let (resolved_path, _, observed) = workspace::open_workspace_observation(
-            &self.workspace_roots,
-            &original.workspace,
-            &self.managed_worktrees,
-        )
-        .await?;
+        let (resolved_path, _, observed) =
+            workspace::open_workspace_observation(&original.workspace, &self.managed_worktrees)
+                .await?;
         let selected = original.workspace.clone();
         let directory = worktrees::blocking(scope, &self.stop, move |cancel| {
             Directory::open(
@@ -677,12 +666,7 @@ impl Owner {
         if scope.cancellation.is_cancelled() || self.stop.is_cancelled() {
             return Err("agent_files_cancelled".into());
         }
-        workspace::validate(
-            &self.workspace_roots,
-            &original.workspace,
-            &self.managed_worktrees,
-        )
-        .await?;
+        workspace::validate(&original.workspace, &self.managed_worktrees).await?;
         let current = self.session(session).await?.configuration;
         if current.workspace != original.workspace
             || current.permission_basis() != original.permission_basis()

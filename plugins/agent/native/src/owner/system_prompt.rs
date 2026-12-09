@@ -443,10 +443,6 @@ mod tests {
                                             "access": "read_only",
                                             "requestPermissions": false
                                         },
-                                        "workspaceRoots": [{
-                                            "label": "ws",
-                                            "path": ws_dir.to_string_lossy()
-                                        }],
                                         "tools": []
                                     }
                                 }

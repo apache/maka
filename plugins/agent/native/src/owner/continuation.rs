@@ -115,13 +115,9 @@ impl Owner {
         if actual.spec.workspace != session.configuration.workspace.path
             || actual.spec.permission_basis.binding.id
                 != session.configuration.permission_basis().binding.id
-            || workspace::validate(
-                &self.workspace_roots,
-                &session.configuration.workspace,
-                &self.managed_worktrees,
-            )
-            .await
-            .is_err()
+            || workspace::validate(&session.configuration.workspace, &self.managed_worktrees)
+                .await
+                .is_err()
         {
             return Ok(ContinuationReadiness::Rejected(
                 ContinuationRejection::WorkspaceChanged,

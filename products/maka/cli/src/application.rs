@@ -25,9 +25,8 @@ mod product;
 mod serve;
 
 pub(crate) use product::{
-    LivePublication, ProductHost, Roots, configure_workspace_locations, directories,
-    live_update_available, open_activation_host, open_host, prepare_live_publication,
-    prepare_saved, root_path, select_committed_host,
+    LivePublication, ProductHost, live_update_available, open_activation_host, open_host,
+    prepare_live_publication, prepare_saved, root_path, select_committed_host,
 };
 
 use std::path::{Path, PathBuf};

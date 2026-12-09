@@ -80,7 +80,6 @@ impl Owner {
         }
         let physical = if capture_workspace {
             let directory = workspace::open_workspace(
-                &self.workspace_roots,
                 &session.configuration.workspace,
                 &self.managed_worktrees,
             )

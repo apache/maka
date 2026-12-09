@@ -17,9 +17,7 @@
  * under the License.
  */
 
-use super::{
-    Deployment, Mode, RootId, activation, configuration, directory, package, store, updates,
-};
+use super::{Deployment, Mode, RootId, activation, directory, package, store, updates};
 use crate::host_client::RetirementResult;
 use crate::host_client::{HostClient, LiveHost};
 use clap::Args;
@@ -58,8 +56,6 @@ struct Settings {
     /// Replace the loopback listener address.
     #[arg(long)]
     websocket: Option<SocketAddr>,
-    #[command(flatten)]
-    directories: configuration::Directories,
 }
 
 pub(super) enum Action {
@@ -163,10 +159,6 @@ impl Expected {
             let mut target = current.clone();
             target.mode = settings.mode.unwrap_or(current.mode);
             target.websocket = settings.websocket.unwrap_or(current.websocket);
-            let replace_roots = settings.directories.is_specified();
-            if replace_roots {
-                target.project_directory_roots = settings.directories.resolve(None).await?;
-            }
             target.validate(&root, &directory)?;
             // Code and configuration are one target. The calling distribution
             // understands every field it writes, unlike an arbitrary older pin.
@@ -186,9 +178,7 @@ impl Expected {
             };
             target.executable = executable;
             target.sha256 = sha256;
-            if target == current
-                && (!replace_roots || current.config_revision != self.expected_revision)
-            {
+            if target == current {
                 if pending.is_some() {
                     return Err("another update is pending; reconcile it first".into());
                 }
@@ -199,17 +189,7 @@ impl Expected {
                 }
                 target.config_revision += 1;
                 target.validate(&root, &directory)?;
-                let roots = if replace_roots {
-                    Some(crate::application::directories(
-                        target.project_directory_roots.clone(),
-                    )?)
-                } else {
-                    None
-                };
-                let target = updates::Pending {
-                    deployment: target,
-                    roots,
-                };
+                let target = updates::Pending { deployment: target };
                 updates::prepare(&directory, lease.clone(), current.clone(), target.clone())
                     .await?;
                 Some(target)
@@ -234,10 +214,6 @@ impl Expected {
                 // If removal or COMMIT fails, pending remains and Active can
                 // still be reactivated; there is no second cleanup authority.
                 super::service::remove(current.clone(), lease.clone(), owner.clone()).await?;
-            }
-            if let Some(roots) = &pending.roots {
-                crate::application::configure_workspace_locations(owner.clone(), roots.clone())
-                    .await?;
             }
             let deployment = target.clone();
             updates::commit(&directory, lease.clone(), owner, current, pending).await?;

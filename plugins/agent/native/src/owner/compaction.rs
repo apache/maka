@@ -187,13 +187,9 @@ impl Owner {
         ) {
             return rejected(CompactRejection::BackendUnavailable);
         }
-        if workspace::validate(
-            &self.workspace_roots,
-            &session.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await
-        .is_err()
+        if workspace::validate(&session.configuration.workspace, &self.managed_worktrees)
+            .await
+            .is_err()
         {
             return rejected(CompactRejection::WorkspaceChanged);
         }

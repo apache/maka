@@ -17,10 +17,8 @@
  * under the License.
  */
 
-import { host as shell, platform, signal } from 'nsh';
+import { host as shell, signal } from 'nsh';
 import type {
-  AgentDirectory,
-  AgentDirectoryPage,
   AgentProject,
   AgentProjectChange,
   AgentProjectLocation,
@@ -28,132 +26,27 @@ import type {
   AgentSession,
   AgentSessionListScope,
   AgentSessionPosition,
-  DirectoryRootSpec,
   ServiceMethods,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host } from './host';
 import { tr } from './locale';
 import type { SessionActionTarget } from './sessionLifecycle';
 import { workspaceSessions } from './sessionNesting';
-import { settingsValue } from './settingsOperations';
 import { errorMessage, errorText, message as uiMessage, renderText, UiError } from './text';
 
-export type WorkspaceAdmissionHost = Pick<
-  Host,
-  'refresh' | 'query' | 'pendingSettings' | 'settingsMutation'
->;
 export type ProjectControlHost = Pick<
   Host,
   'control' | 'pendingControls' | 'recoverControl' | 'dismissControl'
 >;
-export type ProjectRegistrationHost = WorkspaceAdmissionHost & ProjectControlHost;
-export type WorkspaceAdmissionOptions = {
-  pause?: (ms: number) => Promise<void>;
-  maxAttempts?: number;
-  os?: string;
-};
+export type ProjectRegistrationHost = Pick<Host, 'query'> & ProjectControlHost;
 
 export type ProjectRegistrationOutcome =
   | { kind: 'registered'; project: AgentProject }
   | { kind: 'already_active'; project: AgentProject }
   | { kind: 'archived'; location: AgentProjectLocation; project: AgentProject };
 
-const defaultPause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
-
-export function pathNames(path: string, os: string = platform.os): string[] {
-  return path.split(os === 'windows' ? /[\\/]/ : /\//).filter(Boolean);
-}
-
-/** The names from `root` down to `path`, or null when `path` is not in it. */
-export function below(root: string, path: string, os: string = platform.os): string[] | null {
-  const [base, names] = [pathNames(root, os), pathNames(path, os)];
-  const same = (a: string, b: string) =>
-    os === 'windows' ? a.toLowerCase() === b.toLowerCase() : a === b;
-  return base.length <= names.length && base.every((name, i) => same(name, names[i]!))
-    ? names.slice(base.length)
-    : null;
-}
-
-/** The innermost Host location containing a path, and the names below it. */
-export function locateWorkspaceDirectory(
-  rows: readonly AgentDirectory[],
-  path: string,
-  os: string = platform.os,
-): { root: AgentDirectory; names: string[] } | null {
-  return (
-    rows
-      .map((root) => ({ root, names: root.path ? below(root.path, path, os) : null }))
-      .filter((found): found is { root: AgentDirectory; names: string[] } => found.names !== null)
-      .sort((a, b) => a.names.length - b.names.length)[0] ?? null
-  );
-}
-
-/** Ensures `path` is covered by an admitted Host workspace location, adding and polling if needed. */
-export async function admitWorkspaceLocation(
-  host: WorkspaceAdmissionHost,
-  path: string,
-  options?: WorkspaceAdmissionOptions,
-): Promise<string> {
-  const wait = options?.pause ?? defaultPause;
-  const maxAttempts = options?.maxAttempts ?? 20;
-  const os = options?.os ?? platform.os;
-
-  const probeAdmitted = async (): Promise<string | null> => {
-    await host.refresh();
-    const page: AgentDirectoryPage = await host.query('agent', 'directories', { kind: 'roots' });
-    if (page.kind !== 'roots')
-      throw new UiError('The Host returned a different directory view. Reopen the folder.');
-    if (locateWorkspaceDirectory(page.roots, path, os)) return path;
-    try {
-      const probe: AgentDirectoryPage = await host.query('agent', 'directories', {
-        kind: 'children',
-        path,
-        after: null,
-      });
-      if (probe.kind === 'children' && probe.directory.path) return probe.directory.path;
-    } catch (reason) {
-      if (!errorMessage(reason).includes('agent_directory_unavailable')) throw reason;
-    }
-    return null;
-  };
-
-  const existing = await probeAdmitted();
-  if (existing) return existing;
-
-  const current = await host.query('settings', 'workspaceLocations', {});
-  if (!current) throw new UiError('This Host does not manage workspace locations.');
-  if (!current.roots.some((root: DirectoryRootSpec) => below(root.path, path, os) !== null)) {
-    if ((await host.pendingSettings()).length)
-      throw new UiError('Recover the unfinished settings action in Manage locations first.');
-    const name =
-      (pathNames(path, os).at(-1) ?? path).replace(/[\u0000-\u001f\u007f]/g, ' ').trim() ||
-      tr('Workspace');
-    const labels = new Set(current.roots.map((root: DirectoryRootSpec) => root.label));
-    let label = name;
-    for (let suffix = 2; labels.has(label); suffix++) label = `${name} (${suffix})`;
-    const value: any = settingsValue(
-      (
-        await host.settingsMutation('settings', 'updateWorkspaceLocations', {
-          source: current.source,
-          roots: [...current.roots, { label, path }],
-        })
-      ).reply,
-    );
-    if (value?.status === 'conflict')
-      throw new UiError('Workspace locations changed elsewhere. Reload before saving again.');
-    if (value?.status !== 'committed')
-      throw new UiError('The Host rejected these workspace locations.');
-  }
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const resolved = await probeAdmitted();
-    if (resolved) return resolved;
-    if (attempt + 1 < maxAttempts) await wait(500);
-  }
-  throw new UiError('Locations saved. Waiting for the Host to apply them…');
-}
 
 const UNCONFIRMED = 'The original result is unconfirmed. Check its receipt.' as const;
 const ENDED_BEFORE_DISPATCH = 'client operation ended before dispatch';
@@ -208,17 +101,15 @@ async function mutateProject(
   return result.value as AgentProjectResult;
 }
 
-/** Admits `path` if needed, inspects its project identity, and registers active/new directories. */
+/** Inspects `path` project identity and registers active/new directories. */
 export async function registerProjectDirectory(
   host: ProjectRegistrationHost,
   path: string,
-  options?: WorkspaceAdmissionOptions,
 ): Promise<ProjectRegistrationOutcome> {
-  const admitted = await admitWorkspaceLocation(host, path, options);
   await reconcilePendingProjectControls(host);
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const page = await host.query('agent', 'projects', { kind: 'directory', path: admitted });
+    const page = await host.query('agent', 'projects', { kind: 'directory', path });
     if (page.kind === 'unavailable') throw new UiError(PROJECT_ERRORS.unavailable);
     if (page.kind === 'changed') {
       if (attempt === 0) continue;
