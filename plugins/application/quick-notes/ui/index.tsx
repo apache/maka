@@ -222,7 +222,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     if (creatingNote) return;
     creatingNote = true;
     try {
-      const attempt = await host.settingsMutation('notes', 'create', {
+      const attempt = await host.mutation('notes', 'create', {
         title,
         content: initialNoteMarkdown(title),
       });
@@ -244,7 +244,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
 
   const deleteNote = async (id: string) => {
     try {
-      settingsValue((await host.settingsMutation('notes', 'delete', { id })).reply);
+      settingsValue((await host.mutation('notes', 'delete', { id })).reply);
       dropPreviewIds([id]);
       dropIdsFromHits([id]);
       summaries.set(untracked(summaries).filter((note) => note.id !== id));

@@ -131,6 +131,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
     const addingMarker = signal(false);
     const loadError = signal<string | null>(null);
     const capturing = signal(false);
+    const insertingFrame = signal(false);
     const captureError = signal<string | null>(null);
     const capturedFrame = signal<CapturedVideoFrame | null>(null);
     const resolvedAsset = signal<{ uri: string; url: string } | null>(null);
@@ -735,12 +736,19 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                     <If when={Boolean(callbacks.insertFrameImage)}>
                       <Button
                         accessibilityLabel={tr('Insert captured frame into note')}
+                        disabled={insertingFrame()}
                         onPress={() => {
+                          if (insertingFrame() || !callbacks.insertFrameImage) return;
                           const pos = props.getPos();
-                          void callbacks.insertFrameImage?.(
-                            frame,
-                            typeof pos === 'number' ? pos + 1 : undefined,
-                          );
+                          insertingFrame.set(true);
+                          void Promise.resolve(
+                            callbacks.insertFrameImage(
+                              frame,
+                              typeof pos === 'number' ? pos + 1 : undefined,
+                            ),
+                          ).finally(() => {
+                            if (alive) insertingFrame.set(false);
+                          });
                         }}
                         style={{
                           height: 24,
@@ -750,6 +758,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                           borderWidth: lineWidth(),
                           borderColor: C.lineSoft,
                           justifyContent: 'center',
+                          opacity: insertingFrame() ? 0.5 : 1,
                         }}
                       >
                         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Insert')}</Text>

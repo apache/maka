@@ -82,7 +82,15 @@ async fn notes_mutation(
         &client.describe(NOTES_ENDPOINT).await?.contract,
     )?;
     let mutation = client
-        .settings_mutation(Uuid::new_v4(), NOTES_ENDPOINT, method, input, attachments)
+        .mutation(
+            Uuid::new_v4(),
+            NOTES_ENDPOINT,
+            method,
+            input,
+            attachments,
+            None,
+            Value::Null,
+        )
         .await?;
     mutation.prepare().await?;
     let reply = mutation.confirm().await?;
