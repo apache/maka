@@ -51,7 +51,8 @@ use maka_capabilities::call::Identity;
 use maka_host_runtime::application::NativeRequest;
 use maka_plugin_core::operation::{OperationCleanup, OperationReply, Receipt};
 use maka_tools::{
-    CellChange, CellContent, CellFuture, CellPersistence, CodeCells, CodeExecutor, ToolCatalog,
+    CellChange, CellContent, CellFuture, CellPersistence, ChildToolOutput, CodeCells, CodeExecutor,
+    ToolCatalog,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -95,11 +96,13 @@ struct OriginalPublication {
 enum PublicationOutcome {
     Published { sequence: u64 },
     BusinessFailed { sequence: u64, message: String },
+    Rejected { message: String },
 }
 impl PublicationOutcome {
-    fn sequence(&self) -> u64 {
+    fn sequence(&self) -> Option<u64> {
         match self {
-            Self::Published { sequence } | Self::BusinessFailed { sequence, .. } => *sequence,
+            Self::Published { sequence } | Self::BusinessFailed { sequence, .. } => Some(*sequence),
+            Self::Rejected { .. } => None,
         }
     }
 }
@@ -481,7 +484,8 @@ impl RunCells {
         let original = self.retain_publication(changes, contents, artifacts, false, None)?;
         match self.settle_publication(&original).await? {
             PublicationOutcome::Published { sequence } => Ok(sequence),
-            PublicationOutcome::BusinessFailed { message, .. } => Err(ToolError::Failed(message)),
+            PublicationOutcome::BusinessFailed { message, .. }
+            | PublicationOutcome::Rejected { message } => Err(ToolError::Failed(message)),
         }
     }
     async fn settle_publication(
@@ -502,7 +506,10 @@ impl RunCells {
                 } => {
                     let sequence = Box::pin(self.settle_publication(publication))
                         .await?
-                        .sequence();
+                        .sequence()
+                        .ok_or_else(|| {
+                            persistence("Rejected local publication failed to settle")
+                        })?;
                     let outcome = PublicationOutcome::BusinessFailed {
                         sequence,
                         message: message.clone(),
@@ -616,6 +623,26 @@ impl RunCells {
                         publication,
                         message,
                     };
+                }
+                Err(error)
+                    if original.local.is_none()
+                        && original.changes.len() == 1
+                        && matches!(
+                            original.changes[0].fact,
+                            Fact::Cell {
+                                event: CellEvent::Completed { .. }
+                            }
+                        )
+                        && deterministic_invalid(&error).is_some() =>
+                {
+                    let outcome = PublicationOutcome::Rejected {
+                        message: deterministic_invalid(&error)
+                            .expect("checked above")
+                            .to_owned(),
+                    };
+                    *settling = PublicationState::Settled(outcome.clone());
+                    self.release_publication(original)?;
+                    return Ok(outcome);
                 }
                 Err(error) => return Err(persistence(error)),
             }
@@ -910,7 +937,11 @@ impl RunCells {
         }
         result
     }
-    async fn child_result(&self, cell: CellId, child: &CellChild) -> Result<ToolOutput, ToolError> {
+    async fn child_result(
+        &self,
+        cell: CellId,
+        child: &CellChild,
+    ) -> Result<ChildToolOutput, ToolError> {
         if child
             .local_result
             .as_ref()
@@ -950,7 +981,7 @@ impl RunCells {
                         "local Cell return cannot contain a Host operation",
                     ));
                 };
-                return output(body.output, body.is_error);
+                return output(body.output, body.is_error).map(ChildToolOutput::from);
             }
             if child.reply.is_none() {
                 return Err(persistence("Cell Host result lost original receipt"));
@@ -965,7 +996,7 @@ impl RunCells {
                 .operation_reply(&self.access.execution().session_id, cell, reply.clone())
                 .await
                 .map_err(persistence)?;
-            return operation_output(
+            return operation_output_with_images(
                 reply,
                 recorded_projection.map(OperationImageProjection::Stored),
             );
@@ -1840,7 +1871,7 @@ impl NativeCellPort {
         input: Value,
         catalog: ToolCatalog,
         cancellation: CancellationToken,
-    ) -> Result<ToolOutput, ToolError> {
+    ) -> Result<ChildToolOutput, ToolError> {
         let view = self.original_cell(cell).await?;
         if let Some(child) = view.children.get(&operation) {
             if child.name != name {
@@ -2046,8 +2077,8 @@ impl NativeCellPort {
     async fn fence_uncertain(
         &self,
         cell: CellId,
-        result: Result<ToolOutput, ToolError>,
-    ) -> Result<ToolOutput, ToolError> {
+        result: Result<ChildToolOutput, ToolError>,
+    ) -> Result<ChildToolOutput, ToolError> {
         if let Err(error) = &result
             && uncertain(error)
         {
@@ -2070,7 +2101,7 @@ impl NativeCellPort {
         operation: Uuid,
         result: Result<ToolSuccess, ToolError>,
         local: Option<LocalCompletion>,
-    ) -> Result<ToolOutput, ToolError> {
+    ) -> Result<ChildToolOutput, ToolError> {
         let local = if result.is_ok() { local } else { None };
         let mut local_error = None;
         let (success, settlement) = match result {
@@ -2177,11 +2208,11 @@ impl NativeCellPort {
             return Err(error);
         }
         match value {
-            ToolOutput::Operation(reply) => operation_output(
+            ToolOutput::Operation(reply) => operation_output_with_images(
                 *reply,
                 tool_provider_images.map(OperationImageProjection::Prepared),
             ),
-            value => output(value, is_error),
+            value => output(value, is_error).map(ChildToolOutput::from),
         }
     }
 }
@@ -2354,7 +2385,7 @@ impl CellPersistence for NativeCellPort {
         input: Value,
         catalog: ToolCatalog,
         cancellation: CancellationToken,
-    ) -> ToolFuture<ToolOutput> {
+    ) -> ToolFuture<ChildToolOutput> {
         let port = self.clone();
         Box::pin(async move {
             let (send, receive) = oneshot::channel();
@@ -2417,10 +2448,18 @@ fn output(output: ToolOutput, is_error: bool) -> Result<ToolOutput, ToolError> {
     }
     Ok(output)
 }
+#[cfg(test)]
 pub(super) fn operation_output(
     reply: OperationReply,
     projection: Option<OperationImageProjection>,
 ) -> Result<ToolOutput, ToolError> {
+    operation_output_with_images(reply, projection).map(|returned| returned.output)
+}
+
+fn operation_output_with_images(
+    reply: OperationReply,
+    projection: Option<OperationImageProjection>,
+) -> Result<ChildToolOutput, ToolError> {
     use maka_plugin_core::operation::{OperationOutcome, OperationResult};
     if !matches!(
         &reply.receipt,
@@ -2513,7 +2552,7 @@ pub(super) fn operation_output(
                                 }
                                 other => Some(other),
                             };
-                            for image in images {
+                            for image in &images {
                                 blocks.push(image.to_json());
                             }
                             let mut response = serde_json::Map::new();
@@ -2521,7 +2560,10 @@ pub(super) fn operation_output(
                             if let Some(structured) = structured_content {
                                 response.insert("structuredContent".into(), structured);
                             }
-                            Ok(ToolOutput::Json(Value::Object(response)))
+                            Ok(ChildToolOutput {
+                                output: ToolOutput::Json(Value::Object(response)),
+                                images,
+                            })
                         }
                         Some(ToolProviderImageProjection::Failed) => Err(ToolError::Failed(
                             "plugin tool returned invalid image output".into(),
@@ -2531,7 +2573,7 @@ pub(super) fn operation_output(
                         )),
                     }
                 } else {
-                    Ok(ToolOutput::Json(out.content))
+                    Ok(ChildToolOutput::from(ToolOutput::Json(out.content)))
                 }
             }
             Receipt::Recorded {
@@ -2550,7 +2592,9 @@ pub(super) fn operation_output(
             _ => unreachable!("outcome verified above"),
         };
     }
-    Ok(ToolOutput::Operation(Box::new(reply)))
+    Ok(ChildToolOutput::from(ToolOutput::Operation(Box::new(
+        reply,
+    ))))
 }
 
 fn needs_observation(child: &CellChild) -> bool {
@@ -2561,6 +2605,15 @@ fn needs_observation(child: &CellChild) -> bool {
             .is_none_or(|result| result.settlement == ToolSettlement::Unknown)
         && child.rejected.is_none()
         && (!child.known() || !child.cleanup_terminal())
+}
+
+// Unwrap Shared only; RollbackFailed keeps DB state uncertain.
+fn deterministic_invalid(error: &maka_event_log::StoreError) -> Option<&str> {
+    match error {
+        maka_event_log::StoreError::Shared(inner) => deterministic_invalid(inner),
+        maka_event_log::StoreError::InvalidTransition(reason) => Some(reason.as_str()),
+        _ => None,
+    }
 }
 
 fn uncertain(error: &ToolError) -> bool {
@@ -2621,5 +2674,31 @@ impl CellPorts for RunCells {
                 }))
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deterministic_invalid;
+    use maka_event_log::StoreError;
+    use std::sync::Arc;
+
+    #[test]
+    fn deterministic_invalid_excludes_uncertain_rollback_and_commit_errors() {
+        let direct = StoreError::InvalidTransition("bad image".into());
+        assert_eq!(deterministic_invalid(&direct), Some("bad image"));
+
+        let shared =
+            StoreError::Shared(Arc::new(StoreError::InvalidTransition("bad image".into())));
+        assert_eq!(deterministic_invalid(&shared), Some("bad image"));
+
+        let rollback_failed = StoreError::RollbackFailed {
+            cause: Arc::new(StoreError::InvalidTransition("bad image".into())),
+            cleanup: rusqlite::Error::InvalidQuery,
+        };
+        assert_eq!(deterministic_invalid(&rollback_failed), None);
+
+        let commit_unknown = StoreError::CommitUnknown(rusqlite::Error::InvalidQuery);
+        assert_eq!(deterministic_invalid(&commit_unknown), None);
     }
 }

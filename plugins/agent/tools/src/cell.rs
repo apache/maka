@@ -21,7 +21,7 @@ mod declarations;
 mod session;
 pub use session::{
     CellAdmission, CellChange, CellContent, CellFuture, CellObservation, CellPersistence,
-    CodeCells, ObservedCell,
+    ChildToolOutput, CodeCells, ObservedCell,
 };
 pub(super) fn declarations<'a>(
     definitions: impl IntoIterator<Item = &'a ToolDefinition>,

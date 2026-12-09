@@ -31,7 +31,9 @@ use maka_agent_state::{
 };
 use maka_event_log::root_store::RootStore;
 use maka_plugin_core::work::WorkCustody;
-use maka_tools::{CellChange, CellContent, CellFuture, CellPersistence, ToolCatalog};
+use maka_tools::{
+    CellChange, CellContent, CellFuture, CellPersistence, ChildToolOutput, ToolCatalog,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -55,6 +57,15 @@ fn persistence(error: impl std::fmt::Display) -> ToolError {
     ToolError::Persistence(error.to_string())
 }
 
+// Unwrap Shared only; RollbackFailed keeps DB state uncertain.
+fn deterministic_invalid(error: &maka_event_log::StoreError) -> Option<&str> {
+    match error {
+        maka_event_log::StoreError::Shared(inner) => deterministic_invalid(inner),
+        maka_event_log::StoreError::InvalidTransition(reason) => Some(reason.as_str()),
+        _ => None,
+    }
+}
+
 impl CellPersistence for Standalone {
     fn owner(&self) -> CellOwner {
         CellOwner::Standalone {
@@ -66,7 +77,7 @@ impl CellPersistence for Standalone {
     }
     fn append(&self, changes: Vec<CellChange>, contents: Vec<CellContent>) -> CellFuture<'_, ()> {
         Box::pin(async move {
-            let events = changes
+            let events: Vec<_> = changes
                 .into_iter()
                 .map(|change| StandaloneEvent {
                     id: change.id,
@@ -88,12 +99,20 @@ impl CellPersistence for Standalone {
             })
             .await
             .map_err(persistence)??;
+            let completed_only =
+                events.len() == 1 && matches!(events[0].event, CellEvent::Completed { .. });
             let batch = StandaloneBatch::with_publications(self.session.clone(), events, contents)
                 .map_err(persistence)?;
             self.cells
                 .append_standalone(&self.root, self.custody.clone(), batch)
                 .await
-                .map_err(persistence)
+                .map_err(|error| {
+                    if completed_only && let Some(reason) = deterministic_invalid(&error) {
+                        ToolError::Failed(reason.to_owned())
+                    } else {
+                        persistence(error)
+                    }
+                })
         })
     }
     fn read(&self, cell: CellId) -> CellFuture<'_, Option<CellView>> {
@@ -120,7 +139,7 @@ impl CellPersistence for Standalone {
         input: Value,
         catalog: ToolCatalog,
         cancellation: CancellationToken,
-    ) -> ToolFuture<ToolOutput> {
+    ) -> ToolFuture<ChildToolOutput> {
         let port = self.clone();
         Box::pin(async move {
             let work = port
@@ -232,7 +251,7 @@ impl CellPersistence for Standalone {
                     .await?;
                     match error {
                         Some(error) => Err(error),
-                        None => Ok(manifest.body.output),
+                        None => Ok(ChildToolOutput::from(manifest.body.output)),
                     }
                 }
                 .await;

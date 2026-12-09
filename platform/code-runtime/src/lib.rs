@@ -25,7 +25,9 @@ mod scope;
 mod timeout;
 mod vm;
 
-pub use cell_context::{CellContext, CellOutput, CellStore, NotificationGate, ToolMetadata};
+pub use cell_context::{
+    AuthorizedImages, CellContext, CellOutput, CellStore, NotificationGate, ToolMetadata,
+};
 pub use maka_session_state::SessionDraft;
 pub use result::{CellAbort, CellDiagnostic, CellDiagnosticKind, CellResult, ToolCall, complete};
 pub use scope::ToolScope;

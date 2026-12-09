@@ -25,10 +25,12 @@ use maka_agent_facts::{
     cells::*,
     durable::{ContentRef, FactId, UnixMillis},
     tool_call::ToolRejection,
-    tool_output::{ToolContent, ToolOutput, ToolSuccess},
+    tool_output::{ImageOutput, ToolContent, ToolOutput, ToolSuccess},
     tools::{ToolError, ToolExecutor, ToolFuture},
 };
-use maka_code_runtime::{CellContext, CellOutput, CellResult, CellStore, ToolMetadata};
+use maka_code_runtime::{
+    AuthorizedImages, CellContext, CellOutput, CellResult, CellStore, ToolMetadata,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -100,13 +102,31 @@ pub trait CellPersistence: Send + Sync {
         input: Value,
         catalog: ToolCatalog,
         cancellation: CancellationToken,
-    ) -> ToolFuture<ToolOutput>;
+    ) -> ToolFuture<ChildToolOutput>;
 }
+
+#[derive(Clone, Debug)]
+pub struct ChildToolOutput {
+    pub output: ToolOutput,
+    pub images: Vec<ImageOutput>,
+}
+
+impl From<ToolOutput> for ChildToolOutput {
+    fn from(output: ToolOutput) -> Self {
+        let images = match &output {
+            ToolOutput::Image(image) => vec![image.clone()],
+            _ => Vec::new(),
+        };
+        Self { output, images }
+    }
+}
+
 #[derive(Clone)]
 pub struct CodeCells(Arc<State>);
 struct State {
     executor: CodeExecutor,
     store: CellStore,
+    authorized_images: AuthorizedImages,
     live: Mutex<BTreeMap<CellId, Arc<Live>>>,
     displayed: Mutex<BTreeMap<CellId, usize>>,
     starting: Mutex<BTreeSet<CellId>>,
@@ -190,6 +210,7 @@ impl CodeCells {
         Self(Arc::new(State {
             executor,
             store,
+            authorized_images: AuthorizedImages::default(),
             live: Mutex::default(),
             displayed: Mutex::default(),
             starting: Mutex::default(),
@@ -464,8 +485,12 @@ impl CodeCells {
                 description: super::declaration_entry(d, self.0.executor.language()),
             })
             .collect();
-        let context = CellContext::new(self.0.store.clone(), metadata)
-            .map_err(|e| ToolError::Persistence(e.message))?;
+        let context = CellContext::with_authorized_images(
+            self.0.store.clone(),
+            metadata,
+            self.0.authorized_images.clone(),
+        )
+        .map_err(|e| ToolError::Persistence(e.message))?;
         let (done, receiver) = watch::channel(None);
         let live = Arc::new(Live {
             context: context.clone(),
@@ -818,41 +843,67 @@ async fn run_cell(
     let published = match result {
         Ok(result @ CellResult::Success { .. }) => {
             let context = live.context.clone();
-            let (event, contents) = tokio::task::spawn_blocking(move || -> Result<_, ToolError> {
-                let observation = CellObservation::Completed {
-                    cell_id: id,
-                    content: output,
-                    result: serde_json::to_value(result).map_err(persistence)?,
-                };
-                let final_result = CellContent::json(&observation)?;
-                let draft = context
-                    .take_draft()
-                    .map_err(|e| ToolError::Persistence(e.message))?;
-                let mut values = BTreeMap::new();
-                let mut contents = vec![final_result.clone()];
-                for (key, bytes) in draft.values {
-                    let blob = CellContent::new(bytes);
-                    values.insert(key, blob.reference.clone());
-                    contents.push(blob);
-                }
-                Ok((
-                    CellEvent::Completed {
-                        cell: id,
-                        result: final_result.reference,
-                        publication: SessionPublication {
-                            values,
-                            loaded_tools: draft.loaded_tools,
+            let (event, contents, output) =
+                tokio::task::spawn_blocking(move || -> Result<_, ToolError> {
+                    let observation = CellObservation::Completed {
+                        cell_id: id,
+                        content: output,
+                        result: serde_json::to_value(result).map_err(persistence)?,
+                    };
+                    let final_result = CellContent::json(&observation)?;
+                    let CellObservation::Completed {
+                        content: output, ..
+                    } = observation
+                    else {
+                        unreachable!()
+                    };
+                    let draft = context
+                        .take_draft()
+                        .map_err(|e| ToolError::Persistence(e.message))?;
+                    let mut values = BTreeMap::new();
+                    let mut contents = vec![final_result.clone()];
+                    for (key, bytes) in draft.values {
+                        let blob = CellContent::new(bytes);
+                        values.insert(key, blob.reference.clone());
+                        contents.push(blob);
+                    }
+                    Ok((
+                        CellEvent::Completed {
+                            cell: id,
+                            result: final_result.reference,
+                            publication: SessionPublication {
+                                values,
+                                loaded_tools: draft.loaded_tools,
+                            },
                         },
-                    },
-                    contents,
-                ))
-            })
-            .await
-            .map_err(persistence)??;
+                        contents,
+                        output,
+                    ))
+                })
+                .await
+                .map_err(persistence)??;
             let change = CellChange::new(event, port.now());
             // No publication here. Engine accepts this final result and its exact
             // draft in one Root transaction, including background completions.
-            port.append(vec![change], contents).await
+            match port.append(vec![change], contents).await {
+                Ok(()) => Ok(()),
+                Err(ToolError::Failed(diagnostic)) => {
+                    let safe_output = output
+                        .into_iter()
+                        .filter(|item| !matches!(item, CellOutput::Image { .. }))
+                        .collect();
+                    record_closed_interruption(
+                        &port,
+                        id,
+                        diagnostic,
+                        Some(CellPriorOutput {
+                            content: safe_output,
+                        }),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            }
         }
         failed => {
             let content = tokio::task::spawn_blocking(move || -> Result<CellContent, ToolError> {
@@ -1060,7 +1111,14 @@ impl ToolExecutor for Nested {
                 context.fail(error.clone());
                 cell_cancel.cancel();
             }
-            let value = result?.into_code_value().map_err(ToolError::Failed)?;
+            let returned = result?;
+            for image in &returned.images {
+                context.authorize_image(image);
+            }
+            let value = returned
+                .output
+                .into_code_value()
+                .map_err(ToolError::Failed)?;
             context
                 .stage_loaded(std::collections::BTreeSet::from([name]))
                 .map_err(|_| {
