@@ -70,7 +70,8 @@
     "pause_for_settings": "请检查模型连接和对话设置，然后继续目标。",
     "no_reason_recorded": "没有记录原因",
     "paused_after_failures": "连续 {count, plural, other {#}} 次迭代失败，已暂停。最近一次失败：{reason}",
-    "continuation_prompt": "继续此已明确授权的目标（第 {iteration} 次迭代）：\n{objective}\n\nGoalStatus 记录迭代进度或改变目标状态；普通回答不会将目标标记为完成。有限 token 预算限制后续派发，缺失用量不能视为零。上次检查点：{note}",
+    "continuation_prompt": "继续此已明确授权的目标（第 {iteration} 次迭代，已运行 {elapsed_seconds} 秒）：\n{objective}\n\nGoalStatus 记录迭代进度或改变目标状态；普通回答不会将目标标记为完成。{budget_clause}上次检查点：{note}",
+    "continuation_budget_remaining": "剩余 token 预算：{remaining} / {budget}（缺失用量不视为零）。",
     "budget_incomplete_usage": "Token 用量尚不完整，提高有限预算不能补足缺失的用量证据。",
     "budget_reached": "已达 Token 预算"
   },

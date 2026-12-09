@@ -45,6 +45,7 @@ pub struct Captured {
     pub stdout_truncated: bool,
     pub stdout_eof: bool,
     pub stderr_truncated: bool,
+    pub duration_ms: u64,
 }
 
 impl Captured {
@@ -65,6 +66,7 @@ impl Captured {
             } => ("cancelled", Some(130), None),
         };
         let mut result = json!({"kind":"terminal","cwd":cwd,"cmd":command,"status":status,
+        "durationMs":self.duration_ms,
         "output":{"mode":"pipes","stdout":self.stdout,"stderr":self.stderr,
         "stdoutTruncated":self.stdout_truncated,"stderrTruncated":self.stderr_truncated,"redacted":false}});
         if let Some(code) = code {
@@ -76,7 +78,12 @@ impl Captured {
         result
     }
 
-    pub(crate) fn new(outcome: Outcome, mut stdout: Tail, mut stderr: Tail) -> Self {
+    pub(crate) fn new(
+        outcome: Outcome,
+        mut stdout: Tail,
+        mut stderr: Tail,
+        duration_ms: u64,
+    ) -> Self {
         let stdout_text = stdout.text();
         let stderr_text = stderr.text();
         Self {
@@ -86,6 +93,7 @@ impl Captured {
             stdout_truncated: stdout.truncated(),
             stdout_eof: stdout.reached_eof,
             stderr_truncated: stderr.truncated(),
+            duration_ms,
         }
     }
 }

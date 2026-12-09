@@ -70,7 +70,8 @@
     "pause_for_settings": "Überprüfen Sie die Modellverbindung und die Unterhaltungseinstellungen und setzen Sie das Ziel dann fort.",
     "no_reason_recorded": "kein Grund wurde aufgezeichnet",
     "paused_after_failures": "Pausiert nach {count, plural, one {# fehlgeschlagenen Iteration} other {# fehlgeschlagenen Iterationen}} in Folge. Letzter Fehler: {reason}",
-    "continuation_prompt": "Setzen Sie dieses ausdrücklich autorisierte Ziel fort (Iteration {iteration}):\n{objective}\n\nGoalStatus protokolliert den Iterationsfortschritt oder ändert den Zielstatus; eine Antwort allein markiert das Ziel nicht als erreicht. Ein begrenztes Token-Budget beschränkt weitere Durchläufe; fehlende Verbrauchsdaten werden nicht als null gewertet. Vorheriger Checkpoint: {note}",
+    "continuation_prompt": "Setzen Sie dieses ausdrücklich autorisierte Ziel fort (Iteration {iteration}, vergangene Zeit {elapsed_seconds}s):\n{objective}\n\nGoalStatus protokolliert den Iterationsfortschritt oder ändert den Zielstatus; eine Antwort allein markiert das Ziel nicht als erreicht.{budget_clause} Vorheriger Checkpoint: {note}",
+    "continuation_budget_remaining": " Verbleibendes Token-Budget: {remaining} / {budget} Tokens (fehlende Verbrauchsdaten werden nicht als null gewertet).",
     "budget_incomplete_usage": "Die Token-Abrechnung ist unvollständig; ein größeres endliches Budget kann fehlende Verbrauchsdaten nicht ausgleichen.",
     "budget_reached": "Token-Budget erreicht"
   },

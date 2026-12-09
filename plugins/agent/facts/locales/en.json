@@ -70,7 +70,8 @@
     "pause_for_settings": "Review the model connection and conversation settings, then resume the Goal.",
     "no_reason_recorded": "no reason was recorded",
     "paused_after_failures": "Paused after {count, plural, one {# failed iteration} other {# failed iterations}} in a row. Last failure: {reason}",
-    "continuation_prompt": "Continue this explicitly authorized goal (iteration {iteration}):\n{objective}\n\nGoalStatus records iteration progress or changes goal status; an answer alone does not mark achievement. A finite token budget limits further dispatch; missing usage is not treated as zero. Previous checkpoint: {note}",
+    "continuation_prompt": "Continue this explicitly authorized goal (iteration {iteration}, elapsed {elapsed_seconds}s):\n{objective}\n\nGoalStatus records iteration progress or changes goal status; an answer alone does not mark achievement.{budget_clause} Previous checkpoint: {note}",
+    "continuation_budget_remaining": " Remaining token budget: {remaining} / {budget} tokens (missing usage is not treated as zero).",
     "budget_incomplete_usage": "Token accounting is incomplete; a larger finite budget cannot resolve missing usage.",
     "budget_reached": "Token budget reached"
   },

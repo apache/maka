@@ -70,7 +70,8 @@
     "pause_for_settings": "モデル接続と会話設定を確認してから、ゴールを再開してください。",
     "no_reason_recorded": "理由は記録されていません",
     "paused_after_failures": "{count, plural, other {# 回}}連続でイテレーションに失敗したため一時停止しました。最後の失敗：{reason}",
-    "continuation_prompt": "明示的に承認されたこのゴールを続行してください（イテレーション {iteration}）：\n{objective}\n\nイテレーションの進捗記録やゴール状態の変更には GoalStatus を使用してください。通常の回答だけでは達成扱いになりません。有限のトークン予算により追加ディスパッチが制限され、使用量が欠落している場合もゼロとはみなされません。前回のチェックポイント：{note}",
+    "continuation_prompt": "明示的に承認されたこのゴールを続行してください（イテレーション {iteration}、経過時間 {elapsed_seconds}秒）：\n{objective}\n\nイテレーションの進捗記録やゴール状態の変更には GoalStatus を使用してください。通常の回答だけでは達成扱いになりません。{budget_clause}前回のチェックポイント：{note}",
+    "continuation_budget_remaining": "残りトークン予算：{remaining} / {budget} トークン（使用量が欠落している場合もゼロとはみなされません）。",
     "budget_incomplete_usage": "トークン使用量の集計が不完全です。有限の予算を増やしても欠落した使用量データは補えません。",
     "budget_reached": "トークン予算の上限に達しました"
   },
