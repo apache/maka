@@ -320,7 +320,7 @@ export function createComposerCompletion(options: Options) {
           get title() {
             return tr('Use a skill');
           },
-          shortcut: '/',
+          shortcut: '$',
           divider: true,
           icon: 'book',
         }),
@@ -1009,6 +1009,23 @@ export function createComposerCompletion(options: Options) {
     },
     selection(target: Owner, event: Selection) {
       if (owner() === target && !sameSelection(selection(), event)) selection.set({ ...event });
+    },
+    suppress(target: Owner, afterText: string) {
+      const binding = editor();
+      if (owner() !== target || !binding || binding.sessionId !== sessionId(target)) return;
+      const beforeText = target.draft();
+      const beforeSelection = { ...selection() };
+      const afterCaret = afterText.length;
+      explicit.set(null);
+      hide();
+      pendingInsert = {
+        owner: target,
+        editor: binding.node,
+        beforeText,
+        beforeSelection,
+        afterText,
+        afterSelection: { start: afterCaret, end: afterCaret },
+      };
     },
     toggleAdd(target: { owner: string | null }) {
       const currentOwner = owner();

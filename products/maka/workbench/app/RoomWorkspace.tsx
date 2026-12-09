@@ -20,6 +20,7 @@
 import {
   batch,
   cleanup,
+  computed,
   createAnimatedValue,
   Easing,
   effect,
@@ -59,6 +60,7 @@ import {
   saveSessionReadingPosition,
   type RoomReadingPosition,
 } from './sessionScrollPosition';
+import { dedupePromptHistory } from './promptHistory';
 import { HostProvider, searchSessions, type Host, type Output } from './host';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
@@ -1181,6 +1183,17 @@ export function RoomTimeline(props: {
     if (outgoing === null || after() !== null) return null;
     return messages().some(postedSending) ? null : outgoing.message;
   };
+  const promptHistory = computed(() => {
+    const texts: string[] = [];
+    for (const message of messages()) {
+      if (!message.deletedAt && message.author.kind === 'human' && message.content.text.trim()) {
+        texts.push(message.content.text);
+      }
+    }
+    const outgoing = visibleSending();
+    if (outgoing?.content.text.trim()) texts.push(outgoing.content.text);
+    return dedupePromptHistory(texts);
+  });
 
   const rise = createAnimatedValue(motionEnabled() ? 6 : 0);
   const fade = createAnimatedValue(motionEnabled() ? 0.92 : 1);
@@ -2097,6 +2110,7 @@ export function RoomTimeline(props: {
         activeStageContext={props.activeStageContext}
         members={members}
         waitingMembers={waitingMembers}
+        promptHistory={promptHistory}
         streamError={error}
         retryStream={() => {
           error.set('');

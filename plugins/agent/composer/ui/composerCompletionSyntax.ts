@@ -61,7 +61,7 @@ function tokenAt(text: string, caret: number, start: number): CompletionToken | 
   const marker = text[start];
   if (
     start >= caret ||
-    (marker !== '/' && marker !== '@') ||
+    (marker !== '/' && marker !== '@' && marker !== '$') ||
     (start > 0 && !whitespace(text[start - 1]))
   )
     return null;
@@ -87,13 +87,16 @@ function tokenAt(text: string, caret: number, start: number): CompletionToken | 
     if (caret > end) return null;
     const prefixEnd = closed ? Math.min(caret, end - 1) : caret;
     query = quotedPrefix(text.slice(content, Math.max(content, prefixEnd)));
-  } else if (marker === '/') {
+  } else if (marker === '/' || marker === '$') {
     const name = /[\p{L}\p{N}\p{M}._:-]*/uy;
     name.lastIndex = end;
     name.exec(text);
     end = name.lastIndex;
-    if (caret > end || text[end] === '/') return null;
-    query = text.slice(start + 1, caret).replace(/^skill:/, '');
+    if (caret > end || (marker === '/' && text[end] === '/')) return null;
+    query =
+      marker === '/'
+        ? text.slice(start + 1, caret).replace(/^skill:/, '')
+        : text.slice(start + 1, caret);
   } else {
     while (end < caret && !whitespace(text[end]) && text[end] !== '"') end++;
     if (caret > end) return null;
@@ -104,7 +107,12 @@ function tokenAt(text: string, caret: number, start: number): CompletionToken | 
   }
   if (query === null) return null;
   return {
-    kind: marker === '@' ? 'file' : text.startsWith('/skill:', start) ? 'skill' : 'slash',
+    kind:
+      marker === '@'
+        ? 'file'
+        : marker === '$' || text.startsWith('/skill:', start)
+          ? 'skill'
+          : 'slash',
     start,
     end,
     query,

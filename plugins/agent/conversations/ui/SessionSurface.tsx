@@ -4920,6 +4920,7 @@ function projectComposerSession(
     continueRun: owner.continueRun,
     metrics: owner.metrics,
     contextUsage: owner.contextUsage,
+    promptHistory: owner.promptHistory,
     changeDraft: owner.changeDraft,
     submit: owner.submit,
     sendRendered: owner.sendRendered,
