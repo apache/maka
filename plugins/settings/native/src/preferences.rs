@@ -17,9 +17,10 @@
  * under the License.
  */
 
-use maka_agent_facts::configuration::policy::EnabledPolicy;
-use maka_agent_facts::configuration::policy::RuntimePolicyMutationResult;
-use maka_agent_facts::configuration::policy::{Personalization, ProfileAvatar};
+use maka_agent_facts::configuration::policy::{
+    EnabledPolicy, NonSensitivePreferences, Personalization, ProfileAvatar,
+    RuntimePolicyMutationResult, normalize_optional_string, normalize_optional_text,
+};
 use maka_agent_facts::execution::SandboxMode;
 use maka_agent_facts::language::{Language, LanguagePreference};
 use schemars::JsonSchema;
@@ -174,25 +175,26 @@ async fn read_preferences(
         .as_ref()
         .unwrap_or(configured_locale)
         .resolve(native_language);
+    let shared = NonSensitivePreferences::from_policy(&snapshot.policy);
     Ok(Preferences {
         default_prediction_prompt:
             maka_agent_facts::configuration::policy::default_prediction_prompt(language).into(),
-        predictions: snapshot.policy.predictions,
+        predictions: shared.predictions,
         language: snapshot.policy.language,
         resolved_language: language,
-        compaction_prompt: snapshot.policy.compaction_prompt.unwrap_or_else(|| {
+        compaction_prompt: shared.compaction_prompt.unwrap_or_else(|| {
             maka_agent_facts::context::default_compaction_prompt(language).into()
         }),
         default_compaction_prompt: maka_agent_facts::context::default_compaction_prompt(language)
             .into(),
         revision: snapshot.revision,
-        display_name: snapshot.policy.personalization.display_name,
-        avatar: snapshot.policy.personalization.avatar,
-        workspace_instructions: snapshot.policy.workspace_instructions.enabled,
-        memory: snapshot.policy.memory,
+        display_name: shared.personalization.display_name,
+        avatar: shared.personalization.avatar,
+        workspace_instructions: shared.workspace_instructions.enabled,
+        memory: shared.memory,
         default_sandbox_mode: snapshot.policy.chat_defaults.sandbox_mode,
         shell: snapshot.policy.shell,
-        decisions: snapshot.policy.decisions,
+        decisions: shared.decisions,
         prompt_templates: snapshot.policy.prompt_templates,
         image_generation: snapshot.policy.image_generation,
         image_generation_choices,
@@ -281,7 +283,8 @@ pub(crate) async fn update(
         return super::connections::encode(Updated::Rejected);
     };
     let result = match input.mutation {
-        Mutation::MessagePredictions { settings } => {
+        Mutation::MessagePredictions { mut settings } => {
+            settings.prompt = normalize_optional_text(settings.prompt);
             store
                 .set_message_predictions(input.expected_revision, settings)
                 .await
@@ -293,7 +296,7 @@ pub(crate) async fn update(
         }
         Mutation::CompactionPrompt { prompt } => {
             store
-                .set_compaction_prompt(input.expected_revision, prompt)
+                .set_compaction_prompt(input.expected_revision, normalize_optional_text(prompt))
                 .await
         }
         Mutation::Shell { value } => {
@@ -326,7 +329,7 @@ pub(crate) async fn update(
                 .set_personalization(
                     input.expected_revision,
                     Personalization {
-                        display_name,
+                        display_name: normalize_optional_string(display_name),
                         avatar,
                     },
                 )

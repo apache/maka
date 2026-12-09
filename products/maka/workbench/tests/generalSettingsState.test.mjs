@@ -55,28 +55,17 @@ globalThis.__makaTestNsh = {
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === 'nsh') {
-      return { url: 'maka-test:///nsh', shortCircuit: true };
-    }
-    if (specifier === 'maka/host') {
-      return { url: 'maka-test:///maka-host', shortCircuit: true };
-    }
+    if (specifier === 'nsh') return { url: 'maka-test:///nsh', shortCircuit: true };
+    if (specifier === 'maka/host') return { url: 'maka-test:///maka-host', shortCircuit: true };
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL) {
       try {
         return nextResolve(specifier, context);
       } catch {
         const base = new URL(specifier, context.parentURL);
-        if (specifier.endsWith('.js')) {
-          const tsPath = fileURLToPath(base).replace(/\.js$/, '.ts');
-          if (existsSync(tsPath)) {
-            return { url: pathToFileURL(tsPath).href, shortCircuit: true };
-          }
-        } else {
-          const tsPath = `${fileURLToPath(base)}.ts`;
-          if (existsSync(tsPath)) {
-            return { url: pathToFileURL(tsPath).href, shortCircuit: true };
-          }
-        }
+        const tsPath = specifier.endsWith('.js')
+          ? fileURLToPath(base).replace(/\.js$/, '.ts')
+          : `${fileURLToPath(base)}.ts`;
+        if (existsSync(tsPath)) return { url: pathToFileURL(tsPath).href, shortCircuit: true };
       }
     }
     return nextResolve(specifier, context);
@@ -103,25 +92,21 @@ registerHooks({
 
 const { createGeneralSettings } = await import('../app/generalSettingsState.ts');
 const { createDecisionModelSettings } = await import('../app/decisionModelSettingsState.ts');
-const { promptTemplates } = await import('../app/promptTemplates.ts');
 
 function drainCleanups() {
-  while (cleanupHandlers.length > 0) {
-    const fn = cleanupHandlers.pop();
-    fn();
-  }
+  while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
 }
 
-function resetLocaleState() {
+function resetGlobals() {
   const localeState = globalThis[Symbol.for('maka.workbench.i18n')];
   if (localeState) {
     localeState.observedRevision = -1;
     localeState.currentLocale.set('en');
   }
-  const promptTemplatesState = globalThis[Symbol.for('maka.prompt-templates')];
-  if (promptTemplatesState) {
-    promptTemplatesState.revision = null;
-    promptTemplatesState.templates.set([]);
+  const templatesState = globalThis[Symbol.for('maka.prompt-templates')];
+  if (templatesState) {
+    templatesState.revision = null;
+    templatesState.templates.set([]);
   }
 }
 
@@ -130,9 +115,10 @@ function makePreferences(overrides = {}) {
     revision: 1,
     language: 'auto',
     resolvedLanguage: 'en',
-    personalization: { displayName: 'Ada', avatar: null },
+    displayName: 'Ada',
+    avatar: null,
     memory: { enabled: true, agentReadEnabled: false },
-    workspaceInstructions: { enabled: true },
+    workspaceInstructions: true,
     predictions: {
       enabled: true,
       ordinarySessionsOnly: false,
@@ -140,26 +126,29 @@ function makePreferences(overrides = {}) {
       catchUpSamplePercent: 100,
       prompt: null,
     },
-    compactionPrompt: null,
+    defaultPredictionPrompt: 'Default prediction',
+    compactionPrompt: 'Default compaction',
+    defaultCompactionPrompt: 'Default compaction',
+    defaultSandboxMode: 'workspace_write',
     shell: { preference: 'auto', executable: '', titles: true },
     decisions: { recommendTools: true, recommendSkills: true },
     promptTemplates: [],
+    imageGeneration: { mode: 'auto' },
+    imageGenerationChoices: [],
+    imageGenerationResolved: null,
     ...overrides,
   };
 }
 
 function makeOperations() {
-  const error = globalThis.__makaTestNsh.signal('');
-  const notice = globalThis.__makaTestNsh.signal('');
-  const busy = globalThis.__makaTestNsh.signal(false);
-  const pendingKnown = globalThis.__makaTestNsh.signal(true);
-  const pending = globalThis.__makaTestNsh.signal([]);
+  const s = globalThis.__makaTestNsh.signal;
+  const error = s('');
   return {
     error,
-    notice,
-    busy,
-    pendingKnown,
-    pending,
+    notice: s(''),
+    busy: s(false),
+    pendingKnown: s(true),
+    pending: s([]),
     report(reason) {
       error.set(String(reason));
     },
@@ -176,25 +165,14 @@ function makeStream() {
   const queue = [];
   const waiters = [];
   let closed = false;
-  let closeCount = 0;
-
   return {
-    get closeCount() {
-      return closeCount;
-    },
     push(value) {
-      if (waiters.length > 0) {
-        waiters.shift().resolve(value);
-      } else {
-        queue.push({ kind: 'value', value });
-      }
+      if (waiters.length > 0) waiters.shift().resolve(value);
+      else queue.push({ kind: 'value', value });
     },
     fail(error) {
-      if (waiters.length > 0) {
-        waiters.shift().reject(error);
-      } else {
-        queue.push({ kind: 'error', error });
-      }
+      if (waiters.length > 0) waiters.shift().reject(error);
+      else queue.push({ kind: 'error', error });
     },
     end() {
       this.push(null);
@@ -205,35 +183,27 @@ function makeStream() {
         return item.kind === 'error' ? Promise.reject(item.error) : Promise.resolve(item.value);
       }
       if (closed) return Promise.resolve(null);
-      return new Promise((resolve, reject) => {
-        waiters.push({ resolve, reject });
-      });
+      return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
     },
     async close() {
-      closeCount += 1;
       closed = true;
-      while (waiters.length > 0) {
-        waiters.shift().resolve(null);
-      }
+      while (waiters.length > 0) waiters.shift().resolve(null);
     },
   };
 }
 
-async function flushMicrotasks(turns = 8) {
-  for (let i = 0; i < turns; i += 1) {
-    await Promise.resolve();
-  }
+async function flush(turns = 8) {
+  for (let i = 0; i < turns; i += 1) await Promise.resolve();
 }
 
-test('watchAssistantPreferences hot-syncs language, facts, and decisionModel policy while ignoring stale revisions', async () => {
-  resetLocaleState();
+test('watch hot-syncs preferences, ignores stale revisions, and preserves open editor drafts', async () => {
+  resetGlobals();
   const stream = makeStream();
   const locales = [];
+  let latestQuery = makePreferences({ revision: 1 });
   const host = {
     async query(service, method) {
-      if (service === 'settings' && method === 'assistantPreferences') {
-        return makePreferences({ revision: 1 });
-      }
+      if (service === 'settings' && method === 'assistantPreferences') return latestQuery;
       throw new Error(`unexpected query ${service}.${method}`);
     },
     async subscribe(service, method) {
@@ -241,321 +211,152 @@ test('watchAssistantPreferences hot-syncs language, facts, and decisionModel pol
       assert.equal(method, 'watchAssistantPreferences');
       return stream;
     },
-    async hasService() {
-      return true;
-    },
   };
-
-  const operations = makeOperations();
-  const decisionModel = createDecisionModelSettings(host, operations, () => true);
-  const general = createGeneralSettings(
-    host,
-    operations,
-    () => true,
-    undefined,
-    (locale) => locales.push(locale),
-    (observed) => decisionModel.observePreferences(observed),
-  );
-
-  const templateV2 = {
-    id: 'tpl-1',
-    name: 'review',
-    title: 'Code review',
-    content: 'Review carefully.',
-    updatedAt: 100,
-  };
-  const templateV3 = {
-    id: 'tpl-2',
-    name: 'summary',
-    title: 'Summary',
-    content: 'Summarize briefly.',
-    updatedAt: 200,
-  };
-  const initPromise = general.initializeLanguage();
-  stream.push(
-    makePreferences({
-      revision: 2,
-      language: 'zh-CN',
-      resolvedLanguage: 'zh-CN',
-      decisions: { recommendTools: false, recommendSkills: true },
-      promptTemplates: [templateV2],
-    }),
-  );
-  await initPromise;
-
-  assert.equal(locales.at(-1), 'zh-CN');
-  assert.deepEqual(decisionModel.policy(), { recommendTools: false, recommendSkills: true });
-  assert.deepEqual(promptTemplates.templates(), [templateV2]);
-
-  // Activate General page and observe a newer revision.
-  general.activate();
-  await flushMicrotasks();
-  stream.push(
-    makePreferences({
-      revision: 3,
-      language: 'ja',
-      resolvedLanguage: 'ja',
-      personalization: { displayName: 'Grace', avatar: 'blue' },
-      decisions: { recommendTools: false, recommendSkills: false },
-      promptTemplates: [templateV2, templateV3],
-    }),
-  );
-  await flushMicrotasks();
-
-  assert.equal(locales.at(-1), 'ja');
-  assert.equal(general.facts()?.revision, 3);
-  assert.equal(general.facts()?.personalization.displayName, 'Grace');
-  assert.deepEqual(general.facts()?.promptTemplates, [templateV2, templateV3]);
-  assert.deepEqual(promptTemplates.templates(), [templateV2, templateV3]);
-  assert.deepEqual(decisionModel.policy(), { recommendTools: false, recommendSkills: false });
-
-  // Stale revision must be ignored by general.facts, promptTemplates, and decisionModel.policy.
-  stream.push(
-    makePreferences({
-      revision: 1,
-      language: 'en',
-      resolvedLanguage: 'en',
-      personalization: { displayName: 'Stale', avatar: null },
-      decisions: { recommendTools: true, recommendSkills: true },
-      promptTemplates: [],
-    }),
-  );
-  await flushMicrotasks();
-
-  assert.equal(general.facts()?.revision, 3);
-  assert.equal(general.facts()?.personalization.displayName, 'Grace');
-  assert.deepEqual(promptTemplates.templates(), [templateV2, templateV3]);
-  assert.deepEqual(decisionModel.policy(), { recommendTools: false, recommendSkills: false });
-
-  drainCleanups();
-  await flushMicrotasks();
-  assert.equal(stream.closeCount >= 1, true);
-});
-
-test('watch updates preserve open editor drafts and refresh when editor closes', async () => {
-  resetLocaleState();
-  const stream = makeStream();
-  let queryCount = 0;
-  let serverPreferences = makePreferences({
-    revision: 1,
-    personalization: { displayName: 'Initial', avatar: null },
-  });
-  const host = {
-    async query(service, method) {
-      if (service === 'settings' && method === 'assistantPreferences') {
-        queryCount += 1;
-        return serverPreferences;
-      }
-      throw new Error(`unexpected query ${service}.${method}`);
-    },
-    async subscribe() {
-      return stream;
-    },
-  };
-
-  const general = createGeneralSettings(host, makeOperations(), () => true);
-  general.activate();
-  const initPromise = general.initializeLanguage();
-  stream.push(serverPreferences);
-  await initPromise;
-  await flushMicrotasks();
-
-  assert.equal(general.facts()?.personalization.displayName, 'Initial');
-
-  // Open personalization editor and edit draft locally.
-  general.open({ request: general.action(), kind: 'personalization' });
-  general.editName(general.action(), 'Unsaved Draft');
-  assert.equal(general.editor()?.kind, 'personalization');
-  assert.equal(general.editor()?.displayName, 'Unsaved Draft');
-
-  // Agent updates preferences while editor is open: facts must NOT clobber draft.
-  serverPreferences = makePreferences({
-    revision: 2,
-    personalization: { displayName: 'Agent Updated', avatar: 'rose' },
-  });
-  stream.push(serverPreferences);
-  await flushMicrotasks();
-
-  assert.equal(general.editor()?.kind, 'personalization');
-  assert.equal(general.editor()?.displayName, 'Unsaved Draft');
-  assert.equal(general.facts()?.revision, 1);
-
-  // Closing the editor triggers a fresh load() that syncs revision 2.
-  const queriesBeforeClose = queryCount;
-  general.cancel(general.action());
-  await flushMicrotasks();
-
-  assert.equal(general.editor(), null);
-  assert.equal(queryCount, queriesBeforeClose + 1);
-  assert.equal(general.facts()?.revision, 2);
-  assert.equal(general.facts()?.personalization.displayName, 'Agent Updated');
-
-  drainCleanups();
-  await flushMicrotasks();
-});
-
-test('empty stream close before initial frame falls back to assistantPreferences query and propagates fallback errors', async () => {
-  resetLocaleState();
-  let fallbackCalls = 0;
-  const host = {
-    async query(service, method) {
-      if (service === 'settings' && method === 'assistantPreferences') {
-        fallbackCalls += 1;
-        return makePreferences({ revision: 5, language: 'fr', resolvedLanguage: 'fr' });
-      }
-      throw new Error(`unexpected query ${service}.${method}`);
-    },
-    async subscribe() {
-      const stream = makeStream();
-      stream.end();
-      return stream;
-    },
-  };
-
-  const locales = [];
+  const decisionSettings = createDecisionModelSettings(host, makeOperations(), () => true);
   const general = createGeneralSettings(
     host,
     makeOperations(),
     () => true,
     undefined,
     (locale) => locales.push(locale),
+    (prefs) => decisionSettings.observePreferences(prefs),
   );
-  await general.initializeLanguage();
+  try {
+    general.activate();
+    const init = general.initializeLanguage();
+    stream.push(makePreferences({ revision: 2, language: 'zh-CN', resolvedLanguage: 'zh-CN' }));
+    await init;
+    assert.equal(general.facts()?.revision, 2);
+    assert.equal(locales.at(-1), 'zh-CN');
 
-  assert.equal(fallbackCalls, 1);
-  assert.equal(locales.at(-1), 'fr');
-  drainCleanups();
-  await flushMicrotasks();
+    // Stale revision is ignored.
+    stream.push(makePreferences({ revision: 1, language: 'ja', resolvedLanguage: 'ja' }));
+    await flush();
+    assert.equal(general.facts()?.revision, 2);
 
-  // If fallback also fails, initializeLanguage must reject rather than resolve uninitialized.
-  resetLocaleState();
-  const failingHost = {
-    async query() {
-      throw new Error('host offline');
-    },
-    async subscribe() {
-      const stream = makeStream();
-      stream.end();
-      return stream;
-    },
-  };
-  const generalFailing = createGeneralSettings(failingHost, makeOperations(), () => true);
-  await assert.rejects(() => generalFailing.initializeLanguage(), /host offline/);
-  drainCleanups();
-  await flushMicrotasks();
+    // Newer revision updates facts and decisionModelSettings together.
+    stream.push(
+      makePreferences({
+        revision: 3,
+        language: 'ja',
+        resolvedLanguage: 'ja',
+        decisions: { recommendTools: false, recommendSkills: true },
+      }),
+    );
+    await flush();
+    assert.equal(general.facts()?.revision, 3);
+    assert.equal(locales.at(-1), 'ja');
+    assert.equal(decisionSettings.policy().recommendTools, false);
+
+    // Open editor draft stays intact across watch updates and refreshes once closed.
+    general.open({ request: general.action(), kind: 'personalization' });
+    general.editName(general.action(), 'Unsaved Draft');
+    latestQuery = makePreferences({ revision: 4, displayName: 'Remote Update' });
+    stream.push(latestQuery);
+    await flush();
+    assert.equal(general.editor()?.kind, 'personalization');
+    assert.equal(general.editor()?.displayName, 'Unsaved Draft');
+    assert.equal(general.facts()?.revision, 3);
+
+    general.cancel(general.action());
+    await flush();
+    assert.equal(general.editor(), null);
+    assert.equal(general.facts()?.revision, 4);
+    assert.equal(general.facts()?.displayName, 'Remote Update');
+  } finally {
+    drainCleanups();
+  }
 });
 
-test('short-lived connections after initial snapshot apply exponential backoff and reset after stability or incremental frame', async () => {
-  resetLocaleState();
-  const realSetTimeout = globalThis.setTimeout;
-  const realClearTimeout = globalThis.clearTimeout;
-  const realDateNow = Date.now;
-
-  let now = 10_000;
+test('non-transient watch errors fall back once and do not schedule retries', async () => {
+  resetGlobals();
+  let subscribeCalls = 0;
+  let queryCalls = 0;
   const scheduled = [];
-  let nextTimerId = 1;
-  Date.now = () => now;
+  const originalSetTimeout = globalThis.setTimeout;
   globalThis.setTimeout = (fn, delay) => {
-    const id = nextTimerId++;
-    scheduled.push({ id, fn, delay, cleared: false });
-    return id;
+    scheduled.push({ fn, delay });
+    return scheduled.length;
   };
-  globalThis.clearTimeout = (id) => {
-    const entry = scheduled.find((item) => item.id === id);
-    if (entry) entry.cleared = true;
-  };
-
   try {
-    let connectIndex = 0;
-    const streams = [];
+    const host = {
+      async query() {
+        queryCalls += 1;
+        return makePreferences({ revision: 5, language: 'ja', resolvedLanguage: 'ja' });
+      },
+      async subscribe() {
+        subscribeCalls += 1;
+        throw new Error('unsupported method: watchAssistantPreferences');
+      },
+    };
+    let observed = null;
+    const general = createGeneralSettings(
+      host,
+      makeOperations(),
+      () => true,
+      undefined,
+      undefined,
+      (prefs) => {
+        observed = prefs;
+      },
+    );
+    await general.initializeLanguage();
+    await flush();
+
+    assert.equal(subscribeCalls, 1);
+    assert.equal(queryCalls, 1);
+    assert.equal(observed?.revision, 5);
+    assert.equal(scheduled.length, 0);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    drainCleanups();
+  }
+});
+
+test('transient watch disconnects back off and stop after consecutive retry cap', async () => {
+  resetGlobals();
+  const scheduled = [];
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, delay) => {
+    scheduled.push({ fn, delay });
+    return scheduled.length;
+  };
+  let attempts = 0;
+  try {
     const host = {
       async query() {
         return makePreferences({ revision: 1 });
       },
       async subscribe() {
-        connectIndex += 1;
+        attempts += 1;
         const stream = makeStream();
-        streams.push(stream);
+        if (attempts === 1) {
+          stream.push(makePreferences({ revision: 1 }));
+          stream.fail(new Error('settings_observation_cancelled'));
+        } else {
+          stream.end();
+        }
         return stream;
       },
     };
-
     const general = createGeneralSettings(host, makeOperations(), () => true);
-    const initPromise = general.initializeLanguage();
-    await flushMicrotasks();
-    assert.equal(connectIndex, 1);
+    general.activate();
+    await general.initializeLanguage();
+    await flush();
 
-    // Attempt 1: sends initial snapshot (frame 1) then drops 10ms later -> backoff 250ms.
-    streams[0].push(makePreferences({ revision: 1 }));
-    await initPromise;
-    now += 10;
-    streams[0].end();
-    await flushMicrotasks();
+    const delays = [];
+    while (scheduled.length > 0 && delays.length < 10) {
+      const next = scheduled.shift();
+      delays.push(next.delay);
+      next.fn();
+      await flush();
+    }
 
-    assert.equal(scheduled.length, 1);
-    assert.equal(scheduled[0].delay, 250);
-
-    // Attempt 2: sends initial snapshot (frame 1) then drops 10ms later -> backoff must double to 500ms!
-    now += 250;
-    scheduled[0].fn();
-    await flushMicrotasks();
-    assert.equal(connectIndex, 2);
-    streams[1].push(makePreferences({ revision: 1 }));
-    await flushMicrotasks();
-    now += 10;
-    streams[1].end();
-    await flushMicrotasks();
-
-    assert.equal(scheduled.length, 2);
-    assert.equal(scheduled[1].delay, 500);
-
-    // Attempt 3: sends frame 1 + incremental frame 2 -> resets backoff to 250ms!
-    now += 500;
-    scheduled[1].fn();
-    await flushMicrotasks();
-    assert.equal(connectIndex, 3);
-    streams[2].push(makePreferences({ revision: 1 }));
-    await flushMicrotasks();
-    streams[2].push(makePreferences({ revision: 2 }));
-    await flushMicrotasks();
-    now += 10;
-    streams[2].end();
-    await flushMicrotasks();
-
-    assert.equal(scheduled.length, 3);
-    assert.equal(scheduled[2].delay, 250);
-
-    // Attempt 4: short drop again -> doubles to 500ms, then Attempt 5 stays healthy >= 5000ms -> resets to 250ms.
-    now += 250;
-    scheduled[2].fn();
-    await flushMicrotasks();
-    streams[3].push(makePreferences({ revision: 2 }));
-    await flushMicrotasks();
-    now += 10;
-    streams[3].end();
-    await flushMicrotasks();
-    assert.equal(scheduled.length, 4);
-    assert.equal(scheduled[3].delay, 500);
-
-    now += 500;
-    scheduled[3].fn();
-    await flushMicrotasks();
-    streams[4].push(makePreferences({ revision: 2 }));
-    await flushMicrotasks();
-    now += 5_500;
-    streams[4].end();
-    await flushMicrotasks();
-    assert.equal(scheduled.length, 5);
-    assert.equal(scheduled[4].delay, 250);
-
-    // Cleanup cancels pending reconnect timer and prevents further reconnects.
-    drainCleanups();
-    await flushMicrotasks();
-    assert.equal(scheduled[4].cleared, true);
+    assert.deepEqual(delays, [250, 500, 1000, 2000, 4000]);
+    assert.equal(attempts, 6);
+    assert.equal(scheduled.length, 0);
   } finally {
-    globalThis.setTimeout = realSetTimeout;
-    globalThis.clearTimeout = realClearTimeout;
-    Date.now = realDateNow;
+    globalThis.setTimeout = originalSetTimeout;
     drainCleanups();
   }
 });

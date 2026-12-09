@@ -20,7 +20,7 @@
 import { batch, cleanup, signal } from 'nsh';
 import type { Host } from './host';
 import { applyLanguagePreference, currentLocale, tr } from './locale';
-import { errorText, message, UiError } from './text';
+import { errorText, isObservationCancelled, message, UiError } from './text';
 import { SUPPORTED_LOCALES } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
   AgentGlobalInstructionsView,
@@ -115,6 +115,7 @@ export const assistantLanguages = (): { value: LanguagePreference; label: string
 const WATCH_INITIAL_DELAY_MS = 250;
 const WATCH_MAX_DELAY_MS = 10_000;
 const WATCH_STABLE_MS = 5_000;
+const WATCH_MAX_RECONNECTS = 5;
 
 export function createGeneralSettings(
   host: Host,
@@ -138,6 +139,7 @@ export function createGeneralSettings(
     | undefined;
   let watchTimer: ReturnType<typeof setTimeout> | undefined;
   let watchDelay = WATCH_INITIAL_DELAY_MS;
+  let watchReconnects = 0;
   const visible = () => alive && enabled && active();
   const action = (): GeneralAction => {
     const form = editor();
@@ -547,28 +549,34 @@ export function createGeneralSettings(
       const connect = async () => {
         let openedAt: number | null = null;
         let receivedFrames = 0;
+        let shouldRetry = false;
         try {
-          const opened = await host.subscribe('settings', 'watchAssistantPreferences', {});
-          if (!alive) return void (await opened.close().catch(() => {}));
-          openedAt = Date.now();
-          watchStream = opened;
-          for (;;) {
-            const next = await opened.next();
-            if (!alive) break;
-            if (!next) {
-              if (!initialSettled) {
-                throw new Error('Assistant preferences stream ended before initial snapshot');
+          try {
+            const opened = await host.subscribe('settings', 'watchAssistantPreferences', {});
+            if (!alive) return void (await opened.close().catch(() => {}));
+            openedAt = Date.now();
+            watchStream = opened;
+            for (;;) {
+              const next = await opened.next();
+              if (!alive) break;
+              if (!next) {
+                shouldRetry = true;
+                break;
               }
-              break;
+              receivedFrames += 1;
+              if (receivedFrames > 1 || Date.now() - openedAt >= WATCH_STABLE_MS) {
+                watchDelay = WATCH_INITIAL_DELAY_MS;
+                watchReconnects = 0;
+              }
+              applyObservedPreferences(next);
+              settleInitial();
             }
-            receivedFrames += 1;
-            if (receivedFrames > 1 || Date.now() - openedAt >= WATCH_STABLE_MS) {
-              watchDelay = WATCH_INITIAL_DELAY_MS;
+          } catch (reason) {
+            shouldRetry = isObservationCancelled(reason);
+            if (initialSettled && alive && !shouldRetry) {
+              console.warn('Could not observe assistant preferences:', reason);
             }
-            applyObservedPreferences(next);
-            settleInitial();
           }
-        } catch (reason) {
           if (!initialSettled && alive) {
             try {
               const fallback = await host.query('settings', 'assistantPreferences', {});
@@ -576,10 +584,9 @@ export function createGeneralSettings(
               settleInitial();
             } catch (fallbackError) {
               initialSettled = true;
+              shouldRetry = false;
               rejectInitial(fallbackError);
             }
-          } else if (alive) {
-            console.warn('Could not observe assistant preferences:', reason);
           }
         } finally {
           const opened = watchStream;
@@ -590,11 +597,13 @@ export function createGeneralSettings(
             (receivedFrames > 1 || Date.now() - openedAt >= WATCH_STABLE_MS)
           ) {
             watchDelay = WATCH_INITIAL_DELAY_MS;
+            watchReconnects = 0;
           }
           if (!initialSettled) {
             settleInitial();
           }
-          if (alive) {
+          if (alive && shouldRetry && watchReconnects < WATCH_MAX_RECONNECTS) {
+            watchReconnects += 1;
             const delay = watchDelay;
             watchDelay = Math.min(watchDelay * 2, WATCH_MAX_DELAY_MS);
             watchTimer = setTimeout(() => {
