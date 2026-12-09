@@ -139,8 +139,11 @@ export function RoomView(props: {
     platform.idiom !== 'terminal' &&
     sidePaneRoom(navigationDocked(), previewDocked()) > 0;
 
+  // Hidden, Rooms only drops its floating navigation: the sidebar it shares with Conversations
+  // is not its to collapse.
   effect(() => {
-    if (navigationFits() || !input.active() || !input.visible()) closeNavigation();
+    if (!input.active() || !input.visible()) floatingNavigation.set(false);
+    else if (navigationFits()) closeNavigation();
   });
 
   const openAgentFromRoom = (id: string) => {
@@ -323,10 +326,13 @@ export function RoomView(props: {
           </View>
         </WindowDialog>
       </If>
-      <Each of={resources.imageViewer() ? [resources.imageViewer()!] : []} key={(viewer) => viewer}>
+      <Each
+        of={input.visible() && resources.imageViewer() ? [resources.imageViewer()!] : []}
+        key={(viewer) => viewer}
+      >
         {(viewer) => <ImageViewer images={[viewer().image]} close={viewer().close} />}
       </Each>
-      <Each of={resources.overlays()} key={(entry) => entry.id}>
+      <Each of={input.visible() ? resources.overlays() : []} key={(entry) => entry.id}>
         {(entry) => {
           const current = entry();
           return current.render(() => {

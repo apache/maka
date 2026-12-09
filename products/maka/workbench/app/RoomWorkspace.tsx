@@ -331,6 +331,8 @@ export function createRoomWorkspace(options: {
   let composer: RoomComposerHandle | null = null;
   let alive = true;
   let navigation = 0;
+  // Kept mounted while hidden; its dialogs are windows of their own that display: none does not hide.
+  const shown = () => options.active() && options.visible();
 
   const recordRoomMembers = (roomId: string, items: readonly AgentRoomMember[]) => {
     if (!alive) return;
@@ -854,7 +856,7 @@ export function createRoomWorkspace(options: {
             <RoomTimeline
               sessionId={id()}
               host={host}
-              visible={() => options.active() && options.visible()}
+              visible={shown}
               foreground={options.foreground}
               title={title}
               browser={options.browser}
@@ -879,7 +881,7 @@ export function createRoomWorkspace(options: {
         </Each>
       </View>
 
-      <If when={creating() && !choosingWorkspace()}>
+      <If when={shown() && creating() && !choosingWorkspace()}>
         <ModalDialog
           size="form"
           onOpen={() => createInput?.focus()}
@@ -962,7 +964,7 @@ export function createRoomWorkspace(options: {
         </ModalDialog>
       </If>
 
-      <If when={creating() && choosingWorkspace()}>
+      <If when={shown() && creating() && choosingWorkspace()}>
         <WorkspacePicker
           instance={1}
           current={() => creating() && choosingWorkspace()}
@@ -981,7 +983,7 @@ export function createRoomWorkspace(options: {
         />
       </If>
 
-      <If when={renaming()}>
+      <If when={shown() && renaming()}>
         <ModalDialog
           size="form"
           onOpen={() => renameInput?.focus()}
@@ -1029,7 +1031,7 @@ export function createRoomWorkspace(options: {
         </ModalDialog>
       </If>
 
-      <If when={removing()}>
+      <If when={shown() && removing()}>
         <ModalDialog
           size="alert"
           role="alertdialog"
@@ -1066,8 +1068,13 @@ export function createRoomWorkspace(options: {
     </HostProvider>
   );
 
-  const initial = untracked(selected);
-  if (initial) void resolveNames([initial]).catch((reason) => error.set(reasonText(reason)));
+  effect(() => {
+    const id = selected();
+    if (id && !untracked(known).has(id))
+      void untracked(() => resolveNames([id])).catch((reason) => {
+        if (alive) error.set(reasonText(reason));
+      });
+  });
 
   return {
     title,
@@ -2347,7 +2354,7 @@ export function RoomTimeline(props: {
         }}
       />
 
-      <If when={membersOpen()}>
+      <If when={props.visible() && membersOpen()}>
         <RoomMembersModal
           sessionId={props.sessionId}
           workspacePath={props.workspacePath?.()}
@@ -2364,7 +2371,7 @@ export function RoomTimeline(props: {
         />
       </If>
 
-      <If when={editingTopic()}>
+      <If when={props.visible() && editingTopic()}>
         <ModalDialog size="form" onCancel={() => editingTopic.set(false)}>
           <DialogHeader title={tr('Edit room topic')} />
           <Input
@@ -2396,7 +2403,7 @@ export function RoomTimeline(props: {
         </ModalDialog>
       </If>
 
-      <If when={viewer()}>
+      <If when={props.visible() && viewer()}>
         <ImageViewer
           images={[{ ...viewer()!, title: tr('Message attachments') }]}
           close={() => {
