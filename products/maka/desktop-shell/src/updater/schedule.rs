@@ -96,6 +96,20 @@ pub(crate) struct ActiveWindow {
     pub window_end: DateTime,
 }
 
+impl ActiveWindow {
+    pub(crate) fn matches_scheduled_time(&self, scheduled_time: &str) -> bool {
+        let Ok((hour, minute)) = parse_hh_mm(scheduled_time) else {
+            return false;
+        };
+        let Ok(start_time) = Time::new(hour as i8, minute as i8, 0, 0) else {
+            return false;
+        };
+        let anchor_date = self.window_start.date();
+        self.window_date == anchor_date.to_string()
+            && self.window_start == anchor_date.to_datetime(start_time)
+    }
+}
+
 /// Returns the active 30-minute maintenance window containing `now`, if any.
 ///
 /// Correctly handles cross-midnight windows such as `23:45` -> `00:15`
@@ -203,17 +217,7 @@ impl SchedulerTracker {
         }
 
         if let Some(active_countdown_window) = countdown_active_for {
-            // Keep an already-running countdown alive if settings still match
-            // its window (or within completion grace at the tail of the window).
-            let matches_current_schedule = active_window(
-                LocalWallTime {
-                    datetime: active_countdown_window.window_start,
-                    unix_ms: now.unix_ms,
-                },
-                &prefs.scheduled_restart_time,
-            )
-            .is_some_and(|w| w.window_date == active_countdown_window.window_date);
-            if matches_current_schedule
+            if active_countdown_window.matches_scheduled_time(&prefs.scheduled_restart_time)
                 && status == Status::Ready
                 && within_countdown_completion_grace(now, active_countdown_window)
             {

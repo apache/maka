@@ -180,6 +180,10 @@ impl PreferencesStore {
         Self { path, state }
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn preferences(&self) -> UpdaterPreferences {
         self.state.preferences()
     }
@@ -188,10 +192,10 @@ impl PreferencesStore {
         self.state.is_blocked_for(version, window_date)
     }
 
-    pub(crate) fn apply_patch(
-        &mut self,
+    pub(crate) fn plan_patch(
+        &self,
         patch: UpdaterPreferencesPatch,
-    ) -> Result<UpdaterPreferences, String> {
+    ) -> Result<PersistedUpdaterState, String> {
         let mut next = self.state.clone();
         if let Some(value) = patch.auto_check_and_download {
             next.auto_check_and_download = value;
@@ -203,86 +207,88 @@ impl PreferencesStore {
             parse_hh_mm(&time)?;
             next.scheduled_restart_time = time;
         }
-        self.persist(&next)?;
-        self.state = next;
-        Ok(self.state.preferences())
+        Ok(next)
     }
 
-    pub(crate) fn record_attempt(
-        &mut self,
-        version: &str,
-        window_date: &str,
-    ) -> Result<(), String> {
+    pub(crate) fn plan_attempt(&self, version: &str, window_date: &str) -> PersistedUpdaterState {
         let mut next = self.state.clone();
         next.last_auto_restart_attempt = Some(VersionDateRecord {
             version: version.to_owned(),
             date: window_date.to_owned(),
         });
-        self.persist(&next)?;
-        self.state = next;
-        Ok(())
+        next
     }
 
-    pub(crate) fn clear_attempt_if_matches(
-        &mut self,
+    pub(crate) fn plan_clear_attempt_if_matches(
+        &self,
         version: &str,
         window_date: &str,
-    ) -> Result<(), String> {
+    ) -> Option<PersistedUpdaterState> {
         let should_clear = self
             .state
             .last_auto_restart_attempt
             .as_ref()
             .is_some_and(|entry| entry.version == version && entry.date == window_date);
         if !should_clear {
-            return Ok(());
+            return None;
         }
         let mut next = self.state.clone();
         next.last_auto_restart_attempt = None;
-        self.persist(&next)?;
-        self.state = next;
-        Ok(())
+        Some(next)
     }
 
-    pub(crate) fn record_skip(&mut self, version: &str, window_date: &str) -> Result<(), String> {
+    pub(crate) fn plan_skip(&self, version: &str, window_date: &str) -> PersistedUpdaterState {
         let mut next = self.state.clone();
         next.skipped_auto_restart = Some(VersionDateRecord {
             version: version.to_owned(),
             date: window_date.to_owned(),
         });
-        self.persist(&next)?;
-        self.state = next;
-        Ok(())
+        next
     }
 
-    fn persist(&self, state: &PersistedUpdaterState) -> Result<(), String> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| "Updater preferences path has no parent directory.".to_owned())?;
-        std::fs::create_dir_all(parent).map_err(|error| {
-            format!(
-                "Failed to create updater preferences directory {}: {error}",
-                parent.display()
-            )
-        })?;
-        let bytes = serde_json::to_vec_pretty(state)
-            .map_err(|error| format!("Failed to serialize updater preferences: {error}"))?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
-            format!(
-                "Failed to create temporary updater preferences file in {}: {error}",
-                parent.display()
-            )
-        })?;
-        temp.write_all(&bytes)
-            .and_then(|()| temp.as_file().sync_all())
-            .map_err(|error| format!("Failed to write updater preferences: {error}"))?;
-        temp.persist(&self.path).map_err(|error| {
-            format!(
-                "Failed to persist updater preferences {}: {}",
-                self.path.display(),
-                error.error
-            )
-        })?;
-        Ok(())
+    pub(crate) fn commit(&mut self, state: PersistedUpdaterState) {
+        self.state = state;
     }
+
+    #[cfg(test)]
+    pub(crate) fn apply_patch(
+        &mut self,
+        patch: UpdaterPreferencesPatch,
+    ) -> Result<UpdaterPreferences, String> {
+        let next = self.plan_patch(patch)?;
+        persist_state(&self.path, &next)?;
+        self.commit(next);
+        Ok(self.state.preferences())
+    }
+}
+
+pub(crate) fn persist_state(path: &Path, state: &PersistedUpdaterState) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Updater preferences path has no parent directory.".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| {
+        format!(
+            "Failed to create updater preferences directory {}: {error}",
+            parent.display()
+        )
+    })?;
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|error| format!("Failed to serialize updater preferences: {error}"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+        format!(
+            "Failed to create temporary updater preferences file in {}: {error}",
+            parent.display()
+        )
+    })?;
+    temp.write_all(&bytes)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|error| format!("Failed to write updater preferences: {error}"))?;
+    temp.persist(path).map_err(|error| {
+        format!(
+            "Failed to persist updater preferences {}: {}",
+            path.display(),
+            error.error
+        )
+    })?;
+    Ok(())
 }

@@ -597,9 +597,6 @@ pub enum RootLeaseAttempt {
     Busy,
 }
 
-/// Gracefully interrupts and stops the running local Maka Host, then acquires
-/// and returns the State Root's `RootOwner` writer lease so durable execution
-/// has finished draining and no new Host can start while files are swapped.
 /// Non-destructive check for whether the local Maka Host has no active
 /// runs, workers, goals, or in-flight invocations. Open idle desktop windows
 /// and their passive read-only UI subscriptions do not count as busy.
@@ -637,6 +634,9 @@ pub async fn try_stop_host_if_idle(
     }
 }
 
+/// Gracefully interrupts and stops the running local Maka Host, then acquires
+/// and returns the State Root's `RootOwner` writer lease so durable execution
+/// has finished draining and no new Host can start while files are swapped.
 pub async fn stop_host(root: &Path, endpoint: &Path, epoch: Uuid) -> Result<RootLease, Error> {
     if let Err(error) = HostClient::retire_with_options(endpoint, epoch, true, true).await
         && HostClient::status(endpoint, Some(epoch))

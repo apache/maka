@@ -235,23 +235,29 @@ impl Shell {
                         return;
                     }
                 };
-                match prefs_controller.set_preferences(patch) {
-                    Ok(snapshot) => {
-                        call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null))
+                let controller = Arc::clone(&prefs_controller);
+                prefs_controller.runtime().spawn(async move {
+                    match controller.set_preferences(patch).await {
+                        Ok(snapshot) => {
+                            call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null))
+                        }
+                        Err(error) => call.reject(error),
                     }
-                    Err(error) => call.reject(error),
-                }
+                });
             });
             let cancel_controller = Arc::clone(&updater);
-            config.host.handle(
-                "updater.cancelScheduledRestart",
-                move |call| match cancel_controller.cancel_scheduled_restart() {
-                    Ok(snapshot) => {
-                        call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null))
-                    }
-                    Err(error) => call.reject(error),
-                },
-            );
+            config
+                .host
+                .handle("updater.cancelScheduledRestart", move |call| {
+                    let controller = Arc::clone(&cancel_controller);
+                    cancel_controller.runtime().spawn(async move {
+                        match controller.cancel_scheduled_restart().await {
+                            Ok(snapshot) => call
+                                .resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null)),
+                            Err(error) => call.reject(error),
+                        }
+                    });
+                });
         }
         let host_runtime = config.runtime.clone().or_else(|| {
             self.updater

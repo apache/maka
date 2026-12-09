@@ -25,7 +25,7 @@ pub(crate) mod schedule;
 mod tests;
 
 use self::{
-    prefs::{PreferencesStore, UpdaterPreferences, UpdaterPreferencesPatch},
+    prefs::{PersistedUpdaterState, PreferencesStore, UpdaterPreferences, UpdaterPreferencesPatch},
     schedule::{
         ActiveWindow, COUNTDOWN_DURATION, ScheduleAction, SchedulerTracker, SystemWallClock,
         WallClock, active_window, within_countdown_completion_grace,
@@ -294,6 +294,7 @@ pub(crate) struct Controller {
     countdown_cancel: watch::Sender<u64>,
     prefs_notify: Arc<Notify>,
     scheduler_notify: Arc<Notify>,
+    persist_lock: tokio::sync::Mutex<()>,
     downloads: Mutex<DownloadSlot>,
     state: Mutex<State>,
 }
@@ -374,6 +375,7 @@ impl Controller {
             countdown_cancel,
             prefs_notify: Arc::new(Notify::new()),
             scheduler_notify: Arc::new(Notify::new()),
+            persist_lock: tokio::sync::Mutex::new(()),
             downloads: Mutex::new(DownloadSlot {
                 closing: false,
                 active: None,
@@ -518,15 +520,31 @@ impl Controller {
         snapshot
     }
 
-    pub(crate) fn set_preferences(
+    async fn persist_preferences_file(
+        path: PathBuf,
+        next: PersistedUpdaterState,
+    ) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || prefs::persist_state(&path, &next))
+            .await
+            .map_err(|error| format!("Updater preferences persistence task failed: {error}"))?
+    }
+
+    pub(crate) async fn set_preferences(
         &self,
         patch: UpdaterPreferencesPatch,
     ) -> Result<Snapshot, String> {
-        let now = self.hooks.clock.local_now();
+        let persist_guard = self.persist_lock.lock().await;
+        let (path, next_state) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next_state = guard.prefs_store.plan_patch(patch)?;
+            (guard.prefs_store.path().to_path_buf(), next_state)
+        };
+        Self::persist_preferences_file(path, next_state.clone()).await?;
         let mono_now = self.hooks.clock.monotonic_now();
         let (snapshot, cancel_countdown) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let next_prefs = guard.prefs_store.apply_patch(patch)?;
+            guard.prefs_store.commit(next_state);
+            let next_prefs = guard.prefs_store.preferences();
             guard.snapshot.preferences = next_prefs.clone();
             let mut cancel_countdown = false;
             if let Some(active) = &guard.active_countdown {
@@ -534,14 +552,9 @@ impl Controller {
                     && guard.snapshot.can_install
                     && next_prefs.auto_check_and_download
                     && next_prefs.scheduled_restart_enabled;
-                let still_matches_window = active_window(
-                    schedule::LocalWallTime {
-                        datetime: active.window.window_start,
-                        unix_ms: now.unix_ms,
-                    },
-                    &next_prefs.scheduled_restart_time,
-                )
-                .is_some_and(|w| w.window_date == active.window.window_date);
+                let still_matches_window = active
+                    .window
+                    .matches_scheduled_time(&next_prefs.scheduled_restart_time);
                 if !still_eligible || !still_matches_window {
                     guard.active_countdown = None;
                     cancel_countdown = true;
@@ -552,6 +565,7 @@ impl Controller {
             }
             (guard.snapshot_at(mono_now), cancel_countdown)
         };
+        drop(persist_guard);
         if cancel_countdown {
             self.countdown_cancel
                 .send_modify(|generation| *generation += 1);
@@ -562,28 +576,41 @@ impl Controller {
         Ok(snapshot)
     }
 
-    pub(crate) fn cancel_scheduled_restart(&self) -> Result<Snapshot, String> {
+    pub(crate) async fn cancel_scheduled_restart(&self) -> Result<Snapshot, String> {
+        let persist_guard = self.persist_lock.lock().await;
         let now = self.hooks.clock.local_now();
-        let mono_now = self.hooks.clock.monotonic_now();
-        let (snapshot, cancelled) = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let target = if let Some(active) = guard.active_countdown.take() {
-                Some((active.version, active.window.window_date, true))
+        let (path, next_state) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.snapshot.status == Status::Installing {
+                return Err("Scheduled update installation is already in progress.".into());
+            }
+            let target = if let Some(active) = &guard.active_countdown {
+                Some((active.version.clone(), active.window.window_date.clone()))
             } else if guard.snapshot.status == Status::Ready {
                 guard.snapshot.available.as_ref().and_then(|available| {
                     active_window(now, &guard.snapshot.preferences.scheduled_restart_time)
-                        .map(|window| (available.version.clone(), window.window_date, false))
+                        .map(|window| (available.version.clone(), window.window_date))
                 })
             } else {
                 None
             };
-            let mut cancelled = false;
-            if let Some((version, window_date, had_countdown)) = target {
-                guard.prefs_store.record_skip(&version, &window_date)?;
-                cancelled = had_countdown;
-            }
+            let Some((version, window_date)) = target else {
+                return Ok(guard.snapshot_at(self.hooks.clock.monotonic_now()));
+            };
+            (
+                guard.prefs_store.path().to_path_buf(),
+                guard.prefs_store.plan_skip(&version, &window_date),
+            )
+        };
+        Self::persist_preferences_file(path, next_state.clone()).await?;
+        let mono_now = self.hooks.clock.monotonic_now();
+        let (snapshot, cancelled) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.prefs_store.commit(next_state);
+            let cancelled = guard.active_countdown.take().is_some();
             (guard.snapshot_at(mono_now), cancelled)
         };
+        drop(persist_guard);
         if cancelled {
             self.countdown_cancel
                 .send_modify(|generation| *generation += 1);
@@ -707,6 +734,8 @@ impl Controller {
                 || !guard.snapshot.can_install
                 || !guard.snapshot.preferences.auto_check_and_download
                 || !guard.snapshot.preferences.scheduled_restart_enabled
+                || active_window(now, &guard.snapshot.preferences.scheduled_restart_time).as_ref()
+                    != Some(&window)
                 || guard
                     .snapshot
                     .available
@@ -760,6 +789,9 @@ impl Controller {
                     && guard.snapshot.can_install
                     && guard.snapshot.preferences.auto_check_and_download
                     && guard.snapshot.preferences.scheduled_restart_enabled
+                    && active
+                        .window
+                        .matches_scheduled_time(&guard.snapshot.preferences.scheduled_restart_time)
                     && guard
                         .snapshot
                         .available
@@ -788,8 +820,6 @@ impl Controller {
         };
         let (version, window) = candidate;
 
-        // Re-verify Host idle state right before committing the scheduled restart
-        // in case a task started during the final seconds of the countdown.
         let (endpoint, epoch) = self.active_host.borrow().clone();
         let still_idle = (self.hooks.is_host_idle)(endpoint, epoch)
             .await
@@ -812,49 +842,149 @@ impl Controller {
             self.emit(&snapshot);
             return;
         }
-
-        // Persist the (version, window_date) attempt record atomically BEFORE
-        // executing the restart so a crash or relaunch into the old build can
-        // never enter a restart loop.
-        let persisted = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .active_countdown
-                .as_ref()
-                .is_none_or(|active| active.generation != generation)
-                || guard.snapshot.status != Status::Ready
-            {
-                return;
-            }
-            #[cfg(target_os = "macos")]
-            if guard.desktop_restarting {
-                guard.active_countdown = None;
-                let snapshot = guard.snapshot_at(self.hooks.clock.monotonic_now());
-                drop(guard);
-                self.emit(&snapshot);
-                return;
-            }
-            guard.active_countdown = None;
-            match guard
-                .prefs_store
-                .record_attempt(&version, &window.window_date)
-            {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    guard.snapshot.error = Some(error.clone());
-                    let snapshot = guard.snapshot_at(self.hooks.clock.monotonic_now());
-                    drop(guard);
-                    self.emit(&snapshot);
-                    Err(error)
-                }
-            }
-        };
-        if persisted.is_err() {
+        if *self.shutdown.borrow() {
             return;
         }
 
+        let has_install_hook = {
+            #[cfg(test)]
+            {
+                self.hooks.scheduled_install_override.is_some()
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+
+        enum CommitPlan {
+            Abort {
+                emit: Option<Snapshot>,
+            },
+            Proceed {
+                staged: Option<StagedUpdate>,
+                path: PathBuf,
+                next_state: PersistedUpdaterState,
+            },
+        }
+
+        let persist_guard = self.persist_lock.lock().await;
+        let now_after_probe = self.hooks.clock.local_now();
+        let mono_now = self.hooks.clock.monotonic_now();
+        let plan = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let matches_active = guard.active_countdown.as_ref().is_some_and(|active| {
+                active.generation == generation
+                    && active.version == version
+                    && active.window == window
+            });
+            if !matches_active {
+                CommitPlan::Abort { emit: None }
+            } else {
+                #[cfg(target_os = "macos")]
+                let desktop_restarting = guard.desktop_restarting;
+                #[cfg(not(target_os = "macos"))]
+                let desktop_restarting = false;
+
+                let invariants_hold = !*self.shutdown.borrow()
+                    && !desktop_restarting
+                    && guard.snapshot.status == Status::Ready
+                    && guard.snapshot.can_install
+                    && guard.snapshot.preferences.auto_check_and_download
+                    && guard.snapshot.preferences.scheduled_restart_enabled
+                    && window
+                        .matches_scheduled_time(&guard.snapshot.preferences.scheduled_restart_time)
+                    && within_countdown_completion_grace(now_after_probe, &window)
+                    && guard
+                        .snapshot
+                        .available
+                        .as_ref()
+                        .is_some_and(|a| a.version == version)
+                    && !guard
+                        .prefs_store
+                        .is_blocked_for(&version, &window.window_date)
+                    && (has_install_hook || guard.staged.is_some());
+
+                if !invariants_hold {
+                    guard.active_countdown = None;
+                    CommitPlan::Abort {
+                        emit: Some(guard.snapshot_at(mono_now)),
+                    }
+                } else {
+                    guard.active_countdown = None;
+                    let staged = if has_install_hook {
+                        guard.staged.take()
+                    } else {
+                        Some(guard.staged.take().expect("validated staged update"))
+                    };
+                    guard.snapshot.status = Status::Installing;
+                    guard.snapshot.error = None;
+                    let path = guard.prefs_store.path().to_path_buf();
+                    let next_state = guard
+                        .prefs_store
+                        .plan_attempt(&version, &window.window_date);
+                    CommitPlan::Proceed {
+                        staged,
+                        path,
+                        next_state,
+                    }
+                }
+            }
+        };
+
+        let (staged, path, next_state) = match plan {
+            CommitPlan::Abort { emit } => {
+                drop(persist_guard);
+                if let Some(snapshot) = emit {
+                    self.emit(&snapshot);
+                }
+                return;
+            }
+            CommitPlan::Proceed {
+                staged,
+                path,
+                next_state,
+            } => (staged, path, next_state),
+        };
+
+        if let Err(error) = Self::persist_preferences_file(path, next_state.clone()).await {
+            let shutdown = *self.shutdown.borrow();
+            let snapshot = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !shutdown {
+                    guard.staged = staged;
+                } else if let Some(staged) = staged {
+                    drop(guard);
+                    drop(persist_guard);
+                    let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
+                    return;
+                }
+                guard.snapshot.status = Status::Ready;
+                guard.snapshot.error = Some(error);
+                guard.snapshot_at(self.hooks.clock.monotonic_now())
+            };
+            drop(persist_guard);
+            self.emit(&snapshot);
+            return;
+        }
+
+        let installing_snapshot = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.prefs_store.commit(next_state);
+            guard.snapshot_at(self.hooks.clock.monotonic_now())
+        };
+        drop(persist_guard);
+
+        if *self.shutdown.borrow() {
+            if let Some(staged) = staged {
+                let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
+            }
+            return;
+        }
+        self.emit(&installing_snapshot);
+
         let _ = self
-            .install_and_restart_scheduled(&version, &window.window_date)
+            .install_and_restart_scheduled(staged, &version, &window.window_date)
             .await;
     }
 
@@ -1434,43 +1564,83 @@ impl Controller {
         self.finish_swap_and_relaunch(staged, lease).await
     }
 
+    async fn rollback_busy_scheduled_attempt(
+        &self,
+        staged: Option<StagedUpdate>,
+        version: &str,
+        window_date: &str,
+    ) {
+        let persist_guard = self.persist_lock.lock().await;
+        let plan = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .prefs_store
+                .plan_clear_attempt_if_matches(version, window_date)
+                .map(|next_state| (guard.prefs_store.path().to_path_buf(), next_state))
+        };
+        let committed = match plan {
+            Some((path, next_state)) => {
+                match Self::persist_preferences_file(path, next_state.clone()).await {
+                    Ok(()) => Some(next_state),
+                    Err(error) => {
+                        eprintln!(
+                            "maka-desktop-shell: failed to clear scheduled restart attempt: {error}"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let busy_at = self.hooks.clock.monotonic_now();
+        let shutdown = *self.shutdown.borrow();
+        let (snapshot, dropped_staged) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(next_state) = committed {
+                guard.prefs_store.commit(next_state);
+            }
+            let dropped_staged = if shutdown {
+                staged
+            } else {
+                guard.staged = staged;
+                None
+            };
+            guard.scheduler.note_busy(window_date, busy_at);
+            guard.snapshot.status = Status::Ready;
+            guard.snapshot.error = None;
+            (guard.snapshot_at(busy_at), dropped_staged)
+        };
+        drop(persist_guard);
+        if let Some(staged) = dropped_staged {
+            let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
+        }
+        self.emit(&snapshot);
+    }
+
     async fn install_and_restart_scheduled(
         &self,
+        staged: Option<StagedUpdate>,
         version: &str,
         window_date: &str,
     ) -> Result<(), String> {
+        self.refresh_cancel
+            .send_modify(|generation| *generation += 1);
+
         #[cfg(test)]
         if let Some(hook) = self.hooks.scheduled_install_override.clone() {
-            let mono_now = self.hooks.clock.monotonic_now();
-            let snapshot = {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.snapshot.status != Status::Ready {
-                    return Err("No verified update is ready to install.".into());
-                }
-                guard.snapshot.status = Status::Installing;
-                guard.snapshot.error = None;
-                guard.snapshot_at(mono_now)
-            };
-            self.emit(&snapshot);
             return match hook(version.to_owned(), window_date.to_owned()).await {
                 Ok(ScheduledStopOutcome::Installed) => {
                     let _ = self.exit.send(());
                     Ok(())
                 }
                 Ok(ScheduledStopOutcome::Busy) => {
-                    let busy_at = self.hooks.clock.monotonic_now();
-                    self.update_snapshot(|state| {
-                        let _ = state
-                            .prefs_store
-                            .clear_attempt_if_matches(version, window_date);
-                        state.scheduler.note_busy(window_date, busy_at);
-                        state.snapshot.status = Status::Ready;
-                        state.snapshot.error = None;
-                    });
+                    self.rollback_busy_scheduled_attempt(staged, version, window_date)
+                        .await;
                     Ok(())
                 }
                 Err(message) => {
                     self.update_snapshot(|state| {
+                        state.staged = staged;
                         state.snapshot.status = Status::Ready;
                         state.snapshot.error = Some(message.clone());
                     });
@@ -1479,27 +1649,11 @@ impl Controller {
             };
         }
 
-        let staged = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(target_os = "macos")]
-            if guard.desktop_restarting {
-                return Err("The desktop is restarting.".into());
-            }
-            if guard.snapshot.status != Status::Ready {
-                return Err("No verified update is ready to install.".into());
-            }
-            let Some(staged) = guard.staged.take() else {
-                return Err("No staged update found.".into());
-            };
-            guard.snapshot.status = Status::Installing;
-            guard.snapshot.error = None;
-            let snapshot = guard.snapshot_at(self.hooks.clock.monotonic_now());
-            drop(guard);
-            self.emit(&snapshot);
-            staged
+        let Some(staged) = staged else {
+            let message = "No staged update found.".to_owned();
+            self.set_error(&message);
+            return Err(message);
         };
-        self.refresh_cancel
-            .send_modify(|generation| *generation += 1);
 
         if !staged.scratch_dir().is_dir() {
             let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
@@ -1517,23 +1671,12 @@ impl Controller {
         let lease = match maka_updater::try_stop_host_if_idle(&self.root, &endpoint, epoch).await {
             Ok(Some(lease)) => lease,
             Ok(None) => {
-                // Active work arrived in the sub-millisecond gap after the idle probe.
-                // Host was left untouched; roll back the attempt record and retry in 2 min.
                 self.updating.send_replace(false);
-                let busy_at = self.hooks.clock.monotonic_now();
-                self.update_snapshot(|state| {
-                    state.staged = Some(staged);
-                    let _ = state
-                        .prefs_store
-                        .clear_attempt_if_matches(version, window_date);
-                    state.scheduler.note_busy(window_date, busy_at);
-                    state.snapshot.status = Status::Ready;
-                    state.snapshot.error = None;
-                });
+                self.rollback_busy_scheduled_attempt(Some(staged), version, window_date)
+                    .await;
                 return Ok(());
             }
             Err(error) => {
-                // Keep the attempt record persisted so failed installs never loop.
                 self.updating.send_replace(false);
                 let message = error.to_string();
                 self.update_snapshot(|state| {

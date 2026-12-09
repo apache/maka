@@ -18,7 +18,7 @@
  */
 
 use super::{
-    Controller, RuntimeHooks, ScheduledStopOutcome, Status,
+    Controller, IdleProbeFn, RuntimeHooks, ScheduledInstallFn, ScheduledStopOutcome, Status,
     prefs::{
         DEFAULT_SCHEDULED_RESTART_TIME, PREFERENCES_FILE, PreferencesStore, UpdaterPreferences,
         UpdaterPreferencesPatch, parse_hh_mm,
@@ -135,6 +135,39 @@ impl TestHarness {
                 Box::pin(async move { outcome })
             })),
         };
+        Self::from_parts(
+            dir,
+            data_dir,
+            clock,
+            host_idle,
+            probe_calls,
+            install_calls,
+            channel,
+            can_install,
+            host_rx,
+            updating_tx,
+            exit_tx,
+            exit_rx,
+            hooks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        dir: tempfile::TempDir,
+        data_dir: PathBuf,
+        clock: Arc<FakeClock>,
+        host_idle: Arc<AtomicBool>,
+        probe_calls: Arc<AtomicUsize>,
+        install_calls: Arc<AtomicUsize>,
+        channel: Channel,
+        can_install: bool,
+        host_rx: watch::Receiver<(PathBuf, Uuid)>,
+        updating_tx: watch::Sender<bool>,
+        exit_tx: mpsc::UnboundedSender<()>,
+        exit_rx: mpsc::UnboundedReceiver<()>,
+        hooks: RuntimeHooks,
+    ) -> Self {
         let controller = Controller::build(
             test_build_info(channel),
             can_install,
@@ -157,6 +190,51 @@ impl TestHarness {
             exit_rx,
             controller,
         }
+    }
+
+    fn with_custom_hooks(
+        local: LocalWallTime,
+        countdown_duration: Duration,
+        make_idle: impl FnOnce(Arc<FakeClock>, Arc<AtomicUsize>) -> IdleProbeFn,
+        install_hook: ScheduledInstallFn,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("client");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let clock = FakeClock::new(local);
+        let host_idle = Arc::new(AtomicBool::new(true));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let install_calls = Arc::new(AtomicUsize::new(0));
+        let (_host_tx, host_rx) = watch::channel((dir.path().join("host.sock"), Uuid::new_v4()));
+        let (updating_tx, _updating_rx) = watch::channel(false);
+        let (exit_tx, exit_rx) = mpsc::unbounded_channel();
+
+        let is_host_idle = make_idle(Arc::clone(&clock), Arc::clone(&probe_calls));
+        let install_counter = Arc::clone(&install_calls);
+        let hooks = RuntimeHooks {
+            clock: Arc::clone(&clock) as Arc<dyn WallClock>,
+            is_host_idle,
+            countdown_duration,
+            scheduled_install_override: Some(Arc::new(move |version, date| {
+                install_counter.fetch_add(1, Ordering::SeqCst);
+                install_hook(version, date)
+            })),
+        };
+        Self::from_parts(
+            dir,
+            data_dir,
+            clock,
+            host_idle,
+            probe_calls,
+            install_calls,
+            Channel::Release,
+            true,
+            host_rx,
+            updating_tx,
+            exit_tx,
+            exit_rx,
+            hooks,
+        )
     }
 
     fn set_ready(&self, version: &str) {
@@ -438,6 +516,7 @@ async fn countdown_skip_tonight_blocks_rest_of_cross_midnight_window() {
             scheduled_restart_enabled: Some(true),
             scheduled_restart_time: Some("23:45".into()),
         })
+        .await
         .unwrap();
     h.set_ready("0.4.0");
 
@@ -451,7 +530,7 @@ async fn countdown_skip_tonight_blocks_rest_of_cross_midnight_window() {
     );
 
     // User clicks "Skip tonight".
-    let cancelled = h.controller.cancel_scheduled_restart().unwrap();
+    let cancelled = h.controller.cancel_scheduled_restart().await.unwrap();
     assert!(cancelled.countdown.is_none());
     assert_eq!(cancelled.status, Status::Ready);
 
@@ -489,6 +568,7 @@ async fn countdown_second_idle_check_aborts_when_task_starts_late() {
             scheduled_restart_enabled: Some(true),
             scheduled_restart_time: Some("04:00".into()),
         })
+        .await
         .unwrap();
     h.set_ready("0.4.0");
 
@@ -532,6 +612,7 @@ async fn failed_auto_restart_persists_attempt_and_prevents_restart_loop() {
             scheduled_restart_enabled: Some(true),
             scheduled_restart_time: Some("04:00".into()),
         })
+        .await
         .unwrap();
     h.set_ready("0.4.0");
 
@@ -572,6 +653,7 @@ async fn toctou_busy_stop_rolls_back_attempt_without_error() {
             scheduled_restart_enabled: Some(true),
             scheduled_restart_time: Some("04:00".into()),
         })
+        .await
         .unwrap();
     h.set_ready("0.4.0");
 
@@ -603,6 +685,7 @@ async fn master_switch_off_cancels_countdown_and_stops_auto_download() {
             scheduled_restart_enabled: Some(true),
             scheduled_restart_time: Some("04:00".into()),
         })
+        .await
         .unwrap();
     h.set_ready("0.4.0");
 
@@ -616,6 +699,7 @@ async fn master_switch_off_cancels_countdown_and_stops_auto_download() {
             auto_check_and_download: Some(false),
             ..Default::default()
         })
+        .await
         .unwrap();
     assert!(updated.countdown.is_none());
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -645,6 +729,7 @@ async fn happy_path_scheduled_restart_persists_attempt_and_signals_exit() {
             scheduled_restart_enabled: Some(true),
             scheduled_restart_time: Some("04:00".into()),
         })
+        .await
         .unwrap();
     h.set_ready("0.4.0");
 
@@ -675,6 +760,7 @@ async fn sleep_mid_countdown_aborts_without_surprise_restart() {
             scheduled_restart_enabled: Some(true),
             scheduled_restart_time: Some("04:00".into()),
         })
+        .await
         .unwrap();
     h.set_ready("0.4.0");
 
@@ -709,10 +795,312 @@ async fn dev_channel_and_non_installable_never_trigger_scheduled_restart() {
                 scheduled_restart_enabled: Some(true),
                 scheduled_restart_time: Some("04:00".into()),
             })
+            .await
             .unwrap();
         h.set_ready("0.4.0");
         h.controller.step_scheduler().await;
         assert!(h.controller.snapshot().countdown.is_none());
         assert_eq!(h.probe_calls.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn sleep_during_second_idle_probe_aborts_without_restart() {
+    let h = TestHarness::with_custom_hooks(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 29, 30),
+        Duration::from_millis(60),
+        |clock, probe_calls| {
+            Arc::new(move |_endpoint, _epoch| {
+                let call = probe_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let clock = Arc::clone(&clock);
+                Box::pin(async move {
+                    if call == 2 {
+                        // Simulate host waking from sleep at 09:00 while is_host_idle is in flight.
+                        clock.set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 9, 0, 0));
+                    }
+                    Ok(true)
+                })
+            })
+        },
+        Arc::new(|_version, _date| Box::pin(async { Ok(ScheduledStopOutcome::Installed) })),
+    );
+    h.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            auto_check_and_download: Some(true),
+            scheduled_restart_enabled: Some(true),
+            scheduled_restart_time: Some("04:00".into()),
+        })
+        .await
+        .unwrap();
+    h.set_ready("0.4.0");
+
+    h.controller.step_scheduler().await;
+    assert!(h.controller.snapshot().countdown.is_some());
+
+    // Advance to 04:30:30 (still inside the 90s completion grace at complete_countdown entry).
+    h.clock
+        .set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 30, 30));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert_eq!(h.probe_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
+    let snap = h.controller.snapshot();
+    assert_eq!(snap.status, Status::Ready);
+    assert!(snap.countdown.is_none());
+    let reloaded = PreferencesStore::load(&h.data_dir);
+    assert!(!reloaded.is_blocked_for("0.4.0", "2026-12-09"));
+}
+
+#[tokio::test]
+async fn countdown_entering_installing_rejects_skip_and_blocks_refresh_overwrite() {
+    let entered_install = Arc::new(tokio::sync::Notify::new());
+    let release_install = Arc::new(tokio::sync::Notify::new());
+    let entered_tx = Arc::clone(&entered_install);
+    let release_rx = Arc::clone(&release_install);
+
+    let mut h = TestHarness::with_custom_hooks(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
+        Duration::from_millis(40),
+        |_clock, probe_calls| {
+            Arc::new(move |_endpoint, _epoch| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(true) })
+            })
+        },
+        Arc::new(move |_version, _date| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            Box::pin(async move {
+                entered_tx.notify_one();
+                release_rx.notified().await;
+                Ok(ScheduledStopOutcome::Installed)
+            })
+        }),
+    );
+    h.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            auto_check_and_download: Some(true),
+            scheduled_restart_enabled: Some(true),
+            scheduled_restart_time: Some("04:00".into()),
+        })
+        .await
+        .unwrap();
+    h.set_ready("0.4.0");
+
+    h.controller.step_scheduler().await;
+    tokio::time::timeout(Duration::from_secs(2), entered_install.notified())
+        .await
+        .expect("timed out waiting for scheduled install to begin");
+
+    let snap = h.controller.snapshot();
+    assert_eq!(snap.status, Status::Installing);
+    assert!(snap.countdown.is_none());
+
+    // Skipping after transitioning to Installing must be rejected without writing a skip record.
+    let skip_err = h
+        .controller
+        .cancel_scheduled_restart()
+        .await
+        .expect_err("skip must be rejected once installation begins");
+    assert!(skip_err.contains("already in progress"));
+    assert_eq!(h.controller.snapshot().status, Status::Installing);
+
+    // Background refresh checks must not overwrite staged/available while Installing.
+    assert!(
+        h.controller
+            .plan_ready_refresh("0.4.0", Ok(Some(sample_available("0.5.0"))), true)
+            .is_none()
+    );
+    assert!(
+        !h.controller
+            .state
+            .lock()
+            .unwrap()
+            .is_ready_older_than("0.5.0")
+    );
+
+    release_install.notify_one();
+    let exited = tokio::time::timeout(Duration::from_secs(2), h.exit_rx.recv())
+        .await
+        .expect("timed out waiting for scheduled exit");
+    assert!(exited.is_some());
+    assert_eq!(h.install_calls.load(Ordering::SeqCst), 1);
+
+    let reloaded = PreferencesStore::load(&h.data_dir);
+    assert!(reloaded.is_blocked_for("0.4.0", "2026-12-09"));
+}
+
+#[tokio::test]
+async fn moving_scheduled_time_earlier_during_countdown_cancels_countdown() {
+    let window_0420 = active_window(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 49, 30), "04:20")
+        .expect("04:49:30 inside 04:20 window");
+    assert!(window_0420.matches_scheduled_time("04:20"));
+    assert!(!window_0420.matches_scheduled_time("04:00"));
+
+    // Pure scheduler evaluation must also cancel when time moves earlier into the prior 30m.
+    let mut tracker = SchedulerTracker::default();
+    let earlier_prefs = UpdaterPreferences {
+        auto_check_and_download: true,
+        scheduled_restart_enabled: true,
+        scheduled_restart_time: "04:00".into(),
+    };
+    assert_eq!(
+        tracker.evaluate(
+            LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 49, 30),
+            Instant::now(),
+            Channel::Release,
+            true,
+            &earlier_prefs,
+            Status::Ready,
+            Some("0.4.0"),
+            |_, _| false,
+            Some(&window_0420),
+        ),
+        ScheduleAction::CancelCountdown
+    );
+
+    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Installed)));
+    let h = TestHarness::new(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 49, 30),
+        Channel::Release,
+        true,
+        outcome,
+    );
+    h.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            auto_check_and_download: Some(true),
+            scheduled_restart_enabled: Some(true),
+            scheduled_restart_time: Some("04:20".into()),
+        })
+        .await
+        .unwrap();
+    h.set_ready("0.4.0");
+
+    h.controller.step_scheduler().await;
+    assert!(h.controller.snapshot().countdown.is_some());
+
+    // Changing scheduled time earlier by 20 minutes (04:20 -> 04:00) must cancel immediately.
+    let updated = h
+        .controller
+        .set_preferences(UpdaterPreferencesPatch {
+            scheduled_restart_time: Some("04:00".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(updated.countdown.is_none());
+
+    tokio::time::sleep(Duration::from_millis(130)).await;
+    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cancel_scheduled_restart_persist_failure_preserves_active_countdown() {
+    let h = TestHarness::with_custom_hooks(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
+        Duration::from_secs(30),
+        |_clock, probe_calls| {
+            Arc::new(move |_endpoint, _epoch| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(true) })
+            })
+        },
+        Arc::new(|_version, _date| Box::pin(async { Ok(ScheduledStopOutcome::Installed) })),
+    );
+    h.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            auto_check_and_download: Some(true),
+            scheduled_restart_enabled: Some(true),
+            scheduled_restart_time: Some("04:00".into()),
+        })
+        .await
+        .unwrap();
+    h.set_ready("0.4.0");
+
+    h.controller.step_scheduler().await;
+    assert!(h.controller.snapshot().countdown.is_some());
+
+    // Replace the preferences file with a directory so atomic persist fails cleanly.
+    let prefs_path = h.data_dir.join(PREFERENCES_FILE);
+    std::fs::remove_file(&prefs_path).unwrap();
+    std::fs::create_dir(&prefs_path).unwrap();
+
+    assert!(h.controller.cancel_scheduled_restart().await.is_err());
+    let snap = h.controller.snapshot();
+    assert_eq!(
+        snap.countdown.as_ref().map(|c| c.version.as_str()),
+        Some("0.4.0")
+    );
+    assert_eq!(snap.status, Status::Ready);
+    assert!(
+        !h.controller
+            .state
+            .lock()
+            .unwrap()
+            .prefs_store
+            .is_blocked_for("0.4.0", "2026-12-09")
+    );
+
+    // Failed set_preferences must likewise leave in-memory preferences and countdown untouched.
+    assert!(
+        h.controller
+            .set_preferences(UpdaterPreferencesPatch {
+                scheduled_restart_enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    let snap_after = h.controller.snapshot();
+    assert!(snap_after.preferences.scheduled_restart_enabled);
+    assert!(snap_after.countdown.is_some());
+
+    std::fs::remove_dir(&prefs_path).unwrap();
+    h.controller.wait_for_in_flight_swap();
+}
+
+#[tokio::test]
+async fn attempt_persist_failure_restores_ready_without_restarting() {
+    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Installed)));
+    let h = TestHarness::new(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
+        Channel::Release,
+        true,
+        outcome,
+    );
+    h.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            auto_check_and_download: Some(true),
+            scheduled_restart_enabled: Some(true),
+            scheduled_restart_time: Some("04:00".into()),
+        })
+        .await
+        .unwrap();
+    h.set_ready("0.4.0");
+
+    h.controller.step_scheduler().await;
+    assert!(h.controller.snapshot().countdown.is_some());
+
+    // Block atomic persist before the countdown finishes.
+    let prefs_path = h.data_dir.join(PREFERENCES_FILE);
+    std::fs::remove_file(&prefs_path).unwrap();
+    std::fs::create_dir(&prefs_path).unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
+    let snap = h.controller.snapshot();
+    assert_eq!(snap.status, Status::Ready);
+    assert!(snap.countdown.is_none());
+    assert!(snap.error.is_some());
+    assert!(
+        !h.controller
+            .state
+            .lock()
+            .unwrap()
+            .prefs_store
+            .is_blocked_for("0.4.0", "2026-12-09")
+    );
+
+    std::fs::remove_dir(&prefs_path).unwrap();
 }
