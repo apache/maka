@@ -39,6 +39,7 @@ export interface WechatPairingRecord {
   readonly decision: PairingDecision;
   readonly generation: number;
   readonly replyDelivered: boolean;
+  readonly proactiveEnabled: boolean;
   readonly updatedAt: number;
 }
 
@@ -669,6 +670,34 @@ export function createWechatSettingsStore(
     }
   };
 
+  const setPairingProactive = async (
+    account: WechatChannelAccount,
+    pairing: WechatPairingRecord,
+    enabled: boolean,
+  ): Promise<void> => {
+    if (busy() || disposed || pairing.decision !== 'approved') return;
+    clearError();
+    busy.set(true);
+    try {
+      const res = await mutateSettings<ChannelUpdated>('channelPair', {
+        id: account.id,
+        expectedRevision: account.revision,
+        conversationId: pairing.conversationId,
+        senderId: pairing.senderId,
+        decision: 'approved',
+        proactiveEnabled: enabled,
+      });
+      if (res.kind !== 'applied') {
+        errorKey.set(res.kind === 'conflict' ? 'error.conflict' : 'error.pairFailed');
+      }
+      await load(true);
+    } catch {
+      if (!disposed) errorKey.set('error.pairFailed');
+    } finally {
+      if (!disposed) busy.set(false);
+    }
+  };
+
   const copyQrLink = async (link: string): Promise<void> => {
     try {
       await Clipboard.writeText(link);
@@ -831,6 +860,7 @@ export function createWechatSettingsStore(
     toggleAccountEnabled,
     removeAccount,
     decidePairing,
+    setPairingProactive,
     copyQrLink,
     mount,
     unmount,

@@ -28,6 +28,7 @@ import {
   SettingsProblem,
   SettingsRow,
   SettingsSection,
+  SettingsSwitchControl,
 } from '../../../../products/maka/workbench/app/SettingsPage';
 import { C, captionTextStyle, fontWeights } from '../../../../products/maka/workbench/app/ui';
 import type { WechatTranslator } from './i18n';
@@ -404,6 +405,49 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                     >
                       {approved() ? t('pairing.approvedBadge') : t('pairing.deniedBadge')}
                     </Text>
+                  }
+                  below={
+                    <If when={approved()}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          columnGap: 12,
+                          rowGap: 6,
+                          paddingTop: 8,
+                        }}
+                      >
+                        <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+                          <Text
+                            style={{
+                              ...captionTextStyle,
+                              fontWeight: fontWeights.medium,
+                              color: C.text,
+                            }}
+                          >
+                            {t('pairing.proactiveLabel')}
+                          </Text>
+                          <Text style={{ ...captionTextStyle, color: C.muted }}>
+                            {t('pairing.proactiveNote')}
+                          </Text>
+                        </View>
+                        <SettingsSwitchControl
+                          accessibilityLabel={t('pairing.proactiveAccessibility', {
+                            senderId: entry().pairing.senderId,
+                          })}
+                          checked={entry().pairing.proactiveEnabled === true}
+                          disabled={store.busy()}
+                          onChange={() =>
+                            void store.setPairingProactive(
+                              entry().account,
+                              entry().pairing,
+                              entry().pairing.proactiveEnabled !== true,
+                            )
+                          }
+                        />
+                      </View>
+                    </If>
                   }
                   trailing={
                     <SettingsButton

@@ -82739,6 +82739,10 @@ export const contracts: {
               decision: {
                 $ref: '#/$defs/SettingsChannelPairingDecision',
               },
+              proactiveEnabled: {
+                type: ['boolean', 'null'],
+                default: null,
+              },
             },
             additionalProperties: false,
             required: ['id', 'expectedRevision', 'conversationId', 'senderId', 'decision'],
@@ -82928,6 +82932,10 @@ export const contracts: {
                   replyDelivered: {
                     type: 'boolean',
                   },
+                  proactiveEnabled: {
+                    type: 'boolean',
+                    default: false,
+                  },
                   updatedAt: {
                     type: 'integer',
                     format: 'uint64',
@@ -82941,6 +82949,7 @@ export const contracts: {
                   'decision',
                   'generation',
                   'replyDelivered',
+                  'proactiveEnabled',
                   'updatedAt',
                 ],
               },
@@ -104285,7 +104294,7 @@ export const contracts: {
                     minimum: 0,
                   },
                   inboxSequence: {
-                    type: 'integer',
+                    type: ['integer', 'null'],
                     format: 'int64',
                   },
                   botOutboxSequence: {
@@ -104327,7 +104336,6 @@ export const contracts: {
                   'id',
                   'accountId',
                   'generation',
-                  'inboxSequence',
                   'botOutboxSequence',
                   'chunkIndex',
                   'conversationId',

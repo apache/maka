@@ -92,6 +92,11 @@ static MIGRATIONS: &[Migration] = &[
         "channels",
         include_str!("../migrations/0010_channels.sql"),
     ),
+    Migration::sql(
+        11,
+        "channel proactive routing",
+        include_str!("../migrations/0011_channel_proactive_routing.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

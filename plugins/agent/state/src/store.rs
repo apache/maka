@@ -1382,6 +1382,15 @@ impl Store {
     ) -> Result<crate::fold::Attempt, StoreError> {
         self.data.query(ReadModelAttempt(run, attempt)).await
     }
+    pub async fn step_requests(&self, run: RunId) -> Result<Vec<ContentRef>, StoreError> {
+        self.data.query(ReadStepRequests(run)).await
+    }
+    pub async fn external_steering_descriptors(
+        &self,
+        run: RunId,
+    ) -> Result<Vec<ContentRef>, StoreError> {
+        self.data.query(ReadExternalSteeringDescriptors(run)).await
+    }
     pub async fn request(&self, run: RunId, step: StepId) -> Result<RequestSpec, StoreError> {
         self.data.query(ReadRequest { run, step }).await
     }
@@ -1980,6 +1989,20 @@ impl Query for RunToolReturned {
             }
         }
         Ok(false)
+    }
+}
+struct ReadStepRequests(RunId);
+impl Query for ReadStepRequests {
+    type Output = Vec<ContentRef>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::step_requests(c, self.0)
+    }
+}
+struct ReadExternalSteeringDescriptors(RunId);
+impl Query for ReadExternalSteeringDescriptors {
+    type Output = Vec<ContentRef>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::external_steering_descriptors(c, self.0)
     }
 }
 struct FindRun(RunId);
