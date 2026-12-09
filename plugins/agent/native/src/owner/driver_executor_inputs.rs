@@ -307,6 +307,32 @@ impl Inputs for NativeInputs {
             .map_err(Error::Provider)
         })
     }
+    fn read_history_tail<'a>(
+        &'a self,
+        task: ExternalTaskId,
+        last_delivered: Option<RunId>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<crate::service::history::ReadableContextTail, Error>> {
+        Box::pin(async move {
+            if self.current(task).await?.is_none() {
+                return Err(Error::Cancelled);
+            }
+            let cut = self
+                .cut
+                .get_or_try_init(|| self.history.capture_before(self.claim.run()))
+                .await
+                .map_err(persistence)?;
+            crate::service::history::readable_context_tail(
+                &self.history,
+                cut,
+                last_delivered,
+                max_bytes,
+                &self.owner.stop,
+            )
+            .await
+            .map_err(Error::Provider)
+        })
+    }
     fn steering_ready(&self, task: ExternalTaskId) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
             let mut changes = self.state.subscribe().map_err(persistence)?;

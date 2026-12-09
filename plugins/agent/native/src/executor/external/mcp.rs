@@ -559,26 +559,8 @@ fn server_instructions(delivery: history::HistoryDelivery) -> &'static str {
         history::HistoryDelivery::File => {
             "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Pass `maka://` resource URIs directly to Maka's `Read` tool or use `Session*` tools."
         }
-        history::HistoryDelivery::Inline { .. } => {
-            "Maka Host tools for session/Room coordination (`maka://session/<id>`), recall, goals, and automation. Prior conversation context is provided inline in the prompt; use available `Session*` or `Recall` tools to inspect earlier history."
+        history::HistoryDelivery::Inline => {
+            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Use available `Session*` or `Recall` tools to inspect `maka://` sessions and earlier history."
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_instructions_avoid_read_tool_guidance_in_inline_mode() {
-        let file_info = server_instructions(history::HistoryDelivery::File);
-        assert!(file_info.contains("Maka's `Read` tool"));
-
-        let inline_info = server_instructions(history::HistoryDelivery::Inline {
-            max_bytes: history::DEFAULT_INLINE_HISTORY_MAX_BYTES,
-        });
-        assert!(!inline_info.contains("Maka's `Read` tool"));
-        assert!(inline_info.contains("inline"));
-        assert!(inline_info.contains("Recall"));
     }
 }

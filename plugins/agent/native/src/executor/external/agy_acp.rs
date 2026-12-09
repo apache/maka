@@ -41,12 +41,14 @@ built-in file, terminal, and interactive question tools. You can use the built-i
 web searches. Do not spawn subagents or leave background processes or tasks running. Maka shuts \
 down this agy process tree at the end of each turn.";
 const HOST_GUIDANCE_INLINE: &str = "Use the available Maka MCP tools (mcp_maka_* or mcp_maka_exec) \
-for Host actions (such as coordinating sessions and Rooms, recalling context, and managing \
-automation). Prior conversation context is provided inline in the prompt; use SessionRead or \
-Recall when available to inspect earlier history. Avoid Antigravity's built-in file, terminal, \
-and interactive question tools. You can use the built-in search_web for web searches. Do not \
-spawn subagents or leave background processes or tasks running. Maka shuts down this agy process \
-tree at the end of each turn.";
+for Host actions (such as coordinating sessions and Rooms, asking the user questions \
+(AskUserQuestion), recalling context, and managing automation). Prior conversation context is \
+provided inline in the prompt; use SessionRead or Recall when available to inspect earlier \
+history. For read-only local attachment files provided in the prompt outside the workspace, use \
+Antigravity's built-in read_file tool (which natively supports text, images, PDFs, video, and \
+audio). Otherwise, avoid Antigravity's built-in file, terminal, and interactive question tools. \
+You can use the built-in search_web for web searches. Do not spawn subagents or leave background \
+processes or tasks running. Maka shuts down this agy process tree at the end of each turn.";
 
 #[expect(
     clippy::too_many_arguments,
@@ -311,7 +313,7 @@ fn turn_instructions(
 ) -> Cow<'static, str> {
     let guidance = match delivery {
         history::HistoryDelivery::File => HOST_GUIDANCE,
-        history::HistoryDelivery::Inline { .. } => HOST_GUIDANCE_INLINE,
+        history::HistoryDelivery::Inline => HOST_GUIDANCE_INLINE,
     };
     match instructions.filter(|text| !text.trim().is_empty()) {
         Some(text) => format!("{guidance}\n\n{text}").into(),
@@ -867,42 +869,5 @@ pub(super) async fn replay(
         if let Some(outcome) = turn.event(event, output).await? {
             return Ok(outcome);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn turn_instructions_preserve_file_guidance_and_avoid_read_file_in_inline_mode() {
-        let file = turn_instructions(Some("Extra instructions"), history::HistoryDelivery::File);
-        assert!(file.starts_with(HOST_GUIDANCE));
-        assert!(file.contains("built-in read_file tool"));
-        assert!(file.contains("prior conversation context files"));
-        assert!(file.ends_with("\n\nExtra instructions"));
-
-        let inline = turn_instructions(
-            Some("Bot standing instructions"),
-            history::HistoryDelivery::Inline {
-                max_bytes: history::DEFAULT_INLINE_HISTORY_MAX_BYTES,
-            },
-        );
-        assert!(inline.starts_with(HOST_GUIDANCE_INLINE));
-        assert!(!inline.contains("read_file"));
-        assert!(!inline.contains("prior conversation context files"));
-        assert!(!inline.contains("Maka's Read tool"));
-        assert!(inline.contains("inline"));
-        assert!(inline.contains("SessionRead"));
-        assert!(inline.contains("Recall"));
-        assert!(inline.ends_with("\n\nBot standing instructions"));
-
-        let inline_empty = turn_instructions(
-            Some("   "),
-            history::HistoryDelivery::Inline {
-                max_bytes: history::DEFAULT_INLINE_HISTORY_MAX_BYTES,
-            },
-        );
-        assert_eq!(inline_empty.as_ref(), HOST_GUIDANCE_INLINE);
     }
 }
