@@ -44,7 +44,7 @@ use maka_providers::image_generation::ImageCandidate;
 use maka_sandbox::Sandbox;
 use maka_tools::request::{BindingFuture, BindingRequest, BoundTool, RequestBinding};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -54,7 +54,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(in crate::owner) const NAME: &str = "GenerateImage";
 
-const DESCRIPTION: &str = "Generate or edit an image using the configured image generation model. Pass reference_images (workspace relative paths, attachment:<id>, or maka://session/... references) to edit or guide generation from existing images. Optionally pass output_path (relative to the workspace) to save the generated image file into the workspace.";
+const DESCRIPTION: &str = "Generate or edit an image using the configured image generation model. Pass reference_images (workspace relative paths, attachment:<id>, or maka://session/... references) to edit or guide generation from existing images. Optionally pass output_path (relative to the workspace) to save the generated image file into the workspace. Returns artifactId, attachment (attachment:<id>), uri, ref, and images[]. To show a generated image to the user in your reply, embed ![description](attachment:<id>). To inspect or edit it later, pass attachment:<id> (or uri) to Read or reference_images. In Code Mode, pass the returned object (or an entry of images[]) to image(...) to inspect or emit it.";
 
 const MAX_REFERENCE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -83,6 +83,73 @@ struct GenerateImageInput {
     output_path: Option<String>,
 }
 
+#[allow(dead_code)]
+#[derive(Serialize, JsonSchema)]
+#[schemars(inline)]
+enum ImageKindSchema {
+    #[serde(rename = "image")]
+    Image,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize, JsonSchema)]
+#[schemars(inline)]
+enum SessionFileKindSchema {
+    #[serde(rename = "session_file")]
+    SessionFile,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(inline)]
+struct SessionFileRefSchema {
+    kind: SessionFileKindSchema,
+    session_id: String,
+    relative_path: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(inline)]
+struct GeneratedImageItemSchema {
+    kind: ImageKindSchema,
+    artifact_id: String,
+    attachment: String,
+    uri: String,
+    mime_type: String,
+    width: u32,
+    height: u32,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    revised_prompt: Option<String>,
+    #[serde(rename = "ref")]
+    reference: SessionFileRefSchema,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GenerateImageOutputSchema {
+    kind: ImageKindSchema,
+    model: String,
+    display_name: String,
+    connection: String,
+    mime_type: String,
+    width: u32,
+    height: u32,
+    count: usize,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    saved_path: Option<String>,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    revised_prompt: Option<String>,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    text: Option<String>,
+    artifact_id: String,
+    attachment: String,
+    uri: String,
+    #[serde(rename = "ref")]
+    reference: SessionFileRefSchema,
+    images: Vec<GeneratedImageItemSchema>,
+}
+
 pub(in crate::owner) fn declaration() -> ToolRegistration {
     ToolRegistration {
         definition: ToolDefinition {
@@ -91,7 +158,10 @@ pub(in crate::owner) fn declaration() -> ToolRegistration {
             description: DESCRIPTION.into(),
             input_schema: serde_json::to_value(schemars::schema_for!(GenerateImageInput))
                 .expect("GenerateImage schema"),
-            output_schema: None,
+            output_schema: Some(
+                serde_json::to_value(schemars::schema_for!(GenerateImageOutputSchema))
+                    .expect("GenerateImage output schema"),
+            ),
             freeform: None,
         },
         nesting: ToolNesting::Nestable,
@@ -428,6 +498,18 @@ impl ExecuteGenerateImage {
                 summary.push_str(&format!("\nModel note: {text}"));
             }
 
+            let images_meta: Vec<Value> = response
+                .images
+                .iter()
+                .map(|img| {
+                    json!({
+                        "mimeType": img.mime_type,
+                        "width": img.width,
+                        "height": img.height,
+                        "revisedPrompt": img.revised_prompt,
+                    })
+                })
+                .collect();
             let meta = json!({
                 "model": self.candidate.model_id,
                 "displayName": self.candidate.display_name,
@@ -439,6 +521,7 @@ impl ExecuteGenerateImage {
                 "savedPath": saved_path_str,
                 "revisedPrompt": primary.revised_prompt,
                 "text": response.text,
+                "images": images_meta,
             });
             let mut parts = Vec::with_capacity(1 + response.images.len());
             parts.push(ToolContent::Text(summary));
@@ -451,7 +534,7 @@ impl ExecuteGenerateImage {
                     detail: None,
                 });
             }
-            Ok(ToolSuccess::content(ToolOutput::Json(meta), parts))
+            Ok(ToolSuccess::content(ToolOutput::Json(meta), parts).with_attached_image_refs())
         })
     }
 }
@@ -893,5 +976,873 @@ mod tests {
             validate_relative_workspace_path("./assets/out.png").unwrap(),
             PathBuf::from("assets/out.png")
         );
+    }
+
+    #[test]
+    fn declaration_exposes_typed_image_reference_output_schema() {
+        let reg = declaration();
+        let schema = reg
+            .definition
+            .output_schema
+            .expect("GenerateImage declares output_schema");
+        let props = schema["properties"]
+            .as_object()
+            .expect("output schema has properties");
+        for key in ["artifactId", "attachment", "uri", "ref", "images"] {
+            assert!(props.contains_key(key), "missing output property {key}");
+        }
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("output schema has required")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for key in [
+            "savedPath",
+            "revisedPrompt",
+            "text",
+            "artifactId",
+            "attachment",
+            "uri",
+            "ref",
+            "images",
+        ] {
+            assert!(required.contains(&key), "missing required output key {key}");
+        }
+        assert_eq!(props["kind"]["enum"], json!(["image"]));
+        assert_eq!(
+            props["ref"]["properties"]["kind"]["enum"],
+            json!(["session_file"])
+        );
+        assert!(reg.definition.description.contains("attachment:<id>"));
+    }
+
+    #[tokio::test]
+    async fn read_attachment_decodes_projected_generated_image_without_output_path() {
+        use maka_agent_facts::{
+            artifact::PublishedArtifact,
+            durable::{
+                BackendSpec, Budget, ContentRef, ExecutionIdentity, ExternalTaskId, Fact, RunId,
+                RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, Trigger, UnixMillis,
+            },
+            execution::CollaborationMode,
+            executor,
+            external_effects::{
+                ExternalEffectDescriptor, ExternalEffectEvent, ExternalEffectKey,
+                StoredExternalReturn,
+            },
+            language::Language,
+            read::ReadInput,
+        };
+        use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain, Store};
+        use maka_event_log::{
+            RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use maka_plugin_core::operation::OperationCleanup;
+
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        };
+        let root_owner = Arc::new(RootOwner::create(&dir.path().join("root"), &ns).unwrap());
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(maka_agent_state::MIGRATIONS)
+            .copied()
+            .collect();
+        let root = Arc::new(RootStore::open(root_owner, &catalog).await.unwrap());
+        let writer = root.data_writer().unwrap();
+        let store = Store::new(writer.clone(), DriverDomain::new(writer.clone()).unwrap()).unwrap();
+
+        let owner = RunOwner {
+            deployment: uuid::Uuid::new_v4(),
+            namespace: serde_json::from_value(json!([uuid::Uuid::new_v4()])).unwrap(),
+        };
+        let session_id = "sess-gen-read";
+        let run_id: RunId = serde_json::from_value(json!(uuid::Uuid::from_u128(2))).unwrap();
+        let placeholder = ContentBlob::json(&json!({})).unwrap();
+        let placeholder_ref = placeholder.reference().clone();
+        let binding = executor::Binding {
+            executor_id: executor::ExecutorId::try_from("fixture".to_owned()).unwrap(),
+            package_id: "maka.agent".into(),
+            entry_id: "agent".into(),
+            activation: "act-1".into(),
+        };
+        let executor_binding = ContentBlob::json(&binding).unwrap();
+        let executor_binding_ref = executor_binding.reference().clone();
+        let task_descriptor = ContentBlob::json(&executor::TaskDescriptor {
+            protocol: executor::NATIVE_TASK_PROTOCOL.into(),
+            source: binding,
+            payload: json!({}),
+        })
+        .unwrap();
+        let task_descriptor_ref = task_descriptor.reference().clone();
+        let run_input = ContentBlob::json(&maka_agent_facts::input::RunInput::ContextCompact {
+            request_fingerprint: "fp-gen-1".into(),
+        })
+        .unwrap();
+        let run_input_ref = run_input.reference().clone();
+        let spec = RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: session_id.into(),
+            owner: owner.clone(),
+            turn_id: "turn-gen-1".into(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::ContextCompact,
+            workspace: dir.path().to_string_lossy().into_owned(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: uuid::Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: BackendSpec::Executor {
+                selection: executor::Selection {
+                    executor: "fixture".into(),
+                    settings: Default::default(),
+                },
+                descriptor: executor_binding_ref,
+            },
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: placeholder_ref.clone(),
+            tool_selection: placeholder_ref.clone(),
+            input: run_input_ref,
+            budget: Budget {
+                tokens: None,
+                retries: 0,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        let admitted = store
+            .admit(Admission::with_identity(
+                run_id,
+                spec,
+                UnixMillis(1),
+                vec![placeholder, executor_binding, run_input],
+            ))
+            .await
+            .unwrap();
+
+        let execution = ExecutionIdentity {
+            session_id: session_id.into(),
+            turn_id: "turn-gen-1".into(),
+            run_id,
+        };
+        let success = ToolSuccess::content(
+            ToolOutput::Json(json!({
+                "model": "gpt-image-2",
+                "mimeType": "image/png",
+                "width": 1,
+                "height": 1,
+                "count": 1,
+                "images": [{ "mimeType": "image/png", "width": 1, "height": 1 }],
+            })),
+            vec![
+                ToolContent::Text("Generated image".into()),
+                ToolContent::Media {
+                    content: ContentBlock::Image {
+                        data: STANDARD.encode(PNG_1X1),
+                        mime_type: "image/png".into(),
+                    },
+                    detail: None,
+                },
+            ],
+        )
+        .with_attached_image_refs();
+        let normalized = success
+            .into_durable("event-gen-1", std::time::SystemTime::UNIX_EPOCH, &execution)
+            .unwrap();
+        let ToolOutput::Json(output_json) = &normalized.output else {
+            panic!("expected Json output");
+        };
+        let artifact_id = output_json["artifactId"].as_str().unwrap().to_owned();
+        let published: Vec<PublishedArtifact> = normalized
+            .artifacts
+            .iter()
+            .map(|item| {
+                let evidence = item.evidence();
+                PublishedArtifact {
+                    artifact: item.artifact().clone(),
+                    payload: ContentRef {
+                        digest: evidence.digest,
+                        bytes: evidence.bytes,
+                    },
+                }
+            })
+            .collect();
+        let return_blob = ContentBlob::json(&StoredExternalReturn::from_output(
+            &normalized.output,
+            normalized.is_error,
+            &normalized.projection,
+            published,
+            normalized.display_budget_chars,
+        ))
+        .unwrap();
+        let task = ExternalTaskId::new();
+        let effect_key = ExternalEffectKey {
+            task,
+            operation: uuid::Uuid::new_v4(),
+        };
+        let effect_descriptor = ContentBlob::json(&ExternalEffectDescriptor {
+            schema_version: SCHEMA_VERSION,
+            protocol: "maka.agent.native.external/v1".into(),
+            execution: execution.clone(),
+            key: effect_key,
+            origin: ToolOrigin::External {
+                task,
+                operation: effect_key.operation,
+                package_id: "maka.agent".into(),
+                entry_id: "agent".into(),
+                activation: "act-1".into(),
+            },
+            operation_id: format!("external:{}:{}", effect_key.task, effect_key.operation),
+            name: NAME.into(),
+            input: json!({ "prompt": "a red square" }),
+            definition: declaration().definition,
+            catalog_digest: placeholder_ref.digest.clone(),
+            resources: vec![],
+        })
+        .unwrap();
+        let effect_descriptor_ref = effect_descriptor.reference().clone();
+        let claim = store.claim(run_id).await.unwrap();
+        let task_commit = store
+            .append(
+                &claim,
+                admitted.head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task,
+                            descriptor: task_descriptor_ref,
+                            live_workspace: false,
+                        },
+                        UnixMillis(2),
+                    ),
+                    Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(3)),
+                ],
+                vec![task_descriptor],
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                &claim,
+                task_commit.head,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Prepared {
+                                key: effect_key,
+                                descriptor: effect_descriptor_ref,
+                            },
+                        },
+                        UnixMillis(4),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Admitted {
+                                key: effect_key,
+                                approval: None,
+                            },
+                        },
+                        UnixMillis(5),
+                    ),
+                ],
+                vec![effect_descriptor],
+            )
+            .await
+            .unwrap();
+        store
+            .observe_artifacts(
+                run_id,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::CleanupObserved {
+                                key: effect_key,
+                                cleanup: OperationCleanup::Confirmed,
+                            },
+                        },
+                        UnixMillis(6),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Returned {
+                                key: effect_key,
+                                output: return_blob.reference().clone(),
+                                finish_turn: false,
+                            },
+                        },
+                        UnixMillis(7),
+                    ),
+                ],
+                vec![return_blob],
+                normalized.artifacts,
+            )
+            .await
+            .unwrap();
+
+        let stop = CancellationToken::new();
+        let req = ReadInput {
+            path: format!("attachment:{artifact_id}"),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let read_out = maka_files_native::resource::read_attachment(
+            writer.clone(),
+            owner.clone(),
+            session_id.into(),
+            artifact_id.clone(),
+            req,
+            &stop,
+        )
+        .await
+        .expect("Read should decode projected generated image in the same session");
+        match read_out {
+            maka_files_native::Output::Image { bytes, mime_type } => {
+                assert_eq!(mime_type, "image/png");
+                assert_eq!(bytes, PNG_1X1);
+            }
+            maka_files_native::Output::Json(_) => {
+                panic!("expected Output::Image, got Output::Json")
+            }
+        }
+
+        let cross_req = ReadInput {
+            path: format!("attachment:{artifact_id}"),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let cross_session = maka_files_native::resource::read_attachment(
+            writer.clone(),
+            owner.clone(),
+            "other-session".into(),
+            artifact_id.clone(),
+            cross_req,
+            &stop,
+        )
+        .await;
+        assert!(
+            cross_session.is_err(),
+            "projected image must stay scoped to its owning session"
+        );
+
+        // Cross-Run Code Mode reuse (e.g. Turn 1 store(GenerateImage()) -> Turn 2 generatedImage(load()))
+        // Use a lexicographically smaller RunId than Run 1 so rebuild_session also proves causal ordering.
+        use maka_agent_facts::{
+            attachment::StorageRef,
+            cells::{
+                CellEvent, CellObservation, CellOutput, CellOwner, CellVmBinding,
+                SessionPublication,
+            },
+            tool_output::ImageOutput,
+        };
+        let run2_id: RunId = serde_json::from_value(json!(uuid::Uuid::from_u128(1))).unwrap();
+        let placeholder2 = ContentBlob::json(&json!({})).unwrap();
+        let placeholder2_ref = placeholder2.reference().clone();
+        let binding2 = executor::Binding {
+            executor_id: executor::ExecutorId::try_from("fixture".to_owned()).unwrap(),
+            package_id: "maka.agent".into(),
+            entry_id: "agent".into(),
+            activation: "act-2".into(),
+        };
+        let binding2_blob = ContentBlob::json(&binding2).unwrap();
+        let run2_input = ContentBlob::json(&maka_agent_facts::input::RunInput::ContextCompact {
+            request_fingerprint: "fp-gen-2".into(),
+        })
+        .unwrap();
+        let run2_spec = RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: session_id.into(),
+            owner: owner.clone(),
+            turn_id: "turn-gen-2".into(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::ContextCompact,
+            workspace: dir.path().to_string_lossy().into_owned(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: uuid::Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: BackendSpec::Executor {
+                selection: executor::Selection {
+                    executor: "fixture".into(),
+                    settings: Default::default(),
+                },
+                descriptor: binding2_blob.reference().clone(),
+            },
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: placeholder2_ref.clone(),
+            tool_selection: placeholder2_ref.clone(),
+            input: run2_input.reference().clone(),
+            budget: Budget {
+                tokens: None,
+                retries: 0,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        let admitted2 = store
+            .admit(Admission::with_identity(
+                run2_id,
+                run2_spec,
+                UnixMillis(10),
+                vec![placeholder2, binding2_blob, run2_input],
+            ))
+            .await
+            .unwrap();
+        let claim2 = store.claim(run2_id).await.unwrap();
+        let task2 = ExternalTaskId::new();
+        let effect2 = ExternalEffectKey {
+            task: task2,
+            operation: uuid::Uuid::new_v4(),
+        };
+        let cell_owner = CellOwner::External {
+            run: run2_id,
+            key: effect2,
+        };
+        let cell_id = cell_owner.cell_id().unwrap();
+        let task2_desc = ContentBlob::json(&executor::TaskDescriptor {
+            protocol: executor::NATIVE_TASK_PROTOCOL.into(),
+            source: binding2,
+            payload: json!({}),
+        })
+        .unwrap();
+        let effect2_desc = ContentBlob::json(&ExternalEffectDescriptor {
+            schema_version: SCHEMA_VERSION,
+            protocol: "maka.agent.native.external/v1".into(),
+            execution: ExecutionIdentity {
+                session_id: session_id.into(),
+                turn_id: "turn-gen-2".into(),
+                run_id: run2_id,
+            },
+            key: effect2,
+            origin: ToolOrigin::External {
+                task: task2,
+                operation: effect2.operation,
+                package_id: "maka.agent".into(),
+                entry_id: "agent".into(),
+                activation: "act-2".into(),
+            },
+            operation_id: format!("external:{}:{}", effect2.task, effect2.operation),
+            name: NAME.into(),
+            input: json!({}),
+            definition: declaration().definition,
+            catalog_digest: placeholder2_ref.digest.clone(),
+            resources: vec![],
+        })
+        .unwrap();
+        let task2_commit = store
+            .append(
+                &claim2,
+                admitted2.head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task: task2,
+                            descriptor: task2_desc.reference().clone(),
+                            live_workspace: false,
+                        },
+                        UnixMillis(11),
+                    ),
+                    Change::new(Fact::ExternalTaskAdmitted { task: task2 }, UnixMillis(12)),
+                ],
+                vec![task2_desc],
+            )
+            .await
+            .unwrap();
+        let effect2_commit = store
+            .append(
+                &claim2,
+                task2_commit.head,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Prepared {
+                                key: effect2,
+                                descriptor: effect2_desc.reference().clone(),
+                            },
+                        },
+                        UnixMillis(13),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Admitted {
+                                key: effect2,
+                                approval: None,
+                            },
+                        },
+                        UnixMillis(14),
+                    ),
+                ],
+                vec![effect2_desc],
+            )
+            .await
+            .unwrap();
+        let source_blob =
+            ContentBlob::json(&json!({ "source": "generatedImage(load('cover'))" })).unwrap();
+        let vm_blob = ContentBlob::json(&json!({ "vm": "js" })).unwrap();
+        let cell_obs = ContentBlob::json(&CellObservation::Completed {
+            cell_id,
+            content: vec![CellOutput::Image {
+                image: ImageOutput {
+                    mime_type: "image/png".into(),
+                    reference: StorageRef::SessionFile {
+                        session_id: session_id.into(),
+                        relative_path: artifact_id.clone(),
+                    },
+                    detail: None,
+                },
+            }],
+            result: Value::Null,
+        })
+        .unwrap();
+        store
+            .append(
+                &claim2,
+                effect2_commit.head,
+                vec![
+                    Change {
+                        id: cell_id.started_fact_id(),
+                        at: UnixMillis(15),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell: cell_id,
+                                owner: cell_owner,
+                                source: source_blob.reference().clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::VmBound {
+                                cell: cell_id,
+                                binding: CellVmBinding {
+                                    runtime: "js".into(),
+                                    version: 1,
+                                    descriptor: vm_blob.reference().clone(),
+                                },
+                            },
+                        },
+                        UnixMillis(16),
+                    ),
+                ],
+                vec![source_blob, vm_blob],
+            )
+            .await
+            .unwrap();
+        // Before Completed, a Running return carrying Run 1's projected image must already be
+        // readable at the Run 2 cut (e.g. after yield_control()).
+        let running_return = ContentBlob::json(&StoredExternalReturn::from_output(
+            &ToolOutput::Json(json!({ "state": "running", "cell_id": cell_id })),
+            false,
+            &maka_agent_facts::tool_output::DurableToolProjection::Content {
+                parts: vec![maka_agent_facts::tool_output::ProjectionPart::Artifact {
+                    image: ImageOutput {
+                        mime_type: "image/png".into(),
+                        reference: StorageRef::SessionFile {
+                            session_id: session_id.into(),
+                            relative_path: artifact_id.clone(),
+                        },
+                        detail: None,
+                    },
+                }],
+            },
+            vec![],
+            None,
+        ))
+        .unwrap();
+        let running_commit = store
+            .observe_artifacts(
+                run2_id,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::CleanupObserved {
+                                key: effect2,
+                                cleanup: OperationCleanup::Confirmed,
+                            },
+                        },
+                        UnixMillis(17),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Returned {
+                                key: effect2,
+                                output: running_return.reference().clone(),
+                                finish_turn: false,
+                            },
+                        },
+                        UnixMillis(18),
+                    ),
+                ],
+                vec![running_return],
+                vec![],
+            )
+            .await
+            .expect("Running return referencing Run 1's projected image must commit");
+
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer);
+        let running_bytes = artifacts
+            .with_content(
+                maka_agent_state::artifacts::ArtifactScope {
+                    owner: owner.clone(),
+                    session: session_id.into(),
+                    run: run2_id,
+                    through: running_commit.head.revision,
+                },
+                artifact_id.clone(),
+                |_artifact, reader| {
+                    let mut buf = Vec::new();
+                    reader.read_to_end(&mut buf).unwrap();
+                    buf
+                },
+            )
+            .await
+            .unwrap()
+            .expect("cross-Run image must be readable at the Running cut before Cell completion");
+        assert_eq!(running_bytes, PNG_1X1);
+
+        let completed2_commit = store
+            .append(
+                &claim2,
+                running_commit.head,
+                vec![Change::new(
+                    Fact::Cell {
+                        event: CellEvent::Completed {
+                            cell: cell_id,
+                            result: cell_obs.reference().clone(),
+                            publication: SessionPublication {
+                                values: BTreeMap::new(),
+                                loaded_tools: None,
+                            },
+                        },
+                    },
+                    UnixMillis(19),
+                )],
+                vec![cell_obs],
+            )
+            .await
+            .expect(
+                "same-session cross-Run CellEvent::Completed must bind Run 1's projected image",
+            );
+
+        // An Interrupted cell carrying a foreign-session image in prior_output must still commit
+        // its terminal interruption without granting the foreign image.
+        let effect3 = ExternalEffectKey {
+            task: task2,
+            operation: uuid::Uuid::new_v4(),
+        };
+        let effect3_desc = ContentBlob::json(&ExternalEffectDescriptor {
+            schema_version: SCHEMA_VERSION,
+            protocol: "maka.agent.native.external/v1".into(),
+            execution: ExecutionIdentity {
+                session_id: session_id.into(),
+                turn_id: "turn-gen-2".into(),
+                run_id: run2_id,
+            },
+            key: effect3,
+            origin: ToolOrigin::External {
+                task: task2,
+                operation: effect3.operation,
+                package_id: "maka.agent".into(),
+                entry_id: "agent".into(),
+                activation: "act-2".into(),
+            },
+            operation_id: format!("external:{}:{}", effect3.task, effect3.operation),
+            name: NAME.into(),
+            input: json!({}),
+            definition: declaration().definition,
+            catalog_digest: placeholder2_ref.digest.clone(),
+            resources: vec![],
+        })
+        .unwrap();
+        let cell3_owner = CellOwner::External {
+            run: run2_id,
+            key: effect3,
+        };
+        let cell3_id = cell3_owner.cell_id().unwrap();
+        let source3_blob =
+            ContentBlob::json(&json!({ "source": "throw new Error('boom')" })).unwrap();
+        let vm3_blob = ContentBlob::json(&json!({ "vm": "js" })).unwrap();
+        let interrupt_report = ContentBlob::json(&maka_agent_facts::cells::CellInterruption {
+            cell: cell3_id,
+            diagnostic: "script threw".into(),
+            children: BTreeMap::new(),
+            prior_output: Some(maka_agent_facts::cells::CellPriorOutput {
+                content: vec![
+                    CellOutput::Image {
+                        image: ImageOutput {
+                            mime_type: "image/png".into(),
+                            reference: StorageRef::SessionFile {
+                                session_id: "other-session".into(),
+                                relative_path: "foreign-art".into(),
+                            },
+                            detail: None,
+                        },
+                    },
+                    CellOutput::Image {
+                        image: ImageOutput {
+                            mime_type: "image/png".into(),
+                            reference: StorageRef::SessionFile {
+                                session_id: session_id.into(),
+                                relative_path: "preview.png".into(),
+                            },
+                            detail: None,
+                        },
+                    },
+                ],
+            }),
+        })
+        .unwrap();
+        let effect3_commit = store
+            .append(
+                &claim2,
+                completed2_commit.head,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Prepared {
+                                key: effect3,
+                                descriptor: effect3_desc.reference().clone(),
+                            },
+                        },
+                        UnixMillis(20),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Admitted {
+                                key: effect3,
+                                approval: None,
+                            },
+                        },
+                        UnixMillis(21),
+                    ),
+                ],
+                vec![effect3_desc],
+            )
+            .await
+            .unwrap();
+        let start3_commit = store
+            .append(
+                &claim2,
+                effect3_commit.head,
+                vec![
+                    Change {
+                        id: cell3_id.started_fact_id(),
+                        at: UnixMillis(22),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell: cell3_id,
+                                owner: cell3_owner,
+                                source: source3_blob.reference().clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::VmBound {
+                                cell: cell3_id,
+                                binding: CellVmBinding {
+                                    runtime: "js".into(),
+                                    version: 1,
+                                    descriptor: vm3_blob.reference().clone(),
+                                },
+                            },
+                        },
+                        UnixMillis(23),
+                    ),
+                ],
+                vec![source3_blob, vm3_blob],
+            )
+            .await
+            .unwrap();
+        let interrupt_commit = store
+            .append(
+                &claim2,
+                start3_commit.head,
+                vec![Change::new(
+                    Fact::Cell {
+                        event: CellEvent::Interrupted {
+                            cell: cell3_id,
+                            report: interrupt_report.reference().clone(),
+                        },
+                    },
+                    UnixMillis(24),
+                )],
+                vec![interrupt_report],
+            )
+            .await
+            .expect("CellEvent::Interrupted with foreign prior_output image must still commit terminal state");
+        let foreign = artifacts
+            .get(
+                maka_agent_state::artifacts::ArtifactScope {
+                    owner: owner.clone(),
+                    session: session_id.into(),
+                    run: run2_id,
+                    through: interrupt_commit.head.revision,
+                },
+                "foreign-art".into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            foreign.is_none(),
+            "foreign-session image in interrupted prior_output must not be bound or granted"
+        );
+
+        artifacts
+            .rebuild_session(maka_agent_state::artifacts::SessionScope {
+                owner,
+                session: session_id.into(),
+            })
+            .await
+            .expect("session artifact rebuild must succeed in causal run order even when run2 UUID < run1 UUID");
     }
 }

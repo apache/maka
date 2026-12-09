@@ -428,17 +428,15 @@ impl Statement for Rebuild {
                 after = id;
             }
         }
-        let mut after = String::new();
-        loop {
-            let runs=c.prepare_cached("SELECT run FROM agent_run_specs WHERE session=? AND owner=? AND run>? ORDER BY run LIMIT 128")?.query_map(params![self.0.session,owner,after],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-            if runs.is_empty() {
-                break;
-            }
-            for run in runs {
-                let id: RunId = serde_json::from_value(serde_json::Value::String(run.clone()))?;
-                tool::rebuild(c, id)?;
-                after = run;
-            }
+        let runs = c
+            .prepare_cached(
+                "SELECT s.run FROM agent_run_specs s LEFT JOIN agent_runs r ON r.run = s.run WHERE s.session = ? AND s.owner = ? ORDER BY COALESCE(r.admission_sequence, 0), s.run",
+            )?
+            .query_map(params![self.0.session, owner], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for run in runs {
+            let id: RunId = serde_json::from_value(serde_json::Value::String(run))?;
+            tool::rebuild(c, id)?;
         }
         Ok(Prepared {
             value: (),

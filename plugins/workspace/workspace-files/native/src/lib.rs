@@ -399,9 +399,6 @@ async fn execute(
                             .await
                             .map_err(failed)?
                             .ok_or_else(|| failed("Attachment was not found in this Session"))?;
-                        if record.source != maka_agent_facts::artifact::ArtifactSource::UserUpload {
-                            return Err(failed("Attachment was not found in this Session"));
-                        }
                         id = record.id;
                         request
                             .bind_resource(&ResourceAddress::Attachment(id.clone()))

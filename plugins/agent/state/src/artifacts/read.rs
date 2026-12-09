@@ -231,7 +231,7 @@ impl Query for Source {
         }))
     }
 }
-fn producer_scope(
+pub(super) fn producer_scope(
     c: &Connection,
     session: SessionScope,
     id: &str,

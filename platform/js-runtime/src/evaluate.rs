@@ -97,7 +97,7 @@ pub(crate) async fn evaluate(
                 check(emit({{kind:"image",image:{{mimeType,ref,detail}}}}));
             }},
             audio: (value) => media("audio", value?.audio_url ?? value),
-            generatedImage: (value) => {{ media("image", value.image_url); if (value.output_hint) text(value.output_hint); }},
+            generatedImage: (value) => {{ if (value?.ref) {{ helpers.image(value); }} else {{ media("image", value?.image_url); }} if (value?.output_hint) text(value.output_hint); }},
             notify: (value) => {{
                 const content = typeof value === "string" ? value : stringify(value);
                 check(notify(content === undefined ? "undefined" : content));

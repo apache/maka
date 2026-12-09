@@ -106,17 +106,65 @@ struct Declaration {
     origin: BindingOrigin,
     result: ContentRef,
 }
+pub(super) struct ProjectedImageBinding {
+    pub fact: FactId,
+    pub revision: u64,
+    pub source: ContentRef,
+    pub origin: BindingOrigin,
+    pub images: Vec<maka_agent_facts::tool_output::ImageOutput>,
+}
+struct ReturnScan {
+    declarations: Vec<Declaration>,
+    projected_images: Vec<ProjectedImageBinding>,
+}
 fn declarations(
     c: &Connection,
     run: RunId,
     facts: &[RecordedFact],
-) -> Result<Vec<Declaration>, StoreError> {
+) -> Result<ReturnScan, StoreError> {
     let mut records = Vec::new();
+    let mut projected_images = Vec::new();
     for recorded in facts {
-        let (origin, result, artifacts) = match &recorded.fact {
-            Fact::LocalToolReturned { tool, result, .. }
-            | Fact::HostToolResultRecorded { tool, result, .. } => {
-                (BindingOrigin::Tool { tool: tool.clone() }, result, None)
+        if recorded.run != run {
+            match &recorded.fact {
+                Fact::LocalToolReturned { .. }
+                | Fact::HostToolResultRecorded { .. }
+                | Fact::Cell {
+                    event:
+                        CellEvent::LocalChildReturned { .. } | CellEvent::ChildResultRecorded { .. },
+                }
+                | Fact::ExternalEffect {
+                    event: maka_agent_facts::external_effects::ExternalEffectEvent::Returned { .. },
+                } => return Err(invalid("artifact fact belongs to another Run")),
+                _ => continue,
+            }
+        }
+        let (origin, result, artifacts, images) = match &recorded.fact {
+            Fact::LocalToolReturned { tool, result, .. } => {
+                let returned: ToolReturn<super::cell::ToolReturnBody> =
+                    owned_decode(c, run, result)?;
+                returned.validate().map_err(invalid)?;
+                let images = returned
+                    .body
+                    .projection
+                    .map(super::cell::ProjectionView::into_images)
+                    .unwrap_or_default();
+                (
+                    BindingOrigin::Tool { tool: tool.clone() },
+                    result,
+                    returned.artifacts,
+                    images,
+                )
+            }
+            Fact::HostToolResultRecorded { tool, result, .. } => {
+                let returned: ToolReturn<IgnoredAny> = owned_decode(c, run, result)?;
+                returned.validate().map_err(invalid)?;
+                (
+                    BindingOrigin::Tool { tool: tool.clone() },
+                    result,
+                    returned.artifacts,
+                    Vec::new(),
+                )
             }
             Fact::Cell {
                 event:
@@ -132,14 +180,19 @@ fn declarations(
                         result,
                         ..
                     },
-            } => (
-                BindingOrigin::CellChild {
-                    cell: *cell,
-                    operation: *operation,
-                },
-                result,
-                None,
-            ),
+            } => {
+                let returned: ToolReturn<IgnoredAny> = owned_decode(c, run, result)?;
+                returned.validate().map_err(invalid)?;
+                (
+                    BindingOrigin::CellChild {
+                        cell: *cell,
+                        operation: *operation,
+                    },
+                    result,
+                    returned.artifacts,
+                    Vec::new(),
+                )
+            }
             Fact::ExternalEffect {
                 event:
                     maka_agent_facts::external_effects::ExternalEffectEvent::Returned {
@@ -152,26 +205,22 @@ fn declarations(
                 struct Manifest {
                     #[serde(default)]
                     artifacts: Vec<PublishedArtifact>,
+                    #[serde(default)]
+                    projection: Option<super::cell::ProjectionView>,
                 }
                 let manifest: Manifest = owned_decode(c, run, output)?;
+                let images = manifest
+                    .projection
+                    .map(super::cell::ProjectionView::into_images)
+                    .unwrap_or_default();
                 (
                     BindingOrigin::ExternalTool { key: *key },
                     output,
-                    Some(manifest.artifacts),
+                    manifest.artifacts,
+                    images,
                 )
             }
             _ => continue,
-        };
-        if recorded.run != run {
-            return Err(invalid("artifact fact belongs to another Run"));
-        }
-        let artifacts = match artifacts {
-            Some(artifacts) => artifacts,
-            None => {
-                let returned: ToolReturn<IgnoredAny> = owned_decode(c, run, result)?;
-                returned.validate().map_err(invalid)?;
-                returned.artifacts
-            }
         };
         let mut ids = BTreeSet::new();
         for record in artifacts {
@@ -186,8 +235,20 @@ fn declarations(
                 result: result.clone(),
             });
         }
+        if !images.is_empty() {
+            projected_images.push(ProjectedImageBinding {
+                fact: recorded.id,
+                revision: recorded.revision,
+                source: result.clone(),
+                origin,
+                images,
+            });
+        }
     }
-    Ok(records)
+    Ok(ReturnScan {
+        declarations: records,
+        projected_images,
+    })
 }
 pub(super) fn run_spec(c: &Connection, run: RunId) -> Result<RunSpec, StoreError> {
     let row:Option<(u32,Vec<u8>)>=c.query_row("SELECT r.schema_version,maka_content_bytes(c.payload,c.encoding) FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",[run.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -332,8 +393,8 @@ pub(crate) fn append(
     batch: &ArtifactBatch,
 ) -> Result<(), StoreError> {
     let checked = batch.checked()?;
-    let declarations = declarations(c, run, facts)?;
-    if declarations.is_empty() && checked.is_empty() {
+    let scan = declarations(c, run, facts)?;
+    if scan.declarations.is_empty() && scan.projected_images.is_empty() && checked.is_empty() {
         return project_inputs(c, run, facts);
     }
     let spec = run_spec(c, run)?;
@@ -349,7 +410,7 @@ pub(crate) fn append(
             )
         })
         .collect();
-    for declaration in &declarations {
+    for declaration in &scan.declarations {
         let record = &declaration.record;
         if let Some(prepared) = pending.remove(&(
             record.artifact.session_id.as_str(),
@@ -377,6 +438,7 @@ pub(crate) fn append(
             "pending artifact has no canonical tool-return manifest",
         ));
     }
+    super::cell::bind_projected(c, run, &spec, &scan.projected_images)?;
     project_inputs(c, run, facts)
 }
 fn project_inputs(c: &Connection, run: RunId, facts: &[RecordedFact]) -> Result<(), StoreError> {
@@ -405,13 +467,15 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<(), StoreError> {
                 super::input::admit(c, run, &spec, recorded.id)?;
             }
         }
-        for declaration in declarations(c, run, &facts)? {
+        let scan = declarations(c, run, &facts)?;
+        for declaration in &scan.declarations {
             let retained:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM agent_run_content p JOIN contents x ON x.id=p.content_id WHERE p.run=? AND x.content_sha256=?)",params![run.to_string(),declaration.record.payload.digest],|r|r.get(0))?;
             if !retained {
                 return Err(invalid("canonical artifact evidence pin is missing"));
             }
-            project(c, run, &spec, &declaration)?;
+            project(c, run, &spec, declaration)?;
         }
+        super::cell::bind_projected(c, run, &spec, &scan.projected_images)?;
         project_inputs(c, run, &facts)?;
     }
     Ok(())

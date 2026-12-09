@@ -20,7 +20,6 @@
 use super::*;
 use maka_agent_api::contract::cross_root::{ENDPOINT, READ, ReadOutput};
 use maka_agent_facts::{
-    artifact::ArtifactSource,
     durable::RunOwner,
     read::{ReadInput, ReadRequest, ResourceAddress},
 };
@@ -77,7 +76,6 @@ pub async fn read_attachment(
             .resolve(scope.clone(), attachment_id)
             .await
             .map_err(failed)?
-            .filter(|record| record.source == ArtifactSource::UserUpload)
             .ok_or_else(|| failed("Attachment was not found in the target Session"))?;
         attachment_id = record.id;
         request
