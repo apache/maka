@@ -95,7 +95,9 @@ pub(crate) mod quiescence;
 mod removal;
 pub use content::{ContentBlob, ImmutableContentBody};
 pub use publication::PublicationRead;
-pub use quiescence::{SessionObligation, SessionQuiescence, SessionQuiescenceGuard};
+pub use quiescence::{
+    SessionObligation, SessionQuiescence, SessionQuiescenceGuard, unarchived_descendants_in_tx,
+};
 
 /// A trusted native domain's read-only check on the original Root transaction.
 /// It must not start effects, re-enter the writer, or reconstruct authority from data.

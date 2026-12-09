@@ -392,7 +392,7 @@ export function createConversationUi(
   context: UiContext<UiHost, JSX.Element>,
   host: Host,
   window: ConversationWindow,
-  side?: { browsing: Browsing },
+  side?: { browsing: Browsing; botSession?: ReturnType<typeof signal<string | null | undefined>> },
 ) {
   const runtime = context.runtime;
   const shell = signal<ConversationShell | null>(null);
@@ -1783,7 +1783,7 @@ export function createConversationUi(
   // The Bot is one persistent Session per installation; the first open creates it
   // in the current conversation's workspace, later opens return the same Session.
   // `undefined` until the Host has answered; then the Bot Session or `null` for none.
-  const botSession = signal<string | null | undefined>(undefined);
+  const botSession = side?.botSession ?? signal<string | null | undefined>(undefined);
   const botWorkers = createBotWorkers(
     host,
     () => botSession() ?? null,
@@ -2091,7 +2091,7 @@ export function createConversationUi(
     if (alive) botSession.set(head.sessionId ?? null);
     return head.sessionId ?? null;
   };
-  void refreshBotSession().catch(() => {});
+  if (!side?.botSession) void refreshBotSession().catch(() => {});
   const commandBot = (context: ActionContext) => {
     const sessionId = context.sessionId;
     if (!closeCommand(context)) return;
@@ -2118,13 +2118,13 @@ export function createConversationUi(
       })();
     });
   };
-  // An explicit start over: archives the current Bot and opens a new one. The new Bot starts
-  // empty; the old one's conversation stays readable, but its checklist and schedule stay behind.
   const restartBot = async () => {
     const current = botSession();
     const owner = handle();
     if (!alive || !current || owner?.sessionId !== current) return;
-    let observed = await host.query('agent', 'observe', { sessionId: current });
+    const observed = await host.query('agent', 'observe', { sessionId: current });
+    const originalTitle = observed.session.title;
+    const originalLabels = observed.session.labels;
     // Date the old Bot first, so the archived one is told apart from the new one.
     const now = new Date();
     const two = (value: number) => String(value).padStart(2, '0');
@@ -2132,23 +2132,41 @@ export function createConversationUi(
     const renamed = await control('metadata', {
       sessionId: current,
       expectedRevision: observed.session.revision,
-      title: `${observed.session.title} · ${stamp}`,
-      labels: observed.session.labels,
+      title: `${originalTitle} · ${stamp}`,
+      labels: originalLabels,
     });
     if (renamed.kind !== 'committed')
       throw new UiError('The current Bot could not be renamed: {reason}', {
         reason: renamed.reason ?? renamed.kind,
       });
-    observed = await host.query('agent', 'observe', { sessionId: current });
-    const archived = await control('changeSession', {
-      sessionId: current,
-      expectedRevision: observed.session.revision,
-      action: 'archive',
-    });
-    if (archived.kind !== 'changed')
+    const revertRename = () =>
+      control('metadata', {
+        sessionId: current,
+        expectedRevision: renamed.session.revision,
+        title: originalTitle,
+        labels: originalLabels,
+      }).catch(() => {});
+    let archived;
+    try {
+      archived = await control('changeSession', {
+        sessionId: current,
+        expectedRevision: renamed.session.revision,
+        action: 'archive',
+      });
+    } catch (reason) {
+      await revertRename();
+      throw reason;
+    }
+    if (archived.kind !== 'changed') {
+      if (archived.kind !== 'revision_conflict') await revertRename();
+      if (archived.kind === 'rejected' && archived.reason === 'busy')
+        throw new UiError(
+          'Maka Bot or one of its sub-conversations is still active, has queued messages, or needs your input. Finish it before starting over.',
+        );
       throw new UiError('The current Bot could not be archived: {reason}', {
         reason: archived.reason ?? archived.kind,
       });
+    }
     const result = await control('openBot', {});
     if (!alive) return;
     if (result.kind !== 'opened')
@@ -2523,6 +2541,10 @@ export function createConversationUi(
         rootsOnly: false,
       });
       const botHead = watchBotHead(host);
+      effect(() => {
+        const head = botHead();
+        if (alive && head) botSession.set(head.sessionId ?? null);
+      });
       notificationCatalogs = [sessions, waiting];
       notificationBotHeadRef.set(() => botHead());
       const notificationSessions = computed(() => {
@@ -3583,6 +3605,7 @@ export function createConversationUi(
     focused: paneFocused,
     command: invokeOwn,
     browsing,
+    botSession,
     sessionHandle,
     navigation(input: ConversationNavigationInput<JSX.Element>) {
       bind(input.shell);

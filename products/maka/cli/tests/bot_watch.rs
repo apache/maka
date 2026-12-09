@@ -1174,3 +1174,770 @@ fn migration_v86_rewrites_retired_not_your_worker_records_in_place() {
     assert_eq!(other_id, legacy_content_id);
     assert_eq!(other_bytes.as_slice(), legacy_outcome);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let created_sessions: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let created_for_mock = created_sessions.clone();
+    let mock_nonce = nonce.clone();
+
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let text = message_text(request);
+            for message in &request.messages {
+                if message.role == NormalizedRole::Tool
+                    && let Ok(body) = serde_json::from_str::<Value>(message.text.as_str())
+                    && let Some(id) = body.pointer("/session/id").and_then(Value::as_str)
+                    && let Some(title) = body.pointer("/session/title").and_then(Value::as_str)
+                {
+                    let mut guard = created_for_mock.lock().unwrap();
+                    if !guard.iter().any(|(_, existing)| existing == id) {
+                        guard.push((title.to_owned(), id.to_owned()));
+                    }
+                }
+            }
+            if let Some(title) = text
+                .split_whitespace()
+                .rev()
+                .find_map(|tok| tok.strip_prefix(&format!("spawn-{mock_nonce}:")))
+            {
+                let call_id = format!("spawn-{title}");
+                let already_created = request.messages.iter().any(|m| {
+                    m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some(&call_id)
+                });
+                if already_created {
+                    return TurnPlan::new()
+                        .with_response_id("spawn-done")
+                        .push_text(format!("spawned-{title}"))
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::Stop);
+                }
+                if !request.tools.iter().any(|t| t.name == "SessionCreate") {
+                    return TurnPlan::new()
+                        .with_response_id("spawn-search")
+                        .push_tool_call(
+                            format!("search-{title}"),
+                            "tool_search",
+                            json!({ "query": "SessionCreate", "limit": 5 }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("spawn-call")
+                    .push_tool_call(call_id, "SessionCreate", json!({ "title": title }))
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+            if text.contains(&format!("block-child-{mock_nonce}")) {
+                let asked = request.messages.iter().any(|m| {
+                    m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some("ask-busy")
+                });
+                if !asked {
+                    if !request.tools.iter().any(|t| t.name == "AskUserQuestion") {
+                        return TurnPlan::new()
+                            .with_response_id("busy-search")
+                            .push_tool_call(
+                                "busy-search-call",
+                                "tool_search",
+                                json!({ "query": "AskUserQuestion", "limit": 5 }),
+                            )
+                            .with_usage(Usage::new(10, 5))
+                            .finish(FinishReason::ToolCalls);
+                    }
+                    return TurnPlan::new()
+                        .with_response_id("busy-ask")
+                        .push_tool_call(
+                            "ask-busy",
+                            "AskUserQuestion",
+                            json!({
+                                "questions": [{
+                                    "question": "Hold worker open?",
+                                    "options": [{ "label": "Yes" }, { "label": "No" }],
+                                }]
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("busy-done")
+                    .push_text("worker-unblocked")
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::Stop);
+            }
+            TurnPlan::new()
+                .with_response_id("idle")
+                .push_text("ok")
+                .with_usage(Usage::new(10, 5))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+
+    let open_a = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot A" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(open_a["kind"], "opened", "{open_a}");
+    let bot_a = open_a["sessionId"].as_str().unwrap().to_owned();
+
+    // Ordinary root session with its own child to prove non-Bot archiving is untouched.
+    let created_plain = call(
+        &client,
+        "agent",
+        "create",
+        json!({
+            "title": "Plain Parent",
+            "labels": [],
+            "workspace": { "kind": "directory", "path": sandbox.home.to_string_lossy() },
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(created_plain["kind"], "created", "{created_plain}");
+    let plain_parent = created_plain["session"]["id"].as_str().unwrap().to_owned();
+
+    let spawn_under = |parent: String, label: &'static str| {
+        let client = &client;
+        let nonce = &nonce;
+        let backend = &backend;
+        let created_sessions = &created_sessions;
+        async move {
+            let sent = call(
+                client,
+                "agent",
+                "send",
+                json!({
+                    "sessionId": parent,
+                    "message": format!("spawn-{nonce}:{label}"),
+                    "delivery": "queue",
+                    "backend": backend,
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(sent["kind"], "queued", "{sent}");
+            wait_completed(client, &parent, &sent["messageId"]).await;
+            created_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(title, _)| title == label)
+                .map(|(_, id)| id.clone())
+                .unwrap_or_else(|| panic!("expected child {label} to be created under {parent}"))
+        }
+    };
+
+    let worker_a1 = spawn_under(bot_a.clone(), "worker-a1").await;
+    let grandchild_a2 = spawn_under(worker_a1.clone(), "grandchild-a2").await;
+    let plain_child = spawn_under(plain_parent.clone(), "plain-child").await;
+
+    // Reset Bot A once worker_a1's completion wake on Bot A settles.
+    let mut archived_a = json!(null);
+    for _ in 0..100 {
+        let obs = call(
+            &client,
+            "agent",
+            "sessionRead",
+            json!({ "sessionId": bot_a }),
+            Attachments::new(),
+        )
+        .await;
+        let attempt = call(
+            &client,
+            "agent",
+            "changeSession",
+            json!({
+                "sessionId": bot_a,
+                "expectedRevision": obs["session"]["revision"],
+                "action": "archive",
+            }),
+            Attachments::new(),
+        )
+        .await;
+        if attempt["kind"] == "changed" {
+            archived_a = attempt;
+            break;
+        }
+        assert_eq!(attempt["reason"], "busy", "{attempt}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(archived_a["kind"], "changed", "{archived_a}");
+
+    let open_b = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot B" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(open_b["kind"], "opened", "{open_b}");
+    assert_eq!(open_b["created"], true, "{open_b}");
+    let bot_b = open_b["sessionId"].as_str().unwrap().to_owned();
+    assert_ne!(bot_b, bot_a);
+
+    for id in [&bot_a, &worker_a1, &grandchild_a2] {
+        let obs = call(
+            &client,
+            "agent",
+            "sessionRead",
+            json!({ "sessionId": id }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            obs["session"]["archived"], true,
+            "expected Bot A descendant {id} to be archived: {obs}"
+        );
+    }
+
+    let active_list = call(
+        &client,
+        "agent",
+        "list",
+        json!({
+            "filter": "all",
+            "rootsOnly": true,
+            "position": { "kind": "start" },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let active_ids: Vec<&str> = active_list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(active_ids.contains(&bot_b.as_str()), "{active_ids:?}");
+    assert!(
+        active_ids.contains(&plain_parent.as_str()),
+        "{active_ids:?}"
+    );
+    assert!(!active_ids.contains(&bot_a.as_str()), "{active_ids:?}");
+    assert!(!active_ids.contains(&worker_a1.as_str()), "{active_ids:?}");
+    assert!(
+        !active_ids.contains(&grandchild_a2.as_str()),
+        "{active_ids:?}"
+    );
+
+    let archived_list = call(
+        &client,
+        "agent",
+        "list",
+        json!({
+            "filter": "archived",
+            "rootsOnly": false,
+            "position": { "kind": "start" },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let archived_ids: Vec<&str> = archived_list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(archived_ids.contains(&bot_a.as_str()), "{archived_ids:?}");
+    assert!(
+        archived_ids.contains(&worker_a1.as_str()),
+        "{archived_ids:?}"
+    );
+    assert!(
+        archived_ids.contains(&grandchild_a2.as_str()),
+        "{archived_ids:?}"
+    );
+
+    // Atomic rejection when a Bot descendant is busy: neither Bot B nor its idle sibling is archived.
+    let worker_b_idle = spawn_under(bot_b.clone(), "worker-b-idle").await;
+    let worker_b_busy = spawn_under(bot_b.clone(), "worker-b-busy").await;
+    let busy_sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": worker_b_busy,
+            "message": format!("block-child-{nonce}"),
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(busy_sent["kind"], "queued", "{busy_sent}");
+
+    let mut pending_request_id = None;
+    for _ in 0..200 {
+        let pending = call(
+            &client,
+            "agent",
+            "pendingInteractions",
+            json!({ "sessionId": worker_b_busy }),
+            Attachments::new(),
+        )
+        .await;
+        if let Some(req) = pending["entries"]
+            .as_array()
+            .and_then(|entries| entries.first())
+            .and_then(|entry| entry["requestId"].as_str())
+        {
+            pending_request_id = Some(req.to_owned());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let request_id = pending_request_id.expect("busy worker must reach pending AskUserQuestion");
+
+    let bot_b_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": bot_b }),
+        Attachments::new(),
+    )
+    .await;
+    let rejected_b = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": bot_b,
+            "expectedRevision": bot_b_obs["session"]["revision"],
+            "action": "archive",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(rejected_b["kind"], "rejected", "{rejected_b}");
+    assert_eq!(rejected_b["reason"], "busy", "{rejected_b}");
+
+    for id in [&bot_b, &worker_b_idle, &worker_b_busy] {
+        let obs = call(
+            &client,
+            "agent",
+            "sessionRead",
+            json!({ "sessionId": id }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            obs["session"]["archived"], false,
+            "rejected archive must leave {id} unarchived: {obs}"
+        );
+    }
+
+    // Answer the busy worker, then archive Bot B cleanly.
+    let answered = call(
+        &client,
+        "agent",
+        "respond",
+        json!({
+            "sessionId": worker_b_busy,
+            "requestId": request_id,
+            "answer": { "kind": "question", "answers": ["Yes"] },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(answered["kind"], "recorded", "{answered}");
+    wait_completed(&client, &worker_b_busy, &busy_sent["messageId"]).await;
+
+    // Wait briefly for Bot B's wake pass (if any) to settle before archiving Bot B.
+    let mut archived_b = json!(null);
+    for _ in 0..100 {
+        let obs = call(
+            &client,
+            "agent",
+            "sessionRead",
+            json!({ "sessionId": bot_b }),
+            Attachments::new(),
+        )
+        .await;
+        let attempt = call(
+            &client,
+            "agent",
+            "changeSession",
+            json!({
+                "sessionId": bot_b,
+                "expectedRevision": obs["session"]["revision"],
+                "action": "archive",
+            }),
+            Attachments::new(),
+        )
+        .await;
+        if attempt["kind"] == "changed" {
+            archived_b = attempt;
+            break;
+        }
+        assert_eq!(attempt["reason"], "busy", "{attempt}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(archived_b["kind"], "changed", "{archived_b}");
+    for id in [&bot_b, &worker_b_idle, &worker_b_busy] {
+        let obs = call(
+            &client,
+            "agent",
+            "sessionRead",
+            json!({ "sessionId": id }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(obs["session"]["archived"], true, "{obs}");
+    }
+
+    let plain_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": plain_parent }),
+        Attachments::new(),
+    )
+    .await;
+    let archived_plain = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": plain_parent,
+            "expectedRevision": plain_obs["session"]["revision"],
+            "action": "archive",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(archived_plain["kind"], "changed", "{archived_plain}");
+    let plain_child_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": plain_child }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        plain_child_obs["session"]["archived"], false,
+        "archiving an ordinary non-Bot session must not cascade-archive its child: {plain_child_obs}"
+    );
+
+    // Restoring a replaced former Bot turns it into an ordinary session: archiving it later
+    // must not cascade-archive children created after restore.
+    let bot_a_archived_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": bot_a }),
+        Attachments::new(),
+    )
+    .await;
+    let restored_a = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": bot_a,
+            "expectedRevision": bot_a_archived_obs["session"]["revision"],
+            "action": "restore",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(restored_a["kind"], "changed", "{restored_a}");
+    let restored_child = spawn_under(bot_a.clone(), "restored-former-bot-child").await;
+    let bot_a_restored_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": bot_a }),
+        Attachments::new(),
+    )
+    .await;
+    let rearchived_a = call(
+        &client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": bot_a,
+            "expectedRevision": bot_a_restored_obs["session"]["revision"],
+            "action": "archive",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(rearchived_a["kind"], "changed", "{rearchived_a}");
+    let restored_child_obs = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": restored_child }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        restored_child_obs["session"]["archived"], false,
+        "re-archiving a restored former Bot must not cascade-archive its children: {restored_child_obs}"
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Arc::new(
+        maka_event_log::root::RootOwner::create(
+            &dir.path().join("state"),
+            &maka_event_log::root::RootNamespaces {
+                ownership: dir.path().join("owners"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+    let db_path = root
+        .canonical_path()
+        .join(maka_event_log::root::ROOT_DATABASE);
+    let mut pre_v87: Vec<maka_event_log::migration::Migration> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS.iter())
+        .filter(|m| m.version < 87)
+        .cloned()
+        .collect();
+    pre_v87.sort_by_key(|m| m.version);
+    let mut all_migrations: Vec<maka_event_log::migration::Migration> =
+        maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(maka_agent_state::MIGRATIONS.iter())
+            .cloned()
+            .collect();
+    all_migrations.sort_by_key(|m| m.version);
+
+    let store = maka_event_log::RootStore::open(root.clone(), &pre_v87)
+        .await
+        .unwrap();
+
+    let prefix = "ma_test_";
+    let bot_archived = format!("{prefix}bot_archived");
+    let child_idle = format!("{prefix}child_idle");
+    let child_already_archived = format!("{prefix}child_archived");
+    let grandchild_idle = format!("{prefix}grandchild_idle");
+    let child_busy = format!("{prefix}child_busy");
+    let child_legacy_pub_unsettled = format!("{prefix}child_legacy_pub_unsettled");
+    let child_legacy_pub_settled = format!("{prefix}child_legacy_pub_settled");
+    let bot_legacy = format!("{prefix}bot_legacy");
+    let legacy_child = format!("{prefix}legacy_child");
+    let bot_active = format!("{prefix}bot_active");
+    let active_child = format!("{prefix}active_child");
+    let plain_archived = format!("{prefix}plain_archived");
+    let plain_child = format!("{prefix}plain_child");
+
+    for (id, parent, archived) in [
+        (&bot_archived, None, true),
+        (&child_idle, Some(bot_archived.as_str()), false),
+        (&child_already_archived, Some(bot_archived.as_str()), true),
+        (
+            &grandchild_idle,
+            Some(child_already_archived.as_str()),
+            false,
+        ),
+        (&child_busy, Some(bot_archived.as_str()), false),
+        (
+            &child_legacy_pub_unsettled,
+            Some(bot_archived.as_str()),
+            false,
+        ),
+        (
+            &child_legacy_pub_settled,
+            Some(bot_archived.as_str()),
+            false,
+        ),
+        (&bot_legacy, None, true),
+        (&legacy_child, Some(bot_legacy.as_str()), false),
+        (&bot_active, None, false),
+        (&active_child, Some(bot_active.as_str()), false),
+        (&plain_archived, None, true),
+        (&plain_child, Some(plain_archived.as_str()), false),
+    ] {
+        let config = match parent {
+            Some(p) => json!({ "title": id, "parentSessionId": p }),
+            None => json!({ "title": id }),
+        };
+        store.create_session(id, id, &config, 1000).await.unwrap();
+        if archived {
+            store
+                .set_session_archived::<Value>(id, true, 1001)
+                .await
+                .unwrap();
+        }
+    }
+    drop(store);
+
+    let catalog_rev_before: i64;
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        maka_event_log::content::register_sql_functions(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO plugin_data (package_id, scope_id, key, revision, value_json)
+             VALUES ('maka.bot', 'profile', ?1, 1, '{}')",
+            [format!("{prefix}former/{bot_archived}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO plugin_data (package_id, scope_id, key, revision, value_json)
+             VALUES ('maka.bot', 'profile', ?1, 1, ?2)",
+            [
+                format!("{prefix}outbox/{bot_legacy}/head"),
+                json!({ "through": 1 }).to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO plugin_data (package_id, scope_id, key, revision, value_json)
+             VALUES ('maka.bot', 'profile', ?1, 1, ?2)",
+            [
+                format!("{prefix}bot"),
+                json!({ "sessionId": bot_active }).to_string(),
+            ],
+        )
+        .unwrap();
+
+        let owner_json = json!({
+            "deployment": "00000000-0000-0000-0000-000000000001",
+            "namespace": ["agent"],
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO agent_queue_items (session, request, message, owner, position, lane, target_run, state, accepted_run, shared, entry_json)
+             VALUES (?1, 'req-busy', 'msg-busy', ?2, 1, 'queue', NULL, 'pending', NULL, 0, '{}')",
+            [&child_busy, &owner_json],
+        )
+        .unwrap();
+
+        // Seed schema_version=1 terminal runs with unsettled vs settled external publications
+        // to prove v87 avoids live sql::load, skips unsettled rows, and archives settled ones.
+        let spec_cid =
+            maka_event_log::content::put(&conn, "sha256:v87-legacy-spec", b"{}").unwrap();
+        for (run_id, session_id, fact_id, pub_id, task_id, body) in [
+            (
+                "run-v1-pub-unsettled",
+                &child_legacy_pub_unsettled,
+                "fact-v1-pub-unsettled",
+                "pub-unsettled",
+                "task-unsettled",
+                json!({ "itemCount": 1, "admitted": 1, "settled": 0, "abandoned": false }),
+            ),
+            (
+                "run-v1-pub-settled",
+                &child_legacy_pub_settled,
+                "fact-v1-pub-settled",
+                "pub-settled",
+                "task-settled",
+                json!({ "itemCount": 1, "admitted": 1, "settled": 1, "abandoned": false }),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO agent_run_specs (run, schema_version, owner, session, spec_content_id)
+                 VALUES (?1, 1, ?2, ?3, ?4)",
+                rusqlite::params![run_id, &owner_json, session_id, spec_cid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_runs (run, schema_version, owner, session, admission_sequence, local, revision, control_version, stopped, terminal, tokens, retries, cancelled_by_risk, replans)
+                 VALUES (?1, 1, ?2, ?3, 1, 1, 1, 0, 0, ?4, 0, 0, 0, '[]')",
+                rusqlite::params![run_id, &owner_json, session_id, json!("completed").to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_facts (id, run, revision, schema_version, at, body_content_id)
+                 VALUES (?1, ?2, 1, 1, 1000, ?3)",
+                rusqlite::params![fact_id, run_id, spec_cid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_external_publications (run, publication, task, revision, body)
+                 VALUES (?1, ?2, ?3, 1, ?4)",
+                rusqlite::params![run_id, pub_id, task_id, body.to_string()],
+            )
+            .unwrap();
+        }
+
+        catalog_rev_before = conn
+            .query_row(
+                "SELECT revision FROM session_catalog_revision WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    }
+
+    let upgraded = maka_event_log::RootStore::open(root.clone(), &all_migrations)
+        .await
+        .unwrap();
+    drop(upgraded);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let state_of = |id: &str| -> (i64, i64) {
+        conn.query_row(
+            "SELECT archived, revision FROM session_control WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+
+    assert_eq!(state_of(&child_idle), (1, 2));
+    assert_eq!(state_of(&grandchild_idle), (1, 2));
+    assert_eq!(state_of(&legacy_child), (1, 2));
+    assert_eq!(state_of(&child_busy), (0, 1));
+    assert_eq!(state_of(&child_legacy_pub_unsettled), (0, 1));
+    assert_eq!(state_of(&child_legacy_pub_settled), (1, 2));
+    assert_eq!(state_of(&active_child), (0, 1));
+    assert_eq!(state_of(&plain_child), (0, 1));
+
+    let backfilled_former: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM plugin_data WHERE package_id='maka.bot' AND scope_id='profile' AND key=?1)",
+            [format!("{prefix}former/{bot_legacy}")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        backfilled_former,
+        "v87 must backfill former/ marker for legacy outbox-only Bot"
+    );
+
+    let catalog_rev_after: i64 = conn
+        .query_row(
+            "SELECT revision FROM session_catalog_revision WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(catalog_rev_after, catalog_rev_before + 1);
+}
