@@ -1028,8 +1028,6 @@ mod tests {
             .expect("start mock ai");
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let ws_dir = dir.path().join("ws");
-        std::fs::create_dir_all(&ws_dir).expect("create workspace");
         let root = Arc::new(
             RootOwner::create(
                 &dir.path().join("root"),
@@ -1241,10 +1239,6 @@ mod tests {
                                         "access": "read_only",
                                         "requestPermissions": false
                                     },
-                                    "workspaceRoots": [{
-                                        "label": "ws",
-                                        "path": ws_dir.to_string_lossy()
-                                    }],
                                     "tools": []
                                 }
                             }
