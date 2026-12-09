@@ -141,6 +141,11 @@ pub enum Request {
         session: Uuid,
     },
     Status,
+    /// Trusted current-account owner only; read-only active-work idle check.
+    IdleStatus {
+        #[serde(default)]
+        allow_observations: bool,
+    },
     /// Trusted current-account owner only; remote and external UI peers cannot read it.
     Publication {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -167,6 +172,8 @@ pub enum Request {
         allow_idle_connections: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         refuse_active_sessions: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_observations: bool,
     },
     PrepareAccess {
         principal: String,
@@ -220,6 +227,7 @@ pub enum Response {
         result: Result<()>,
     },
     Status(Status),
+    Idle(Result<bool>),
     Publication(Result<Publication>),
     Configured(Result<()>),
     Retired(Result<bool>),

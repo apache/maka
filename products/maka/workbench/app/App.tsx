@@ -103,6 +103,7 @@ import {
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
+import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
@@ -2064,6 +2065,7 @@ function App(
         </Each>
       </HostProvider>
       <Toaster />
+      <UpdateCountdownBanner />
     </View>
   );
 }

@@ -223,6 +223,35 @@ impl Shell {
                         }
                     });
                 });
+            let prefs_controller = Arc::clone(&updater);
+            config.host.handle("updater.setPreferences", move |call| {
+                let patch = match serde_json::from_value::<
+                    crate::updater::prefs::UpdaterPreferencesPatch,
+                >(call.data().clone())
+                {
+                    Ok(patch) => patch,
+                    Err(error) => {
+                        call.reject(format!("Invalid updater preferences: {error}"));
+                        return;
+                    }
+                };
+                match prefs_controller.set_preferences(patch) {
+                    Ok(snapshot) => {
+                        call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null))
+                    }
+                    Err(error) => call.reject(error),
+                }
+            });
+            let cancel_controller = Arc::clone(&updater);
+            config.host.handle(
+                "updater.cancelScheduledRestart",
+                move |call| match cancel_controller.cancel_scheduled_restart() {
+                    Ok(snapshot) => {
+                        call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null))
+                    }
+                    Err(error) => call.reject(error),
+                },
+            );
         }
         let host_runtime = config.runtime.clone().or_else(|| {
             self.updater

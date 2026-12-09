@@ -600,6 +600,43 @@ pub enum RootLeaseAttempt {
 /// Gracefully interrupts and stops the running local Maka Host, then acquires
 /// and returns the State Root's `RootOwner` writer lease so durable execution
 /// has finished draining and no new Host can start while files are swapped.
+/// Non-destructive check for whether the local Maka Host has no active
+/// runs, workers, goals, or in-flight invocations. Open idle desktop windows
+/// and their passive read-only UI subscriptions do not count as busy.
+pub async fn is_host_idle(endpoint: &Path, epoch: Uuid) -> Result<bool, Error> {
+    HostClient::is_idle(endpoint, epoch, true)
+        .await
+        .map_err(|error| Error::HostStop(error.to_string()))
+}
+
+/// Atomically retires the local Maka Host only when no active runs, workers,
+/// goals, or non-observation invocations are in flight, while allowing idle
+/// connected desktop windows. Returns `Ok(None)` without disturbing the Host
+/// when active work is running, or `Ok(Some(RootLease))` once drained.
+pub async fn try_stop_host_if_idle(
+    root: &Path,
+    endpoint: &Path,
+    epoch: Uuid,
+) -> Result<Option<RootLease>, Error> {
+    match HostClient::retire_if_idle_allowing_observations(endpoint, epoch).await {
+        Ok(true) => wait_for_root_release(root, HOST_STOP_TIMEOUT)
+            .await
+            .map(Some),
+        Ok(false) => Ok(None),
+        Err(error) => {
+            if HostClient::status(endpoint, Some(epoch))
+                .await
+                .is_ok_and(|status| !status.closed)
+            {
+                return Err(Error::HostStop(error.to_string()));
+            }
+            wait_for_root_release(root, HOST_STOP_TIMEOUT)
+                .await
+                .map(Some)
+        }
+    }
+}
+
 pub async fn stop_host(root: &Path, endpoint: &Path, epoch: Uuid) -> Result<RootLease, Error> {
     if let Err(error) = HostClient::retire_with_options(endpoint, epoch, true, true).await
         && HostClient::status(endpoint, Some(epoch))

@@ -219,8 +219,10 @@ fn run(
     let (shell, requests) = Shell::new(foreground);
     let (_active_host_tx, active_host_rx) = watch::channel((endpoint, epoch));
     let (updating_tx, updating_rx) = watch::channel(false);
+    let data_dir = config.data_dir.clone().unwrap_or_else(|| root.clone());
     let updater = crate::updater::Controller::new(
         root,
+        data_dir,
         active_host_rx,
         updating_tx,
         shell.exit_sender(),

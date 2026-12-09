@@ -4261,5 +4261,15 @@
   "Could not update the plugin.": "無法更新此外掛。",
   "Could not remove the plugin.": "無法移除此外掛。",
   "Remove plugin": "移除外掛",
-  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "這會從此 Host 移除此外掛及其所有執行個體，你的其他設定保持不變。"
+  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "這會從此 Host 移除此外掛及其所有執行個體，你的其他設定保持不變。",
+  "Automatically check and download updates": "自動檢查並下載更新",
+  "Check in the background and prepare updates automatically. You can still check manually anytime.": "在背景自動檢查並準備好更新。你隨時仍可手動檢查。",
+  "Schedule daily restart to install updates": "每日定時重啟安裝更新",
+  "Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.": "將在設定時間起的 30 分鐘時段內、無執行中任務時重啟，休眠錯過會自動順延至隔日。",
+  "Daily restart time": "每日重啟時間",
+  "Restart hour": "重啟小時",
+  "Restart minute": "重啟分鐘",
+  "Restarting in {seconds}s to update to {version}": "將在 {seconds} 秒後自動重啟並更新至 {version}",
+  "Restart now": "立即重啟",
+  "Skip tonight": "今晚略過"
 }

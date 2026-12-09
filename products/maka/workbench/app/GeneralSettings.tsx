@@ -24,8 +24,8 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import { dictationPreferences as dictation, supportsDictation } from './dictationPreferences';
-import { colorScheme, Image, inputAction, platform, signal, Text, View } from 'nsh';
-import { Menu, MenuItem } from 'nsh/base';
+import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
+import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
   LanguagePreference,
   ProfileAvatar as Avatar,
@@ -41,7 +41,14 @@ import { ComposerToolbarSettings } from './ComposerToolbarSettings';
 import { PromptTemplatesSettings } from './PromptTemplatesSettings';
 import { promptTemplates } from './promptTemplates';
 import { composerToolbar } from './composerToolbar';
-import { appUpdater } from './appUpdater';
+import {
+  appUpdater,
+  canConfigureScheduledRestart,
+  formatRestartTime,
+  RESTART_HOUR_CHOICES,
+  RESTART_MINUTE_CHOICES,
+  splitRestartTime,
+} from './appUpdater';
 import { UiScaleSettings } from './UiScaleSettings';
 import { PredictionSettings } from './PredictionSettings';
 import { uiScale } from './uiScale';
@@ -63,6 +70,8 @@ import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { ProfileAvatar } from './ProfileAvatar';
 import { Icon } from './Icon';
 import {
+  cardRaisedActiveStyle,
+  cardRaisedHoverStyle,
   SettingsBody,
   SettingsButton,
   SettingsDiscard,
@@ -80,11 +89,15 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
+  controlDisabledStyle,
   floatingStyle,
   IconButton,
+  interactiveTransition,
   menuRowHoverStyle,
   menuRowStyle,
+  PILL,
   quietFocusStyle,
+  radius,
   stateLayer,
 } from './ui';
 
@@ -694,6 +707,70 @@ function UpdatesSection() {
     const status = appUpdater.snapshot()?.status;
     return status === 'checking' || status === 'downloading' || status === 'installing';
   };
+  const prefs = () => appUpdater.preferences();
+  const timeParts = () => splitRestartTime(prefs().scheduledRestartTime);
+  const canSchedule = () => canConfigureScheduledRestart(appUpdater.snapshot());
+  const terminal = platform.idiom === 'terminal';
+
+  const renderTimePartSelect = (props: {
+    accessibilityLabel: string;
+    value: () => string;
+    choices: { value: string; title: string }[];
+    onSelect(next: string): void;
+  }) => (
+    <Select
+      items={props.choices}
+      value={props.value()}
+      onChange={({ value }) => {
+        if (value !== null && value !== props.value()) props.onSelect(value);
+      }}
+      accessibilityLabel={props.accessibilityLabel}
+      offset={4}
+      margin={8}
+      align="end"
+      popupStyle={{
+        ...floatingStyle(),
+        minWidth: 88,
+        maxHeight: Math.min(280, Math.max(0, windowSize().height - 16)),
+      }}
+      trigger={
+        <View
+          style={{
+            ...interactiveTransition(),
+            minHeight: terminal ? 16 : 28,
+            paddingLeft: terminal ? 0 : 10,
+            paddingRight: terminal ? 0 : 6,
+            borderRadius: terminal ? radius(8) : radius(PILL),
+            backgroundColor: terminal ? undefined : C.cardRaised,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+          }}
+          hoverStyle={cardRaisedHoverStyle()}
+          activeStyle={cardRaisedActiveStyle()}
+          focusVisibleStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Text style={{ ...captionTextStyle, lineHeight: terminal ? 16 : 20, color: C.text }}>
+            {props.value()}
+          </Text>
+          <Icon name="down" color={C.muted} size={14} />
+        </View>
+      }
+      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+      renderItem={(item) => (
+        <View style={menuRowStyle()}>
+          <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+          <View style={{ width: 16 }}>
+            <If when={item.value === props.value()}>
+              <Icon name="check" color={C.accentText} />
+            </If>
+          </View>
+        </View>
+      )}
+    />
+  );
+
   return (
     <If when={appUpdater.snapshot() !== null}>
       <SettingsAnchor id="updates">
@@ -751,6 +828,69 @@ function UpdatesSection() {
               </If>
             }
           />
+          <If when={appUpdater.snapshot()?.channel !== 'dev'}>
+            <SettingsSwitch
+              label={tr('Automatically check and download updates')}
+              description={tr(
+                'Check in the background and prepare updates automatically. You can still check manually anytime.',
+              )}
+              detail={
+                <If when={!!appUpdater.preferencesError()}>
+                  <Text style={{ ...captionTextStyle, color: C.danger }}>
+                    {appUpdater.preferencesError() ?? ''}
+                  </Text>
+                </If>
+              }
+              checked={prefs().autoCheckAndDownload}
+              onPress={() =>
+                void appUpdater.setPreferences({
+                  autoCheckAndDownload: !prefs().autoCheckAndDownload,
+                })
+              }
+            />
+            <If when={canSchedule()}>
+              <SettingsSwitch
+                label={tr('Schedule daily restart to install updates')}
+                description={tr(
+                  'Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.',
+                )}
+                checked={prefs().scheduledRestartEnabled}
+                onPress={() =>
+                  void appUpdater.setPreferences({
+                    scheduledRestartEnabled: !prefs().scheduledRestartEnabled,
+                  })
+                }
+              />
+              <If when={prefs().scheduledRestartEnabled}>
+                <SettingsRow
+                  label={tr('Daily restart time')}
+                  trailing={
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      {renderTimePartSelect({
+                        accessibilityLabel: tr('Restart hour'),
+                        value: () => timeParts().hour,
+                        choices: RESTART_HOUR_CHOICES,
+                        onSelect: (hour) =>
+                          void appUpdater.setPreferences({
+                            scheduledRestartTime: formatRestartTime(hour, timeParts().minute),
+                          }),
+                      })}
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>:</Text>
+                      {renderTimePartSelect({
+                        accessibilityLabel: tr('Restart minute'),
+                        value: () => timeParts().minute,
+                        choices: RESTART_MINUTE_CHOICES,
+                        onSelect: (minute) =>
+                          void appUpdater.setPreferences({
+                            scheduledRestartTime: formatRestartTime(timeParts().hour, minute),
+                          }),
+                      })}
+                    </View>
+                  }
+                />
+              </If>
+            </If>
+          </If>
         </SettingsSection>
       </SettingsAnchor>
     </If>

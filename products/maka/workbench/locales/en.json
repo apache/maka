@@ -4261,5 +4261,15 @@
   "Could not update the plugin.": "Could not update the plugin.",
   "Could not remove the plugin.": "Could not remove the plugin.",
   "Remove plugin": "Remove plugin",
-  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "This removes the plugin and all of its instances from this Host. Your other settings stay intact."
+  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "This removes the plugin and all of its instances from this Host. Your other settings stay intact.",
+  "Automatically check and download updates": "Automatically check and download updates",
+  "Check in the background and prepare updates automatically. You can still check manually anytime.": "Check in the background and prepare updates automatically. You can still check manually anytime.",
+  "Schedule daily restart to install updates": "Schedule daily restart to install updates",
+  "Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.": "Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.",
+  "Daily restart time": "Daily restart time",
+  "Restart hour": "Restart hour",
+  "Restart minute": "Restart minute",
+  "Restarting in {seconds}s to update to {version}": "Restarting in {seconds}s to update to {version}",
+  "Restart now": "Restart now",
+  "Skip tonight": "Skip tonight"
 }

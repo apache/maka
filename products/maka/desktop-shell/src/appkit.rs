@@ -73,6 +73,7 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
     let (updating_tx, updating_rx) = watch::channel(false);
     let updater = crate::updater::Controller::new(
         root.path().to_path_buf(),
+        directory.to_path_buf(),
         active_host_rx,
         updating_tx,
         shell.exit_sender(),

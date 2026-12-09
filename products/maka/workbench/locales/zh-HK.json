@@ -540,5 +540,8 @@
   "Could not update the plugin.": "無法更新此插件。",
   "Could not remove the plugin.": "無法移除此插件。",
   "Remove plugin": "移除插件",
-  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "這會從此 Host 移除此插件及其所有實例，你的其他設定保持不變。"
+  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "這會從此 Host 移除此插件及其所有實例，你的其他設定保持不變。",
+  "Check in the background and prepare updates automatically. You can still check manually anytime.": "在後台自動檢查並準備好更新。你隨時仍可手動檢查。",
+  "Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.": "將在設定時間起的 30 分鐘時段內、無執行中任務時重啟，睡眠錯過會自動順延至翌日。",
+  "Skip tonight": "今晚跳過"
 }

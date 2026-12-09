@@ -4261,5 +4261,15 @@
   "Could not update the plugin.": "Impossible de mettre à jour le plugin.",
   "Could not remove the plugin.": "Impossible de retirer le plugin.",
   "Remove plugin": "Retirer le plugin",
-  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "Cela retire le plugin et toutes ses instances de cet Host. Vos autres paramètres restent intacts."
+  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "Cela retire le plugin et toutes ses instances de cet Host. Vos autres paramètres restent intacts.",
+  "Automatically check and download updates": "Rechercher et télécharger les mises à jour automatiquement",
+  "Check in the background and prepare updates automatically. You can still check manually anytime.": "Recherche en arrière-plan et prépare les mises à jour automatiquement. Vous pouvez toujours vérifier manuellement.",
+  "Schedule daily restart to install updates": "Planifier un redémarrage quotidien pour installer les mises à jour",
+  "Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.": "Redémarre dans une fenêtre de 30 minutes à partir de l’heure choisie lorsqu’aucune tâche n’est en cours. Les fenêtres manquées en veille sont reportées au lendemain.",
+  "Daily restart time": "Heure de redémarrage quotidien",
+  "Restart hour": "Heure du redémarrage",
+  "Restart minute": "Minute du redémarrage",
+  "Restarting in {seconds}s to update to {version}": "Redémarrage dans {seconds} s pour passer à {version}",
+  "Restart now": "Redémarrer maintenant",
+  "Skip tonight": "Ignorer ce soir"
 }

@@ -1,0 +1,235 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  canConfigureScheduledRestart,
+  createAppUpdaterWithSignal,
+  DEFAULT_UPDATER_PREFERENCES,
+  formatRestartTime,
+  isValidRestartTime,
+  normalizePreferences,
+  normalizeSnapshot,
+  remainingCountdownSeconds,
+  RESTART_HOUR_CHOICES,
+  RESTART_MINUTE_CHOICES,
+  sameSnapshot,
+  splitRestartTime,
+} from '../app/appUpdaterCore.ts';
+
+function makeSignal(initial) {
+  let value = initial;
+  const accessor = () => value;
+  accessor.set = (next) => {
+    value = next;
+  };
+  return accessor;
+}
+
+function makeSnapshot(overrides = {}) {
+  return {
+    channel: 'release',
+    currentVersion: '0.3.0',
+    canInstall: true,
+    status: 'ready',
+    available: {
+      version: '0.4.0',
+      url: 'https://example.invalid/maka-0.4.0.tar.gz',
+      size: 1024,
+    },
+    progress: null,
+    error: null,
+    preferences: { ...DEFAULT_UPDATER_PREFERENCES },
+    countdown: null,
+    ...overrides,
+  };
+}
+
+test('restart time validation, splitting, formatting and choices', () => {
+  assert.equal(RESTART_HOUR_CHOICES.length, 24);
+  assert.equal(RESTART_MINUTE_CHOICES.length, 60);
+  assert.equal(RESTART_HOUR_CHOICES[0].value, '00');
+  assert.equal(RESTART_HOUR_CHOICES[23].value, '23');
+  assert.equal(RESTART_MINUTE_CHOICES[59].value, '59');
+
+  for (const valid of ['00:00', '04:00', '23:45', '23:59']) {
+    assert.equal(isValidRestartTime(valid), true);
+  }
+  for (const invalid of ['', '4:00', '24:00', '04:60', '04:00:00', 'ab:cd']) {
+    assert.equal(isValidRestartTime(invalid), false);
+  }
+
+  assert.deepEqual(splitRestartTime('23:45'), { hour: '23', minute: '45' });
+  assert.deepEqual(splitRestartTime('bad'), { hour: '04', minute: '00' });
+  assert.equal(formatRestartTime('23', '45'), '23:45');
+  assert.equal(formatRestartTime('25', '00'), '04:00');
+});
+
+test('normalizePreferences and normalizeSnapshot handle legacy snapshots safely', () => {
+  assert.deepEqual(normalizePreferences(undefined), DEFAULT_UPDATER_PREFERENCES);
+  assert.deepEqual(normalizePreferences({ autoCheckAndDownload: false }), {
+    autoCheckAndDownload: false,
+    scheduledRestartEnabled: false,
+    scheduledRestartTime: '04:00',
+  });
+  assert.deepEqual(normalizePreferences({ scheduledRestartTime: '99:99' }), {
+    autoCheckAndDownload: true,
+    scheduledRestartEnabled: false,
+    scheduledRestartTime: '04:00',
+  });
+
+  const legacy = normalizeSnapshot({
+    channel: 'nightly',
+    currentVersion: '0.3.0',
+    canInstall: true,
+    status: 'idle',
+  });
+  assert.deepEqual(legacy.preferences, DEFAULT_UPDATER_PREFERENCES);
+  assert.equal(legacy.countdown, null);
+});
+
+test('sameSnapshot tracks preference and countdown changes', () => {
+  const base = makeSnapshot();
+  assert.equal(sameSnapshot(base, makeSnapshot()), true);
+  assert.equal(
+    sameSnapshot(
+      base,
+      makeSnapshot({
+        preferences: { ...DEFAULT_UPDATER_PREFERENCES, scheduledRestartEnabled: true },
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    sameSnapshot(
+      base,
+      makeSnapshot({
+        countdown: { version: '0.4.0', endsAtMs: 20_000, remainingSecs: 10 },
+      }),
+    ),
+    false,
+  );
+});
+
+test('remainingCountdownSeconds computes live ceiling and clamps at zero', () => {
+  const cd = { version: '0.4.0', endsAtMs: 100_000, remainingSecs: 60 };
+  assert.equal(remainingCountdownSeconds(cd, 40_000), 60);
+  assert.equal(remainingCountdownSeconds(cd, 99_100), 1);
+  assert.equal(remainingCountdownSeconds(cd, 100_000), 0);
+  assert.equal(remainingCountdownSeconds(cd, 105_000), 0);
+  assert.equal(remainingCountdownSeconds(null, 40_000), 0);
+});
+
+test('canConfigureScheduledRestart gates on channel, canInstall, and master switch', () => {
+  assert.equal(canConfigureScheduledRestart(null), false);
+  assert.equal(canConfigureScheduledRestart(makeSnapshot({ channel: 'dev' })), false);
+  assert.equal(canConfigureScheduledRestart(makeSnapshot({ canInstall: false })), false);
+  assert.equal(
+    canConfigureScheduledRestart(
+      makeSnapshot({
+        preferences: { ...DEFAULT_UPDATER_PREFERENCES, autoCheckAndDownload: false },
+      }),
+    ),
+    false,
+  );
+  assert.equal(canConfigureScheduledRestart(makeSnapshot()), true);
+  assert.equal(canConfigureScheduledRestart(makeSnapshot({ channel: 'nightly' })), true);
+});
+
+test('createAppUpdaterWithSignal handles setPreferences, countdown, and cancelScheduledRestart', async () => {
+  const calls = [];
+  let listener = null;
+  let currentServerState = makeSnapshot({
+    countdown: { version: '0.4.0', endsAtMs: 500_000, remainingSecs: 55 },
+  });
+
+  const updater = createAppUpdaterWithSignal(
+    {
+      call: async (method, payload) => {
+        calls.push({ method, payload });
+        if (method === 'updater.state') return currentServerState;
+        if (method === 'updater.setPreferences') {
+          if (payload?.scheduledRestartTime === '99:99') {
+            throw new Error('Scheduled restart time must be between 00:00 and 23:59.');
+          }
+          currentServerState = makeSnapshot({
+            ...currentServerState,
+            preferences: { ...currentServerState.preferences, ...payload },
+          });
+          return currentServerState;
+        }
+        if (method === 'updater.cancelScheduledRestart') {
+          currentServerState = makeSnapshot({
+            ...currentServerState,
+            countdown: null,
+          });
+          return currentServerState;
+        }
+        return null;
+      },
+      on: (_event, cb) => {
+        listener = cb;
+        return () => {
+          listener = null;
+        };
+      },
+      openUrl: async () => {},
+    },
+    true,
+    makeSignal,
+  );
+
+  const off = updater.init();
+  await Promise.resolve();
+  assert.equal(updater.countdown()?.version, '0.4.0');
+
+  // Update preferences cleanly.
+  const ok = await updater.setPreferences({
+    scheduledRestartEnabled: true,
+    scheduledRestartTime: '23:45',
+  });
+  assert.equal(ok, true);
+  assert.equal(updater.preferences().scheduledRestartEnabled, true);
+  assert.equal(updater.preferences().scheduledRestartTime, '23:45');
+  assert.equal(updater.preferencesError(), null);
+
+  // Invalid preference patch surfaces preferencesError without clobbering status.
+  const bad = await updater.setPreferences({ scheduledRestartTime: '99:99' });
+  assert.equal(bad, false);
+  assert.match(updater.preferencesError() ?? '', /00:00 and 23:59/);
+  assert.equal(updater.snapshot()?.status, 'ready');
+
+  // Skip tonight clears countdown and stays Ready.
+  await updater.cancelScheduledRestart();
+  assert.equal(updater.countdown(), null);
+  assert.equal(updater.snapshot()?.status, 'ready');
+
+  // Live push from desktop-shell updates countdown.
+  listener?.(
+    makeSnapshot({
+      countdown: { version: '0.4.1', endsAtMs: 600_000, remainingSecs: 60 },
+    }),
+  );
+  assert.equal(updater.countdown()?.version, '0.4.1');
+
+  off();
+  assert.ok(calls.some((c) => c.method === 'updater.setPreferences'));
+  assert.ok(calls.some((c) => c.method === 'updater.cancelScheduledRestart'));
+});

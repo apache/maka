@@ -4261,5 +4261,15 @@
   "Could not update the plugin.": "プラグインを更新できませんでした。",
   "Could not remove the plugin.": "プラグインを削除できませんでした。",
   "Remove plugin": "プラグインを削除",
-  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "このプラグインとそのすべてのインスタンスをこの Host から削除します。他の設定はそのまま残ります。"
+  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "このプラグインとそのすべてのインスタンスをこの Host から削除します。他の設定はそのまま残ります。",
+  "Automatically check and download updates": "アップデートを自動で確認してダウンロード",
+  "Check in the background and prepare updates automatically. You can still check manually anytime.": "バックグラウンドで自動的に確認してアップデートを準備します。手動確認もいつでも可能です。",
+  "Schedule daily restart to install updates": "毎日決まった時間に再起動してアップデートをインストール",
+  "Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.": "設定時刻から 30 分間のウィンドウ内で実行中のタスクがないときに再起動します。スリープ中に過ぎた場合は翌日へ順延されます。",
+  "Daily restart time": "毎日の再起動時刻",
+  "Restart hour": "再起動の時",
+  "Restart minute": "再起動の分",
+  "Restarting in {seconds}s to update to {version}": "{seconds} 秒後に再起動して {version} にアップデートします",
+  "Restart now": "今すぐ再起動",
+  "Skip tonight": "今夜はスキップ"
 }
