@@ -992,6 +992,51 @@ fn load_with_admission(
     }
     Ok((view, raw.admission_sequence))
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSteeringRefs {
+    pub steps: Vec<ContentRef>,
+    pub external_steering: Vec<ContentRef>,
+}
+
+/// Read all recorded step request refs and external steering descriptor refs for a Run
+/// in chronological order, without relying on sparse frontier loading.
+pub(crate) fn run_steering_refs(c: &Connection, run: RunId) -> Result<RunSteeringRefs, StoreError> {
+    let run_str = run.to_string();
+    let mut steps = Vec::new();
+    {
+        let mut stmt =
+            c.prepare_cached("SELECT body FROM agent_steps WHERE run=?1 ORDER BY rowid ASC")?;
+        let mut rows = stmt.query(params![&run_str])?;
+        while let Some(row) = rows.next()? {
+            steps.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+    }
+    let mut external_steering = Vec::new();
+    {
+        let mut stmt = c.prepare_cached(
+            "SELECT c.content_sha256, COALESCE(c.logical_bytes, length(c.payload))
+             FROM agent_external_steering e
+             JOIN contents c ON c.id = e.descriptor_content_id
+             JOIN agent_facts f ON f.id = e.prepared_fact
+             WHERE e.run=?1
+             ORDER BY f.sequence ASC",
+        )?;
+        let mut rows = stmt.query(params![&run_str])?;
+        while let Some(row) = rows.next()? {
+            let digest: String = row.get(0)?;
+            let bytes = u64::try_from(row.get::<_, i64>(1)?)
+                .map_err(|_| invalid("external steering content byte count is negative"))?;
+            let reference = ContentRef { digest, bytes };
+            reference.validate().map_err(invalid)?;
+            external_steering.push(reference);
+        }
+    }
+    Ok(RunSteeringRefs {
+        steps,
+        external_steering,
+    })
+}
 fn upsert<T: Serialize>(
     c: &Connection,
     table: &str,

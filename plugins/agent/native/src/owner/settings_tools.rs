@@ -383,15 +383,20 @@ async fn workspace_mutation_policy(
     ))
 }
 
-async fn collect_consumed_steering_from_view(
+async fn collect_consumed_steering(
     owner: &Owner,
-    view: &maka_agent_state::fold::RunView,
+    run_id: RunId,
 ) -> Result<Vec<RootSourceMessage>, String> {
+    let refs = owner
+        .durable
+        .run_steering_refs(run_id)
+        .await
+        .map_err(|error| error.to_string())?;
     let mut steering = Vec::new();
-    for step_ref in view.steps.values() {
+    for step_ref in refs.steps {
         let step_bytes = owner
             .durable
-            .content(view.run, step_ref.clone())
+            .content(run_id, step_ref)
             .await
             .map_err(|error| error.to_string())?;
         let step_spec: RequestSpec = serde_json::from_slice(&step_bytes)
@@ -399,11 +404,31 @@ async fn collect_consumed_steering_from_view(
         for steer_ref in &step_spec.steering {
             let steer_bytes = owner
                 .durable
-                .content(view.run, steer_ref.clone())
+                .content(run_id, steer_ref.clone())
                 .await
                 .map_err(|error| error.to_string())?;
             let source: RootSourceMessage = serde_json::from_slice(&steer_bytes)
                 .map_err(|error| format!("Failed to decode steering message: {error}"))?;
+            steering.push(source);
+        }
+    }
+    for descriptor_ref in refs.external_steering {
+        let desc_bytes = owner
+            .durable
+            .content(run_id, descriptor_ref)
+            .await
+            .map_err(|error| error.to_string())?;
+        let spec: maka_agent_state::external_steering::ExternalSteeringSpec =
+            serde_json::from_slice(&desc_bytes)
+                .map_err(|error| format!("Failed to decode external steering spec: {error}"))?;
+        for src in &spec.sources {
+            let src_bytes = owner
+                .durable
+                .content(run_id, src.source.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            let source: RootSourceMessage = serde_json::from_slice(&src_bytes)
+                .map_err(|error| format!("Failed to decode external steering source: {error}"))?;
             steering.push(source);
         }
     }
@@ -445,7 +470,7 @@ async fn resolve_run_lineage(
                 "Application settings cannot be modified from imported or forked runs.".into(),
             ));
         }
-        steering_reverse.push(collect_consumed_steering_from_view(owner, &current).await?);
+        steering_reverse.push(collect_consumed_steering(owner, current.run).await?);
 
         match &current.spec.trigger {
             Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
@@ -1215,106 +1240,193 @@ mod tests {
             let captured_tool_results: Arc<AsyncMutex<Vec<String>>> =
                 Arc::new(AsyncMutex::new(Vec::new()));
             let calls = Arc::new(AtomicUsize::new(0));
+            let (full_step1_tx, full_step1_rx) = oneshot::channel::<()>();
+            let full_step1_tx = Arc::new(AsyncMutex::new(Some(full_step1_tx)));
+            let (full_steered_tx, full_steered_rx) = oneshot::channel::<()>();
+            let full_steered_rx = Arc::new(AsyncMutex::new(Some(full_steered_rx)));
+            let full_session_slot: Arc<AsyncMutex<Option<String>>> = Arc::new(AsyncMutex::new(None));
             let mock = MockAiBuilder::new()
                 .control(ControlPlaneConfig {
                     models: vec![ModelEntry::simple("settings-fixture")],
                     ..Default::default()
                 })
-                .handler_fn({
+                .handler_async({
                     let calls = calls.clone();
                     let captured = captured_tool_results.clone();
+                    let full_step1_tx = full_step1_tx.clone();
+                    let full_steered_rx = full_steered_rx.clone();
+                    let full_session_slot = full_session_slot.clone();
                     move |request, _ctx| {
-                        let n = calls.fetch_add(1, Ordering::SeqCst);
-                        let last_tool = request
-                            .messages
-                            .last()
-                            .filter(|msg| msg.role == NormalizedRole::Tool)
-                            .map(|msg| msg.text.clone());
-                        if let Some(result_text) = last_tool {
-                            if let Ok(mut guard) = captured.try_lock() {
-                                guard.push(result_text.clone());
+                        let calls = calls.clone();
+                        let captured = captured.clone();
+                        let full_step1_tx = full_step1_tx.clone();
+                        let full_steered_rx = full_steered_rx.clone();
+                        let full_session_slot = full_session_slot.clone();
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            let last_tool = request
+                                .messages
+                                .last()
+                                .filter(|msg| msg.role == NormalizedRole::Tool)
+                                .map(|msg| msg.text.clone());
+                            let user_text = request
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|msg| msg.role == NormalizedRole::User)
+                                .map(|msg| msg.text.as_str())
+                                .unwrap_or("");
+                            let tool_count = request
+                                .messages
+                                .iter()
+                                .filter(|msg| msg.role == NormalizedRole::Tool)
+                                .count();
+                            if let Some(result_text) = last_tool {
+                                captured.lock().await.push(result_text.clone());
+                                if user_text.contains("untrusted-session-steer") {
+                                    // Step 2 (consumes MessageOrigin::Session steer): run SettingsGet
+                                    // so Step 2 completes and becomes a historical step omitted by sparse frontiers.
+                                    if tool_count == 1 {
+                                        return Some(
+                                            TurnPlan::new()
+                                                .push_tool_call(
+                                                    format!("get-hist-steer-{n}"),
+                                                    GET,
+                                                    json!({}),
+                                                )
+                                                .with_usage(Usage::new(25, 8))
+                                                .finish(FinishReason::ToolCalls),
+                                        );
+                                    }
+                                    // Step 3 (no steering of its own): attempt SettingsUpdate -> must require approval!
+                                    if tool_count == 2 {
+                                        return Some(
+                                            TurnPlan::new()
+                                                .push_tool_call(
+                                                    format!("upd-hist-steer-{n}"),
+                                                    UPDATE,
+                                                    json!({ "shell": { "titles": false } }),
+                                                )
+                                                .with_usage(Usage::new(25, 8))
+                                                .finish(FinishReason::ToolCalls),
+                                        );
+                                    }
+                                    return Some(
+                                        TurnPlan::new()
+                                            .push_text("done")
+                                            .with_usage(Usage::new(20, 8))
+                                            .finish(FinishReason::Stop),
+                                    );
+                                }
+                                if result_text.contains("\"revision\":0")
+                                    && result_text.contains("\"settings\"")
+                                {
+                                    return Some(
+                                        TurnPlan::new()
+                                            .push_tool_call(
+                                                format!("upd-approve-{n}"),
+                                                UPDATE,
+                                                json!({
+                                                    "expectedRevision": 0,
+                                                    "language": "ja"
+                                                }),
+                                            )
+                                            .with_usage(Usage::new(30, 10))
+                                            .finish(FinishReason::ToolCalls),
+                                    );
+                                }
+                                return Some(
+                                    TurnPlan::new()
+                                        .push_text("done")
+                                        .with_usage(Usage::new(20, 8))
+                                        .finish(FinishReason::Stop),
+                                );
                             }
-                            if result_text.contains("\"revision\":0")
-                                && result_text.contains("\"settings\"")
-                            {
-                                return TurnPlan::new()
+                            let plan = if user_text.contains("approve-flow") {
+                                TurnPlan::new()
+                                    .push_tool_call(format!("get-{n}"), GET, json!({}))
+                                    .with_usage(Usage::new(25, 8))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if user_text.contains("deny-flow") {
+                                TurnPlan::new()
                                     .push_tool_call(
-                                        format!("upd-approve-{n}"),
+                                        format!("upd-deny-{n}"),
                                         UPDATE,
                                         json!({
-                                            "expectedRevision": 0,
-                                            "language": "ja"
+                                            "expectedRevision": 1,
+                                            "personalization": { "displayName": "Denied Name" }
                                         }),
                                     )
-                                    .with_usage(Usage::new(30, 10))
-                                    .finish(FinishReason::ToolCalls);
-                            }
-                            return TurnPlan::new()
-                                .push_text("done")
-                                .with_usage(Usage::new(20, 8))
-                                .finish(FinishReason::Stop);
-                        }
-                        let user_text = request
-                            .messages
-                            .iter()
-                            .rev()
-                            .find(|msg| msg.role == NormalizedRole::User)
-                            .map(|msg| msg.text.as_str())
-                            .unwrap_or("");
-                        if user_text.contains("approve-flow") {
-                            TurnPlan::new()
-                                .push_tool_call(format!("get-{n}"), GET, json!({}))
-                                .with_usage(Usage::new(25, 8))
-                                .finish(FinishReason::ToolCalls)
-                        } else if user_text.contains("deny-flow") {
-                            TurnPlan::new()
-                                .push_tool_call(
-                                    format!("upd-deny-{n}"),
-                                    UPDATE,
-                                    json!({
-                                        "expectedRevision": 1,
-                                        "personalization": { "displayName": "Denied Name" }
-                                    }),
-                                )
-                                .with_usage(Usage::new(25, 8))
-                                .finish(FinishReason::ToolCalls)
-                        } else if user_text.contains("full-access-flow") {
-                            TurnPlan::new()
-                                .push_tool_call(
-                                    format!("upd-direct-{n}"),
-                                    UPDATE,
-                                    json!({
-                                        "expectedRevision": 2,
-                                        "memory": { "agentReadEnabled": true },
-                                        "compactionPrompt": "   "
-                                    }),
-                                )
-                                .with_usage(Usage::new(25, 8))
-                                .finish(FinishReason::ToolCalls)
-                        } else if user_text.contains("spawn-child") {
-                            TurnPlan::new()
-                                .push_tool_call(
-                                    format!("spawn-{n}"),
-                                    "SessionCreate",
-                                    json!({
-                                        "title": "Child Worker",
-                                        "labels": [],
-                                        "tools": [GET, UPDATE]
-                                    }),
-                                )
-                                .with_usage(Usage::new(25, 8))
-                                .finish(FinishReason::ToolCalls)
-                        } else {
-                            TurnPlan::new()
-                                .push_tool_call(
-                                    format!("upd-child-{n}"),
-                                    UPDATE,
-                                    json!({
-                                        "shell": { "titles": false }
-                                    }),
-                                )
-                                .with_usage(Usage::new(25, 8))
-                                .finish(FinishReason::ToolCalls)
+                                    .with_usage(Usage::new(25, 8))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if user_text.contains("full-access-steered-flow") {
+                                if let Some(tx) = full_step1_tx.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = full_steered_rx.lock().await.take() {
+                                    let _ = rx.await;
+                                }
+                                TurnPlan::new()
+                                    .push_tool_call(format!("get-full-s1-{n}"), GET, json!({}))
+                                    .with_usage(Usage::new(25, 8))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if user_text.contains("steer-parent-session") {
+                                let target = full_session_slot
+                                    .lock()
+                                    .await
+                                    .clone()
+                                    .expect("parent session id");
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("steer-parent-{n}"),
+                                        "SessionSend",
+                                        json!({
+                                            "sessionId": target,
+                                            "message": "untrusted-session-steer",
+                                            "delivery": "steer"
+                                        }),
+                                    )
+                                    .with_usage(Usage::new(25, 8))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if user_text.contains("full-access-flow") {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("upd-direct-{n}"),
+                                        UPDATE,
+                                        json!({
+                                            "expectedRevision": 2,
+                                            "memory": { "agentReadEnabled": true },
+                                            "compactionPrompt": "   "
+                                        }),
+                                    )
+                                    .with_usage(Usage::new(25, 8))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if user_text.contains("spawn-child") {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("spawn-{n}"),
+                                        "SessionCreate",
+                                        json!({
+                                            "title": "Child Worker",
+                                            "labels": [],
+                                            "tools": [GET, UPDATE, "SessionSend"]
+                                        }),
+                                    )
+                                    .with_usage(Usage::new(25, 8))
+                                    .finish(FinishReason::ToolCalls)
+                            } else {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("upd-child-{n}"),
+                                        UPDATE,
+                                        json!({
+                                            "shell": { "titles": false }
+                                        }),
+                                    )
+                                    .with_usage(Usage::new(25, 8))
+                                    .finish(FinishReason::ToolCalls)
+                            };
+                            Some(plan)
                         }
                     }
                 })
@@ -1556,7 +1668,22 @@ mod tests {
                                                 },
                                                 method: "sessionCreate".into(),
                                             })
-                                            .expect("SessionCreate tool")
+                                            .expect("SessionCreate tool"),
+                                            serde_json::to_value(maka_agent_api::contract::ServiceTool {
+                                                nestable: false,
+                                                input: Default::default(),
+                                                presentation: None,
+                                                title: None,
+                                                result: maka_agent_api::contract::ToolResult::Json,
+                                                confirmation: maka_agent_api::contract::ToolConfirmation::Preapproved,
+                                                name: "SessionSend".into(),
+                                                description: "Send a message to another session.".into(),
+                                                target: maka_plugin_core::contract::ServiceTarget::Export {
+                                                    name: crate::EXPORT.into(),
+                                                },
+                                                method: "send".into(),
+                                            })
+                                            .expect("SessionSend tool")
                                         ]
                                     }
                                 }
@@ -1883,6 +2010,51 @@ mod tests {
                     .any(|output| output.contains("child or worker sessions")),
                 "expected child session PolicyDenied in tool outputs: {tool_outputs:?}"
             );
+            drop(tool_outputs);
+
+            // 5. P0 regression guard: Ordinary DangerFullAccess session receiving a non-human
+            // MessageOrigin::Session steer in completed historical Step 2 must NOT AllowDirect in Step 3.
+            *full_session_slot.lock().await = Some(session_full.clone());
+            let msg5 = mutate_agent(
+                &user_req(),
+                "send",
+                json!({ "sessionId": session_full, "message": "full-access-steered-flow" }),
+            )
+            .await;
+            assert_eq!(msg5["kind"], "queued", "{msg5}");
+            full_step1_rx.await.expect("full-access step 1 started");
+            let child_steer = mutate_agent(
+                &user_req(),
+                "send",
+                json!({ "sessionId": child_id, "message": "steer-parent-session" }),
+            )
+            .await;
+            assert_eq!(child_steer["kind"], "queued", "{child_steer}");
+            wait_done(&services, &child_id, child_steer["messageId"].as_str().unwrap()).await;
+            let _ = full_steered_tx.send(());
+
+            // Must pop ServiceApproval (never AllowDirect!) even though Step 2 is historical.
+            let approval5 = wait_pending_service_approval(&services, &session_full).await;
+            assert_eq!(approval5["kind"], "service_approval");
+            let req5 = approval5["requestId"].as_str().expect("req5").to_owned();
+            let denied5 = mutate_agent(
+                &user_req(),
+                "respond",
+                json!({
+                    "sessionId": session_full,
+                    "requestId": req5,
+                    "answer": { "kind": "service_approval", "decision": "deny" }
+                }),
+            )
+            .await;
+            assert_eq!(denied5["kind"], "recorded", "{denied5}");
+            wait_done(&services, &session_full, msg5["messageId"].as_str().unwrap()).await;
+            let snap5 = config
+                .runtime_policy()
+                .await
+                .expect("policy after historical untrusted steer");
+            assert_eq!(snap5.revision, 3);
+            assert!(snap5.policy.shell.titles);
         })
         .await
         .expect("settings tools boundary test timed out");
@@ -2013,18 +2185,36 @@ mod tests {
                                 }
                                 if tool_text.contains("Sent ") || tool_text.contains("Already sent:") {
                                     if last_user_text.contains("bot-steer-change-to-fr") {
+                                        // Step 2 (consumes steering): call SettingsGet first so Step 2
+                                        // completes and becomes a historical step omitted by sparse frontiers.
                                         return Some(
                                             TurnPlan::new()
                                                 .push_tool_call(
-                                                    format!("call-steer-upd-{n}"),
-                                                    UPDATE,
-                                                    json!({ "language": "fr" }),
+                                                    format!("call-steer-get-{n}"),
+                                                    GET,
+                                                    json!({}),
                                                 )
                                                 .with_usage(Usage::new(10, 5))
                                                 .finish(FinishReason::ToolCalls),
                                         );
                                     }
                                     return Some(sleep_turn());
+                                }
+                                // Step 3 (after historical Step 2 consumed steering): call SettingsUpdate.
+                                if last_user_text.contains("bot-steer-change-to-fr")
+                                    && tool_text.contains(r#""settings""#)
+                                    && !tool_text.contains(r#""status":"updated""#)
+                                {
+                                    return Some(
+                                        TurnPlan::new()
+                                            .push_tool_call(
+                                                format!("call-steer-upd-{n}"),
+                                                UPDATE,
+                                                json!({ "language": "fr" }),
+                                            )
+                                            .with_usage(Usage::new(10, 5))
+                                            .finish(FinishReason::ToolCalls),
+                                    );
                                 }
                                 if last_user_text.contains("channel-change-settings") {
                                     return Some(send_user(

@@ -42,6 +42,7 @@ mod sql;
 pub mod storage;
 mod store;
 pub mod usage;
+pub use sql::RunSteeringRefs;
 pub use store::{
     Admission, AdmissionGuard, AnswerPage, CallerFence, CallerStatus, CellChildAdmission,
     CellChildAdmissionOutcome, Change, CleanupFrontier, Commit, ContentBlob, DriverClaim,
