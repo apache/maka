@@ -48,6 +48,16 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createBrowsing } from './browsing';
+import {
+  captureRoomReadingPosition,
+  clearSessionReadingPosition,
+  computeRoomRestoreScrollY,
+  isMissingHistoryAnchorError,
+  loadRoomReadingPosition,
+  peekRoomReadingPosition,
+  saveSessionReadingPosition,
+  type RoomReadingPosition,
+} from './sessionScrollPosition';
 import { HostProvider, searchSessions, type Host, type Output } from './host';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
@@ -527,6 +537,7 @@ export function createRoomWorkspace(options: {
       );
       if (result.kind !== 'removed') throw new Error(result.kind);
       if (alive && selected() === session.id) options.selectRoom(null);
+      clearSessionReadingPosition(session.id);
       const sessions = new Map(known());
       sessions.delete(session.id);
       known.set(sessions);
@@ -1143,7 +1154,7 @@ export function RoomTimeline(props: {
   const streamBroken = signal(false);
   const loadingEarlier = signal(false);
   const loadingNewer = signal(false);
-  const atEnd = signal(true);
+  const atEnd = signal(peekRoomReadingPosition(props.sessionId) === null);
   const throughSignal = signal(0);
   const viewer = signal<ImagePreview | null>(null);
   const membersOpen = signal(false);
@@ -1187,10 +1198,52 @@ export function RoomTimeline(props: {
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let reconnectBackoff = 1000;
   let composer: RoomComposerHandle | null = null;
+  const ROOM_CONTENT_PADDING_VERTICAL = 18;
   let contentHeight = 0;
   let scrollY = 0;
   let prependAnchor: { height: number; y: number } | null = null;
+  let pendingRestore: RoomReadingPosition | null = null;
+  let initialScrollDone = false;
+  let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let lastMarked: string | null = null;
+
+  const cancelRoomRestore = () => {
+    pendingRestore = null;
+    initialScrollDone = true;
+  };
+  const cancelRoomScrollSave = () => {
+    clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = undefined;
+  };
+  const persistRoomScrollPosition = () => {
+    cancelRoomScrollSave();
+    if (!ready() || !initialScrollDone || pendingRestore !== null) return;
+    if (atEnd() && after() === null) {
+      clearSessionReadingPosition(props.sessionId);
+      return;
+    }
+    const position = captureRoomReadingPosition(
+      messages().map((message) => message.id),
+      rowOffsets,
+      scrollY,
+      ROOM_CONTENT_PADDING_VERTICAL,
+      after() === null,
+    );
+    if (position) saveSessionReadingPosition(props.sessionId, position);
+  };
+  const scheduleRoomScrollSave = () => {
+    if (!ready() || !initialScrollDone || pendingRestore !== null) return;
+    if (atEnd() && after() === null) {
+      cancelRoomScrollSave();
+      clearSessionReadingPosition(props.sessionId);
+      return;
+    }
+    clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = setTimeout(() => {
+      scrollSaveTimer = undefined;
+      if (alive) persistRoomScrollPosition();
+    }, 150);
+  };
 
   const map = () => new Map(messages().map((message) => [message.id, message]));
   const waitingMembers = () =>
@@ -1283,10 +1336,28 @@ export function RoomTimeline(props: {
     return true;
   };
 
+  const tryApplyRestore = (): boolean => {
+    if (!pendingRestore || !scroll) return false;
+    const rowY = rowOffsets.get(pendingRestore.messageId);
+    if (rowY === undefined) return false;
+    const targetY = computeRoomRestoreScrollY(
+      rowY,
+      ROOM_CONTENT_PADDING_VERTICAL,
+      pendingRestore.offset,
+    );
+    scrollY = Math.min(targetY, contentHeight);
+    scroll.scrollTo({ y: targetY, animated: false });
+    pendingRestore = null;
+    initialScrollDone = true;
+    return true;
+  };
+
   const handleRowLayout = (messageId: string, y: number) => {
     rowOffsets.set(messageId, y);
     if (pendingScrollId === messageId) {
       scrollToMessage(messageId);
+    } else if (pendingRestore?.messageId === messageId && contentHeight > 0) {
+      tryApplyRestore();
     }
   };
 
@@ -1350,6 +1421,9 @@ export function RoomTimeline(props: {
   const refresh = (includeMetadata = false) => runTimeline(() => refreshLocked(includeMetadata));
 
   const latest = async () => {
+    cancelRoomRestore();
+    cancelRoomScrollSave();
+    clearSessionReadingPosition(props.sessionId);
     try {
       await runTimeline(async () => {
         atEnd.set(true);
@@ -1406,6 +1480,7 @@ export function RoomTimeline(props: {
   };
 
   const focusMessage = async (messageId: string) => {
+    cancelRoomRestore();
     try {
       await runTimeline(async () => {
         if (!alive) return;
@@ -1469,8 +1544,52 @@ export function RoomTimeline(props: {
           : new Error(tr('Live updates ended.'));
       if (first.kind !== 'room') throw new Error(tr('Live updates ended.'));
       await runTimeline(async () => {
-        const [page] = await Promise.all([read({ kind: 'tail' }), loadState()]);
+        if (ready()) {
+          await refreshLocked(true);
+          if (!alive) return;
+          watchState.revision = first.revision;
+          return;
+        }
+        const saved = !initialScrollDone ? await loadRoomReadingPosition(props.sessionId) : null;
         if (!alive) return;
+        if (saved) {
+          pendingRestore = saved;
+          atEnd.set(false);
+        }
+        const readAroundOrNull = async (
+          messageId: string,
+        ): Promise<AgentRoomHistoryPage | null> => {
+          try {
+            return await read({ kind: 'around_message', messageId });
+          } catch (reason) {
+            if (isMissingHistoryAnchorError(reason)) return null;
+            throw reason;
+          }
+        };
+        const loadInitialPage = async (): Promise<AgentRoomHistoryPage> => {
+          if (!saved) return read({ kind: 'tail' });
+          if (saved.nearTail) {
+            const tailPage = await read({ kind: 'tail' });
+            if (tailPage.items.some((message) => message.id === saved.messageId)) return tailPage;
+            const around = await readAroundOrNull(saved.messageId);
+            if (around && around.items.some((message) => message.id === saved.messageId))
+              return around;
+            clearSessionReadingPosition(props.sessionId);
+            cancelRoomRestore();
+            atEnd.set(true);
+            return tailPage;
+          }
+          const around = await readAroundOrNull(saved.messageId);
+          if (around && around.items.some((message) => message.id === saved.messageId))
+            return around;
+          clearSessionReadingPosition(props.sessionId);
+          cancelRoomRestore();
+          atEnd.set(true);
+          return read({ kind: 'tail' });
+        };
+        const [page] = await Promise.all([loadInitialPage(), loadState()]);
+        if (!alive) return;
+        if (!pendingRestore) initialScrollDone = true;
         publish(page, 'replace');
         watchState.revision = first.revision;
       });
@@ -1522,6 +1641,7 @@ export function RoomTimeline(props: {
   void start();
 
   cleanup(() => {
+    persistRoomScrollPosition();
     alive = false;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     rowOffsets.clear();
@@ -1728,23 +1848,34 @@ export function RoomTimeline(props: {
             scroll = node;
           }}
           style={{ flex: 1, minHeight: 0 }}
+          onScrollDragStart={() => {
+            cancelRoomRestore();
+          }}
+          onScrollIntent={() => {
+            cancelRoomRestore();
+          }}
           onScroll={(event) => {
             scrollY = event.offset.y;
-            atEnd.set(event.offset.y >= event.contentSize.height - event.size.height - 48);
+            if (pendingRestore === null) {
+              atEnd.set(event.offset.y >= event.contentSize.height - event.size.height - 48);
+              scheduleRoomScrollSave();
+            }
           }}
-          contentStyle={{ paddingHorizontal: 24, paddingVertical: 18 }}
+          contentStyle={{ paddingHorizontal: 24, paddingVertical: ROOM_CONTENT_PADDING_VERTICAL }}
         >
           <View
             style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}
             onLayout={({ bounds }) => {
+              contentHeight = bounds.size.height;
               if (prependAnchor) {
                 scroll?.scrollTo({
                   y: prependAnchor.y + bounds.size.height - prependAnchor.height,
                   animated: false,
                 });
                 prependAnchor = null;
+              } else if (pendingRestore) {
+                tryApplyRestore();
               } else if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
-              contentHeight = bounds.size.height;
             }}
           >
             <If when={before()}>
@@ -1959,6 +2090,9 @@ export function RoomTimeline(props: {
         sending={(message) => {
           sending.set(message ? { message, after: sending()?.after ?? loadedSequence() } : null);
           if (message && after() === null) {
+            cancelRoomRestore();
+            cancelRoomScrollSave();
+            clearSessionReadingPosition(props.sessionId);
             // Following the row's layout keeps it in view even when the user was a little above the end.
             atEnd.set(true);
             scroll?.scrollToEnd({ animated: !reduceMotion() });
@@ -1967,7 +2101,17 @@ export function RoomTimeline(props: {
         preview={(image) => viewer.set(image)}
         attach={(handle) => {
           composer = handle;
-          props.attach(handle);
+          props.attach(
+            handle
+              ? {
+                  ...handle,
+                  async flush() {
+                    persistRoomScrollPosition();
+                    await handle.flush();
+                  },
+                }
+              : null,
+          );
         }}
       />
 

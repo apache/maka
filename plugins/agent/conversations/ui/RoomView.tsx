@@ -22,6 +22,7 @@ import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js
 import type { RoomWorkspaceInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { RoomComposerPromptAction } from '../../../../products/maka/workbench/app/RoomComposer';
 import { createRoomWorkspace } from '../../../../products/maka/workbench/app/RoomWorkspace';
+import { whenSessionScrollIdle } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import {
   Workbench,
   canDockBrowser,
@@ -199,6 +200,7 @@ export function RoomView(props: {
           // Best-effort flush when leaving the Room workspace.
         }
       }
+      await whenSessionScrollIdle();
     },
     agentPane: () => ({
       sessionId: sideAgentId,

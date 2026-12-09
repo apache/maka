@@ -321,6 +321,7 @@ import type {
   AgentSession,
   AgentRunBackend,
   Cursor as HistoryCursor,
+  HistoryField,
   HistoryPosition,
   HistoryRowAddress,
   HistoryOrder,
@@ -336,6 +337,14 @@ import {
   type AttachmentEdit,
   type DraftAttachment,
 } from '../../../../products/maka/workbench/app/attachmentDraft';
+import {
+  clearSessionReadingPosition,
+  isMissingHistoryAnchorError,
+  loadConversationReadingPosition,
+  resolveConversationRestoreTarget,
+  saveSessionReadingPosition,
+  type ConversationReadingPosition,
+} from '../../../../products/maka/workbench/app/sessionScrollPosition';
 
 type HistoryNavigation =
   | { kind: 'start' | 'tail' }
@@ -374,6 +383,7 @@ export type ConversationHandle = Omit<
   activeTurn(): string | null;
   activityTurn(): string | null;
   flushDraft(): Promise<boolean>;
+  captureScrollPosition(): Promise<void>;
   focus(): void;
   /** A null target follows the current live turn; `reload` reads the tail again. */
   jumpLatest(turnId: string | null, reload?: boolean): void;
@@ -785,6 +795,7 @@ export function Conversation(props: ConversationProps) {
   const readingSize = signal({ width: 640, height: 192 });
   let historyOffset = 0;
   let historyMaxOffset = 0;
+  let historyLayoutMeasured = false;
   let historyScrollInput: 'idle' | 'pending' | 'dragging' = 'idle';
   const highlightedAnchor = signal<string | null>(null);
   let anchorHighlight: ReturnType<typeof setTimeout> | undefined;
@@ -2099,7 +2110,21 @@ export function Conversation(props: ConversationProps) {
     } else jumpTrajectoryEntry(key);
   };
 
+  let pendingRestore: ConversationReadingPosition | null = null;
+  let initialScrollDone = props.compact === true;
+  let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  const cancelPendingRestore = () => {
+    pendingRestore = null;
+    initialScrollDone = true;
+  };
+  const cancelScrollSave = () => {
+    clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = undefined;
+  };
   const resumeHistoryFollowing = (animated = false) => {
+    cancelPendingRestore();
+    cancelScrollSave();
+    if (!props.compact) clearSessionReadingPosition(sessionId);
     historyFollowPaused.set(false);
     innerReader.set(null);
     // Replace the list's reading anchor when manual scrolling reaches the end.
@@ -2345,7 +2370,9 @@ export function Conversation(props: ConversationProps) {
           page.after === null && page.before === null ? 0 : undefined,
         );
         ready.set(true);
-        historyFollowPaused.set(position.kind !== 'tail');
+        historyFollowPaused.set(
+          position.kind !== 'tail' || (pendingRestore !== null && !jumpToTail),
+        );
         innerReader.set(null);
       });
       for (const [key, state] of turnStates) {
@@ -2990,6 +3017,287 @@ export function Conversation(props: ConversationProps) {
     if (changed) void follow().catch(report);
   };
 
+  const rowAnchor = (
+    row: Row | undefined,
+  ): { position: HistoryRowAddress; field: HistoryField } | null =>
+    row?.position
+      ? { position: row.position, field: row.field === 'thinking' ? 'thinking' : 'body' }
+      : null;
+  const turnAnchor = (
+    turnKey: string,
+  ): { position: HistoryRowAddress; field: HistoryField } | null => {
+    const turnRows = historyRows().byTurn.get(turnKey);
+    if (!turnRows?.length) return null;
+    const body = turnRows.find((row) => row.position && row.field === 'body');
+    return rowAnchor(body ?? turnRows.find((row) => row.position));
+  };
+  const entryAnchor = (
+    entry: DisplayEntry | undefined,
+  ): { position: HistoryRowAddress; field: HistoryField } | null => {
+    if (!entry) return null;
+    switch (entry.kind) {
+      case 'row': {
+        const direct = rowAnchor(currentRow(entry.rowId));
+        if (direct) return direct;
+        for (const id of entry.citationRowIds ?? []) {
+          const found = rowAnchor(currentRow(id));
+          if (found) return found;
+        }
+        return entry.turnKey ? turnAnchor(entry.turnKey) : null;
+      }
+      case 'process': {
+        let fallback: { position: HistoryRowAddress; field: HistoryField } | null = null;
+        for (const id of entry.group.rowIds) {
+          const candidate = rowAnchor(currentRow(id));
+          if (!candidate) continue;
+          if (candidate.field === 'body') return candidate;
+          fallback ??= candidate;
+        }
+        return fallback ?? turnAnchor(entry.group.turnKey);
+      }
+      case 'sources': {
+        for (const id of entry.citationRowIds ?? []) {
+          const found = rowAnchor(currentRow(id));
+          if (found) return found;
+        }
+        return null;
+      }
+      case 'summary':
+      case 'trajectory-turn':
+      case 'trajectory-request':
+        return turnAnchor(entry.turnKey);
+      case 'trajectory-record':
+        return (
+          rowAnchor(currentRow(entry.rowId)) ?? (entry.turnKey ? turnAnchor(entry.turnKey) : null)
+        );
+      case 'bot':
+      case 'botNote':
+        return turnAnchor(entry.turnId);
+      case 'botWorking':
+        return null;
+    }
+  };
+  const entryMatchesAnchor = (entry: DisplayEntry, anchor: HistoryRowAddress): boolean => {
+    const matchesRowId = (id: string) => {
+      const pos = currentRow(id)?.position;
+      return pos !== undefined && sameHistoryRow(pos, anchor);
+    };
+    switch (entry.kind) {
+      case 'row':
+        return matchesRowId(entry.rowId) || (entry.citationRowIds?.some(matchesRowId) ?? false);
+      case 'process':
+        return entry.group.rowIds.some(matchesRowId);
+      case 'sources':
+        return entry.citationRowIds?.some(matchesRowId) ?? false;
+      case 'summary':
+      case 'trajectory-turn':
+      case 'trajectory-request':
+        return (
+          historyRows()
+            .byTurn.get(entry.turnKey)
+            ?.some((row) => row.position !== undefined && sameHistoryRow(row.position, anchor)) ??
+          false
+        );
+      case 'trajectory-record':
+        return matchesRowId(entry.rowId);
+      case 'bot':
+      case 'botNote':
+        return (
+          historyRows()
+            .byTurn.get(entry.turnId)
+            ?.some((row) => row.position !== undefined && sameHistoryRow(row.position, anchor)) ??
+          false
+        );
+      case 'botWorking':
+        return false;
+    }
+  };
+  const awayFromHistoryEnd = () =>
+    !atHistoryTail() ||
+    (historyFollowPaused() && historyMaxOffset - historyOffset > historyEndTolerance);
+  const captureScrollPosition = async (): Promise<void> => {
+    if (props.compact || !alive || !ready() || !initialScrollDone || pendingRestore !== null)
+      return;
+    cancelScrollSave();
+    if (!historyLayoutMeasured && historyFollowPaused()) return;
+    if (!awayFromHistoryEnd()) {
+      clearSessionReadingPosition(sessionId);
+      return;
+    }
+    if (!list) return;
+    const measured = await list.measureScrollPosition().catch(() => null);
+    if (!alive || !measured || !ready() || !initialScrollDone || pendingRestore !== null) return;
+    if (!awayFromHistoryEnd()) {
+      clearSessionReadingPosition(sessionId);
+      return;
+    }
+    const keys = displayKeys();
+    if (!keys.length) return;
+    const clampedIndex = Math.max(0, Math.min(measured.index, keys.length - 1));
+    const key = keys[clampedIndex]!;
+    const entry = displayEntry(key);
+    let anchor = entryAnchor(entry);
+    if (!anchor) {
+      for (let i = clampedIndex + 1; i < keys.length && !anchor; i++)
+        anchor = entryAnchor(displayEntry(keys[i]!));
+      for (let i = clampedIndex - 1; i >= 0 && !anchor; i--)
+        anchor = entryAnchor(displayEntry(keys[i]!));
+    }
+    if (!anchor) return;
+    saveSessionReadingPosition(sessionId, {
+      kind: 'conversation',
+      reading: reading(),
+      anchor,
+      entryKey: key,
+      turnKey: entryTurn(key),
+      offset: measured.offset,
+      fragmentOffset: entryFragmentOffset(entry),
+      nearTail: atHistoryTail() && keys.length - clampedIndex <= 8,
+    });
+  };
+  const entryFragmentOffset = (entry: DisplayEntry | undefined): number => {
+    if (!entry) return 0;
+    if (entry.kind === 'row' || entry.kind === 'trajectory-record') {
+      return currentRow(entry.rowId)?.fragments?.[0]?.offset ?? 0;
+    }
+    return 0;
+  };
+  const scheduleScrollSave = () => {
+    if (props.compact || !alive || !ready() || !initialScrollDone || pendingRestore !== null)
+      return;
+    if (!awayFromHistoryEnd()) {
+      cancelScrollSave();
+      clearSessionReadingPosition(sessionId);
+      return;
+    }
+    clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = setTimeout(() => {
+      scrollSaveTimer = undefined;
+      void captureScrollPosition();
+    }, 150);
+  };
+  const applyRestoredTarget = (resolved: { index: number; offset: number }) => {
+    pendingRestore = null;
+    initialScrollDone = true;
+    historyScrollInput = 'idle';
+    historyFollowPaused.set(true);
+    list?.scrollToIndex({
+      index: resolved.index,
+      viewPosition: 0,
+      viewOffset: -resolved.offset,
+      animated: false,
+    });
+    if (resolved.index === 0 && pagingOwner('before') !== null) prefetchOlder();
+  };
+  const resolveRestoredIndex = (
+    saved: ConversationReadingPosition,
+    options?: { allowTurnFallback?: boolean },
+  ) => {
+    const keys = displayKeys();
+    return resolveConversationRestoreTarget(
+      saved,
+      {
+        indexOfEntryKey: (entryKey) => keys.indexOf(entryKey),
+        fragmentOffsetAt: (index) => entryFragmentOffset(displayEntry(keys[index]!)),
+        indexOfAnchor: (position) =>
+          keys.findIndex((key) => {
+            const entry = displayEntry(key);
+            return entry !== undefined && entryMatchesAnchor(entry, position);
+          }),
+        indexOfTurnKey: (turnKey) => keys.findIndex((key) => entryTurn(key) === turnKey),
+      },
+      options,
+    );
+  };
+  const finishInitialScroll = async (opened: boolean, fallbackThrough: number | null = null) => {
+    if (!opened || !alive || navigation() !== null || historyDestination.explicit) {
+      if (navigation() !== null || historyDestination.explicit) cancelPendingRestore();
+      return;
+    }
+    const target = pendingRestore;
+    if (!target) {
+      initialScrollDone = true;
+      list?.scrollToEnd({ animated: false });
+      return;
+    }
+    await bot.whenIdentified;
+    if (!alive || pendingRestore !== target || navigation() !== null || historyDestination.explicit)
+      return;
+    const onTailPage = historyDestination.position.kind === 'tail';
+    const direct = resolveRestoredIndex(target, { allowTurnFallback: !onTailPage });
+    if (direct) {
+      applyRestoredTarget(direct);
+      return;
+    }
+    if (onTailPage) {
+      const through = latestKnown || fallbackThrough || historyWindow()?.through || null;
+      if (through !== null) {
+        const rowPosition: HistoryPosition = {
+          kind: 'row',
+          position: target.anchor.position,
+          field: target.anchor.field,
+        };
+        historyDestination = { position: rowPosition, explicit: false, failed: false };
+        let reopened = false;
+        try {
+          reopened = await resetHistory(
+            rowPosition,
+            through,
+            undefined,
+            () =>
+              alive &&
+              pendingRestore === target &&
+              navigation() === null &&
+              !historyDestination.explicit,
+          );
+        } catch (reason) {
+          if (
+            !alive ||
+            pendingRestore !== target ||
+            navigation() !== null ||
+            historyDestination.explicit
+          )
+            return;
+          if (!isMissingHistoryAnchorError(reason)) {
+            cancelPendingRestore();
+            historyFollowPaused.set(false);
+            innerReader.set(null);
+            list?.scrollToEnd({ animated: false });
+            return;
+          }
+          reopened = false;
+        }
+        if (
+          !alive ||
+          pendingRestore !== target ||
+          navigation() !== null ||
+          historyDestination.explicit
+        )
+          return;
+        if (reopened) {
+          const resolved = resolveRestoredIndex(target, { allowTurnFallback: true });
+          if (resolved) {
+            applyRestoredTarget(resolved);
+            return;
+          }
+        }
+      }
+    }
+    clearSessionReadingPosition(sessionId);
+    cancelPendingRestore();
+    if (!atHistoryTail()) {
+      historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
+      const tailOpened = await resetHistory(
+        { kind: 'tail' },
+        latestKnown || fallbackThrough || null,
+        undefined,
+        () => alive && navigation() === null && !historyDestination.explicit,
+      ).catch(() => false);
+      if (!tailOpened || !alive || navigation() !== null || historyDestination.explicit) return;
+    }
+    resumeHistoryFollowing(false);
+  };
+
   const openTranscript = async () => {
     if (followTask) await followTask.catch(() => {});
     if (!alive) return;
@@ -3000,12 +3308,48 @@ export function Conversation(props: ConversationProps) {
       requestMetadata(
         rows().find((row) => row.position?.kind === 'live' && row.turnId === previousTurn),
       );
-    const opening =
-      !ready() && !historyDestination.explicit && windowTask === null
-        ? resetHistory(historyDestination.position, null).then((opened) => {
-            if (opened && !navigation()) list?.scrollToEnd({ animated: false });
-          })
-        : undefined;
+    let opening: Promise<void> | undefined;
+    if (!ready() && !historyDestination.explicit && windowTask === null) {
+      if (!props.compact && !initialScrollDone && pendingRestore === null) {
+        const saved = await loadConversationReadingPosition(sessionId);
+        if (!alive) return;
+        if (
+          saved &&
+          !ready() &&
+          !historyDestination.explicit &&
+          windowTask === null &&
+          navigation() === null &&
+          !initialScrollDone
+        ) {
+          if (saved.reading === 'trajectory' && reading() !== 'trajectory') {
+            reading.set('trajectory');
+          }
+          pendingRestore = saved;
+          historyDestination = saved.nearTail
+            ? { position: { kind: 'tail' }, explicit: false, failed: false }
+            : {
+                position: {
+                  kind: 'row',
+                  position: saved.anchor.position,
+                  field: saved.anchor.field,
+                },
+                explicit: false,
+                failed: false,
+              };
+        }
+      }
+      // Position::Row requires a non-null through fence; only tail opens in parallel with observe().
+      if (
+        !ready() &&
+        !historyDestination.explicit &&
+        windowTask === null &&
+        historyDestination.position.kind === 'tail'
+      ) {
+        opening = resetHistory(historyDestination.position, null).then((opened) =>
+          finishInitialScroll(opened),
+        );
+      }
+    }
     const [observed] = await Promise.all([observe(), opening]);
     if (!alive) return;
     const tailThrough = atHistoryTail() ? historyWindow()?.through : undefined;
@@ -3026,18 +3370,40 @@ export function Conversation(props: ConversationProps) {
       // Recall may have opened its exact window before initial history arrived.
       while (windowTask !== null) await windowTask.catch(() => {});
       if (!alive) return;
-      const preserveNavigationError = historyDestination.failed;
+      const preserveNavigationError = historyDestination.failed && pendingRestore === null;
       if (ready()) {
         if (latestKnown > (historyWindow()?.through ?? -1) || refreshFrom !== null) await follow();
       } else {
         if (historyDestination.failed) {
-          historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
+          if (pendingRestore !== null && !historyDestination.explicit) {
+            historyDestination = { ...historyDestination, failed: false };
+          } else {
+            historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
+          }
         }
-        if (
-          !historyDestination.explicit &&
-          (await resetHistory(historyDestination.position, observed.through))
-        ) {
-          list?.scrollToEnd({ animated: false });
+        if (!historyDestination.explicit) {
+          const openingRow = historyDestination.position.kind === 'row' && pendingRestore !== null;
+          let opened = false;
+          try {
+            opened = await resetHistory(historyDestination.position, observed.through);
+          } catch (reason) {
+            if (
+              openingRow &&
+              alive &&
+              !historyDestination.explicit &&
+              isMissingHistoryAnchorError(reason)
+            ) {
+              clearSessionReadingPosition(sessionId);
+              cancelPendingRestore();
+              historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
+              opened = await resetHistory(historyDestination.position, observed.through);
+            } else {
+              throw reason;
+            }
+          }
+          if (opened) {
+            await finishInitialScroll(true, observed.through);
+          }
         }
       }
       if (!alive) return;
@@ -3176,7 +3542,8 @@ export function Conversation(props: ConversationProps) {
       owner?.[edge] &&
       ownsWindow(owner.identity) &&
       props.visible() &&
-      navigation() === null
+      navigation() === null &&
+      pendingRestore === null
       ? owner.identity
       : null;
   };
@@ -3214,6 +3581,7 @@ export function Conversation(props: ConversationProps) {
   };
   const navigateStart = async () => {
     if (!alive) return;
+    cancelPendingRestore();
     const target: HistoryNavigation = { kind: 'start' };
     historyDestination = {
       position: { kind: 'start' },
@@ -3293,6 +3661,7 @@ export function Conversation(props: ConversationProps) {
   const reveal = async (anchor: RecallAnchor, current: () => boolean) => {
     if (!alive) throw new UiError('This conversation is closed.');
     if (!current()) throw new UiError('History navigation was cancelled.');
+    cancelPendingRestore();
     const target: HistoryNavigation = { kind: 'message', anchor };
     const destination = {
       position: {
@@ -3373,6 +3742,7 @@ export function Conversation(props: ConversationProps) {
     if (!alive) return;
     const key = loadedAnchorKey(item);
     if (mode === 'scrub' && (reading() !== 'chat' || key === null)) return;
+    cancelPendingRestore();
     cancelNavigation();
     turnToc.cancelPendingJump();
     if (key !== null && !chapter) {
@@ -4599,6 +4969,7 @@ export function Conversation(props: ConversationProps) {
     if (!alive || owner !== sessionId || reading() === mode) return;
     const anchor = visibleTurn();
     pendingTrajectoryAnchor = null;
+    cancelPendingRestore();
     cancelNavigation();
     batch(() => {
       innerReader.set(null);
@@ -5051,6 +5422,7 @@ export function Conversation(props: ConversationProps) {
       }
       return !savingFailed();
     },
+    captureScrollPosition,
     focus() {
       cancelNavigation();
       props.focusComposer();
@@ -5103,6 +5475,9 @@ export function Conversation(props: ConversationProps) {
     },
     jumpLatest(turnId, reload = false) {
       if (!alive) return;
+      cancelPendingRestore();
+      cancelScrollSave();
+      if (!props.compact) clearSessionReadingPosition(sessionId);
       const showLatest = (animated = false) => {
         if (reading() === 'trajectory' && trajectoryRange() !== null) selectTrajectoryRange(null);
         followLatestActivity(turnId ?? runTurn());
@@ -5353,6 +5728,7 @@ export function Conversation(props: ConversationProps) {
     });
   });
   cleanup(() => {
+    cancelScrollSave();
     messagePrediction.dispose();
     alive = false;
     bot.close();
@@ -5548,6 +5924,7 @@ export function Conversation(props: ConversationProps) {
       return true;
     },
     onBeforeJump: () => {
+      cancelPendingRestore();
       cancelNavigation();
       historyScrollInput = 'idle';
       batch(() => {
@@ -6469,6 +6846,7 @@ export function Conversation(props: ConversationProps) {
               loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
               onLoadMoreAtStart={prefetchOlder}
               onScrollDragStart={({ offset }) => {
+                cancelPendingRestore();
                 turnToc.cancelPendingJump();
                 cancelNavigation();
                 historyScrollInput = 'dragging';
@@ -6479,8 +6857,10 @@ export function Conversation(props: ConversationProps) {
                 // Native scroll-end can arrive ahead of the last offset report.
                 if (historyScrollInput !== 'idle')
                   historyScrollInput = offset.y === historyOffset ? 'idle' : 'pending';
+                void captureScrollPosition();
               }}
               onScrollIntent={(event) => {
+                cancelPendingRestore();
                 turnToc.cancelPendingJump();
                 if (event.intent === 'start') void navigateStart().catch(report);
                 else {
@@ -6550,6 +6930,7 @@ export function Conversation(props: ConversationProps) {
                 const scrolled = historyScrollInput !== 'idle';
                 historyOffset = offset;
                 historyMaxOffset = end;
+                if (event.size.height > 0) historyLayoutMeasured = true;
                 historyAbove.set(offset > 1);
                 historyBelow.set(distance > 1);
                 historyAwayFromEnd.set(distance > historyFollowThreshold);
@@ -6584,6 +6965,7 @@ export function Conversation(props: ConversationProps) {
                 selectionScrollTick.set(selectionScrollTick() + 1);
                 changedReadExposure();
                 turnToc.onScroll();
+                scheduleScrollSave();
               }}
               empty={
                 <If

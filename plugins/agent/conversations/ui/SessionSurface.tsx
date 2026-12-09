@@ -18,6 +18,10 @@
  */
 
 import { roomRootLabel } from '../../../../products/maka/workbench/app/roomMessage';
+import {
+  clearSessionReadingPosition,
+  whenSessionScrollIdle,
+} from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
 import { appearance } from '../../../../products/maka/workbench/app/appearance';
 import {
@@ -1363,14 +1367,19 @@ export function createConversationUi(
         throw new UiError(
           'The conversation was deleted, but its latest draft is not saved. Return to the draft to check its status.',
         );
+      clearSessionReadingPosition(sessionId);
       return;
     }
     const owner = handle();
-    if (!alive || selected() !== sessionId || owner?.sessionId !== sessionId) return;
+    if (!alive || selected() !== sessionId || owner?.sessionId !== sessionId) {
+      clearSessionReadingPosition(sessionId);
+      return;
+    }
     if (!(await surface!.openSession(null)))
       throw new UiError(
         'The conversation was deleted, but its latest draft is not saved. Return to the draft to check its status.',
       );
+    clearSessionReadingPosition(sessionId);
   };
   // Text a fork made to edit a message or regenerate a reply puts in its draft (and sends),
   // taken once by its Conversation.
@@ -3454,7 +3463,10 @@ export function createConversationUi(
         if (!(await confirmAutomationsLeave())) return false;
         shouldCloseAutomations = true;
       }
-      if (owner && !(await owner.flushDraft())) return false;
+      if (owner) {
+        await owner.captureScrollPosition();
+        if (!(await owner.flushDraft())) return false;
+      }
       const ok =
         alive &&
         handle() === owner &&
@@ -4755,10 +4767,12 @@ export function createConversationUi(
       await pendingIntake();
       await Promise.all([recentWrite, recentModelWrite]);
       const owner = handle();
+      if (owner) await owner.captureScrollPosition();
       if (owner && !(await owner.flushDraft()))
         throw new UiError(
           'Draft could not be saved or restored. Its existing contents are preserved.',
         );
+      await whenSessionScrollIdle();
       if (!alive || handle() !== owner) throw new UiError('Conversation navigation was cancelled.');
       return null;
     },
