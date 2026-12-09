@@ -4,6 +4,7 @@
   "applications": "plugins/application/applications",
   "quick-library": "plugins/application/quick-library",
   "quick-chat": "plugins/application/quick-chat",
+  "quick-notes": "plugins/application/quick-notes",
   "quick-qa": "plugins/application/quick-qa",
   "notes": "plugins/application/notes",
   "screenshot": "plugins/application/screenshot",

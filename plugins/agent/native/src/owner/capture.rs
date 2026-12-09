@@ -235,12 +235,7 @@ impl Owner {
         if configuration.workspace != basis.workspace || configuration.binding != basis.binding {
             return Err("agent_workspace_binding_changed".into());
         }
-        workspace::validate(
-            &self.workspace_roots,
-            &configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await?;
+        workspace::validate(&configuration.workspace, &self.managed_worktrees).await?;
         let permission_basis = configuration.permission_basis();
         let recovery = match &input {
             RunInput::Message {

@@ -443,7 +443,7 @@ impl Owner {
                             .map_err(|_| Failure::Unavailable)?
                             .canonical_path()
                             .to_owned();
-                        let selected = workspace::observed(
+                        let selected = workspace::observed_in_roots(
                             self.import_roots.clone(),
                             location.path(),
                             self.home.as_deref(),

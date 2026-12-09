@@ -97,14 +97,9 @@ impl Owner {
         };
         let (global_instruction, instructions) = if preferences.workspace_instructions {
             let project = match workspace {
-                Some(workspace) => Some(
-                    workspace::open_workspace(
-                        &self.workspace_roots,
-                        workspace,
-                        &self.managed_worktrees,
-                    )
-                    .await?,
-                ),
+                Some(workspace) => {
+                    Some(workspace::open_workspace(workspace, &self.managed_worktrees).await?)
+                }
                 None => None,
             };
             let home = self.instruction_home.clone();

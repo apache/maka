@@ -31,12 +31,9 @@ use maka_event_log::{
     },
     root::{RootNamespaces, RootOwner},
 };
-use maka_host_runtime::{
-    DirectoryRootSpec,
-    application::{
-        host::{Client, Configuration, Host},
-        transport::Reply,
-    },
+use maka_host_runtime::application::{
+    host::{Client, Configuration, Host},
+    transport::Reply,
 };
 use maka_plugin_core::{
     operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt},
@@ -181,14 +178,7 @@ pub(super) async fn execute(args: Run, request: Request) -> Result<Outcome, Host
         let store =
             maka_transport::open_store(owner.clone(), &maka_product_native::root_migrations())
                 .await?;
-        let prepared = crate::application::prepare_saved(
-            &store,
-            crate::application::Roots::Configured(Some(vec![DirectoryRootSpec {
-                label: "Activation workspace".into(),
-                path: journal.record.paths.workspace.clone(),
-            }])),
-        )
-        .await;
+        let prepared = crate::application::prepare_saved(&store).await;
         let cleanup = store.shutdown().await;
         cleanup?;
         prepared?

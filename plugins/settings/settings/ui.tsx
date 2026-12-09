@@ -172,6 +172,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }
     : restored?.plugins;
   let closeSettings: (() => void) | null = null;
+  let openStageFromSettings: ((uri: string) => boolean) | null = null;
   const mounted = new Map<string, number>();
   const mountedOwners = new Map<PageOwner, number>();
   const active = (id: string) => () => (mounted.get(id) ?? 0) > 0;
@@ -380,6 +381,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         render(props) {
           const input = props.input as SettingsViewInput;
           closeSettings = input.close;
+          openStageFromSettings = input.openStageUri ?? null;
           let restoreOpen = restored !== null && input.opened();
           effect(() => {
             if (!input.opened()) return;
@@ -865,6 +867,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 owner={storage}
                 runtime={runtime}
                 onOpenStageUri={(uri) => {
+                  if (openStageFromSettings) return openStageFromSettings(uri);
                   const opened = runtime.openStageUri(uri);
                   if (opened) closeSettings?.();
                   return opened;

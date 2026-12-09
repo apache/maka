@@ -17,7 +17,6 @@
  * under the License.
  */
 
-import { randomUUID } from 'crypto';
 import { Clipboard, computed, openUrl, signal, Storage, type JSX } from 'nsh';
 import type {
   UiEmbeddedViewProps,
@@ -41,18 +40,18 @@ import {
   type LibraryItem,
   type LibraryKind,
 } from './library';
+import { runQuickLibraryStorageOp } from '../../../products/maka/workbench/app/quick-notes-migration';
 import { LibrarySettings, type Library } from './settings';
 
 const KEY = 'maka.quick-library.items';
 const snippetKeywords = () =>
   localizedKeywords(['snippet', 'snippets'], 'launcher.keywords.snippet');
-const noteKeywords = () => localizedKeywords(['note', 'notes'], 'launcher.keywords.note');
 const linkKeywords = () => localizedKeywords(['link', 'links'], 'launcher.keywords.link');
 
 function createLibrary(): Library {
   const items = signal<readonly LibraryItem[] | null>(null);
   const failure = signal<unknown>(null);
-  Storage.getItem(KEY).then(
+  runQuickLibraryStorageOp(() => Storage.getItem(KEY)).then(
     (stored) => {
       try {
         items.set(parseLibrary(stored));
@@ -62,16 +61,28 @@ function createLibrary(): Library {
     },
     (reason) => failure.set(reason),
   );
-  let saving: Promise<void> = Promise.resolve();
   return {
     items,
     failure,
     save(next) {
-      items.set(next);
-      const value = JSON.stringify(next);
-      saving = saving
-        .then(() => Storage.setItem(KEY, value))
-        .catch((reason) => failure.set(reason));
+      const owned = next.filter((entry) => entry.kind === 'link' || entry.kind === 'snippet');
+      items.set(owned);
+      void runQuickLibraryStorageOp(async () => {
+        const stored = await Storage.getItem(KEY);
+        let unmigratedNotes: unknown[] = [];
+        if (stored !== null) {
+          const parsed: unknown = JSON.parse(stored);
+          if (Array.isArray(parsed)) {
+            unmigratedNotes = parsed.filter(
+              (entry) =>
+                typeof entry === 'object' &&
+                entry !== null &&
+                (entry as { kind?: unknown }).kind === 'note',
+            );
+          }
+        }
+        await Storage.setItem(KEY, JSON.stringify([...owned, ...unmigratedNotes]));
+      }).catch((reason) => failure.set(reason));
     },
   };
 }
@@ -89,29 +100,11 @@ function entry(kind: LibraryKind): QuickEntry {
         icon: 'snippet',
         keywords: snippetKeywords(),
       };
-    case 'note':
-      return { id: 'notes', title: tr('Notes'), icon: 'note', keywords: noteKeywords() };
   }
 }
 
 function LibraryTool(props: { input: QuickToolInput; library: Library; kind: LibraryKind }) {
   const { input, library, kind } = props;
-  const edit = (item: LibraryItem) => {
-    const current = () => library.items()?.find((other) => other.id === item.id);
-    input.editText({
-      title: item.name,
-      value: () => current()?.value ?? '',
-      change: (value) => {
-        if (current()?.value === value) return;
-        library.save(
-          (library.items() ?? []).map((other) =>
-            other.id === item.id ? { ...other, value } : other,
-          ),
-        );
-      },
-      error: () => (library.failure() ? String(library.failure()) : undefined),
-    });
-  };
   const items = computed((): QuickItem[] => {
     const all = library.items();
     if (!all) return [];
@@ -119,13 +112,7 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
     const query = input.query();
     const command = entry(kind);
     const scoped = afterKeyword(query, command.keywords);
-    const matches = search(
-      own,
-      query,
-      command.keywords,
-      (item) => librarySearchTerms(item, scoped !== null),
-      true,
-    );
+    const matches = search(own, query, command.keywords, (item) => librarySearchTerms(item), true);
     const open = (url: string) =>
       void openUrl(url).then(({ opened }) => {
         if (opened) input.close();
@@ -141,17 +128,9 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
         remembered: true,
         icon: command.icon,
         source: engine ? tr('Search engine') : command.title,
-        action:
-          kind === 'note'
-            ? tr('Edit')
-            : kind === 'snippet'
-              ? tr('Copy and close')
-              : engine
-                ? tr('Search')
-                : tr('Open'),
+        action: kind === 'snippet' ? tr('Copy and close') : engine ? tr('Search') : tr('Open'),
         run: () => {
-          if (kind === 'note') edit(item);
-          else if (kind === 'snippet')
+          if (kind === 'snippet')
             void Clipboard.writeText(item.value).then(input.close, input.report);
           else if (engine) input.enter(command.id, item.name + ' ');
           else open(item.value);
@@ -174,21 +153,6 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
             run: () => open(expandLink(item.value, text)),
           });
       }
-    }
-    if (kind === 'note' && scoped && !rows.length && scoped.length <= 160) {
-      rows.push({
-        id: 'create:' + scoped,
-        title: tr('Create note') + ' · ' + scoped,
-        icon: 'note',
-        source: command.title,
-        action: tr('Create note'),
-        match: 0,
-        run: () => {
-          const item: LibraryItem = { id: randomUUID(), kind, name: scoped, value: '' };
-          library.save([...(library.items() ?? []), item]);
-          edit(item);
-        },
-      });
     }
     return rows;
   });
@@ -230,10 +194,8 @@ export const activate: UiModule<JSX.Element>['activate'] = () => {
     exports: {
       links: tool('link'),
       snippets: tool('snippet'),
-      notes: tool('note'),
       linksSettings: settings('link'),
       snippetsSettings: settings('snippet'),
-      notesSettings: settings('note'),
     },
   };
 };

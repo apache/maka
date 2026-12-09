@@ -3194,20 +3194,51 @@ fn index_fact_with_sink(
                 StoreError::Json(_) | StoreError::InvalidTransition(_)
             ) =>
         {
-            c.execute(
-                "INSERT INTO agent_recall_gaps(owner,session,sequence,reason) VALUES(?,?,?,?)
-                 ON CONFLICT(owner,session,sequence) DO UPDATE SET reason=excluded.reason",
-                params![
-                    serde_json::to_string(&spec.owner)?,
-                    spec.session_id,
-                    number(sequence)?,
-                    error.to_string()
-                ],
-            )?;
+            record_gap(c, spec, sequence, &error)?;
         }
         Err(e) => return Err(e),
     }
     head(c, spec, sequence, layout)
+}
+
+fn record_gap(
+    c: &Connection,
+    spec: &RunSpec,
+    sequence: u64,
+    error: &StoreError,
+) -> Result<(), StoreError> {
+    c.execute(
+        "INSERT INTO agent_recall_gaps(owner,session,sequence,reason) VALUES(?,?,?,?)
+         ON CONFLICT(owner,session,sequence) DO UPDATE SET reason=excluded.reason",
+        params![
+            serde_json::to_string(&spec.owner)?,
+            spec.session_id,
+            number(sequence)?,
+            error.to_string()
+        ],
+    )?;
+    Ok(())
+}
+
+fn queue_source_or_gap<T>(
+    c: &Connection,
+    spec: &RunSpec,
+    sequence: u64,
+    result: Result<T, StoreError>,
+) -> Result<Option<T>, StoreError> {
+    match result {
+        Ok(source) => Ok(Some(source)),
+        Err(error)
+            if matches!(
+                &error,
+                StoreError::InvalidTransition(_) | StoreError::Json(_)
+            ) || matches!(&error, StoreError::Io(e) if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof)) =>
+        {
+            record_gap(c, spec, sequence, &error)?;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn index_sources_in_batch(
@@ -3429,10 +3460,13 @@ fn index_sources_with_layout(
             sequence,
             after,
             128,
-        )?;
+        );
+        let Some(page) = queue_source_or_gap(c, spec, sequence, page)? else {
+            break;
+        };
         for source in page.sources {
-            let reference = source.request.source.clone();
-            let bytes = crate::session_history::source_content_at(
+            let reference = source.request.source;
+            let message = crate::session_history::source_content_at(
                 c,
                 &spec.owner,
                 &spec.session_id,
@@ -3440,10 +3474,16 @@ fn index_sources_with_layout(
                 sequence,
                 source.position,
                 &reference,
-            )?;
-            let message: maka_agent_facts::message::RootSourceMessage =
-                serde_json::from_slice(&bytes)?;
-            message.validate().map_err(invalid)?;
+            )
+            .and_then(|bytes| {
+                let message: maka_agent_facts::message::RootSourceMessage =
+                    serde_json::from_slice(&bytes)?;
+                message.validate().map_err(invalid)?;
+                Ok(message)
+            });
+            let Some(message) = queue_source_or_gap(c, spec, sequence, message)? else {
+                continue;
+            };
             let mut indexed = input_message(
                 spec,
                 fact,

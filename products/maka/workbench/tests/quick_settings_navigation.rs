@@ -301,17 +301,7 @@ fn shared_journal_broadcasts_recovery_errors_to_settings_and_quick_tools() {
     )
     .unwrap();
 
-    // 4. updateWorkspaceLocations conflict broadcasts to Settings UI.
-    app.press("role:button[Broadcast workspace locations conflict]")
-        .unwrap();
-    app.wait_for("text:broadcast-step:workspace-locations:reads-delta=0")
-        .unwrap();
-    app.wait_for(
-        "text:broadcast-settings:These settings changed elsewhere. Reload before saving again.|events:4",
-    )
-    .unwrap();
-
-    // 5. Unmounting Settings owner removes its error listener; RPC failure still surfaces in QuickTools.
+    // 4. Unmounting Settings owner removes its error listener; RPC failure still surfaces in QuickTools.
     app.press("role:button[Unmount settings owner]").unwrap();
     app.press("role:button[Broadcast rpc failure]").unwrap();
     app.wait_for("text:broadcast-step:rpc-failure:reads-delta=1")
@@ -321,7 +311,7 @@ fn shared_journal_broadcasts_recovery_errors_to_settings_and_quick_tools() {
     )
     .unwrap();
     app.wait_for(
-        "text:broadcast-settings:These settings changed elsewhere. Reload before saving again.|events:4",
+        "text:broadcast-settings:Could not read or update settings. Plugin locked by policy|events:3",
     )
     .unwrap();
 }

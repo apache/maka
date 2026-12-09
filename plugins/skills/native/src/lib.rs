@@ -64,6 +64,7 @@ async fn activate(context: NativeContext, configuration: Value) -> NativeActivat
             .owned_root()
             .map_err(|_| "skills_root_unavailable")?;
         let managed = root.canonical_path().to_owned();
+        let control = root.control_directory().to_owned();
         let configuration: Configuration =
             serde_json::from_value(configuration).map_err(|_| "skills_configuration_invalid")?;
         let manage = configuration.manage;
@@ -73,10 +74,11 @@ async fn activate(context: NativeContext, configuration: Value) -> NativeActivat
             context.activation().instance(),
         );
         let preferences = preferences::Store::new(persistence.store().clone(), namespace.clone());
-        let mut library =
-            tokio::task::spawn_blocking(move || Library::open(configuration, managed, preferences))
-                .await
-                .map_err(|_| "skills_open_failed")??;
+        let mut library = tokio::task::spawn_blocking(move || {
+            Library::open(configuration, managed, control, preferences)
+        })
+        .await
+        .map_err(|_| "skills_open_failed")??;
         library.plugin_packages = Some(ActivePluginSkills::new(context.active_packages()));
         if manage {
             library.managed = Some(management::Managed::open(root, persistence.store().clone()));
@@ -295,8 +297,8 @@ fn compile_plugin_packages(
 struct Library {
     bundled: bool,
     sources: Vec<CapturedSource>,
-    projects: Vec<maka_workspace_support::Root>,
     private: PathBuf,
+    control: PathBuf,
     workspace: Option<maka_agent_api::contract::Workspace>,
     policy: Arc<maka_sandbox::filesystem::Compiled>,
     preferences: preferences::Store,
@@ -308,18 +310,25 @@ impl Library {
     fn open(
         configuration: Configuration,
         managed: PathBuf,
+        control: PathBuf,
         preferences: preferences::Store,
     ) -> Result<Self, String> {
         if configuration.bundled {
             maka_skills::prepare_bundled().map_err(|_| "skills_bundled_unavailable")?;
         }
+        let control = control.canonicalize().unwrap_or(control);
         let mut ids = BTreeSet::new();
         let policy_path = maka_fs_tools::workspace::project::host_path(&managed)
+            .map_err(|_| "skills_configuration_invalid")?;
+        let control_policy_path = maka_fs_tools::workspace::project::host_path(&control)
             .map_err(|_| "skills_configuration_invalid")?;
         let policy = Arc::new(
             Policy {
                 default: Access::Read,
-                rules: vec![Rule::subtree(policy_path, Access::Deny)],
+                rules: vec![
+                    Rule::subtree(policy_path, Access::Deny),
+                    Rule::subtree(control_policy_path, Access::Deny),
+                ],
                 deny_globs: vec![],
             }
             .compile()
@@ -350,11 +359,9 @@ impl Library {
             standard.append(&mut sources);
             sources = standard;
         }
-        let projects = maka_workspace_support::open_projects(configuration.project_roots, &managed)
-            .map_err(|_| "skills_configuration_invalid")?;
         Ok(Self {
-            projects,
             private: managed,
+            control,
             workspace: None,
             policy,
             bundled: configuration.bundled,
@@ -811,12 +818,6 @@ impl NativeOwner for Library {
             .map(|source| source.root.execution_basis())
             .collect::<std::io::Result<Vec<_>>>()
             .ok()?;
-        let projects = self
-            .projects
-            .iter()
-            .map(maka_workspace_support::Root::execution_basis)
-            .collect::<std::io::Result<Vec<_>>>()
-            .ok()?;
         let managed = match &self.managed {
             Some(managed) => Some(managed.execution_basis()?),
             None => None,
@@ -825,7 +826,6 @@ impl NativeOwner for Library {
         // the private boundary and persistent stores are additional captures.
         serde_json::to_value((
             sources,
-            projects,
             &self.private,
             self.preferences.execution_basis()?,
             managed,
@@ -1155,7 +1155,6 @@ mod plugin_skills_tests {
                                 "values": {
                                     "bundled": true,
                                     "sources": [],
-                                    "projectRoots": [],
                                     "preferences": true,
                                     "manage": true
                                 }

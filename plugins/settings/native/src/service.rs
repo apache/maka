@@ -27,7 +27,6 @@ use serde_json::Value;
 use std::sync::Arc;
 pub(crate) struct Settings {
     pub source: maka_plugin_core::deployment::DeploymentRef,
-    pub workspace_locations: Option<super::workspace_locations::Configuration>,
     pub catalog: Arc<maka_providers::catalog::Catalog>,
     pub configuration: Arc<maka_config::ConfigurationStore>,
     pub log: Arc<maka_event_log::root_store::RootStore>,
@@ -293,28 +292,8 @@ impl Handler for Settings {
         let configured_locale = self.configured_locale.clone();
         let native_language = self.native_language;
         let source = self.source.clone();
-        let workspace_locations = self.workspace_locations.clone();
         let result = async move {
             match method.as_str() {
-                "workspaceLocations" => {
-                    super::workspace_locations::read(
-                        &log,
-                        &source,
-                        workspace_locations.as_ref(),
-                        input,
-                    )
-                    .await
-                }
-                "updateWorkspaceLocations" => {
-                    context.operation().ok_or("settings_mutation_required")?;
-                    super::workspace_locations::update(
-                        &log,
-                        &source,
-                        workspace_locations.as_ref(),
-                        input,
-                    )
-                    .await
-                }
                 "channelQuery" => {
                     super::channels::read(
                         &store,

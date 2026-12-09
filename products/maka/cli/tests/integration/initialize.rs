@@ -65,7 +65,6 @@ async fn public_init_persists_settings_from_stdin_and_rejects_reconfiguration() 
         "networkProxy": proxy,
         "proxyPassword": "private-bootstrap-proxy-secret",
         "chatDefaults": { "sandboxMode": "danger-full-access" },
-        "projectDirectoryRoots": [{ "label": "workspace", "path": workspace_dir.path() }],
     }))
     .unwrap();
     // Complete valid input remains accepted beyond the former byte ceiling.
@@ -450,17 +449,6 @@ fn public_init_rejects_invalid_settings_without_exposing_input() {
             "defaultTarget": { "slug": "eval-gateway", "modelId": "eval-model" }
         }))
         .unwrap(),
-        serde_json::to_vec(&serde_json::json!({
-            "projectDirectoryRoots": [{
-                "label": "bad-root",
-                "path": "/private-secret/nonexistent-workspace-root"
-            }]
-        }))
-        .unwrap(),
-        serde_json::to_vec(&serde_json::json!({
-            "projectDirectoryRoots": []
-        }))
-        .unwrap(),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("root");
@@ -476,37 +464,6 @@ fn public_init_rejects_invalid_settings_without_exposing_input() {
         );
         assert!(!diagnostic.contains("private-secret"));
         assert!(!root.exists());
-    }
-
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("existing-empty-root");
-    std::fs::create_dir(&root).unwrap();
-    let input = serde_json::to_vec(&serde_json::json!({
-        "projectDirectoryRoots": [{
-            "label": "self-root",
-            "path": &root
-        }]
-    }))
-    .unwrap();
-    for root_arg in [
-        root.clone(),
-        directory
-            .path()
-            .join("missing-parent")
-            .join("..")
-            .join("existing-empty-root"),
-    ] {
-        let mut child = initialize(&root_arg, "15000");
-        let _ = child.stdin.take().unwrap().write_all(&input);
-        let output = child.wait_with_output().unwrap();
-        assert!(!output.status.success());
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            diagnostic.contains("invalid initial settings"),
-            "{diagnostic}"
-        );
-        assert!(!directory.path().join("missing-parent").exists());
-        assert!(!root.join(".maka-storage-root.json").exists());
     }
 }
 

@@ -43,7 +43,8 @@ const LEGACY_ENTRY_KEYS: readonly (readonly [legacy: string, current: string])[]
   ['conversations-ui/quickConversations/sessions', 'quick-chat-ui/tool/sessions'],
   ['quick-library-ui/tool/links', 'quick-library-ui/links/links'],
   ['quick-library-ui/tool/snippets', 'quick-library-ui/snippets/snippets'],
-  ['quick-library-ui/tool/notes', 'quick-library-ui/notes/notes'],
+  ['quick-library-ui/tool/notes', 'quick-notes-ui/tool/notes'],
+  ['quick-library-ui/notes/notes', 'quick-notes-ui/tool/notes'],
 ];
 
 /** Stored choices; damaged data is an error, not an empty set that would drop them on save. */

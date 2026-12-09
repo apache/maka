@@ -37,11 +37,12 @@ export const LEGACY_DISABLED_PLUGINS_KEY = 'maka.quick-launcher.disabled-plugins
 
 const LEGACY_CONVERSATIONS_PLUGIN_KEY = JSON.stringify(['conversations-ui']);
 const CURRENT_QUICK_CHAT_PLUGIN_KEY = JSON.stringify(['quick-chat-ui']);
+const CURRENT_QUICK_NOTES_PLUGIN_KEY = JSON.stringify(['quick-notes-ui']);
 const LEGACY_LIBRARY_INSTANCE_KEY = JSON.stringify(['quick-library-ui']);
+const LEGACY_LIBRARY_NOTES_SUB_KEY = JSON.stringify(['quick-library-ui', 'notes']);
 const LEGACY_LIBRARY_SUB_KEYS = [
   JSON.stringify(['quick-library-ui', 'links']),
   JSON.stringify(['quick-library-ui', 'snippets']),
-  JSON.stringify(['quick-library-ui', 'notes']),
 ] as const;
 
 export function migrateDisabledPlugins(keys: readonly string[]): {
@@ -52,6 +53,10 @@ export function migrateDisabledPlugins(keys: readonly string[]): {
   let migrated = false;
   if (next.delete(LEGACY_CONVERSATIONS_PLUGIN_KEY)) {
     next.add(CURRENT_QUICK_CHAT_PLUGIN_KEY);
+    migrated = true;
+  }
+  if (next.delete(LEGACY_LIBRARY_NOTES_SUB_KEY)) {
+    next.add(CURRENT_QUICK_NOTES_PLUGIN_KEY);
     migrated = true;
   }
   const matchedSubKeys = LEGACY_LIBRARY_SUB_KEYS.filter((key) => next.has(key));
@@ -206,9 +211,14 @@ export function planLegacyDisabledMigration(
   rawKeys: readonly string[],
   instances: readonly ManagedInstance[],
 ): { targetsToDisable: InstanceId[] } {
+  const hadLegacyWholeLibrary = rawKeys.includes(LEGACY_LIBRARY_INSTANCE_KEY);
   const { value: normalized } = migrateDisabledPlugins(rawKeys);
+  const effective =
+    hadLegacyWholeLibrary && !normalized.includes(CURRENT_QUICK_NOTES_PLUGIN_KEY)
+      ? [...normalized, CURRENT_QUICK_NOTES_PLUGIN_KEY]
+      : normalized;
   const paths: string[][] = [];
-  for (const entry of normalized) {
+  for (const entry of effective) {
     try {
       const parsed: unknown = JSON.parse(entry);
       if (

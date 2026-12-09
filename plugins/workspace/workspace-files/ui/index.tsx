@@ -59,8 +59,12 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     setFullscreen: resources.setFullscreen,
     hide: resources.hide,
     close() {
-      const sessionId = resources.sessionId();
-      if (sessionId) resources.close({ sessionId, instance: resources.instance() });
+      const current = resources.scope();
+      if (current)
+        resources.close({
+          sessionId: current.kind === 'session' ? current.sessionId : null,
+          instance: resources.instance(),
+        });
     },
     focused: resources.focused,
     modalSuppressed: () => resources.imageViewer() !== null || resources.overlays().length > 0,
@@ -91,11 +95,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
             return (
               <HostProvider value={host}>
                 <Each
-                  of={
-                    resources.shown() && resources.sessionId() !== null
-                      ? [resources.instance()]
-                      : []
-                  }
+                  of={resources.shown() && resources.scope() !== null ? [resources.instance()] : []}
                   key={(instance) => instance}
                 >
                   {() => <ResourcePane resources={resources} docked={next.docked} />}

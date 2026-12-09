@@ -24,8 +24,7 @@ export default localizePackage({
   id: 'maka.quick-library',
   displayName: 'Quick Library',
   icon: 'folder',
-  description:
-    'Snippets, notes and links you manage in Settings, one search away in the quick launcher.',
+  description: 'Snippets and links you manage in Settings, one search away in the quick launcher.',
   application: {
     ui: {
       module: 'ui.js',
@@ -41,11 +40,6 @@ export default localizePackage({
         snippetsSettings: {
           kind: 'settings',
           title: localizedTitle('Text Snippets'),
-        },
-        notes: { kind: 'view', contract: 'maka.quick-launcher.tool' },
-        notesSettings: {
-          kind: 'settings',
-          title: localizedTitle('Notes'),
         },
       },
     },

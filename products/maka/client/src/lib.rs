@@ -123,7 +123,7 @@ impl ServiceOwner {
         serde_json::json!({"kind":kind,"owner":self})
     }
 }
-const SETTINGS_METHODS: [&str; 12] = [
+const SETTINGS_METHODS: [&str; 11] = [
     "create",
     "update",
     "remove",
@@ -134,7 +134,6 @@ const SETTINGS_METHODS: [&str; 12] = [
     "setDefault",
     "updateAssistantPreferences",
     "updateNetwork",
-    "updateWorkspaceLocations",
     "storageCleanup",
 ];
 fn settings_route(endpoint: &str, method: &str) -> bool {

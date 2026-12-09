@@ -27,13 +27,10 @@ impl Owner {
         session: &str,
         configuration: &ResolvedConfiguration,
     ) -> Result<maka_event_log::root_store::SessionWorkScope, maka_event_log::StoreError> {
-        let directory = workspace::open_workspace(
-            &self.workspace_roots,
-            &configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await
-        .map_err(maka_event_log::StoreError::InvalidTransition)?;
+        let directory =
+            workspace::open_workspace(&configuration.workspace, &self.managed_worktrees)
+                .await
+                .map_err(maka_event_log::StoreError::InvalidTransition)?;
         let workspace = self.store.workspace(directory).await?;
         self.store
             .session(session)

@@ -26,8 +26,8 @@ use super::*;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentBotOpen")]
 pub struct BotOpen {
-    /// Where the Bot Session is created on first use. Absent: the Host's first
-    /// configured workspace root, so opening the Bot never needs another conversation.
+    /// Where the Bot Session is created on first use. Absent: the Host's default
+    /// filesystem root (home directory when available), so opening the Bot never needs another conversation.
     #[serde(default)]
     pub workspace: Option<WorkspaceSelection>,
     #[serde(default)]
@@ -62,7 +62,7 @@ pub enum BotRejection {
     Disabled,
     /// The Session could not be created; see the creation reason.
     CreationRejected,
-    /// No workspace was given and the Host has no configured workspace root.
+    /// No workspace was given and no Host filesystem root is available.
     NoWorkspace,
 }
 

@@ -294,12 +294,7 @@ impl Owner {
         if session.archived {
             return Err("agent_session_configuration_changed".into());
         }
-        workspace::validate(
-            &self.workspace_roots,
-            &session.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await?;
+        workspace::validate(&session.configuration.workspace, &self.managed_worktrees).await?;
         let mut selection = selection.or_else(|| session.configuration.backend.clone());
         if session
             .configuration

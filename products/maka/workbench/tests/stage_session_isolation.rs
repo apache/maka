@@ -92,28 +92,112 @@ fn stage_isolation_app() -> nsh_testing::Headless {
 fn explicit_unadmitted_stage_session_is_rejected_and_active_context_is_session_scoped() {
     let mut app = stage_isolation_app();
     app.wait_for(
-        "text:state:opened=none:shown=false:tabs=0:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+        "text:state:opened=none:shown=false:full=false:tabs=0:owner=none:ctxA=null:ctxB=null:ctxAny=null",
     )
     .unwrap();
 
     // Explicit background sessionId must not hijack an admitted session's Stage.
     app.press("role:button[Open Background Stage]").unwrap();
     app.wait_for(
-        "text:state:opened=false:shown=false:tabs=0:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+        "text:state:opened=false:shown=false:full=false:tabs=0:owner=none:ctxA=null:ctxB=null:ctxAny=null",
     )
     .unwrap();
 
-    // Omitted sessionId falls back cleanly to the admitted session.
+    // Omitted sessionId falls back cleanly to the admitted session (docked, not fullscreen).
     app.press("role:button[Open Default Stage]").unwrap();
     app.wait_for(
-        "text:state:opened=true:shown=true:tabs=1:owner=session-a:ctxA=null:ctxB=null:ctxAny=null",
+        "text:state:opened=true:shown=true:full=false:tabs=1:owner=session-a:ctxA=null:ctxB=null:ctxAny=null",
     )
     .unwrap();
 
     // Stage activeContext published on session-a must not leak to split-screen session-b.
     app.press("role:button[Publish Context A]").unwrap();
     app.wait_for(
-        "text:state:opened=true:shown=true:tabs=1:owner=session-a:ctxA=secret-from-a:ctxB=null:ctxAny=secret-from-a",
+        "text:state:opened=true:shown=true:full=false:tabs=1:owner=session-a:ctxA=secret-from-a:ctxB=null:ctxAny=secret-from-a",
+    )
+    .unwrap();
+}
+
+#[test]
+fn root_scoped_stage_opens_without_session_while_workspace_stage_remains_blocked() {
+    let mut app = stage_isolation_app();
+    app.wait_for(
+        "text:state:opened=none:shown=false:full=false:tabs=0:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+
+    // Clear all admitted sessions (e.g. blank new-conversation screen).
+    app.press("role:button[Clear Sessions]").unwrap();
+    app.wait_for(
+        "text:state:opened=cleared:shown=false:full=false:tabs=0:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+
+    // Explicit background sessionId must still be rejected even when no sessions are admitted.
+    app.press("role:button[Open Background Stage]").unwrap();
+    app.wait_for(
+        "text:state:opened=false:shown=false:full=false:tabs=0:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+
+    // Workspace-owned Stage (files/changes/terminals) remains blocked without a session.
+    app.press("role:button[Open Workspace Stage]").unwrap();
+    app.wait_for(
+        "text:state:opened=false:shown=false:full=false:tabs=0:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+
+    // Non-workspace plugin Stage opens fullscreen in root scope (owner=none), publishes context
+    // only for unscoped readers (never leaking into session-a/session-b).
+    app.press("role:button[Open Default Stage]").unwrap();
+    app.wait_for(
+        "text:state:opened=true:shown=true:full=true:tabs=1:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+
+    app.press("role:button[Publish Context A]").unwrap();
+    app.wait_for(
+        "text:state:opened=true:shown=true:full=true:tabs=1:owner=none:ctxA=null:ctxB=null:ctxAny=secret-from-a",
+    )
+    .unwrap();
+
+    // Opening a second root tab keeps both tabs in root scope.
+    app.press("role:button[Open Second Stage]").unwrap();
+    app.wait_for(
+        "text:state:opened=true:shown=true:full=true:tabs=2:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+
+    // Selecting a session exits fullscreen so the conversation becomes visible beside the root tabs.
+    app.press("role:button[Restore Session A]").unwrap();
+    app.wait_for(
+        "text:state:opened=restored:shown=true:full=false:tabs=2:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+
+    // Opening another card from inside the root pane stays in root scope and preserves existing root tabs.
+    app.press("role:button[Open Third Root Stage]").unwrap();
+    app.wait_for(
+        "text:state:opened=true:shown=true:full=false:tabs=3:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+
+    // Going Back in history stays in root scope and keeps all root tabs instead of switching to session-a.
+    app.press("role:button[Go Back]").unwrap();
+    app.wait_for(
+        "text:state:opened=back:shown=true:full=false:tabs=3:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+    app.press("role:button[Go Back]").unwrap();
+    app.wait_for(
+        "text:state:opened=back:shown=true:full=false:tabs=3:owner=none:ctxA=null:ctxB=null:ctxAny=secret-from-a",
+    )
+    .unwrap();
+
+    // Toggling Stage from session-a hides the shown root Stage cleanly instead of wiping its tabs.
+    app.press("role:button[Toggle Session A Stage]").unwrap();
+    app.wait_for(
+        "text:state:opened=toggled:shown=false:full=false:tabs=3:owner=none:ctxA=null:ctxB=null:ctxAny=null",
     )
     .unwrap();
 }

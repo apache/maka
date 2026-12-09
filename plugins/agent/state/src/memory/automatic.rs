@@ -24,7 +24,9 @@ use super::{
 };
 use crate::{interactions::sql::current_basis, recall::number, session_history::HistoryCut};
 use maka_agent_facts::{
-    durable::{BackendSpec, RunId, RunOwner, Terminal, Trigger},
+    durable::{
+        BackendSpec, FactId, RunId, RunOrigin, RunOwner, RunSpec, Terminal, Trigger, UnixMillis,
+    },
     execution::ModelBinding,
     memory::{
         AutomaticMemoryOutcome, AutomaticMemoryReceipt, AutomaticMemoryStatus, MemoryBatchResult,
@@ -39,9 +41,23 @@ use maka_event_log::{
 use maka_sandbox::workspace::PermissionBasis;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub trait CheckpointMemoryPolicy: Send + Sync {
+    fn acquire(
+        &self,
+    ) -> maka_event_log::connection::BoxFuture<'_, Result<CheckpointMemoryAuthority, StoreError>>;
+}
+
+pub struct CheckpointMemoryAuthority {
+    pub enabled_epoch: Option<u64>,
+    pub guard: std::sync::Arc<dyn Send + Sync>,
+}
+
 pub(crate) mod revocation;
+#[cfg(test)]
+mod tests;
 
 const RECEIPTS_PER_PAGE: usize = 20;
 const FACTS_PER_CHUNK: i64 = 64;
@@ -336,6 +352,32 @@ struct Route {
     binding: ModelBinding,
     permission_basis: PermissionBasis,
     project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<Checkpoint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Checkpoint {
+    pub(crate) id: FactId,
+    pub(crate) cut: HistoryCut,
+}
+
+impl Checkpoint {
+    pub(super) fn check(&self, c: &Connection, chunk: &HistoryCut) -> Result<(), StoreError> {
+        crate::session_history::validate_cut(c, &chunk.owner, &chunk.session, &self.cut)?;
+        let retained = c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_session_history h JOIN agent_namespaces n ON n.id=h.namespace_id
+             WHERE h.fact_id=?1 AND h.kind='context_compacted' AND n.owner=?2 AND n.session=?3 AND h.sequence>?4)",
+        )?.query_row(params![self.id.to_string(), serde_json::to_string(&chunk.owner)?, chunk.session,
+            number(self.cut.through_sequence)?], |r| r.get::<_, bool>(0))?;
+        if !retained || chunk.through_sequence > self.cut.through_sequence {
+            return Err(invalid(
+                "automatic memory checkpoint is unavailable for this range",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub struct Mark {
@@ -388,6 +430,7 @@ impl Statement for Mark {
             binding,
             permission_basis: spec.permission_basis,
             project: self.project.clone(),
+            checkpoint: None,
         };
         let changed =
             c.prepare_cached(
@@ -411,25 +454,116 @@ impl Statement for Mark {
     }
 }
 
+pub(crate) fn checkpoint_run(spec: &RunSpec) -> bool {
+    use maka_agent_facts::memory::MemoryAdmission::{Disabled, Enabled};
+    matches!(spec.origin, RunOrigin::Local)
+        && matches!(spec.backend, BackendSpec::Model { .. })
+        && matches!(spec.memory_admission, Enabled | Disabled)
+        && matches!(
+            spec.trigger,
+            Trigger::Message { .. }
+                | Trigger::Continuation { .. }
+                | Trigger::CheckpointHandoff { .. }
+        )
+        && spec.allowed_tools.is_none()
+}
+
+pub(crate) fn checkpoint(
+    c: &Connection,
+    run: RunId,
+    spec: &RunSpec,
+    source_run: RunId,
+    checkpoint: Checkpoint,
+    master_epoch: u64,
+    at: UnixMillis,
+) -> Result<bool, StoreError> {
+    let BackendSpec::Model { binding, .. } = &spec.backend else {
+        return Ok(false);
+    };
+    let owner = serde_json::to_string(&spec.owner)?;
+    let through = checkpoint.cut.through_sequence;
+    let current: Option<(u64, String)> = c
+        .prepare_cached(
+            "SELECT epoch,project FROM agent_memory_automatic_sessions
+         WHERE owner=?1 AND session=?2 AND enabled=1 AND permission_basis=?3
+           AND ?4>coalesce(pending_through,settled_through) AND master_epoch=?5",
+        )?
+        .query_row(
+            params![
+                owner,
+                spec.session_id,
+                serde_json::to_string(&spec.permission_basis)?,
+                number(through)?,
+                number(master_epoch)?
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((epoch, project)) = current else {
+        return Ok(false);
+    };
+    if source_run != run {
+        let (producer, _) = crate::sql::spec(c, source_run)?;
+        if !checkpoint_run(&producer)
+            || producer.permission_basis != spec.permission_basis
+            || producer.workspace != spec.workspace
+            || producer.owner != spec.owner
+            || producer.session_id != spec.session_id
+        {
+            return Ok(false);
+        }
+    }
+    if !binding_matches(c, &spec.owner, &spec.session_id, spec.permission_basis)? {
+        return Ok(false);
+    }
+    let route = Route {
+        run,
+        binding: binding.clone(),
+        permission_basis: spec.permission_basis,
+        project,
+        checkpoint: Some(checkpoint),
+    };
+    enqueue(
+        c,
+        &owner,
+        &spec.session_id,
+        epoch,
+        through,
+        &serde_json::to_string(&route)?,
+        at.0,
+    )
+}
+
 pub(crate) fn terminate(
     c: &Connection,
     run: RunId,
     terminal: &Terminal,
     sequence: u64,
     at: i64,
-) -> Result<(), StoreError> {
-    let mark: Option<(String,String,i64,String)> = c.prepare_cached(
+) -> Result<bool, StoreError> {
+    let mark: Option<(String,String,u64,String)> = c.prepare_cached(
         "DELETE FROM agent_memory_automatic_marks WHERE run=? RETURNING owner,session,epoch,route",
     )?.query_row([run.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
     if let (Terminal::Completed, Some((owner, session, epoch, route))) = (terminal, mark) {
-        c.prepare_cached(
-            "UPDATE agent_memory_automatic_sessions SET pending_through=?4,pending_route=?5, retry_at=CASE WHEN pending_through IS NULL THEN max(?6,0) ELSE retry_at END
-             WHERE owner=?1 AND session=?2 AND epoch=?3 AND enabled=1
-               AND ?4>coalesce(pending_through,settled_through)",
-        )?
-        .execute(params![owner, session, epoch, number(sequence)?, route, at])?;
+        return enqueue(c, &owner, &session, epoch, sequence, &route, at);
     }
-    Ok(())
+    Ok(false)
+}
+
+fn enqueue(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+    epoch: u64,
+    sequence: u64,
+    route: &str,
+    at: i64,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "UPDATE agent_memory_automatic_sessions SET pending_through=?4,pending_route=?5, retry_at=CASE WHEN pending_through IS NULL THEN max(?6,0) ELSE retry_at END
+         WHERE owner=?1 AND session=?2 AND epoch=?3 AND enabled=1
+           AND ?4>coalesce(pending_through,settled_through)",
+    )?.execute(params![owner, session, number(epoch)?, number(sequence)?, route, at])? != 0)
 }
 
 fn prepared<T>(value: T, changed: bool) -> Prepared<T> {
@@ -445,6 +579,7 @@ fn uuid(encoded: &str) -> Result<Uuid, StoreError> {
 }
 
 pub struct Ready {
+    pub stop: CancellationToken,
     pub now: u64,
     pub owner: RunOwner,
 }
@@ -461,6 +596,7 @@ pub struct Work {
     pub cut: HistoryCut,
     pub operation: Uuid,
     pub attempt: u32,
+    checkpoint: Option<Checkpoint>,
 }
 
 impl Work {
@@ -468,6 +604,7 @@ impl Work {
         AutomaticSource {
             permission_basis: self.permission_basis,
             epoch: self.epoch,
+            checkpoint: self.checkpoint.clone(),
         }
     }
 }
@@ -496,6 +633,7 @@ impl Active {
             && self.route.binding == work.binding
             && self.route.permission_basis == work.permission_basis
             && self.route.project == work.project
+            && self.route.checkpoint == work.checkpoint
     }
 
     fn into_work(self, owner: RunOwner, session: String) -> Work {
@@ -515,6 +653,7 @@ impl Active {
             },
             operation: self.operation,
             attempt: self.attempt,
+            checkpoint: self.route.checkpoint,
         }
     }
 }
@@ -544,6 +683,7 @@ fn active(c: &Connection, owner: &str, session: &str) -> Result<Option<Active>, 
 
 #[derive(Clone)]
 pub struct Claim {
+    stop: CancellationToken,
     owner: RunOwner,
     pub session: String,
     after: u64,
@@ -557,6 +697,7 @@ pub struct Claim {
     pub run: RunId,
     pub through: Option<u64>,
     first_source: Option<u64>,
+    checkpoint: Option<Checkpoint>,
     operation: Uuid,
     pub retry_at: u64,
     observed_at: u64,
@@ -598,12 +739,14 @@ impl Query for Ready {
         };
         let bound = serde_json::from_str::<Route>(&route)?;
         Ok(Some(Claim {
+            stop: self.stop,
             owner: self.owner,
             session,
             after,
             pending,
             run: bound.run,
             plan_project: bound.project,
+            checkpoint: bound.checkpoint,
             permission_basis: bound.permission_basis,
             epoch,
             master_epoch,
@@ -619,11 +762,10 @@ impl Query for Ready {
 }
 
 impl Claim {
-    pub fn limit_to_first_source(&mut self) {
-        self.through = self.first_source;
-    }
-
     fn current(&self, c: &Connection) -> Result<bool, StoreError> {
+        if self.stop.is_cancelled() {
+            return Ok(false);
+        }
         Ok(c.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agent_memory_automatic_sessions
              WHERE owner=?1 AND session=?2 AND enabled=1 AND claimed=0 AND epoch=?7 AND settled_through=?3
@@ -648,6 +790,32 @@ pub struct FitClaim {
     ordinary_steering: bool,
 }
 
+impl FitClaim {
+    pub async fn resolve(
+        self,
+        writer: &maka_event_log::root_store::DataWriter,
+    ) -> Result<Option<u64>, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
+            writer,
+            &self.plan.owner,
+            &self.plan.session,
+            Some(self.through),
+            Some(&self.plan.stop),
+        )
+        .await?;
+        let prefix = self.plan.first_source.filter(|first| *first < self.through);
+        match writer.query(self).await {
+            Err(error)
+                if prefix.is_some()
+                    && super::extraction::automatic_source_cause(&error).is_some() =>
+            {
+                Ok(prefix)
+            }
+            result => result,
+        }
+    }
+}
+
 impl Query for FitClaim {
     type Output = Option<u64>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
@@ -668,6 +836,7 @@ impl Query for FitClaim {
             automatic: Some(AutomaticSource {
                 permission_basis: plan.permission_basis,
                 epoch: plan.epoch,
+                checkpoint: plan.checkpoint,
             }),
         };
         let mut before = None;
@@ -775,12 +944,17 @@ impl Statement for Claim {
     }
 }
 
-pub struct SkipPending {
-    pub plan: Claim,
-    pub reason: String,
+pub enum PendingUpdate {
+    Skip(String),
+    RetryAt(u64),
 }
 
-impl Statement for SkipPending {
+pub struct UpdatePending {
+    pub plan: Claim,
+    pub update: PendingUpdate,
+}
+
+impl Statement for UpdatePending {
     type Value = ();
     type Output = ();
 
@@ -790,15 +964,17 @@ impl Statement for SkipPending {
             return Ok(prepared((), false));
         }
         let owner = serde_json::to_string(&plan.owner)?;
-        skip_through(
-            c,
-            &owner,
-            &plan.session,
-            number(plan.pending)?,
-            &self.reason,
-        )?;
         let mut change = prepared((), true);
-        change.notification = change.notification.with_sessions([plan.session.clone()]);
+        match &self.update {
+            PendingUpdate::Skip(reason) => {
+                skip_through(c, &owner, &plan.session, number(plan.pending)?, reason)?;
+                change.notification = change.notification.with_sessions([plan.session.clone()]);
+            }
+            PendingUpdate::RetryAt(at) => {
+                c.prepare_cached("UPDATE agent_memory_automatic_sessions SET retry_at=?3 WHERE owner=?1 AND session=?2")?
+                    .execute(params![owner, plan.session, number(*at)?])?;
+            }
+        }
         Ok(change)
     }
     fn committed(_: ()) {}
@@ -987,6 +1163,7 @@ impl Statement for WorkCommit {
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         matches!(error, StoreError::InvalidTransition(_))
+            || super::extraction::automatic_source_cause(error).is_some()
     }
 }
 

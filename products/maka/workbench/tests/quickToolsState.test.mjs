@@ -72,7 +72,7 @@ function makeMemoryStorage(initial = {}) {
   };
 }
 
-test('migrateDisabledPlugins rewrites legacy conversations and full quick-library sub-keys in place', () => {
+test('migrateDisabledPlugins rewrites legacy conversations, notes, and full quick-library sub-keys in place', () => {
   const first = migrateDisabledPlugins([
     JSON.stringify(['conversations-ui']),
     JSON.stringify(['quick-library-ui', 'links']),
@@ -85,6 +85,7 @@ test('migrateDisabledPlugins rewrites legacy conversations and full quick-librar
     new Set(first.value),
     new Set([
       JSON.stringify(['quick-chat-ui']),
+      JSON.stringify(['quick-notes-ui']),
       JSON.stringify(['quick-library-ui']),
       JSON.stringify(['calculator-ui']),
     ]),
@@ -95,13 +96,23 @@ test('migrateDisabledPlugins rewrites legacy conversations and full quick-librar
   assert.deepEqual(second.value, first.value);
 });
 
-test('migrateDisabledPlugins drops partial quick-library sub-keys without disabling the whole plugin', () => {
-  const result = migrateDisabledPlugins([
+test('migrateDisabledPlugins maps legacy quick-library notes to quick-notes-ui and drops partial library sub-keys', () => {
+  const notesOnly = migrateDisabledPlugins([
     JSON.stringify(['quick-library-ui', 'notes']),
     JSON.stringify(['symbols-ui']),
   ]);
-  assert.equal(result.migrated, true);
-  assert.deepEqual(result.value, [JSON.stringify(['symbols-ui'])]);
+  assert.equal(notesOnly.migrated, true);
+  assert.deepEqual(notesOnly.value, [
+    JSON.stringify(['symbols-ui']),
+    JSON.stringify(['quick-notes-ui']),
+  ]);
+
+  const partial = migrateDisabledPlugins([
+    JSON.stringify(['quick-library-ui', 'links']),
+    JSON.stringify(['symbols-ui']),
+  ]);
+  assert.equal(partial.migrated, true);
+  assert.deepEqual(partial.value, [JSON.stringify(['symbols-ui'])]);
 });
 
 test('migrateChoices and migrateUsage rewrite legacy quick-library entry keys without clobbering new keys', () => {
@@ -115,9 +126,15 @@ test('migrateChoices and migrateUsage rewrite legacy quick-library entry keys wi
   assert.deepEqual(choices.value, {
     'quick-library-ui/links/links': { alias: 'go', shortcut: 'alt+l' },
     'quick-library-ui/snippets/snippets': { alias: 'new' },
-    'quick-library-ui/notes/notes': { alias: 'memo' },
+    'quick-notes-ui/tool/notes': { alias: 'memo' },
   });
   assert.equal(migrateChoices(choices.value).migrated, false);
+
+  const fromMidNotes = migrateChoices({
+    'quick-library-ui/notes/notes': { alias: 'n' },
+  });
+  assert.equal(fromMidNotes.migrated, true);
+  assert.deepEqual(fromMidNotes.value, { 'quick-notes-ui/tool/notes': { alias: 'n' } });
 
   const usage = migrateUsage({
     'quick-library-ui/tool/links': { uses: 3, lastUsed: 100 },
@@ -126,7 +143,7 @@ test('migrateChoices and migrateUsage rewrite legacy quick-library entry keys wi
   assert.equal(usage.migrated, true);
   assert.deepEqual(usage.value, {
     'quick-library-ui/links/links': { uses: 3, lastUsed: 100 },
-    'quick-library-ui/notes/notes': { uses: 2, lastUsed: 90 },
+    'quick-notes-ui/tool/notes': { uses: 2, lastUsed: 90 },
   });
   assert.equal(migrateUsage(usage.value).migrated, false);
 });
@@ -144,22 +161,26 @@ test('migrateUsage rewrites remembered quick-library UUID keys by item kind and 
     'quick-library-ui/tool/uuid-snip': { uses: 2, lastUsed: 80 },
     'quick-library-ui/snippets/uuid-snip': { uses: 1, lastUsed: 120 },
     'quick-library-ui/tool/uuid-note': { uses: 5, lastUsed: 200 },
+    'quick-library-ui/notes/uuid-note-2': { uses: 3, lastUsed: 250 },
     'quick-library-ui/tool/uuid-deleted': { uses: 9, lastUsed: 50 },
     'calculator-ui/tool/calc': { uses: 3, lastUsed: 300 },
   };
   assert.equal(hasLegacyLibraryItemUsage(raw), true);
 
-  // Without library lookup (e.g. failed read), UUID keys are preserved untouched for retry.
+  // Without library lookup (e.g. failed read), quick-library-ui/tool/<uuid> keys stay untouched,
+  // while unambiguous quick-library-ui/notes/<uuid> keys still migrate immediately.
   const deferred = migrateUsage(raw, null);
-  assert.equal(deferred.migrated, false);
-  assert.deepEqual(deferred.value, raw);
+  assert.equal(deferred.migrated, true);
+  assert.equal(deferred.value['quick-notes-ui/tool/uuid-note-2']?.uses, 3);
+  assert.equal(deferred.value['quick-library-ui/tool/uuid-note']?.uses, 5);
 
   const migrated = migrateUsage(raw, libraryKinds);
   assert.equal(migrated.migrated, true);
   assert.deepEqual(migrated.value, {
     'quick-library-ui/links/uuid-link': { uses: 4, lastUsed: 100 },
     'quick-library-ui/snippets/uuid-snip': { uses: 3, lastUsed: 120 },
-    'quick-library-ui/notes/uuid-note': { uses: 5, lastUsed: 200 },
+    'quick-notes-ui/tool/uuid-note': { uses: 5, lastUsed: 200 },
+    'quick-notes-ui/tool/uuid-note-2': { uses: 3, lastUsed: 250 },
     'calculator-ui/tool/calc': { uses: 3, lastUsed: 300 },
   });
   assert.equal(hasLegacyLibraryItemUsage(migrated.value), false);
@@ -434,4 +455,43 @@ test('planLegacyDisabledMigration and migrateLegacyDisabledPlugins migrate once 
   const damaged = makeMemoryStorage({ [LEGACY_DISABLED_PLUGINS_KEY]: '{"not":"an array"}' });
   assert.equal((await migrateLegacyDisabledPlugins(damaged, deployment)).migrated, true);
   assert.equal(damaged.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
+});
+
+test('planLegacyDisabledMigration expands raw whole-group quick-library-ui to quick-notes-ui without expanding partial sub-keys', () => {
+  const instances = [
+    makeManaged({
+      instance: ['id-lib'],
+      path: ['quick-library-ui'],
+      packageId: 'maka.quick-library',
+      contributions: {
+        links: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        snippets: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+      },
+    }),
+    makeManaged({
+      instance: ['id-notes'],
+      path: ['quick-notes-ui'],
+      packageId: 'maka.quick-notes',
+      contributions: {
+        tool: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+      },
+    }),
+  ];
+
+  // Whole-group disable written before quick-notes-ui split out disables both quick-library-ui and quick-notes-ui.
+  assert.deepEqual(planLegacyDisabledMigration([JSON.stringify(['quick-library-ui'])], instances), {
+    targetsToDisable: [['id-lib'], ['id-notes']],
+  });
+
+  // Disabling only links + snippets leaves quick-notes-ui enabled.
+  assert.deepEqual(
+    planLegacyDisabledMigration(
+      [
+        JSON.stringify(['quick-library-ui', 'links']),
+        JSON.stringify(['quick-library-ui', 'snippets']),
+      ],
+      instances,
+    ),
+    { targetsToDisable: [['id-lib']] },
+  );
 });

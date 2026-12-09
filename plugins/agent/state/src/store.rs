@@ -502,6 +502,7 @@ impl DriverDomain {
 pub struct Store {
     data: DataWriter,
     domain: DriverDomain,
+    checkpoint_policy: Option<Arc<dyn crate::memory::automatic::CheckpointMemoryPolicy>>,
 }
 pub struct ProviderToolLookup {
     pub attempt: ModelAttemptId,
@@ -532,6 +533,7 @@ impl Store {
         Ok(Self {
             data,
             domain: self.domain.clone(),
+            checkpoint_policy: self.checkpoint_policy.clone(),
         })
     }
     pub async fn imported_sessions(
@@ -807,7 +809,41 @@ impl Store {
         if !data.same_root(&domain.inner.data) {
             return Err(invalid("driver domain belongs to another Root owner"));
         }
-        Ok(Self { data, domain })
+        Ok(Self {
+            data,
+            domain,
+            checkpoint_policy: None,
+        })
+    }
+    pub fn with_checkpoint_memory_policy(
+        mut self,
+        policy: Arc<dyn crate::memory::automatic::CheckpointMemoryPolicy>,
+    ) -> Self {
+        self.checkpoint_policy = Some(policy);
+        self
+    }
+    async fn checkpoint_memory(
+        &self,
+    ) -> Result<Option<crate::memory::automatic::CheckpointMemoryAuthority>, StoreError> {
+        match &self.checkpoint_policy {
+            Some(policy) => policy.acquire().await.map(Some),
+            None => Ok(None),
+        }
+    }
+    async fn driver_mode(
+        &self,
+        claim: &DriverClaim,
+        changes: &[Change],
+    ) -> Result<Mode, StoreError> {
+        let authority = if changes
+            .iter()
+            .any(|change| matches!(change.fact, Fact::ContextCompacted { .. }))
+        {
+            self.checkpoint_memory().await?
+        } else {
+            None
+        };
+        Ok(Mode::Driver(claim.clone(), authority))
     }
     pub fn validate_root(&self, data: &DataWriter) -> Result<(), StoreError> {
         if self.data.same_root(data) {
@@ -1134,12 +1170,12 @@ impl Store {
                 expected: Some(head),
                 hint_revision: None,
                 slot: Some(claim.ticket.slot.clone()),
+                mode: self.driver_mode(claim, &changes).await?,
                 changes,
                 contents,
                 precomputed_facts: Vec::new(),
                 steering: None,
                 artifacts: Default::default(),
-                mode: Mode::Driver(claim.clone()),
             })
             .await
     }
@@ -1162,12 +1198,12 @@ impl Store {
                 expected: None,
                 hint_revision,
                 slot: Some(claim.ticket.slot.clone()),
+                mode: self.driver_mode(claim, &changes).await?,
                 changes,
                 contents,
                 precomputed_facts: Vec::new(),
                 steering: None,
                 artifacts: Default::default(),
-                mode: Mode::Driver(claim.clone()),
             })
             .await
     }
@@ -1188,12 +1224,12 @@ impl Store {
                 expected: Some(head),
                 hint_revision: None,
                 slot: Some(claim.ticket.slot.clone()),
+                mode: self.driver_mode(claim, &changes).await?,
                 changes,
                 contents,
                 precomputed_facts: Vec::new(),
                 steering: Some(consume),
                 artifacts: Default::default(),
-                mode: Mode::Driver(claim.clone()),
             })
             .await
     }
@@ -1418,7 +1454,7 @@ impl Statement for Handoff {
     }
 }
 impl Store {
-    pub fn checkpoint_handoff(
+    pub async fn checkpoint_handoff(
         &self,
         claim: &DriverClaim,
         head: Head,
@@ -1460,7 +1496,7 @@ impl Store {
                 contents: vec![baseline],
                 precomputed_facts: Vec::new(),
                 steering: None,
-                mode: Mode::Driver(claim.clone()),
+                mode: Mode::Driver(claim.clone(), self.checkpoint_memory().await?),
                 artifacts: Default::default(),
             },
             next: Admit(next),
@@ -1621,7 +1657,10 @@ impl Statement for AppendCellChildAdmission {
 
 pub(crate) enum Mode {
     Historical,
-    Driver(DriverClaim),
+    Driver(
+        DriverClaim,
+        Option<crate::memory::automatic::CheckpointMemoryAuthority>,
+    ),
     Control,
     Late,
 }
@@ -1683,7 +1722,7 @@ impl Statement for Append {
     fn execute(&self, connection: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         // The per-Run slot lock orders takeover with SQL admission without serializing other Runs.
         let _current_guard = match &self.mode {
-            Mode::Driver(claim) => {
+            Mode::Driver(claim, _) => {
                 let current = claim.ticket.slot.current.blocking_read();
                 if !Weak::ptr_eq(&current, &Arc::downgrade(&claim.ticket)) {
                     return Err(invalid("superseded driver claim"));
@@ -1693,7 +1732,11 @@ impl Statement for Append {
             _ => None,
         };
         let steering = self.steering.is_some();
-        let (value, changed) = sql::append(
+        let Prepared {
+            value,
+            changed,
+            mut notification,
+        } = sql::append(
             connection,
             self.run,
             self.expected,
@@ -1706,7 +1749,6 @@ impl Statement for Append {
             &self.mode,
             self.steering.as_ref(),
         )?;
-        let mut notification = sql::notification(connection, self.run, changed)?;
         if changed {
             let finished = value.facts.iter().any(|fact| {
                 matches!(
@@ -2187,7 +2229,7 @@ impl Statement for StopRun {
         {
             crate::queue::stop_queue(c, &view.spec.session_id, &self.change, requester)?;
         }
-        let (_, changed) = sql::append(
+        let result = sql::append(
             c,
             self.run,
             Some(Head::from(&view)),
@@ -2202,8 +2244,9 @@ impl Statement for StopRun {
         )?;
         Ok(Prepared {
             value: StopOutcome::Requested { latest },
-            changed,
-            notification: sql::notification(c, self.run, changed)?
+            changed: result.changed,
+            notification: result
+                .notification
                 .with_topic(CommitTopic::RunFinished)
                 .with_topic(CommitTopic::Queue),
         })

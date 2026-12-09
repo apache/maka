@@ -178,12 +178,8 @@ impl Owner {
         if current.archived {
             return Err("agent_session_unavailable".into());
         }
-        crate::workspace::validate(
-            &self.workspace_roots,
-            &current.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await?;
+        crate::workspace::validate(&current.configuration.workspace, &self.managed_worktrees)
+            .await?;
         self.mcp_projects.begin_client(session, generation)?;
         Ok(current.configuration)
     }

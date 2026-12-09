@@ -22,7 +22,7 @@ use super::super::{
     Package, baseline, selected,
     update::{Outcome, Scope},
 };
-use super::{HostError, Input, Preparation, Roots, Selection, launch};
+use super::{HostError, Input, Preparation, Selection, launch};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_event_log::applications::{PreparedApplication, launch::Launch};
 use maka_event_log::root_store::RootStore;
@@ -139,7 +139,7 @@ async fn synchronize_loaded(
         outcome.changes.extend(changes);
         if let Some(store) = apply {
             // Recover only this frozen operation, even under a newer executable.
-            super::prepare_saved(store, Roots::Saved).await?;
+            super::prepare_saved(store).await?;
             outcome.applied = true;
         }
         return Ok(outcome);
@@ -221,11 +221,16 @@ async fn live_document(
     )
 }
 
+#[derive(serde::Deserialize)]
+struct LiveBaselineRelease {
+    release: String,
+}
+
 async fn live_baseline(
     client: &maka_host_runtime::application::host::Client,
     reference: &maka_plugin_core::deployment::DeploymentRef,
     package: &PackageRef,
-) -> Result<baseline::Metadata, HostError> {
+) -> Result<LiveBaselineRelease, HostError> {
     let mut offset = 0;
     let mut bytes = String::new();
     loop {
@@ -527,7 +532,7 @@ async fn synchronize_loaded_packages(
         store
             .begin_application_restore(record.deployment, serde_json::to_vec(&preparation)?)
             .await?;
-        super::prepare_saved(store, Roots::Saved).await?;
+        super::prepare_saved(store).await?;
         for item in &isolated {
             eprintln!(
                 "maka: auto-disabled incompatible third-party plugin {} ({}): {}",

@@ -254,7 +254,6 @@ function Fixture() {
                 instance={current.instance}
                 current={() => overlay()?.instance === current.instance}
                 close={closeOverlay}
-                changed={() => void browsing.refresh()}
                 create={(ws) =>
                   ws.kind === 'directory' ? void registration.registerPath(ws.path) : undefined
                 }

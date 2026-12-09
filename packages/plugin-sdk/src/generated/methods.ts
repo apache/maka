@@ -3897,14 +3897,6 @@ export type SettingsUpdateInput_ApiProtocol =
   | 'anthropic-messages';
 export type SettingsUpdateInput_ModelModality = 'text' | 'image' | 'audio' | 'pdf' | 'video';
 export type SettingsUpdateInput_RelayServiceTier = 'fast';
-export type SettingsUpdateWorkspaceLocationsOutput_ManagementRejection =
-  | 'invalid_bundle'
-  | 'download_failed'
-  | 'invalid_document'
-  | 'invalid_source'
-  | 'package_unavailable'
-  | 'instance_unavailable'
-  | 'parent_disabled';
 export type SettingsUsageOutput_UsageActivity =
   | {
       kind: 'model';
@@ -5433,8 +5425,8 @@ export interface ServiceMethods {
        */
       input: {
         /**
-         * Where the Bot Session is created on first use. Absent: the Host's first
-         * configured workspace root, so opening the Bot never needs another conversation.
+         * Where the Bot Session is created on first use. Absent: the Host's default
+         * filesystem root (home directory when available), so opening the Bot never needs another conversation.
          */
         workspace?: Runtime.AgentWorkspaceSelection | null;
         title?: string | null;
@@ -5963,7 +5955,7 @@ export interface ServiceMethods {
       mode: 'mutation';
       /**
        * A directory on the Host: an absolute path, `~` standing for the home
-       * directory, within the configured workspace locations.
+       * directory, outside Maka's private state.
        */
       input: {
         path: string;
@@ -7126,31 +7118,6 @@ export interface ServiceMethods {
       input: Runtime.PricingUpdate;
       output: Runtime.SettingsPricingResult;
     };
-    updateWorkspaceLocations: {
-      mode: 'mutation';
-      input: {
-        source: Runtime.DeploymentRef;
-        roots: Runtime.DirectoryRootSpec[];
-      };
-      /**
-       * A deterministic refusal is a recorded business result. Uncertain SQL/worker
-       * failures remain in the original operation journal's Unknown outcome.
-       */
-      output:
-        | {
-            status: 'committed';
-            value: SettingsUpdateWorkspaceLocationsOutput_SettingsWorkspaceLocations;
-          }
-        | {
-            status: 'conflict';
-            currentRevision: number;
-          }
-        | {
-            status: 'rejected';
-            reason: SettingsUpdateWorkspaceLocationsOutput_ManagementRejection;
-            diagnostic?: string | null;
-          };
-    };
     usage: {
       mode: 'query';
       input: Runtime.SettingsUsageRead;
@@ -7193,11 +7160,6 @@ export interface ServiceMethods {
         decisions: SettingsWatchAssistantPreferencesOutput_DecisionPolicy;
         promptTemplates: SettingsWatchAssistantPreferencesOutput_PromptTemplate[];
       };
-    };
-    workspaceLocations: {
-      mode: 'query';
-      input: {};
-      output: SettingsWorkspaceLocationsOutput_SettingsWorkspaceLocations | null;
     };
   };
   channelRuntime: {
@@ -10713,19 +10675,6 @@ export interface SettingsUpdateInput_ModelModalities {
   input: SettingsUpdateInput_ModelModality[];
   output: SettingsUpdateInput_ModelModality[];
 }
-export interface SettingsUpdateWorkspaceLocationsOutput_SettingsWorkspaceLocations {
-  source: SettingsUpdateWorkspaceLocationsOutput_DeploymentRef;
-  roots: SettingsUpdateWorkspaceLocationsOutput_DirectoryRootSpec[];
-}
-export interface SettingsUpdateWorkspaceLocationsOutput_DeploymentRef {
-  stateDomain: string;
-  deployment: string;
-  revision: number;
-}
-export interface SettingsUpdateWorkspaceLocationsOutput_DirectoryRootSpec {
-  label: string;
-  path: string;
-}
 export interface SettingsUsageOutput_UsageFence {
   schemaVersion: number;
   stateDomain: string;
@@ -10949,19 +10898,6 @@ export interface SettingsWatchAssistantPreferencesOutput_PromptTemplate {
   content: string;
   updatedAt: number;
   pinAction?: SettingsWatchAssistantPreferencesOutput_PromptTemplatePinAction | null;
-}
-export interface SettingsWorkspaceLocationsOutput_SettingsWorkspaceLocations {
-  source: SettingsWorkspaceLocationsOutput_DeploymentRef;
-  roots: SettingsWorkspaceLocationsOutput_DirectoryRootSpec[];
-}
-export interface SettingsWorkspaceLocationsOutput_DeploymentRef {
-  stateDomain: string;
-  deployment: string;
-  revision: number;
-}
-export interface SettingsWorkspaceLocationsOutput_DirectoryRootSpec {
-  label: string;
-  path: string;
 }
 export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   id: number;

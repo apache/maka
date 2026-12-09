@@ -42,7 +42,11 @@ import type {
   QuoteRef,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { SideAskCard, SideCardFrame } from './SideQuestionCard';
-import type { UiModule, UiRootProps } from '../../../../packages/plugin-sdk/src/workbench.js';
+import type {
+  UiModule,
+  UiRootProps,
+  UiRuntime,
+} from '../../../../packages/plugin-sdk/src/workbench.js';
 import type {
   ModelSelection,
   UiTarget,
@@ -64,6 +68,8 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
+import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
+import { settingsValue } from './settingsOperations';
 import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
 import {
@@ -197,6 +203,22 @@ function App(
   const serverSearch = signal(false);
   const roots = signal<RootInfo[]>([]);
   const appHost = createHost(uiHost);
+  const ensureLegacyNotesMigrated = createLegacyQuickNotesMigrator(
+    Storage,
+    async (input) => {
+      settingsValue((await appHost.settingsMutation('notes', 'create', input)).reply);
+    },
+    () => (platform.os === 'web' ? false : appHost.hasService('notes')),
+  );
+  if (platform.os !== 'web') {
+    effect(() => {
+      // Re-attempt legacy quick-notes migration when core Notes becomes available after startup.
+      const hasNotesStage = runtime
+        .stages()
+        .some((item) => item.instance.package?.id === 'maka.notes');
+      if (hasNotesStage) void ensureLegacyNotesMigrated();
+    });
+  }
   const localRoot = () => roots().find(({ kind }) => kind === 'local');
   const currentRoot = () => roots().find((root) => root.rootId === rootId());
   const scopedSelection = (): ScopedSessionRef | null => {
@@ -305,6 +327,56 @@ function App(
     if (!rooms || !pending) return;
     pendingRoom.set(null);
     void rooms.open(pending.id).then(pending.resolve, () => pending.resolve(false));
+  });
+  const pendingStageUri = signal<{
+    uri: string;
+    targetRuntime: UiRuntime<JSX.Element>;
+    resolve(opened: boolean): void;
+  } | null>(null);
+  let stageOpenGeneration = 0;
+  const cancelStageOpen = () => {
+    stageOpenGeneration += 1;
+    const pending = pendingStageUri();
+    pendingStageUri.set(null);
+    pending?.resolve(false);
+  };
+  cleanup(cancelStageOpen);
+  const stageTargetState = (
+    targetRuntime: UiRuntime<JSX.Element>,
+  ): 'loading' | 'ready' | 'unavailable' => {
+    if (settingsOpened() || workspaceMode() !== 'conversations' || viewRuntime() !== targetRuntime)
+      return 'loading';
+    if (
+      targetRuntime.viewState?.(configuration.preview, conversationPreviewView) === 'unavailable'
+    ) {
+      return 'unavailable';
+    }
+    const currentPreview = preview();
+    if (!currentPreview) return 'loading';
+    const wsState = currentPreview.workspaceState?.();
+    if (wsState) return wsState;
+    return targetRuntime.ready() && targetRuntime.hasStageHandler() ? 'ready' : 'loading';
+  };
+  effect(() => {
+    const pending = pendingStageUri();
+    if (!pending) return;
+    const state = stageTargetState(pending.targetRuntime);
+    if (state === 'loading') return;
+    pendingStageUri.set(null);
+    if (state === 'unavailable') {
+      pending.resolve(false);
+      return;
+    }
+    let opened = false;
+    try {
+      opened = pending.targetRuntime.openStageUri(pending.uri);
+      if (opened) mainWindow?.focus();
+    } catch (reason) {
+      console.warn('Could not open stage URI:', reason);
+      opened = false;
+    } finally {
+      pending.resolve(opened);
+    }
   });
   const lastAgent = signal<Selection | null>(selection().kind === 'agent' ? selection() : null);
   const settingsOpened = signal(saved?.settings !== null && saved?.settings !== undefined);
@@ -795,8 +867,13 @@ function App(
       return false;
     }
   };
-  const switchSelection = async (next: Selection, current: () => boolean) => {
+  const switchSelection = async (
+    next: Selection,
+    current: () => boolean,
+    options?: { preserveStageOpen?: boolean },
+  ) => {
     cancelRoomOpen();
+    if (!options?.preserveStageOpen) cancelStageOpen();
     const original = selection();
     const changesRoot = original.rootId !== next.rootId;
     try {
@@ -875,12 +952,13 @@ function App(
     if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
     return opened;
   };
-  const showLocal = async () => {
+  const showLocal = async (options?: { preserveStageOpen?: boolean }) => {
     const generation = ++navigationGeneration;
     if (
       await switchSelection(
         { rootId: localRootId, sessionId: null, kind: 'agent' },
         () => alive && !blocked() && generation === navigationGeneration,
+        options,
       )
     ) {
       showComputers.set(false);
@@ -1050,6 +1128,60 @@ function App(
     mainWindow?.focus();
     return true;
   };
+  const openMainStageUri = async (
+    uri: string,
+    options?: { scope?: 'local' | 'current' },
+  ): Promise<boolean> => {
+    const trimmed = uri.trim();
+    if (!trimmed || !alive || blocked()) return false;
+    cancelStageOpen();
+    const generation = stageOpenGeneration;
+    const stillCurrent = () => alive && !blocked() && stageOpenGeneration === generation;
+    const targetRuntime = options?.scope === 'local' ? runtime : viewRuntime();
+    if (!targetRuntime || !stillCurrent()) return false;
+    const sameRuntime = viewRuntime() === targetRuntime;
+    if (
+      targetRuntime.viewState?.(configuration.preview, conversationPreviewView) === 'unavailable' ||
+      (sameRuntime && preview()?.workspaceState?.() === 'unavailable')
+    ) {
+      return false;
+    }
+    const needsSwitch =
+      (options?.scope === 'local' && !isLocal()) || workspaceMode() !== 'conversations';
+    if (settingsOpened()) {
+      navigationGeneration++;
+      settingsOpened.set(false);
+    }
+    if (needsSwitch) mainWindow?.focus();
+    if (options?.scope === 'local' && !isLocal()) {
+      await showLocal({ preserveStageOpen: true });
+      if (!stillCurrent() || !isLocal()) return false;
+    }
+    if (workspaceMode() !== 'conversations') {
+      const switched = await switchWorkspace('conversations', { preserveStageOpen: true });
+      if (!switched || !stillCurrent()) return false;
+    }
+    if (preview()?.leaveAutomations) {
+      const left = await preview()!.leaveAutomations!(() => mainWindow?.focus());
+      if (!left || !stillCurrent()) return false;
+    }
+    const state = stageTargetState(targetRuntime);
+    if (state === 'unavailable') return false;
+    if (state === 'ready') {
+      let opened = false;
+      try {
+        opened = targetRuntime.openStageUri(trimmed);
+        if (opened) mainWindow?.focus();
+      } catch (reason) {
+        console.warn('Could not open stage URI:', reason);
+        opened = false;
+      }
+      return opened;
+    }
+    return new Promise<boolean>((resolve) => {
+      pendingStageUri.set({ uri: trimmed, targetRuntime, resolve });
+    });
+  };
   const connectionDetails = signal(false);
   const connectionDiagnostic = () => {
     const reason = runtime.updateError();
@@ -1117,6 +1249,7 @@ function App(
     openSettings(model, page) {
       if (!alive || blocked()) return;
       if (settingsOpened() && model === undefined && page === undefined) return;
+      cancelStageOpen();
       navigationGeneration++;
       batch(() => {
         settingsModel.set(model);
@@ -1188,7 +1321,10 @@ function App(
       toggle: () => sidebarExpanded.set(!sidebarExpanded()),
     },
   });
-  const switchWorkspace = (mode: 'conversations' | 'rooms') => {
+  const switchWorkspace = (
+    mode: 'conversations' | 'rooms',
+    options?: { preserveStageOpen?: boolean },
+  ) => {
     if (mode === workspaceMode()) {
       settingsOpened.set(false);
       return Promise.resolve(true);
@@ -1203,6 +1339,7 @@ function App(
           mode === 'conversations' && previous?.rootId === rootId() ? previous.sessionId : null,
       },
       () => alive && !blocked() && generation === navigationGeneration,
+      options,
     );
   };
   const modeSwitch = () => (
@@ -1553,6 +1690,11 @@ function App(
             if (!(await closeLauncher())) return false;
             return showSession(id);
           }}
+          openMainStageUri={async (uri) => {
+            if (!(await closeLauncher())) return false;
+            return openMainStageUri(uri, { scope: 'local' });
+          }}
+          prepareUsage={ensureLegacyNotesMigrated}
           vacate={vacate}
           open={openAssistant}
           opened={launcherOpened}
@@ -1742,27 +1884,38 @@ function App(
       </If>
       <If when={settingsMounted()}>
         <WorkspaceSurface visible={settingsOpened}>
-          {(settingsPage() === 'system-permissions' ? runtime : viewRuntime())?.renderView(
-            configuration.settings,
-            settingsViewContract,
-            {
-              opened: settingsOpened,
-              navigation: settingsNavigation,
-              close: () => {
-                if (!alive || blocked()) return;
-                navigationGeneration++;
-                settingsOpened.set(false);
-                void discover();
+          {(() => {
+            const ownerRuntime = settingsPage() === 'system-permissions' ? runtime : viewRuntime();
+            const ownerScope: 'local' | 'current' = ownerRuntime === runtime ? 'local' : 'current';
+            return ownerRuntime?.renderView(
+              configuration.settings,
+              settingsViewContract,
+              {
+                opened: settingsOpened,
+                navigation: settingsNavigation,
+                close: () => {
+                  if (!alive || blocked()) return;
+                  navigationGeneration++;
+                  settingsOpened.set(false);
+                  void discover();
+                },
+                openStageUri: (uri) => {
+                  if (!uri.trim() || !alive || blocked()) return false;
+                  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri.trim());
+                  if (!match || !ownerRuntime.stageForScheme(match[1].toLowerCase())) return false;
+                  void openMainStageUri(uri, { scope: ownerScope });
+                  return true;
+                },
+                get model() {
+                  return settingsModel();
+                },
+                get page() {
+                  return settingsPage();
+                },
               },
-              get model() {
-                return settingsModel();
-              },
-              get page() {
-                return settingsPage();
-              },
-            },
-            { loading: false },
-          )}
+              { loading: false },
+            );
+          })()}
         </WorkspaceSurface>
       </If>
       <If when={platform.idiom === 'terminal' && runtime.updateError() !== null}>
@@ -1891,7 +2044,6 @@ function App(
                 target={{
                   name: root.name,
                   hostFs: root.hostFs,
-                  manageLocations: root.kind === 'local',
                   query: rootClient(root.rootId).query,
                 }}
                 current={() =>
@@ -1906,7 +2058,6 @@ function App(
                   return true;
                 }}
                 create={(workspace) => createScoped(root, workspace)}
-                changed={rootCatalog.refresh}
               />
             );
           }}

@@ -3544,6 +3544,25 @@ export function createConversationUi(
     shown: () => !automationsOpen() && resources.shown(),
     fullscreen: resources.fullscreen,
     setFullscreen: resources.setFullscreen,
+    async leaveAutomations(beforeConfirm?: () => void) {
+      if (!automationsOpen()) return true;
+      beforeConfirm?.();
+      if (!(await confirmAutomationsLeave())) return false;
+      closeAutomations();
+      return true;
+    },
+    workspaceState(): 'loading' | 'ready' | 'unavailable' {
+      const view = runtime.viewState?.(
+        context.configuration.workspace as UiTarget,
+        workspaceViewContract,
+      );
+      if (view === 'unavailable') return 'unavailable';
+      if (view === 'loading') return 'loading';
+      if (workspace() !== null) {
+        return runtime.hasStageHandler() ? 'ready' : 'unavailable';
+      }
+      return 'loading';
+    },
     close: () => workspace()?.close(),
     focused: resources.focused,
     modalSuppressed: () => workspace()?.modalSuppressed() ?? false,
@@ -4611,18 +4630,6 @@ export function createConversationUi(
                         overlay()?.instance === current.instance && selected() === current.sessionId
                       }
                       close={closeOverlay}
-                      changed={() => {
-                        const owner = handle();
-                        if (
-                          alive &&
-                          selected() === current.sessionId &&
-                          owner?.sessionId === current.sessionId
-                        ) {
-                          void owner.refresh().catch(report);
-                          void owner.refreshWorkspace().catch(report);
-                        }
-                        if (alive) void browsing.refresh().catch(report);
-                      }}
                       create={(workspace, label) => {
                         if (current.kind === 'workspaces' && current.purpose === 'project') {
                           if (workspace.kind === 'directory')

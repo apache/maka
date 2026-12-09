@@ -10522,7 +10522,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -11527,7 +11527,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -15586,7 +15586,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -39352,7 +39352,7 @@ export const contracts: {
             properties: {
               workspace: {
                 description:
-                  "Where the Bot Session is created on first use. Absent: the Host's first\nconfigured workspace root, so opening the Bot never needs another conversation.",
+                  "Where the Bot Session is created on first use. Absent: the Host's default\nfilesystem root (home directory when available), so opening the Bot never needs another conversation.",
                 anyOf: [
                   {
                     $ref: '#/$defs/AgentWorkspaceSelection',
@@ -39411,7 +39411,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -39496,8 +39496,7 @@ export const contracts: {
                     const: 'creation_rejected',
                   },
                   {
-                    description:
-                      'No workspace was given and the Host has no configured workspace root.',
+                    description: 'No workspace was given and no Host filesystem root is available.',
                     type: 'string',
                     const: 'no_workspace',
                   },
@@ -46332,7 +46331,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -46812,7 +46811,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -49609,7 +49608,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -53918,7 +53917,7 @@ export const contracts: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentDirectoryPath',
             description:
-              'A directory on the Host: an absolute path, `~` standing for the home\ndirectory, within the configured workspace locations.',
+              "A directory on the Host: an absolute path, `~` standing for the home\ndirectory, outside Maka's private state.",
             type: 'object',
             properties: {
               path: {
@@ -64624,7 +64623,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -69154,7 +69153,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -89929,179 +89928,6 @@ export const contracts: {
           },
           resources: {},
         },
-        updateWorkspaceLocations: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'SettingsWorkspaceLocationsUpdate',
-            type: 'object',
-            properties: {
-              source: {
-                $ref: '#/$defs/DeploymentRef',
-              },
-              roots: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/DirectoryRootSpec',
-                },
-              },
-            },
-            additionalProperties: false,
-            required: ['source', 'roots'],
-            $defs: {
-              DeploymentRef: {
-                type: 'object',
-                properties: {
-                  stateDomain: {
-                    type: 'string',
-                  },
-                  deployment: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['stateDomain', 'deployment', 'revision'],
-              },
-              DirectoryRootSpec: {
-                type: 'object',
-                properties: {
-                  label: {
-                    type: 'string',
-                  },
-                  path: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['label', 'path'],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'ManagementResultForSettingsWorkspaceLocations',
-            description:
-              "A deterministic refusal is a recorded business result. Uncertain SQL/worker\nfailures remain in the original operation journal's Unknown outcome.",
-            oneOf: [
-              {
-                type: 'object',
-                properties: {
-                  status: {
-                    type: 'string',
-                    const: 'committed',
-                  },
-                  value: {
-                    $ref: '#/$defs/SettingsWorkspaceLocations',
-                  },
-                },
-                additionalProperties: false,
-                required: ['status', 'value'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  status: {
-                    type: 'string',
-                    const: 'conflict',
-                  },
-                  currentRevision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['status', 'currentRevision'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  status: {
-                    type: 'string',
-                    const: 'rejected',
-                  },
-                  reason: {
-                    $ref: '#/$defs/ManagementRejection',
-                  },
-                  diagnostic: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-                required: ['status', 'reason'],
-              },
-            ],
-            $defs: {
-              SettingsWorkspaceLocations: {
-                type: 'object',
-                properties: {
-                  source: {
-                    $ref: '#/$defs/DeploymentRef',
-                  },
-                  roots: {
-                    type: 'array',
-                    items: {
-                      $ref: '#/$defs/DirectoryRootSpec',
-                    },
-                  },
-                },
-                additionalProperties: false,
-                required: ['source', 'roots'],
-              },
-              DeploymentRef: {
-                type: 'object',
-                properties: {
-                  stateDomain: {
-                    type: 'string',
-                  },
-                  deployment: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['stateDomain', 'deployment', 'revision'],
-              },
-              DirectoryRootSpec: {
-                type: 'object',
-                properties: {
-                  label: {
-                    type: 'string',
-                  },
-                  path: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['label', 'path'],
-              },
-              ManagementRejection: {
-                type: 'string',
-                enum: [
-                  'invalid_bundle',
-                  'download_failed',
-                  'invalid_document',
-                  'invalid_source',
-                  'package_unavailable',
-                  'instance_unavailable',
-                  'parent_disabled',
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
         usage: {
           mode: 'query',
           input: {
@@ -91979,78 +91805,6 @@ export const contracts: {
               PromptTemplatePinAction: {
                 type: 'string',
                 enum: ['send', 'insert'],
-              },
-            },
-          },
-          resources: {},
-        },
-        workspaceLocations: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'SettingsWorkspaceLocationsRead',
-            type: 'object',
-            additionalProperties: false,
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'Nullable_SettingsWorkspaceLocations',
-            anyOf: [
-              {
-                $ref: '#/$defs/SettingsWorkspaceLocations',
-              },
-              {
-                type: 'null',
-              },
-            ],
-            $defs: {
-              SettingsWorkspaceLocations: {
-                type: 'object',
-                properties: {
-                  source: {
-                    $ref: '#/$defs/DeploymentRef',
-                  },
-                  roots: {
-                    type: 'array',
-                    items: {
-                      $ref: '#/$defs/DirectoryRootSpec',
-                    },
-                  },
-                },
-                additionalProperties: false,
-                required: ['source', 'roots'],
-              },
-              DeploymentRef: {
-                type: 'object',
-                properties: {
-                  stateDomain: {
-                    type: 'string',
-                  },
-                  deployment: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['stateDomain', 'deployment', 'revision'],
-              },
-              DirectoryRootSpec: {
-                type: 'object',
-                properties: {
-                  label: {
-                    type: 'string',
-                  },
-                  path: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['label', 'path'],
               },
             },
           },

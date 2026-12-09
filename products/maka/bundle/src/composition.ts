@@ -41,6 +41,7 @@ export const packageNames = [
   'applications',
   'quick-library',
   'quick-chat',
+  'quick-notes',
   'quick-qa',
   'notes',
   'screenshot',
@@ -80,6 +81,7 @@ export const instanceNames = [
   'applications-ui',
   'quick-library-ui',
   'quick-chat-ui',
+  'quick-notes-ui',
   'quick-qa-ui',
   'notes-ui',
   'screenshot-ui',
@@ -156,6 +158,7 @@ const defaultUi = {
   'applications-ui': { package: 'applications', views: {} },
   'quick-library-ui': { package: 'quick-library', views: {} },
   'quick-chat-ui': { package: 'quick-chat', views: {} },
+  'quick-notes-ui': { package: 'quick-notes', views: {} },
   'quick-qa-ui': { package: 'quick-qa', views: {} },
   'notes-ui': { package: 'notes', views: {} },
   'screenshot-ui': { package: 'screenshot', views: {} },
@@ -258,11 +261,6 @@ function settingsComposition(configuration: CompositionConfiguration) {
       ),
       settings: node('settings', {
         locale: configuration.locale,
-        workspaceLocations: {
-          agent: 'agent',
-          skills: configuration.skills ? 'skills' : null,
-          processes: configuration.processes ? 'workspace-processes' : null,
-        },
       }),
       'settings-authentication': node('settings-authentication'),
       'settings-setup': node('settings-setup'),
@@ -353,6 +351,7 @@ export function composition(configuration: CompositionConfiguration): Applicatio
   );
   source.host.instances['notes-ui']!.bindings = selectUiBindings(bindings, ['agent', 'notes']);
   source.host.instances['quick-chat-ui']!.bindings = selectUiBindings(bindings, ['agent']);
+  source.host.instances['quick-notes-ui']!.bindings = selectUiBindings(bindings, ['notes']);
   source.host.instances['quick-qa-ui']!.bindings = selectUiBindings(bindings, ['agent']);
   return source;
 }
@@ -581,6 +580,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
       'notes',
       [
         'list',
+        'search',
         'read',
         'readAsset',
         'readAssetChunk',
