@@ -1276,48 +1276,57 @@ mod tests {
                                 .find(|msg| msg.role == NormalizedRole::User)
                                 .map(|msg| msg.text.as_str())
                                 .unwrap_or("");
-                            let tool_count = request
+                            let tools_after_last_user = request
                                 .messages
                                 .iter()
-                                .filter(|msg| msg.role == NormalizedRole::Tool)
-                                .count();
-                            if let Some(result_text) = last_tool {
+                                .rposition(|msg| msg.role == NormalizedRole::User)
+                                .map(|pos| {
+                                    request.messages[pos + 1..]
+                                        .iter()
+                                        .filter(|msg| msg.role == NormalizedRole::Tool)
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            if let Some(result_text) = &last_tool {
                                 captured.lock().await.push(result_text.clone());
-                                if user_text.contains("untrusted-session-steer") {
-                                    // Step 2 (consumes MessageOrigin::Session steer): run SettingsGet
-                                    // so Step 2 completes and becomes a historical step omitted by sparse frontiers.
-                                    if tool_count == 1 {
-                                        return Some(
-                                            TurnPlan::new()
-                                                .push_tool_call(
-                                                    format!("get-hist-steer-{n}"),
-                                                    GET,
-                                                    json!({}),
-                                                )
-                                                .with_usage(Usage::new(25, 8))
-                                                .finish(FinishReason::ToolCalls),
-                                        );
-                                    }
-                                    // Step 3 (no steering of its own): attempt SettingsUpdate -> must require approval!
-                                    if tool_count == 2 {
-                                        return Some(
-                                            TurnPlan::new()
-                                                .push_tool_call(
-                                                    format!("upd-hist-steer-{n}"),
-                                                    UPDATE,
-                                                    json!({ "shell": { "titles": false } }),
-                                                )
-                                                .with_usage(Usage::new(25, 8))
-                                                .finish(FinishReason::ToolCalls),
-                                        );
-                                    }
+                            }
+                            if user_text.contains("untrusted-session-steer") {
+                                // Step 2 (consumes MessageOrigin::Session steer, last msg is User):
+                                // run SettingsGet so Step 2 completes and becomes a historical step
+                                // omitted by sparse frontiers.
+                                if tools_after_last_user == 0 {
                                     return Some(
                                         TurnPlan::new()
-                                            .push_text("done")
-                                            .with_usage(Usage::new(20, 8))
-                                            .finish(FinishReason::Stop),
+                                            .push_tool_call(
+                                                format!("get-hist-steer-{n}"),
+                                                GET,
+                                                json!({}),
+                                            )
+                                            .with_usage(Usage::new(25, 8))
+                                            .finish(FinishReason::ToolCalls),
                                     );
                                 }
+                                // Step 3 (no steering of its own): attempt SettingsUpdate -> must require approval!
+                                if tools_after_last_user == 1 {
+                                    return Some(
+                                        TurnPlan::new()
+                                            .push_tool_call(
+                                                format!("upd-hist-steer-{n}"),
+                                                UPDATE,
+                                                json!({ "shell": { "titles": false } }),
+                                            )
+                                            .with_usage(Usage::new(25, 8))
+                                            .finish(FinishReason::ToolCalls),
+                                    );
+                                }
+                                return Some(
+                                    TurnPlan::new()
+                                        .push_text("done")
+                                        .with_usage(Usage::new(20, 8))
+                                        .finish(FinishReason::Stop),
+                                );
+                            }
+                            if let Some(result_text) = last_tool {
                                 if result_text.contains("\"revision\":0")
                                     && result_text.contains("\"settings\"")
                                 {
@@ -1681,7 +1690,7 @@ mod tests {
                                                 target: maka_plugin_core::contract::ServiceTarget::Export {
                                                     name: crate::EXPORT.into(),
                                                 },
-                                                method: "send".into(),
+                                                method: "sessionSend".into(),
                                             })
                                             .expect("SessionSend tool")
                                         ]
@@ -1860,7 +1869,7 @@ mod tests {
                         "title": title,
                         "automaticTitle": false,
                         "labels": [],
-                        "tools": [GET, UPDATE, "SessionCreate"],
+                        "tools": [GET, UPDATE, "SessionCreate", "SessionSend"],
                         "workspace": { "kind": "directory", "path": ws_path },
                         "backend": {
                             "kind": "model",
@@ -2159,6 +2168,49 @@ mod tests {
                                     .finish(FinishReason::ToolCalls)
                             };
 
+                            let tools_after_last_user = req
+                                .messages
+                                .iter()
+                                .rposition(|m| m.role == NormalizedRole::User)
+                                .map(|pos| {
+                                    req.messages[pos + 1..]
+                                        .iter()
+                                        .filter(|m| m.role == NormalizedRole::Tool)
+                                        .count()
+                                })
+                                .unwrap_or(0);
+
+                            if last_user_text.contains("bot-steer-change-to-fr") {
+                                if tools_after_last_user == 0 {
+                                    // Step 2 (consumes steering): call SettingsGet first so Step 2
+                                    // completes and becomes a historical step omitted by sparse frontiers.
+                                    return Some(
+                                        TurnPlan::new()
+                                            .push_tool_call(
+                                                format!("call-steer-get-{n}"),
+                                                GET,
+                                                json!({}),
+                                            )
+                                            .with_usage(Usage::new(10, 5))
+                                            .finish(FinishReason::ToolCalls),
+                                    );
+                                }
+                                if tools_after_last_user == 1 {
+                                    // Step 3 (after historical Step 2 consumed steering): call SettingsUpdate.
+                                    return Some(
+                                        TurnPlan::new()
+                                            .push_tool_call(
+                                                format!("call-steer-upd-{n}"),
+                                                UPDATE,
+                                                json!({ "language": "fr" }),
+                                            )
+                                            .with_usage(Usage::new(10, 5))
+                                            .finish(FinishReason::ToolCalls),
+                                    );
+                                }
+                                return Some(sleep_turn());
+                            }
+
                             if last_is_tool {
                                 let tool_text = last_tool_text.as_deref().unwrap_or("");
                                 if let Ok(val) = serde_json::from_str::<Value>(tool_text)
@@ -2184,43 +2236,27 @@ mod tests {
                                     return Some(sleep_turn());
                                 }
                                 if tool_text.contains("Sent ") || tool_text.contains("Already sent:") {
-                                    if last_user_text.contains("bot-steer-change-to-fr") {
-                                        // Step 2 (consumes steering): call SettingsGet first so Step 2
-                                        // completes and becomes a historical step omitted by sparse frontiers.
-                                        return Some(
-                                            TurnPlan::new()
-                                                .push_tool_call(
-                                                    format!("call-steer-get-{n}"),
-                                                    GET,
-                                                    json!({}),
-                                                )
-                                                .with_usage(Usage::new(10, 5))
-                                                .finish(FinishReason::ToolCalls),
-                                        );
-                                    }
                                     return Some(sleep_turn());
                                 }
-                                // Step 3 (after historical Step 2 consumed steering): call SettingsUpdate.
-                                if last_user_text.contains("bot-steer-change-to-fr")
-                                    && tool_text.contains(r#""settings""#)
-                                    && !tool_text.contains(r#""status":"updated""#)
-                                {
+                                if any_user_contains("channel-change-settings") {
+                                    if tool_text.contains("messaging channels") {
+                                        return Some(send_user(
+                                            format!("chan-reply-{n}"),
+                                            "Please confirm settings changes in the Maka desktop app.",
+                                        ));
+                                    }
+                                    // Continuation after the previous IM channel run slept: attempt
+                                    // SettingsUpdate again so lineage enforcement is exercised.
                                     return Some(
                                         TurnPlan::new()
                                             .push_tool_call(
-                                                format!("call-steer-upd-{n}"),
+                                                format!("call-bot-chan-cont-upd-{n}"),
                                                 UPDATE,
-                                                json!({ "language": "fr" }),
+                                                json!({ "language": "es" }),
                                             )
                                             .with_usage(Usage::new(10, 5))
                                             .finish(FinishReason::ToolCalls),
                                     );
-                                }
-                                if last_user_text.contains("channel-change-settings") {
-                                    return Some(send_user(
-                                        format!("chan-reply-{n}"),
-                                        "Please confirm settings changes in the Maka desktop app.",
-                                    ));
                                 }
                                 return Some(sleep_turn());
                             }
@@ -2285,16 +2321,7 @@ mod tests {
                                     let _ = rx.await;
                                 }
                                 send_user(format!("worker2-done-{n}"), "Worker 2 finished.")
-                            } else if last_user_text.contains("bot-steer-change-to-fr") {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("call-bot-steered-upd-{n}"),
-                                        UPDATE,
-                                        json!({ "language": "fr" }),
-                                    )
-                                    .with_usage(Usage::new(10, 5))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if last_user_text.contains("channel-change-settings") {
+                            } else if any_user_contains("channel-change-settings") {
                                 // Both the initial IM channel turn and a subsequent Continuation turn
                                 // attempt SettingsUpdate; both must be denied without hanging.
                                 let lang = if req.messages.iter().any(|m| {
@@ -2586,7 +2613,7 @@ mod tests {
                                                 target: maka_plugin_core::contract::ServiceTarget::Export {
                                                     name: crate::EXPORT.into(),
                                                 },
-                                                method: "send".into(),
+                                                method: "sessionSend".into(),
                                             })
                                             .expect("SessionSend tool")
                                         ]
@@ -2620,6 +2647,7 @@ mod tests {
                                 "openBot",
                                 "send",
                                 "observe",
+                                "queue",
                                 "pendingInteractions",
                                 "interaction",
                                 "respond",
@@ -2660,8 +2688,13 @@ mod tests {
             let services = rx.await.expect("gateway services");
             let user_req = || -> NativeRequest {
                 services
-                    .request(Identity::Native, CancellationToken::new())
-                    .expect("native request")
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("user request")
             };
             async fn mutate_agent(req: &NativeRequest, method: &str, input: Value) -> Value {
                 let reply = req
@@ -2688,11 +2721,17 @@ mod tests {
             async fn wait_idle(services: &NativeServices, session_id: &str) {
                 loop {
                     let req = services
-                        .request(Identity::Native, CancellationToken::new())
+                        .request(
+                            Identity::Remote {
+                                request_id: Uuid::new_v4(),
+                            },
+                            CancellationToken::new(),
+                        )
                         .expect("req");
                     let obs = query_agent(&req, "observe", json!({ "sessionId": session_id })).await;
-                    let running = obs["state"]["kind"].as_str() == Some("running");
-                    let queued = obs["queue"]["entries"]
+                    let queue = query_agent(&req, "queue", json!({ "sessionId": session_id })).await;
+                    let running = !obs["run"].is_null();
+                    let queued = queue["entries"]
                         .as_array()
                         .is_some_and(|entries| !entries.is_empty());
                     if !running && !queued {
@@ -2707,7 +2746,12 @@ mod tests {
             ) -> Value {
                 loop {
                     let req = services
-                        .request(Identity::Native, CancellationToken::new())
+                        .request(
+                            Identity::Remote {
+                                request_id: Uuid::new_v4(),
+                            },
+                            CancellationToken::new(),
+                        )
                         .expect("req");
                     let pending = query_agent(
                         &req,
@@ -2745,7 +2789,16 @@ mod tests {
             let msg_a = mutate_agent(
                 &user_req(),
                 "send",
-                json!({ "sessionId": bot_id, "message": "bot-approve-full-access" }),
+                json!({
+                    "sessionId": bot_id,
+                    "message": "bot-approve-full-access",
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": connection.connection_id,
+                        "modelId": "settings-fixture",
+                        "thinkingLevel": null
+                    }
+                }),
             )
             .await;
             assert_eq!(msg_a["kind"], "queued", "{msg_a}");
@@ -2817,7 +2870,7 @@ mod tests {
             assert_eq!(after_b.revision, 2);
             assert_eq!(after_b.policy.personalization.display_name, "");
 
-            // C1. Pure unattended BotWorker wakeup: SettingsUpdate is immediately PolicyDenied (never hangs).
+            // C1. Pure unattended worker completion wakeup: SettingsUpdate is immediately PolicyDenied (never hangs).
             let msg_c1 = mutate_agent(
                 &user_req(),
                 "send",
@@ -2830,7 +2883,7 @@ mod tests {
                     .lock()
                     .await
                     .iter()
-                    .any(|output| output.contains("worker wakeups"));
+                    .any(|output| output.contains("session completion notifications"));
                 if denied_seen {
                     break;
                 }
@@ -3019,9 +3072,9 @@ mod tests {
             // and still return PolicyDenied without hanging or mutating settings.
             wait_idle(&services, &bot_id).await;
             let obs_d = query_agent(&user_req(), "observe", json!({ "sessionId": bot_id })).await;
-            let source_run_id = obs_d["lastRunId"]
+            let source_run_id = obs_d["latestRunId"]
                 .as_str()
-                .expect("lastRunId after IM channel turn")
+                .expect("latestRunId after IM channel turn")
                 .to_owned();
             let exec_d = query_agent(
                 &user_req(),
