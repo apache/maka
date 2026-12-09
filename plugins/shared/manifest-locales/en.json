@@ -43,6 +43,8 @@
   "pkg.maka.applications.displayName": "Applications",
   "pkg.maka.calculator.description": "Calculate and convert units in the quick launcher, then copy the result.",
   "pkg.maka.calculator.displayName": "Calculator",
+  "pkg.maka.channel.wechat.description": "Connect WeChat accounts via iLink QR sign-in for messaging and sender pairing.",
+  "pkg.maka.channel.wechat.displayName": "WeChat iLink",
   "pkg.maka.clipboard-history.description": "Type \"cb\" in the quick launcher on macOS or Windows to copy recent text, images, PDFs and files again. History stays in memory and skips copies marked private.",
   "pkg.maka.clipboard-history.displayName": "Clipboard History",
   "pkg.maka.composer.description": "Compose messages with skills, files, images and session controls.",
@@ -128,6 +130,7 @@
   "title.System permissions": "System permissions",
   "title.Text Snippets": "Text Snippets",
   "title.Web search": "Web search",
+  "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "Write note",
   "title.Your persistent Bot conversation, created on first use": "Your persistent Bot conversation, created on first use"
 }

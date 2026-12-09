@@ -43,6 +43,8 @@
   "pkg.maka.applications.displayName": "アプリケーション",
   "pkg.maka.calculator.description": "クイックランチャーで計算や単位換算を行い、結果をコピーします。",
   "pkg.maka.calculator.displayName": "計算機",
+  "pkg.maka.channel.wechat.description": "WeChat iLink の QR サインインで WeChat アカウントを接続し、メッセージ送受信と送信者ペアリングを管理します。",
+  "pkg.maka.channel.wechat.displayName": "WeChat iLink",
   "pkg.maka.clipboard-history.description": "macOS または Windows のクイックランチャーで「クリップボード」または cb と入力し、最近のテキスト、画像、PDF、ファイルを再コピーできます。履歴はメモリ内のみに保持され、プライベート指定のコピーは除外されます。",
   "pkg.maka.clipboard-history.displayName": "クリップボード履歴",
   "pkg.maka.composer.description": "スキル、ファイル、画像、セッション操作を組み合わせてメッセージを作成します。",
@@ -128,6 +130,7 @@
   "title.System permissions": "システム権限",
   "title.Text Snippets": "テキストスニペット",
   "title.Web search": "ウェブ検索",
+  "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "ノートに書き込む",
   "title.Your persistent Bot conversation, created on first use": "初回利用時に作成される常駐 Bot との会話"
 }
