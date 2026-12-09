@@ -1649,7 +1649,7 @@ mod tests {
             .expect("cross-Run image must be readable at the Running cut before Cell completion");
         assert_eq!(running_bytes, PNG_1X1);
 
-        store
+        let completed2_commit = store
             .append(
                 &claim2,
                 running_commit.head,
@@ -1672,6 +1672,159 @@ mod tests {
             .expect(
                 "same-session cross-Run CellEvent::Completed must bind Run 1's projected image",
             );
+
+        // An Interrupted cell carrying a foreign-session image in prior_output must still commit
+        // its terminal interruption without granting the foreign image.
+        let effect3 = ExternalEffectKey {
+            task: task2,
+            operation: uuid::Uuid::new_v4(),
+        };
+        let effect3_desc = ContentBlob::json(&ExternalEffectDescriptor {
+            schema_version: SCHEMA_VERSION,
+            protocol: "maka.agent.native.external/v1".into(),
+            execution: ExecutionIdentity {
+                session_id: session_id.into(),
+                turn_id: "turn-gen-2".into(),
+                run_id: run2_id,
+            },
+            key: effect3,
+            origin: ToolOrigin::External {
+                task: task2,
+                operation: effect3.operation,
+                package_id: "maka.agent".into(),
+                entry_id: "agent".into(),
+                activation: "act-2".into(),
+            },
+            operation_id: format!("external:{}:{}", effect3.task, effect3.operation),
+            name: NAME.into(),
+            input: json!({}),
+            definition: declaration().definition,
+            catalog_digest: placeholder2_ref.digest.clone(),
+            resources: vec![],
+        })
+        .unwrap();
+        let cell3_owner = CellOwner::External {
+            run: run2_id,
+            key: effect3,
+        };
+        let cell3_id = cell3_owner.cell_id().unwrap();
+        let source3_blob =
+            ContentBlob::json(&json!({ "source": "throw new Error('boom')" })).unwrap();
+        let vm3_blob = ContentBlob::json(&json!({ "vm": "js" })).unwrap();
+        let interrupt_report = ContentBlob::json(&maka_agent_facts::cells::CellInterruption {
+            cell: cell3_id,
+            diagnostic: "script threw".into(),
+            children: BTreeMap::new(),
+            prior_output: Some(maka_agent_facts::cells::CellPriorOutput {
+                content: vec![CellOutput::Image {
+                    image: ImageOutput {
+                        mime_type: "image/png".into(),
+                        reference: StorageRef::SessionFile {
+                            session_id: "other-session".into(),
+                            relative_path: "foreign-art".into(),
+                        },
+                        detail: None,
+                    },
+                }],
+            }),
+        })
+        .unwrap();
+        let effect3_commit = store
+            .append(
+                &claim2,
+                completed2_commit.head,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Prepared {
+                                key: effect3,
+                                descriptor: effect3_desc.reference().clone(),
+                            },
+                        },
+                        UnixMillis(20),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Admitted {
+                                key: effect3,
+                                approval: None,
+                            },
+                        },
+                        UnixMillis(21),
+                    ),
+                ],
+                vec![effect3_desc],
+            )
+            .await
+            .unwrap();
+        let start3_commit = store
+            .append(
+                &claim2,
+                effect3_commit.head,
+                vec![
+                    Change {
+                        id: cell3_id.started_fact_id(),
+                        at: UnixMillis(22),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell: cell3_id,
+                                owner: cell3_owner,
+                                source: source3_blob.reference().clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::VmBound {
+                                cell: cell3_id,
+                                binding: CellVmBinding {
+                                    runtime: "js".into(),
+                                    version: 1,
+                                    descriptor: vm3_blob.reference().clone(),
+                                },
+                            },
+                        },
+                        UnixMillis(23),
+                    ),
+                ],
+                vec![source3_blob, vm3_blob],
+            )
+            .await
+            .unwrap();
+        let interrupt_commit = store
+            .append(
+                &claim2,
+                start3_commit.head,
+                vec![Change::new(
+                    Fact::Cell {
+                        event: CellEvent::Interrupted {
+                            cell: cell3_id,
+                            report: interrupt_report.reference().clone(),
+                        },
+                    },
+                    UnixMillis(24),
+                )],
+                vec![interrupt_report],
+            )
+            .await
+            .expect("CellEvent::Interrupted with foreign prior_output image must still commit terminal state");
+        let foreign = artifacts
+            .get(
+                maka_agent_state::artifacts::ArtifactScope {
+                    owner: owner.clone(),
+                    session: session_id.into(),
+                    run: run2_id,
+                    through: interrupt_commit.head.revision,
+                },
+                "foreign-art".into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            foreign.is_none(),
+            "foreign-session image in interrupted prior_output must not be bound or granted"
+        );
+
         artifacts
             .rebuild_session(maka_agent_state::artifacts::SessionScope {
                 owner,

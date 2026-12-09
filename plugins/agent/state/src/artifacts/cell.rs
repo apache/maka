@@ -20,15 +20,14 @@ use super::*;
 use maka_agent_facts::{
     attachment::StorageRef,
     cells::{CellEvent, CellId},
-    external_effects::ExternalEffectEvent,
     tool_output::ImageOutput,
 };
 use rusqlite::Connection;
 use serde::de::IgnoredAny;
 use std::collections::BTreeSet;
 
-// Metadata-only views of Cell/tool media envelopes. IgnoredAny streams past
-// arbitrary user values and inline media without allocating them.
+// Metadata-only views of Cell/tool media envelopes. Flat structs with IgnoredAny
+// stream past arbitrary user values, text, and inline media without buffering.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Observation {
@@ -79,52 +78,45 @@ struct Output {
     _detail: Option<IgnoredAny>,
 }
 #[derive(Deserialize)]
-struct ToolReturnEnvelope {
+pub(super) struct ToolReturnBody {
     #[serde(default)]
-    body: Option<ToolReturnBody>,
+    pub projection: Option<ProjectionView>,
 }
 #[derive(Deserialize)]
-struct ToolReturnBody {
+pub(super) struct ProjectionView {
     #[serde(default)]
-    projection: Option<ProjectionView>,
-}
-#[derive(Deserialize)]
-struct ExternalReturnEnvelope {
+    kind: Option<String>,
     #[serde(default)]
-    projection: Option<ProjectionView>,
-}
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ProjectionView {
-    Content(ContentProjection),
-    Other(IgnoredAny),
-}
-#[derive(Deserialize)]
-struct ContentProjection {
-    #[serde(rename = "kind")]
-    _kind: ContentKind,
     parts: Vec<ProjectionPartView>,
 }
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ContentKind {
-    Content,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ProjectionPartKind {
-    Text,
-    Artifact,
-    Audio,
-}
-#[derive(Deserialize)]
 struct ProjectionPartView {
-    kind: ProjectionPartKind,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
     image: Option<ImageOutput>,
-    #[serde(rename = "text")]
-    _text: Option<IgnoredAny>,
-    #[serde(rename = "audio")]
-    _audio: Option<IgnoredAny>,
+}
+
+impl ProjectionView {
+    pub(super) fn into_images(self) -> Vec<ImageOutput> {
+        if self.kind.as_deref() != Some("content") {
+            return Vec::new();
+        }
+        self.parts
+            .into_iter()
+            .filter_map(|part| {
+                (part.kind.as_deref() == Some("artifact"))
+                    .then_some(part.image)
+                    .flatten()
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InvalidImagePolicy {
+    Reject,
+    Skip,
 }
 
 fn extract_cell_outputs(content: Vec<Output>) -> Result<Vec<ImageOutput>, StoreError> {
@@ -143,17 +135,27 @@ fn extract_cell_outputs(content: Vec<Output>) -> Result<Vec<ImageOutput>, StoreE
     Ok(images)
 }
 
-fn extract_projection_images(projection: Option<ProjectionView>) -> Vec<ImageOutput> {
-    let Some(ProjectionView::Content(ContentProjection { parts, .. })) = projection else {
-        return Vec::new();
-    };
-    parts
-        .into_iter()
-        .filter_map(|part| match (part.kind, part.image) {
-            (ProjectionPartKind::Artifact, Some(image)) => Some(image),
-            _ => None,
-        })
-        .collect()
+pub(super) fn bind_projected(
+    c: &Connection,
+    run: RunId,
+    spec: &RunSpec,
+    bindings: &[tool::ProjectedImageBinding],
+) -> Result<(), StoreError> {
+    for binding in bindings {
+        bind_images(
+            c,
+            run,
+            spec,
+            binding.fact,
+            binding.revision,
+            &binding.source,
+            &binding.origin,
+            &binding.images,
+            false,
+            InvalidImagePolicy::Skip,
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn completed(
@@ -174,14 +176,21 @@ pub(super) fn completed(
                 ));
             }
             let images = extract_cell_outputs(content)?;
+            if images.is_empty() {
+                return Ok(());
+            }
+            let spec = tool::run_spec(c, run)?;
             bind_images(
                 c,
                 run,
-                recorded,
+                &spec,
+                recorded.id,
+                recorded.revision,
                 result,
                 &tool::BindingOrigin::Cell { cell: *cell },
-                images,
+                &images,
                 true,
+                InvalidImagePolicy::Reject,
             )
         }
         Fact::Cell {
@@ -201,72 +210,48 @@ pub(super) fn completed(
                 return Ok(());
             };
             let images = extract_cell_outputs(content)?;
+            if images.is_empty() {
+                return Ok(());
+            }
+            let spec = tool::run_spec(c, run)?;
             bind_images(
                 c,
                 run,
-                recorded,
+                &spec,
+                recorded.id,
+                recorded.revision,
                 report,
                 &tool::BindingOrigin::Cell { cell: *cell },
-                images,
+                &images,
                 true,
-            )
-        }
-        Fact::LocalToolReturned { tool, result, .. } => {
-            if recorded.run != run {
-                return Err(invalid("artifact fact belongs to another Run"));
-            }
-            let envelope: ToolReturnEnvelope = tool::owned_decode(c, run, result)?;
-            let images = extract_projection_images(envelope.body.and_then(|body| body.projection));
-            bind_images(
-                c,
-                run,
-                recorded,
-                result,
-                &tool::BindingOrigin::Tool { tool: tool.clone() },
-                images,
-                false,
-            )
-        }
-        Fact::ExternalEffect {
-            event: ExternalEffectEvent::Returned { key, output, .. },
-        } => {
-            if recorded.run != run {
-                return Err(invalid("artifact fact belongs to another Run"));
-            }
-            let envelope: ExternalReturnEnvelope = tool::owned_decode(c, run, output)?;
-            let images = extract_projection_images(envelope.projection);
-            bind_images(
-                c,
-                run,
-                recorded,
-                output,
-                &tool::BindingOrigin::ExternalTool { key: *key },
-                images,
-                false,
+                InvalidImagePolicy::Skip,
             )
         }
         _ => Ok(()),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_images(
     c: &Connection,
     run: RunId,
-    recorded: &RecordedFact,
+    spec: &RunSpec,
+    fact: FactId,
+    revision: u64,
     source: &ContentRef,
     origin: &tool::BindingOrigin,
-    images: Vec<ImageOutput>,
+    images: &[ImageOutput],
     rebind_in_run: bool,
+    on_invalid: InvalidImagePolicy,
 ) -> Result<(), StoreError> {
     if images.is_empty() {
         return Ok(());
     }
-    let spec = tool::run_spec(c, run)?;
     let run_scope = ArtifactReadScope::from(ArtifactScope {
         owner: spec.owner.clone(),
         session: spec.session_id.clone(),
         run,
-        through: recorded.revision,
+        through: revision,
     });
     let session = SessionScope {
         owner: spec.owner.clone(),
@@ -280,11 +265,17 @@ fn bind_images(
             relative_path,
         } = &image.reference
         else {
+            if on_invalid == InvalidImagePolicy::Skip {
+                continue;
+            }
             return Err(invalid(
                 "Cell image requires an immutable artifact captured by its native producer",
             ));
         };
         if session_id != &spec.session_id {
+            if on_invalid == InvalidImagePolicy::Skip {
+                continue;
+            }
             return Err(invalid(
                 "Cell image requires an explicitly authorized session copy",
             ));
@@ -294,14 +285,23 @@ fn bind_images(
             None => match read::lookup(c, &session_scope, relative_path)? {
                 Some(material) => (material, false),
                 None => match read::producer_scope(c, session.clone(), relative_path)? {
-                    Some(producer) if producer.run != run => (
-                        read::lookup(c, &ArtifactReadScope::from(producer), relative_path)?
-                            .ok_or_else(|| {
-                                invalid("Cell image lacks original Run/session artifact evidence")
-                            })?,
-                        false,
-                    ),
+                    Some(producer) if producer.run != run => {
+                        match read::lookup(c, &ArtifactReadScope::from(producer), relative_path)? {
+                            Some(material) => (material, false),
+                            None => {
+                                if on_invalid == InvalidImagePolicy::Skip {
+                                    continue;
+                                }
+                                return Err(invalid(
+                                    "Cell image lacks original Run/session artifact evidence",
+                                ));
+                            }
+                        }
+                    }
                     _ => {
+                        if on_invalid == InvalidImagePolicy::Skip {
+                            continue;
+                        }
                         return Err(invalid(
                             "Cell image lacks original Run/session artifact evidence",
                         ));
@@ -310,6 +310,9 @@ fn bind_images(
             },
         };
         if material.record.artifact.mime_type.as_deref() != Some(image.mime_type.as_str()) {
+            if on_invalid == InvalidImagePolicy::Skip {
+                continue;
+            }
             return Err(invalid("Cell image MIME differs from original artifact"));
         }
         if already_in_run && !rebind_in_run {
@@ -321,11 +324,11 @@ fn bind_images(
         tool::bind(
             c,
             run,
-            &spec,
+            spec,
             &material.record,
             tool::BindingEvidence {
-                fact: recorded.id,
-                revision: recorded.revision,
+                fact,
+                revision,
                 source,
                 origin,
             },
