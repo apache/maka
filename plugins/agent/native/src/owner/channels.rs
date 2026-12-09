@@ -425,6 +425,12 @@ impl Owner {
             .await
             .ok()
             .is_some_and(|session| session.configuration.backend.is_some())
+            || self
+                .remembered_backend(session_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
         {
             return Ok(None);
         }

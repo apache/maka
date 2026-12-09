@@ -527,7 +527,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                     "c_search",
                                     "tool_search",
                                     json!({
-                                        "query": "SessionManage NoteSearch SessionSend",
+                                        "query": "SessionManage NoteSearch SessionSend RequestMemoryExtraction",
                                         "limit": 10,
                                     }),
                                 )
@@ -538,12 +538,9 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                             return TurnPlan::new()
                                 .with_response_id("bot-step-1")
                                 .push_tool_call(
-                                    "c_manage",
-                                    "SessionManage",
-                                    json!({
-                                        "sessionId": target,
-                                        "action": { "kind": "update", "title": "Renamed by Bot" },
-                                    }),
+                                    "c_search_web",
+                                    "tool_search",
+                                    json!({ "query": "WebSearch", "limit": 5 }),
                                 )
                                 .with_usage(Usage::new(10, 5))
                                 .finish(FinishReason::ToolCalls);
@@ -555,7 +552,14 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .push(tool_results[1].to_owned());
                             return TurnPlan::new()
                                 .with_response_id("bot-step-2")
-                                .push_tool_call("c_note", "NoteSearch", json!({}))
+                                .push_tool_call(
+                                    "c_manage",
+                                    "SessionManage",
+                                    json!({
+                                        "sessionId": target,
+                                        "action": { "kind": "update", "title": "Renamed by Bot" },
+                                    }),
+                                )
                                 .with_usage(Usage::new(10, 5))
                                 .finish(FinishReason::ToolCalls);
                         }
@@ -566,6 +570,28 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .push(tool_results[2].to_owned());
                             return TurnPlan::new()
                                 .with_response_id("bot-step-3")
+                                .push_tool_call("c_note", "NoteSearch", json!({}))
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        4 => {
+                            mock_tool_outputs
+                                .lock()
+                                .unwrap()
+                                .push(tool_results[3].to_owned());
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-4")
+                                .push_tool_call("c_mem", "RequestMemoryExtraction", json!({}))
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        5 => {
+                            mock_tool_outputs
+                                .lock()
+                                .unwrap()
+                                .push(tool_results[4].to_owned());
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-5")
                                 .push_tool_call(
                                     "c_send",
                                     "SessionSend",
@@ -579,24 +605,13 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .with_usage(Usage::new(10, 5))
                                 .finish(FinishReason::ToolCalls);
                         }
-                        4 => {
+                        6 => {
                             mock_tool_outputs
                                 .lock()
                                 .unwrap()
-                                .push(tool_results[3].to_owned());
+                                .push(tool_results[5].to_owned());
                             return TurnPlan::new()
-                                .with_response_id("bot-step-4")
-                                .push_tool_call("c_web", "WebSearch", json!({ "query": "blocked" }))
-                                .with_usage(Usage::new(10, 5))
-                                .finish(FinishReason::ToolCalls);
-                        }
-                        5 => {
-                            mock_tool_outputs
-                                .lock()
-                                .unwrap()
-                                .push(tool_results[4].to_owned());
-                            return TurnPlan::new()
-                                .with_response_id("bot-step-5")
+                                .with_response_id("bot-step-6")
                                 .push_tool_call("c_sleep", "sleep", json!({}))
                                 .with_usage(Usage::new(10, 5))
                                 .finish(FinishReason::ToolCalls);
@@ -760,21 +775,25 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
 
     let outputs = tool_outputs.lock().unwrap();
     assert!(
-        outputs.len() >= 4,
-        "expected 4 recorded tool results before sleep, got {}",
+        outputs.len() >= 5,
+        "expected 5 recorded tool results before sleep, got {}",
         outputs.len()
     );
     assert!(
-        !outputs[1].contains("unavailable") && !outputs[1].contains("not found"),
-        "NoteSearch must be admitted for Bot, got: {}",
-        outputs[1]
+        !outputs[0].contains("WebSearch"),
+        "WebSearch must not appear in Bot tool_search results, got: {}",
+        outputs[0]
     );
+    let note_result: Value = serde_json::from_str(&outputs[2])
+        .unwrap_or_else(|err| panic!("NoteSearch must return valid JSON ({err}): {}", outputs[2]));
     assert!(
-        outputs[3].to_lowercase().contains("unavailable")
-            || outputs[3].to_lowercase().contains("not found")
-            || outputs[3].to_lowercase().contains("unknown")
-            || outputs[3].to_lowercase().contains("denied"),
-        "WebSearch must remain excluded from Bot coordinator tools, got: {}",
+        note_result.get("notes").is_some(),
+        "NoteSearch must return a SearchOutput payload with notes, got: {note_result}"
+    );
+    assert_eq!(
+        outputs[3].trim(),
+        "true",
+        "RequestMemoryExtraction must record a real automatic memory mark for a Bot user run, got: {}",
         outputs[3]
     );
 

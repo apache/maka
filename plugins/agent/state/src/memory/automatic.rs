@@ -405,7 +405,11 @@ impl Statement for Mark {
         let (spec, _) = crate::sql::spec(c, self.run)?;
         if spec.automatic_memory_epoch != Some(epoch)
             || !matches!(spec.trigger, Trigger::Message { .. })
-            || spec.allowed_tools.is_some()
+            || !matches!(
+                spec.memory_admission,
+                maka_agent_facts::memory::MemoryAdmission::Enabled
+                    | maka_agent_facts::memory::MemoryAdmission::Disabled
+            )
             || serde_json::to_string(&spec.permission_basis)? != basis
         {
             return Ok(prepared(false, false));
@@ -465,7 +469,6 @@ pub(crate) fn checkpoint_run(spec: &RunSpec) -> bool {
                 | Trigger::Continuation { .. }
                 | Trigger::CheckpointHandoff { .. }
         )
-        && spec.allowed_tools.is_none()
 }
 
 pub(crate) fn checkpoint(

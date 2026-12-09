@@ -391,22 +391,6 @@ impl Owner {
         let advertise_roles = allowed_tools
             .as_deref()
             .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
-        let behavior = self.bot_behavior(
-            id,
-            self.capture_behavior(
-                (!host_bridge).then_some(&session.configuration.workspace),
-                Some(&session.configuration.workspace),
-                &snapshot,
-                language,
-                session.configuration.applied_role.as_ref(),
-                session.configuration.system_prompt.as_deref(),
-                advertise_roles,
-            )
-            .await?,
-            &snapshot,
-            language,
-            allowed_tools.as_deref(),
-        );
         let user_run = !external
             && !matches!(pins, PinCapture::Excluded)
             && matches!(
@@ -452,6 +436,34 @@ impl Owner {
         } else {
             None
         };
+        let prompt_tools: Option<Vec<String>> = allowed_tools.as_ref().map(|tools| {
+            if automatic_memory_epoch.is_some() {
+                tools.clone()
+            } else {
+                let excluded: Vec<&str> = self.memory_extraction_tool_names().collect();
+                tools
+                    .iter()
+                    .filter(|name| !excluded.contains(&name.as_str()))
+                    .cloned()
+                    .collect()
+            }
+        });
+        let behavior = self.bot_behavior(
+            id,
+            self.capture_behavior(
+                (!host_bridge).then_some(&session.configuration.workspace),
+                Some(&session.configuration.workspace),
+                &snapshot,
+                language,
+                session.configuration.applied_role.as_ref(),
+                session.configuration.system_prompt.as_deref(),
+                advertise_roles,
+            )
+            .await?,
+            &snapshot,
+            language,
+            prompt_tools.as_deref(),
+        );
         let memory = match pinned {
             Some(capture) => self
                 .store
