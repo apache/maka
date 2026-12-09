@@ -9,11 +9,10 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        background_key, decoration_key, ellipsis_key, fixed_line_tops,
-        is_near_natural_line_height, italic, italic_face, last_line_height_deficit,
-        line_ends_paragraph, paragraph_is_rtl, placed_line_ascent, reaches_past,
-        slant_fallbacks, starts_rtl, strikethrough_key, truncated_line_growth,
-        truncated_line_x, underline_key, with_weights,
+        background_key, decoration_key, ellipsis_key, fixed_line_tops, is_near_natural_line_height,
+        italic, italic_face, last_line_height_deficit, line_ends_paragraph, paragraph_is_rtl,
+        placed_line_ascent, reaches_past, slant_fallbacks, starts_rtl, strikethrough_key,
+        truncated_line_growth, truncated_line_x, underline_key, with_weights,
     },
     generations::Generations,
 };

@@ -153,7 +153,9 @@ pub(super) fn run() {
     window.orderFrontRegardless();
     let root = app.view();
     // The sections out of sight are not mounted until scrolled to.
-    until("the first section's mount", || find(&root, "header-0").is_some());
+    until("the first section's mount", || {
+        find(&root, "header-0").is_some()
+    });
     pinned(&root, 0, 0.0, "the first header at the top");
 
     // Section 1 spans 230 to 460: at 300 its header is 70 pt down its

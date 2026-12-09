@@ -890,7 +890,10 @@ pub(crate) fn dispatch_terminal_key(
             ("v", shift) => {
                 if editable {
                     if let Some(text) = surface.terminal_clipboard.borrow().text.clone() {
-                        let _ = crate::text_input::paste_content(window, &nsh_core::PasteEvent::new(text));
+                        let _ = crate::text_input::paste_content(
+                            window,
+                            &nsh_core::PasteEvent::new(text),
+                        );
                     } else {
                         // SAFETY: standard NSText paste actions accept a nil sender.
                         unsafe {

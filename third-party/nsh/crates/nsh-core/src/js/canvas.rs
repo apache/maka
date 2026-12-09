@@ -86,8 +86,7 @@ pub fn decode<L: HostList<Item: HostInput>>(
         // canvas takes its element's `color`), filled in as the view's
         // style resolves and again when it changes.
         if (code == CV_FILL_STYLE || code == CV_STROKE_STYLE)
-            && r
-                .peek()
+            && r.peek()
                 .and_then(|v| v.as_string())
                 .is_some_and(|s| crate::css::is_current_color(&s))
         {

@@ -1522,7 +1522,7 @@ mod tests {
                     && (name.contains("9imagesize9blob_size")
                         || name.contains("9imagesize10image_type")
                         || name.contains("9imagesize7formats")))
-                    .then_some(name)
+                .then_some(name)
             })
             .collect();
         assert!(

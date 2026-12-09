@@ -3133,7 +3133,6 @@ impl Image {
         self
     }
 
-
     /// It loaded: its size in pixels.
     pub fn on_load<M>(self, listener: impl IntoListener<Size<DevicePixels>, M>) -> Self {
         self.on(

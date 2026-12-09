@@ -173,8 +173,7 @@ pub use self::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
         ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, ScrollIntent,
         Selection, ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo,
-        VideoProgress,
-        WebNavigation,
+        VideoProgress, WebNavigation,
     },
     flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
     host::{

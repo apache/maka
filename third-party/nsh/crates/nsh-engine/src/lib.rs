@@ -3770,7 +3770,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             );
         }
         state.run_on_main_thread(&**sink);
-        self.state.maybe_record_memory_sample(self.script.as_ref(), false);
+        self.state
+            .maybe_record_memory_sample(self.script.as_ref(), false);
         self.after_submit();
         self.sync_quit_listeners();
     }

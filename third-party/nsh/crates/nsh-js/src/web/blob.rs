@@ -953,7 +953,6 @@ mod tests {
     use crate::Host;
     use nsh_core::Op;
 
-
     fn run_async(host: &Host, body: &str) -> String {
         host.eval_source(&format!(
             "globalThis.done = (async () => {{ {body} }})().then((v) => {{ globalThis.result = JSON.stringify(v); }}, (e) => {{ globalThis.result = `ERR ${{e}} ${{e && e.stack}}`; }});"

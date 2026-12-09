@@ -6332,7 +6332,11 @@ pub(crate) fn terminal_caret(surface: &Surface) -> Option<Bounds<Points>> {
     let mounter = surface.mounter.borrow();
     let view = mounter.views.get(&id)?;
     let input = view.state().input.clone()?;
-    Editor::caret(input.editor.borrow().editing()?.as_ref(), surface.root.ns(), false)
+    Editor::caret(
+        input.editor.borrow().editing()?.as_ref(),
+        surface.root.ns(),
+        false,
+    )
 }
 
 /// Reads a focused editor without exposing secure input content.
