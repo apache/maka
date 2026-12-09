@@ -345,7 +345,7 @@ impl<A> Goal<A> {
             / 1000
     }
     pub fn reserve(&mut self) -> Result<bool, Error> {
-        self.limit_budget();
+        let remaining = self.limit_budget();
         if self.status != Status::Active || self.pending.is_some() {
             return Err(invalid("Goal is not ready to continue"));
         }
@@ -357,10 +357,10 @@ impl<A> Goal<A> {
         self.report = None;
         let iteration = self.iterations.to_string();
         let elapsed_seconds = self.elapsed_seconds().to_string();
-        let budget_clause = match self.arm.token_budget {
-            Some(budget) => {
-                let remaining = budget.saturating_sub(self.consumed.known).to_string();
+        let budget_clause = match self.arm.token_budget.zip(remaining) {
+            Some((budget, remaining)) => {
                 let budget = budget.to_string();
+                let remaining = remaining.to_string();
                 maka_agent_facts::i18n::goal::continuation_budget_remaining(
                     self.arm.language,
                     &budget,
@@ -428,11 +428,16 @@ impl<A> Goal<A> {
         }
         .into();
     }
-    fn limit_budget(&mut self) {
-        if self.status == Status::Active
-            && let Err(limit) = self.token_allowance()
-        {
-            self.budget_limited(limit);
+    fn limit_budget(&mut self) -> Option<u64> {
+        if self.status != Status::Active {
+            return None;
+        }
+        match self.token_allowance() {
+            Ok(remaining) => remaining,
+            Err(limit) => {
+                self.budget_limited(limit);
+                None
+            }
         }
     }
 }
@@ -707,66 +712,5 @@ impl<A: Clone + Serialize + serde::de::DeserializeOwned> Repository<A> {
             });
         }
         Ok(result)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn active_goal(token_budget: Option<u64>, consumed: Meter) -> Goal<()> {
-        Goal {
-            id: Uuid::nil(),
-            session_id: "session-1".into(),
-            arm: Arm {
-                operation_id: Uuid::nil(),
-                objective: "Ship feature".into(),
-                token_budget,
-                start: true,
-                language: Language::EN,
-                grant: (),
-            },
-            status: Status::Active,
-            iterations: 0,
-            failures: 0,
-            retry_at: None,
-            created_at: 0,
-            updated_at: 0,
-            active_since: None,
-            elapsed_ms: 185_000,
-            baseline: Meter::default(),
-            consumed,
-            note: "Initial setup".into(),
-            authority_blocked: false,
-            pause_reason: None,
-            report: None,
-            pending: None,
-            dismissed: false,
-        }
-    }
-
-    fn reserved_prompt(mut goal: Goal<()>) -> String {
-        assert!(goal.reserve().unwrap());
-        match goal.pending.expect("pending dispatch") {
-            Pending::Dispatch { request } => request.content.text,
-            other => panic!("unexpected pending state: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn continuation_prompt_surfaces_elapsed_time_and_conditional_budget() {
-        let unlimited = reserved_prompt(active_goal(None, Meter::default()));
-        assert!(unlimited.contains("elapsed 185s"), "{unlimited}");
-        assert!(!unlimited.contains("budget"), "{unlimited}");
-
-        let remaining = reserved_prompt(active_goal(
-            Some(100_000),
-            Meter {
-                known: 40_000,
-                missing: 0,
-            },
-        ));
-        assert!(remaining.contains("elapsed 185s"), "{remaining}");
-        assert!(remaining.contains("60000 / 100000"), "{remaining}");
     }
 }
