@@ -1775,13 +1775,14 @@ mod tests {
             img_out.projection.clone(),
         )
         .unwrap();
-        let code_img = super::super::driver_cells::operation_output(
+        let returned_img = super::super::driver_cells::operation_output_with_images(
             *img_reply,
             Some(super::super::driver_cells::OperationImageProjection::Stored(img_stored)),
         )
-        .unwrap()
-        .into_code_value()
         .unwrap();
+        assert_eq!(returned_img.images.len(), 1);
+        assert_eq!(&returned_img.images[0], image);
+        let code_img = returned_img.output.into_code_value().unwrap();
         assert_eq!(
             code_img["content"][0],
             json!({ "type": "text", "text": "rendered preview" })

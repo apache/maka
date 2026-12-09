@@ -311,6 +311,13 @@ impl ArtifactStore {
     pub fn new(data: DataWriter) -> Self {
         Self { data }
     }
+    pub async fn verify_cell_image(
+        &self,
+        run: RunId,
+        image: maka_agent_facts::tool_output::ImageOutput,
+    ) -> Result<(), StoreError> {
+        self.data.query(cell::VerifyImage { run, image }).await
+    }
     pub async fn get(
         &self,
         scope: impl Into<ArtifactReadScope>,

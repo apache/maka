@@ -529,6 +529,14 @@ mod helper_tests {
     async fn generated_image_helper_accepts_host_ref_and_legacy_image_url() {
         let executor = CodeExecutor::new(CellLimits::default()).unwrap();
         let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        context.authorize_image(&maka_agent_facts::tool_output::ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: maka_agent_facts::attachment::StorageRef::SessionFile {
+                session_id: "sess-js".into(),
+                relative_path: "tool-projection-1".into(),
+            },
+        });
         let result = executor
             .execute_with_context(
                 r#"

@@ -22,13 +22,21 @@ import { C } from './ui';
 
 export type AnchorRequest = { id: string; finish(): void };
 type AnchorContext = () => AnchorRequest | null;
+type AnchorHighlightContext = (id: string | null) => void;
 // Plugins can bundle their own copy of this component in the shared UI VM.
 const slot = Symbol.for('maka.settings.anchor-context');
+const highlightSlot = Symbol.for('maka.settings.anchor-highlight-context');
 const shared = globalThis as typeof globalThis & {
   [slot]?: ReturnType<typeof context<AnchorContext>>;
+  [highlightSlot]?: ReturnType<typeof context<AnchorHighlightContext>>;
 };
 const target = (shared[slot] ??= context<AnchorContext>(() => null));
+const highlightTarget = (shared[highlightSlot] ??= context<AnchorHighlightContext>(() => {}));
 export const SettingsAnchorProvider = target.Provider;
+export const SettingsAnchorHighlightProvider = highlightTarget.Provider;
+export function useSettingsAnchorHighlight() {
+  return highlightTarget();
+}
 
 export function SettingsAnchor(props: {
   id: string;

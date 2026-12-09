@@ -71,6 +71,10 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('Web search'),
         },
+        channels: {
+          kind: 'settings',
+          title: localizedTitle('Channels'),
+        },
         network: {
           kind: 'settings',
           title: localizedTitle('Network'),

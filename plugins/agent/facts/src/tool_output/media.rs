@@ -318,7 +318,7 @@ impl ToolSuccess {
     }
 }
 
-pub(super) fn normalize_mime(mime: &str) -> Option<String> {
+pub fn normalize_mime(mime: &str) -> Option<String> {
     let mime = mime.trim().to_ascii_lowercase();
     matches!(
         mime.as_str(),
