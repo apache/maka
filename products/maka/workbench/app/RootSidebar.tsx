@@ -778,7 +778,7 @@ export function RootSidebar(props: {
                 const focusedWithin = signal(false);
                 const selected = () => props.target()?.rootId === root().rootId;
                 const canRooms = () =>
-                  root().kind === 'remote' &&
+                  (root().kind === 'remote' || root().kind === 'wsl') &&
                   root().connected &&
                   root().endpoints.includes('agent');
                 const roomsVisible = () =>

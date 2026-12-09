@@ -20,7 +20,7 @@
 import { host } from 'maka/host';
 import type { Method, Input, Output } from './host';
 import type { PendingRootWrite, RootMutationReply, RootWrite, RootWriteMethod } from './rootWrites';
-import type { RootInfo } from './scopedRoots';
+import type { RootInfo, WslEnvironmentInfo } from './scopedRoots';
 
 type Endpoint = 'agent' | 'settings';
 export type ConnectRoot = {
@@ -48,6 +48,15 @@ export const readMirror = (input: import('../../../../plugins/shared/makaServer'
   host.readMirror(input) as Promise<import('../../../../plugins/shared/makaServer').MirrorReply>;
 
 export const listRoots = () => host.listRoots() as Promise<RootInfo[]>;
+export const listWslEnvironments = (): Promise<WslEnvironmentInfo[]> =>
+  Promise.resolve(typeof host.listWslEnvironments === 'function' ? host.listWslEnvironments() : []);
+export const refreshWslEnvironments = (): Promise<WslEnvironmentInfo[]> =>
+  typeof host.refreshWslEnvironments === 'function'
+    ? host.refreshWslEnvironments()
+    : Promise.resolve([]);
+export const activateWsl = (distro: string, overrideRoot?: string | null): Promise<RootInfo> =>
+  host.activateWsl(distro, overrideRoot ?? null) as Promise<RootInfo>;
+export const initialWslDistro = (): string | null => host.initialWslDistro ?? null;
 export const connectRoot = (input: ConnectRoot) => host.connectRoot(input) as Promise<RootInfo>;
 export const pendingRootWrites = (rootId: string) =>
   host.rootPendingWrites(rootId) as Promise<PendingRootWrite[]>;

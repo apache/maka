@@ -18,7 +18,8 @@
  */
 
 import type { AgentProject, AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
-import type { RootInfo as NativeRootInfo } from 'maka/host';
+import type { RootInfo as NativeRootInfo, WslEnvironmentInfo } from 'maka/host';
+export type { WslEnvironmentInfo };
 
 export type ScopedSessionRef = Readonly<{
   rootId: string;
@@ -34,11 +35,13 @@ export type RootConnectionState =
   | 'offline';
 
 export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state'> & {
-  kind: 'local' | 'remote';
+  kind: 'local' | 'wsl' | 'remote';
   state?: RootConnectionState;
   rttMs?: number | null;
   lastError?: string | null;
+  wslDistro?: string | null;
 };
+
 export function creationTarget(roots: readonly RootInfo[], selectedRootId: string | undefined) {
   return selectedRootId === undefined
     ? roots.find(({ kind }) => kind === 'local')
