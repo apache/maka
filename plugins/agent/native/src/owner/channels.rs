@@ -420,16 +420,22 @@ impl Owner {
         &self,
         session_id: &str,
     ) -> Result<Option<BackendPreference>, BackendError> {
-        if self
-            .session(session_id)
-            .await
-            .ok()
-            .is_some_and(|session| session.configuration.backend.is_some())
+        let session = self.session(session_id).await.map_err(|error| {
+            if error == "agent_session_unavailable" {
+                BackendError::Terminal(error)
+            } else {
+                BackendError::Transient(format!("channel_session_read_failed: {error}"))
+            }
+        })?;
+        if session.configuration.backend.is_some()
             || self
                 .remembered_backend(session_id)
                 .await
-                .ok()
-                .flatten()
+                .map_err(|error| {
+                    BackendError::Transient(format!(
+                        "channel_remembered_backend_read_failed: {error}"
+                    ))
+                })?
                 .is_some()
         {
             return Ok(None);
