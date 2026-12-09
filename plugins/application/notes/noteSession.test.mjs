@@ -768,3 +768,161 @@ test('same-doc overlapping saves serialize without self-conflict, coalesce lates
   assert.equal(hFail.session.current?.error, 'network_down');
   hFail.session.dispose();
 });
+
+test('dispose while a save is in flight flushes newer edits without touching the destroyed editor', async () => {
+  const firstAck = deferred();
+  const vault = createDraftVault();
+  const personal = new Map([['a', { id: 'a', content: '# Note A', revision: 'rA1' }]]);
+  let editorDestroyed = false;
+  const baseEditor = makeFakeEditor();
+  const guardedEditor = {
+    ...baseEditor,
+    setBody: (next) => baseEditor.setBody(next),
+    getDocJson: () => {
+      if (editorDestroyed) throw new Error('editor destroyed');
+      return baseEditor.getDocJson();
+    },
+    serializeBody: () => {
+      if (editorDestroyed) throw new Error('editor destroyed');
+      return baseEditor.serializeBody();
+    },
+  };
+
+  let callIndex = 0;
+  const h = makeHarness({
+    vault,
+    personal,
+    editor: guardedEditor,
+    savePersonal: async (id, content, expectedRevision) => {
+      callIndex += 1;
+      if (callIndex === 1) await firstAck.promise;
+      const cur = personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  h.editor.setBody('# A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const save1 = h.session.flushSave();
+
+  h.editor.setBody('# AB');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  h.session.dispose('tab-1', undefined);
+  editorDestroyed = true;
+
+  firstAck.resolve();
+  await save1;
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.deepEqual(
+    h.savedCalls.map((c) => ({ content: c.content, expectedRevision: c.expectedRevision })),
+    [
+      { content: '# A', expectedRevision: 'rA1' },
+      { content: '# AB', expectedRevision: 'rA1+1' },
+    ],
+  );
+  assert.equal(personal.get('a')?.content, '# AB');
+  assert.equal(personal.get('a')?.revision, 'rA1+1+1');
+  assert.equal(vault.get('personal:a'), undefined);
+
+  const reopened = makeHarness({ vault, personal });
+  await reopened.session.openPersonal('a');
+  assert.equal(reopened.editor.body, '# AB');
+  assert.equal(reopened.session.current?.save.kind, 'clean');
+  reopened.session.dispose();
+});
+
+test('resolveConflict(false) ignores stale r1 conflict reply for r2 and commits on r2, while unseen r3 still conflicts', async () => {
+  // 1. Watch arrives with r2 while r1 save is in flight; user chooses Keep Mine; stale r2 conflict
+  // from the r1 save must not undo the choice and the follow-up save must commit on r2.
+  const save1Gate = deferred();
+  let calls = 0;
+  const h = makeHarness({
+    savePersonal: async (id, content, expectedRevision) => {
+      calls += 1;
+      if (calls === 1) await save1Gate.promise;
+      const cur = h.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      h.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  h.editor.setBody('# Mine');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const inflight = h.session.flushSave();
+
+  h.personal.set('a', { id: 'a', content: '# Theirs r2', revision: 'rA2' });
+  h.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.session.current?.save.kind, 'conflict');
+
+  h.session.resolveConflict(false);
+  save1Gate.resolve();
+  await inflight;
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.deepEqual(
+    h.savedCalls.map((c) => ({ content: c.content, expectedRevision: c.expectedRevision })),
+    [
+      { content: '# Mine', expectedRevision: 'rA1' },
+      { content: '# Mine', expectedRevision: 'rA2' },
+    ],
+  );
+  assert.equal(h.session.current?.save.kind, 'clean');
+  assert.equal(h.personal.get('a')?.content, '# Mine');
+  assert.equal(h.personal.get('a')?.revision, 'rA2+1');
+  h.session.dispose();
+
+  // 2. If Host advanced further to r3 before the r1 save returned, r3 was never seen by the user
+  // and must still enter conflict without overwriting r3.
+  const save1GateR3 = deferred();
+  let callsR3 = 0;
+  const hR3 = makeHarness({
+    savePersonal: async (id, content, expectedRevision) => {
+      callsR3 += 1;
+      if (callsR3 === 1) await save1GateR3.promise;
+      const cur = hR3.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      hR3.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await hR3.session.openPersonal('a');
+  hR3.editor.setBody('# Mine');
+  hR3.session.markEditorUpdated(hR3.editor.getDocJson());
+  const inflightR3 = hR3.session.flushSave();
+
+  hR3.personal.set('a', { id: 'a', content: '# Theirs r2', revision: 'rA2' });
+  hR3.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+  hR3.session.resolveConflict(false);
+
+  hR3.personal.set('a', { id: 'a', content: '# Theirs r3', revision: 'rA3' });
+  save1GateR3.resolve();
+  await inflightR3;
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(hR3.savedCalls.length, 1);
+  assert.equal(hR3.session.current?.save.kind, 'conflict');
+  assert.equal(hR3.session.current?.save.externalVersion, 'rA3');
+  assert.equal(hR3.personal.get('a')?.content, '# Theirs r3');
+  hR3.session.dispose();
+});

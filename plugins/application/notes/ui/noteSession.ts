@@ -232,6 +232,11 @@ export type SaveState =
       readonly diff: DiffSummary;
     };
 
+type InflightSaveOutcome =
+  | { readonly kind: 'clean'; readonly version: string }
+  | { readonly kind: 'retry'; readonly version: string }
+  | { readonly kind: 'failed' };
+
 export interface LoadedDoc {
   readonly token: symbol;
   target: DocTarget;
@@ -246,7 +251,9 @@ export interface LoadedDoc {
   inflightSave: {
     readonly editVersion: number;
     readonly markdown: string;
-    readonly promise: Promise<'clean' | 'retry' | 'failed'>;
+    readonly expectedVersion: string;
+    readonly docKey: string;
+    readonly promise: Promise<InflightSaveOutcome>;
   } | null;
   pendingExternalLoad: symbol | null;
   stopWatch: () => void;
@@ -487,7 +494,7 @@ export function createNotesDocSession(options: {
       if (saveState.kind === 'clean') return true;
       if (saveState.kind === 'conflict') return false;
       if (opening !== null) return false;
-      if (prev === 'failed') return false;
+      if (prev.kind === 'failed') return false;
       clearSaveTimer();
     }
 
@@ -495,14 +502,21 @@ export function createNotesDocSession(options: {
     const savingDocJson = editor.getDocJson();
     const text = serializeCurrentMarkdown(doc);
     const expectedVersion = doc.version;
+    const savingDocKey = doc.docKey;
     const vault = backend.vault();
-    let resolveInflight!: (outcome: 'clean' | 'retry' | 'failed') => void;
-    const inflightPromise = new Promise<'clean' | 'retry' | 'failed'>((resolve) => {
+    let resolveInflight!: (outcome: InflightSaveOutcome) => void;
+    const inflightPromise = new Promise<InflightSaveOutcome>((resolve) => {
       resolveInflight = resolve;
     });
-    const inflight = { editVersion: savingVersion, markdown: text, promise: inflightPromise };
+    const inflight = {
+      editVersion: savingVersion,
+      markdown: text,
+      expectedVersion,
+      docKey: savingDocKey,
+      promise: inflightPromise,
+    };
     doc.inflightSave = inflight;
-    let outcome: 'clean' | 'retry' | 'failed' = 'failed';
+    let outcome: InflightSaveOutcome = { kind: 'failed' };
 
     const recordFailedDraft = (hasConflict: boolean, errorMsg: string | null) => {
       vault.save(doc.docKey, {
@@ -514,7 +528,6 @@ export function createNotesDocSession(options: {
       });
     };
 
-    const savingDocKey = doc.docKey;
     try {
       const result =
         doc.target.kind === 'personal'
@@ -525,12 +538,12 @@ export function createNotesDocSession(options: {
 
       if (result.kind === 'saved') {
         vault.clear(doc.docKey, savingVersion);
-        if (!alive || current !== doc) {
-          outcome = 'clean';
-          return true;
-        }
         doc.version = result.version;
         doc.diskText = result.diskText;
+        if (!alive || current !== doc) {
+          outcome = { kind: 'clean', version: result.version };
+          return true;
+        }
         doc.lastSavedDocJson = savingDocJson;
         doc.error = null;
         const currentSave: SaveState = current.save;
@@ -545,7 +558,7 @@ export function createNotesDocSession(options: {
         ) {
           doc.save = { kind: 'clean' };
           emit();
-          outcome = 'clean';
+          outcome = { kind: 'clean', version: result.version };
           return true;
         }
         if (currentSave.kind === 'clean') {
@@ -555,11 +568,18 @@ export function createNotesDocSession(options: {
           scheduleSave();
         }
         emit();
-        outcome = 'retry';
+        outcome = { kind: 'retry', version: result.version };
         return false;
       }
 
       if (result.kind === 'conflict') {
+        if (result.externalVersion === doc.version && doc.version !== expectedVersion) {
+          if (alive && current === doc && doc.save.kind === 'dirty') {
+            scheduleSave();
+          }
+          outcome = { kind: 'retry', version: doc.version };
+          return false;
+        }
         recordFailedDraft(true, null);
         if (alive && current === doc) {
           applyExternalUpdate(doc, result.externalText, result.externalVersion);
@@ -571,7 +591,7 @@ export function createNotesDocSession(options: {
         if (alive && current === doc && doc.save.kind === 'dirty') {
           scheduleSave();
         }
-        outcome = 'retry';
+        outcome = { kind: 'retry', version: doc.version };
         return false;
       }
       const msg = t('Note no longer exists on Host.');
@@ -1147,21 +1167,93 @@ export function createNotesDocSession(options: {
         vault.setTab(tabKey, { params, target: rememberedTarget });
       }
     }
+    let finalSnapshot: {
+      readonly target: DocTarget;
+      readonly docKey: string;
+      readonly editVersion: number;
+      readonly markdown: string;
+      readonly baseVersion: string;
+    } | null = null;
     if (doc && opening === null && doc.save.kind !== 'clean') {
+      const markdown = serializeCurrentMarkdown(doc);
       vault.save(doc.docKey, {
         editVersion: doc.save.editVersion,
-        markdown: serializeCurrentMarkdown(doc),
+        markdown,
         baseVersion: doc.version,
         hasConflict: doc.save.kind === 'conflict',
         error: doc.error,
       });
+      if (doc.save.kind === 'dirty') {
+        finalSnapshot = {
+          target: doc.target,
+          docKey: doc.docKey,
+          editVersion: doc.save.editVersion,
+          markdown,
+          baseVersion: doc.version,
+        };
+      }
     }
     unregisterLiveDraft();
-    const flushing = flushSave();
+    const inflight = doc?.inflightSave ?? null;
+    const flushing = finalSnapshot && !inflight ? flushSave() : null;
     alive = false;
     void flushing;
     clearSaveTimer();
     doc?.stopWatch();
+
+    if (finalSnapshot && inflight) {
+      const snap = finalSnapshot;
+      const needsFollowUp =
+        snap.markdown !== inflight.markdown ||
+        snap.baseVersion !== inflight.expectedVersion ||
+        snap.docKey !== inflight.docKey;
+      void inflight.promise.then(async (prev) => {
+        if (prev.kind === 'failed') return;
+        if (!needsFollowUp) {
+          vault.clear(snap.docKey, snap.editVersion);
+          return;
+        }
+        try {
+          const result =
+            snap.target.kind === 'personal'
+              ? await backend.savePersonal(snap.target.id, snap.markdown, prev.version)
+              : await backend.saveWorkspace(snap.target.target, snap.markdown, prev.version);
+          if (result.kind === 'saved') {
+            vault.clear(snap.docKey, snap.editVersion);
+          } else if (result.kind === 'conflict') {
+            vault.save(snap.docKey, {
+              editVersion: snap.editVersion,
+              markdown: snap.markdown,
+              baseVersion: prev.version,
+              hasConflict: true,
+              error: null,
+            });
+          } else {
+            vault.save(snap.docKey, {
+              editVersion: snap.editVersion,
+              markdown: snap.markdown,
+              baseVersion: prev.version,
+              hasConflict: false,
+              error: t('Note no longer exists on Host.'),
+            });
+          }
+        } catch (reason) {
+          const msg =
+            reason instanceof Error
+              ? reason.message
+              : snap.target.kind === 'personal'
+                ? t('Unable to save note.')
+                : t('Unable to save Markdown file.');
+          vault.save(snap.docKey, {
+            editVersion: snap.editVersion,
+            markdown: snap.markdown,
+            baseVersion: prev.version,
+            hasConflict: false,
+            error: msg,
+          });
+        }
+      });
+    }
   };
 
   return {
