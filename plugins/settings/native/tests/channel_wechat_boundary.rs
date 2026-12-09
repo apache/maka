@@ -382,7 +382,7 @@ async fn spawn_ilink_stub(stop: CancellationToken) -> (String, Arc<StubState>) {
                                         "msgs": [
                                             {
                                                 "message_type": 1,
-                                                "message_id": "msg-2",
+                                                "message_id": 7441535359615655688_u64,
                                                 "from_user_id": "wx-sender-1",
                                                 "context_token": "ctx-2",
                                                 "item_list": [{ "type": 1, "text_item": { "text": "approved inbound" } }]
@@ -841,7 +841,7 @@ async fn channel_wechat_real_host_js_qr_inbound_pairing_and_outbox_boundary() {
             "cursor must advance to cur-1 after skipping malformed poison-pill entry"
         );
 
-        // 5. Approve sender pairing (keeps generation = 1) and release approved message msg-2.
+        // 5. Approve sender pairing (keeps generation = 1) and release approved 64-bit integer message.
         assert_eq!(
             call_mutation(
                 &client,

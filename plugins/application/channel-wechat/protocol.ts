@@ -160,10 +160,36 @@ function tryParseMessageId(raw: unknown): string | null {
   if (typeof raw === 'string') {
     return isValidChannelIdentifier(raw) ? raw : null;
   }
-  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw)) {
     return String(raw);
   }
   return null;
+}
+
+const INTEGER_LITERAL_RE = /^-?(?:0|[1-9]\d*)$/;
+
+/**
+ * Parse iLink JSON while preserving exact 64-bit integer `message_id` tokens
+ * via ES2025 `JSON.parse` reviver `context.source`. Real WeChat iLink
+ * `getupdates` returns 64-bit integer message IDs (> Number.MAX_SAFE_INTEGER)
+ * that lose low-bit precision and fail `Number.isSafeInteger` as JS numbers.
+ */
+export function parseIlinkJson(raw: string): unknown {
+  if (!raw.includes('message_id') && !raw.includes('\\u')) {
+    return JSON.parse(raw);
+  }
+  return JSON.parse(raw, (key: string, value: unknown, context?: { source?: string }) => {
+    if (
+      key === 'message_id' &&
+      typeof value === 'number' &&
+      typeof context?.source === 'string' &&
+      context.source !== '-0' &&
+      INTEGER_LITERAL_RE.test(context.source)
+    ) {
+      return context.source;
+    }
+    return value;
+  });
 }
 
 const RFC1035_DNS_RE =

@@ -584,3 +584,66 @@ test('worker fences stale generation, acks only terminal feedback stages, and cl
     assert.equal(coord.activeWorkerCount(), 0);
   }
 });
+
+test('inboundLoop delivers messages with 64-bit integer message_id values without precision loss', async () => {
+  const h = createHarness();
+  const accId = '66666666-6666-4666-8666-666666666666';
+  h.accounts.set(accId, makeAccount(accId, 1, 'stopped'));
+  h.secrets.set(
+    accId,
+    protocolMod.serializeVaultCredential({
+      token: 'tok-64bit',
+      botId: 'bot-6',
+      userId: 'u-6',
+      baseUrl: 'https://ilinkai.weixin.qq.com',
+    }),
+  );
+
+  let sentBatch = false;
+  const http = {
+    async fetch(req) {
+      if (req.url.includes('getupdates')) {
+        if (!sentBatch) {
+          sentBatch = true;
+          return {
+            status: 200,
+            ok: true,
+            headers: {},
+            body:
+              '{"ret":0,"get_updates_buf":"cur-64bit","msgs":[' +
+              '{"message_type":1,"message_id":7441535359615655688,"from_user_id":"wx_alice@im.wechat","context_token":"ctx-a","item_list":[{"type":1,"text_item":{"text":"first"}}]},' +
+              '{"message_type":1,"message_id":7441535359615655689,"from_user_id":"wx_alice@im.wechat","context_token":"ctx-b","item_list":[{"type":1,"text_item":{"text":"second"}}]}' +
+              ']}',
+          };
+        }
+        await new Promise((r) => setTimeout(r, 40));
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: '{"ret":0,"get_updates_buf":"cur-64bit","msgs":[]}',
+        };
+      }
+      return { status: 200, ok: true, headers: {}, body: '{"ret":0}' };
+    },
+  };
+
+  const coord = new workerMod.WechatRuntimeCoordinator(h.runtime, http, {
+    reconcileIntervalMs: 5_000,
+    outboxIdlePollMs: 5_000,
+  });
+
+  try {
+    await coord.reconcileNow();
+    await waitFor(() => h.inbounds.length === 2);
+    assert.deepEqual(
+      h.inbounds.map((m) => ({ id: m.externalMessageId, text: m.text })),
+      [
+        { id: '7441535359615655688', text: 'first' },
+        { id: '7441535359615655689', text: 'second' },
+      ],
+    );
+  } finally {
+    await coord.cleanup();
+  }
+});
