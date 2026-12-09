@@ -114,6 +114,7 @@ import {
 type Snapshot = {
   roles?: RoleSettingsSnapshot;
   route: SettingsRoute | null;
+  channels?: { selectedKey: string | null };
   connections: ModelSettingsSnapshot;
   general: GeneralSettingsSnapshot;
   network: NetworkSettingsSnapshot;
@@ -148,6 +149,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           ? pluginsRoute
           : restored.route
       : defaultRoute,
+  );
+  const selectedChannelKey = signal<string | null>(
+    typeof restored?.channels?.selectedKey === 'string' ? restored.channels.selectedKey : null,
   );
   const restoredConnections: ModelSettingsSnapshot | undefined =
     isOwnExternalAgents(restored?.route) && restored?.connections
@@ -871,6 +875,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           <ChannelsSettings
             runtime={runtime}
             input={props.input as SettingsPageInput<JSX.Element> | undefined}
+            selectedKey={selectedChannelKey}
             busy={operations.navigationBusy}
             openPlugins={() => {
               if (operations.navigationBusy()) return;
@@ -1027,6 +1032,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       return {
         route: route(),
         roles: roles.snapshot(),
+        channels: { selectedKey: selectedChannelKey() },
         connections: connections.snapshot(),
         general: general.snapshot(),
         network: network.snapshotState(),

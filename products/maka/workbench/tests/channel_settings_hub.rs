@@ -175,6 +175,9 @@ fn single_channel_hides_tablist_and_hot_disabling_active_channel_falls_back() {
 
     // Start with 2 channels, switch to Beta, then hot-disable Beta while active.
     app.press("role:button[Settings section Channels]").unwrap();
+    app.wait_for("text:Alpha panel active").unwrap();
+    assert!(!app.shows("α-icon"));
+
     app.press("role:tab[Channel Beta Channel]").unwrap();
     app.wait_for("text:Beta panel active").unwrap();
 
@@ -189,6 +192,7 @@ fn single_channel_hides_tablist_and_hot_disabling_active_channel_falls_back() {
         .is_err()
     );
     assert!(app.shows("Alpha Channel"));
+    assert!(app.shows("α-icon"));
 }
 
 #[test]
@@ -216,4 +220,115 @@ fn channels_empty_state_navigates_to_plugins() {
 
     app.press("role:button[Open Plugins]").unwrap();
     app.wait_for("text:Plugins catalog body").unwrap();
+}
+
+#[test]
+fn legacy_channel_route_prefers_builtin_channels_hub_over_third_party_id_collision() {
+    let mut app = channels_hub_app();
+    app.wait_for("text:General body").unwrap();
+
+    app.press("role:button[Enable third-party channels collision]")
+        .unwrap();
+    app.press("role:button[Restore legacy beta route]").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+    assert!(!app.shows("Third-party channels body"));
+}
+
+#[test]
+fn active_subchannel_persists_across_sidebar_switch_and_hot_reload() {
+    let mut app = channels_hub_app();
+    app.wait_for("text:General body").unwrap();
+
+    app.press("role:button[Settings section Channels]").unwrap();
+    app.wait_for("text:Alpha panel active").unwrap();
+    app.press("role:tab[Channel Beta Channel]").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+
+    // Switching to another sidebar section and returning must preserve the active sub-channel.
+    app.press("role:button[Settings section Plugins]").unwrap();
+    app.wait_for("text:Plugins catalog body").unwrap();
+    app.press("role:button[Settings section Channels]").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+
+    // Simulating a hot reload (snapshot restore + runtime.ready() false -> true) preserves Beta.
+    app.press("role:button[Simulate hot reload]").unwrap();
+    app.wait_for("role:button[Complete reload]").unwrap();
+    app.wait_for("text:reveal:alpha=0;suppressed=0;late=0;gen=1")
+        .unwrap();
+    app.press("role:button[Complete reload]").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+}
+
+#[test]
+fn deferred_and_same_channel_reveal_target_remap_suppress_and_clear_pending() {
+    let mut app = channels_hub_app();
+    app.wait_for("text:General body").unwrap();
+
+    // Cross-page jump to a channel without attach() (Beta) -> reveals once, then same-channel jump
+    // -> reveals again without leaving a lingering pendingInnerReveal for later attach().
+    app.type_text("text:Search settings…", "Beta pairings")
+        .unwrap();
+    app.wait_for("text:Beta Channel › Beta pairings").unwrap();
+    app.press("text:Beta Channel › Beta pairings").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+    app.wait_for("text:state:unmounts=1;revealed=1").unwrap();
+
+    app.type_text("text:Search settings…", "Beta pairings")
+        .unwrap();
+    app.wait_for("text:Beta Channel › Beta pairings").unwrap();
+    app.press("text:Beta Channel › Beta pairings").unwrap();
+    app.wait_for("text:state:unmounts=1;revealed=2").unwrap();
+
+    app.press("role:button[Attach beta late]").unwrap();
+    app.wait_for("text:reveal:alpha=0;suppressed=0;late=0;gen=0")
+        .unwrap();
+
+    // Cross-channel jump (Beta -> Alpha) through remapping revealTarget('alpha-alias' -> 'alpha-accounts').
+    app.type_text("text:Search settings…", "Alpha alias")
+        .unwrap();
+    app.wait_for("text:Alpha Channel › Alpha alias").unwrap();
+    app.press("text:Alpha Channel › Alpha alias").unwrap();
+    app.wait_for("text:Alpha panel active").unwrap();
+    app.wait_for("text:reveal:alpha=1;suppressed=0;late=0;gen=0")
+        .unwrap();
+
+    // Cross-channel jump (Beta -> Alpha) through suppressing revealTarget('alpha-suppressed' -> null).
+    app.press("role:tab[Channel Beta Channel]").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+    app.type_text("text:Search settings…", "Alpha suppressed")
+        .unwrap();
+    app.wait_for("text:Alpha Channel › Alpha suppressed")
+        .unwrap();
+    app.press("text:Alpha Channel › Alpha suppressed").unwrap();
+    app.wait_for("text:Alpha panel active").unwrap();
+    assert!(
+        app.wait_for_within(
+            "text:reveal:alpha=1;suppressed=1;late=0;gen=0",
+            std::time::Duration::from_millis(120),
+        )
+        .is_err()
+    );
+    assert!(app.shows("reveal:alpha=1;suppressed=0;late=0;gen=0"));
+
+    // Same-channel parity on Alpha: alias remaps to alpha-accounts, suppressed stays suppressed.
+    app.type_text("text:Search settings…", "Alpha alias")
+        .unwrap();
+    app.wait_for("text:Alpha Channel › Alpha alias").unwrap();
+    app.press("text:Alpha Channel › Alpha alias").unwrap();
+    app.wait_for("text:reveal:alpha=2;suppressed=0;late=0;gen=0")
+        .unwrap();
+
+    app.type_text("text:Search settings…", "Alpha suppressed")
+        .unwrap();
+    app.wait_for("text:Alpha Channel › Alpha suppressed")
+        .unwrap();
+    app.press("text:Alpha Channel › Alpha suppressed").unwrap();
+    assert!(
+        app.wait_for_within(
+            "text:reveal:alpha=2;suppressed=1;late=0;gen=0",
+            std::time::Duration::from_millis(120),
+        )
+        .is_err()
+    );
+    assert!(app.shows("reveal:alpha=2;suppressed=0;late=0;gen=0"));
 }

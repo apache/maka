@@ -60,7 +60,11 @@ import { inlineTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, topChromeBar, windowDrag
 import { InlineCallout } from './Feedback';
 import { hasOpenModalSurface } from './ModalDialog';
 import { toast } from './toastStore';
-import { SettingsAnchorProvider, type AnchorRequest } from './SettingsAnchor';
+import {
+  SettingsAnchorHighlightProvider,
+  SettingsAnchorProvider,
+  type AnchorRequest,
+} from './SettingsAnchor';
 import {
   CHANNELS_SETTINGS_ID,
   encodeChannelSearchTarget,
@@ -174,8 +178,13 @@ export function ModelSettings(props: {
           .settings()
           .find((item) => isChannelSettingsContribution(item) && matches(item, requested))
       : undefined;
+    const channelsRoute: SettingsRoute = {
+      instance: props.context.instance,
+      id: CHANNELS_SETTINGS_ID,
+    };
     const channelsPage = channelMatch
-      ? pages().find((item) => item.id === CHANNELS_SETTINGS_ID)
+      ? (pages().find((item) => matches(item, channelsRoute)) ??
+        pages().find((item) => item.id === CHANNELS_SETTINGS_ID))
       : undefined;
     if (channelMatch && channelsPage) {
       pending.set({
@@ -222,6 +231,7 @@ export function ModelSettings(props: {
   const cursor = signal(0);
   const anchor = signal<AnchorRequest | null>(null);
   const highlight = (id: string) => anchor.set({ id, finish: () => anchor.set(null) });
+  const setAnchorHighlight = (id: string | null) => (id ? highlight(id) : anchor.set(null));
   const resultNodes = new Map<string, ViewRef>();
   const catalog = computed(() =>
     pages().flatMap((item) => {
@@ -801,9 +811,11 @@ export function ModelSettings(props: {
             {(item) => (
               <SettingsWideProvider value={wide.set}>
                 <SettingsAnchorProvider value={() => anchor()}>
-                  <SettingsDraftFocusProvider value={{}}>
-                    {runtime.render(item(), { sessionId: null, input: input(item()) })}
-                  </SettingsDraftFocusProvider>
+                  <SettingsAnchorHighlightProvider value={setAnchorHighlight}>
+                    <SettingsDraftFocusProvider value={{}}>
+                      {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                    </SettingsDraftFocusProvider>
+                  </SettingsAnchorHighlightProvider>
                 </SettingsAnchorProvider>
               </SettingsWideProvider>
             )}

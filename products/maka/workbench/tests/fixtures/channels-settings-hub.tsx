@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { batch, cleanup, mount, signal, Text, View, type JSX } from 'nsh';
+import { batch, cleanup, effect, mount, signal, Text, View, type JSX } from 'nsh';
 import type {
   SettingsSearchItem,
   UiContext,
@@ -128,21 +128,51 @@ const betaChannel = makePage({
   section: 'channels',
   icon: 'link',
 });
+const thirdPartyChannelsPage = makePage({
+  key: 'third-party:channels',
+  instance: ['third-party-ui'],
+  id: 'channels',
+  packageId: 'example.third-party',
+  title: 'Third-party channels',
+});
+
+type FixtureSnapshot = {
+  route: SettingsRoute | null;
+  channels: { selectedKey: string | null };
+};
 
 function ChannelFixture() {
   const enabledChannels = signal<UiContributionRef[]>([alphaChannel, betaChannel]);
+  const includeThirdPartyChannels = signal(false);
+  const runtimeReady = signal(true);
+  const reloadGeneration = signal(0);
   const route = signal<SettingsRoute | null>({ instance: settingsInstance, id: 'general' });
+  const selectedChannelKey = signal<string | null>(null);
   const alphaNote = signal('');
   const alphaNested = signal(false);
   const alphaPendingLeave = signal<{ run(): void } | null>(null);
   const alphaUnmounts = signal(0);
+  const alphaAccountsRevealed = signal(0);
+  const alphaSuppressedRevealed = signal(0);
   const betaAnchorRevealed = signal(0);
+  const betaAttachLate = signal(false);
+  const betaLateRevealCalls = signal(0);
 
-  const settings = () => [generalPage, channelsPage, pluginsPage, ...enabledChannels()];
+  const settings = () => [
+    generalPage,
+    ...(includeThirdPartyChannels() ? [thirdPartyChannelsPage] : []),
+    channelsPage,
+    pluginsPage,
+    ...(runtimeReady() ? enabledChannels() : []),
+  ];
   const searchMap = new Map<string, readonly SettingsSearchItem[]>([
     [
       alphaChannel.key,
-      [{ id: 'alpha-accounts', title: 'Alpha accounts', keywords: ['alpha', 'accounts'] }],
+      [
+        { id: 'alpha-accounts', title: 'Alpha accounts', keywords: ['alpha', 'accounts'] },
+        { id: 'alpha-alias', title: 'Alpha alias', keywords: ['alpha', 'alias'] },
+        { id: 'alpha-suppressed', title: 'Alpha suppressed', keywords: ['alpha', 'suppressed'] },
+      ],
     ],
     [
       betaChannel.key,
@@ -159,7 +189,7 @@ function ChannelFixture() {
   } as unknown as SettingsOperations;
 
   const runtime = {
-    ready: () => true,
+    ready: () => runtimeReady(),
     contributions: settings,
     settings,
     settingsSearch(page: UiContributionRef) {
@@ -192,6 +222,24 @@ function ChannelFixture() {
                   </View>
                 }
               />
+              <SettingsRow
+                label="Collision test"
+                trailing={
+                  <SettingsButton
+                    label="Enable third-party channels collision"
+                    onPress={() => includeThirdPartyChannels.set(true)}
+                  />
+                }
+              />
+            </SettingsSection>
+          </SettingsBody>
+        );
+      }
+      if (contribution.key === thirdPartyChannelsPage.key) {
+        return (
+          <SettingsBody>
+            <SettingsSection>
+              <SettingsRow label="Third-party channels body" />
             </SettingsSection>
           </SettingsBody>
         );
@@ -210,6 +258,7 @@ function ChannelFixture() {
           <ChannelsSettings
             runtime={runtime}
             input={props.input as SettingsPageInput<JSX.Element> | undefined}
+            selectedKey={selectedChannelKey}
             openPlugins={() => route.set({ instance: settingsInstance, id: 'plugins' })}
           />
         );
@@ -224,6 +273,7 @@ function ChannelFixture() {
           cleanup(
             input.settings.attach({
               title: () => (alphaNested() ? 'Alpha detail' : 'Alpha Channel'),
+              titleIcon: () => <Text>α-icon</Text>,
               nested: () => alphaNested(),
               navigation: () => (alphaNested() ? 'alpha/detail' : 'alpha'),
               back: () => {
@@ -234,6 +284,11 @@ function ChannelFixture() {
                 return true;
               },
               returnToRoot: () => alphaNested.set(false),
+              revealTarget(id) {
+                if (id === 'alpha-alias') return 'alpha-accounts';
+                if (id === 'alpha-suppressed') return null;
+                return id;
+              },
               leave(next) {
                 if (alphaNote().length > 0) {
                   alphaPendingLeave.set({ run: next });
@@ -266,6 +321,18 @@ function ChannelFixture() {
                       value={alphaNote()}
                       change={(value) => alphaNote.set(value)}
                     />
+                    <SettingsAnchor
+                      id="alpha-accounts"
+                      onReveal={() => alphaAccountsRevealed.set(alphaAccountsRevealed() + 1)}
+                    >
+                      <SettingsRow label="Alpha accounts section" />
+                    </SettingsAnchor>
+                    <SettingsAnchor
+                      id="alpha-suppressed"
+                      onReveal={() => alphaSuppressedRevealed.set(alphaSuppressedRevealed() + 1)}
+                    >
+                      <SettingsRow label="Alpha suppressed section" />
+                    </SettingsAnchor>
                   </SettingsSection>
                 }
               >
@@ -300,6 +367,22 @@ function ChannelFixture() {
         );
       }
       if (contribution.key === betaChannel.key) {
+        const input = props.input as SettingsPageInput<JSX.Element> | undefined;
+        effect(() => {
+          if (!betaAttachLate() || !input?.settings) return;
+          cleanup(
+            input.settings.attach({
+              title: () => 'Beta Channel',
+              nested: () => false,
+              navigation: () => 'beta',
+              back: () => true,
+              revealTarget(id) {
+                betaLateRevealCalls.set(betaLateRevealCalls() + 1);
+                return id;
+              },
+            }),
+          );
+        });
         return (
           <SettingsBody>
             <SettingsSection>
@@ -310,6 +393,32 @@ function ChannelFixture() {
                     label="Disable beta channel"
                     onPress={() => enabledChannels.set([alphaChannel])}
                   />
+                }
+              />
+              <SettingsRow
+                label="Beta test controls"
+                trailing={
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                    <SettingsButton
+                      label="Attach beta late"
+                      onPress={() => betaAttachLate.set(true)}
+                    />
+                    <SettingsButton
+                      label="Simulate hot reload"
+                      onPress={() => {
+                        const snapshot: FixtureSnapshot = {
+                          route: route(),
+                          channels: { selectedKey: selectedChannelKey() },
+                        };
+                        batch(() => {
+                          runtimeReady.set(false);
+                          route.set(snapshot.route);
+                          selectedChannelKey.set(snapshot.channels.selectedKey);
+                          reloadGeneration.set(reloadGeneration() + 1);
+                        });
+                      }}
+                    />
+                  </View>
                 }
               />
               <SettingsAnchor
@@ -338,14 +447,22 @@ function ChannelFixture() {
 
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <ModelSettings
-        context={context}
-        input={viewInput}
-        route={route}
-        defaultRoute={{ instance: settingsInstance, id: 'general' }}
-        operations={operations}
-      />
+      <Each of={[reloadGeneration()]} key={(gen) => gen}>
+        {() => (
+          <ModelSettings
+            context={context}
+            input={viewInput}
+            route={route}
+            defaultRoute={{ instance: settingsInstance, id: 'general' }}
+            operations={operations}
+          />
+        )}
+      </Each>
+      <If when={!runtimeReady()}>
+        <SettingsButton label="Complete reload" onPress={() => runtimeReady.set(true)} />
+      </If>
       <Text>{`state:unmounts=${alphaUnmounts()};revealed=${betaAnchorRevealed()}`}</Text>
+      <Text>{`reveal:alpha=${alphaAccountsRevealed()};suppressed=${alphaSuppressedRevealed()};late=${betaLateRevealCalls()};gen=${reloadGeneration()}`}</Text>
     </View>
   );
 }

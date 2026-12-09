@@ -28,6 +28,7 @@ import {
   untracked,
   View,
   type JSX,
+  type Signal,
   type ViewRef,
 } from 'nsh';
 import type {
@@ -51,6 +52,7 @@ import { SettingsSkeleton } from './Loading';
 import { tr } from './locale';
 import { hasOpenModalSurface } from './ModalDialog';
 import { contributionTitle } from './plugins/context';
+import { useSettingsAnchorHighlight } from './SettingsAnchor';
 import {
   SettingsBody,
   SettingsButton,
@@ -88,14 +90,17 @@ export function channelsSettingsSearch(
 export function ChannelsSettings(props: {
   runtime: UiRuntime<JSX.Element>;
   input: SettingsPageInput<JSX.Element> | undefined;
+  selectedKey?: Signal<string | null> | undefined;
   openPlugins?: (() => void) | undefined;
   busy?: (() => boolean) | undefined;
 }): JSX.Element {
   const terminal = platform.idiom === 'terminal';
+  const highlightAnchor = useSettingsAnchorHighlight();
   const channels = computed(() => channelSettingsPages(props.runtime.settings()));
-  const selectedKey = signal<string | null>(null);
+  const selectedKey = props.selectedKey ?? signal<string | null>(null);
   const selected = computed(() => resolveSelectedChannel(channels(), selectedKey()));
   const innerNav = signal<InnerRegistration | null>(null);
+  const mountedChannelKey = signal<string | null>(null);
   const pendingInnerReveal = signal<{ key: string; anchorId: string } | null>(null);
   const tabBarFocused = signal(false);
   const tabNodes = new Map<string, ViewRef>();
@@ -104,8 +109,8 @@ export function ChannelsSettings(props: {
     alive = false;
   });
 
-  // Drop stale selection/pending reveal if a channel plugin is disabled or reloaded away.
   effect(() => {
+    if (!props.runtime.ready()) return;
     const list = channels();
     untracked(() => {
       const current = selectedKey();
@@ -129,6 +134,7 @@ export function ChannelsSettings(props: {
     const pending = pendingInnerReveal();
     if (!pending) return;
     const activeSelected = selected();
+    const activeMounted = mountedChannelKey();
     const activeInner = inner();
     untracked(() => {
       if (!activeSelected || activeSelected.key !== pending.key) {
@@ -137,7 +143,15 @@ export function ChannelsSettings(props: {
       }
       if (activeInner !== null) {
         pendingInnerReveal.set(null);
-        activeInner.revealTarget?.(pending.anchorId);
+        const resolved = activeInner.revealTarget
+          ? activeInner.revealTarget(pending.anchorId)
+          : pending.anchorId;
+        highlightAnchor(resolved);
+        return;
+      }
+      if (activeMounted === pending.key) {
+        pendingInnerReveal.set(null);
+        highlightAnchor(pending.anchorId);
       }
     });
   });
@@ -170,6 +184,7 @@ export function ChannelsSettings(props: {
       const target = channels().find((item) => item.key === targetKey);
       if (!valid() || !target) return;
       pendingInnerReveal.set(null);
+      highlightAnchor(null);
       selectedKey.set(target.key);
       tabNodes.get(target.key)?.focus();
     });
@@ -217,7 +232,10 @@ export function ChannelsSettings(props: {
           }
           return tr('Channels');
         },
-        titleIcon: () => (inner()?.nested() ? inner()?.titleIcon?.() : undefined),
+        titleIcon: () =>
+          inner()?.nested() || (channels().length === 1 && selected())
+            ? inner()?.titleIcon?.()
+            : undefined,
         nested: () => inner()?.nested() ?? false,
         navigation: () =>
           selected() ? `${selected()!.key}/${inner()?.navigation() ?? ''}` : 'empty',
@@ -236,12 +254,19 @@ export function ChannelsSettings(props: {
             pendingInnerReveal.set(null);
             return null;
           }
-          if (alreadySelected && inner()?.revealTarget) {
+          const activeInner = alreadySelected ? inner() : null;
+          if (activeInner !== null) {
             pendingInnerReveal.set(null);
-            return inner()!.revealTarget!(decoded.anchorId);
+            return activeInner.revealTarget
+              ? activeInner.revealTarget(decoded.anchorId)
+              : decoded.anchorId;
+          }
+          if (alreadySelected && mountedChannelKey() === target.key) {
+            pendingInnerReveal.set(null);
+            return decoded.anchorId;
           }
           pendingInnerReveal.set({ key: target.key, anchorId: decoded.anchorId });
-          return decoded.anchorId;
+          return null;
         },
         recording: () => inner()?.recording?.() ?? false,
         busy: () => inner()?.busy?.() ?? false,
@@ -395,16 +420,24 @@ export function ChannelsSettings(props: {
           </If>
           <View style={{ flex: 1, minHeight: 0 }}>
             <Each of={selected() ? [selected()!] : []} key={(item) => item.key}>
-              {(item) =>
-                props.runtime.render(item(), {
+              {(item) => {
+                const key = item().key;
+                const view = props.runtime.render(item(), {
                   sessionId: null,
                   input: {
                     settings: {
-                      attach: attachInner(item().key),
+                      attach: attachInner(key),
                     },
                   } satisfies SettingsPageInput<JSX.Element>,
-                })
-              }
+                });
+                cleanup(() => {
+                  if (mountedChannelKey() === key) mountedChannelKey.set(null);
+                });
+                effect(() => {
+                  mountedChannelKey.set(key);
+                });
+                return view;
+              }}
             </Each>
           </View>
         </View>
