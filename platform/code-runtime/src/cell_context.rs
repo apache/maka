@@ -18,11 +18,11 @@
  */
 
 use crate::CellDiagnostic;
-use maka_agent_facts::tools::ToolError;
+use maka_agent_facts::{attachment::StorageRef, tool_output::ImageOutput, tools::ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 use tokio::sync::Notify;
@@ -69,6 +69,83 @@ impl NotificationGate {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AuthorizedImageKey {
+    session_id: String,
+    relative_path: String,
+    mime_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageAuthorizationError {
+    Rejected(String),
+    Unavailable(String),
+}
+
+/// Canonical Run/session verifier consulted on cache miss; must only run on
+/// dedicated interpreter or blocking threads.
+pub trait ImageAuthorizer: Send + Sync {
+    fn verify(&self, image: &ImageOutput) -> Result<(), ImageAuthorizationError>;
+}
+
+#[derive(Clone, Default)]
+pub struct AuthorizedImages {
+    cache: Arc<Mutex<BTreeSet<AuthorizedImageKey>>>,
+    verifier: Option<Arc<dyn ImageAuthorizer>>,
+}
+
+impl AuthorizedImages {
+    pub fn with_verifier(verifier: Arc<dyn ImageAuthorizer>) -> Self {
+        Self {
+            cache: Arc::default(),
+            verifier: Some(verifier),
+        }
+    }
+
+    pub fn authorize(&self, image: &ImageOutput) {
+        if let StorageRef::SessionFile {
+            session_id,
+            relative_path,
+        } = &image.reference
+        {
+            self.cache.lock().unwrap().insert(AuthorizedImageKey {
+                session_id: session_id.clone(),
+                relative_path: relative_path.clone(),
+                mime_type: image.mime_type.clone(),
+            });
+        }
+    }
+
+    pub fn contains(&self, image: &ImageOutput) -> bool {
+        let StorageRef::SessionFile {
+            session_id,
+            relative_path,
+        } = &image.reference
+        else {
+            return false;
+        };
+        self.cache.lock().unwrap().contains(&AuthorizedImageKey {
+            session_id: session_id.clone(),
+            relative_path: relative_path.clone(),
+            mime_type: image.mime_type.clone(),
+        })
+    }
+
+    pub fn verify(&self, image: &ImageOutput) -> Result<(), ImageAuthorizationError> {
+        if self.contains(image) {
+            return Ok(());
+        }
+        let Some(verifier) = &self.verifier else {
+            return Err(ImageAuthorizationError::Rejected(
+                "image() ref must be a Host image returned by a tool in this session".into(),
+            ));
+        };
+        verifier.verify(image)?;
+        self.authorize(image);
+        Ok(())
+    }
+}
+
 pub use maka_agent_facts::cells::CellOutput;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -94,6 +171,7 @@ struct Inner {
     notification_ready: Notify,
     metadata: Vec<ToolMetadata>,
     notification_gate: NotificationGate,
+    authorized_images: AuthorizedImages,
     timeout: crate::timeout::TimeoutClock,
 }
 
@@ -117,6 +195,33 @@ impl CellContext {
         metadata: Vec<ToolMetadata>,
         notification_gate: NotificationGate,
     ) -> Result<Self, CellDiagnostic> {
+        Self::with_controls(
+            store,
+            metadata,
+            notification_gate,
+            AuthorizedImages::default(),
+        )
+    }
+
+    pub fn with_authorized_images(
+        store: CellStore,
+        metadata: Vec<ToolMetadata>,
+        authorized_images: AuthorizedImages,
+    ) -> Result<Self, CellDiagnostic> {
+        Self::with_controls(
+            store,
+            metadata,
+            NotificationGate::default(),
+            authorized_images,
+        )
+    }
+
+    fn with_controls(
+        store: CellStore,
+        metadata: Vec<ToolMetadata>,
+        notification_gate: NotificationGate,
+        authorized_images: AuthorizedImages,
+    ) -> Result<Self, CellDiagnostic> {
         let draft = store.0.draft();
         Ok(Self(Arc::new(Inner {
             draft,
@@ -133,8 +238,13 @@ impl CellContext {
             notification_ready: Notify::new(),
             metadata,
             notification_gate,
+            authorized_images,
             timeout: Default::default(),
         })))
+    }
+
+    pub fn authorize_image(&self, image: &ImageOutput) {
+        self.0.authorized_images.authorize(image);
     }
 
     pub fn metadata(&self) -> &[ToolMetadata] {
@@ -237,6 +347,19 @@ impl CellContext {
     }
 
     pub fn emit(&self, output: CellOutput) -> Result<(), CellDiagnostic> {
+        if let CellOutput::Image { image } = &output
+            && let Err(error) = self.0.authorized_images.verify(image)
+        {
+            return Err(match error {
+                ImageAuthorizationError::Rejected(message) => {
+                    CellDiagnostic::new(crate::CellDiagnosticKind::ExecutionError, message)
+                }
+                ImageAuthorizationError::Unavailable(message) => {
+                    self.fail(ToolError::Persistence(message.clone()));
+                    CellDiagnostic::new(crate::CellDiagnosticKind::ExecutionError, message)
+                }
+            });
+        }
         if let CellOutput::Media { content, .. } = &output
             && !matches!(
                 content,
