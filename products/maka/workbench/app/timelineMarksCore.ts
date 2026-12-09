@@ -1,0 +1,224 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+/** The local calendar day of `at`; equal keys are the same day. Matches `roomDayKey`, which
+ * this file cannot import because node tests load it directly. */
+export function dayKey(at: number): string {
+  const d = new Date(at);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** The first entry of a Turn and the Turn's time; `at` is absent until a row of the Turn has one. */
+export type TurnHead = { key: string; turn: string; at?: number };
+
+type EntryAccess<E> = {
+  key(entry: E): string;
+  turn(entry: E): string | null;
+  time(entry: E): number | undefined;
+};
+
+/** One head per run of entries sharing a Turn. `complete` is false while a Turn has no time. */
+export function turnHeads<E>(
+  entries: readonly E[],
+  access: EntryAccess<E>,
+): { heads: TurnHead[]; complete: boolean } {
+  const heads: TurnHead[] = [];
+  let turn: string | null = null;
+  let head: TurnHead | undefined;
+  for (const entry of entries) {
+    const key = access.turn(entry);
+    if (key !== null && key !== turn) {
+      turn = key;
+      head = { key: access.key(entry), turn: key };
+      heads.push(head);
+    }
+    if (head && head.at === undefined) {
+      const at = access.time(entry);
+      if (at !== undefined) head.at = at;
+    }
+  }
+  return { heads, complete: heads.every((item) => item.at !== undefined) };
+}
+
+/**
+ * The heads that start a new day, with their time. The first timed head is marked only when the
+ * start of history is loaded, so paging in older history does not move the marks.
+ */
+export function dayMarks(
+  sections: readonly (readonly TurnHead[])[],
+  startLoaded: boolean,
+): Map<string, number> {
+  const marks = new Map<string, number>();
+  let last: string | null = null;
+  let turn: string | null = null;
+  for (const heads of sections) {
+    for (const head of heads) {
+      // A Turn split across sections keeps the head of its first part.
+      if (head.at === undefined || head.turn === turn) continue;
+      turn = head.turn;
+      const day = dayKey(head.at);
+      if (last === null ? startLoaded : day !== last) marks.set(head.key, head.at);
+      last = day;
+    }
+  }
+  return marks;
+}
+
+type UnreadAccess<E> = {
+  key(entry: E): string;
+  turn(entry: E): string | null;
+  rows(entry: E): readonly string[];
+  /** The user's own prompt or a placeholder: never where unread starts. */
+  skip(entry: E): boolean;
+};
+
+/** Where reading stopped: after a row, or before everything when nothing was ever read. */
+export type ReadBoundary = { kind: 'after'; rowId: string; turn?: string } | { kind: 'start' };
+
+/** The first entry after `boundary` that is not skipped; none when the boundary is not loaded. */
+export function unreadAfter<E>(
+  sections: readonly (readonly E[])[],
+  access: UnreadAccess<E>,
+  boundary: ReadBoundary,
+  startLoaded: boolean,
+): string | undefined {
+  let section = 0;
+  let index = -1;
+  if (boundary.kind === 'start') {
+    if (!startLoaded) return undefined;
+  } else {
+    const found =
+      lastPosition(sections, (entry) => access.rows(entry).includes(boundary.rowId)) ??
+      (boundary.turn === undefined
+        ? undefined
+        : lastPosition(sections, (entry) => access.turn(entry) === boundary.turn));
+    if (!found) return undefined;
+    [section, index] = found;
+  }
+  for (let s = section; s < sections.length; s++) {
+    for (let i = s === section ? index + 1 : 0; i < sections[s].length; i++) {
+      if (!access.skip(sections[s][i])) return access.key(sections[s][i]);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Bot Chat: the first entry of the earliest Turn with an unread reply, skipping the user's own
+ * prompt. Unread replies are the newest, so the walk runs backward and stops at a read one.
+ */
+export function unreadReplyTurn<E>(
+  sections: readonly (readonly E[])[],
+  access: UnreadAccess<E>,
+  reply: (entry: E) => 'unread' | 'read' | null,
+): string | undefined {
+  const flat = (s: number, i: number) => sections[s][i];
+  let at: [number, number] | undefined;
+  outer: for (let s = sections.length - 1; s >= 0; s--) {
+    for (let i = sections[s].length - 1; i >= 0; i--) {
+      const state = reply(flat(s, i));
+      if (state === 'read') break outer;
+      if (state === 'unread') at = [s, i];
+    }
+  }
+  if (!at) return undefined;
+  const turn = access.turn(flat(...at));
+  let [s, i] = at;
+  // Back up to the first entry of that Turn, then forward past the user's prompt.
+  for (;;) {
+    const previous: [number, number] | undefined =
+      i > 0 ? [s, i - 1] : s > 0 ? [s - 1, sections[s - 1].length - 1] : undefined;
+    if (!previous || previous[1] < 0 || access.turn(flat(...previous)) !== turn) break;
+    [s, i] = previous;
+  }
+  for (; s < sections.length; s++, i = 0) {
+    for (; i < sections[s].length; i++) {
+      const entry = flat(s, i);
+      if (access.turn(entry) !== turn) return undefined;
+      if (!access.skip(entry)) return access.key(entry);
+    }
+  }
+  return undefined;
+}
+
+function lastPosition<E>(
+  sections: readonly (readonly E[])[],
+  match: (entry: E) => boolean,
+): [number, number] | undefined {
+  for (let s = sections.length - 1; s >= 0; s--)
+    for (let i = sections[s].length - 1; i >= 0; i--) if (match(sections[s][i])) return [s, i];
+  return undefined;
+}
+
+export type RoomVisitMessage = { id: string; sequence: number; own: boolean };
+
+/**
+ * What a room does when a visit has read its previous position:
+ * - `none`: no line.
+ * - `line`: show the line where it is; do not move the view.
+ * - `place`: show the line and open at `target`.
+ * - `fetch`: the read message is not loaded; load the page around it.
+ */
+type RoomVisitPlan =
+  | { kind: 'none' }
+  | { kind: 'line'; readSeq: number }
+  | { kind: 'place'; readSeq: number; target: string }
+  | { kind: 'fetch' };
+
+export function resolveRoomVisit(input: {
+  boundary: { kind: 'message'; id: string } | { kind: 'start' } | null;
+  messages: readonly RoomVisitMessage[];
+  startLoaded: boolean;
+  /** The user was at the end with no saved reading position. */
+  mayPlace: boolean;
+}): RoomVisitPlan {
+  const { boundary, messages } = input;
+  if (boundary === null) return { kind: 'none' };
+  let readSeq: number;
+  if (boundary.kind === 'start') {
+    if (!input.startLoaded) return { kind: 'none' };
+    readSeq = -1;
+  } else {
+    const read = messages.find((message) => message.id === boundary.id);
+    if (!read) return input.mayPlace ? { kind: 'fetch' } : { kind: 'none' };
+    readSeq = read.sequence;
+  }
+  const target = messages.find((message) => message.sequence > readSeq && !message.own);
+  if (!target) return { kind: 'none' };
+  return input.mayPlace ? { kind: 'place', readSeq, target: target.id } : { kind: 'line', readSeq };
+}
+
+/**
+ * Where to open a room whose first unread row starts at `rowY`. `null` waits for layout: the
+ * viewport is unmeasured, or the content height predates the row. `end` when the row already
+ * shows at the end; the threshold matches the room's own at-end test.
+ */
+export function roomOpenTarget(input: {
+  rowY: number;
+  contentHeight: number;
+  viewportHeight: number;
+  padding: number;
+  atEndThreshold: number;
+}): { kind: 'line'; y: number } | { kind: 'end' } | null {
+  const { rowY, contentHeight, viewportHeight, padding } = input;
+  if (viewportHeight <= 0 || contentHeight <= rowY) return null;
+  const y = Math.max(0, rowY - 80);
+  const maxY = Math.max(0, contentHeight + 2 * padding - viewportHeight);
+  return y < maxY - input.atEndThreshold ? { kind: 'line', y } : { kind: 'end' };
+}

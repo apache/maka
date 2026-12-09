@@ -108,6 +108,8 @@ import {
   type RoomComposerPromptAction,
 } from './RoomComposer';
 import { RoomMessageRow } from './RoomMessageRow';
+import { dayLabel } from './TimelineDividers';
+import { resolveRoomVisit, roomOpenTarget, type RoomVisitMessage } from './timelineMarksCore';
 import {
   RoomEmptySeating,
   RoomHeaderControls,
@@ -115,6 +117,7 @@ import {
   RoomWorkingFooter,
 } from './RoomPanels';
 import {
+  roomDayKey,
   applyRoomWatchUpdate,
   createSerialQueue,
   isGroupContinuation,
@@ -124,7 +127,6 @@ import {
   roomRootLabel,
   roomAvatarColor,
   roomAvatarInitial,
-  roomDayKey,
   roomResult,
   workspaceTailName,
   type RoomWatchState,
@@ -295,6 +297,8 @@ export function createRoomWorkspace(options: {
   agentSession(): string | null;
   active(): boolean;
   visible(): boolean;
+  /** The app and its window are in front, so what the user sees counts as read. */
+  foreground(): boolean;
   activeStageContext?(sessionId: string): StageActiveContext | null;
   browser(): BrowserHeader;
   inspecting?(): string | null;
@@ -851,6 +855,7 @@ export function createRoomWorkspace(options: {
               sessionId={id()}
               host={host}
               visible={() => options.active() && options.visible()}
+              foreground={options.foreground}
               title={title}
               browser={options.browser}
               inspecting={options.inspecting}
@@ -1112,11 +1117,25 @@ function applyHumanReaction(
   });
 }
 
+type RoomBoundary = { kind: 'message'; id: string } | { kind: 'start' };
+type RoomVisit =
+  | { phase: 'away' }
+  | { phase: 'capturing' }
+  | { phase: 'placing'; readSeq: number; target: string }
+  | { phase: 'reading'; readSeq: number | null };
+
+const visitMessage = (message: AgentRoomMessage): RoomVisitMessage => ({
+  id: message.id,
+  sequence: message.sequence,
+  own: message.author.kind === 'human',
+});
+
 export function RoomTimeline(props: {
   directory?: RoomDirectory;
   sessionId: string;
   host: Host;
   visible(): boolean;
+  foreground(): boolean;
   title?(): string;
   browser?(): BrowserHeader;
   inspecting?(): string | null;
@@ -1213,6 +1232,7 @@ export function RoomTimeline(props: {
   let reconnectBackoff = 1000;
   let composer: RoomComposerHandle | null = null;
   const ROOM_CONTENT_PADDING_VERTICAL = 18;
+  const ROOM_AT_END_THRESHOLD = 48;
   let contentHeight = 0;
   let scrollY = 0;
   let prependAnchor: { height: number; y: number } | null = null;
@@ -1221,6 +1241,36 @@ export function RoomTimeline(props: {
   let initialScrollDone = false;
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let lastMarked: string | null = null;
+  let viewportHeight = 0;
+  const viewing = () => props.visible() && props.foreground();
+  const todayKey = signal(roomDayKey(Date.now()));
+
+  // The New line marks what was unread when this visit began. It is a snapshot: markRead moves
+  // the Host's read position moments later, and the line must stay put. markRead and the
+  // automatic scroll to the end wait while the visit is capturing or placing.
+  const visit = signal<RoomVisit>({ phase: 'away' });
+  let tickets = 0;
+  let boundaryReady: Promise<void> | null = null;
+  let pendingBoundary: { ticket: number; boundary: RoomBoundary | null } | null = null;
+  const holdTail = () => visit().phase === 'capturing' || visit().phase === 'placing';
+  // While the visit or a jump decides where the room opens, scroll reports describe a position
+  // nobody chose: they must not move atEnd or become a saved reading position.
+  const positionUnsettled = () => holdTail() || pendingScrollId !== null;
+  // Layout skipped the scroll to the end while the visit held it; catch up when it reads.
+  const readHere = (readSeq: number | null) => {
+    visit.set({ phase: 'reading', readSeq });
+    if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
+  };
+  const firstUnreadId = () => {
+    const current = visit();
+    if (current.phase !== 'placing' && current.phase !== 'reading') return null;
+    const sequence = current.readSeq;
+    if (sequence === null) return null;
+    return (
+      messages().find((message) => message.sequence > sequence && message.author.kind !== 'human')
+        ?.id ?? null
+    );
+  };
 
   const cancelRoomRestore = () => {
     pendingRestore = null;
@@ -1234,6 +1284,7 @@ export function RoomTimeline(props: {
   const persistRoomScrollPosition = () => {
     cancelRoomScrollSave();
     if (!ready() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
+    if (positionUnsettled()) return;
     if (atEnd() && after() === null) {
       clearSessionReadingPosition(props.sessionId);
       return;
@@ -1249,6 +1300,7 @@ export function RoomTimeline(props: {
   };
   const scheduleRoomScrollSave = () => {
     if (!ready() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
+    if (positionUnsettled()) return;
     if (atEnd() && after() === null) {
       cancelRoomScrollSave();
       clearSessionReadingPosition(props.sessionId);
@@ -1331,6 +1383,7 @@ export function RoomTimeline(props: {
         watchState.through = Math.max(watchState.through, tailSeq);
       }
       throughSignal.set(Math.max(throughSignal(), page.through));
+      todayKey.set(roomDayKey(Date.now()));
       if (after() === null && tailSeq >= watchState.through) unseenCount.set(0);
       ready.set(true);
     });
@@ -1375,6 +1428,119 @@ export function RoomTimeline(props: {
     } else if (pendingRestore?.messageId === messageId && contentHeight > 0) {
       tryApplyRestore();
     }
+    const current = visit();
+    if (current.phase === 'placing' && current.target === messageId) tryPlace();
+  };
+
+  const tryPlace = () => {
+    const current = visit();
+    if (current.phase !== 'placing' || !scroll) return;
+    if (!map().has(current.target)) {
+      readHere(current.readSeq);
+      return;
+    }
+    const rowY = rowOffsets.get(current.target);
+    if (rowY === undefined) return;
+    const target = roomOpenTarget({
+      rowY,
+      contentHeight,
+      viewportHeight,
+      padding: ROOM_CONTENT_PADDING_VERTICAL,
+      atEndThreshold: ROOM_AT_END_THRESHOLD,
+    });
+    if (!target) return;
+    if (target.kind === 'line') {
+      atEnd.set(false);
+      scrollY = target.y;
+      scroll.scrollTo({ y: target.y, animated: false });
+    } else {
+      atEnd.set(true);
+      scroll.scrollToEnd({ animated: false });
+    }
+    visit.set({ phase: 'reading', readSeq: current.readSeq });
+  };
+
+  // The user scrolling takes over from the automatic placement.
+  const stopPlacing = () => {
+    const current = visit();
+    if (current.phase === 'placing') visit.set({ phase: 'reading', readSeq: current.readSeq });
+  };
+
+  // Runs inside `runTimeline` once history is loaded; the initial load calls it after publishing.
+  const settleVisitLocked = async () => {
+    const pending = pendingBoundary;
+    if (!pending || !ready() || !alive || pending.ticket !== tickets) return;
+    pendingBoundary = null;
+    const plan = resolveRoomVisit({
+      boundary: pending.boundary,
+      messages: messages().map(visitMessage),
+      startLoaded: before() === null,
+      mayPlace: pendingRestore === null && !degradedToTail && atEnd() && after() === null,
+    });
+    if (plan.kind === 'none') readHere(null);
+    else if (plan.kind === 'line') readHere(plan.readSeq);
+    else if (plan.kind === 'place') {
+      visit.set({ phase: 'placing', readSeq: plan.readSeq, target: plan.target });
+      tryPlace();
+    } else if (pending.boundary?.kind === 'message') {
+      const boundary = pending.boundary;
+      try {
+        const page = await read({ kind: 'around_message', messageId: boundary.id });
+        if (!alive || pending.ticket !== tickets) return;
+        const found = resolveRoomVisit({
+          boundary,
+          messages: page.items.map(visitMessage),
+          startLoaded: false,
+          mayPlace: true,
+        });
+        if (found.kind === 'place') {
+          atEnd.set(false);
+          rowOffsets.clear();
+          pendingScrollId = found.target;
+          publish(page, 'replace');
+          visit.set({ phase: 'reading', readSeq: found.readSeq });
+        } else {
+          readHere(null);
+        }
+      } catch {
+        if (alive && pending.ticket === tickets) readHere(null);
+      }
+    }
+  };
+
+  const beginVisit = () => {
+    const ticket = ++tickets;
+    pendingBoundary = null;
+    visit.set({ phase: 'capturing' });
+    todayKey.set(roomDayKey(Date.now()));
+    const captured = (async () => {
+      let boundary: RoomBoundary | null = null;
+      try {
+        const { session } = await props.host.query('agent', 'observe', {
+          sessionId: props.sessionId,
+        });
+        if (session.hasUnread)
+          boundary = session.lastReadMessageId
+            ? { kind: 'message', id: session.lastReadMessageId }
+            : { kind: 'start' };
+      } catch {
+        // Without the previous position the visit shows no line.
+      }
+      if (alive && ticket === tickets) pendingBoundary = { ticket, boundary };
+    })();
+    boundaryReady = captured;
+    void captured
+      .then(() => runTimeline(settleVisitLocked))
+      .catch(() => {
+        if (alive && ticket === tickets && visit().phase === 'capturing') readHere(null);
+      });
+  };
+
+  const endVisit = () => {
+    tickets++;
+    pendingBoundary = null;
+    boundaryReady = null;
+    visit.set({ phase: 'away' });
   };
 
   // Walk from the first loaded row up to `upToSequence` so edits/deletes/reactions refresh in-place without evicting earlier rows.
@@ -1635,11 +1801,13 @@ export function RoomTimeline(props: {
           atEnd.set(true);
           return resolved.page;
         };
-        const [page] = await Promise.all([loadInitialPage(), loadState()]);
+        // Knowing the visit's read position before the first layout keeps the tail from flashing.
+        const [page] = await Promise.all([loadInitialPage(), loadState(), boundaryReady]);
         if (!alive) return true;
         if (!pendingRestore) initialScrollDone = true;
         publish(page, 'replace');
         watchState.revision = first.revision;
+        await settleVisitLocked();
         return true;
       });
       if (!initialOk && alive) throw new Error(tr('Live updates ended.'));
@@ -1692,9 +1860,23 @@ export function RoomTimeline(props: {
     void closeStream();
   });
 
+  let wasVisible = false;
   effect(() => {
+    const visible = viewing();
+    if (visible !== wasVisible) {
+      wasVisible = visible;
+      untracked(() => (visible ? beginVisit() : endVisit()));
+    }
     const tail = messages().at(-1)?.id;
-    if (!props.visible() || !atEnd() || after() !== null || !tail || lastMarked === tail) return;
+    if (
+      !visible ||
+      visit().phase !== 'reading' ||
+      !atEnd() ||
+      after() !== null ||
+      !tail ||
+      lastMarked === tail
+    )
+      return;
     lastMarked = tail;
     void props.host
       .control('markRead', { sessionId: props.sessionId, messageId: tail })
@@ -1823,17 +2005,7 @@ export function RoomTimeline(props: {
   const time = (at: number) =>
     new Date(at).toLocaleTimeString(currentLocale(), { hour: '2-digit', minute: '2-digit' });
 
-  const dayLabel = (at: number) => {
-    const key = roomDayKey(at);
-    const todayKey = roomDayKey(Date.now());
-    if (key === todayKey) return tr('Today');
-    const yesterdayKey = roomDayKey(Date.now() - 86_400_000);
-    if (key === yesterdayKey) return tr('Yesterday');
-    return new Date(at).toLocaleDateString(currentLocale(), {
-      month: 'short',
-      day: 'numeric',
-    });
-  };
+  const dayLabelOf = (at: number) => dayLabel(at, todayKey());
 
   const roomMenuExtras = () => (
     <>
@@ -1888,16 +2060,26 @@ export function RoomTimeline(props: {
             scroll = node;
           }}
           style={{ flex: 1, minHeight: 0 }}
+          onLayout={({ bounds }) => {
+            viewportHeight = bounds.size.height;
+            tryPlace();
+          }}
           onScrollDragStart={() => {
             cancelRoomRestore();
+            stopPlacing();
           }}
           onScrollIntent={() => {
             cancelRoomRestore();
+            stopPlacing();
           }}
           onScroll={(event) => {
             scrollY = event.offset.y;
-            if (pendingRestore === null) {
-              atEnd.set(event.offset.y >= event.contentSize.height - event.size.height - 48);
+            viewportHeight = event.size.height;
+            if (pendingRestore === null && !positionUnsettled()) {
+              atEnd.set(
+                event.offset.y >=
+                  event.contentSize.height - event.size.height - ROOM_AT_END_THRESHOLD,
+              );
               scheduleRoomScrollSave();
             }
           }}
@@ -1915,6 +2097,8 @@ export function RoomTimeline(props: {
                 prependAnchor = null;
               } else if (pendingRestore) {
                 tryApplyRestore();
+              } else if (holdTail()) {
+                tryPlace();
               } else if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
             }}
           >
@@ -1952,7 +2136,8 @@ export function RoomTimeline(props: {
                   const p = prev();
                   return !p || roomDayKey(p.at) !== roomDayKey(message().at);
                 };
-                const continuation = () => isGroupContinuation(prev(), message());
+                const startsNew = () => firstUnreadId() === message().id;
+                const continuation = () => !startsNew() && isGroupContinuation(prev(), message());
                 return (
                   <RoomMessageRow
                     sessionId={props.sessionId}
@@ -1961,7 +2146,8 @@ export function RoomTimeline(props: {
                     isFirst={() => index() === 0}
                     isContinuation={continuation}
                     showDateDivider={showDate}
-                    dayLabel={dayLabel(message().at)}
+                    showNewDivider={startsNew}
+                    dayLabel={() => dayLabelOf(message().at)}
                     timeLabel={time(message().at)}
                     isLive={() => liveAddedIds.has(message().id)}
                     isHighlighted={() => highlightedId() === message().id}
@@ -2015,7 +2201,7 @@ export function RoomTimeline(props: {
                       const p = prev();
                       return !p || roomDayKey(p.at) !== roomDayKey(outgoing().at);
                     }}
-                    dayLabel={dayLabel(outgoing().at)}
+                    dayLabel={() => dayLabelOf(outgoing().at)}
                     timeLabel={time(outgoing().at)}
                     isLive={() => true}
                     isHighlighted={() => false}
@@ -2129,6 +2315,11 @@ export function RoomTimeline(props: {
           await refresh();
         }}
         sending={(message) => {
+          if (message && visit().phase !== 'away') {
+            tickets++;
+            pendingBoundary = null;
+            visit.set({ phase: 'reading', readSeq: null });
+          }
           sending.set(message ? { message, after: sending()?.after ?? loadedSequence() } : null);
           if (message && after() === null) {
             cancelRoomRestore();

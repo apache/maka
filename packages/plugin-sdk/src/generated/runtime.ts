@@ -8224,6 +8224,10 @@ export interface AgentSession {
    * Exact durable visible tail accepted by markRead; independent of preview clocks.
    */
   tailMessageId: string | null;
+  /**
+   * Message id last accepted by markRead.
+   */
+  lastReadMessageId?: string | null;
   activity: AgentSessionActivity;
   /**
    * Terminal outcome of the latest settled Run when the session is idle.

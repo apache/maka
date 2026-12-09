@@ -679,6 +679,10 @@ export const contracts: {
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
                     type: ['string', 'null'],
                   },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
+                    type: ['string', 'null'],
+                  },
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
@@ -3448,6 +3452,10 @@ export const contracts: {
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
                     type: ['string', 'null'],
                   },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
+                    type: ['string', 'null'],
+                  },
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
@@ -5204,6 +5212,10 @@ export const contracts: {
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
+                    type: ['string', 'null'],
+                  },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
                     type: ['string', 'null'],
                   },
                   activity: {
@@ -10725,6 +10737,10 @@ export const contracts: {
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
                     type: ['string', 'null'],
                   },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
+                    type: ['string', 'null'],
+                  },
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
@@ -16117,6 +16133,10 @@ export const contracts: {
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
                     type: ['string', 'null'],
                   },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
+                    type: ['string', 'null'],
+                  },
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
@@ -16982,6 +17002,10 @@ export const contracts: {
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
+                    type: ['string', 'null'],
+                  },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
                     type: ['string', 'null'],
                   },
                   activity: {
@@ -25368,6 +25392,10 @@ export const contracts: {
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
                     type: ['string', 'null'],
                   },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
+                    type: ['string', 'null'],
+                  },
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
@@ -26651,6 +26679,10 @@ export const contracts: {
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
+                    type: ['string', 'null'],
+                  },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
                     type: ['string', 'null'],
                   },
                   activity: {
@@ -29000,6 +29032,10 @@ export const contracts: {
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
+                    type: ['string', 'null'],
+                  },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
                     type: ['string', 'null'],
                   },
                   activity: {
@@ -35186,6 +35222,10 @@ export const contracts: {
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
                     type: ['string', 'null'],
                   },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
+                    type: ['string', 'null'],
+                  },
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
@@ -37203,6 +37243,10 @@ export const contracts: {
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
                     type: ['string', 'null'],
                   },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
+                    type: ['string', 'null'],
+                  },
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
@@ -38628,6 +38672,10 @@ export const contracts: {
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
+                    type: ['string', 'null'],
+                  },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
                     type: ['string', 'null'],
                   },
                   activity: {
@@ -42498,6 +42546,10 @@ export const contracts: {
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
+                    type: ['string', 'null'],
+                  },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
                     type: ['string', 'null'],
                   },
                   activity: {
@@ -53323,6 +53375,10 @@ export const contracts: {
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
                     type: ['string', 'null'],
                   },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
+                    type: ['string', 'null'],
+                  },
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
@@ -55926,6 +55982,10 @@ export const contracts: {
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
+                    type: ['string', 'null'],
+                  },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
                     type: ['string', 'null'],
                   },
                   activity: {
@@ -62986,6 +63046,10 @@ export const contracts: {
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
                     type: ['string', 'null'],
                   },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
+                    type: ['string', 'null'],
+                  },
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
@@ -63898,6 +63962,10 @@ export const contracts: {
                   tailMessageId: {
                     description:
                       'Exact durable visible tail accepted by markRead; independent of preview clocks.',
+                    type: ['string', 'null'],
+                  },
+                  lastReadMessageId: {
+                    description: 'Message id last accepted by markRead.',
                     type: ['string', 'null'],
                   },
                   activity: {

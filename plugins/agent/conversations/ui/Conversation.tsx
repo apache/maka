@@ -214,6 +214,20 @@ import type {
 } from '../../../../products/maka/workbench/app/modelSelection';
 import { CompactionDivider } from '../../../../products/maka/workbench/app/CompactionDivider';
 import {
+  DayDivider,
+  dayLabel,
+  NewDivider,
+} from '../../../../products/maka/workbench/app/TimelineDividers';
+import {
+  dayKey,
+  dayMarks,
+  turnHeads,
+  unreadAfter,
+  unreadReplyTurn,
+  type ReadBoundary,
+  type TurnHead,
+} from '../../../../products/maka/workbench/app/timelineMarksCore';
+import {
   botTurnEnding,
   reportedWorker,
   botChatHidesRow,
@@ -530,6 +544,18 @@ const readingColumn = {
 } as const;
 const historyEndTolerance = 1;
 const historyFollowThreshold = 24;
+
+type ChatReadPosition =
+  | { kind: 'message'; id: string }
+  | { kind: 'start' }
+  | { kind: 'reply'; through: number; latest: number };
+type ChatBoundary = ReadBoundary | { kind: 'reply'; through: number; latest: number };
+type ChatVisit =
+  | { phase: 'away' }
+  | { phase: 'capturing' }
+  | { phase: 'settling'; raw: ChatReadPosition }
+  | { phase: 'revealing'; boundary: ChatBoundary; anchor: string }
+  | { phase: 'reading'; boundary: ChatBoundary | null };
 
 export function Conversation(props: ConversationProps) {
   const host = useHost();
@@ -2012,12 +2038,129 @@ export function Conversation(props: ConversationProps) {
     }
     return [...items.values()].sort((left, right) => compareHistoryOrder(left.order, right.order));
   });
+  const turnOf = (entry: DisplayEntry) => {
+    if (entry.kind === 'process') return entry.group.turnKey;
+    if (entry.kind === 'bot') return entry.turnId;
+    if ('turnKey' in entry) return entry.turnKey ?? null;
+    return null;
+  };
   const entryTurn = (key: string) => {
     const entry = displayEntry(key);
-    if (entry?.kind === 'process') return entry.group.turnKey;
-    if (entry?.kind === 'bot') return entry.turnId;
-    if (entry && 'turnKey' in entry) return entry.turnKey ?? null;
-    return null;
+    return entry ? turnOf(entry) : null;
+  };
+  // Chat shows day dividers and a New line above what was unread when this visit began. The
+  // line is a snapshot: the read acknowledgements wait until it is taken and placed.
+  const timelineMarks = platform.idiom !== 'terminal';
+  const todayKey = signal(dayKey(Date.now()));
+  const chatVisit = signal<ChatVisit>({ phase: 'away' });
+  let chatVisits = 0;
+  const entryRowIds = (entry: DisplayEntry) =>
+    entry.kind === 'row' ? [entry.rowId] : entry.kind === 'process' ? entry.group.rowIds : [];
+  const ownEntry = (entry: DisplayEntry) => {
+    if (entry.kind !== 'row') return false;
+    const row = currentRow(entry.rowId);
+    return row?.role === 'user' && row.origin === undefined;
+  };
+  const entryAccess = {
+    key: (entry: DisplayEntry) => entry.key,
+    turn: turnOf,
+    time: (entry: DisplayEntry) => {
+      if (entry.kind === 'bot') return bot.forTurn(entry.turnId)[0]?.at;
+      for (const id of entryRowIds(entry)) {
+        const at = currentRow(id)?.timestamp;
+        if (at !== undefined) return at;
+      }
+      return undefined;
+    },
+    rows: entryRowIds,
+    skip: (entry: DisplayEntry) => entry.kind === 'botWorking' || ownEntry(entry),
+  };
+  // Streaming replaces only the section it writes to; finished sections keep their heads.
+  const sectionHeads = new WeakMap<DisplayEntry[], TurnHead[]>();
+  const headsOf = (entries: DisplayEntry[]) => {
+    const cached = sectionHeads.get(entries);
+    if (cached) return cached;
+    const { heads, complete } = turnHeads(entries, entryAccess);
+    // Bot reply times load after the section is built.
+    if (complete && !entries.some((entry) => entry.kind === 'bot'))
+      sectionHeads.set(entries, heads);
+    return heads;
+  };
+  const sameDays = (previous: Map<string, number>, next: Map<string, number>) =>
+    previous.size === next.size && [...next].every(([key, at]) => previous.get(key) === at);
+  const dayDividers = computed(
+    () =>
+      timelineMarks && reading() === 'chat'
+        ? dayMarks(displaySections().map(headsOf), historyWindow()?.before == null)
+        : new Map<string, number>(),
+    { equals: sameDays },
+  );
+  const unreadKey = computed(() => {
+    const visit = chatVisit();
+    if (visit.phase !== 'revealing' && visit.phase !== 'reading') return undefined;
+    const boundary = visit.boundary;
+    if (!boundary || reading() !== 'chat') return undefined;
+    const sections = displaySections();
+    if (boundary.kind === 'reply')
+      return unreadReplyTurn(sections, entryAccess, (entry) =>
+        entry.kind !== 'bot'
+          ? null
+          : bot.forTurn(entry.turnId).some((message) => message.sequence > boundary.through)
+            ? 'unread'
+            : 'read',
+      );
+    return unreadAfter(sections, entryAccess, boundary, historyWindow()?.before == null);
+  });
+  const beginReadVisit = async () => {
+    const ticket = ++chatVisits;
+    todayKey.set(dayKey(Date.now()));
+    if (!timelineMarks) {
+      chatVisit.set({ phase: 'reading', boundary: null });
+      return;
+    }
+    chatVisit.set({ phase: 'capturing' });
+    let raw: ChatReadPosition | null = null;
+    try {
+      const { session } = await host.query('agent', 'observe', { sessionId });
+      if (session.hasUnread)
+        raw = session.lastReadMessageId
+          ? { kind: 'message', id: session.lastReadMessageId }
+          : { kind: 'start' };
+    } catch {
+      // Without the previous position the visit shows no line.
+    }
+    await bot.whenIdentified;
+    if (alive && ticket === chatVisits && bot.identity() === 'bot') {
+      raw = null;
+      try {
+        const outbox = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
+        if (outbox.through > outbox.readThrough)
+          raw = { kind: 'reply', through: outbox.readThrough, latest: outbox.through };
+      } catch {
+        // Without the outbox position the visit shows no line.
+      }
+    }
+    if (!alive || ticket !== chatVisits) return;
+    chatVisit.set(raw ? { phase: 'settling', raw } : { phase: 'reading', boundary: null });
+  };
+  // Bot Chat acknowledges replies through markBotRead, which waits for the replies to load; the
+  // session's own read position only needs the snapshot taken.
+  const sessionReadHeld = () => {
+    const visit = chatVisit();
+    return (
+      visit.phase === 'capturing' ||
+      visit.phase === 'revealing' ||
+      (visit.phase === 'settling' && visit.raw.kind !== 'reply')
+    );
+  };
+  // The user scrolling takes over from the jump to the New line.
+  const stopRevealing = () => {
+    const visit = chatVisit();
+    if (visit.phase === 'revealing') chatVisit.set({ phase: 'reading', boundary: visit.boundary });
+  };
+  const endReadVisit = () => {
+    chatVisits++;
+    chatVisit.set({ phase: 'away' });
   };
   let list: ListRef | undefined;
   const scrollToTurn = (turnKey: string) => {
@@ -2118,15 +2261,70 @@ export function Conversation(props: ConversationProps) {
   let pendingRestore: ConversationReadingPosition | null = null;
   let degradedToTail = false;
   let initialScrollDone = props.compact === true;
+  // Mirrors initialScrollDone for the New line, which waits for the first scroll to settle.
+  const initialScrolled = signal(initialScrollDone);
+  const markInitialScrollDone = () => {
+    initialScrollDone = true;
+    initialScrolled.set(true);
+  };
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const cancelPendingRestore = () => {
     pendingRestore = null;
     degradedToTail = false;
-    initialScrollDone = true;
+    markInitialScrollDone();
   };
   const cancelScrollSave = () => {
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = undefined;
+  };
+  // Once history and, in Bot Chat, the unread replies are on screen, open at the New line when it
+  // sits above what the list shows at its end. A saved reading position wins.
+  effect(() => {
+    const visit = chatVisit();
+    const shown = visibleRows();
+    // A queued report from the initial scroll to the end can arrive after showAnchor; only the
+    // anchor on screen shows the jump has landed.
+    if (visit.phase === 'revealing') {
+      if (shown.has(visit.anchor) || reading() !== 'chat')
+        untracked(() => chatVisit.set({ phase: 'reading', boundary: visit.boundary }));
+      return;
+    }
+    if (visit.phase !== 'settling' || !ready() || shown.size === 0) return;
+    const raw = visit.raw;
+    if (raw.kind === 'reply' && (bot.latest()?.sequence ?? 0) < raw.latest) return;
+    if (!initialScrolled()) return;
+    untracked(() => {
+      const boundary = readBoundary(raw);
+      chatVisit.set({ phase: 'reading', boundary });
+      const anchor = unreadKey();
+      if (
+        anchor === undefined ||
+        shown.has(anchor) ||
+        props.compact ||
+        pendingRestore !== null ||
+        degradedToTail ||
+        historyFollowPaused() ||
+        !atHistoryTail() ||
+        navigation() !== null ||
+        runId() !== null
+      )
+        return;
+      const keys = displayKeys();
+      const index = keys.indexOf(anchor);
+      let first = Number.POSITIVE_INFINITY;
+      for (const key of shown) {
+        const at = keys.indexOf(key);
+        if (at >= 0 && at < first) first = at;
+      }
+      if (boundary && index >= 0 && index < first && showAnchor(anchor, false))
+        chatVisit.set({ phase: 'revealing', boundary, anchor });
+    });
+  });
+  const readBoundary = (raw: ChatReadPosition): ChatBoundary | null => {
+    if (raw.kind !== 'message') return raw;
+    const read = rows().findLast((row) => row.messageId === raw.id);
+    if (!read) return null;
+    return { kind: 'after', rowId: stableRowId(read), turn: read.turnId ?? undefined };
   };
   const resumeHistoryFollowing = (animated = false, clearBookmark = true) => {
     cancelPendingRestore();
@@ -3207,7 +3405,7 @@ export function Conversation(props: ConversationProps) {
   };
   const applyRestoredTarget = (resolved: { index: number; offset: number }) => {
     pendingRestore = null;
-    initialScrollDone = true;
+    markInitialScrollDone();
     historyScrollInput = 'idle';
     historyFollowPaused.set(true);
     list?.scrollToIndex({
@@ -3245,7 +3443,7 @@ export function Conversation(props: ConversationProps) {
     }
     const target = pendingRestore;
     if (!target) {
-      initialScrollDone = true;
+      markInitialScrollDone();
       list?.scrollToEnd({ animated: false });
       return;
     }
@@ -3321,7 +3519,7 @@ export function Conversation(props: ConversationProps) {
       ).catch(() => false);
       if (!tailOpened || !alive || navigation() !== null || historyDestination.explicit) return;
     }
-    initialScrollDone = true;
+    markInitialScrollDone();
     resumeHistoryFollowing(false);
   };
 
@@ -4520,6 +4718,10 @@ export function Conversation(props: ConversationProps) {
       );
       return;
     }
+    if (chatVisit().phase !== 'away') {
+      chatVisits++;
+      chatVisit.set({ phase: 'reading', boundary: null });
+    }
     try {
       const capturedQuotes = quotes();
       const capturedAttachments = attachments.ids();
@@ -5686,11 +5888,18 @@ export function Conversation(props: ConversationProps) {
       identity: historyIdentity,
     };
   };
+  let wasViewing = false;
   effect(() => {
-    if (!props.visible() || !props.foreground()) {
+    const viewing = props.visible() && props.foreground();
+    if (viewing !== wasViewing) {
+      wasViewing = viewing;
+      untracked(() => (viewing ? void beginReadVisit() : endReadVisit()));
+    }
+    if (!viewing) {
       attemptedRead = null;
       return;
     }
+    if (sessionReadHeld()) return;
     if (acknowledging()) return;
     const target = readTarget();
     if (!target) return;
@@ -5866,6 +6075,7 @@ export function Conversation(props: ConversationProps) {
     if (
       latest === null ||
       latest.sequence <= botReadThrough ||
+      chatVisit().phase !== 'reading' ||
       !props.visible() ||
       !props.foreground() ||
       !visibleRows().has(`bot/${latest.turnId}`)
@@ -6584,6 +6794,15 @@ export function Conversation(props: ConversationProps) {
               tocRow?.onHeight(bounds.size.height);
             }}
           >
+            <If when={dayDividers().has(rowId)}>
+              <DayDivider
+                label={() => dayLabel(dayDividers().get(rowId) ?? 0, todayKey())}
+                tight={unreadKey() === rowId}
+              />
+            </If>
+            <If when={unreadKey() === rowId}>
+              <NewDivider />
+            </If>
             <If when={inlineSections(rowId)}>
               <InlineSections turnKey={() => entryTurn(rowId)!} sections={sections} />
             </If>
@@ -6913,6 +7132,7 @@ export function Conversation(props: ConversationProps) {
               onLoadMoreAtStart={prefetchOlder}
               onScrollDragStart={({ offset }) => {
                 cancelPendingRestore();
+                stopRevealing();
                 turnToc.cancelPendingJump();
                 cancelNavigation();
                 historyScrollInput = 'dragging';
@@ -6927,6 +7147,7 @@ export function Conversation(props: ConversationProps) {
               }}
               onScrollIntent={(event) => {
                 cancelPendingRestore();
+                stopRevealing();
                 turnToc.cancelPendingJump();
                 if (event.intent === 'start') void navigateStart().catch(report);
                 else {

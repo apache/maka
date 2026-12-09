@@ -100,7 +100,7 @@ mount(() => {
     isFirst: () => true,
     isContinuation: () => false,
     showDateDivider: () => false,
-    dayLabel: 'Today',
+    dayLabel: () => ({ short: '10:32', long: 'Dec 9 Wednesday 10:32' }),
     timeLabel: '12:00',
     isLive: () => false,
     isHighlighted: () => false,

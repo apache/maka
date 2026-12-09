@@ -21,6 +21,7 @@ import { cleanup, effect, keymap, platform, signal, View, type JSX } from 'nsh';
 import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { RoomWorkspaceInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { RoomComposerPromptAction } from '../../../../products/maka/workbench/app/RoomComposer';
+import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
 import { createRoomWorkspace } from '../../../../products/maka/workbench/app/RoomWorkspace';
 import { whenSessionScrollIdle } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import {
@@ -161,6 +162,7 @@ export function RoomView(props: {
     })();
   };
 
+  const foreground = createWindowForeground();
   const rooms = createRoomWorkspace({
     host: props.host,
     directory: input.directory,
@@ -169,6 +171,7 @@ export function RoomView(props: {
     agentSession: input.agentSessionId,
     active: input.active,
     visible: input.visible,
+    foreground,
     activeStageContext: (roomId: string) =>
       resources.shown() ? resources.activeStageContext(roomId) : null,
     browser: () => ({

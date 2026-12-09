@@ -148,7 +148,7 @@ import {
   type RecallAnchor,
   type RecallTarget,
 } from '../../../../products/maka/workbench/app/RecallSearch';
-import { createForeground } from '../../../../products/maka/workbench/app/activation';
+import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { Palette } from '../../../../products/maka/workbench/app/Palette';
 import type {
@@ -411,10 +411,7 @@ export function createConversationUi(
     });
     cleanup(() => browsing.setGroupedSessionsActive(false));
   }
-  const nativeForeground = createForeground();
-  const paneWindow = desktopAvailable && ownTitleBar ? currentWindow() : null;
-  const foreground = () =>
-    nativeForeground() && (!paneWindow || paneWindow.state()?.focused === true);
+  const foreground = createWindowForeground();
   const selected = () => shell()?.sessionId() ?? null;
   const overlay = signal<Overlay | null>(null);
   const paneVisible = () => {
