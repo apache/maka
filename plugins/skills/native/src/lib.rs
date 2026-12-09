@@ -1504,6 +1504,64 @@ mod plugin_skills_tests {
             "following next cursors must reach the final page"
         );
 
+        let gen_ui = call_skills(
+            "load",
+            serde_json::to_value(&SkillToolRequest {
+                workspace: None,
+                tools: vec![],
+                input: ModelLoad {
+                    name: "bundled:maka-generative-ui".into(),
+                    revision: search_rev.clone(),
+                    resource: None,
+                    instruction_offset: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gen_ui["kind"], json!("loaded"), "{gen_ui}");
+        assert!(
+            gen_ui["next"].is_null(),
+            "maka-generative-ui SKILL.md must fit in one Skill load call: {gen_ui}"
+        );
+        let gen_instructions = gen_ui["instructions"].as_str().unwrap();
+        assert!(gen_instructions.contains("```spec"));
+        assert!(gen_instructions.contains("CLIENT-ONLY BOUNDARY"));
+        for (path, marker) in [
+            ("references/layout-and-data.md", "**Card**"),
+            ("references/charts-and-overlays.md", "**LineChart**"),
+            ("references/forms-and-actions.md", "**Button**"),
+        ] {
+            assert!(gen_instructions.contains(path));
+            let res = call_skills(
+                "load",
+                serde_json::to_value(&SkillToolRequest {
+                    workspace: None,
+                    tools: vec![],
+                    input: ModelLoad {
+                        name: "bundled:maka-generative-ui".into(),
+                        revision: search_rev.clone(),
+                        resource: Some(maka_agent_facts::read::ReadInput {
+                            path: path.into(),
+                            offset: None,
+                            limit: None,
+                        }),
+                        instruction_offset: None,
+                    },
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res["kind"], json!("resource"), "{res}");
+            assert!(
+                res["next"].is_null(),
+                "maka-generative-ui {path} must fit in one Skill resource call: {res}"
+            );
+            assert!(res["content"].as_str().unwrap().contains(marker));
+        }
+
         // 2b. Selecting /skill:plugin:community.guide-b:guide executes guide-b (not guide-a)
         //     even though both plugins share leaf skill_id "guide" and trailing ':' is punctuation.
         let prep_val = call_skills(

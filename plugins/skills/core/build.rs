@@ -24,7 +24,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const GENERATIVE_UI_RESOURCES: &[&str] = &["references/components.md"];
+const GENERATIVE_UI_RESOURCES: &[&str] = &[
+    "references/charts-and-overlays.md",
+    "references/forms-and-actions.md",
+    "references/layout-and-data.md",
+];
 const AUTHORING_RESOURCES: &[&str] = &[
     "agents/openai.yaml",
     "assets/composer-ui/README.md",
