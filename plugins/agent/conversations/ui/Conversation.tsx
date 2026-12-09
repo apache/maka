@@ -2058,6 +2058,7 @@ export function Conversation(props: ConversationProps) {
     if (!historyFollowPaused() && atHistoryTail()) resumeHistoryFollowing();
   };
   const selectTrajectoryRange = (range: TrajectoryRange | null) => {
+    cancelPendingRestore();
     batch(() => {
       trajectoryRange.set(range);
       if (range) historyFollowPaused.set(true);
@@ -2070,6 +2071,7 @@ export function Conversation(props: ConversationProps) {
   const jumpTrajectoryEntry = (key: string) => {
     const entry = trajectoryByKey().get(key);
     if (!entry) return;
+    cancelPendingRestore();
     batch(() => {
       trajectoryQuery.set('');
       if (trajectoryRange() !== null && !displayEntry(key)) trajectoryRange.set(null);
@@ -2091,6 +2093,7 @@ export function Conversation(props: ConversationProps) {
   const inspectToolInTrajectory = (rowId: string) => {
     const key = trajectoryRecordKey(rowId);
     if (!currentRow(rowId)) return;
+    cancelPendingRestore();
     cancelNavigation();
     batch(() => {
       innerReader.set(null);
@@ -4457,6 +4460,7 @@ export function Conversation(props: ConversationProps) {
   };
   const freezeSend = async (frozen: FrozenSend) => {
     if (!alive || sending()) return;
+    cancelPendingRestore();
     const reservation = { kind: 'reserving' as const, frozen };
     freezeState.set(reservation);
     const ownsReservation = () => alive && freezeState() === reservation;
