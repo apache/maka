@@ -1132,6 +1132,8 @@ export function SettingsInput(props: {
                   : {
                       ...inputTextStyle,
                       ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
+                      // RichEdit can clip the text and caret with theme fonts such as Maple Mono NF CN.
+                      ...(platform.os === 'windows' ? { fontFamily: 'ui-monospace' } : {}),
                       color: props.disabled ? C.muted : C.text,
                       placeholderColor: C.muted,
                       flex: 1,
