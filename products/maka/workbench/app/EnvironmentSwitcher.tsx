@@ -30,6 +30,7 @@ import {
   controlDisabledStyle,
   controlHoverStyle,
   controlStyle,
+  floatingStyle,
   fontSizes,
   fontWeights,
   layered,
@@ -98,6 +99,10 @@ export function EnvironmentSwitcher(props: {
   return (
     <View style={{ paddingHorizontal: 10, paddingTop: 6, paddingBottom: 2 }}>
       <Menu
+        align="start"
+        offset={4}
+        margin={8}
+        popupStyle={{ ...floatingStyle(), minWidth: 220 }}
         trigger={
           <Button
             testID="environment-switcher"

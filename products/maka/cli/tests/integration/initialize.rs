@@ -420,35 +420,6 @@ fn public_init_rejects_invalid_settings_without_exposing_input() {
             }
         }))
         .unwrap(),
-        serde_json::to_vec(&serde_json::json!({
-            "connections": [{
-                "slug": "eval-gateway",
-                "provider": "openai-compatible",
-                "configuration": { "baseUrl": "http://127.0.0.1:18080/v1" },
-                "apiKey": "private-secret-key",
-                "enabledModelIds": ["eval-model"],
-                "modelOverrides": {
-                    "eval-model": {
-                        "thinkingLevels": ["off"],
-                        "defaultThinkingLevel": "medium"
-                    }
-                }
-            }],
-            "defaultTarget": { "slug": "eval-gateway", "modelId": "eval-model" }
-        }))
-        .unwrap(),
-        serde_json::to_vec(&serde_json::json!({
-            "connections": [{
-                "slug": "eval-gateway",
-                "provider": "openai-compatible",
-                "configuration": { "baseUrl": "http://127.0.0.1:18080/v1" },
-                "apiKey": "private-secret-key",
-                "enabledModelIds": ["eval-model"],
-                "modelOverrides": { "eval-model": { "apiProtocol": "anthropic-messages" } }
-            }],
-            "defaultTarget": { "slug": "eval-gateway", "modelId": "eval-model" }
-        }))
-        .unwrap(),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("root");

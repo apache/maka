@@ -24,7 +24,7 @@ use maka_agent_facts::{
         CatalogMutationResult, ConnectionCatalogEntryDraft, ConnectionCatalogEntryUpdate,
         ConnectionCredentialKind, ConnectionCredentialTarget, ConnectionTarget,
         ConnectionVersionBasis, CreateCatalogConnectionInput, CredentialLocator,
-        CredentialMutationResult, ModelInfo, ModelOverride, SetCredentialInput,
+        CredentialMutationResult, ModelOverride, SetCredentialInput,
         SetDefaultConnectionTargetInput, UpdateCatalogConnectionInput,
         policy::{
             ChatDefaults, NetworkProxy, RuntimePolicyMutationResult,
@@ -471,30 +471,6 @@ impl Settings {
                 {
                     return Err("invalid initial settings: default target must reference an enabled model on an enabled connection".into());
                 }
-                connection
-                    .definition
-                    .prepare(provider::Resolve {
-                        service_tier: None,
-                        connection: provider::Connection {
-                            id: connection.draft.slug.clone(),
-                            revision: 0,
-                            configuration: connection.draft.configuration.clone(),
-                        },
-                        model: ModelInfo::new(&target.model_id),
-                        overrides: connection
-                            .draft
-                            .model_overrides
-                            .as_ref()
-                            .and_then(|overrides| overrides.get(&target.model_id))
-                            .cloned(),
-                        thinking_level: None,
-                    })
-                    .await
-                    .map_err(|_| {
-                        HostError::from(
-                            "invalid initial settings: invalid default model configuration",
-                        )
-                    })?;
                 Some(target.clone())
             }
             None => None,
