@@ -214,10 +214,18 @@ import type {
 import { CompactionDivider } from '../../../../products/maka/workbench/app/CompactionDivider';
 import {
   DayDivider,
-  dayKey,
   dayLabel,
   NewDivider,
 } from '../../../../products/maka/workbench/app/TimelineDividers';
+import {
+  dayKey,
+  dayMarks,
+  turnHeads,
+  unreadAfter,
+  unreadReplyTurn,
+  type ReadBoundary,
+  type TurnHead,
+} from '../../../../products/maka/workbench/app/timelineMarksCore';
 import {
   botTurnEnding,
   reportedWorker,
@@ -535,6 +543,18 @@ const readingColumn = {
 } as const;
 const historyEndTolerance = 1;
 const historyFollowThreshold = 24;
+
+type ChatReadPosition =
+  | { kind: 'message'; id: string }
+  | { kind: 'start' }
+  | { kind: 'reply'; through: number; latest: number };
+type ChatBoundary = ReadBoundary | { kind: 'reply'; through: number; latest: number };
+type ChatVisit =
+  | { phase: 'away' }
+  | { phase: 'capturing' }
+  | { phase: 'settling'; raw: ChatReadPosition }
+  | { phase: 'revealing'; boundary: ChatBoundary; shown: ReadonlySet<string> }
+  | { phase: 'reading'; boundary: ChatBoundary | null };
 
 export function Conversation(props: ConversationProps) {
   const host = useHost();
@@ -2017,22 +2037,22 @@ export function Conversation(props: ConversationProps) {
     }
     return [...items.values()].sort((left, right) => compareHistoryOrder(left.order, right.order));
   });
-  const entryTurn = (key: string) => {
-    const entry = displayEntry(key);
-    if (entry?.kind === 'process') return entry.group.turnKey;
-    if (entry?.kind === 'bot') return entry.turnId;
-    if (entry && 'turnKey' in entry) return entry.turnKey ?? null;
+  const turnOf = (entry: DisplayEntry) => {
+    if (entry.kind === 'process') return entry.group.turnKey;
+    if (entry.kind === 'bot') return entry.turnId;
+    if ('turnKey' in entry) return entry.turnKey ?? null;
     return null;
   };
+  const entryTurn = (key: string) => {
+    const entry = displayEntry(key);
+    return entry ? turnOf(entry) : null;
+  };
   // Chat shows day dividers and a New line above what was unread when this visit began. The
-  // line is a snapshot: the read acknowledgement that follows must not move it.
+  // line is a snapshot: the read acknowledgements wait until it is taken and placed.
   const timelineMarks = platform.idiom !== 'terminal';
   const todayKey = signal(dayKey(Date.now()));
-  const unreadSince = signal<{ messageId: string | null; botThrough: number | null } | null>(null);
-  const capturingRead = signal(false);
-  let readVisit = 0;
-  // The visit whose New line may still need bringing into view, once the list has rows on screen.
-  const revealVisit = signal(0);
+  const chatVisit = signal<ChatVisit>({ phase: 'away' });
+  let chatVisits = 0;
   const entryRowIds = (entry: DisplayEntry) =>
     entry.kind === 'row' ? [entry.rowId] : entry.kind === 'process' ? entry.group.rowIds : [];
   const ownEntry = (entry: DisplayEntry) => {
@@ -2040,117 +2060,101 @@ export function Conversation(props: ConversationProps) {
     const row = currentRow(entry.rowId);
     return row?.role === 'user' && row.origin === undefined;
   };
-  const entryTime = (entry: DisplayEntry) => {
-    if (entry.kind === 'bot') return bot.forTurn(entry.turnId)[0]?.at;
-    for (const id of entryRowIds(entry)) {
-      const at = currentRow(id)?.timestamp;
-      if (at !== undefined) return at;
-    }
-    return undefined;
-  };
-  const unreadAnchor = (entries: DisplayEntry[]) => {
-    const since = unreadSince();
-    if (!since) return undefined;
-    if (botView() === 'bot') {
-      if (since.botThrough === null) return undefined;
-      const turn = entries.find(
-        (entry) =>
-          entry.kind === 'bot' &&
-          bot.forTurn(entry.turnId).some((message) => message.sequence > since.botThrough!),
-      );
-      if (turn?.kind !== 'bot') return undefined;
-      return entries.find((entry) => entryTurn(entry.key) === turn.turnId)?.key;
-    }
-    if (since.messageId === null) return undefined;
-    const read = rows().findLast((row) => row.messageId === since.messageId);
-    if (!read) return undefined;
-    const id = stableRowId(read);
-    const lastIndex = (match: (entry: DisplayEntry) => boolean) => {
-      for (let at = entries.length - 1; at >= 0; at--) if (match(entries[at])) return at;
-      return -1;
-    };
-    let after = lastIndex((entry) => entryRowIds(entry).includes(id));
-    if (after < 0 && read.turnId)
-      after = lastIndex((entry) => entryTurn(entry.key) === read.turnId);
-    if (after < 0) return undefined;
-    return entries.slice(after + 1).find((entry) => entry.kind !== 'botWorking' && !ownEntry(entry))
-      ?.key;
-  };
-  type TimelineMarks = Map<string, { day?: number; unread?: boolean }>;
-  // Streaming changes display() on every chunk; rows re-read the marks only when they change.
-  const sameMarks = (previous: TimelineMarks, next: TimelineMarks) =>
-    previous.size === next.size &&
-    [...next].every(([key, mark]) => {
-      const before = previous.get(key);
-      return before?.day === mark.day && before?.unread === mark.unread;
-    });
-  const timeline = computed(
-    () => {
-      const marks: TimelineMarks = new Map();
-      if (!timelineMarks || reading() !== 'chat') return marks;
-      const entries = display();
-      // A day divider sits above the first entry of a Turn whose day differs from the Turn before.
-      // The first loaded Turn gets one only at the start of history, so paging does not flip it.
-      let lastDay: string | null = null;
-      let showFirst = historyWindow()?.before == null;
-      let turn: string | null = null;
-      let head: string | undefined;
-      let at: number | undefined;
-      const close = () => {
-        if (head === undefined || at === undefined) return;
-        const day = dayKey(at);
-        if (lastDay === null ? showFirst : day !== lastDay) marks.set(head, { day: at });
-        lastDay = day;
-        showFirst = false;
-      };
-      for (const entry of entries) {
-        const key = entryTurn(entry.key);
-        if (key !== null && key !== turn) {
-          close();
-          turn = key;
-          head = entry.key;
-          at = undefined;
-        }
-        if (head !== undefined && at === undefined) at = entryTime(entry);
+  const entryAccess = {
+    key: (entry: DisplayEntry) => entry.key,
+    turn: turnOf,
+    time: (entry: DisplayEntry) => {
+      if (entry.kind === 'bot') return bot.forTurn(entry.turnId)[0]?.at;
+      for (const id of entryRowIds(entry)) {
+        const at = currentRow(id)?.timestamp;
+        if (at !== undefined) return at;
       }
-      close();
-      const anchor = unreadAnchor(entries);
-      if (anchor !== undefined) marks.set(anchor, { ...marks.get(anchor), unread: true });
-      return marks;
+      return undefined;
     },
-    { equals: sameMarks },
+    rows: entryRowIds,
+    skip: (entry: DisplayEntry) => entry.kind === 'botWorking' || ownEntry(entry),
+  };
+  // Streaming replaces only the section it writes to; finished sections keep their heads.
+  const sectionHeads = new WeakMap<DisplayEntry[], TurnHead[]>();
+  const headsOf = (entries: DisplayEntry[]) => {
+    const cached = sectionHeads.get(entries);
+    if (cached) return cached;
+    const { heads, complete } = turnHeads(entries, entryAccess);
+    // Bot reply times load after the section is built.
+    if (complete && !entries.some((entry) => entry.kind === 'bot'))
+      sectionHeads.set(entries, heads);
+    return heads;
+  };
+  const sameDays = (previous: Map<string, number>, next: Map<string, number>) =>
+    previous.size === next.size && [...next].every(([key, at]) => previous.get(key) === at);
+  const dayDividers = computed(
+    () =>
+      timelineMarks && reading() === 'chat'
+        ? dayMarks(displaySections().map(headsOf), historyWindow()?.before == null)
+        : new Map<string, number>(),
+    { equals: sameDays },
   );
+  const unreadKey = computed(() => {
+    const visit = chatVisit();
+    if (visit.phase !== 'revealing' && visit.phase !== 'reading') return undefined;
+    const boundary = visit.boundary;
+    if (!boundary || reading() !== 'chat') return undefined;
+    const sections = displaySections();
+    if (boundary.kind === 'reply')
+      return unreadReplyTurn(sections, entryAccess, (entry) =>
+        entry.kind !== 'bot'
+          ? null
+          : bot.forTurn(entry.turnId).some((message) => message.sequence > boundary.through)
+            ? 'unread'
+            : 'read',
+      );
+    return unreadAfter(sections, entryAccess, boundary, historyWindow()?.before == null);
+  });
   const beginReadVisit = async () => {
-    const ticket = ++readVisit;
-    unreadSince.set(null);
-    capturingRead.set(true);
+    const ticket = ++chatVisits;
     todayKey.set(dayKey(Date.now()));
     if (!timelineMarks) {
-      capturingRead.set(false);
+      chatVisit.set({ phase: 'reading', boundary: null });
       return;
     }
+    chatVisit.set({ phase: 'capturing' });
+    let raw: ChatReadPosition | null = null;
     try {
-      const [observed, outbox] = await Promise.all([
-        host.query('agent', 'observe', { sessionId }),
-        host.query('agent', 'botOutbox', { limit: 0, sessionId }),
-      ]);
-      if (!alive || ticket !== readVisit) return;
-      unreadSince.set({
-        messageId: observed.session.hasUnread ? (observed.session.lastReadMessageId ?? null) : null,
-        botThrough: outbox.isBot && outbox.through > outbox.readThrough ? outbox.readThrough : null,
-      });
-      revealVisit.set(ticket);
+      const { session } = await host.query('agent', 'observe', { sessionId });
+      if (session.hasUnread)
+        raw = session.lastReadMessageId
+          ? { kind: 'message', id: session.lastReadMessageId }
+          : { kind: 'start' };
     } catch {
-      // Without the previous position there is no line; reading goes on as before.
-    } finally {
-      if (alive && ticket === readVisit) capturingRead.set(false);
+      // Without the previous position the visit shows no line.
     }
+    await bot.whenIdentified;
+    if (alive && ticket === chatVisits && bot.identity() === 'bot') {
+      raw = null;
+      try {
+        const outbox = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
+        if (outbox.through > outbox.readThrough)
+          raw = { kind: 'reply', through: outbox.readThrough, latest: outbox.through };
+      } catch {
+        // Without the outbox position the visit shows no line.
+      }
+    }
+    if (!alive || ticket !== chatVisits) return;
+    chatVisit.set(raw ? { phase: 'settling', raw } : { phase: 'reading', boundary: null });
+  };
+  // Bot Chat acknowledges replies through markBotRead, which waits for the replies to load; the
+  // session's own read position only needs the snapshot taken.
+  const sessionReadHeld = () => {
+    const visit = chatVisit();
+    return (
+      visit.phase === 'capturing' ||
+      visit.phase === 'revealing' ||
+      (visit.phase === 'settling' && visit.raw.kind !== 'reply')
+    );
   };
   const endReadVisit = () => {
-    readVisit++;
-    revealVisit.set(0);
-    unreadSince.set(null);
-    capturingRead.set(false);
+    chatVisits++;
+    chatVisit.set({ phase: 'away' });
   };
   let list: ListRef | undefined;
   const scrollToTurn = (turnKey: string) => {
@@ -2181,30 +2185,6 @@ export function Conversation(props: ConversationProps) {
     });
     return true;
   };
-  // Open at the New line only when it sits above what the list shows at its end.
-  effect(() => {
-    const pending = revealVisit();
-    if (pending === 0 || pending !== readVisit) return;
-    const shown = visibleRows();
-    const anchor = [...timeline()].find(([, mark]) => mark.unread)?.[0];
-    if (!ready() || shown.size === 0) return;
-    untracked(() => {
-      revealVisit.set(0);
-      if (
-        anchor === undefined ||
-        props.compact ||
-        shown.has(anchor) ||
-        runId() !== null ||
-        navigation() !== null ||
-        !atHistoryTail()
-      )
-        return;
-      const keys = displayKeys();
-      const index = keys.indexOf(anchor);
-      const first = Math.min(...[...shown].map((key) => keys.indexOf(key)).filter((at) => at >= 0));
-      if (index >= 0 && Number.isFinite(first) && index < first) showAnchor(anchor, false);
-    });
-  });
   let pendingTrajectoryAnchor: string | null = null;
   const selectTrajectory = (key: string) => {
     if (selectedTrajectory() === null && !trajectorySideBySide()) pendingTrajectoryAnchor = key;
@@ -2275,15 +2255,68 @@ export function Conversation(props: ConversationProps) {
   let pendingRestore: ConversationReadingPosition | null = null;
   let degradedToTail = false;
   let initialScrollDone = props.compact === true;
+  // Mirrors initialScrollDone for the New line, which waits for the first scroll to settle.
+  const initialScrolled = signal(initialScrollDone);
+  const markInitialScrollDone = () => {
+    initialScrollDone = true;
+    initialScrolled.set(true);
+  };
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const cancelPendingRestore = () => {
     pendingRestore = null;
     degradedToTail = false;
-    initialScrollDone = true;
+    markInitialScrollDone();
   };
   const cancelScrollSave = () => {
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = undefined;
+  };
+  // Once history and, in Bot Chat, the unread replies are on screen, open at the New line when it
+  // sits above what the list shows at its end. A saved reading position wins.
+  effect(() => {
+    const visit = chatVisit();
+    const shown = visibleRows();
+    if (visit.phase === 'revealing') {
+      if (shown !== visit.shown)
+        untracked(() => chatVisit.set({ phase: 'reading', boundary: visit.boundary }));
+      return;
+    }
+    if (visit.phase !== 'settling' || !ready() || shown.size === 0) return;
+    const raw = visit.raw;
+    if (raw.kind === 'reply' && (bot.latest()?.sequence ?? 0) < raw.latest) return;
+    if (!initialScrolled()) return;
+    untracked(() => {
+      const boundary = readBoundary(raw);
+      chatVisit.set({ phase: 'reading', boundary });
+      const anchor = unreadKey();
+      if (
+        anchor === undefined ||
+        shown.has(anchor) ||
+        props.compact ||
+        pendingRestore !== null ||
+        degradedToTail ||
+        historyFollowPaused() ||
+        !atHistoryTail() ||
+        navigation() !== null ||
+        runId() !== null
+      )
+        return;
+      const keys = displayKeys();
+      const index = keys.indexOf(anchor);
+      let first = Number.POSITIVE_INFINITY;
+      for (const key of shown) {
+        const at = keys.indexOf(key);
+        if (at >= 0 && at < first) first = at;
+      }
+      if (boundary && index >= 0 && index < first && showAnchor(anchor, false))
+        chatVisit.set({ phase: 'revealing', boundary, shown });
+    });
+  });
+  const readBoundary = (raw: ChatReadPosition): ChatBoundary | null => {
+    if (raw.kind !== 'message') return raw;
+    const read = rows().findLast((row) => row.messageId === raw.id);
+    if (!read) return null;
+    return { kind: 'after', rowId: stableRowId(read), turn: read.turnId ?? undefined };
   };
   const resumeHistoryFollowing = (animated = false, clearBookmark = true) => {
     cancelPendingRestore();
@@ -3364,7 +3397,7 @@ export function Conversation(props: ConversationProps) {
   };
   const applyRestoredTarget = (resolved: { index: number; offset: number }) => {
     pendingRestore = null;
-    initialScrollDone = true;
+    markInitialScrollDone();
     historyScrollInput = 'idle';
     historyFollowPaused.set(true);
     list?.scrollToIndex({
@@ -3402,7 +3435,7 @@ export function Conversation(props: ConversationProps) {
     }
     const target = pendingRestore;
     if (!target) {
-      initialScrollDone = true;
+      markInitialScrollDone();
       list?.scrollToEnd({ animated: false });
       return;
     }
@@ -3478,7 +3511,7 @@ export function Conversation(props: ConversationProps) {
       ).catch(() => false);
       if (!tailOpened || !alive || navigation() !== null || historyDestination.explicit) return;
     }
-    initialScrollDone = true;
+    markInitialScrollDone();
     resumeHistoryFollowing(false);
   };
 
@@ -4677,7 +4710,10 @@ export function Conversation(props: ConversationProps) {
       );
       return;
     }
-    unreadSince.set(null);
+    if (chatVisit().phase !== 'away') {
+      chatVisits++;
+      chatVisit.set({ phase: 'reading', boundary: null });
+    }
     try {
       const capturedQuotes = quotes();
       const capturedAttachments = attachments.ids();
@@ -5833,7 +5869,7 @@ export function Conversation(props: ConversationProps) {
       attemptedRead = null;
       return;
     }
-    if (capturingRead()) return;
+    if (sessionReadHeld()) return;
     if (acknowledging()) return;
     const target = readTarget();
     if (!target) return;
@@ -6009,7 +6045,7 @@ export function Conversation(props: ConversationProps) {
     if (
       latest === null ||
       latest.sequence <= botReadThrough ||
-      capturingRead() ||
+      chatVisit().phase !== 'reading' ||
       !props.visible() ||
       !props.foreground() ||
       !visibleRows().has(`bot/${latest.turnId}`)
@@ -6728,13 +6764,13 @@ export function Conversation(props: ConversationProps) {
               tocRow?.onHeight(bounds.size.height);
             }}
           >
-            <If when={timeline().get(rowId)?.day !== undefined}>
+            <If when={dayDividers().has(rowId)}>
               <DayDivider
-                label={() => dayLabel(timeline().get(rowId)?.day ?? 0, todayKey())}
-                tight={timeline().get(rowId)?.unread}
+                label={() => dayLabel(dayDividers().get(rowId) ?? 0, todayKey())}
+                tight={unreadKey() === rowId}
               />
             </If>
-            <If when={timeline().get(rowId)?.unread}>
+            <If when={unreadKey() === rowId}>
               <NewDivider />
             </If>
             <If when={inlineSections(rowId)}>

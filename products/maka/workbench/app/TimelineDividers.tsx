@@ -32,11 +32,8 @@ import {
 } from 'nsh';
 import { FadingText } from './Loading';
 import { currentLocale, tr } from './locale';
-import { roomDayKey } from './roomMessage';
+import { dayKey } from './timelineMarksCore';
 import { C, captionTextStyle, durations, easeOut, radius, stateLayer } from './ui';
-
-/** The day key of `at` in local time; equal keys are the same calendar day. */
-export const dayKey = roomDayKey;
 
 /** Today: the time, with the full form on hover. Other days: date, weekday and time. */
 export function dayLabel(at: number, todayKey: string): DayLabel {
@@ -49,7 +46,7 @@ export function dayLabel(at: number, todayKey: string): DayLabel {
   });
   const weekday = day.toLocaleDateString(currentLocale(), { weekday: 'long' });
   return {
-    short: roomDayKey(at) === todayKey ? time : null,
+    short: dayKey(at) === todayKey ? time : null,
     long: `${date} ${weekday} ${time}`,
   };
 }
@@ -130,9 +127,19 @@ const wave: CanvasProps['draw'] = (cx, { width, height }) => {
 
 /** Marks where the messages that were unread when this visit began start. */
 export function NewDivider() {
-  const still = platform.idiom === 'terminal' || reduceMotion();
-  const shown = createAnimatedValue(still ? 1 : 0);
-  if (!still) void shown.timing(1, { duration: durations.slow, easing: Easing.bezier(...easeOut) });
+  if (platform.idiom === 'terminal') {
+    const line = { flex: 1, borderTopWidth: 1, borderTopColor: C.accent };
+    return (
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 1, paddingVertical: 1 }}>
+        <View style={line} />
+        <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('New')}</Text>
+        <View style={line} />
+      </View>
+    );
+  }
+  const shown = createAnimatedValue(reduceMotion() ? 1 : 0);
+  if (!reduceMotion())
+    void shown.timing(1, { duration: durations.slow, easing: Easing.bezier(...easeOut) });
   cleanup(() => shown.stop());
   return (
     <View

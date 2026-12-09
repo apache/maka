@@ -36,6 +36,7 @@ import {
   type ConversationPreviewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createConversationUi, type ConversationWindow } from './SessionSurface';
+import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
 import { invokeFocusedConversation } from '../../../../products/maka/workbench/app/conversationCommands';
 import type { WorkspaceViewHandle } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { RoomView } from './RoomView';
@@ -118,6 +119,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const RoomSide = (props: { room: AgentSession; input: ConversationSessionInput }) => {
     const { shell } = props.input;
     const people = createRoomPeople(host, shell.roomDirectory);
+    const foreground = createWindowForeground();
     const id = props.room.id;
     let composer: RoomComposerHandle | null = null;
     const pane = {
@@ -145,6 +147,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           host={host}
           directory={shell.roomDirectory}
           visible={shell.visible}
+          foreground={foreground}
           workspacePath={() => props.room.workspace.path}
           name={people.name}
           resolveNames={people.resolveNames}

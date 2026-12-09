@@ -1,0 +1,185 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  dayMarks,
+  resolveRoomVisit,
+  roomOpenTarget,
+  turnHeads,
+  unreadAfter,
+  unreadReplyTurn,
+} from '../app/timelineMarksCore.ts';
+
+const day = (d, h = 9) => new Date(2026, 11, d, h).getTime();
+// Entries: { key, turn, at?, rows?, own?, reply? }
+const access = {
+  key: (e) => e.key,
+  turn: (e) => e.turn ?? null,
+  time: (e) => e.at,
+  rows: (e) => e.rows ?? [],
+  skip: (e) => e.own === true || e.key === 'working',
+};
+
+test('turnHeads takes the first time of each Turn and reports missing times', () => {
+  const { heads, complete } = turnHeads(
+    [
+      { key: 'a', turn: 't1' },
+      { key: 'b', turn: 't1', at: day(8) },
+      { key: 'c', turn: 't2' },
+    ],
+    access,
+  );
+  assert.deepEqual(heads, [
+    { key: 'a', turn: 't1', at: day(8) },
+    { key: 'c', turn: 't2' },
+  ]);
+  assert.equal(complete, false);
+});
+
+const head = (key, at, turn = key) => ({ key, turn, at });
+
+test('dayMarks marks day changes across sections and the first head only at the start', () => {
+  const sections = [[head('a', day(7))], [head('b', day(7, 20)), head('c', day(8))]];
+  assert.deepEqual([...dayMarks(sections, false).keys()], ['c']);
+  assert.deepEqual(
+    [...dayMarks(sections, true)],
+    [
+      ['a', day(7)],
+      ['c', day(8)],
+    ],
+  );
+});
+
+test('dayMarks keeps later marks when older history is prepended', () => {
+  const later = [[head('b', day(8))], [head('c', day(9))]];
+  const before = dayMarks(later, false);
+  const after = dayMarks([[head('a', day(7))], ...later], false);
+  assert.ok(before.has('c') && after.has('c'));
+  assert.ok(after.has('b'));
+});
+
+test('dayMarks: an untimed head is ignored and a split Turn keeps its first head', () => {
+  const marks = dayMarks(
+    [
+      [head('a', day(8)), head('b')],
+      [head('a2', day(9), 'a'), head('c', day(8, 12))],
+    ],
+    true,
+  );
+  assert.deepEqual([...marks.keys()], ['a']);
+});
+
+test('unreadAfter skips the user prompt and placeholders after the read row', () => {
+  const sections = [
+    [{ key: 'r1', turn: 't1', rows: ['m1'] }],
+    [
+      { key: 'p2', turn: 't2', rows: ['m2'], own: true },
+      { key: 'working', turn: null },
+      { key: 'r2', turn: 't2', rows: ['m3'] },
+    ],
+  ];
+  assert.equal(unreadAfter(sections, access, { kind: 'after', rowId: 'm1' }, false), 'r2');
+  assert.equal(unreadAfter(sections, access, { kind: 'after', rowId: 'm3' }, false), undefined);
+  assert.equal(unreadAfter(sections, access, { kind: 'after', rowId: 'gone' }, false), undefined);
+});
+
+test('unreadAfter falls back to the read Turn when its row is not shown', () => {
+  const sections = [
+    [
+      { key: 'r1', turn: 't1', rows: ['x'] },
+      { key: 'r2', turn: 't2' },
+    ],
+  ];
+  assert.equal(
+    unreadAfter(sections, access, { kind: 'after', rowId: 'hidden', turn: 't1' }, false),
+    'r2',
+  );
+});
+
+test('unreadAfter for a never-read conversation needs the start of history', () => {
+  const sections = [
+    [
+      { key: 'p', turn: 't1', own: true },
+      { key: 'r', turn: 't1' },
+    ],
+  ];
+  assert.equal(unreadAfter(sections, access, { kind: 'start' }, true), 'r');
+  assert.equal(unreadAfter(sections, access, { kind: 'start' }, false), undefined);
+});
+
+test('unreadReplyTurn anchors the earliest unread reply Turn below the user prompt', () => {
+  const reply = (e) => e.reply ?? null;
+  const sections = [
+    [{ key: 'b1', turn: 't1', reply: 'read' }],
+    [
+      { key: 'p2', turn: 't2', own: true },
+      { key: 's2', turn: 't2' },
+      { key: 'b2', turn: 't2', reply: 'unread' },
+    ],
+    [{ key: 'b3', turn: 't3', reply: 'unread' }],
+  ];
+  assert.equal(unreadReplyTurn(sections, access, reply), 's2');
+  assert.equal(unreadReplyTurn([sections[0]], access, reply), undefined);
+});
+
+test('resolveRoomVisit never moves a reader who was not at the end', () => {
+  const messages = [
+    { id: 'a', sequence: 1, own: false },
+    { id: 'b', sequence: 2, own: true },
+    { id: 'c', sequence: 3, own: false },
+  ];
+  const boundary = { kind: 'message', id: 'a' };
+  assert.deepEqual(resolveRoomVisit({ boundary, messages, startLoaded: true, mayPlace: true }), {
+    kind: 'place',
+    readSeq: 1,
+    target: 'c',
+  });
+  assert.deepEqual(resolveRoomVisit({ boundary, messages, startLoaded: true, mayPlace: false }), {
+    kind: 'line',
+    readSeq: 1,
+  });
+  const missing = { kind: 'message', id: 'old' };
+  assert.equal(
+    resolveRoomVisit({ boundary: missing, messages, startLoaded: false, mayPlace: true }).kind,
+    'fetch',
+  );
+  assert.equal(
+    resolveRoomVisit({ boundary: missing, messages, startLoaded: false, mayPlace: false }).kind,
+    'none',
+  );
+  assert.equal(
+    resolveRoomVisit({ boundary: { kind: 'start' }, messages, startLoaded: false, mayPlace: true })
+      .kind,
+    'none',
+  );
+  assert.equal(
+    resolveRoomVisit({ boundary: null, messages, startLoaded: true, mayPlace: true }).kind,
+    'none',
+  );
+});
+
+test('roomOpenTarget waits for layout and opens at the end when the row already shows there', () => {
+  const base = { contentHeight: 2000, viewportHeight: 600, padding: 18, atEndThreshold: 48 };
+  assert.equal(roomOpenTarget({ ...base, rowY: 500, viewportHeight: 0 }), null);
+  assert.equal(roomOpenTarget({ ...base, rowY: 2100 }), null);
+  assert.deepEqual(roomOpenTarget({ ...base, rowY: 1900 }), { kind: 'end' });
+  assert.deepEqual(roomOpenTarget({ ...base, rowY: 500 }), { kind: 'line', y: 420 });
+});
