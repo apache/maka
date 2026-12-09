@@ -18,6 +18,7 @@
  */
 
 import {
+  batch,
   effect,
   Image,
   keymap,
@@ -25,9 +26,9 @@ import {
   Scroll,
   signal,
   Text,
+  untracked,
   View,
   type Bounds,
-  type ImageStyle,
   type InputRef,
   type JSX,
   type StyleProp,
@@ -558,84 +559,54 @@ export type LiveImageFrame = {
   height: number;
 };
 
+type LiveSlot = {
+  id: number;
+  uri: string;
+};
+
 export function LiveImage(props: {
   frame?: LiveImageFrame | null;
   onLoad?(event: { width: number; height: number }): void;
   onError?(event: { message: string }): void;
   style?: StyleProp<ViewStyle>;
 }) {
-  const slots = [signal(''), signal('')];
-  const shown = signal<number | null>(null);
-  let shownSlot: number | null = null;
-  let pendingSlot: number | null = null;
-  const slotSrc = ['', ''];
+  let nextId = 0;
+  let shown: LiveSlot | null = null;
+  let pending: LiveSlot | null = null;
+  const shownId = signal<number | null>(null);
+  const entries = signal<LiveSlot[]>([]);
 
-  const setSlot = (idx: number, uri: string) => {
-    slotSrc[idx] = uri;
-    slots[idx].set(uri);
+  const sync = () => {
+    const next: LiveSlot[] = [];
+    if (shown) next.push(shown);
+    if (pending) next.push(pending);
+    batch(() => {
+      shownId.set(shown?.id ?? null);
+      entries.set(next);
+    });
   };
+
   const clearAll = () => {
-    pendingSlot = null;
-    shownSlot = null;
-    shown.set(null);
-    setSlot(0, '');
-    setSlot(1, '');
+    shown = null;
+    pending = null;
+    sync();
   };
 
   effect(() => {
     const frame = props.frame;
-    if (!frame || !frame.mimeType || !frame.dataBase64) {
-      clearAll();
-      return;
-    }
-    const target = shownSlot === 0 ? 1 : 0;
-    pendingSlot = target;
-    setSlot(target, `data:${frame.mimeType};base64,${frame.dataBase64}`);
+    untracked(() => {
+      if (!frame || !frame.mimeType || !frame.dataBase64) {
+        clearAll();
+        return;
+      }
+      nextId += 1;
+      pending = {
+        id: nextId,
+        uri: `data:${frame.mimeType};base64,${frame.dataBase64}`,
+      };
+      sync();
+    });
   });
-
-  const renderSlot = (idx: 0 | 1) => {
-    const other = idx === 0 ? 1 : 0;
-    return (
-      <Image
-        src={slots[idx]()}
-        fadeDuration={0}
-        style={[
-          {
-            position: 'absolute',
-            top: 0,
-            right: 0,
-            bottom: 0,
-            left: 0,
-            width: '100%',
-            height: '100%',
-            objectFit: 'contain',
-            pointerEvents: 'none',
-            opacity: shown() === idx ? 1 : 0,
-          },
-          props.style as StyleProp<ImageStyle>,
-        ]}
-        onLoad={({ size }) => {
-          if (!slotSrc[idx]) return;
-          if (pendingSlot === idx) {
-            pendingSlot = null;
-            shownSlot = idx;
-            shown.set(idx);
-            setSlot(other, '');
-          } else if (shownSlot !== idx) {
-            return;
-          }
-          props.onLoad?.({ width: size.width, height: size.height });
-        }}
-        onError={({ message }) => {
-          if (!slotSrc[idx]) return;
-          if (pendingSlot === idx || shownSlot === idx) {
-            clearAll();
-            props.onError?.({ message });
-          }
-        }}
-      />
-    );
-  };
 
   return (
     <View
@@ -644,8 +615,48 @@ export function LiveImage(props: {
         props.style,
       ]}
     >
-      {renderSlot(0)}
-      {renderSlot(1)}
+      <Each of={entries()} key={(entry) => entry.id}>
+        {(entry) => {
+          const { id, uri } = untracked(entry);
+          return (
+            <Image
+              src={uri}
+              fadeDuration={0}
+              style={{
+                position: 'absolute',
+                top: 0,
+                right: 0,
+                bottom: 0,
+                left: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: 'contain',
+                pointerEvents: 'none',
+                opacity: shownId() === id ? 1 : 0,
+              }}
+              onLoad={({ size }) => {
+                if (pending?.id === id) {
+                  shown = pending;
+                  pending = null;
+                  sync();
+                } else if (pending !== null || shown?.id !== id) {
+                  return;
+                }
+                props.onLoad?.({ width: size.width, height: size.height });
+              }}
+              onError={({ message }) => {
+                if (pending?.id === id || (pending === null && shown?.id === id)) {
+                  clearAll();
+                  props.onError?.({ message });
+                } else if (shown?.id === id) {
+                  shown = null;
+                  sync();
+                }
+              }}
+            />
+          );
+        }}
+      </Each>
     </View>
   );
 }

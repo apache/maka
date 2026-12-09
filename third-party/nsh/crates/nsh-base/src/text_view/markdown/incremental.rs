@@ -121,13 +121,6 @@ impl SharedBlock {
     fn new(block: Block) -> Self {
         Self(Rc::new(block))
     }
-
-    /// Whether `a` and `b` are the same allocation. The block is never
-    /// changed once shared (nothing hands out `&mut Block`), so this is
-    /// what equality of the rows a view keeps needs.
-    pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
-        Rc::ptr_eq(&a.0, &b.0)
-    }
 }
 
 impl Deref for SharedBlock {

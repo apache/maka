@@ -14090,6 +14090,7 @@ impl<M: TextEngine> Core<M> {
                         break 'text;
                     }
                     if matches!(&cx.laid_out, Some(l) if l.content == content) {
+                        cx.source_geometry = Some(SourceGeometry::default());
                         break 'text;
                     }
                     let layout =
@@ -14161,6 +14162,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(min) = fit {
                     // Shrunk to fit: its own text, laid out on its own.
                     if matches!(&cx.laid_out, Some(l) if l.content == content) {
+                        refresh_source_geometry(engine, cx);
                         break 'text;
                     }
                     let text = Arc::new(fitted(
@@ -14204,6 +14206,7 @@ impl<M: TextEngine> Core<M> {
                     // as a fitted text.
                     if matches!(&cx.laid_out, Some(l) if l.content == content && l.text.max_lines == lines)
                     {
+                        refresh_source_geometry(engine, cx);
                         break 'text;
                     }
                     let mut clamped = (*cx.text).clone();

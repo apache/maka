@@ -1456,6 +1456,25 @@ impl Cx {
         })
     }
 
+    fn source_live(&self, el: Text, code: Memo<CodeBlock>) -> Text {
+        let source_id = self.props.source_id;
+        let source_offset = self.props.source_offset;
+        el.text_source(move || {
+            source_id.get().map(|id| {
+                let offset = source_offset.get();
+                let mut segments = code.with(|c| c.source.clone());
+                for segment in &mut segments {
+                    segment.source_start = segment.source_start.saturating_add(offset);
+                    segment.source_end = segment.source_end.saturating_add(offset);
+                }
+                std::sync::Arc::new(nsh_core::TextSource::Mapped {
+                    id: id.to_string().into(),
+                    segments,
+                })
+            })
+        })
+    }
+
     fn block(
         &self,
         block: Memo<Block>,
@@ -2685,6 +2704,32 @@ impl Cx {
                     action_cx.code_action_live(action, code, wrapped, &key, &action_key)
                 },
             ));
+        let app_highlighter = self.highlighter.is_some();
+        let streamed_code = computed(move || {
+            let built_in =
+                !is_terminal() && !app_highlighter && props.options.with(|o| o.streaming);
+            if !built_in {
+                return None;
+            }
+            let wrap = wrapped.get();
+            let last = tail.get();
+            code.with(|block| {
+                if !block.content.is_empty() {
+                    return None;
+                }
+                let tokens = super::highlight::highlighted_now(block)?;
+                Some(StreamedCode {
+                    shape: CodeShape {
+                        language: block.language.clone(),
+                        wrap: wrap || block.wrap,
+                        last,
+                    },
+                    tokens,
+                })
+            })
+        });
+        let code_shape =
+            computed(move || streamed_code.with(|c| c.as_ref().map(|c| c.shape.clone())));
         let cx = self.clone();
         self.part(
             view()
@@ -2707,18 +2752,23 @@ impl Cx {
                 cx.choices.clone(),
                 cx.math_loaded,
             );
-            let code = code.get();
-            let body = cx.code_body(&code, &code_key);
-            let wrap = wrapped.get() || code.wrap;
-            let body = cx
-                .source(body, code.source.clone())
+            let (body, wrap, is_tail) = if let Some(shape) = code_shape.get() {
+                let body = Self::streaming_code_body(code, streamed_code);
+                (cx.source_live(body, code), shape.wrap, shape.last)
+            } else {
+                let code = code.get();
+                let body = cx.code_body(&code, &code_key);
+                let wrap = wrapped.get() || code.wrap;
+                (cx.source(body, code.source.clone()), wrap, tail.get())
+            };
+            let body = body
                 .font_family(mono_font)
                 .px(px(16.0))
                 .py(px(14.0))
                 .min_w(px(0.0))
                 .when(wrap, |t| t.w_full())
                 .when(cx.selectable, |t| t.select_text());
-            let body = cx.caret_after(body, tail.get());
+            let body = cx.caret_after(body, is_tail);
             let scope = cx.scope;
             cx.part(
                 scroll()
@@ -2733,6 +2783,24 @@ impl Cx {
             .child(cx.part(body, Part::CodeBlockCode))
         }))
         .into_element()
+    }
+
+    fn streaming_code_body(code: Memo<CodeBlock>, streamed: Memo<Option<StreamedCode>>) -> Text {
+        let cache = std::cell::RefCell::new(super::highlight::CodeParts::default());
+        let parts = computed(move || {
+            let tokens = streamed.with(|c| c.as_ref().map(|c| c.tokens.clone()));
+            code.with(|block| {
+                let mut cache = cache.borrow_mut();
+                match tokens {
+                    Some(tokens) => cache.update(&block.code, &tokens),
+                    None => cache.current(),
+                }
+            })
+        });
+        text("").children((0..super::highlight::CodeParts::COUNT).map(|i| {
+            let part = computed(move || parts.with(|p| p.get(i).cloned()));
+            dynamic(move || part.with(|p| p.as_ref().map(|p| p.spans()).unwrap_or_default()))
+        }))
     }
 
     fn code_body(&self, code: &CodeBlock, key: &str) -> Text {
@@ -4632,6 +4700,25 @@ fn ink_on(bg: Hsla) -> Hsla {
         rgb(0x1f1e1c).into()
     } else {
         rgb(0xf4f3f0).into()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct CodeShape {
+    language: Option<String>,
+    wrap: bool,
+    last: bool,
+}
+
+#[derive(Clone)]
+struct StreamedCode {
+    shape: CodeShape,
+    tokens: super::highlight::SharedTokens,
+}
+
+impl PartialEq for StreamedCode {
+    fn eq(&self, other: &Self) -> bool {
+        self.shape == other.shape && std::sync::Arc::ptr_eq(&self.tokens, &other.tokens)
     }
 }
 

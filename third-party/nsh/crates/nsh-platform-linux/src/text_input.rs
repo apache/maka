@@ -226,8 +226,6 @@ pub(crate) struct InputState {
     /// A user edit's `onChangeText` (and the selection after it) waits for
     /// the main loop to be idle.
     pending: Cell<bool>,
-    /// The idle task that reports that edit, cancelled by an earlier flush.
-    change_idle: RefCell<Option<glib::SourceId>>,
     /// The pending composition-end report, after its committed edit.
     composition_idle: RefCell<Option<glib::SourceId>>,
     /// A paste was asked for: its insertion (and the deletion of the
@@ -376,9 +374,6 @@ impl Ctx {
         let Some((surface, view, input)) = self.get() else {
             return;
         };
-        if let Some(source) = input.change_idle.borrow_mut().take() {
-            source.remove();
-        }
         if !input.pending.replace(false) {
             return;
         }
@@ -948,7 +943,6 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         key: Cell::new(None),
         pasting: Cell::new(false),
         pending: Cell::new(false),
-        change_idle: RefCell::new(None),
         composition_idle: RefCell::new(None),
         focused: Cell::new(false),
         blink: RefCell::new(None),

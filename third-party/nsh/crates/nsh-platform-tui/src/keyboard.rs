@@ -971,8 +971,11 @@ impl Keyboard {
             .is_some_and(|v| v.kind == ViewKind::Input);
         let focused_control = self.has_focused_control(tree);
         // A binding passing the key through took it.
-        if stroke.is_some_and(|stroke| tree.keymap.find(stroke, editing, repeat) != KeyMatch::None)
-        {
+        if stroke.is_some_and(|stroke| {
+            tree.keymap
+                .find_at(ROOT_ID, stroke, editing, focused_control, repeat)
+                != KeyMatch::None
+        }) {
             return false;
         }
         let mut focus = nsh_core::keymap::KeyFocus::default();
