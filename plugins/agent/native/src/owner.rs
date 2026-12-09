@@ -68,6 +68,7 @@ mod git;
 mod github;
 mod global_instructions;
 mod goal;
+mod image_generation;
 mod imports;
 mod initialization;
 mod interactions;
@@ -620,6 +621,7 @@ impl Owner {
         if settings.bot {
             additional.extend(bot.tools());
         }
+        additional.push(image_generation::declaration());
         additional.extend(mcp::tools::declarations());
         let mut mcp = match crate::mcp::Servers::open(&settings.mcp_servers, &configuration).await {
             Ok(mcp) => mcp,
@@ -639,7 +641,7 @@ impl Owner {
             .chain(mcp_registrations.iter())
             .map(|tool| tool.definition.clone())
             .collect();
-        let always_visible: Vec<_> = [bot::SEND_USER, bot::SLEEP]
+        let always_visible: Vec<_> = [bot::SEND_USER, bot::SLEEP, image_generation::NAME]
             .into_iter()
             .chain(discovery::VISIBLE_TOOLS.iter().copied())
             .chain(

@@ -57,6 +57,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
   ],
   connections: [
     ['default-model', 'Default model', '默认模型'],
+    ['image-generation', 'Image generation', '图像生成 生图 画图 image gen'],
     ['decision-model', 'Decision model', '决策模型 decisions api'],
     ['recommend-tools', 'Recommend tools', '推荐工具 decision model'],
     ['recommend-skills', 'Recommend skills', '推荐 Skill decision model'],

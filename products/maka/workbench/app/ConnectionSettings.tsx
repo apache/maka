@@ -22,6 +22,11 @@ import { BrandIcon } from './BrandIcon';
 import { computed, inputAction, signal } from 'nsh';
 import type { DecisionModelSettingsOwner } from './decisionModelSettingsState';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
+import {
+  imageGenerationChoiceKey,
+  imageGenerationPolicyValue,
+  type ImageGenerationSettingsOwner,
+} from './imageGenerationSettingsState';
 import { settingsModelKey, type ModelSettingsOwner } from './settings';
 import { ConnectionAdvanced, ConnectionForm } from './ConnectionForm';
 import { DecisionModelEditor, DecisionModelSection } from './DecisionModelSettings';
@@ -51,6 +56,7 @@ export function ConnectionSettings(props: {
   owner: ModelSettingsOwner;
   externalAgents?: ExternalAgentSettingsOwner;
   decisionModel?: DecisionModelSettingsOwner;
+  imageGeneration?: ImageGenerationSettingsOwner;
 }) {
   const owner = props.owner;
   const editingDecision = () => !!props.decisionModel?.editing();
@@ -64,6 +70,7 @@ export function ConnectionSettings(props: {
           owner={owner}
           externalAgents={props.externalAgents}
           decisionModel={props.decisionModel}
+          imageGeneration={props.imageGeneration}
         />
       </If>
       <If when={!editingDecision() && owner.page() === 'providers'}>
@@ -98,6 +105,7 @@ function ConnectionList(props: {
   owner: ModelSettingsOwner;
   externalAgents?: ExternalAgentSettingsOwner;
   decisionModel?: DecisionModelSettingsOwner;
+  imageGeneration?: ImageGenerationSettingsOwner;
 }) {
   const owner = props.owner;
   const unavailable = () =>
@@ -193,6 +201,32 @@ function ConnectionList(props: {
               }}
             />
           </SettingsAnchor>
+          <If when={props.imageGeneration && props.imageGeneration.loaded()}>
+            <SettingsAnchor id="image-generation">
+              <SettingsSelect
+                label={tr('Image generation')}
+                value={imageGenerationPolicyValue(props.imageGeneration!.policy())}
+                choices={(() => {
+                  const ig = props.imageGeneration!;
+                  const resolved = ig.resolved();
+                  const autoTitle =
+                    ig.policy().mode === 'auto' && resolved
+                      ? `${tr('Automatic')} · ${resolved.label} (${resolved.connectionName})`
+                      : tr('Automatic');
+                  return [
+                    { value: 'auto', title: autoTitle },
+                    { value: 'disabled', title: tr('Off') },
+                    ...ig.choices().map((item) => ({
+                      value: imageGenerationChoiceKey(item),
+                      title: `${item.label} · ${item.connectionName}`,
+                    })),
+                  ];
+                })()}
+                disabled={unavailable() || owner.loading() || props.imageGeneration!.disabled()}
+                change={(value) => void props.imageGeneration!.select(value)}
+              />
+            </SettingsAnchor>
+          </If>
         </SettingsSection>
       </If>
       <If when={owner.connections().length > 8 || owner.connectionQuery().trim()}>

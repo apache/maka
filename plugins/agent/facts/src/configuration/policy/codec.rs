@@ -93,6 +93,7 @@ fn normalize_policy(policy: &mut RuntimePolicy) -> Result<(), String> {
     shell(&mut policy.shell)?;
     external_agents(&policy.external_agents)?;
     prompt_templates(&mut policy.prompt_templates)?;
+    image_generation(&policy.image_generation)?;
     Ok(())
 }
 
@@ -102,6 +103,7 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         RuntimePolicyMutation::SetShell { value } => shell(value),
         RuntimePolicyMutation::SetExternalAgents { value } => external_agents(value),
         RuntimePolicyMutation::SetPromptTemplates { value } => prompt_templates(value),
+        RuntimePolicyMutation::SetImageGeneration { value } => image_generation(value),
         RuntimePolicyMutation::SetPersonalization { .. }
         | RuntimePolicyMutation::PatchAgentSettings { .. }
         | RuntimePolicyMutation::SetMemory { .. }
@@ -110,6 +112,25 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         | RuntimePolicyMutation::SetDecisions { .. } => Ok(()),
     }
 }
+fn image_generation(value: &ImageGenerationPolicy) -> Result<(), String> {
+    if let ImageGenerationPolicy::Target {
+        connection_id,
+        model_id,
+    } = value
+    {
+        text(connection_id).map_err(|e| e.to_string())?;
+        text(model_id).map_err(|e| e.to_string())?;
+        if connection_id.is_empty()
+            || model_id.is_empty()
+            || connection_id.trim() != connection_id
+            || model_id.trim() != model_id
+        {
+            return Err("imageGeneration target requires non-empty trimmed identifiers".into());
+        }
+    }
+    Ok(())
+}
+
 fn external_agents(value: &ExternalAgents) -> Result<(), String> {
     let executable = &value.antigravity.executable;
 

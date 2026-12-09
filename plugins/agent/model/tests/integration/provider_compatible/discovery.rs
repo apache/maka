@@ -111,9 +111,16 @@ async fn compatible_connections_use_advertised_speeds_and_only_magpie_discovers_
             magpie
         );
 
-        assert_eq!(models.len(), 3);
+        assert_eq!(models.len(), if magpie { 4 } else { 3 });
         assert_eq!(models[0].service_tiers[0].name, "Fast");
         for model in &models {
+            if model.id == "images/draw" {
+                let caps = model.capabilities.unwrap();
+                assert_eq!(caps.image_generation, Some(true));
+                assert_eq!(caps.chat, Some(false));
+                assert_eq!(caps.web_search, None);
+                continue;
+            }
             assert_eq!(
                 model.capabilities.and_then(|c| c.web_search),
                 magpie.then_some(model.id == "codex/model")
