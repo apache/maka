@@ -1748,7 +1748,8 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
     let child_already_archived = format!("{prefix}child_archived");
     let grandchild_idle = format!("{prefix}grandchild_idle");
     let child_busy = format!("{prefix}child_busy");
-    let child_legacy_pub = format!("{prefix}child_legacy_pub");
+    let child_legacy_pub_unsettled = format!("{prefix}child_legacy_pub_unsettled");
+    let child_legacy_pub_settled = format!("{prefix}child_legacy_pub_settled");
     let bot_legacy = format!("{prefix}bot_legacy");
     let legacy_child = format!("{prefix}legacy_child");
     let bot_active = format!("{prefix}bot_active");
@@ -1766,7 +1767,16 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
             false,
         ),
         (&child_busy, Some(bot_archived.as_str()), false),
-        (&child_legacy_pub, Some(bot_archived.as_str()), false),
+        (
+            &child_legacy_pub_unsettled,
+            Some(bot_archived.as_str()),
+            false,
+        ),
+        (
+            &child_legacy_pub_settled,
+            Some(bot_archived.as_str()),
+            false,
+        ),
         (&bot_legacy, None, true),
         (&legacy_child, Some(bot_legacy.as_str()), false),
         (&bot_active, None, false),
@@ -1829,34 +1839,53 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
         )
         .unwrap();
 
-        // Seed a schema_version=1 terminal run with an external publication to ensure v87
-        // stays decoupled from live HEADER_SCHEMA_VERSION / sql::load and skips unsettled rows.
+        // Seed schema_version=1 terminal runs with unsettled vs settled external publications
+        // to prove v87 avoids live sql::load, skips unsettled rows, and archives settled ones.
         let spec_cid =
             maka_event_log::content::put(&conn, "sha256:v87-legacy-spec", b"{}").unwrap();
-        conn.execute(
-            "INSERT INTO agent_run_specs (run, schema_version, owner, session, spec_content_id)
-             VALUES ('run-v1-pub', 1, ?1, ?2, ?3)",
-            rusqlite::params![&owner_json, &child_legacy_pub, spec_cid],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO agent_runs (run, schema_version, owner, session, admission_sequence, local, revision, control_version, stopped, terminal, tokens, retries, cancelled_by_risk, replans)
-             VALUES ('run-v1-pub', 1, ?1, ?2, 1, 1, 1, 0, 0, ?3, 0, 0, 0, '[]')",
-            rusqlite::params![&owner_json, &child_legacy_pub, json!("completed").to_string()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO agent_facts (id, run, revision, schema_version, at, body_content_id)
-             VALUES ('fact-v1-pub', 'run-v1-pub', 1, 1, 1000, ?1)",
-            rusqlite::params![spec_cid],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO agent_external_publications (run, publication, task, revision, body)
-             VALUES ('run-v1-pub', 'pub-1', 'task-1', 1, '{}')",
-            [],
-        )
-        .unwrap();
+        for (run_id, session_id, fact_id, pub_id, task_id, body) in [
+            (
+                "run-v1-pub-unsettled",
+                &child_legacy_pub_unsettled,
+                "fact-v1-pub-unsettled",
+                "pub-unsettled",
+                "task-unsettled",
+                json!({ "itemCount": 1, "admitted": 1, "settled": 0, "abandoned": false }),
+            ),
+            (
+                "run-v1-pub-settled",
+                &child_legacy_pub_settled,
+                "fact-v1-pub-settled",
+                "pub-settled",
+                "task-settled",
+                json!({ "itemCount": 1, "admitted": 1, "settled": 1, "abandoned": false }),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO agent_run_specs (run, schema_version, owner, session, spec_content_id)
+                 VALUES (?1, 1, ?2, ?3, ?4)",
+                rusqlite::params![run_id, &owner_json, session_id, spec_cid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_runs (run, schema_version, owner, session, admission_sequence, local, revision, control_version, stopped, terminal, tokens, retries, cancelled_by_risk, replans)
+                 VALUES (?1, 1, ?2, ?3, 1, 1, 1, 0, 0, ?4, 0, 0, 0, '[]')",
+                rusqlite::params![run_id, &owner_json, session_id, json!("completed").to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_facts (id, run, revision, schema_version, at, body_content_id)
+                 VALUES (?1, ?2, 1, 1, 1000, ?3)",
+                rusqlite::params![fact_id, run_id, spec_cid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_external_publications (run, publication, task, revision, body)
+                 VALUES (?1, ?2, ?3, 1, ?4)",
+                rusqlite::params![run_id, pub_id, task_id, body.to_string()],
+            )
+            .unwrap();
+        }
 
         catalog_rev_before = conn
             .query_row(
@@ -1886,7 +1915,8 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
     assert_eq!(state_of(&grandchild_idle), (1, 2));
     assert_eq!(state_of(&legacy_child), (1, 2));
     assert_eq!(state_of(&child_busy), (0, 1));
-    assert_eq!(state_of(&child_legacy_pub), (0, 1));
+    assert_eq!(state_of(&child_legacy_pub_unsettled), (0, 1));
+    assert_eq!(state_of(&child_legacy_pub_settled), (1, 2));
     assert_eq!(state_of(&active_child), (0, 1));
     assert_eq!(state_of(&plain_child), (0, 1));
 

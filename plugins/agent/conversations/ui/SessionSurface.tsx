@@ -392,7 +392,7 @@ export function createConversationUi(
   context: UiContext<UiHost, JSX.Element>,
   host: Host,
   window: ConversationWindow,
-  side?: { browsing: Browsing },
+  side?: { browsing: Browsing; botSession?: ReturnType<typeof signal<string | null | undefined>> },
 ) {
   const runtime = context.runtime;
   const shell = signal<ConversationShell | null>(null);
@@ -1783,7 +1783,7 @@ export function createConversationUi(
   // The Bot is one persistent Session per installation; the first open creates it
   // in the current conversation's workspace, later opens return the same Session.
   // `undefined` until the Host has answered; then the Bot Session or `null` for none.
-  const botSession = signal<string | null | undefined>(undefined);
+  const botSession = side?.botSession ?? signal<string | null | undefined>(undefined);
   const botWorkers = createBotWorkers(
     host,
     () => botSession() ?? null,
@@ -2091,7 +2091,7 @@ export function createConversationUi(
     if (alive) botSession.set(head.sessionId ?? null);
     return head.sessionId ?? null;
   };
-  void refreshBotSession().catch(() => {});
+  if (!side?.botSession) void refreshBotSession().catch(() => {});
   const commandBot = (context: ActionContext) => {
     const sessionId = context.sessionId;
     if (!closeCommand(context)) return;
@@ -3605,6 +3605,7 @@ export function createConversationUi(
     focused: paneFocused,
     command: invokeOwn,
     browsing,
+    botSession,
     sessionHandle,
     navigation(input: ConversationNavigationInput<JSX.Element>) {
       bind(input.shell);
