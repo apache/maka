@@ -295,9 +295,7 @@ mod tests {
         .await;
 
         let owner = Arc::new(RootOwner::open(&root_path, &namespaces).unwrap());
-        let store = RootStore::open(owner, &up_to_v81())
-            .await
-            .unwrap();
+        let store = RootStore::open(owner, &up_to_v81()).await.unwrap();
         let launch = store.application_launch().await.unwrap().unwrap();
         assert_eq!(launch.configuration["endpoints"]["notes"], notes_ep);
         assert_eq!(
@@ -337,9 +335,7 @@ mod tests {
         )
         .await;
         let owner1 = Arc::new(RootOwner::open(&root1, &ns1).unwrap());
-        let store1 = RootStore::open(owner1, &up_to_v81())
-            .await
-            .unwrap();
+        let store1 = RootStore::open(owner1, &up_to_v81()).await.unwrap();
         let launch1 = store1.application_launch().await.unwrap().unwrap();
         assert!(launch1.configuration["endpoints"].get("notes").is_none());
         store1.close().await.unwrap();
@@ -365,9 +361,7 @@ mod tests {
         )
         .await;
         let owner2 = Arc::new(RootOwner::open(&root2, &ns2).unwrap());
-        let store2 = RootStore::open(owner2, &up_to_v81())
-            .await
-            .unwrap();
+        let store2 = RootStore::open(owner2, &up_to_v81()).await.unwrap();
         let launch2 = store2.application_launch().await.unwrap().unwrap();
         assert!(launch2.configuration["endpoints"].get("notes").is_none());
         store2.close().await.unwrap();
@@ -393,9 +387,7 @@ mod tests {
         )
         .await;
         let owner3 = Arc::new(RootOwner::open(&root3, &ns3).unwrap());
-        let store3 = RootStore::open(owner3, &up_to_v81())
-            .await
-            .unwrap();
+        let store3 = RootStore::open(owner3, &up_to_v81()).await.unwrap();
         let launch3 = store3.application_launch().await.unwrap().unwrap();
         assert!(launch3.configuration["endpoints"].get("notes").is_none());
         store3.close().await.unwrap();
@@ -421,9 +413,7 @@ mod tests {
         )
         .await;
         let owner4 = Arc::new(RootOwner::open(&root4, &ns4).unwrap());
-        let store4 = RootStore::open(owner4, &up_to_v81())
-            .await
-            .unwrap();
+        let store4 = RootStore::open(owner4, &up_to_v81()).await.unwrap();
         let launch4 = store4.application_launch().await.unwrap().unwrap();
         assert!(launch4.configuration["endpoints"].get("notes").is_none());
         store4.close().await.unwrap();
