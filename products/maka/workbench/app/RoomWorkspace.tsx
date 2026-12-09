@@ -608,6 +608,7 @@ export function createRoomWorkspace(options: {
   const navigationView = (modeSwitch: JSX.Element) => {
     const searchHovered = signal(false);
     const searchFocused = signal(false);
+    let searchInput: InputRef | undefined;
     return (
       <HostProvider value={host}>
         <View
@@ -645,6 +646,8 @@ export function createRoomWorkspace(options: {
               <Text style={{ color: C.secondary, fontSize: fontSizes.body }}>{tr('New room')}</Text>
             </Button>
             <View
+              onPress={() => searchInput?.focus()}
+              focusable={false}
               onMouseEnter={() => searchHovered.set(true)}
               onMouseLeave={() => searchHovered.set(false)}
               onFocusIn={() => searchFocused.set(true)}
@@ -667,6 +670,9 @@ export function createRoomWorkspace(options: {
             >
               <Icon name="search" color={C.secondary} />
               <Input
+                ref={(node) => {
+                  searchInput = node;
+                }}
                 accessibilityLabel={tr('Search rooms…')}
                 placeholder={tr('Search rooms…')}
                 value={searchQuery()}
