@@ -69,6 +69,8 @@ export interface DraftVault {
   getTab(tabKey: string): RememberedTabEntry | undefined;
   setTab(tabKey: string, entry: RememberedTabEntry): void;
   deleteTab(tabKey: string): void;
+  trackPendingFlush(docKey: string, promise: Promise<unknown>): void;
+  awaitPendingFlush(docKey: string): Promise<void>;
   migratePersonalId(fromId: string, toId: string): void;
   mergeInto(other: DraftVault): void;
 }
@@ -81,6 +83,7 @@ export function createDraftVault(): DraftVault {
   let mergedTarget: DraftVault | null = null;
   const discardedThrough = new Map<string, number>();
   const rememberedTabs = new Map<string, RememberedTabEntry>();
+  const pendingFlushes = new Map<string, Set<Promise<void>>>();
 
   const nextVersion = (): number => {
     versionCounter += 1;
@@ -159,6 +162,41 @@ export function createDraftVault(): DraftVault {
     rememberedTabs.delete(tabKey);
   };
 
+  const trackPendingFlush = (docKey: string, promise: Promise<unknown>): void => {
+    if (mergedTarget) {
+      mergedTarget.trackPendingFlush(docKey, promise);
+      return;
+    }
+    const settled = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    let set = pendingFlushes.get(docKey);
+    if (!set) {
+      set = new Set();
+      pendingFlushes.set(docKey, set);
+    }
+    set.add(settled);
+    void settled.finally(() => {
+      const cur = pendingFlushes.get(docKey);
+      if (!cur) return;
+      cur.delete(settled);
+      if (cur.size === 0) pendingFlushes.delete(docKey);
+    });
+  };
+
+  const awaitPendingFlush = async (docKey: string): Promise<void> => {
+    if (mergedTarget) {
+      await mergedTarget.awaitPendingFlush(docKey);
+      return;
+    }
+    while (true) {
+      const set = pendingFlushes.get(docKey);
+      if (!set || set.size === 0) return;
+      await Promise.all(Array.from(set));
+    }
+  };
+
   const migratePersonalId = (fromId: string, toId: string): void => {
     if (fromId === toId) return;
     const oldKey = docKeyOf({ kind: 'personal', id: fromId });
@@ -180,6 +218,13 @@ export function createDraftVault(): DraftVault {
       migratedTo.set(oldKey, { targetKey: newKey, editVersion: existing.editVersion });
       drafts.set(newKey, existing);
     }
+    const pending = pendingFlushes.get(oldKey);
+    if (pending) {
+      pendingFlushes.delete(oldKey);
+      for (const p of pending) {
+        trackPendingFlush(newKey, p);
+      }
+    }
     for (const [tabKey, entry] of rememberedTabs) {
       if (entry.target.kind === 'personal' && entry.target.id === fromId) {
         rememberedTabs.set(tabKey, { ...entry, target: newTarget });
@@ -197,6 +242,12 @@ export function createDraftVault(): DraftVault {
     for (const [tabKey, entry] of rememberedTabs) {
       other.setTab(tabKey, entry);
     }
+    for (const [key, set] of pendingFlushes) {
+      for (const p of set) {
+        other.trackPendingFlush(key, p);
+      }
+    }
+    pendingFlushes.clear();
     mergedTarget = other;
     for (const [id, read] of liveReaders) {
       other.registerLiveDraft(id, read);
@@ -216,6 +267,8 @@ export function createDraftVault(): DraftVault {
     getTab,
     setTab,
     deleteTab,
+    trackPendingFlush,
+    awaitPendingFlush,
     migratePersonalId,
     mergeInto,
   };
@@ -719,6 +772,8 @@ export function createNotesDocSession(options: {
     openError = null;
     emit();
     try {
+      await backend.vault().awaitPendingFlush(docKeyOf({ kind: 'workspace', target }));
+      if (!alive || opening !== attempt) return false;
       const view = await backend.readWorkspace(target);
       if (!alive || opening !== attempt) return false;
       if (view.kind === 'text') {
@@ -760,6 +815,12 @@ export function createNotesDocSession(options: {
     openError = null;
     emit();
     try {
+      if (initialTargetId) {
+        await backend
+          .vault()
+          .awaitPendingFlush(docKeyOf({ kind: 'personal', id: initialTargetId }));
+        if (!alive || opening !== attempt) return false;
+      }
       let resolvedId: string;
       let content: string;
       let revision: string;
@@ -1196,8 +1257,10 @@ export function createNotesDocSession(options: {
     unregisterLiveDraft();
     const inflight = doc?.inflightSave ?? null;
     const flushing = finalSnapshot && !inflight ? flushSave() : null;
+    if (finalSnapshot && flushing) {
+      vault.trackPendingFlush(finalSnapshot.docKey, flushing);
+    }
     alive = false;
-    void flushing;
     clearSaveTimer();
     doc?.stopWatch();
 
@@ -1207,7 +1270,7 @@ export function createNotesDocSession(options: {
         snap.markdown !== inflight.markdown ||
         snap.baseVersion !== inflight.expectedVersion ||
         snap.docKey !== inflight.docKey;
-      void inflight.promise.then(async (prev) => {
+      const followUp = inflight.promise.then(async (prev) => {
         if (prev.kind === 'failed') return;
         if (!needsFollowUp) {
           vault.clear(snap.docKey, snap.editVersion);
@@ -1253,6 +1316,7 @@ export function createNotesDocSession(options: {
           });
         }
       });
+      vault.trackPendingFlush(snap.docKey, followUp);
     }
   };
 

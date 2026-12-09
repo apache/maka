@@ -926,3 +926,70 @@ test('resolveConflict(false) ignores stale r1 conflict reply for r2 and commits 
   assert.equal(hR3.personal.get('a')?.content, '# Theirs r3');
   hR3.session.dispose();
 });
+
+test('reopening a note while a disposed session is finishing its follow-up save waits cleanly without blocking other notes', async () => {
+  const save1Gate = deferred();
+  const save2Gate = deferred();
+  const vault = createDraftVault();
+  const personal = new Map([
+    ['a', { id: 'a', content: '# Note A', revision: 'rA1' }],
+    ['b', { id: 'b', content: '# Note B', revision: 'rB1' }],
+  ]);
+
+  let saveIndex = 0;
+  const savePersonal = async (id, content, expectedRevision) => {
+    saveIndex += 1;
+    if (saveIndex === 1) await save1Gate.promise;
+    if (saveIndex === 2) await save2Gate.promise;
+    const cur = personal.get(id);
+    if (!cur) return { kind: 'not_found' };
+    if (cur.revision !== expectedRevision) {
+      return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+    }
+    const nextRev = `${cur.revision}+1`;
+    personal.set(id, { id, content, revision: nextRev });
+    return { kind: 'saved', version: nextRev, diskText: content };
+  };
+
+  const readPersonal = async (id) => personal.get(id) ?? null;
+  const s1 = makeHarness({ vault, personal, readPersonal, savePersonal });
+  await s1.session.openPersonal('a');
+  s1.editor.setBody('# A');
+  s1.session.markEditorUpdated(s1.editor.getDocJson());
+  const save1 = s1.session.flushSave();
+
+  s1.editor.setBody('# AB');
+  s1.session.markEditorUpdated(s1.editor.getDocJson());
+  s1.session.dispose('tab-a', undefined);
+
+  // First save commits A; dispose follow-up starts saving AB and pauses at save2Gate.
+  save1Gate.resolve();
+  await save1;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(personal.get('a')?.content, '# A');
+
+  // Opening a different note must not be blocked by note A's pending follow-up save.
+  const sOther = makeHarness({ vault, personal, readPersonal, savePersonal });
+  assert.equal(await sOther.session.openPersonal('b'), true);
+  assert.equal(sOther.editor.body, '# Note B');
+  sOther.session.dispose();
+
+  // Switching back to note A while AB is still in flight waits for AB, then opens cleanly.
+  const s2 = makeHarness({ vault, personal, readPersonal, savePersonal });
+  const reopenPromise = s2.session.openPersonal('a');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(s2.session.loading, true);
+
+  save2Gate.resolve();
+  assert.equal(await reopenPromise, true);
+  assert.equal(s2.editor.body, '# AB');
+  assert.equal(s2.session.current?.save.kind, 'clean');
+  assert.equal(s2.session.current?.version, 'rA1+1+1');
+
+  s2.editor.setBody('# ABC');
+  s2.session.markEditorUpdated(s2.editor.getDocJson());
+  assert.equal(await s2.session.flushSave(), true);
+  assert.equal(personal.get('a')?.content, '# ABC');
+  assert.equal(s2.session.current?.save.kind, 'clean');
+  s2.session.dispose();
+});
