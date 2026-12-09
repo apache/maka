@@ -139,8 +139,11 @@ export function RoomView(props: {
     platform.idiom !== 'terminal' &&
     sidePaneRoom(navigationDocked(), previewDocked()) > 0;
 
+  // Hidden, Rooms only drops its floating navigation: the sidebar it shares with Conversations
+  // is not its to collapse.
   effect(() => {
-    if (navigationFits() || !input.active() || !input.visible()) closeNavigation();
+    if (!input.active() || !input.visible()) floatingNavigation.set(false);
+    else if (navigationFits()) closeNavigation();
   });
 
   const openAgentFromRoom = (id: string) => {

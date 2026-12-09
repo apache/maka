@@ -21,12 +21,10 @@ import {
   batch,
   cleanup,
   computed,
-  createAnimatedValue,
   effect,
   Image,
   keymap,
   platform,
-  reduceMotion,
   signal,
   Storage,
   Text,
@@ -109,7 +107,6 @@ import { currentLocale, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
 import {
   Button,
-  durations,
   bodyTextStyle,
   C,
   controlHoverStyle,
@@ -393,6 +390,21 @@ function App(
     }
   });
   const lastAgent = signal<Selection | null>(selection().kind === 'agent' ? selection() : null);
+  // The room shown last, so Rooms reopens it and its timeline stays mounted while hidden.
+  const lastRoom = signal<Selection | null>(selection().kind === 'room' ? selection() : null);
+  effect(() => {
+    const route = selection();
+    if (route.kind === 'room') lastRoom.set(route);
+  });
+  const lastRoomId = (root: string) => {
+    const room = lastRoom();
+    return room?.rootId === root ? room.sessionId : null;
+  };
+  // Rooms mounts on its first visit to a root and stays mounted, hidden, while Conversations shows.
+  const roomsRoot = signal<string | null>(selection().kind === 'room' ? selection().rootId : null);
+  effect(() => {
+    if (workspaceMode() === 'rooms') roomsRoot.set(rootId());
+  });
   const settingsOpened = signal(saved?.settings !== null && saved?.settings !== undefined);
   const settingsMounted = signal(settingsOpened());
   const settingsModel = signal<ModelSelection | undefined>(saved?.settings?.model);
@@ -1254,7 +1266,14 @@ function App(
           preview.set(null);
           roomWorkspace.set(null);
         });
-      } else if (next.kind === 'room' && next.sessionId && roomWorkspace()) {
+      } else if (
+        original.kind === 'room' &&
+        next.kind === 'room' &&
+        next.sessionId &&
+        roomWorkspace()
+      ) {
+        // selectRoom only accepts a route that is already a room; from Conversations the
+        // selection below opens it.
         if (!(await roomWorkspace()!.open(next.sessionId)) || !current()) return false;
       }
       if (next.kind === 'agent' && next.sessionId !== original.sessionId) lastAgent.set(next);
@@ -1278,6 +1297,9 @@ function App(
           }
         }
       });
+      // A Rooms view kept from an earlier visit opens the room now that the route is a room.
+      if (original.kind !== 'room' && next.kind === 'room' && next.sessionId && roomWorkspace())
+        await roomWorkspace()!.open(next.sessionId);
       return true;
     } catch (reason) {
       reportRoots(reason);
@@ -1695,7 +1717,11 @@ function App(
         rootId: rootId(),
         kind: mode === 'rooms' ? 'room' : 'agent',
         sessionId:
-          mode === 'conversations' && previous?.rootId === rootId() ? previous.sessionId : null,
+          mode === 'rooms'
+            ? lastRoomId(rootId())
+            : previous?.rootId === rootId()
+              ? previous.sessionId
+              : null,
       },
       () => alive && !blocked() && generation === navigationGeneration,
       options,
@@ -1995,7 +2021,7 @@ function App(
   );
   cleanup(
     props.saveWith(async () => {
-      await roomWorkspace()?.flush();
+      if (workspaceMode() === 'rooms') await roomWorkspace()?.flush();
       return {
         selection: selection(),
         showComputers: showComputers(),
@@ -2246,8 +2272,8 @@ function App(
           </View>
         </If>
       </WorkspaceSurface>
-      <If when={workspaceMode() === 'rooms'}>
-        <WorkspaceSurface visible={() => !settingsOpened()}>
+      <If when={roomsRoot() === rootId()}>
+        <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'rooms'}>
           <If when={currentReconnectingLive()}>
             <View
               style={{
@@ -2279,7 +2305,7 @@ function App(
                   };
                   return owner?.renderView(configuration.rooms, roomWorkspaceView, {
                     directory: roomDirectory,
-                    sessionId: () => current()?.sessionId ?? null,
+                    sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
                     selectRoom: (id) => {
                       const route = current();
                       if (!alive || !route || viewRuntime() !== owner) return false;
@@ -2288,7 +2314,7 @@ function App(
                     },
                     agentSessionId: () => lastAgent()?.sessionId ?? null,
                     active: () => workspaceMode() === 'rooms',
-                    visible: () => !settingsOpened(),
+                    visible: () => !settingsOpened() && workspaceMode() === 'rooms',
                     blocked,
                     sidebarExpanded,
                     setSidebarExpanded: sidebarExpanded.set,
@@ -2541,11 +2567,9 @@ function RootPluginInstances(props: {
   return <PluginInstances plugins={plugins} />;
 }
 
+// Top-level workspaces swap within one frame, as desktop apps do: a fade over the whole window
+// reads as a reload.
 function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) {
-  const opacity = createAnimatedValue(props.visible() ? 1 : 0);
-  effect(() => {
-    void opacity.timing(props.visible() ? 1 : 0, { duration: reduceMotion() ? 0 : durations.fast });
-  });
   return (
     <View
       style={{
@@ -2553,10 +2577,6 @@ function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) 
         flexDirection: 'column',
         minHeight: 0,
         display: props.visible() ? 'flex' : 'none',
-        opacity,
-        transform: [
-          { translateY: opacity.interpolate({ inputRange: [0, 1], outputRange: [6, 0] }) },
-        ],
       }}
     >
       {props.children}
