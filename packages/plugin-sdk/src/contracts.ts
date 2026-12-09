@@ -24489,6 +24489,11 @@ export const contracts: {
                   usage: {
                     $ref: '#/$defs/ModelUsage',
                   },
+                  modelTimeMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
                   diagnostic: {
                     type: ['string', 'null'],
                   },
@@ -82256,6 +82261,25 @@ export const contracts: {
                   $ref: '#/$defs/PromptTemplate',
                 },
               },
+              imageGeneration: {
+                $ref: '#/$defs/ImageGenerationPolicy',
+              },
+              imageGenerationChoices: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsImageGenerationChoice',
+                },
+              },
+              imageGenerationResolved: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsImageGenerationChoice',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: [
@@ -82274,6 +82298,9 @@ export const contracts: {
               'shell',
               'decisions',
               'promptTemplates',
+              'imageGeneration',
+              'imageGenerationChoices',
+              'imageGenerationResolved',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -82418,6 +82445,68 @@ export const contracts: {
               PromptTemplatePinAction: {
                 type: 'string',
                 enum: ['send', 'insert'],
+              },
+              ImageGenerationPolicy: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'auto',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'disabled',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'target',
+                      },
+                      connectionId: {
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'connectionId', 'modelId'],
+                  },
+                ],
+              },
+              SettingsImageGenerationChoice: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  connectionName: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'connectionName', 'modelId', 'label'],
               },
             },
           },
@@ -88905,6 +88994,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'templates'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'image_generation',
+                      },
+                      value: {
+                        $ref: '#/$defs/ImageGenerationPolicy',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
                 ],
               },
               MessagePredictionSettings: {
@@ -89041,6 +89144,49 @@ export const contracts: {
               PromptTemplatePinAction: {
                 type: 'string',
                 enum: ['send', 'insert'],
+              },
+              ImageGenerationPolicy: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'auto',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'disabled',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'target',
+                      },
+                      connectionId: {
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'connectionId', 'modelId'],
+                  },
+                ],
               },
             },
           },

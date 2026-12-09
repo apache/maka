@@ -1673,6 +1673,18 @@ export type ProfileAvatar = 'blue' | 'green' | 'rose' | 'amber';
 export type Mode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type ShellPreference = 'auto' | 'git_bash';
 export type PromptTemplatePinAction = 'send' | 'insert';
+export type ImageGenerationPolicy =
+  | {
+      mode: 'auto';
+    }
+  | {
+      mode: 'disabled';
+    }
+  | {
+      mode: 'target';
+      connectionId: string;
+      modelId: string;
+    };
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {
@@ -1757,6 +1769,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'prompt_templates';
       templates: PromptTemplate[];
+    }
+  | {
+      kind: 'image_generation';
+      value: ImageGenerationPolicy;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -7171,6 +7187,9 @@ export interface SettingsAssistantPreferences {
   shell: ShellPolicy;
   decisions: DecisionPolicy;
   promptTemplates: PromptTemplate[];
+  imageGeneration: ImageGenerationPolicy;
+  imageGenerationChoices: SettingsImageGenerationChoice[];
+  imageGenerationResolved?: SettingsImageGenerationChoice | null;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7202,6 +7221,12 @@ export interface PromptTemplate {
   content: string;
   updatedAt: number;
   pinAction?: PromptTemplatePinAction | null;
+}
+export interface SettingsImageGenerationChoice {
+  connectionId: string;
+  connectionName: string;
+  modelId: string;
+  label: string;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;

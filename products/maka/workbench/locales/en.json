@@ -4261,5 +4261,20 @@
   "Could not update the plugin.": "Could not update the plugin.",
   "Could not remove the plugin.": "Could not remove the plugin.",
   "Remove plugin": "Remove plugin",
-  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "This removes the plugin and all of its instances from this Host. Your other settings stay intact."
+  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "This removes the plugin and all of its instances from this Host. Your other settings stay intact.",
+  "Automatically check and download updates": "Automatically check and download updates",
+  "Check for and download updates in the background.": "Check for and download updates in the background.",
+  "Schedule daily restart to install updates": "Schedule daily restart to install updates",
+  "Restart at the scheduled time when no tasks are running.": "Restart at the scheduled time when no tasks are running.",
+  "Daily restart time": "Daily restart time",
+  "Restart hour": "Restart hour",
+  "Restart minute": "Restart minute",
+  "Restarting in {seconds}s to update to {version}": "Restarting in {seconds}s to update to {version}",
+  "Restart now": "Restart now",
+  "Skip this time": "Skip this time",
+  "Image generation": "Image generation",
+  "Generate image": "Generate image",
+  "Aspect ratio": "Aspect ratio",
+  "Saved to": "Saved to",
+  "Revised prompt": "Revised prompt"
 }

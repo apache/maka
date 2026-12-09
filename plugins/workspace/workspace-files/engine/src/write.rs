@@ -132,6 +132,51 @@ impl MutationExecutor {
 }
 
 impl MutationExecutor {
+    /// Atomically validate and write raw bytes to a workspace-relative path
+    /// through the same capability handle, symlink refusal, and policy ceiling
+    /// as Write/Edit/Patch.
+    pub async fn write_bytes(
+        &self,
+        relative: PathBuf,
+        bytes: Vec<u8>,
+        create_parents: bool,
+        cancellation: CancellationToken,
+    ) -> Result<(), ToolError> {
+        let authority = self
+            .authority
+            .clone()
+            .ok_or_else(|| failed("Write authority is disabled"))?;
+        let coordinator = self.coordinator.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let worker_started = started.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = coordinator
+                .mutation
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            check_cancelled(&cancellation)?;
+            let route = authority
+                .publication_route(&relative)?
+                .ok_or_else(|| failed("Write requires a captured workspace root"))?;
+            let target = crate::write_target::Target::capture_in_route(
+                route,
+                crate::write_target::ReadMode::None,
+                create_parents,
+            )?;
+            target.apply(&bytes, &cancellation, &worker_started)
+        })
+        .await
+        .map_err(|error| {
+            if started.load(Ordering::SeqCst) {
+                ToolError::OutcomeUnknown(format!(
+                    "write worker failed after mutation started: {error}"
+                ))
+            } else {
+                failed(format!("write worker failed before mutation: {error}"))
+            }
+        })?
+    }
+
     pub fn publish_change(
         &self,
         change: crate::publication::PublicationChange,

@@ -651,7 +651,7 @@ async fn exercise(scenario: Scenario) {
                             "sessionId":session,"through":observed["through"],"position":user["position"]
                         }), Attachments::new()).await;
                         if trace["requests"].as_array().unwrap().iter().any(|request|
-                            request["purpose"] == "summary" && request["finished"]["outcome"] == "success"
+                            request["purpose"] == "summary" && request["finished"]["outcome"] == "success" && request["finished"]["modelTimeMs"].as_u64().is_some()
                         ) {
                             break;
                         }

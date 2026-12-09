@@ -148,6 +148,27 @@ impl Credential {
                 definition,
             },
             context,
+            None,
+        )
+        .await
+    }
+
+    /// Force a single refresh when upstream rejected `rejected_basis` (e.g. HTTP 401).
+    /// If another caller already advanced past `rejected_basis`, reuse that generation.
+    pub async fn force_refresh_native(
+        &self,
+        rejected_basis: maka_agent_facts::configuration::CredentialVersionBasis,
+        identity: Identity,
+        definition: Arc<maka_agent_ports::provider::Definition>,
+        context: Context,
+    ) -> Result<ProviderCredential, ModelError> {
+        self.resolve_provider(
+            RefreshProvider {
+                identity,
+                definition,
+            },
+            context,
+            Some(rejected_basis),
         )
         .await
     }
@@ -156,6 +177,7 @@ impl Credential {
         &self,
         provider: RefreshProvider,
         context: Context,
+        force_if_basis: Option<maka_agent_facts::configuration::CredentialVersionBasis>,
     ) -> Result<ProviderCredential, ModelError> {
         if provider.identity() != &self.snapshot.target().provider {
             return Err(failure("Provider does not match credential recipient"));
@@ -167,7 +189,7 @@ impl Credential {
         };
         let resolved = self
             .generation
-            .resolve(provider, connection, context)
+            .resolve(provider, connection, context, force_if_basis)
             .await?;
         // Re-observe through this request's store-bound handle: metadata and
         // routing are per request, while only the login generation is shared.
@@ -199,64 +221,90 @@ impl Generation {
         &self,
         provider: RefreshProvider,
         connection: Connection,
-        mut context: Context,
+        context: Context,
+        force_if_basis: Option<maka_agent_facts::configuration::CredentialVersionBasis>,
     ) -> Result<ProviderCredential, ModelError> {
-        if self.shutdown.is_cancelled() || self.superseded.is_cancelled() {
-            return Err(ModelError::Cancelled);
-        }
-        let mut receiver = {
-            let mut flight = self.flight.lock().unwrap();
-            if let Some(receiver) = &*flight {
-                receiver.clone()
-            } else {
-                let (sender, receiver) = watch::channel(None);
-                *flight = Some(receiver.clone());
-                let state = self.state.clone();
-                let shutdown = self.shutdown.clone();
-                let superseded = self.superseded.clone();
-                let flight = self.flight.clone();
-                // A cancelled request waiter cannot cancel an accepted exchange.
-                context.cancellation = shutdown.child_token();
-                let span = tracing::warn_span!("agent_credential_refresh", connection_id = %connection.id,
-                    provider = %provider.identity().name);
-                self.workers.spawn(
-                    async move {
-                        let mut state = state.lock().await;
-                        let result = if superseded.is_cancelled() {
-                            Err(failure("Provider credential was superseded"))
-                        } else {
-                            state
-                                .resolve(provider, connection, context, &shutdown, &superseded)
-                                .await
-                        };
-                        sender.send_replace(Some(result));
-                        *flight.lock().unwrap() = None;
-                    }
-                    .instrument(span),
-                );
-                receiver
+        let mut provider = Some(provider);
+        let mut connection = Some(connection);
+        let mut context = Some(context);
+        loop {
+            if self.shutdown.is_cancelled() || self.superseded.is_cancelled() {
+                return Err(ModelError::Cancelled);
             }
-        };
-        let result = receiver
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| {
-                if !self.shutdown.is_cancelled() && !self.superseded.is_cancelled() {
-                    tracing::warn!(
-                        stage = "credential_refresh_wait",
-                        cause = "credential_owner_stopped",
-                        "Model preparation failed"
+            let (mut receiver, joined_existing) = {
+                let mut flight = self.flight.lock().unwrap();
+                if let Some(receiver) = &*flight {
+                    (receiver.clone(), true)
+                } else {
+                    let (sender, receiver) = watch::channel(None);
+                    *flight = Some(receiver.clone());
+                    let state = self.state.clone();
+                    let shutdown = self.shutdown.clone();
+                    let superseded = self.superseded.clone();
+                    let flight = self.flight.clone();
+                    let provider = provider.take().expect("provider available for flight");
+                    let connection = connection.take().expect("connection available for flight");
+                    let mut context = context.take().expect("context available for flight");
+                    let force_basis = force_if_basis.clone();
+                    // A cancelled request waiter cannot cancel an accepted exchange.
+                    context.cancellation = shutdown.child_token();
+                    let span = tracing::warn_span!("agent_credential_refresh", connection_id = %connection.id,
+                        provider = %provider.identity().name);
+                    self.workers.spawn(
+                        async move {
+                            let mut state = state.lock().await;
+                            let result = if superseded.is_cancelled() {
+                                Err(failure("Provider credential was superseded"))
+                            } else {
+                                state
+                                    .resolve(
+                                        provider,
+                                        connection,
+                                        context,
+                                        force_basis.as_ref(),
+                                        &shutdown,
+                                        &superseded,
+                                    )
+                                    .await
+                            };
+                            *flight.lock().unwrap() = None;
+                            sender.send_replace(Some(result));
+                        }
+                        .instrument(span),
                     );
+                    (receiver, false)
                 }
-                failure("Credential owner stopped before settlement")
-            })?
-            .as_ref()
-            .expect("settled result")
-            .clone();
-        if self.superseded.is_cancelled() {
-            return Err(failure("Provider credential was superseded"));
+            };
+            let result = receiver
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| {
+                    if !self.shutdown.is_cancelled() && !self.superseded.is_cancelled() {
+                        tracing::warn!(
+                            stage = "credential_refresh_wait",
+                            cause = "credential_owner_stopped",
+                            "Model preparation failed"
+                        );
+                    }
+                    failure("Credential owner stopped before settlement")
+                })?
+                .as_ref()
+                .expect("settled result")
+                .clone();
+            if self.superseded.is_cancelled() {
+                return Err(failure("Provider credential was superseded"));
+            }
+            if joined_existing
+                && let Some(rejected) = &force_if_basis
+                && let Ok(ref cred) = result
+                && cred.basis() == rejected
+            {
+                // The in-flight resolution did not advance past the rejected basis;
+                // start a forced refresh now.
+                continue;
+            }
+            return result;
         }
-        result
     }
 }
 

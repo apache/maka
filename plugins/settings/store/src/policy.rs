@@ -229,6 +229,29 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn set_image_generation(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::ImageGenerationPolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_image_generation", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetImageGeneration {
+            value,
+        } = input.operation
+        else {
+            unreachable!("normalized set_image_generation operation")
+        };
+        self.update_policy(expected_revision, move |policy| {
+            policy.image_generation = value
+        })
+        .await
+    }
+
     pub async fn set_shell(
         &self,
         expected_revision: u64,

@@ -81,6 +81,7 @@ export function createDecisionModelSettings(
   host: Host,
   operations: SettingsOperations,
   active: () => boolean,
+  onPreferencesCommitted?: (revision: number) => void,
 ) {
   const snapshot = signal<DecisionsSnapshot | null>(null);
   const draft = signal<DecisionsSettings | null>(null);
@@ -316,6 +317,7 @@ export function createDecisionModelSettings(
       if (reply.kind === 'committed' && typeof reply.revision === 'number') {
         preferencesRevision.set(reply.revision);
         policy.set(next);
+        onPreferencesCommitted?.(reply.revision);
         return;
       }
       if (reply.kind === 'revision_conflict') {
@@ -373,6 +375,9 @@ export function createDecisionModelSettings(
     load,
     loadPreferences,
     observePreferences,
+    syncPreferencesRevision: (nextRevision: number) => {
+      if (preferencesRevision() !== null) preferencesRevision.set(nextRevision);
+    },
     edit,
     selectProtocol,
     save,

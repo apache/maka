@@ -94,6 +94,41 @@ impl Directory {
         parent.open_with(name, options.clone().follow(FollowSymlinks::No))
     }
 
+    /// Create missing parent directories under this capability without ever
+    /// following symlinks or crossing read-only/denied policy boundaries.
+    pub(crate) fn ensure_write_parents(&self, relative: &Path) -> io::Result<()> {
+        self.check(relative, Access::Write)?;
+        let Some(parent) = relative.parent() else {
+            return Ok(());
+        };
+        let mut dir = self.inner.try_clone()?;
+        let mut prefix = PathBuf::new();
+        for part in parent.components() {
+            match part {
+                Component::CurDir => continue,
+                Component::Normal(name) => {
+                    prefix.push(name);
+                    match dir.open_dir_nofollow(name) {
+                        Ok(next) => dir = next,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            self.check(&prefix, Access::Write)?;
+                            dir.create_dir(name)?;
+                            dir = dir.open_dir_nofollow(name)?;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Write does not support parent (..) path components",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes already refuse every symlink and parent component. Retain the
     /// directory capability after authorizing the exact name, including missing
     /// targets; read-only metadata cannot be created or replaced through Write.

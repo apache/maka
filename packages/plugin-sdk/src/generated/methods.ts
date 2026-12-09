@@ -3766,6 +3766,18 @@ export type SettingsAssistantPreferencesOutput_Mode =
   | 'danger-full-access';
 export type SettingsAssistantPreferencesOutput_ShellPreference = 'auto' | 'git_bash';
 export type SettingsAssistantPreferencesOutput_PromptTemplatePinAction = 'send' | 'insert';
+export type SettingsAssistantPreferencesOutput_ImageGenerationPolicy =
+  | {
+      mode: 'auto';
+    }
+  | {
+      mode: 'disabled';
+    }
+  | {
+      mode: 'target';
+      connectionId: string;
+      modelId: string;
+    };
 export type SettingsCatalogModelsInput_CatalogModelReference = Runtime.CatalogModelReference;
 export type SettingsChannelPairInput_SettingsChannelPairingDecision =
   | 'pending'
@@ -6598,6 +6610,9 @@ export interface ServiceMethods {
         shell: SettingsAssistantPreferencesOutput_ShellPolicy;
         decisions: SettingsAssistantPreferencesOutput_DecisionPolicy;
         promptTemplates: SettingsAssistantPreferencesOutput_PromptTemplate[];
+        imageGeneration: SettingsAssistantPreferencesOutput_ImageGenerationPolicy;
+        imageGenerationChoices: SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice[];
+        imageGenerationResolved: SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
       };
     };
     catalogModels: {
@@ -9058,6 +9073,7 @@ export interface AgentHistoryRequestsOutput_AgentHistoryRequestFinished {
   at: number;
   outcome: AgentHistoryRequestsOutput_UsageOutcome;
   usage: AgentHistoryRequestsOutput_ModelUsage;
+  modelTimeMs?: number | null;
   diagnostic?: string | null;
   [k: string]: unknown | undefined;
 }
@@ -10432,6 +10448,12 @@ export interface SettingsAssistantPreferencesOutput_PromptTemplate {
   content: string;
   updatedAt: number;
   pinAction?: SettingsAssistantPreferencesOutput_PromptTemplatePinAction | null;
+}
+export interface SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice {
+  connectionId: string;
+  connectionName: string;
+  modelId: string;
+  label: string;
 }
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;

@@ -113,6 +113,12 @@ impl Tools {
         })
     }
 
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools
+            .as_ref()
+            .is_some_and(|tools| tools.catalog.contains(name))
+    }
+
     pub fn finish_signal(&self) -> CancellationToken {
         self.tools
             .as_ref()

@@ -24,6 +24,16 @@ use uuid::Uuid;
 use crate::{ConfigError, ConfigurationStore, Result, TransactionMode};
 
 impl ConfigurationStore {
+    pub async fn catalog_revision(&self) -> Result<u64> {
+        self.transaction(TransactionMode::Deferred, |tx| {
+            let revision: i64 = tx
+                .prepare_cached("SELECT revision FROM connection_catalog WHERE singleton = 1")?
+                .query_row(rusqlite::params![], |row| row.get(0))?;
+            crate::database::unsigned(revision)
+        })
+        .await
+    }
+
     pub async fn catalog(&self) -> Result<ConnectionCatalogSnapshot> {
         self.transaction(TransactionMode::Deferred, read).await
     }

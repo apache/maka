@@ -38,10 +38,6 @@ pub(super) fn from_rows<'a>(
 ) -> Result<Vec<ModelInfo>, Failure> {
     let mut models = Vec::new();
     for row in rows {
-        // Magpie includes image generators when asked for per-model search capabilities.
-        if provider == "magpie" && row["kind"] == "image" {
-            continue;
-        }
         let Some(mut model) = model_info(provider, row)? else {
             continue;
         };
@@ -51,7 +47,7 @@ pub(super) fn from_rows<'a>(
             model.service_tiers =
                 serde::Deserialize::deserialize(tiers).map_err(|_| Failure::InvalidResponse)?;
         }
-        if provider == "magpie" {
+        if provider == "magpie" && row["kind"] != "image" {
             model.capabilities.get_or_insert_default().web_search =
                 Some(row["web_search"] == "native");
         }
@@ -166,12 +162,20 @@ fn model_info(provider: &str, row: &Value) -> Result<Option<ModelInfo>, Failure>
     if contains(tags, "reasoning") {
         capabilities.reasoning = Some(true);
     }
-    if let Some(m) = &modalities
-        && !m.output.is_empty()
-        && !m.output.contains(&ModelModality::Text)
-    {
+    let endpoint_types = optional_array(row.get("supported_endpoint_types"))?;
+    let is_image_kind = row.get("kind").and_then(Value::as_str) == Some("image");
+    let has_image_endpoint = contains(endpoint_types, "image-generation");
+    let outputs_image = modalities
+        .as_ref()
+        .is_some_and(|m| m.output.contains(&ModelModality::Image));
+    let outputs_only_non_text = modalities
+        .as_ref()
+        .is_some_and(|m| !m.output.is_empty() && !m.output.contains(&ModelModality::Text));
+    if outputs_only_non_text || is_image_kind {
         capabilities.chat = Some(false);
-        capabilities.image_generation = m.output.contains(&ModelModality::Image).then_some(true);
+    }
+    if outputs_image || is_image_kind || has_image_endpoint {
+        capabilities.image_generation = Some(true);
     }
     let mut model = ModelInfo::new(id);
     model.display_name = match row

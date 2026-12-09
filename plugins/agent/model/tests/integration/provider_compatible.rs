@@ -37,6 +37,7 @@ fn request(base_url: &str) -> ModelRequest {
         provider: ProviderConfig {
             image_input: None,
             adapter: None,
+            connection_id: None,
             capabilities: Default::default(),
             kind: ProviderKind::OpenaiCompatible {
                 name: "local-gateway".into(),

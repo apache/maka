@@ -65,6 +65,10 @@ impl Connection {
             "desktop",
         )
         .await?;
+        let mut media_roots = vec![root.canonical_path().join("plugin-data")];
+        if let Some(cache) = maka_workbench::note_asset_cache_dir() {
+            media_roots.push(cache);
+        }
         Ok(Self::mount(
             client,
             directory,
@@ -74,6 +78,7 @@ impl Connection {
             epoch,
             runtime,
             HostFilesystem::Native,
+            media_roots,
         ))
     }
 
@@ -86,11 +91,13 @@ impl Connection {
     ) -> Result<Self, String> {
         let (client, directory) =
             maka_workbench::host::admit_in(host, root, directory, "desktop").await?;
+        let media_roots = maka_workbench::note_asset_cache_dir().into_iter().collect();
         Ok(Self::mount(
             client,
             directory,
             runtime,
             HostFilesystem::Remote,
+            media_roots,
         ))
     }
 
@@ -101,9 +108,14 @@ impl Connection {
         #[cfg(not(windows))] epoch: Uuid,
         runtime: Handle,
         filesystem: HostFilesystem,
+        media_roots: Vec<PathBuf>,
     ) -> Self {
         let bindings = Bindings::with_host_filesystem(client, runtime.clone(), filesystem);
-        let mut config = maka_workbench::configuration(bindings.registry(None), runtime);
+        let mut config = maka_workbench::configuration_with_media_roots(
+            bindings.registry(None),
+            runtime,
+            media_roots,
+        );
         config.context = config.context.with(bindings.reload());
         config.data_dir = Some(directory);
         config.assets = Some(bindings.assets());

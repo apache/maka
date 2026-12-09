@@ -866,6 +866,21 @@ impl Client {
             _ => Err("Host status response mismatch".into()),
         }
     }
+    /// Read-only check for whether the Host has no active background tasks or
+    /// invocations in flight. When `allow_observations` is true, passive UI
+    /// subscriptions from idle open desktop windows do not count as busy work.
+    pub async fn is_idle(address: &Path, epoch: Uuid, allow_observations: bool) -> Result<bool> {
+        match control(
+            address,
+            Some(epoch),
+            Request::IdleStatus { allow_observations },
+        )
+        .await?
+        {
+            Response::Idle(result) => result,
+            _ => Err("Host idle status response mismatch".into()),
+        }
+    }
     pub async fn retire(address: &Path, epoch: Uuid) -> Result<bool> {
         Self::retire_with_options(address, epoch, false, true).await
     }
@@ -884,6 +899,27 @@ impl Client {
                 interrupt,
                 allow_idle_connections,
                 refuse_active_sessions: false,
+                allow_observations: false,
+            },
+        )
+        .await?
+        {
+            Response::Retired(result) => result,
+            _ => Err("Host retirement response mismatch".into()),
+        }
+    }
+    /// Atomically retires the Host without interrupting active runs, workers,
+    /// goals, or non-observation invocations, while allowing idle connected
+    /// desktop sessions and their passive read-only UI subscriptions.
+    pub async fn retire_if_idle_allowing_observations(address: &Path, epoch: Uuid) -> Result<bool> {
+        match control(
+            address,
+            Some(epoch),
+            Request::Retire {
+                interrupt: false,
+                allow_idle_connections: true,
+                refuse_active_sessions: false,
+                allow_observations: true,
             },
         )
         .await?
@@ -907,6 +943,7 @@ impl Client {
                 interrupt,
                 allow_idle_connections: false,
                 refuse_active_sessions: interrupt,
+                allow_observations: false,
             },
         )
         .await?

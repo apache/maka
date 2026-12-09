@@ -57,12 +57,11 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         endpoint,
         epoch,
     } = first;
-    let placement = Placement::new(
-        config
-            .data_dir
-            .as_ref()
-            .expect("Host admission sets the client directory"),
-    );
+    let data_dir = config
+        .data_dir
+        .clone()
+        .expect("Host admission sets the client directory");
+    let placement = Placement::new(&data_dir);
     let handle = runtime.handle().clone();
     let detach = Detach::new(bindings, runtime);
     let (active, foreground) = watch::channel(false);
@@ -71,6 +70,7 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
     let (updating_tx, updating_rx) = watch::channel(false);
     let updater = crate::updater::Controller::new(
         root.path().to_path_buf(),
+        data_dir,
         active_host_rx,
         updating_tx,
         shell.exit_sender(),

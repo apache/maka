@@ -3112,6 +3112,11 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             prefs["promptTemplates"].is_array(),
             "assistantPreferences missing promptTemplates after upgrade: {prefs}"
         );
+        assert!(
+            prefs["imageGeneration"]["mode"].is_string()
+                && prefs["imageGenerationChoices"].is_array(),
+            "assistantPreferences missing imageGeneration policy after upgrade: {prefs}"
+        );
 
         // Sessions & full history deserialization.
         for session_id in [
@@ -3570,12 +3575,114 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(channels_snapshot["channels"].is_array(), "{channels_snapshot}");
         assert!(channels_snapshot["installations"].is_array(), "{channels_snapshot}");
 
-        let enabled = call(
+        let image_gen_disabled = call(
             &client,
             "settings",
             "updateAssistantPreferences",
             json!({
                 "expectedRevision": prefs_prompt_templates["revision"],
+                "mutation": {
+                    "kind": "image_generation",
+                    "value": { "mode": "disabled" }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            image_gen_disabled["kind"], "committed",
+            "{image_gen_disabled}"
+        );
+        let prefs_image_gen = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prefs_image_gen["imageGeneration"],
+            json!({ "mode": "disabled" }),
+            "{prefs_image_gen}"
+        );
+        assert!(
+            prefs_image_gen["imageGenerationResolved"].is_null(),
+            "{prefs_image_gen}"
+        );
+
+        let image_gen_target = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_image_gen["revision"],
+                "mutation": {
+                    "kind": "image_generation",
+                    "value": {
+                        "mode": "target",
+                        "connectionId": detail["target"]["connectionId"],
+                        "modelId": "gpt-image-2"
+                    }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(image_gen_target["kind"], "committed", "{image_gen_target}");
+        let prefs_image_gen_target = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prefs_image_gen_target["imageGeneration"],
+            json!({
+                "mode": "target",
+                "connectionId": detail["target"]["connectionId"],
+                "modelId": "gpt-image-2"
+            }),
+            "{prefs_image_gen_target}"
+        );
+
+        let image_gen_auto = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_image_gen_target["revision"],
+                "mutation": {
+                    "kind": "image_generation",
+                    "value": { "mode": "auto" }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(image_gen_auto["kind"], "committed", "{image_gen_auto}");
+        let prefs_image_gen_auto = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prefs_image_gen_auto["imageGeneration"],
+            json!({ "mode": "auto" }),
+            "{prefs_image_gen_auto}"
+        );
+
+        let enabled = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_image_gen_auto["revision"],
                 "mutation": {"kind": "memory", "value": {"enabled": true, "agentReadEnabled": true}}
             }),
             Attachments::new(),

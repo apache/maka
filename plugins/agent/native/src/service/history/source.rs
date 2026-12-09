@@ -329,7 +329,7 @@ async fn timing(
         .transpose()?;
     let (model_tokens, prompt_cache) =
         if finished.is_some() && matches!(&source.spec.backend, BackendSpec::Model { .. }) {
-            data.main_model_usage(source.run)
+            data.main_model_usage(source.run, Some(stop))
                 .await
                 .map_err(|error| error.to_string())?
         } else {

@@ -474,3 +474,68 @@ async fn prompt_templates_default_commit_validate_and_read_legacy_documents() {
     assert_eq!(loaded[0].name, "daily-summary");
     assert_eq!(loaded[0].pin_action, None);
 }
+
+#[tokio::test]
+async fn image_generation_policy_defaults_commits_validates_and_reads_legacy_documents() {
+    use maka_agent_facts::configuration::policy::ImageGenerationPolicy;
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+
+    let initial = store.runtime_policy().await.unwrap();
+    assert_eq!(initial.policy.image_generation, ImageGenerationPolicy::Auto);
+
+    assert!(matches!(
+        store
+            .set_image_generation(
+                0,
+                ImageGenerationPolicy::Target {
+                    connection_id: "  ".into(),
+                    model_id: "gpt-image-2".into(),
+                }
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+
+    let target = ImageGenerationPolicy::Target {
+        connection_id: "conn-magpie".into(),
+        model_id: "codex/gpt-image-2".into(),
+    };
+    assert_eq!(
+        store.set_image_generation(0, target.clone()).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 1 }
+    );
+    store.close().await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        reopened
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .image_generation,
+        target
+    );
+    assert_eq!(
+        reopened
+            .set_image_generation(1, ImageGenerationPolicy::Auto)
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 2 }
+    );
+    reopened.close().await.unwrap();
+
+    let db = database(&owner);
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM runtime_policy WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(doc["policy"].get("imageGeneration").is_none());
+}

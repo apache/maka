@@ -639,35 +639,50 @@ impl Owner {
         }
         self.sync_observers();
     }
-    fn shutdown_if_idle(&mut self) -> Result<bool> {
-        if self.closing {
-            return Ok(true);
-        }
+    fn prepare_idle_retirement(
+        &mut self,
+        allow_observations: bool,
+    ) -> Result<Option<Vec<Box<dyn NativeRetirement>>>> {
+        let non_observation_jobs = if allow_observations {
+            self.jobs.len() != self.observations.len()
+        } else {
+            !self.jobs.is_empty()
+        };
+        let has_active_calls = self.activations.values().any(|activation| {
+            let expected_calls = if allow_observations {
+                self.observations
+                    .values()
+                    .filter(|observation| observation.provider == *activation)
+                    .count()
+            } else {
+                0
+            };
+            !self
+                .runtime
+                .pending_calls(activation)
+                .is_ok_and(|calls| calls == expected_calls)
+        });
         if self.starting
             || self.loading_adoption.is_some()
-            || !self.jobs.is_empty()
+            || non_observation_jobs
             || self
                 .owned
                 .values()
                 .any(|owned| owned.lifecycle.initializing())
-            || self.activations.values().any(|activation| {
-                !self
-                    .runtime
-                    .pending_calls(activation)
-                    .is_ok_and(|calls| calls == 0)
-            })
+            || has_active_calls
         {
             let reason = if self.starting || self.loading_adoption.is_some() {
                 "startup"
-            } else if !self.jobs.is_empty() {
+            } else if non_observation_jobs {
                 "jobs"
             } else {
                 "activation"
             };
             tracing::debug!(target: "maka_host_runtime::application", stage = "idle_retirement", reason,
-                jobs = self.jobs.len(), failed_cleanup = self.failed.len(),
+                jobs = self.jobs.len(), observations = self.observations.len(),
+                allow_observations, failed_cleanup = self.failed.len(),
                 "Host idle retirement deferred");
-            return Ok(false);
+            return Ok(None);
         }
         // No await: invocation admission and source adoption remain serialized
         // with this decision. Each native guard fences its independent producers.
@@ -686,12 +701,30 @@ impl Owner {
                         tracing::debug!(target: "maka_host_runtime::application", stage = "idle_retirement",
                             reason = "native", instance_path = ?path,
                             "Host idle retirement deferred");
-                        return Ok(false);
+                        return Ok(None);
                     }
                     Err(_) => return Err("native idle retirement preparation panicked".into()),
                 }
             }
         }
+        Ok(Some(guards))
+    }
+    fn is_idle(&mut self, allow_observations: bool) -> Result<bool> {
+        if self.closing {
+            return Ok(false);
+        }
+        let guards = self.prepare_idle_retirement(allow_observations)?;
+        let idle = guards.is_some();
+        drop(guards);
+        Ok(idle)
+    }
+    fn shutdown_if_idle(&mut self, allow_observations: bool) -> Result<bool> {
+        if self.closing {
+            return Ok(true);
+        }
+        let Some(guards) = self.prepare_idle_retirement(allow_observations)? else {
+            return Ok(false);
+        };
         self.stop();
         for guard in guards {
             if std::panic::catch_unwind(AssertUnwindSafe(|| guard.commit())).is_err() {
@@ -1526,8 +1559,17 @@ impl Owner {
     }
     fn command(&mut self, command: Command) {
         match command {
-            Command::ShutdownIdle { reply } => {
-                let _ = reply.send(self.shutdown_if_idle());
+            Command::IsIdle {
+                allow_observations,
+                reply,
+            } => {
+                let _ = reply.send(self.is_idle(allow_observations));
+            }
+            Command::ShutdownIdle {
+                allow_observations,
+                reply,
+            } => {
+                let _ = reply.send(self.shutdown_if_idle(allow_observations));
             }
             Command::CaptureImport {
                 consumer,

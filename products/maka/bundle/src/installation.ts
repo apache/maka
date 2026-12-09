@@ -52,7 +52,7 @@ export function installation(
     'files',
     'read',
     'Read',
-    'Read UTF-8 files or PNG/JPEG/GIF/WebP images under the selected workspace permissions, or Maka resources (maka://session/<id>, maka://session/<id>/tool-results/<event-id>, attachment:<id>, archive:<event-id>). Line offset is 0-based; relative paths resolve against the selected workspace. In Code Mode, pass an image result to image() to show it to the model.',
+    'Read UTF-8 files or PNG/JPEG/GIF/WebP images under the selected workspace permissions. Line offset is 0-based; relative paths resolve against the selected workspace. In Code Mode, pass an image result to image() to show it to the model.',
     'image',
   );
   add(
@@ -142,6 +142,25 @@ export function installation(
       'Read a source file from an immutable installed plugin package.',
     ],
     [
+      'readSettings',
+      'PluginReadSettings',
+      'Read configuration fields and values for an existing instance.',
+    ],
+    [
+      'bindingCandidates',
+      'PluginBindingCandidates',
+      'Inspect compatible bindings in the current deployment.',
+    ],
+    [
+      'packageSettings',
+      'PluginPackageSettings',
+      'Read the configuration fields for a selected Host, UI or composition entry.',
+    ],
+  ] as const)
+    add('ui', method, name, description);
+
+  for (const [method, name, description] of [
+    [
       'installSource',
       'PluginInstallSource',
       'Install plugin files into this deployment. Installation makes a package available; enable a UI instance with PluginEditComposition to show it.',
@@ -158,24 +177,9 @@ export function installation(
       'Enable or disable an existing Host, UI or composition instance using the observed source revision.',
     ],
     [
-      'readSettings',
-      'PluginReadSettings',
-      'Read configuration fields and values for an existing instance.',
-    ],
-    [
       'configure',
       'PluginConfigure',
       'Update an instance configuration using its observed source revision.',
-    ],
-    [
-      'bindingCandidates',
-      'PluginBindingCandidates',
-      'Inspect compatible bindings in the current deployment.',
-    ],
-    [
-      'packageSettings',
-      'PluginPackageSettings',
-      'Read the configuration fields for a selected Host, UI or composition entry.',
     ],
     [
       'replaceSource',

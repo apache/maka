@@ -42,6 +42,7 @@ import { RoomView } from './RoomView';
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { initializeComposerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
 import { initializeSidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
+import { whenSessionScrollIdle } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import {
   createRoomPeople,
   RoomTimeline,
@@ -335,7 +336,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         ...sides().map((pane) => pane.prepareReload()),
         ...rooms().map((room) => room.flush()),
       ]);
-      return views.prepareReload();
+      const result = await views.prepareReload();
+      await whenSessionScrollIdle();
+      return result;
     },
   };
 };

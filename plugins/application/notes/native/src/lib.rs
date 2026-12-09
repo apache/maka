@@ -1075,9 +1075,7 @@ impl NotesStore {
         tokio::task::spawn_blocking(move || store_asset_sync(&dir, &id_clone, &mime_clone, &bytes))
             .await
             .map_err(|_| "notes_store_asset_join_failed".to_owned())??;
-        let playback_url = Some(file_url_for_path(
-            &self.notes_dir.join("assets").join(&asset_id),
-        ));
+        let playback_url = file_url_for_path(&self.notes_dir.join("assets").join(&asset_id));
         Ok(StoreAssetOutput {
             uri: format!("note-asset://{asset_id}"),
             id: asset_id,
@@ -1281,14 +1279,7 @@ impl NotesStore {
             drop(file);
             let assets_dir = dir.join("assets");
             let final_path = assets_dir.join(&id_clone);
-            if final_path.exists() {
-                let _ = fs::remove_file(&tmp_path);
-            } else {
-                fs::rename(&tmp_path, &final_path).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
-                    format!("notes_upload_rename_failed: {e}")
-                })?;
-            }
+            commit_asset_file(&tmp_path, &final_path, "notes_upload_rename_failed")?;
             let mime_path = assets_dir.join(format!("{id_clone}.mime"));
             if !mime_path.exists() {
                 write_atomic(&mime_path, mime_clone.as_bytes())?;
@@ -1303,7 +1294,7 @@ impl NotesStore {
             id: asset_id,
             mime_type: mime,
             byte_length,
-            playback_url: Some(file_url_for_path(&final_path)),
+            playback_url: file_url_for_path(&final_path),
         })
     }
 
@@ -2102,34 +2093,19 @@ fn delete_assets_sync(
     })
 }
 
-fn decode_percent_uri_path(raw: &str) -> String {
+fn decode_import_source_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("file://localhost")
-        .or_else(|| trimmed.strip_prefix("file://"))
-        .unwrap_or(trimmed);
-    let mut bytes = Vec::with_capacity(stripped.len());
-    let src = stripped.as_bytes();
-    let mut i = 0;
-    while i < src.len() {
-        if src[i] == b'%'
-            && i + 2 < src.len()
-            && let Ok(hex_str) = std::str::from_utf8(&src[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-        {
-            bytes.push(val);
-            i += 3;
-            continue;
-        }
-        bytes.push(src[i]);
-        i += 1;
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| "notes_import_asset_invalid_file_url".to_owned())?;
+        return parsed
+            .to_file_path()
+            .map_err(|()| "notes_import_asset_requires_absolute_path".to_owned());
     }
-    let decoded = String::from_utf8_lossy(&bytes).into_owned();
-    #[cfg(windows)]
-    if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
-        return decoded[1..].to_owned();
-    }
-    decoded
+    Ok(PathBuf::from(trimmed))
 }
 
 fn import_mime_for_extension(ext: &str) -> Option<&'static str> {
@@ -2181,8 +2157,7 @@ fn migrate_legacy_dir_once(legacy_dir: &Path, notes_dir: &Path) -> Result<(), St
 }
 
 fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutput, String> {
-    let decoded = decode_percent_uri_path(raw_path);
-    let src = PathBuf::from(&decoded);
+    let src = decode_import_source_path(raw_path)?;
     if !src.is_absolute() {
         return Err("notes_import_asset_requires_absolute_path".into());
     }
@@ -2229,14 +2204,7 @@ fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutpu
     let hash = hex::encode(hasher.finalize());
     let asset_id = format!("{hash}.{ext}");
     let final_path = assets_dir.join(&asset_id);
-    if final_path.exists() {
-        let _ = fs::remove_file(&tmp_path);
-    } else {
-        fs::rename(&tmp_path, &final_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("notes_import_rename: {e}")
-        })?;
-    }
+    commit_asset_file(&tmp_path, &final_path, "notes_import_rename")?;
     let mime_path = assets_dir.join(format!("{asset_id}.mime"));
     if !mime_path.exists() {
         write_atomic(&mime_path, mime.as_bytes())?;
@@ -2246,32 +2214,30 @@ fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutpu
         id: asset_id,
         mime_type: mime.to_owned(),
         byte_length,
-        playback_url: Some(file_url_for_path(&final_path)),
+        playback_url: file_url_for_path(&final_path),
     })
 }
 
-fn file_url_for_path(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let mut encoded = String::with_capacity(raw.len() + 16);
-    if raw.starts_with('/') {
-        encoded.push_str("file://");
-    } else {
-        encoded.push_str("file:///");
+fn commit_asset_file(tmp_path: &Path, final_path: &Path, err_code: &str) -> Result<(), String> {
+    if final_path.is_file() {
+        let _ = fs::remove_file(tmp_path);
+        return Ok(());
     }
-    for byte in raw.as_bytes() {
-        match *byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
-                encoded.push(*byte as char);
-            }
-            b => {
-                encoded.push('%');
-                let hex_chars = b"0123456789ABCDEF";
-                encoded.push(hex_chars[(b >> 4) as usize] as char);
-                encoded.push(hex_chars[(b & 0x0f) as usize] as char);
-            }
+    match fs::rename(tmp_path, final_path) {
+        Ok(()) => Ok(()),
+        Err(_) if final_path.is_file() => {
+            let _ = fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(tmp_path);
+            Err(format!("{err_code}: {err}"))
         }
     }
-    encoded
+}
+
+fn file_url_for_path(path: &Path) -> Option<String> {
+    url::Url::from_file_path(path).ok().map(String::from)
 }
 
 fn store_asset_sync(
@@ -2317,7 +2283,8 @@ fn resolve_asset_sync(notes_dir: &Path, asset_id: &str) -> Result<ResolveAssetOu
             uri: format!("note-asset://{asset_id}"),
             mime_type,
             byte_length: meta.len(),
-            playback_url: file_url_for_path(&asset_path),
+            playback_url: file_url_for_path(&asset_path)
+                .ok_or_else(|| "notes_resolve_asset_url_invalid".to_owned())?,
         }),
     })
 }
@@ -2911,6 +2878,29 @@ mod tests {
                 assert!(moved_notes.is_empty());
             }
             other => panic!("expected FolderMoved for empty folder, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn file_url_round_trips_literal_paths_via_url_crate() {
+        let dir = std::env::temp_dir().join(format!(
+            "maka-notes-url-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        #[cfg(unix)]
+        let sample = dir.join(r"team\archive").join("clip #1.mp4");
+        #[cfg(windows)]
+        let sample = dir.join("team archive").join("clip #1.mp4");
+
+        let url = file_url_for_path(&sample).expect("valid file URL");
+        assert!(url.starts_with("file:///"), "got {url}");
+        let round_trip = decode_import_source_path(&url).expect("decode file URL");
+        assert_eq!(round_trip, sample);
+
+        #[cfg(windows)]
+        {
+            let verbatim = PathBuf::from(format!(r"\\?\{}", sample.display()));
+            assert_eq!(file_url_for_path(&verbatim).as_deref(), Some(url.as_str()));
         }
     }
 }

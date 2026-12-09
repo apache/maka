@@ -78,7 +78,7 @@ async fn magpie_discovery_preserves_advertised_model_capabilities() {
         )
         .await
         .unwrap();
-    let [sol, gemini, text, unknown] = discovered.as_slice() else {
+    let [sol, gemini, text, unknown, generator] = discovered.as_slice() else {
         panic!("unexpected model inventory: {discovered:?}");
     };
     assert_eq!(sol.id, "codex/gpt-6.2-sol");
@@ -106,6 +106,11 @@ async fn magpie_discovery_preserves_advertised_model_capabilities() {
     assert_eq!(text.modalities.as_ref().unwrap().output, [Text]);
     assert_eq!(unknown.capabilities.unwrap().vision, None);
     assert_eq!(unknown.modalities, None);
+    assert_eq!(generator.id, "fixture/generator");
+    let gen_caps = generator.capabilities.unwrap();
+    assert_eq!(gen_caps.image_generation, Some(true));
+    assert_eq!(gen_caps.chat, Some(false));
+    assert_eq!(gen_caps.web_search, None);
 
     let requests = transport.requests.lock().unwrap();
     let [request] = requests.as_slice() else {
@@ -117,6 +122,332 @@ async fn magpie_discovery_preserves_advertised_model_capabilities() {
             .headers
             .iter()
             .any(|(name, value)| name == "x-magpie-drawers" && value == "1")
+    );
+}
+
+#[test]
+fn image_generation_routing_prefers_active_connection_and_falls_back_deterministically() {
+    use maka_agent_facts::configuration::policy::ImageGenerationPolicy;
+    use maka_agent_facts::configuration::{
+        ConnectionCatalogEntry, ModelCapabilities, ModelModalities, ModelModality,
+    };
+    use maka_agent_facts::provider::Identity;
+    use maka_plugin_core::scope::Scope;
+    use maka_providers::image_generation::{ImageWire, resolve};
+
+    let codex_conn = ConnectionCatalogEntry {
+        connection_id: "conn-codex".into(),
+        revision: 1,
+        slug: "chatgpt".into(),
+        name: "ChatGPT".into(),
+        provider: Identity {
+            package_id: maka_providers::codex::ID.into(),
+            entry_id: maka_providers::codex::ID.into(),
+            scope: Scope::Profile,
+            name: "chatgpt".into(),
+        },
+        configuration: json!({}),
+        enabled: true,
+        models: vec![ModelInfo::new("gpt-6-astra")],
+        enabled_model_ids: vec!["gpt-6-astra".into()],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+    let mut magpie_img = ModelInfo::new("codex/gpt-image-2");
+    magpie_img.capabilities = Some(ModelCapabilities {
+        chat: Some(false),
+        image_generation: Some(true),
+        ..Default::default()
+    });
+    let magpie_conn = ConnectionCatalogEntry {
+        connection_id: "conn-magpie".into(),
+        revision: 1,
+        slug: "magpie".into(),
+        name: "Magpie".into(),
+        provider: Identity {
+            package_id: maka_providers::api::ID.into(),
+            entry_id: maka_providers::api::ID.into(),
+            scope: Scope::Profile,
+            name: "magpie".into(),
+        },
+        configuration: json!({"baseUrl": "https://magpie.example/v1"}),
+        enabled: true,
+        models: vec![ModelInfo::new("claude/sonnet"), magpie_img],
+        enabled_model_ids: vec!["claude/sonnet".into()],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+    let mut or_chat_img = ModelInfo::new("google/gemini-3-pro-image");
+    or_chat_img.capabilities = Some(ModelCapabilities {
+        image_generation: Some(true),
+        ..Default::default()
+    });
+    or_chat_img.modalities = Some(ModelModalities {
+        input: vec![ModelModality::Text, ModelModality::Image],
+        output: vec![ModelModality::Text, ModelModality::Image],
+    });
+    let mut or_only_img = ModelInfo::new("black-forest-labs/flux.2-pro");
+    or_only_img.capabilities = Some(ModelCapabilities {
+        chat: Some(false),
+        image_generation: Some(true),
+        ..Default::default()
+    });
+    or_only_img.modalities = Some(ModelModalities {
+        input: vec![ModelModality::Text],
+        output: vec![ModelModality::Image],
+    });
+    let openrouter_conn = ConnectionCatalogEntry {
+        connection_id: "conn-or".into(),
+        revision: 1,
+        slug: "openrouter".into(),
+        name: "OpenRouter".into(),
+        provider: Identity {
+            package_id: maka_providers::api::ID.into(),
+            entry_id: maka_providers::api::ID.into(),
+            scope: Scope::Profile,
+            name: "openrouter".into(),
+        },
+        configuration: json!({}),
+        enabled: true,
+        models: vec![or_only_img, or_chat_img],
+        enabled_model_ids: vec![],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+    let connections = vec![openrouter_conn, magpie_conn, codex_conn];
+
+    // Active connection wins when it provides an image model.
+    let active_magpie = resolve(
+        &ImageGenerationPolicy::Auto,
+        &connections,
+        Some("conn-magpie"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(active_magpie.connection_id, "conn-magpie");
+    assert_eq!(active_magpie.model_id, "codex/gpt-image-2");
+    assert_eq!(active_magpie.wire, ImageWire::OpenAiImages);
+
+    // Cross-connection fallback prefers ChatGPT subscription (built-in gpt-image-2 even without discovered image models).
+    let fallback = resolve(
+        &ImageGenerationPolicy::Auto,
+        &connections,
+        Some("conn-anthropic"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fallback.connection_id, "conn-codex");
+    assert_eq!(
+        fallback.model_id,
+        maka_providers::codex::DEFAULT_IMAGE_MODEL
+    );
+    assert_eq!(fallback.wire, ImageWire::CodexImages);
+
+    // OpenRouter splits chat-multimodal vs image-only wires.
+    let or_chat = resolve(
+        &ImageGenerationPolicy::Target {
+            connection_id: "conn-or".into(),
+            model_id: "google/gemini-3-pro-image".into(),
+        },
+        &connections,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(or_chat.wire, ImageWire::OpenRouterChat);
+    let or_img = resolve(
+        &ImageGenerationPolicy::Target {
+            connection_id: "conn-or".into(),
+            model_id: "black-forest-labs/flux.2-pro".into(),
+        },
+        &connections,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(or_img.wire, ImageWire::OpenRouterImages);
+
+    assert!(
+        resolve(
+            &ImageGenerationPolicy::Disabled,
+            &connections,
+            Some("conn-magpie"),
+            None,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn openai_and_xai_bare_discovered_ids_enrich_from_public_snapshot_and_strip_responses_base() {
+    use maka_agent_facts::configuration::{ConnectionCatalogEntry, ModelInfo};
+    use maka_agent_facts::provider::Identity;
+    use maka_plugin_core::scope::Scope;
+    use maka_providers::image_generation::{ImageWire, base_url_for, candidates};
+
+    let snap = snapshot();
+    let openai_conn = ConnectionCatalogEntry {
+        connection_id: "conn-openai".into(),
+        revision: 1,
+        slug: "openai".into(),
+        name: "OpenAI".into(),
+        enabled: true,
+        provider: Identity {
+            package_id: maka_providers::api::ID.into(),
+            entry_id: maka_providers::api::ID.into(),
+            scope: Scope::Profile,
+            name: "openai".into(),
+        },
+        configuration: json!({ "baseUrl": "https://proxy.example.com/v1/responses" }),
+        models: vec![ModelInfo::new("gpt-5.5"), ModelInfo::new("gpt-image-2")],
+        enabled_model_ids: vec!["gpt-5.5".into()],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+    let xai_conn = ConnectionCatalogEntry {
+        connection_id: "conn-xai".into(),
+        revision: 1,
+        slug: "xai".into(),
+        name: "xAI".into(),
+        enabled: true,
+        provider: Identity {
+            package_id: maka_providers::api::ID.into(),
+            entry_id: maka_providers::api::ID.into(),
+            scope: Scope::Profile,
+            name: "xai".into(),
+        },
+        configuration: json!({ "baseUrl": "https://api.x.ai/v1" }),
+        models: vec![ModelInfo::new("grok-imagine-image-2.0")],
+        enabled_model_ids: vec![],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+
+    // Without snapshot, bare IDs have no capabilities; with snapshot, discovered IDs resolve.
+    assert!(candidates(&[openai_conn.clone(), xai_conn.clone()], None).is_empty());
+    let found = candidates(&[openai_conn.clone(), xai_conn], Some(&snap));
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].model_id, "gpt-image-2");
+    assert_eq!(found[0].wire, ImageWire::OpenAiImages);
+    assert_eq!(found[1].model_id, "grok-imagine-image-2.0");
+    assert_eq!(found[1].wire, ImageWire::XaiImages);
+    assert_eq!(found[1].display_name, "Grok Imagine Image 2.0");
+
+    // Undiscovered OpenAI image models (e.g. gpt-image-1.5) are NOT fabricated from snapshot.
+    assert!(!found.iter().any(|c| c.model_id == "gpt-image-1.5"));
+
+    // Responses-style base URL reduces to the API base before appending /images/*.
+    assert_eq!(
+        base_url_for(&openai_conn).unwrap(),
+        "https://proxy.example.com/v1"
+    );
+}
+
+#[tokio::test]
+async fn openrouter_discovery_requests_text_and_image_modalities() {
+    use super::DiscoveryTransport;
+    use maka_agent_facts::provider::Credential;
+    use maka_agent_ports::provider::{Context, Discovery};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let provider = binding("openrouter");
+    let configuration = provider
+        .configure(json!({"baseUrl":"https://openrouter.test/api/v1"}))
+        .unwrap();
+    let transport = Arc::new(DiscoveryTransport {
+        requests: Mutex::new(vec![]),
+        response: json!({
+            "data": [
+                {
+                    "id": "black-forest-labs/flux.2-pro",
+                    "name": "FLUX.2 Pro",
+                    "endpoints": ["/api/v1/images"],
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["image"]
+                    }
+                },
+                {
+                    "id": "openai/gpt-image-2.6-flare:batch",
+                    "name": "GPT Image 2.6 Flare (batch)",
+                    "endpoints": ["/api/v1/batches"],
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["image"]
+                    }
+                },
+                {
+                    "id": "google/gemini-3-pro-image",
+                    "name": "Nano Banana Pro",
+                    "endpoints": ["/api/v1/chat/completions"],
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["text", "image"]
+                    }
+                }
+            ]
+        }),
+    });
+    let discovered = provider
+        .discover(
+            Discovery {
+                connection: Connection {
+                    id: "conn-or".into(),
+                    revision: 1,
+                    configuration,
+                },
+                credential: Some(Credential {
+                    secret: "sk-or-test".into(),
+                    refresh_at: None,
+                }),
+                request_headers: Default::default(),
+            },
+            Context {
+                transport: transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(discovered.len(), 3);
+    let flux = discovered
+        .iter()
+        .find(|m| m.id == "black-forest-labs/flux.2-pro")
+        .unwrap();
+    assert_eq!(flux.capabilities.unwrap().image_generation, Some(true));
+    assert_eq!(flux.capabilities.unwrap().chat, Some(false));
+
+    let batch = discovered
+        .iter()
+        .find(|m| m.id == "openai/gpt-image-2.6-flare:batch")
+        .unwrap();
+    assert_eq!(batch.capabilities.unwrap().image_generation, Some(false));
+    assert_eq!(batch.capabilities.unwrap().chat, Some(false));
+
+    let requests = transport.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one discovery request");
+    };
+    assert_eq!(
+        request.url,
+        "https://openrouter.test/api/v1/models?output_modalities=text%2Cimage"
     );
 }
 

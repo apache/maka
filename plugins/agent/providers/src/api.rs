@@ -42,6 +42,7 @@ mod inventory;
 mod options;
 mod output;
 mod route;
+pub(crate) use route::responses_base;
 mod usage;
 
 pub use output::fixed_thinking_tokens;

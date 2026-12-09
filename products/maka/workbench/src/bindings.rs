@@ -28,7 +28,7 @@ mod file_search;
 mod files;
 mod links;
 mod mutation;
-mod note_assets;
+pub(crate) mod note_assets;
 mod permission_settings;
 mod permission_window;
 mod plugins;

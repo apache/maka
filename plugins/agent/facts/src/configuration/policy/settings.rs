@@ -102,6 +102,27 @@ pub enum PromptTemplatePinAction {
     Insert,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "ImageGenerationPolicy")]
+pub enum ImageGenerationPolicy {
+    #[default]
+    Auto,
+    Disabled,
+    Target {
+        #[serde(rename = "connectionId")]
+        connection_id: String,
+        #[serde(rename = "modelId")]
+        model_id: String,
+    },
+}
+
+impl ImageGenerationPolicy {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "PromptTemplate")]

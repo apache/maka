@@ -328,6 +328,25 @@ impl Query for Chunk {
         }))
     }
 }
+pub(super) struct ReferenceWithContent<F> {
+    pub scope: SessionScope,
+    pub id: String,
+    pub read: F,
+}
+impl<T: Send + 'static, F: FnOnce(&Artifact, &mut dyn Read) -> T + Send + 'static> Query
+    for ReferenceWithContent<F>
+{
+    type Output = Option<T>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let scope = reference_scope(c, self.scope, &self.id)?;
+        WithContent {
+            scope,
+            id: self.id,
+            read: self.read,
+        }
+        .execute(c)
+    }
+}
 pub(super) struct WithContent<F> {
     pub scope: ArtifactReadScope,
     pub id: String,

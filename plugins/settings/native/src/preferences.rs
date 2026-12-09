@@ -33,6 +33,16 @@ pub struct Read {}
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsImageGenerationChoice")]
+pub struct ImageGenerationChoice {
+    pub connection_id: String,
+    pub connection_name: String,
+    pub model_id: String,
+    pub label: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsAssistantPreferences")]
 pub struct Preferences {
     pub predictions: maka_agent_facts::configuration::policy::MessagePredictionSettings,
@@ -50,6 +60,9 @@ pub struct Preferences {
     pub shell: maka_agent_facts::configuration::policy::ShellPolicy,
     pub decisions: maka_agent_facts::configuration::policy::DecisionPolicy,
     pub prompt_templates: Vec<maka_agent_facts::configuration::policy::PromptTemplate>,
+    pub image_generation: maka_agent_facts::configuration::policy::ImageGenerationPolicy,
+    pub image_generation_choices: Vec<ImageGenerationChoice>,
+    pub image_generation_resolved: Option<ImageGenerationChoice>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -99,6 +112,9 @@ pub enum Mutation {
     PromptTemplates {
         templates: Vec<maka_agent_facts::configuration::policy::PromptTemplate>,
     },
+    ImageGeneration {
+        value: maka_agent_facts::configuration::policy::ImageGenerationPolicy,
+    },
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(
@@ -121,6 +137,7 @@ pub enum Updated {
 
 async fn read_preferences(
     store: &maka_config::ConfigurationStore,
+    public_catalog: Option<&maka_providers::catalog::Snapshot>,
     configured_locale: &LanguagePreference,
     native_language: Language,
 ) -> Result<Preferences, String> {
@@ -128,6 +145,29 @@ async fn read_preferences(
         .runtime_policy()
         .await
         .map_err(|_| "settings_store_unavailable")?;
+    let catalog = store
+        .model_catalog(None)
+        .await
+        .map_err(|_| "settings_store_unavailable")?;
+    let active_connection_id = catalog
+        .default_target
+        .as_ref()
+        .map(|target| target.connection_id.as_str());
+    let to_choice = |c: maka_providers::image_generation::ImageCandidate| ImageGenerationChoice {
+        connection_id: c.connection_id,
+        connection_name: c.connection_name,
+        model_id: c.model_id,
+        label: c.display_name,
+    };
+    let all_candidates =
+        maka_providers::image_generation::candidates(&catalog.connections, public_catalog);
+    let image_generation_resolved = maka_providers::image_generation::resolve_from_candidates(
+        &snapshot.policy.image_generation,
+        &all_candidates,
+        active_connection_id,
+    )
+    .map(to_choice);
+    let image_generation_choices = all_candidates.into_iter().map(to_choice).collect();
     let language = snapshot
         .policy
         .language
@@ -154,22 +194,33 @@ async fn read_preferences(
         shell: snapshot.policy.shell,
         decisions: snapshot.policy.decisions,
         prompt_templates: snapshot.policy.prompt_templates,
+        image_generation: snapshot.policy.image_generation,
+        image_generation_choices,
+        image_generation_resolved,
     })
 }
 
 pub(crate) async fn read(
     store: &maka_config::ConfigurationStore,
+    public_catalog: &maka_providers::catalog::Snapshot,
     configured_locale: LanguagePreference,
     native_language: Language,
     input: Value,
 ) -> Result<Value, String> {
     let _: Read = serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
-    let preferences = read_preferences(store, &configured_locale, native_language).await?;
+    let preferences = read_preferences(
+        store,
+        Some(public_catalog),
+        &configured_locale,
+        native_language,
+    )
+    .await?;
     super::connections::encode(preferences)
 }
 
 async fn watch_with<F, Fut>(
     store: &maka_config::ConfigurationStore,
+    public_catalog: Option<&maka_providers::catalog::Snapshot>,
     configured_locale: LanguagePreference,
     native_language: Language,
     cancellation: &tokio_util::sync::CancellationToken,
@@ -183,7 +234,8 @@ where
     let mut last_revision = None;
     loop {
         changes.borrow_and_update();
-        let preferences = read_preferences(store, &configured_locale, native_language).await?;
+        let preferences =
+            read_preferences(store, public_catalog, &configured_locale, native_language).await?;
         if last_revision != Some(preferences.revision) {
             last_revision = Some(preferences.revision);
             emit(super::connections::encode(preferences)?).await?;
@@ -202,6 +254,7 @@ where
 
 pub(crate) async fn watch(
     store: &maka_config::ConfigurationStore,
+    public_catalog: &maka_providers::catalog::Snapshot,
     configured_locale: LanguagePreference,
     native_language: Language,
     input: Value,
@@ -211,6 +264,7 @@ pub(crate) async fn watch(
     let cancellation = context.scope().cancellation.clone();
     watch_with(
         store,
+        Some(public_catalog),
         configured_locale,
         native_language,
         &cancellation,
@@ -288,6 +342,11 @@ pub(crate) async fn update(
         Mutation::PromptTemplates { templates } => {
             store
                 .set_prompt_templates(input.expected_revision, templates)
+                .await
+        }
+        Mutation::ImageGeneration { value } => {
+            store
+                .set_image_generation(input.expected_revision, value)
                 .await
         }
     };
@@ -370,6 +429,7 @@ mod watch_tests {
             tokio::spawn(async move {
                 watch_with(
                     &observer,
+                    None,
                     LanguagePreference::Auto,
                     Language::EN,
                     &cancel,

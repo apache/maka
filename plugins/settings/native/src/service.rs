@@ -340,12 +340,33 @@ impl Handler for Settings {
                     super::usage::update_price(&store, input).await
                 }
                 "assistantPreferences" => {
-                    super::preferences::read(&store, configured_locale, native_language, input)
+                    let snapshot = public_catalog
+                        .snapshot
+                        .read()
                         .await
+                        .as_ref()
+                        .map_err(|_| "settings_store_unavailable")?
+                        .clone();
+                    super::preferences::read(
+                        &store,
+                        &snapshot,
+                        configured_locale,
+                        native_language,
+                        input,
+                    )
+                    .await
                 }
                 "watchAssistantPreferences" => {
+                    let snapshot = public_catalog
+                        .snapshot
+                        .read()
+                        .await
+                        .as_ref()
+                        .map_err(|_| "settings_store_unavailable")?
+                        .clone();
                     super::preferences::watch(
                         &store,
+                        &snapshot,
                         configured_locale,
                         native_language,
                         input,
