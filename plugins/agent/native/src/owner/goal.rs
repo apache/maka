@@ -113,11 +113,7 @@ fn detail(saved: Saved<BackgroundGrant>) -> GoalDetail {
             .token_budget
             .filter(|_| goal.consumed.missing == 0)
             .map(|budget| budget.saturating_sub(goal.consumed.known)),
-        elapsed_seconds: (goal.elapsed_ms
-            + goal
-                .active_since
-                .map_or(0, |start| maka_goal::goal::now_ms().saturating_sub(start)))
-            / 1000,
+        elapsed_seconds: goal.elapsed_seconds(),
         created_at: goal.created_at,
         retry_at: goal.retry_at,
         consumed: goal.consumed,

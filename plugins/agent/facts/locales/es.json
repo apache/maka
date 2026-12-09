@@ -70,7 +70,8 @@
     "pause_for_settings": "Revisa la conexión del modelo y la configuración de la conversación, y luego reanuda el Objetivo.",
     "no_reason_recorded": "no se registró ningún motivo",
     "paused_after_failures": "En pausa tras {count, plural, one {# iteración fallida consecutiva} other {# iteraciones fallidas consecutivas}}. Último fallo: {reason}",
-    "continuation_prompt": "Continúa con este objetivo autorizado explícitamente (iteración {iteration}):\n{objective}\n\nGoalStatus registra el progreso de cada iteración o cambia el estado del objetivo; una respuesta por sí sola no marca el logro. Un presupuesto finito de tokens limita los envíos posteriores; el uso faltante no se trata como cero. Punto de control anterior: {note}",
+    "continuation_prompt": "Continúa con este objetivo autorizado explícitamente (iteración {iteration}, tiempo transcurrido {elapsed_seconds}s):\n{objective}\n\nGoalStatus registra el progreso de cada iteración o cambia el estado del objetivo; una respuesta por sí sola no marca el logro.{budget_clause} Punto de control anterior: {note}",
+    "continuation_budget_remaining": " Presupuesto de tokens restante: {remaining} / {budget} tokens (el uso faltante no se trata como cero).",
     "budget_incomplete_usage": "La contabilidad de tokens está incompleta; un presupuesto finito mayor no resuelve el uso faltante.",
     "budget_reached": "Presupuesto de tokens alcanzado"
   },

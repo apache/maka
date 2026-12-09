@@ -70,7 +70,8 @@
     "pause_for_settings": "Revise a conexão do modelo e as configurações da conversa e, em seguida, retome a Meta.",
     "no_reason_recorded": "nenhum motivo foi registrado",
     "paused_after_failures": "Em pausa após {count, plural, =0 {# iterações consecutivas com falha} one {# iteração consecutiva com falha} other {# iterações consecutivas com falha}}. Última falha: {reason}",
-    "continuation_prompt": "Continue esta meta explicitamente autorizada (iteração {iteration}):\n{objective}\n\nGoalStatus registra o progresso da iteração ou altera o status da meta; uma resposta por si só não marca conclusão. Um orçamento finito de tokens limita novos envios; uso ausente não é tratado como zero. Checkpoint anterior: {note}",
+    "continuation_prompt": "Continue esta meta explicitamente autorizada (iteração {iteration}, tempo decorrido {elapsed_seconds}s):\n{objective}\n\nGoalStatus registra o progresso da iteração ou altera o status da meta; uma resposta por si só não marca conclusão.{budget_clause} Checkpoint anterior: {note}",
+    "continuation_budget_remaining": " Orçamento de tokens restante: {remaining} / {budget} tokens (uso ausente não é tratado como zero).",
     "budget_incomplete_usage": "A contabilização de tokens está incompleta; aumentar um orçamento finito não resolve dados de uso ausentes.",
     "budget_reached": "Orçamento de tokens atingido"
   },
