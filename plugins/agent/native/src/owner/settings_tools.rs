@@ -22,10 +22,12 @@
 //! Both tools stay deferred so they never bloat eager tool schemas or disturb
 //! the prompt prefix cache. Projection and patching delegate to the canonical
 //! non-sensitive preference types in `maka_agent_facts::configuration::policy`.
-//! Mutations perform a single run-entry check (denying Read-Only runs/modes,
-//! child/worker sessions, non-local or non-interactive triggers, and non-human
-//! initial run inputs), then follow the standard workspace access and human
-//! approval model aligned with `mcp/tools.rs`.
+//! Mutations check run entry and consumed turn messages (denying Read-Only
+//! runs/modes, child/worker sessions, non-local or non-interactive triggers,
+//! unattended non-human wakeups, and IM channel turns without interactive
+//! desktop confirmation), then follow the human approval model aligned with
+//! `mcp/tools.rs`. MakaBot mutations and mixed-provenance turns always require
+//! explicit confirmation even under `DangerFullAccess`.
 
 use crate::owner::{Owner, access::RunAccess};
 use maka_agent_api::contract::WorkspaceAccess;
@@ -38,9 +40,9 @@ use maka_agent_facts::{
         },
         validation,
     },
-    durable::{ApprovalId, AuthorizationObligation, RunOrigin, Trigger},
+    durable::{ApprovalId, AuthorizationObligation, RequestSpec, RunOrigin, Trigger},
     input::RunInput,
-    message::MessageOrigin,
+    message::{MessageOrigin, RootSourceMessage},
     tool_call::ToolRejection,
     tool_output::ToolSuccess,
     tools::{
@@ -125,7 +127,7 @@ pub(in crate::owner) fn declarations() -> Vec<ToolRegistration> {
         ),
         (
             UPDATE,
-            "Update non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, or recommendation toggles). ONLY call this tool when the user explicitly asks to change Maka settings; never modify settings autonomously during background automations, scheduled tasks, patrols, worker runs, or external/Room messages (which are denied). Rejects security, proxy, shell executable, sandbox, and credential fields. Returns field-level before/after diffs; no-op updates return status 'unchanged' without prompting for approval or incrementing revision. Requires explicit human approval outside Full Access, and all mutations are prohibited in Read-Only mode.",
+            "Update non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, or recommendation toggles). ONLY call this tool when the user explicitly asks to change Maka settings; never modify settings autonomously during background automations, scheduled tasks, patrols, worker runs, messaging channels, or external/Room messages (which are denied). Rejects security, proxy, shell executable, sandbox, and credential fields. Returns field-level before/after diffs; no-op updates return status 'unchanged' without prompting for approval or incrementing revision. MakaBot always requires explicit user confirmation via the confirmation card (even in Full Access), ordinary sessions require approval outside Full Access, and all mutations are prohibited in Read-Only mode.",
             update_input_schema(),
             ToolSemantics::ExclusiveStep,
         ),
@@ -241,6 +243,15 @@ enum SettingsMutationPolicy {
     AllowDirect,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TurnMessageProvenance {
+    LocalInteractiveHuman,
+    Channel,
+    NonHuman(MessageOrigin),
+}
+
+const CHANNEL_DENIED_REASON: &str = "Application settings cannot be modified from messaging channels because interactive confirmation is unavailable. Ask the user to update settings in the Maka desktop app.";
+
 fn denied_reason_for_origin(origin: &MessageOrigin) -> &'static str {
     match origin {
         MessageOrigin::DiscoveryReport { .. } => {
@@ -271,6 +282,7 @@ fn denied_reason_for_origin(origin: &MessageOrigin) -> &'static str {
 fn evaluate_workspace_policy(
     spec_sandbox: &maka_sandbox::Sandbox,
     access: WorkspaceAccess,
+    is_bot: bool,
 ) -> SettingsMutationPolicy {
     if !crate::mcp::floor_allows_mcp(spec_sandbox) {
         SettingsMutationPolicy::Denied(
@@ -280,6 +292,10 @@ fn evaluate_workspace_policy(
         SettingsMutationPolicy::Denied(
             "Application settings cannot be modified in read-only mode.".into(),
         )
+    } else if is_bot {
+        // Security invariant: MakaBot must never silently mutate Host settings,
+        // even when operating under DangerFullAccess.
+        SettingsMutationPolicy::RequireApproval
     } else if matches!(spec_sandbox, maka_sandbox::Sandbox::Disabled)
         && access == WorkspaceAccess::DangerFullAccess
     {
@@ -318,28 +334,42 @@ fn classify_run_entry(
     }
 }
 
-fn classify_run_input(run_input: &RunInput) -> Result<(), String> {
-    match run_input {
-        RunInput::Message {
-            source_messages, ..
-        } => {
-            for source in source_messages {
-                if let Some(origin) = &source.message.origin {
-                    return Err(denied_reason_for_origin(origin).into());
-                }
-            }
-            Ok(())
+fn classify_turn_messages(
+    provenances: &[TurnMessageProvenance],
+    base: SettingsMutationPolicy,
+) -> SettingsMutationPolicy {
+    if matches!(base, SettingsMutationPolicy::Denied(_)) || provenances.is_empty() {
+        return base;
+    }
+    let has_local_human = provenances
+        .iter()
+        .any(|provenance| matches!(provenance, TurnMessageProvenance::LocalInteractiveHuman));
+    let first_non_interactive = provenances
+        .iter()
+        .find(|provenance| !matches!(provenance, TurnMessageProvenance::LocalInteractiveHuman));
+    match (has_local_human, first_non_interactive) {
+        (false, Some(TurnMessageProvenance::Channel)) => {
+            SettingsMutationPolicy::Denied(CHANNEL_DENIED_REASON.into())
         }
-        RunInput::Continuation { .. } | RunInput::CheckpointHandoff { .. } => Ok(()),
-        RunInput::ContextCompact { .. }
-        | RunInput::HistorySource { .. }
-        | RunInput::Code { .. } => {
-            Err("Application settings can only be modified during interactive runs.".into())
+        (false, Some(TurnMessageProvenance::NonHuman(origin))) => {
+            SettingsMutationPolicy::Denied(denied_reason_for_origin(origin).into())
+        }
+        // Mixed turns (e.g., worker notification followed by a local user steering/message)
+        // never auto-approve so indirect prompt injection cannot bypass confirmation.
+        (true, Some(_)) => SettingsMutationPolicy::RequireApproval,
+        (true, None) => base,
+        (false, None) | (false, Some(TurnMessageProvenance::LocalInteractiveHuman)) => {
+            SettingsMutationPolicy::Denied(
+                "Application settings can only be modified during interactive runs.".into(),
+            )
         }
     }
 }
 
-async fn workspace_mutation_policy(access: &RunAccess) -> Result<SettingsMutationPolicy, String> {
+async fn workspace_mutation_policy(
+    access: &RunAccess,
+    is_bot: bool,
+) -> Result<SettingsMutationPolicy, String> {
     let live = access
         .live_configuration()
         .await
@@ -347,17 +377,58 @@ async fn workspace_mutation_policy(access: &RunAccess) -> Result<SettingsMutatio
     Ok(evaluate_workspace_policy(
         &access.spec().permission_ceiling.sandbox,
         live.permissions.access,
+        is_bot,
     ))
 }
 
-async fn prepare_mutation_policy(access: &RunAccess) -> Result<SettingsMutationPolicy, String> {
+async fn collect_consumed_steering(
+    owner: &Owner,
+    run_id: maka_agent_facts::durable::RunId,
+) -> Result<Vec<RootSourceMessage>, String> {
+    let view = owner
+        .durable
+        .frontier(run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut steering = Vec::new();
+    for step_ref in view.steps.values() {
+        let step_bytes = owner
+            .durable
+            .content(run_id, step_ref.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let step_spec: RequestSpec = serde_json::from_slice(&step_bytes)
+            .map_err(|error| format!("Failed to decode step request spec: {error}"))?;
+        for steer_ref in &step_spec.steering {
+            let steer_bytes = owner
+                .durable
+                .content(run_id, steer_ref.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            let source: RootSourceMessage = serde_json::from_slice(&steer_bytes)
+                .map_err(|error| format!("Failed to decode steering message: {error}"))?;
+            steering.push(source);
+        }
+    }
+    Ok(steering)
+}
+
+async fn prepare_mutation_policy(
+    owner: &Owner,
+    access: &RunAccess,
+    context: &ToolCallContext,
+) -> Result<SettingsMutationPolicy, String> {
     let live = access
         .live_configuration()
         .await
         .map_err(|error| error.to_string())?;
     let spec = access.spec();
-    let policy =
-        evaluate_workspace_policy(&spec.permission_ceiling.sandbox, live.permissions.access);
+    let is_bot = owner.is_bot_session(&spec.session_id).await?;
+    let policy = evaluate_workspace_policy(
+        &spec.permission_ceiling.sandbox,
+        live.permissions.access,
+        is_bot,
+    );
     if matches!(policy, SettingsMutationPolicy::Denied(_)) {
         return Ok(policy);
     }
@@ -375,18 +446,56 @@ async fn prepare_mutation_policy(access: &RunAccess) -> Result<SettingsMutationP
             .map_err(|error| error.to_string())?;
         let run_input: RunInput = serde_json::from_slice(&input_bytes)
             .map_err(|error| format!("Failed to decode run input: {error}"))?;
-        if let Err(reason) = classify_run_input(&run_input) {
-            return Ok(SettingsMutationPolicy::Denied(reason));
+        match run_input {
+            RunInput::Message {
+                mut source_messages,
+                ..
+            } => {
+                source_messages
+                    .extend(collect_consumed_steering(owner, context.execution.run_id).await?);
+                let mut provenances = Vec::with_capacity(source_messages.len());
+                for source in &source_messages {
+                    if let Some(origin) = &source.message.origin {
+                        provenances.push(TurnMessageProvenance::NonHuman(origin.clone()));
+                    } else if is_bot
+                        && owner
+                            .is_channel_message(&spec.session_id, &source.message.message_id)
+                            .await?
+                    {
+                        provenances.push(TurnMessageProvenance::Channel);
+                    } else {
+                        provenances.push(TurnMessageProvenance::LocalInteractiveHuman);
+                    }
+                }
+                return Ok(classify_turn_messages(&provenances, policy));
+            }
+            RunInput::Continuation { .. } | RunInput::CheckpointHandoff { .. } => {}
+            RunInput::ContextCompact { .. }
+            | RunInput::HistorySource { .. }
+            | RunInput::Code { .. } => {
+                return Ok(SettingsMutationPolicy::Denied(
+                    "Application settings can only be modified during interactive runs.".into(),
+                ));
+            }
         }
     }
     Ok(policy)
 }
 
-async fn verify_execution_policy(access: &RunAccess, approved: bool) -> Result<(), ToolError> {
+async fn verify_execution_policy(
+    owner: &Owner,
+    access: &RunAccess,
+    require_approval: bool,
+    approved: bool,
+) -> Result<(), ToolError> {
     if approved {
         access.require_execution().await?;
     }
-    match workspace_mutation_policy(access)
+    let is_bot = owner
+        .is_bot_session(&access.spec().session_id)
+        .await
+        .map_err(ToolError::Failed)?;
+    match workspace_mutation_policy(access, is_bot)
         .await
         .map_err(ToolError::Failed)?
     {
@@ -394,6 +503,11 @@ async fn verify_execution_policy(access: &RunAccess, approved: bool) -> Result<(
         SettingsMutationPolicy::RequireApproval if !approved => Err(ToolError::Failed(
             "Application settings modification requires explicit approval.".into(),
         )),
+        SettingsMutationPolicy::AllowDirect if require_approval && !approved => {
+            Err(ToolError::Failed(
+                "Application settings modification requires explicit approval.".into(),
+            ))
+        }
         SettingsMutationPolicy::RequireApproval | SettingsMutationPolicy::AllowDirect => Ok(()),
     }
 }
@@ -564,7 +678,7 @@ async fn prepare_update(
     context: ToolCallContext,
     cancellation: CancellationToken,
 ) -> Result<PreparedEffect, ToolRejection> {
-    let policy = prepare_mutation_policy(&access)
+    let policy = prepare_mutation_policy(&owner, &access, &context)
         .await
         .map_err(|message| ToolRejection::PreparationFailed { message })?;
     if let SettingsMutationPolicy::Denied(message) = policy {
@@ -625,6 +739,7 @@ async fn prepare_update(
         &cancellation,
     )
     .await?;
+    let require_approval = matches!(policy, SettingsMutationPolicy::RequireApproval);
     let approved = approval.is_some();
     let store = owner.configuration.clone();
     let patch = request.patch;
@@ -633,7 +748,7 @@ async fn prepare_update(
             if cancel.is_cancelled() {
                 return Err(ToolError::Failed("SettingsUpdate cancelled".into()));
             }
-            verify_execution_policy(&access, approved).await?;
+            verify_execution_policy(&owner, &access, require_approval, approved).await?;
             let payload = commit_update(&store, cas_revision, &patch).await?;
             Ok(ToolSuccess::from(payload))
         })
@@ -651,13 +766,16 @@ mod tests {
         configuration::{CatalogMutationResult, policy::ChatDefaults},
         durable::{ContentRef, RunId},
         execution::SandboxMode,
-        input::{DeliveredMessage, MessageInput},
         language::LanguagePreference,
-        message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
+        message::MessageOrigin,
         provider::Credential,
         room::RoomAuthor,
     };
     use maka_capabilities::call::Identity;
+    use maka_config::channels::{
+        Admission, CredentialAction, FeedbackStage, Incoming, OutboxPullResult, Pair,
+        PairingDecision, Save, Updated,
+    };
     use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
     use maka_event_log::{
         ROOT_MIGRATIONS, RootStore,
@@ -672,6 +790,7 @@ mod tests {
         Usage,
     };
     use maka_packages::Package;
+    use maka_plugin_core::composition::InstanceId;
     use maka_plugin_core::{
         contract::{Availability, Cardinality, Export, Import},
         operation::{OperationOutcome, OperationResult, Receipt},
@@ -692,37 +811,6 @@ mod tests {
         .expect("content ref")
     }
 
-    fn sample_message_input() -> MessageInput {
-        MessageInput {
-            preparation: vec![],
-            text: "Change language to Japanese".into(),
-            display_text: None,
-            attachments: None,
-            quotes: None,
-            directory_references: None,
-            inline_references: None,
-            stage_context: None,
-            turn_recommendations: None,
-        }
-    }
-
-    fn source_message(origin: Option<MessageOrigin>) -> RootSourceMessage {
-        let content = sample_message_input();
-        RootSourceMessage {
-            message: DeliveredMessage {
-                message_id: "msg-1".into(),
-                content: content.clone(),
-                submitted_content_digest:
-                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-                origin,
-            },
-            unprepared_content: content,
-            submitted_placement: Placement::CurrentTurn,
-            disposition: MessageDisposition::TurnStarted,
-            submitted_intent: None,
-        }
-    }
-
     #[test]
     fn run_entry_and_workspace_policy_invariants() {
         let ro_sandbox = Sandbox::Managed {
@@ -738,25 +826,44 @@ mod tests {
             network: maka_sandbox::Network::Allowed,
         };
 
+        // Ordinary sessions
         assert!(matches!(
-            evaluate_workspace_policy(&ro_sandbox, WorkspaceAccess::DangerFullAccess),
+            evaluate_workspace_policy(&ro_sandbox, WorkspaceAccess::DangerFullAccess, false),
             SettingsMutationPolicy::Denied(_)
         ));
         assert!(matches!(
-            evaluate_workspace_policy(&Sandbox::Disabled, WorkspaceAccess::ReadOnly),
+            evaluate_workspace_policy(&Sandbox::Disabled, WorkspaceAccess::ReadOnly, false),
             SettingsMutationPolicy::Denied(_)
         ));
         assert_eq!(
-            evaluate_workspace_policy(&ww_sandbox, WorkspaceAccess::WorkspaceWrite),
+            evaluate_workspace_policy(&ww_sandbox, WorkspaceAccess::WorkspaceWrite, false),
             SettingsMutationPolicy::RequireApproval
         );
         assert_eq!(
-            evaluate_workspace_policy(&Sandbox::Disabled, WorkspaceAccess::WorkspaceWrite),
+            evaluate_workspace_policy(&Sandbox::Disabled, WorkspaceAccess::WorkspaceWrite, false),
             SettingsMutationPolicy::RequireApproval
         );
         assert_eq!(
-            evaluate_workspace_policy(&Sandbox::Disabled, WorkspaceAccess::DangerFullAccess),
+            evaluate_workspace_policy(&Sandbox::Disabled, WorkspaceAccess::DangerFullAccess, false),
             SettingsMutationPolicy::AllowDirect
+        );
+
+        // MakaBot: ReadOnly is denied; DangerFullAccess STILL forces RequireApproval.
+        assert!(matches!(
+            evaluate_workspace_policy(&ro_sandbox, WorkspaceAccess::DangerFullAccess, true),
+            SettingsMutationPolicy::Denied(_)
+        ));
+        assert!(matches!(
+            evaluate_workspace_policy(&Sandbox::Disabled, WorkspaceAccess::ReadOnly, true),
+            SettingsMutationPolicy::Denied(_)
+        ));
+        assert_eq!(
+            evaluate_workspace_policy(&ww_sandbox, WorkspaceAccess::WorkspaceWrite, true),
+            SettingsMutationPolicy::RequireApproval
+        );
+        assert_eq!(
+            evaluate_workspace_policy(&Sandbox::Disabled, WorkspaceAccess::DangerFullAccess, true),
+            SettingsMutationPolicy::RequireApproval
         );
 
         let message_trigger = Trigger::Message {
@@ -808,36 +915,102 @@ mod tests {
             .is_err()
         );
 
-        let human_input = RunInput::Message {
-            content: sample_message_input(),
-            request_fingerprint: None,
-            source_messages: vec![source_message(None)],
-        };
-        assert!(classify_run_input(&human_input).is_ok());
-
-        let room_input = RunInput::Message {
-            content: sample_message_input(),
-            request_fingerprint: None,
-            source_messages: vec![source_message(Some(MessageOrigin::Room {
-                root_id: None,
-                session_id: "room-1".into(),
-                message_id: "msg-1".into(),
-                author: RoomAuthor::Human,
-                reply_to: None,
-                mentions: vec![],
-                hop_count: None,
-            }))],
-        };
-        assert!(classify_run_input(&room_input).is_err());
-
-        let worker_input = RunInput::Message {
-            content: sample_message_input(),
-            request_fingerprint: None,
-            source_messages: vec![source_message(Some(MessageOrigin::BotWorker {
-                session_id: "worker-1".into(),
-            }))],
-        };
-        assert!(classify_run_input(&worker_input).is_err());
+        // Turn message provenance classification
+        assert_eq!(
+            classify_turn_messages(
+                &[TurnMessageProvenance::LocalInteractiveHuman],
+                SettingsMutationPolicy::AllowDirect
+            ),
+            SettingsMutationPolicy::AllowDirect
+        );
+        assert_eq!(
+            classify_turn_messages(
+                &[TurnMessageProvenance::LocalInteractiveHuman],
+                SettingsMutationPolicy::RequireApproval
+            ),
+            SettingsMutationPolicy::RequireApproval
+        );
+        assert!(matches!(
+            classify_turn_messages(
+                &[TurnMessageProvenance::NonHuman(MessageOrigin::Room {
+                    root_id: None,
+                    session_id: "room-1".into(),
+                    message_id: "msg-1".into(),
+                    author: RoomAuthor::Human,
+                    reply_to: None,
+                    mentions: vec![],
+                    hop_count: None,
+                })],
+                SettingsMutationPolicy::RequireApproval
+            ),
+            SettingsMutationPolicy::Denied(reason) if reason.contains("Room")
+        ));
+        assert!(matches!(
+            classify_turn_messages(
+                &[TurnMessageProvenance::NonHuman(MessageOrigin::BotWorker {
+                    session_id: "worker-1".into(),
+                })],
+                SettingsMutationPolicy::RequireApproval
+            ),
+            SettingsMutationPolicy::Denied(reason) if reason.contains("worker")
+        ));
+        assert!(matches!(
+            classify_turn_messages(
+                &[TurnMessageProvenance::NonHuman(
+                    MessageOrigin::DiscoveryReport {
+                        session_id: "disc-1".into(),
+                    }
+                )],
+                SettingsMutationPolicy::RequireApproval
+            ),
+            SettingsMutationPolicy::Denied(reason) if reason.contains("discovery")
+        ));
+        assert!(matches!(
+            classify_turn_messages(
+                &[TurnMessageProvenance::Channel],
+                SettingsMutationPolicy::RequireApproval
+            ),
+            SettingsMutationPolicy::Denied(reason) if reason == CHANNEL_DENIED_REASON
+        ));
+        // Mixed non-human + IM channel still lacks local desktop confirmation -> Denied.
+        assert!(matches!(
+            classify_turn_messages(
+                &[
+                    TurnMessageProvenance::NonHuman(MessageOrigin::BotWorker {
+                        session_id: "worker-1".into(),
+                    }),
+                    TurnMessageProvenance::Channel,
+                ],
+                SettingsMutationPolicy::RequireApproval
+            ),
+            SettingsMutationPolicy::Denied(_)
+        ));
+        // Mixed worker/discovery notification + local interactive human -> forced RequireApproval
+        // (never AllowDirect, never falsely denied).
+        assert_eq!(
+            classify_turn_messages(
+                &[
+                    TurnMessageProvenance::NonHuman(MessageOrigin::BotWorker {
+                        session_id: "worker-1".into(),
+                    }),
+                    TurnMessageProvenance::LocalInteractiveHuman,
+                ],
+                SettingsMutationPolicy::AllowDirect
+            ),
+            SettingsMutationPolicy::RequireApproval
+        );
+        assert_eq!(
+            classify_turn_messages(
+                &[
+                    TurnMessageProvenance::NonHuman(MessageOrigin::DiscoveryReport {
+                        session_id: "disc-1".into(),
+                    }),
+                    TurnMessageProvenance::LocalInteractiveHuman,
+                ],
+                SettingsMutationPolicy::RequireApproval
+            ),
+            SettingsMutationPolicy::RequireApproval
+        );
     }
 
     #[test]
@@ -1621,5 +1794,932 @@ mod tests {
         })
         .await
         .expect("settings tools boundary test timed out");
+    }
+
+    #[tokio::test]
+    async fn bot_settings_update_requires_confirmation_even_in_full_access_and_guards_unattended_turns()
+     {
+        tokio::time::timeout(Duration::from_secs(45), async {
+            const TEST_CHANNEL_PROVIDER: &str = "community.channel.settings_boundary";
+
+            let captured_tool_results: Arc<AsyncMutex<Vec<String>>> =
+                Arc::new(AsyncMutex::new(Vec::new()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (worker2_wakeup_tx, worker2_wakeup_rx) = oneshot::channel::<()>();
+            let worker2_wakeup_tx = Arc::new(AsyncMutex::new(Some(worker2_wakeup_tx)));
+            let (steer_sent_tx, steer_sent_rx) = oneshot::channel::<()>();
+            let steer_sent_rx = Arc::new(AsyncMutex::new(Some(steer_sent_rx)));
+
+            let mock = MockAiBuilder::new()
+                .control(ControlPlaneConfig {
+                    models: vec![ModelEntry::simple("settings-fixture")],
+                    ..Default::default()
+                })
+                .handler_async({
+                    let calls = calls.clone();
+                    let captured = captured_tool_results.clone();
+                    let worker2_wakeup_tx = worker2_wakeup_tx.clone();
+                    let steer_sent_rx = steer_sent_rx.clone();
+                    move |req, _ctx| {
+                        let calls = calls.clone();
+                        let captured = captured.clone();
+                        let worker2_wakeup_tx = worker2_wakeup_tx.clone();
+                        let steer_sent_rx = steer_sent_rx.clone();
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            let last_user_text = req
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == NormalizedRole::User)
+                                .map(|m| m.text.as_str())
+                                .unwrap_or("");
+                            let last_tool_text = req
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == NormalizedRole::Tool)
+                                .map(|m| m.text.clone());
+                            let last_is_tool = req
+                                .messages
+                                .last()
+                                .is_some_and(|m| m.role == NormalizedRole::Tool);
+                            if last_is_tool && let Some(text) = &last_tool_text {
+                                captured.lock().await.push(text.clone());
+                            }
+                            let any_user_contains = |needle: &str| {
+                                req.messages
+                                    .iter()
+                                    .any(|m| m.role == NormalizedRole::User && m.text.contains(needle))
+                            };
+                            let is_bot_request = req
+                                .tools
+                                .iter()
+                                .any(|tool| tool.name == crate::owner::bot::SEND_USER);
+
+                            if !is_bot_request {
+                                let reply = if last_user_text.contains("unattended-worker-job") {
+                                    "UNATTENDED_WORKER_DONE"
+                                } else {
+                                    "STEERED_WORKER_DONE"
+                                };
+                                return Some(
+                                    TurnPlan::new()
+                                        .push_text(reply)
+                                        .with_usage(Usage::new(10, 5))
+                                        .finish(FinishReason::Stop),
+                                );
+                            }
+
+                            let send_user = |id: String, msg: &str| {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("call-su-{n}"),
+                                        crate::owner::bot::SEND_USER,
+                                        json!({
+                                            "messageId": id,
+                                            "messages": [{ "text": msg }]
+                                        }),
+                                    )
+                                    .with_usage(Usage::new(10, 5))
+                                    .finish(FinishReason::ToolCalls)
+                            };
+                            let sleep_turn = || {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("call-sleep-{n}"),
+                                        crate::owner::bot::SLEEP,
+                                        json!({}),
+                                    )
+                                    .with_usage(Usage::new(10, 5))
+                                    .finish(FinishReason::ToolCalls)
+                            };
+
+                            if last_is_tool {
+                                let tool_text = last_tool_text.as_deref().unwrap_or("");
+                                if let Ok(val) = serde_json::from_str::<Value>(tool_text)
+                                    && let Some(worker_id) = val["session"]["id"].as_str()
+                                {
+                                    let job = if last_user_text.contains("bot-spawn-unattended-worker") {
+                                        "unattended-worker-job"
+                                    } else {
+                                        "steered-worker-job"
+                                    };
+                                    return Some(
+                                        TurnPlan::new()
+                                            .push_tool_call(
+                                                format!("call-ssend-{n}"),
+                                                "SessionSend",
+                                                json!({ "sessionId": worker_id, "message": job }),
+                                            )
+                                            .with_usage(Usage::new(10, 5))
+                                            .finish(FinishReason::ToolCalls),
+                                    );
+                                }
+                                if tool_text.contains(r#""messageId""#) && tool_text.contains(r#""kind":"queued""#) {
+                                    return Some(sleep_turn());
+                                }
+                                if tool_text.contains("Sent ") || tool_text.contains("Already sent:") {
+                                    if last_user_text.contains("bot-steer-change-to-fr") {
+                                        return Some(
+                                            TurnPlan::new()
+                                                .push_tool_call(
+                                                    format!("call-steer-upd-{n}"),
+                                                    UPDATE,
+                                                    json!({ "language": "fr" }),
+                                                )
+                                                .with_usage(Usage::new(10, 5))
+                                                .finish(FinishReason::ToolCalls),
+                                        );
+                                    }
+                                    return Some(sleep_turn());
+                                }
+                                if last_user_text.contains("channel-change-settings") {
+                                    return Some(send_user(
+                                        format!("chan-reply-{n}"),
+                                        "Please confirm settings changes in the Maka desktop app.",
+                                    ));
+                                }
+                                return Some(sleep_turn());
+                            }
+
+                            let plan = if last_user_text.contains("bot-approve-full-access") {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("call-bot-upd-allow-{n}"),
+                                        UPDATE,
+                                        json!({
+                                            "language": "zh-CN",
+                                            "shell": { "titles": false }
+                                        }),
+                                    )
+                                    .with_usage(Usage::new(10, 5))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if last_user_text.contains("bot-deny-full-access") {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("call-bot-upd-deny-{n}"),
+                                        UPDATE,
+                                        json!({
+                                            "personalization": { "displayName": "Blocked" }
+                                        }),
+                                    )
+                                    .with_usage(Usage::new(10, 5))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if last_user_text.contains("bot-spawn-unattended-worker") {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("call-bot-create-w1-{n}"),
+                                        "SessionCreate",
+                                        json!({ "title": "Worker 1: unattended" }),
+                                    )
+                                    .with_usage(Usage::new(10, 5))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if last_user_text.contains("bot-spawn-steered-worker") {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("call-bot-create-w2-{n}"),
+                                        "SessionCreate",
+                                        json!({ "title": "Worker 2: steered" }),
+                                    )
+                                    .with_usage(Usage::new(10, 5))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if last_user_text.contains("UNATTENDED_WORKER_DONE") {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("call-bot-unattended-upd-{n}"),
+                                        UPDATE,
+                                        json!({ "language": "de" }),
+                                    )
+                                    .with_usage(Usage::new(10, 5))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if last_user_text.contains("STEERED_WORKER_DONE")
+                                && !any_user_contains("bot-steer-change-to-fr")
+                            {
+                                if let Some(tx) = worker2_wakeup_tx.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = steer_sent_rx.lock().await.take() {
+                                    let _ = rx.await;
+                                }
+                                send_user(format!("worker2-done-{n}"), "Worker 2 finished.")
+                            } else if last_user_text.contains("bot-steer-change-to-fr") {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("call-bot-steered-upd-{n}"),
+                                        UPDATE,
+                                        json!({ "language": "fr" }),
+                                    )
+                                    .with_usage(Usage::new(10, 5))
+                                    .finish(FinishReason::ToolCalls)
+                            } else if last_user_text.contains("channel-change-settings") {
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("call-bot-chan-upd-{n}"),
+                                        UPDATE,
+                                        json!({ "language": "ko" }),
+                                    )
+                                    .with_usage(Usage::new(10, 5))
+                                    .finish(FinishReason::ToolCalls)
+                            } else {
+                                sleep_turn()
+                            };
+                            Some(plan)
+                        }
+                    }
+                })
+                .start()
+                .await
+                .expect("start mock ai");
+
+            let temp = tempfile::tempdir().expect("tempdir");
+            let ws_dir = temp.path().join("workspace");
+            std::fs::create_dir_all(&ws_dir).expect("workspace dir");
+            let root = Arc::new(
+                RootOwner::create(
+                    &temp.path().join("root"),
+                    &RootNamespaces {
+                        ownership: temp.path().join("ownership"),
+                        control: temp.path().join("control"),
+                    },
+                )
+                .expect("create root"),
+            );
+            let config = Arc::new(
+                ConfigurationStore::for_root(root.clone())
+                    .await
+                    .expect("open config"),
+            );
+            // Configure DangerFullAccess BEFORE opening Bot so Bot runs under DangerFullAccess.
+            assert!(matches!(
+                config
+                    .set_chat_defaults(
+                        0,
+                        ChatDefaults {
+                            sandbox_mode: SandboxMode::DangerFullAccess,
+                        },
+                    )
+                    .await
+                    .expect("set full access defaults"),
+                RuntimePolicyMutationResult::Committed { revision: 1 }
+            ));
+
+            let provider = json!({
+                "packageId": "maka.providers",
+                "entryId": "maka.providers",
+                "scope": "profile",
+                "name": "openai-compatible"
+            });
+            let base = mock.base_url();
+            let CatalogMutationResult::Committed {
+                connection: Some(connection),
+                ..
+            } = config
+                .create_connection(
+                    serde_json::from_value(json!({
+                        "expectedCatalogRevision": 0,
+                        "connection": {
+                            "slug": "bot-settings-boundary-fixture",
+                            "name": "Bot Settings Boundary Fixture",
+                            "provider": provider,
+                            "configuration": { "baseUrl": base },
+                            "enabled": true,
+                            "enabledModelIds": ["settings-fixture"],
+                            "modelOverrides": {
+                                "settings-fixture": { "contextWindow": 128000, "codeMode": false }
+                            }
+                        }
+                    }))
+                    .expect("connection input"),
+                )
+                .await
+                .expect("create connection")
+            else {
+                panic!("expected committed connection");
+            };
+            let LoginPreparation::Ready(login) = config
+                .prepare_oauth_login(
+                    serde_json::from_value(json!({
+                        "expectedCredential": null,
+                        "attemptId": Uuid::new_v4(),
+                        "target": {
+                            "kind": "existing",
+                            "expected": {
+                                "connectionId": connection.connection_id,
+                                "revision": connection.revision,
+                                "provider": provider,
+                                "slug": "bot-settings-boundary-fixture",
+                                "configuration": { "baseUrl": base }
+                            },
+                            "configuration": { "baseUrl": base }
+                        },
+                        "authentication": {
+                            "method": "api-key",
+                            "input": { "apiKey": "settings-test-key" }
+                        }
+                    }))
+                    .expect("login input"),
+                )
+                .await
+                .expect("prepare credential")
+            else {
+                panic!("expected ready login");
+            };
+            assert!(login.claim().await.expect("claim login"));
+            assert!(matches!(
+                login
+                    .complete(
+                        Credential {
+                            secret: "settings-test-key".into(),
+                            refresh_at: None,
+                        },
+                        1,
+                    )
+                    .await
+                    .expect("complete credential"),
+                LoginCompletion::Committed { .. }
+            ));
+            let catalog_rev = config.catalog().await.expect("catalog").revision;
+            assert!(matches!(
+                config
+                    .set_default_target(
+                        serde_json::from_value(json!({
+                            "expectedCatalogRevision": catalog_rev,
+                            "target": {
+                                "connectionId": connection.connection_id,
+                                "modelId": "settings-fixture"
+                            }
+                        }))
+                        .expect("default target"),
+                    )
+                    .await
+                    .expect("set default target"),
+                CatalogMutationResult::Committed { .. }
+            ));
+
+            let mut migrations = ROOT_MIGRATIONS.to_vec();
+            migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+            let store = Arc::new(
+                RootStore::open(root.clone(), &migrations)
+                    .await
+                    .expect("open root store"),
+            );
+            let data = store.data_writer().expect("data writer");
+            let state = maka_agent_state::Store::new(
+                data.clone(),
+                maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+            )
+            .expect("agent state");
+
+            let (tx, rx) = oneshot::channel::<NativeServices>();
+            let tx = Arc::new(AsyncMutex::new(Some(tx)));
+            let mut native = NativeRegistry::default();
+            crate::provide(
+                &mut native,
+                Arc::new(maka_providers::catalog::Catalog::new(
+                    maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+                )),
+                state,
+                std::env::current_exe().expect("current exe"),
+            )
+            .expect("provide agent");
+            native
+                .insert(
+                    "test.bot.gateway".into(),
+                    Arc::new(move |ctx, _| {
+                        let tx = tx.clone();
+                        Box::pin(async move {
+                            if let Some(sender) = tx.lock().await.take() {
+                                let _ = sender.send(ctx.services());
+                            }
+                            NativeActivation {
+                                exports: Ok(BTreeMap::new()),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert gateway");
+
+            let agent_pkg = test_pkg(
+                "test.bot.agent",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: crate::IMPLEMENTATION.into(),
+                        },
+                        configuration: crate::configuration_schema().into(),
+                        imports: BTreeMap::new(),
+                        exports: BTreeMap::from([(
+                            crate::EXPORT.into(),
+                            Export {
+                                contract: crate::contract(),
+                                availability: Availability::Required,
+                            },
+                        )]),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+            let gateway_pkg = test_pkg(
+                "test.bot.gateway",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: "test.bot.gateway".into(),
+                        },
+                        configuration: json!({"type": "object"}).into(),
+                        imports: BTreeMap::from([(
+                            "agent".into(),
+                            Import {
+                                contract: crate::contract(),
+                                cardinality: Cardinality::One,
+                            },
+                        )]),
+                        exports: BTreeMap::new(),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+
+            let deployment = Uuid::new_v4();
+            let agent_key = Uuid::from_u128(0xB071);
+            let gateway_key = Uuid::from_u128(0x6A71);
+            let source = store
+                .commit_application(
+                    deployment,
+                    0,
+                    serde_json::from_value(json!({
+                        "instances": {
+                            "bot": {
+                                "key": agent_key,
+                                "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                                "usePackage": "host",
+                                "configuration": {
+                                    "values": {
+                                        "bot": true,
+                                        "permissions": {
+                                            "access": "danger_full_access",
+                                            "requestPermissions": true
+                                        },
+                                        "tools": [
+                                            serde_json::to_value(maka_agent_api::contract::ServiceTool {
+                                                nestable: false,
+                                                input: Default::default(),
+                                                presentation: None,
+                                                title: None,
+                                                result: maka_agent_api::contract::ToolResult::Json,
+                                                confirmation: maka_agent_api::contract::ToolConfirmation::Preapproved,
+                                                name: "SessionCreate".into(),
+                                                description: "Create a worker session.".into(),
+                                                target: maka_plugin_core::contract::ServiceTarget::Export {
+                                                    name: crate::EXPORT.into(),
+                                                },
+                                                method: "sessionCreate".into(),
+                                            })
+                                            .expect("SessionCreate tool"),
+                                            serde_json::to_value(maka_agent_api::contract::ServiceTool {
+                                                nestable: false,
+                                                input: Default::default(),
+                                                presentation: None,
+                                                title: None,
+                                                result: maka_agent_api::contract::ToolResult::Json,
+                                                confirmation: maka_agent_api::contract::ToolConfirmation::Preapproved,
+                                                name: "SessionSend".into(),
+                                                description: "Send a task to a worker session.".into(),
+                                                target: maka_plugin_core::contract::ServiceTarget::Export {
+                                                    name: crate::EXPORT.into(),
+                                                },
+                                                method: "send".into(),
+                                            })
+                                            .expect("SessionSend tool")
+                                        ]
+                                    }
+                                }
+                            },
+                            "gateway": {
+                                "key": gateway_key,
+                                "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                                "usePackage": "host",
+                                "bindings": {
+                                    "agent": [{ "kind": "instance", "path": ["bot"], "export": crate::EXPORT }]
+                                }
+                            }
+                        }
+                    }))
+                    .expect("application spec"),
+                    vec![],
+                    vec![agent_pkg, gateway_pkg],
+                )
+                .await
+                .expect("commit application");
+
+            let host_config = HostConfiguration::PublicHost {
+                endpoints: serde_json::from_value(json!({
+                    "agent": {
+                        "consumer": [gateway_key],
+                        "import": "agent",
+                        "grant": {
+                            "methods": [
+                                "openBot",
+                                "send",
+                                "observe",
+                                "pendingInteractions",
+                                "interaction",
+                                "respond",
+                                "sessionCreate",
+                                "botOutbox"
+                            ],
+                            "recovery": false
+                        }
+                    }
+                }))
+                .expect("endpoints"),
+                product_methods: Default::default(),
+            };
+            store
+                .select_committed_application_launch(
+                    source,
+                    serde_json::to_value(&host_config).expect("host config json"),
+                )
+                .await
+                .expect("select launch");
+
+            let _host = Host::open_with_options(
+                store.clone(),
+                deployment,
+                native,
+                None,
+                host_config,
+                Options {
+                    lifecycle_mode: LifecycleMode::Ephemeral,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open host");
+
+            let services = rx.await.expect("gateway services");
+            let user_req = || -> NativeRequest {
+                services
+                    .request(Identity::Native, CancellationToken::new())
+                    .expect("native request")
+            };
+            async fn mutate_agent(req: &NativeRequest, method: &str, input: Value) -> Value {
+                let reply = req
+                    .mutate(
+                        "agent",
+                        0,
+                        method.into(),
+                        input,
+                        Uuid::new_v4(),
+                        json!({}),
+                        Attachments::new(),
+                    )
+                    .expect("mutate")
+                    .await
+                    .expect("mutate response");
+                returned_result(&reply).expect("mutate result")
+            }
+            async fn query_agent(req: &NativeRequest, method: &str, input: Value) -> Value {
+                req.call("agent", 0, method.into(), input, Attachments::new())
+                    .expect("query")
+                    .await
+                    .expect("query result")
+            }
+            async fn wait_idle(services: &NativeServices, session_id: &str) {
+                loop {
+                    let req = services
+                        .request(Identity::Native, CancellationToken::new())
+                        .expect("req");
+                    let obs = query_agent(&req, "observe", json!({ "sessionId": session_id })).await;
+                    let running = obs["state"]["kind"].as_str() == Some("running");
+                    let queued = obs["queue"]["entries"]
+                        .as_array()
+                        .is_some_and(|entries| !entries.is_empty());
+                    if !running && !queued {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            async fn wait_pending_service_approval(
+                services: &NativeServices,
+                session_id: &str,
+            ) -> Value {
+                loop {
+                    let req = services
+                        .request(Identity::Native, CancellationToken::new())
+                        .expect("req");
+                    let pending = query_agent(
+                        &req,
+                        "pendingInteractions",
+                        json!({ "sessionId": session_id }),
+                    )
+                    .await;
+                    if let Some(entry) = pending["entries"]
+                        .as_array()
+                        .and_then(|entries| entries.first())
+                        .cloned()
+                    {
+                        return entry;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+
+            let ws_path = ws_dir.to_string_lossy().into_owned();
+            let opened = mutate_agent(
+                &user_req(),
+                "openBot",
+                json!({
+                    "workspace": { "kind": "directory", "path": ws_path }
+                }),
+            )
+            .await;
+            assert_eq!(opened["kind"], "opened", "{opened}");
+            let bot_id = opened["sessionId"]
+                .as_str()
+                .expect("bot session id")
+                .to_owned();
+
+            // A. MakaBot under DangerFullAccess: SettingsUpdate MUST still pop ServiceApproval card!
+            let msg_a = mutate_agent(
+                &user_req(),
+                "send",
+                json!({ "sessionId": bot_id, "message": "bot-approve-full-access" }),
+            )
+            .await;
+            assert_eq!(msg_a["kind"], "queued", "{msg_a}");
+            let approval_a = wait_pending_service_approval(&services, &bot_id).await;
+            assert_eq!(approval_a["kind"], "service_approval");
+            let req_a = approval_a["requestId"].as_str().expect("req id").to_owned();
+            let detail_a = query_agent(
+                &user_req(),
+                "interaction",
+                json!({ "sessionId": bot_id, "requestId": req_a }),
+            )
+            .await;
+            assert_eq!(detail_a["request"]["toolName"], UPDATE);
+            assert_eq!(detail_a["request"]["service"], "settings");
+            let method_a = detail_a["request"]["method"].as_str().unwrap_or("");
+            assert!(
+                method_a.contains(r#"language: "auto" -> "zh-CN""#)
+                    && method_a.contains("shell.titles: true -> false"),
+                "expected multi-field diff in Bot approval card: {detail_a}"
+            );
+            let before_allow = config.runtime_policy().await.expect("policy before allow");
+            assert_eq!(before_allow.revision, 1);
+            assert_eq!(before_allow.policy.language, None);
+            assert!(before_allow.policy.shell.titles);
+
+            let res_a = mutate_agent(
+                &user_req(),
+                "respond",
+                json!({
+                    "sessionId": bot_id,
+                    "requestId": req_a,
+                    "answer": { "kind": "service_approval", "decision": "allow" }
+                }),
+            )
+            .await;
+            assert_eq!(res_a["kind"], "recorded", "{res_a}");
+            wait_idle(&services, &bot_id).await;
+            let after_a = config.runtime_policy().await.expect("policy after allow");
+            assert_eq!(after_a.revision, 2);
+            assert_eq!(
+                after_a.policy.language,
+                Some(LanguagePreference::from_locale("zh-CN"))
+            );
+            assert!(!after_a.policy.shell.titles);
+
+            // B. MakaBot under DangerFullAccess: Deny leaves settings untouched.
+            let msg_b = mutate_agent(
+                &user_req(),
+                "send",
+                json!({ "sessionId": bot_id, "message": "bot-deny-full-access" }),
+            )
+            .await;
+            assert_eq!(msg_b["kind"], "queued", "{msg_b}");
+            let approval_b = wait_pending_service_approval(&services, &bot_id).await;
+            let req_b = approval_b["requestId"].as_str().expect("req id").to_owned();
+            let res_b = mutate_agent(
+                &user_req(),
+                "respond",
+                json!({
+                    "sessionId": bot_id,
+                    "requestId": req_b,
+                    "answer": { "kind": "service_approval", "decision": "deny" }
+                }),
+            )
+            .await;
+            assert_eq!(res_b["kind"], "recorded", "{res_b}");
+            wait_idle(&services, &bot_id).await;
+            let after_b = config.runtime_policy().await.expect("policy after deny");
+            assert_eq!(after_b.revision, 2);
+            assert_eq!(after_b.policy.personalization.display_name, "");
+
+            // C1. Pure unattended BotWorker wakeup: SettingsUpdate is immediately PolicyDenied (never hangs).
+            let msg_c1 = mutate_agent(
+                &user_req(),
+                "send",
+                json!({ "sessionId": bot_id, "message": "bot-spawn-unattended-worker" }),
+            )
+            .await;
+            assert_eq!(msg_c1["kind"], "queued", "{msg_c1}");
+            loop {
+                let denied_seen = captured_tool_results
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|output| output.contains("worker wakeups"));
+                if denied_seen {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            wait_idle(&services, &bot_id).await;
+            let after_c1 = config.runtime_policy().await.expect("policy after c1");
+            assert_eq!(after_c1.revision, 2);
+            assert_eq!(
+                after_c1.policy.language,
+                Some(LanguagePreference::from_locale("zh-CN"))
+            );
+
+            // C2. Worker wakeup + local user steering message in same Bot turn:
+            // NOT falsely rejected; pops confirmation card and commits upon user approval.
+            let msg_c2 = mutate_agent(
+                &user_req(),
+                "send",
+                json!({ "sessionId": bot_id, "message": "bot-spawn-steered-worker" }),
+            )
+            .await;
+            assert_eq!(msg_c2["kind"], "queued", "{msg_c2}");
+            worker2_wakeup_rx.await.expect("worker2 wakeup started");
+            let steer = mutate_agent(
+                &user_req(),
+                "send",
+                json!({
+                    "sessionId": bot_id,
+                    "message": "bot-steer-change-to-fr",
+                    "delivery": "steer"
+                }),
+            )
+            .await;
+            assert_eq!(steer["kind"], "queued", "{steer}");
+            let _ = steer_sent_tx.send(());
+
+            let approval_c2 = wait_pending_service_approval(&services, &bot_id).await;
+            let req_c2 = approval_c2["requestId"].as_str().expect("req id").to_owned();
+            let detail_c2 = query_agent(
+                &user_req(),
+                "interaction",
+                json!({ "sessionId": bot_id, "requestId": req_c2 }),
+            )
+            .await;
+            assert!(
+                detail_c2["request"]["method"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(r#"language: "zh-CN" -> "fr""#)),
+                "expected steered diff in Bot approval card: {detail_c2}"
+            );
+            let res_c2 = mutate_agent(
+                &user_req(),
+                "respond",
+                json!({
+                    "sessionId": bot_id,
+                    "requestId": req_c2,
+                    "answer": { "kind": "service_approval", "decision": "allow" }
+                }),
+            )
+            .await;
+            assert_eq!(res_c2["kind"], "recorded", "{res_c2}");
+            wait_idle(&services, &bot_id).await;
+            let after_c2 = config.runtime_policy().await.expect("policy after c2");
+            assert_eq!(after_c2.revision, 3);
+            assert_eq!(
+                after_c2.policy.language,
+                Some(LanguagePreference::from_locale("fr"))
+            );
+
+            // D. Real IM channel message -> SettingsUpdate is immediately PolicyDenied (never hangs channel).
+            let channel_id = Uuid::new_v4();
+            let Updated::Applied {
+                revision: chan_rev,
+                generation,
+            } = config
+                .save_channel(
+                    deployment,
+                    Save {
+                        id: channel_id,
+                        expected_revision: 0,
+                        installation_id: InstanceId(vec![agent_key]),
+                        provider_package: TEST_CHANNEL_PROVIDER.into(),
+                        channel_kind: "settings.boundary".into(),
+                        enabled: true,
+                        config: json!({}),
+                        credential: CredentialAction::Keep,
+                        reset_generation: false,
+                        reset_pairings: false,
+                    },
+                    None,
+                )
+                .await
+                .expect("save channel")
+            else {
+                panic!("expected applied channel save");
+            };
+            assert!(matches!(
+                config
+                    .pair_channel(
+                        deployment,
+                        Pair {
+                            id: channel_id,
+                            expected_revision: chan_rev,
+                            conversation_id: "conv-settings".into(),
+                            sender_id: "user-im".into(),
+                            decision: PairingDecision::Approved,
+                        },
+                    )
+                    .await
+                    .expect("pair channel"),
+                Updated::Applied { .. }
+            ));
+            let Admission::Accepted {
+                sequence: chan_seq, ..
+            } = config
+                .channel_admit(
+                    deployment,
+                    TEST_CHANNEL_PROVIDER.into(),
+                    channel_id,
+                    generation,
+                    Incoming {
+                        conversation_id: "conv-settings".into(),
+                        sender_id: "user-im".into(),
+                        external_message_id: "im-settings-1".into(),
+                        text: "channel-change-settings".into(),
+                        reply_target: json!({ "chat": "conv-settings" }),
+                    },
+                )
+                .await
+                .expect("admit channel msg")
+            else {
+                panic!("expected accepted channel msg");
+            };
+
+            let mut watch = config.subscribe_changes().expect("config watch");
+            let (outbox_items, feedback) = loop {
+                watch.borrow_and_update();
+                let OutboxPullResult::Ready { items, feedback } = config
+                    .channel_outbox_pull(
+                        deployment,
+                        TEST_CHANNEL_PROVIDER.into(),
+                        channel_id,
+                        generation,
+                        20,
+                    )
+                    .await
+                    .expect("pull channel outbox")
+                else {
+                    panic!("expected ready pull");
+                };
+                if !items.is_empty()
+                    && feedback
+                        .iter()
+                        .any(|f| f.sequence == chan_seq && f.stage == FeedbackStage::Completed)
+                {
+                    break (items, feedback);
+                }
+                tokio::select! {
+                    _ = watch.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            };
+            assert!(
+                outbox_items
+                    .iter()
+                    .any(|item| item.text.contains("Maka desktop app")),
+                "expected IM reply guiding user to desktop app: {outbox_items:?}, feedback={feedback:?}"
+            );
+            let tool_outputs = captured_tool_results.lock().await;
+            assert!(
+                tool_outputs
+                    .iter()
+                    .any(|output| output.contains("messaging channels")),
+                "expected messaging-channel PolicyDenied in tool outputs: {tool_outputs:?}"
+            );
+            let after_d = config.runtime_policy().await.expect("policy after im");
+            assert_eq!(after_d.revision, 3);
+            assert_eq!(
+                after_d.policy.language,
+                Some(LanguagePreference::from_locale("fr"))
+            );
+        })
+        .await
+        .expect("bot settings boundary test timed out");
     }
 }

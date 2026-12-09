@@ -1383,3 +1383,101 @@ async fn rejected_spam_preserves_legitimate_dedup_and_unacked_feedback_window_ad
         "expected channel_inbox_feedback_unacked without temp B-tree, got: {fb_plan_text}"
     );
 }
+
+#[tokio::test]
+async fn channel_inbox_provenance_queries_track_operations_and_submitted_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let dep = Uuid::new_v4();
+    let ch = Uuid::new_v4();
+    let inst = InstanceId(vec![Uuid::new_v4()]);
+
+    assert_eq!(
+        store
+            .save_channel(dep, save_req(ch, inst, 0, CredentialAction::Keep), None)
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 1,
+            generation: 1,
+        }
+    );
+    assert_eq!(
+        store
+            .pair_channel(dep, pair_req(ch, 1, PairingDecision::Approved))
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 2,
+            generation: 1,
+        }
+    );
+
+    let Admission::Accepted { sequence, .. } = store
+        .channel_admit(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            msg("ext-prov-1", "change my language"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted admission");
+    };
+    let pending = store
+        .channel_pending_inbox(dep, ch, 1)
+        .await
+        .unwrap()
+        .expect("pending inbox");
+
+    // Operation is durably identifiable BEFORE channel_inbox_submitted records agent_message_id.
+    assert!(
+        store
+            .channel_inbox_contains_operation(pending.operation_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .channel_inbox_contains_operation(Uuid::new_v4())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .channel_inbox_contains_message("s-bot-1".into(), "msg-prov-1".into())
+            .await
+            .unwrap()
+    );
+
+    assert!(
+        store
+            .channel_inbox_submitted(
+                dep,
+                ch,
+                1,
+                sequence,
+                "s-bot-1".into(),
+                "msg-prov-1".into(),
+                0
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_inbox_contains_message("s-bot-1".into(), "msg-prov-1".into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .channel_inbox_contains_message("s-bot-1".into(), "msg-other".into())
+            .await
+            .unwrap()
+    );
+}

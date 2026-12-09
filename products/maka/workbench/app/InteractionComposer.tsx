@@ -72,6 +72,7 @@ import { FormRequest } from './FormRequest';
 import { ComputerAppRequest } from './ComputerAppRequest';
 import { SystemPermissionRequest } from './SystemPermissionRequest';
 import { computerAppOptions } from './interaction-computer-app';
+import { parseSettingsApprovalChanges } from './settingsApprovalDiff';
 import {
   formSubmission,
   initialForm,
@@ -259,6 +260,12 @@ export function InteractionComposer({
   const approvalRequest = () => {
     const current = detailRequest();
     return current?.kind === 'service_approval' ? current : null;
+  };
+  const settingsChanges = () => {
+    const current = approvalRequest();
+    if (!current || current.service !== 'settings' || current.toolName !== 'SettingsUpdate')
+      return null;
+    return parseSettingsApprovalChanges(current.method);
   };
   const permissionsRequest = () => {
     const current = detailRequest();
@@ -728,7 +735,9 @@ export function InteractionComposer({
     return current
       ? {
           session_approval: tr('Review child decision'),
-          service_approval: tr('Review tool call'),
+          service_approval: settingsChanges()
+            ? tr('Review settings changes')
+            : tr('Review tool call'),
           permissions: tr('Review additional access'),
           question: tr('A question for you'),
           form: tr('Form request'),
@@ -831,10 +840,77 @@ export function InteractionComposer({
                     >
                       {approvalRequest()?.toolName}
                     </Text>
-                    <Text style={[{ ...codeTextStyle, color: C.muted }, { userSelect: 'text' }]}>
-                      {`${approvalRequest()?.service}.${approvalRequest()?.method}`}
-                    </Text>
+                    <If when={!settingsChanges()}>
+                      <Text style={[{ ...codeTextStyle, color: C.muted }, { userSelect: 'text' }]}>
+                        {`${approvalRequest()?.service}.${approvalRequest()?.method}`}
+                      </Text>
+                    </If>
                   </View>
+                  <If when={settingsChanges()}>
+                    <View
+                      style={{
+                        gap: 8,
+                        padding: 12,
+                        backgroundColor: C.panel,
+                        borderRadius: radius(8),
+                      }}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('Proposed changes')}
+                      </Text>
+                      <View style={{ gap: 8 }}>
+                        <Each of={settingsChanges() ?? []} key={(item) => item.field}>
+                          {(item) => (
+                            <View style={{ gap: 2, minWidth: 0 }}>
+                              <Text
+                                style={[
+                                  {
+                                    ...codeTextStyle,
+                                    color: C.text,
+                                    fontWeight: fontWeights.medium,
+                                  },
+                                  { userSelect: 'text' },
+                                ]}
+                              >
+                                {item().field}
+                              </Text>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    { ...codeTextStyle, color: C.muted },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().before}
+                                </Text>
+                                <Text style={{ ...captionTextStyle, color: C.muted }}>→</Text>
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.text,
+                                      fontWeight: fontWeights.medium,
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().after}
+                                </Text>
+                              </View>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </View>
+                  </If>
                   <Text style={{ ...bodyTextStyle, color: C.secondary }}>
                     {tr(
                       'Approve this original call only. This does not grant access to future calls.',
