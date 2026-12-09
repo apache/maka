@@ -13,6 +13,7 @@
   "pairing.emptyPending": "目前沒有待審批的發送者。",
   "pairing.emptyReviewed": "目前沒有已批准或已拒絕的發送者。",
   "pairing.pendingBadge": "待審批",
+  "pairing.proactiveNote": "定時任務、目標及後台工作的結果亦會發送到這個對話。",
   "pairing.revokeButton": "撤銷批准",
   "pairing.senderLabel": "發送者：{senderId}",
   "qr.accessibilityLabel": "微信 iLink 登入二維碼",

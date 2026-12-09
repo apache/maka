@@ -86,6 +86,10 @@ pub struct StaticConnectionSettings {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enabled_model_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_fetched_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_overrides: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,6 +411,8 @@ mod tests {
                 request_headers: None,
                 enabled: Some(true),
                 enabled_model_ids: vec!["gpt-5".into()],
+                models: vec![serde_json::json!({ "id": "gpt-5", "thinkingLevels": ["high"] })],
+                models_fetched_at: Some(1_700_000_000),
                 model_overrides: None,
                 request_body_overlay: None,
             }]),

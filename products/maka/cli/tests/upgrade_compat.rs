@@ -5054,6 +5054,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                             conversation_id: "compat-conv".into(),
                             sender_id: "compat-sender".into(),
                             decision: PairingDecision::Approved,
+                            proactive_enabled: Some(true),
                         },
                     )
                     .await
@@ -5127,13 +5128,66 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 compat_settings
                     .channel_outbox_ack(
                         dep,
-                        provider,
+                        provider.clone(),
                         ch_id,
                         2,
                         outbox_id,
                         OutboxAckOutcome::Delivered,
                         None,
-                        None
+                        Some(json!({"chat": "compat-conv", "token": "compat-rot-2"}))
+                    )
+                    .await
+                    .unwrap(),
+                OutboxAckResult::Updated { status, .. } if status == "delivered"
+            ));
+            assert_eq!(
+                compat_settings
+                    .channel_proactive_anchor(dep, ch_id, 2, "compat-bot-1".into(), 1)
+                    .await
+                    .unwrap(),
+                Some(1)
+            );
+            assert!(
+                compat_settings
+                    .channel_proactive_enqueue(
+                        dep,
+                        ch_id,
+                        2,
+                        "compat-bot-1".into(),
+                        2,
+                        "proactive compat".into(),
+                    )
+                    .await
+                    .unwrap()
+            );
+            let proactive_id = match compat_settings
+                .channel_outbox_pull(dep, provider.clone(), ch_id, 2, 10)
+                .await
+                .unwrap()
+            {
+                OutboxPullResult::Ready { items, .. } => {
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(items[0].inbox_sequence, None);
+                    assert_eq!(items[0].text, "proactive compat");
+                    assert_eq!(
+                        items[0].reply_target,
+                        json!({"chat": "compat-conv", "token": "compat-rot-2"})
+                    );
+                    items[0].id
+                }
+                other => panic!("expected proactive outbox item after upgrade, got {other:?}"),
+            };
+            assert!(matches!(
+                compat_settings
+                    .channel_outbox_ack(
+                        dep,
+                        provider,
+                        ch_id,
+                        2,
+                        proactive_id,
+                        OutboxAckOutcome::Delivered,
+                        None,
+                        None,
                     )
                     .await
                     .unwrap(),

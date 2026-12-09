@@ -295,6 +295,8 @@ export interface ConversationPreviewHandle {
 export interface ConversationNavigationInput<Element = unknown> {
   readonly shell: ConversationShell;
   openRooms?: (() => void) | undefined;
+  /** The Conversations/Rooms switch, drawn where the Rooms sidebar draws it. */
+  modeSwitch?: (() => Element) | undefined;
   openComputers?: (() => void) | undefined;
   /** Reserved generic type parameter kept for source compatibility with older callers. */
   readonly _element?: Element;

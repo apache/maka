@@ -21,9 +21,10 @@ use crate::support;
 use maka_config::ConfigurationStore;
 use maka_config::channels::{
     Admission, BumpGeneration, CredentialAction, CredentialReadResult, FeedbackStage, FenceResult,
-    InboxFinalStatus, Incoming, MAX_OUTBOX_ATTEMPTS, MAX_RETAINED_REJECTED_INBOX,
-    MAX_RETAINED_TERMINAL_INBOX, MAX_UNACKED_TERMINAL_FEEDBACK, OutboxAckOutcome, OutboxAckResult,
-    OutboxPullResult, PAYLOAD_LIMIT_BYTES, Pair, PairingDecision, Remove, Save, Updated,
+    InboxFinalStatus, Incoming, MAX_OUTBOX_ATTEMPTS, MAX_PENDING_PROACTIVE_MESSAGES,
+    MAX_RETAINED_REJECTED_INBOX, MAX_RETAINED_TERMINAL_INBOX, MAX_UNACKED_TERMINAL_FEEDBACK,
+    OutboxAckOutcome, OutboxAckResult, OutboxPullResult, PAYLOAD_LIMIT_BYTES, Pair,
+    PairingDecision, ProactiveTargets, Remove, Save, Updated,
 };
 use maka_event_log::root::RootOwner;
 use maka_plugin_core::composition::InstanceId;
@@ -71,7 +72,37 @@ fn pair_req(id: Uuid, rev: u64, decision: PairingDecision) -> Pair {
         conversation_id: "conv-1".into(),
         sender_id: "sender-1".into(),
         decision,
+        proactive_enabled: None,
     }
+}
+
+async fn opt_in(
+    store: &ConfigurationStore,
+    dep: Uuid,
+    ch: Uuid,
+    rev: u64,
+    conv: &str,
+    sender: &str,
+    enabled: bool,
+) -> u64 {
+    let Updated::Applied { revision, .. } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: ch,
+                expected_revision: rev,
+                conversation_id: conv.into(),
+                sender_id: sender.into(),
+                decision: PairingDecision::Approved,
+                proactive_enabled: Some(enabled),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected proactive toggle for {sender}");
+    };
+    revision
 }
 
 fn msg(ext_id: &str, text: &str) -> Incoming {
@@ -1046,6 +1077,7 @@ async fn delivered_outbox_ack_propagates_next_reply_target_to_pending_peers() {
                     conversation_id: "conv-other".into(),
                     sender_id: "sender-other".into(),
                     decision: PairingDecision::Approved,
+                    proactive_enabled: None,
                 },
             )
             .await
@@ -1382,6 +1414,1189 @@ async fn rejected_spam_preserves_legitimate_dedup_and_unacked_feedback_window_ad
             && !fb_plan_text.contains("TEMP B-TREE"),
         "expected channel_inbox_feedback_unacked without temp B-tree, got: {fb_plan_text}"
     );
+}
+
+#[tokio::test]
+async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let Updated::Applied {
+        revision: rev1,
+        generation,
+    } = store
+        .save_channel(
+            dep,
+            save_req(ch, inst.clone(), 0, CredentialAction::Keep),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save");
+    };
+
+    let mut rev = rev1;
+    for (conv, sender) in [
+        ("conv-alice", "alice"),
+        ("conv-bob", "bob"),
+        ("conv-eve", "eve"),
+    ] {
+        let Updated::Applied { revision, .. } = store
+            .pair_channel(
+                dep,
+                Pair {
+                    id: ch,
+                    expected_revision: rev,
+                    conversation_id: conv.into(),
+                    sender_id: sender.into(),
+                    decision: PairingDecision::Approved,
+                    proactive_enabled: Some(true),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected approved pairing for {sender}");
+        };
+        rev = revision;
+    }
+
+    assert_eq!(
+        store
+            .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 0,
+            min_cursor: None,
+        })
+    );
+
+    let Admission::Accepted {
+        sequence: alice_seq,
+        ..
+    } = store
+        .channel_admit(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            generation,
+            Incoming {
+                conversation_id: "conv-alice".into(),
+                sender_id: "alice".into(),
+                external_message_id: "alice-1".into(),
+                text: "hello".into(),
+                reply_target: json!({ "chat": "conv-alice", "token": "tok-a1" }),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected alice accepted");
+    };
+    assert!(
+        store
+            .channel_inbox_prepare(dep, ch, generation, alice_seq, "bot-s1".into(), 10)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_inbox_submitted(
+                dep,
+                ch,
+                generation,
+                alice_seq,
+                "bot-s1".into(),
+                "m-alice-1".into(),
+                10,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, alice_seq, 11, "inbound reply".into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_inbox_advance(
+                dep,
+                ch,
+                generation,
+                alice_seq,
+                11,
+                Some(InboxFinalStatus::Completed),
+            )
+            .await
+            .unwrap()
+    );
+
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].inbox_sequence, Some(alice_seq));
+    assert!(matches!(
+        store
+            .channel_outbox_ack(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                items[0].id,
+                OutboxAckOutcome::Delivered,
+                None,
+                Some(json!({ "chat": "conv-alice", "token": "tok-a2" })),
+            )
+            .await
+            .unwrap(),
+        OutboxAckResult::Updated { status, .. } if status == "delivered"
+    ));
+    assert_eq!(
+        store
+            .channel_feedback_ack(dep, PROVIDER_A.into(), ch, generation, alice_seq)
+            .await
+            .unwrap(),
+        FenceResult::Applied
+    );
+
+    assert!(
+        store
+            .channel_proactive_advance(dep, ch, generation, "bot-s1".into(), 11)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "conv-bob".into(),
+                    sender_id: "bob".into(),
+                    external_message_id: "bob-1".into(),
+                    text: "hi bob".into(),
+                    reply_target: json!({ "chat": "conv-bob", "token": "tok-b1" }),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::Accepted { .. }
+    ));
+    assert_eq!(
+        store
+            .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 1,
+            min_cursor: Some(11),
+        })
+    );
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 12)
+            .await
+            .unwrap(),
+        Some(11)
+    );
+
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                12,
+                "proactive for alice only".into(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                13,
+                "proactive for both".into(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                12,
+                "proactive for alice only".into(),
+            )
+            .await
+            .unwrap()
+    );
+
+    store.close().await.unwrap();
+    let store = reopen(dir.path()).await;
+
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after reopen");
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].inbox_sequence, None);
+    assert_eq!(items[0].sender_id, "alice");
+    assert_eq!(items[0].text, "proactive for alice only");
+    assert_eq!(
+        items[0].reply_target,
+        json!({ "chat": "conv-alice", "token": "tok-a2" })
+    );
+    assert_eq!(items[1].inbox_sequence, None);
+    assert_eq!(items[1].sender_id, "alice");
+    assert_eq!(items[1].text, "proactive for both");
+    assert_eq!(items[2].inbox_sequence, None);
+    assert_eq!(items[2].sender_id, "bob");
+    assert_eq!(items[2].text, "proactive for both");
+    assert_eq!(
+        items[2].reply_target,
+        json!({ "chat": "conv-bob", "token": "tok-b1" })
+    );
+    for item in &items {
+        assert!(matches!(
+            store
+                .channel_outbox_ack(
+                    dep,
+                    PROVIDER_A.into(),
+                    ch,
+                    generation,
+                    item.id,
+                    OutboxAckOutcome::Delivered,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap(),
+            OutboxAckResult::Updated { status, .. } if status == "delivered"
+        ));
+    }
+
+    assert_eq!(
+        store
+            .channel_proactive_targets(dep, ch, generation, "bot-s2".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 2,
+            min_cursor: None,
+        })
+    );
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s2".into(), 0)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s2".into(),
+                1,
+                "new bot session proactive".into(),
+            )
+            .await
+            .unwrap()
+    );
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready for bot-s2");
+    };
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| item.bot_outbox_sequence == 1));
+    store.close().await.unwrap();
+
+    let conn =
+        rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite")).unwrap();
+    let fk_errors: Vec<String> = conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert!(
+        fk_errors.is_empty(),
+        "foreign key check failed: {fk_errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let Updated::Applied {
+        revision: rev1,
+        generation: gen1,
+    } = store
+        .save_channel(
+            dep,
+            save_req(ch, inst.clone(), 0, CredentialAction::Keep),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save");
+    };
+    let Updated::Applied { revision: rev2, .. } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: ch,
+                expected_revision: rev1,
+                conversation_id: "conv-1".into(),
+                sender_id: "user-1".into(),
+                decision: PairingDecision::Approved,
+                proactive_enabled: Some(true),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected approved");
+    };
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                gen1,
+                Incoming {
+                    conversation_id: "conv-1".into(),
+                    sender_id: "user-1".into(),
+                    external_message_id: "m-1".into(),
+                    text: "hello".into(),
+                    reply_target: json!({ "chat": "conv-1", "token": "tok-1" }),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::Accepted { .. }
+    ));
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, gen1, "bot-s1".into(), 5)
+            .await
+            .unwrap(),
+        Some(5)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(dep, ch, gen1, "bot-s1".into(), 6, "pending alert".into())
+            .await
+            .unwrap()
+    );
+
+    let mut disable = save_req(ch, inst.clone(), rev2, CredentialAction::Keep);
+    disable.enabled = false;
+    let Updated::Applied {
+        revision: rev3,
+        generation: gen2,
+    } = store.save_channel(dep, disable, None).await.unwrap()
+    else {
+        panic!("expected disable applied");
+    };
+    assert!(
+        !store
+            .channel_proactive_enqueue(dep, ch, gen2, "bot-s1".into(), 7, "blocked".into())
+            .await
+            .unwrap()
+    );
+
+    let Updated::Applied {
+        revision: rev4,
+        generation: gen3,
+    } = store
+        .save_channel(
+            dep,
+            save_req(ch, inst.clone(), rev3, CredentialAction::Keep),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected re-enable applied");
+    };
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, gen3, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after re-enable");
+    };
+    assert!(
+        items.is_empty(),
+        "pending proactive alert from before disable must have been closed"
+    );
+    assert_eq!(
+        store
+            .channel_proactive_targets(dep, ch, gen3, "bot-s1".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 1,
+            min_cursor: None,
+        })
+    );
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, gen3, "bot-s1".into(), 20)
+            .await
+            .unwrap(),
+        Some(20)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(dep, ch, gen3, "bot-s1".into(), 21, "after re-enable".into())
+            .await
+            .unwrap()
+    );
+
+    let Updated::Applied { .. } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: ch,
+                expected_revision: rev4,
+                conversation_id: "conv-1".into(),
+                sender_id: "user-1".into(),
+                decision: PairingDecision::Denied,
+                proactive_enabled: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected deny applied");
+    };
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, gen3, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after deny");
+    };
+    assert!(items.is_empty());
+    assert_eq!(
+        store
+            .channel_proactive_targets(dep, ch, gen3, "bot-s1".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 0,
+            min_cursor: None,
+        })
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_autoincrement() {
+    const MIGRATION_0010_SQL: &str = include_str!("../migrations/0010_channels.sql");
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = support::root(dir.path());
+    let init = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    init.close().await.unwrap();
+
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let db_path = dir.path().join("root/configuration-rust.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             DROP TABLE channel_outbox;
+             DROP TABLE channel_inbox;
+             DROP TABLE channel_pairings;
+             DROP TABLE channel_accounts;
+             DELETE FROM _sqlx_migrations WHERE version = 11;",
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATION_0010_SQL).unwrap();
+
+        conn.execute(
+            "INSERT INTO channel_accounts(
+                 id, deployment, installation, provider_package, revision, generation,
+                 channel_kind, enabled, config, deleted, status, status_detail, updated_at
+             ) VALUES(?, ?, ?, ?, 1, 1, 'loopback.mock', 1, '{}', 0, 'connected', NULL, 100)",
+            rusqlite::params![
+                ch.to_string(),
+                dep.to_string(),
+                serde_json::to_string(&inst).unwrap(),
+                PROVIDER_A,
+            ],
+        )
+        .unwrap();
+
+        for (conv, sender, decision, reply_delivered) in [
+            ("conv-pending", "u-pending", "approved", 0),
+            ("conv-newer", "u-newer", "approved", 1),
+            ("conv-tie", "u-tie", "approved", 1),
+            ("conv-reapproved", "u-reapproved", "approved", 0),
+            ("conv-failed", "u-failed", "approved", 0),
+            ("conv-empty", "u-empty", "approved", 0),
+            ("conv-denied", "u-denied", "denied", 0),
+        ] {
+            conn.execute(
+                "INSERT INTO channel_pairings(
+                     account_id, conversation_id, sender_id, decision, generation, reply_delivered, updated_at
+                 ) VALUES(?, ?, ?, ?, 1, ?, 100)",
+                rusqlite::params![ch.to_string(), conv, sender, decision, reply_delivered],
+            )
+            .unwrap();
+        }
+
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(1, ?, 1, 'conv-pending', 'u-pending', 'ext-1', '', '{}', ?, 'completed', 'completed', 1, 2500)",
+            rusqlite::params![ch.to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(10, ?, 1, 1, 1, 0, 'conv-pending', 'u-pending', ?, 'still queued', 'pending', 0, 0, 2000)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "pending-outbox" }).to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(2, ?, 1, 'conv-newer', 'u-newer', 'ext-2', 'hi', ?, ?, 'completed', 'completed', 0, 2000)",
+            rusqlite::params![
+                ch.to_string(),
+                json!({ "tok": "newer-inbox" }).to_string(),
+                Uuid::new_v4().to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(11, ?, 1, 2, 2, 0, 'conv-newer', 'u-newer', ?, '', 'delivered', 0, 1000, 1000)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "old-outbox" }).to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(3, ?, 1, 'conv-tie', 'u-tie', 'ext-3', 'hi', ?, ?, 'completed', 'completed', 0, 3000)",
+            rusqlite::params![
+                ch.to_string(),
+                json!({ "tok": "inbox-same-ts" }).to_string(),
+                Uuid::new_v4().to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(12, ?, 1, 3, 3, 0, 'conv-tie', 'u-tie', ?, '', 'delivered', 0, 3000, 3000)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "rotated-outbox" }).to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(6, ?, 1, 'conv-reapproved', 'u-reapproved', 'ext-6', '', '{}', ?, 'completed', 'completed', 1, 3500)",
+            rusqlite::params![ch.to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(15, ?, 1, 6, 6, 0, 'conv-reapproved', 'u-reapproved', ?, '', 'delivered', 0, 3500, 3500)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "stale-before-deny" }).to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(4, ?, 1, 'conv-failed', 'u-failed', 'ext-4', '', '{}', ?, 'completed', 'completed', 1, 4000)",
+            rusqlite::params![ch.to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(13, ?, 1, 4, 4, 0, 'conv-failed', 'u-failed', ?, '', 'failed_terminal', 1, 4000, 4000)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "dirty-failed" }).to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(5, ?, 1, 'conv-denied', 'u-denied', 'ext-5', '', '{}', ?, 'completed', 'completed', 1, 5000)",
+            rusqlite::params![ch.to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(14, ?, 1, 5, 5, 0, 'conv-denied', 'u-denied', ?, '', 'delivered', 0, 5000, 5000)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "denied-old" }).to_string()],
+        )
+        .unwrap();
+    }
+
+    let upgraded = ConfigurationStore::for_root(owner).await.unwrap();
+    assert_eq!(
+        upgraded
+            .channel_proactive_targets(dep, ch, 1, "bot-upgrade".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 0,
+            min_cursor: None,
+        }),
+        "upgraded pairings must stay opted out of proactive delivery"
+    );
+    let mut rev = 1;
+    for (conv, sender) in [
+        ("conv-pending", "u-pending"),
+        ("conv-newer", "u-newer"),
+        ("conv-tie", "u-tie"),
+        ("conv-reapproved", "u-reapproved"),
+        ("conv-failed", "u-failed"),
+        ("conv-empty", "u-empty"),
+    ] {
+        rev = opt_in(&upgraded, dep, ch, rev, conv, sender, true).await;
+    }
+    assert_eq!(
+        upgraded
+            .channel_proactive_targets(dep, ch, 1, "bot-upgrade".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 3,
+            min_cursor: None,
+        })
+    );
+    assert_eq!(
+        upgraded
+            .channel_proactive_anchor(dep, ch, 1, "bot-upgrade".into(), 10)
+            .await
+            .unwrap(),
+        Some(10)
+    );
+    assert!(
+        upgraded
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                1,
+                "bot-upgrade".into(),
+                11,
+                "post-upgrade proactive".into(),
+            )
+            .await
+            .unwrap()
+    );
+
+    let OutboxPullResult::Ready { items, .. } = upgraded
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after v10->v11 upgrade");
+    };
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].id, 10);
+    assert_eq!(items[0].inbox_sequence, Some(1));
+    assert_eq!(items[0].text, "still queued");
+
+    let proactive_by_sender: std::collections::BTreeMap<&str, &serde_json::Value> = items[1..]
+        .iter()
+        .map(|item| {
+            assert_eq!(item.inbox_sequence, None);
+            assert!(item.id > 15);
+            (item.sender_id.as_str(), &item.reply_target)
+        })
+        .collect();
+    assert_eq!(proactive_by_sender.len(), 3);
+    assert_eq!(
+        proactive_by_sender["u-pending"],
+        &json!({ "tok": "pending-outbox" })
+    );
+    assert_eq!(
+        proactive_by_sender["u-newer"],
+        &json!({ "tok": "newer-inbox" })
+    );
+    assert_eq!(
+        proactive_by_sender["u-tie"],
+        &json!({ "tok": "rotated-outbox" })
+    );
+    assert!(!proactive_by_sender.contains_key("u-reapproved"));
+    assert!(!proactive_by_sender.contains_key("u-failed"));
+    assert!(!proactive_by_sender.contains_key("u-empty"));
+    assert!(!proactive_by_sender.contains_key("u-denied"));
+    upgraded.close().await.unwrap();
+
+    let dir_empty = tempfile::tempdir().unwrap();
+    let owner_empty = support::root(dir_empty.path());
+    let init_empty = ConfigurationStore::for_root(owner_empty.clone())
+        .await
+        .unwrap();
+    init_empty.close().await.unwrap();
+
+    let db_empty = dir_empty.path().join("root/configuration-rust.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_empty).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             DROP TABLE channel_outbox;
+             DROP TABLE channel_inbox;
+             DROP TABLE channel_pairings;
+             DROP TABLE channel_accounts;
+             DELETE FROM _sqlx_migrations WHERE version = 11;",
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATION_0010_SQL).unwrap();
+
+        conn.execute(
+            "INSERT INTO channel_accounts(
+                 id, deployment, installation, provider_package, revision, generation,
+                 channel_kind, enabled, config, deleted, status, status_detail, updated_at
+             ) VALUES(?, ?, ?, ?, 1, 1, 'loopback.mock', 1, '{}', 0, 'connected', NULL, 100)",
+            rusqlite::params![
+                ch.to_string(),
+                dep.to_string(),
+                serde_json::to_string(&inst).unwrap(),
+                PROVIDER_A,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_pairings(
+                 account_id, conversation_id, sender_id, decision, generation, reply_delivered, updated_at
+             ) VALUES(?, 'conv-seq', 'u-seq', 'approved', 1, 0, 100)",
+            rusqlite::params![ch.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(1, ?, 1, 'conv-seq', 'u-seq', 'ext-seq', 'hi', ?, ?, 'completed', 'completed', 0, 100)",
+            rusqlite::params![
+                ch.to_string(),
+                json!({ "tok": "seq-tok" }).to_string(),
+                Uuid::new_v4().to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(42, ?, 1, 1, 1, 0, 'conv-seq', 'u-seq', ?, '', 'delivered', 0, 100, 100)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "seq-tok" }).to_string()],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM channel_outbox", []).unwrap();
+    }
+
+    let upgraded_empty = ConfigurationStore::for_root(owner_empty).await.unwrap();
+    opt_in(&upgraded_empty, dep, ch, 1, "conv-seq", "u-seq", true).await;
+    assert_eq!(
+        upgraded_empty
+            .channel_proactive_anchor(dep, ch, 1, "bot-seq".into(), 0)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert!(
+        upgraded_empty
+            .channel_proactive_enqueue(dep, ch, 1, "bot-seq".into(), 1, "monotonic id".into())
+            .await
+            .unwrap()
+    );
+    let OutboxPullResult::Ready { items, .. } = upgraded_empty
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after empty-table upgrade");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].id, 43,
+        "AUTOINCREMENT sequence must continue after 42 even when channel_outbox was empty at migration"
+    );
+    upgraded_empty.close().await.unwrap();
+}
+
+async fn opted_in_channel(
+    dir: &Path,
+    proactive: bool,
+) -> (ConfigurationStore, Uuid, Uuid, u64, u64, i64) {
+    let store = ConfigurationStore::for_root(support::root(dir))
+        .await
+        .unwrap();
+    let (dep, ch) = (Uuid::new_v4(), Uuid::new_v4());
+    let Updated::Applied {
+        revision,
+        generation,
+    } = store
+        .save_channel(
+            dep,
+            save_req(
+                ch,
+                InstanceId(vec![Uuid::new_v4()]),
+                0,
+                CredentialAction::Keep,
+            ),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save");
+    };
+    let rev = opt_in(&store, dep, ch, revision, "conv-1", "sender-1", proactive).await;
+    let Admission::Accepted { sequence, .. } = store
+        .channel_admit(dep, PROVIDER_A.into(), ch, generation, msg("m-1", "hello"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted inbound");
+    };
+    (store, dep, ch, rev, generation, sequence)
+}
+
+async fn pending_items(
+    store: &ConfigurationStore,
+    dep: Uuid,
+    ch: Uuid,
+    generation: u64,
+) -> Vec<maka_config::channels::OutboxItem> {
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 100)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready pull");
+    };
+    items
+}
+
+async fn proactive_targets(
+    store: &ConfigurationStore,
+    dep: Uuid,
+    ch: Uuid,
+    generation: u64,
+) -> ProactiveTargets {
+    store
+        .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn proactive_delivery_is_opt_in_and_reanchors_after_toggle_or_reauth() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, dep, ch, rev, generation, inbound) = opted_in_channel(dir.path(), false).await;
+    let unanchored = |unanchored| ProactiveTargets {
+        unanchored,
+        min_cursor: None,
+    };
+
+    assert_eq!(
+        proactive_targets(&store, dep, ch, generation).await,
+        unanchored(0)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), 1, "private".into())
+            .await
+            .unwrap()
+    );
+    assert!(pending_items(&store, dep, ch, generation).await.is_empty());
+
+    let rev = opt_in(&store, dep, ch, rev, "conv-1", "sender-1", true).await;
+    let listed = store.channels(dep, None).await.unwrap();
+    assert!(listed[0].pairings[0].proactive_enabled);
+    assert_eq!(
+        proactive_targets(&store, dep, ch, generation).await,
+        unanchored(1)
+    );
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 1)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), 2, "first".into())
+            .await
+            .unwrap()
+    );
+    let items = pending_items(&store, dep, ch, generation).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].inbox_sequence, None);
+    assert_eq!(items[0].reply_target, json!({ "chat": "conv-1" }));
+
+    let rev = opt_in(&store, dep, ch, rev, "conv-1", "sender-1", false).await;
+    assert!(pending_items(&store, dep, ch, generation).await.is_empty());
+    assert_eq!(
+        proactive_targets(&store, dep, ch, generation).await,
+        unanchored(0)
+    );
+
+    let rev = opt_in(&store, dep, ch, rev, "conv-1", "sender-1", true).await;
+    assert_eq!(
+        proactive_targets(&store, dep, ch, generation).await,
+        unanchored(1)
+    );
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 10)
+            .await
+            .unwrap(),
+        Some(10)
+    );
+    for (seq, text) in [(9, "stale while off"), (11, "after re-enable")] {
+        assert!(
+            store
+                .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), seq, text.into())
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, inbound, 12, "inbound reply".into())
+            .await
+            .unwrap()
+    );
+    let texts: Vec<_> = pending_items(&store, dep, ch, generation)
+        .await
+        .into_iter()
+        .map(|item| item.text)
+        .collect();
+    assert_eq!(texts, ["after re-enable", "inbound reply"]);
+
+    assert_eq!(
+        store
+            .channel_credential_write(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                Some("relogin".into())
+            )
+            .await
+            .unwrap(),
+        FenceResult::Applied
+    );
+    let items = pending_items(&store, dep, ch, generation).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].inbox_sequence, Some(inbound));
+    assert_eq!(
+        proactive_targets(&store, dep, ch, generation).await,
+        unanchored(1)
+    );
+
+    let Updated::Applied { revision: rev, .. } = store
+        .pair_channel(dep, pair_req(ch, rev, PairingDecision::Denied))
+        .await
+        .unwrap()
+    else {
+        panic!("expected deny applied");
+    };
+    let mut denied_opt_in = pair_req(ch, rev, PairingDecision::Denied);
+    denied_opt_in.proactive_enabled = Some(true);
+    assert_eq!(
+        store.pair_channel(dep, denied_opt_in).await.unwrap(),
+        Updated::Rejected
+    );
+    let Updated::Applied { .. } = store
+        .pair_channel(dep, pair_req(ch, rev, PairingDecision::Approved))
+        .await
+        .unwrap()
+    else {
+        panic!("expected re-approve applied");
+    };
+    let listed = store.channels(dep, None).await.unwrap();
+    assert!(!listed[0].pairings[0].proactive_enabled);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn proactive_backlog_keeps_only_latest_messages_per_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, dep, ch, _, generation, _) = opted_in_channel(dir.path(), true).await;
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 0)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    let budget = u64::try_from(MAX_PENDING_PROACTIVE_MESSAGES).unwrap();
+    let oversized = "x".repeat(PAYLOAD_LIMIT_BYTES + 1);
+    for seq in 1..=budget + 3 {
+        let text = if seq == 3 {
+            oversized.clone()
+        } else {
+            format!("alert {seq}")
+        };
+        assert!(
+            store
+                .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), seq, text)
+                .await
+                .unwrap()
+        );
+        let items = pending_items(&store, dep, ch, generation).await;
+        let mut sequences: Vec<_> = items.iter().map(|item| item.bot_outbox_sequence).collect();
+        sequences.dedup();
+        let oldest = seq.saturating_sub(budget) + 1;
+        assert_eq!(sequences, (oldest..=seq).collect::<Vec<_>>());
+        let oversized_chunks = items
+            .iter()
+            .filter(|item| item.bot_outbox_sequence == 3)
+            .count();
+        assert_eq!(
+            oversized_chunks,
+            if (oldest..=seq).contains(&3) { 2 } else { 0 }
+        );
+    }
+    store.close().await.unwrap();
+
+    let conn =
+        rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite")).unwrap();
+    let superseded: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM channel_outbox
+             WHERE status = 'failed_terminal' AND last_error = 'proactive_superseded' AND text = ''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(superseded, 4);
+}
+
+#[tokio::test]
+async fn inbound_reply_uses_reply_target_rotated_by_proactive_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, dep, ch, _, generation, inbound) = opted_in_channel(dir.path(), true).await;
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 0)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), 1, "alert".into())
+            .await
+            .unwrap()
+    );
+    let proactive = pending_items(&store, dep, ch, generation).await;
+    assert!(matches!(
+        store
+            .channel_outbox_ack(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                proactive[0].id,
+                OutboxAckOutcome::Delivered,
+                None,
+                Some(json!({ "chat": "conv-1", "token": "rotated" })),
+            )
+            .await
+            .unwrap(),
+        OutboxAckResult::Updated { status, .. } if status == "delivered"
+    ));
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, inbound, 2, "in-flight reply".into())
+            .await
+            .unwrap()
+    );
+    let items = pending_items(&store, dep, ch, generation).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].inbox_sequence, Some(inbound));
+    assert_eq!(
+        items[0].reply_target,
+        json!({ "chat": "conv-1", "token": "rotated" })
+    );
+    store.close().await.unwrap();
 }
 
 #[tokio::test]

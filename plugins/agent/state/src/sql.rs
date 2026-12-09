@@ -992,51 +992,6 @@ fn load_with_admission(
     }
     Ok((view, raw.admission_sequence))
 }
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RunSteeringRefs {
-    pub steps: Vec<ContentRef>,
-    pub external_steering: Vec<ContentRef>,
-}
-
-/// Read all recorded step request refs and external steering descriptor refs for a Run
-/// in chronological order, without relying on sparse frontier loading.
-pub(crate) fn run_steering_refs(c: &Connection, run: RunId) -> Result<RunSteeringRefs, StoreError> {
-    let run_str = run.to_string();
-    let mut steps = Vec::new();
-    {
-        let mut stmt =
-            c.prepare_cached("SELECT body FROM agent_steps WHERE run=?1 ORDER BY rowid ASC")?;
-        let mut rows = stmt.query(params![&run_str])?;
-        while let Some(row) = rows.next()? {
-            steps.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
-        }
-    }
-    let mut external_steering = Vec::new();
-    {
-        let mut stmt = c.prepare_cached(
-            "SELECT c.content_sha256, COALESCE(c.logical_bytes, length(c.payload))
-             FROM agent_external_steering e
-             JOIN contents c ON c.id = e.descriptor_content_id
-             JOIN agent_facts f ON f.id = e.prepared_fact
-             WHERE e.run=?1
-             ORDER BY f.sequence ASC",
-        )?;
-        let mut rows = stmt.query(params![&run_str])?;
-        while let Some(row) = rows.next()? {
-            let digest: String = row.get(0)?;
-            let bytes = u64::try_from(row.get::<_, i64>(1)?)
-                .map_err(|_| invalid("external steering content byte count is negative"))?;
-            let reference = ContentRef { digest, bytes };
-            reference.validate().map_err(invalid)?;
-            external_steering.push(reference);
-        }
-    }
-    Ok(RunSteeringRefs {
-        steps,
-        external_steering,
-    })
-}
 fn upsert<T: Serialize>(
     c: &Connection,
     table: &str,
@@ -2721,6 +2676,46 @@ pub(crate) fn tool_admission_revision(
     }
     Ok(Some(recorded.revision))
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSteeringRefs {
+    pub steps: Vec<ContentRef>,
+    pub external_steering: Vec<ContentRef>,
+}
+/// Read all recorded step request refs and external steering descriptor refs for a Run
+/// in chronological order, without relying on sparse frontier loading.
+pub(crate) fn run_steering_refs(c: &Connection, run: RunId) -> Result<RunSteeringRefs, StoreError> {
+    Ok(RunSteeringRefs {
+        steps: step_requests(c, run)?,
+        external_steering: external_steering_descriptors(c, run)?,
+    })
+}
+pub(crate) fn step_requests(c: &Connection, run: RunId) -> Result<Vec<ContentRef>, StoreError> {
+    let mut statement =
+        c.prepare_cached("SELECT body FROM agent_steps WHERE run=?1 ORDER BY rowid ASC")?;
+    let mut rows = statement.query(params![run.to_string()])?;
+    let mut requests = Vec::new();
+    while let Some(row) = rows.next()? {
+        requests.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    }
+    Ok(requests)
+}
+const EXTERNAL_STEERING_DESCRIPTORS: &str = "SELECT c.content_sha256,COALESCE(c.logical_bytes,length(c.payload)) FROM agent_external_steering e JOIN contents c ON c.id=e.descriptor_content_id JOIN agent_facts f ON f.id=e.prepared_fact WHERE e.run=?1 ORDER BY f.sequence ASC";
+pub(crate) fn external_steering_descriptors(
+    c: &Connection,
+    run: RunId,
+) -> Result<Vec<ContentRef>, StoreError> {
+    let mut statement = c.prepare_cached(EXTERNAL_STEERING_DESCRIPTORS)?;
+    let mut rows = statement.query(params![run.to_string()])?;
+    let mut descriptors = Vec::new();
+    while let Some(row) = rows.next()? {
+        descriptors.push(ContentRef {
+            digest: row.get(0)?,
+            bytes: u64::try_from(row.get::<_, i64>(1)?)
+                .map_err(|_| invalid("negative steering content size"))?,
+        });
+    }
+    Ok(descriptors)
+}
 pub(crate) fn request(c: &Connection, run: RunId, step: StepId) -> Result<RequestSpec, StoreError> {
     let bytes: Vec<u8> = c.prepare_cached("SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_request_specs r JOIN contents c ON c.id=r.content_id WHERE r.run=? AND r.step=?")?
         .query_row(params![run.to_string(), step.to_string()], |row| row.get(0))?;
@@ -3391,4 +3386,81 @@ pub(crate) fn migrate_retry_streak(c: &Connection) -> Result<(), maka_event_log:
         update.execute(params![encoded, run])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod external_steering_index {
+    use super::*;
+
+    #[test]
+    fn descriptors_follow_prepared_fact_order_through_the_run_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("agent.sqlite")).unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&db, &migrations).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let content = |digest: &str, bytes: i64| -> i64 {
+            db.query_row(
+                "INSERT INTO contents(content_sha256,payload) VALUES(?1,zeroblob(?2)) RETURNING id",
+                params![digest, bytes],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let body = content(&"0".repeat(64), 1);
+        let (run, other) = (RunId::new(), RunId::new());
+        for (fact, owner, revision, steering, digest) in [
+            ("fact-1", run, 1, "steer-z", "b".repeat(64)),
+            ("fact-2", other, 1, "steer-o", "c".repeat(64)),
+            ("fact-3", run, 2, "steer-a", "a".repeat(64)),
+        ] {
+            db.execute(
+                "INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?1,?2,?3,1,0,?4)",
+                params![fact, owner.to_string(), revision, body],
+            )
+            .unwrap();
+            let descriptor = content(&digest, 7);
+            db.execute(
+                "INSERT INTO agent_external_steering(run,steering,task,descriptor_content_id,prepared_fact,admitted_fact) VALUES(?1,?2,'task',?3,?4,NULL)",
+                params![owner.to_string(), steering, descriptor, fact],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            external_steering_descriptors(&db, run).unwrap(),
+            vec![
+                ContentRef {
+                    digest: "b".repeat(64),
+                    bytes: 7,
+                },
+                ContentRef {
+                    digest: "a".repeat(64),
+                    bytes: 7,
+                },
+            ]
+        );
+        let plan: Vec<String> = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {EXTERNAL_STEERING_DESCRIPTORS}"
+            ))
+            .unwrap()
+            .query_map(params![run.to_string()], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.starts_with("SEARCH e USING") && detail.contains("run=?")),
+            "external steering lookup must use the run index: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|detail| detail.starts_with("SCAN f")),
+            "prepared facts must be joined by id, not scanned: {plan:?}"
+        );
+    }
 }

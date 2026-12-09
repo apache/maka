@@ -2990,6 +2990,7 @@ mod tests {
                             conversation_id: "conv-settings".into(),
                             sender_id: "user-im".into(),
                             decision: PairingDecision::Approved,
+                            proactive_enabled: None,
                         },
                     )
                     .await

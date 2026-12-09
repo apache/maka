@@ -132,7 +132,7 @@ export function NewDivider() {
     return (
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 1, paddingVertical: 1 }}>
         <View style={line} />
-        <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('New')}</Text>
+        <Text style={{ ...captionTextStyle, color: C.accent }}>{tr('New messages divider')}</Text>
         <View style={line} />
       </View>
     );
@@ -143,7 +143,7 @@ export function NewDivider() {
   cleanup(() => shown.stop());
   return (
     <View
-      accessibilityLabel={tr('New')}
+      accessibilityLabel={tr('New messages divider')}
       style={{
         flexDirection: 'row',
         alignItems: 'center',
@@ -153,7 +153,7 @@ export function NewDivider() {
       }}
     >
       <Canvas accessibilityElementsHidden style={{ flex: 1, height: 6 }} draw={wave} />
-      <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('New')}</Text>
+      <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('New messages divider')}</Text>
       <Canvas accessibilityElementsHidden style={{ flex: 1, height: 6 }} draw={wave} />
     </View>
   );

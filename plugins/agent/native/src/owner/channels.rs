@@ -296,10 +296,12 @@ impl Owner {
                     None => break,
                 },
             };
-            let result = self.dispatch_pending_once(&account, &stop).await;
+            let inbound = self.dispatch_pending_once(&account, &stop).await;
+            let proactive = self.dispatch_proactive_once(&account).await;
             drop(producer);
-            match result {
-                Ok(DispatchOutcome::Progressed) => continue,
+            let mut progressed = false;
+            match inbound {
+                Ok(DispatchOutcome::Progressed) => progressed = true,
                 Ok(DispatchOutcome::Waiting | DispatchOutcome::Idle) => {}
                 Err(error) => {
                     if !stop.is_cancelled() {
@@ -311,6 +313,23 @@ impl Owner {
                         );
                     }
                 }
+            }
+            match proactive {
+                Ok(DispatchOutcome::Progressed) => progressed = true,
+                Ok(DispatchOutcome::Waiting | DispatchOutcome::Idle) => {}
+                Err(error) => {
+                    if !stop.is_cancelled() {
+                        tracing::warn!(
+                            account_id = %account.id,
+                            generation = account.generation,
+                            error = %error,
+                            "Channel bridge proactive dispatch deferred"
+                        );
+                    }
+                }
+            }
+            if progressed {
+                continue;
             }
             tokio::select! {
                 _ = stop.cancelled() => break,
@@ -811,6 +830,127 @@ impl Owner {
             Ok(DispatchOutcome::Waiting)
         }
     }
+
+    async fn dispatch_proactive_once(
+        &self,
+        account: &WorkerAccount,
+    ) -> Result<DispatchOutcome, String> {
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        let Some(bot_session) = self.bot.session() else {
+            return Ok(DispatchOutcome::Idle);
+        };
+        let deployment = self.data_source.deployment;
+        let Some(targets) = self
+            .configuration
+            .channel_proactive_targets(
+                deployment,
+                account.id,
+                account.generation,
+                bot_session.clone(),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(DispatchOutcome::Idle);
+        };
+        let min_cursor = if targets.unanchored > 0 {
+            let head = self
+                .bot_outbox(&BotOutboxRead {
+                    session_id: Some(bot_session.clone()),
+                    after: 0,
+                    limit: 0,
+                })
+                .await?;
+            let Some(cursor) = self
+                .configuration
+                .channel_proactive_anchor(
+                    deployment,
+                    account.id,
+                    account.generation,
+                    bot_session.clone(),
+                    head.through,
+                )
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(DispatchOutcome::Idle);
+            };
+            cursor
+        } else {
+            let Some(cursor) = targets.min_cursor else {
+                return Ok(DispatchOutcome::Idle);
+            };
+            cursor
+        };
+        let outbox = self
+            .bot_outbox(&BotOutboxRead {
+                session_id: Some(bot_session.clone()),
+                after: min_cursor,
+                limit: 100,
+            })
+            .await?;
+        if outbox.messages.is_empty() {
+            return Ok(DispatchOutcome::Idle);
+        }
+        let mut last_call: Option<(&str, bool)> = None;
+        let mut skipped_through = None;
+        for chunk in &outbox.messages {
+            let proactive = if chunk.text.is_empty() {
+                false
+            } else if let Some((prev_id, prev_proactive)) = last_call
+                && prev_id == chunk.message_id
+            {
+                prev_proactive
+            } else {
+                let flag = self
+                    .bot
+                    .is_proactive_call(&bot_session, &chunk.message_id)
+                    .await?;
+                last_call = Some((chunk.message_id.as_str(), flag));
+                flag
+            };
+            if !proactive {
+                skipped_through = Some(chunk.sequence);
+                continue;
+            }
+            skipped_through = None;
+            if !self
+                .configuration
+                .channel_proactive_enqueue(
+                    deployment,
+                    account.id,
+                    account.generation,
+                    bot_session.clone(),
+                    chunk.sequence,
+                    chunk.text.clone(),
+                )
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(DispatchOutcome::Idle);
+            }
+        }
+        if let Some(through) = skipped_through
+            && !self
+                .configuration
+                .channel_proactive_advance(
+                    deployment,
+                    account.id,
+                    account.generation,
+                    bot_session,
+                    through,
+                )
+                .await
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(DispatchOutcome::Idle);
+        }
+        if outbox.next_after.is_some() {
+            Ok(DispatchOutcome::Progressed)
+        } else {
+            Ok(DispatchOutcome::Idle)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -821,8 +961,9 @@ mod tests {
     use maka_config::{
         ConfigurationStore,
         channels::{
-            Admission, CredentialAction, FenceResult, Incoming, OutboxAckOutcome, OutboxAckResult,
-            OutboxPullResult, Pair, PairingDecision, Save, Updated,
+            Admission, CredentialAction, FeedbackSnapshot, FenceResult, Incoming, OutboxAckOutcome,
+            OutboxAckResult, OutboxItem, OutboxPullResult, Pair, PairingDecision, Remove, Save,
+            Updated,
         },
         oauth::enrollment::{LoginCompletion, LoginPreparation},
     };
@@ -832,12 +973,12 @@ mod tests {
         root_store::RootStore,
     };
     use maka_host_runtime::application::{
-        NativeActivation, NativeRegistry,
+        NativeActivation, NativeRegistry, NativeServices,
         host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
     };
     use maka_mock_ai::{
-        ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRole, TurnPlan,
-        Usage,
+        ControlPlaneConfig, FinishReason, MockAiBuilder, MockAiServer, ModelEntry,
+        NormalizedRequest, NormalizedRole, TurnPlan, Usage,
     };
     use maka_packages::Package;
     use maka_plugin_core::{
@@ -845,9 +986,14 @@ mod tests {
         contract::{Availability, Cardinality, Export, Import},
         package::{Declaration, EntryDeclaration, Implementation},
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::Notify;
 
     const TEST_PROVIDER: &str = "community.channel.boundary";
+    const TEST_MODEL: &str = "channel-fixture";
 
     fn test_pkg(id: &str, declaration: Declaration) -> Package {
         let manifest = json!({
@@ -972,91 +1118,726 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn real_owner_channel_bridge_dispatches_open_bot_send_bot_outbox_to_channel_outbox() {
-        let model_calls = Arc::new(AtomicUsize::new(0));
-        let calls_for_mock = model_calls.clone();
-        let mock = MockAiBuilder::new()
+    #[test]
+    fn proactive_message_origin_allowlist_covers_all_variants() {
+        use super::super::bot::is_proactive_message_origin;
+        use maka_agent_facts::{
+            durable::{ExecutionIdentity, RunId},
+            message::MessageOrigin,
+            room::RoomAuthor,
+        };
+
+        assert!(!is_proactive_message_origin(None));
+        assert!(!is_proactive_message_origin(Some(&MessageOrigin::Room {
+            root_id: None,
+            session_id: "room-1".into(),
+            message_id: "m-1".into(),
+            author: RoomAuthor::Human,
+            reply_to: None,
+            mentions: vec![],
+            hop_count: None,
+        })));
+        assert!(!is_proactive_message_origin(Some(
+            &MessageOrigin::Session {
+                execution: ExecutionIdentity {
+                    session_id: "s-peer".into(),
+                    turn_id: "t-peer".into(),
+                    run_id: RunId::new(),
+                },
+                hop_count: None,
+            }
+        )));
+        assert!(!is_proactive_message_origin(Some(
+            &MessageOrigin::CrossRoot {
+                root_id: "remote-root".into(),
+                session_id: Some("s-remote".into()),
+                hop_count: 1,
+            }
+        )));
+
+        assert!(is_proactive_message_origin(Some(
+            &MessageOrigin::BotWorker {
+                session_id: "w-1".into(),
+            }
+        )));
+        assert!(is_proactive_message_origin(Some(
+            &MessageOrigin::SessionCompletion {
+                session_id: "w-2".into(),
+                message_id: "m-2".into(),
+            }
+        )));
+        assert!(is_proactive_message_origin(Some(
+            &MessageOrigin::Automation {
+                automation_id: "auto-1".into(),
+                title: "Daily".into(),
+            }
+        )));
+        assert!(is_proactive_message_origin(Some(&MessageOrigin::Goal {
+            goal_id: "goal-1".into(),
+            objective: "Ship".into(),
+        })));
+        assert!(is_proactive_message_origin(Some(
+            &MessageOrigin::DiscoveryReport {
+                session_id: "disc-1".into(),
+            }
+        )));
+    }
+
+    #[derive(Default)]
+    struct Script {
+        calls: AtomicUsize,
+        backend: OnceLock<Value>,
+        held: Notify,
+        release: Notify,
+        held_count: AtomicUsize,
+        steered_wakes: AtomicUsize,
+        steering_seen: AtomicUsize,
+        steered_reply: AtomicUsize,
+    }
+
+    impl Script {
+        async fn hold(&self) {
+            self.held_count.fetch_add(1, Ordering::SeqCst);
+            self.held.notify_one();
+            self.release.notified().await;
+        }
+
+        async fn wait_held(&self, count: usize) {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while self.held_count.load(Ordering::SeqCst) < count {
+                    self.held.notified().await;
+                }
+            })
+            .await
+            .expect("timed out waiting for a held model call");
+        }
+    }
+
+    fn tool_call(id: String, name: &str, args: Value) -> TurnPlan {
+        TurnPlan::new()
+            .push_tool_call(id, name, args)
+            .with_usage(Usage::new(40, 12))
+            .finish(FinishReason::ToolCalls)
+    }
+
+    fn send_user(n: usize, message_id: &str, texts: &[&str]) -> TurnPlan {
+        let messages: Vec<Value> = texts.iter().map(|text| json!({ "text": text })).collect();
+        tool_call(
+            format!("send-{n}"),
+            "SendUser",
+            json!({ "messageId": format!("{message_id}-{n}"), "messages": messages }),
+        )
+    }
+
+    fn created_session(value: &Value) -> Option<(String, String)> {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::Object(session)) = map.get("session")
+                    && let Some(Value::String(id)) = session.get("id")
+                {
+                    let title = session.get("title").and_then(Value::as_str).unwrap_or("");
+                    return Some((id.clone(), title.to_owned()));
+                }
+                map.values().find_map(created_session)
+            }
+            Value::Array(items) => items.iter().find_map(created_session),
+            _ => None,
+        }
+    }
+
+    async fn respond(script: &Script, request: &NormalizedRequest) -> TurnPlan {
+        let n = script.calls.fetch_add(1, Ordering::SeqCst);
+        let latest = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == NormalizedRole::User)
+            .map_or("", |message| message.text.as_str());
+        let last = request.messages.last();
+        if latest.contains("desktop steering")
+            && last.is_some_and(|message| message.role == NormalizedRole::User)
+        {
+            script.steering_seen.fetch_add(1, Ordering::SeqCst);
+            return tool_call(format!("list-step2-{n}"), "SessionList", json!({}));
+        }
+        if let Some(tool) = last.filter(|message| message.role == NormalizedRole::Tool) {
+            let id = tool.tool_call_id.as_deref().unwrap_or_default();
+            if id.starts_with("list-step2-") {
+                script.steered_reply.fetch_add(1, Ordering::SeqCst);
+                return send_user(n, "steered", &["private reply to desktop steering"]);
+            }
+            if id.starts_with("screate-")
+                && let Some((worker, title)) = serde_json::from_str::<Value>(&tool.text)
+                    .ok()
+                    .as_ref()
+                    .and_then(created_session)
+            {
+                let on_complete = if title == "worker beta" {
+                    "notify_caller"
+                } else {
+                    "none"
+                };
+                let mut args = json!({
+                    "sessionId": worker,
+                    "message": format!("compute {title}"),
+                    "onComplete": on_complete,
+                });
+                if let Some(backend) = script.backend.get() {
+                    args["backend"] = backend.clone();
+                }
+                return tool_call(format!("ssend-{n}"), "SessionSend", args);
+            }
+            return tool_call(format!("sleep-{n}"), "sleep", json!({}));
+        }
+        for title in ["alpha", "beta", "steered", "clean"] {
+            if latest.contains(&format!("compute worker {title}")) {
+                return TurnPlan::text(format!("worker {title} computed"))
+                    .with_usage(Usage::new(24, 8))
+                    .finish(FinishReason::Stop);
+            }
+            if latest.contains(&format!("spawn worker {title}")) {
+                return tool_call(
+                    format!("screate-{n}"),
+                    "SessionCreate",
+                    json!({ "title": format!("worker {title}") }),
+                );
+            }
+        }
+        if latest.contains("inflight") {
+            script.hold().await;
+            return send_user(n, "inflight", &["private in-flight reply"]);
+        }
+        for kind in ["bot_worker", "session_completion"] {
+            if !latest.contains(&format!(r#""kind":"{kind}""#)) {
+                continue;
+            }
+            let steered = request.messages.iter().any(|message| {
+                message.role == NormalizedRole::User
+                    && message.text.contains("worker steered computed")
+            });
+            if steered && script.steered_wakes.fetch_add(1, Ordering::SeqCst) == 0 {
+                script.hold().await;
+                return tool_call(format!("list-step1-{n}"), "SessionList", json!({}));
+            }
+            return send_user(n, "wake", &[&format!("proactive {kind} done")]);
+        }
+        if latest.contains("hello real owner") {
+            return send_user(
+                n,
+                "bot-msg",
+                &["part 1 from real owner", "part 2 from real owner"],
+            );
+        }
+        if latest.contains("second turn") {
+            return send_user(n, "bot-msg", &["reply two from real owner"]);
+        }
+        if latest.contains("desktop") {
+            return send_user(n, "desktop", &["desktop reply stays off IM"]);
+        }
+        if latest.contains("inbound") {
+            return send_user(n, "inbound", &["inbound reply"]);
+        }
+        send_user(n, "fallback", &["fallback reply"])
+    }
+
+    async fn start_mock(script: Arc<Script>) -> MockAiServer {
+        MockAiBuilder::new()
             .control(ControlPlaneConfig {
-                models: vec![ModelEntry::simple("channel-fixture")],
+                models: vec![ModelEntry::simple(TEST_MODEL)],
                 ..Default::default()
             })
-            .handler_fn(move |request, _ctx| {
-                let n = calls_for_mock.fetch_add(1, Ordering::SeqCst);
-                let has_tool_result = request
-                    .messages
-                    .last()
-                    .is_some_and(|msg| msg.role == NormalizedRole::Tool);
-                if has_tool_result {
-                    return TurnPlan::new()
-                        .push_tool_call(format!("sleep-{n}"), "sleep", json!({}))
-                        .with_usage(Usage::new(32, 8))
-                        .finish(FinishReason::ToolCalls);
-                }
-                let user_text = request
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|msg| msg.role == NormalizedRole::User)
-                    .map(|msg| msg.text.as_str())
-                    .unwrap_or("");
-                if user_text.contains("second turn") {
-                    TurnPlan::new()
-                        .push_tool_call(
-                            format!("send-{n}"),
-                            "SendUser",
-                            json!({
-                                "messageId": format!("bot-msg-{n}"),
-                                "messages": [{ "text": "reply two from real owner" }]
-                            }),
-                        )
-                        .with_usage(Usage::new(40, 12))
-                        .finish(FinishReason::ToolCalls)
-                } else {
-                    TurnPlan::new()
-                        .push_tool_call(
-                            format!("send-{n}"),
-                            "SendUser",
-                            json!({
-                                "messageId": format!("bot-msg-{n}"),
-                                "messages": [
-                                    { "text": "part 1 from real owner" },
-                                    { "text": "part 2 from real owner" }
-                                ]
-                            }),
-                        )
-                        .with_usage(Usage::new(48, 16))
-                        .finish(FinishReason::ToolCalls)
-                }
+            .handler_async(move |request, _| {
+                let script = script.clone();
+                async move { Some(respond(&script, &request).await) }
             })
             .start()
             .await
-            .expect("start mock ai");
+            .expect("start mock ai")
+    }
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = Arc::new(
-            RootOwner::create(
-                &dir.path().join("root"),
-                &RootNamespaces {
-                    ownership: dir.path().join("ownership"),
-                    control: dir.path().join("control"),
+    fn target(who: &str, token: &str) -> Value {
+        json!({ "chat": format!("conv-{who}"), "token": token })
+    }
+
+    struct Harness {
+        _dir: tempfile::TempDir,
+        config: Arc<ConfigurationStore>,
+        store: Arc<RootStore>,
+        deployment: Uuid,
+        agent_key: Uuid,
+        host_config: HostConfiguration,
+        backend: Value,
+    }
+
+    impl Harness {
+        async fn new(mock: &MockAiServer) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = Arc::new(
+                RootOwner::create(
+                    &dir.path().join("root"),
+                    &RootNamespaces {
+                        ownership: dir.path().join("ownership"),
+                        control: dir.path().join("control"),
+                    },
+                )
+                .expect("create root"),
+            );
+            let config = Arc::new(
+                ConfigurationStore::for_root(root.clone())
+                    .await
+                    .expect("open config store"),
+            );
+            let connection_id = configure_model(&config, &mock.base_url()).await;
+            let mut migrations = ROOT_MIGRATIONS.to_vec();
+            migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+            let store = Arc::new(
+                RootStore::open(root, &migrations)
+                    .await
+                    .expect("open root store"),
+            );
+            let agent_pkg = test_pkg(
+                "test.agent.bot",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: crate::IMPLEMENTATION.into(),
+                        },
+                        configuration: crate::configuration_schema().into(),
+                        imports: BTreeMap::new(),
+                        exports: BTreeMap::from([(
+                            crate::EXPORT.into(),
+                            Export {
+                                contract: crate::contract(),
+                                availability: Availability::Required,
+                            },
+                        )]),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+            let gateway_pkg = test_pkg(
+                "test.gateway",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: "test.gateway".into(),
+                        },
+                        configuration: json!({ "type": "object" }).into(),
+                        imports: BTreeMap::from([(
+                            "agent".into(),
+                            Import {
+                                contract: crate::contract(),
+                                cardinality: Cardinality::One,
+                            },
+                        )]),
+                        exports: BTreeMap::new(),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+            let tools: Vec<Value> = [
+                ("sessionCreate", "SessionCreate"),
+                ("sessionSend", "SessionSend"),
+                ("sessionList", "SessionList"),
+            ]
+            .into_iter()
+            .map(|(method, name)| {
+                json!({
+                    "target": { "kind": "export", "name": crate::EXPORT },
+                    "method": method,
+                    "name": name,
+                    "description": name,
+                    "result": "json",
+                    "confirmation": "preapproved",
+                    "nestable": true
+                })
+            })
+            .collect();
+            let deployment = Uuid::new_v4();
+            let agent_key = Uuid::from_u128(0xB07);
+            let gateway_key = Uuid::from_u128(0x6A7E);
+            let source = store
+                .commit_application(
+                    deployment,
+                    0,
+                    serde_json::from_value(json!({
+                        "instances": {
+                            "bot": {
+                                "key": agent_key,
+                                "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                                "usePackage": "host",
+                                "configuration": {
+                                    "values": {
+                                        "bot": true,
+                                        "permissions": { "access": "read_only", "requestPermissions": false },
+                                        "tools": tools
+                                    }
+                                }
+                            },
+                            "gateway": {
+                                "key": gateway_key,
+                                "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                                "usePackage": "host",
+                                "bindings": {
+                                    "agent": [{ "kind": "instance", "path": ["bot"], "export": crate::EXPORT }]
+                                }
+                            }
+                        }
+                    }))
+                    .expect("application spec"),
+                    vec![],
+                    vec![agent_pkg, gateway_pkg],
+                )
+                .await
+                .expect("commit application");
+            let host_config = HostConfiguration::PublicHost {
+                endpoints: serde_json::from_value(json!({
+                    "agent": {
+                        "consumer": [gateway_key],
+                        "import": "agent",
+                        "grant": { "methods": ["openBot", "send", "work", "botOutbox"], "recovery": false }
+                    }
+                }))
+                .expect("endpoints"),
+                product_methods: Default::default(),
+            };
+            store
+                .select_committed_application_launch(
+                    source,
+                    serde_json::to_value(&host_config).expect("host config json"),
+                )
+                .await
+                .expect("select launch");
+            let backend = serde_json::to_value(BackendPreference::model(
+                ModelSelection {
+                    service_tier: None,
+                    connection_id,
+                    model_id: TEST_MODEL.into(),
+                },
+                None,
+            ))
+            .expect("serialize backend preference");
+            Self {
+                _dir: dir,
+                config,
+                store,
+                deployment,
+                agent_key,
+                host_config,
+                backend,
+            }
+        }
+
+        async fn open_host(&self) -> (Arc<Host>, NativeServices) {
+            let data = self.store.data_writer().expect("data writer");
+            let state = maka_agent_state::Store::new(
+                data.clone(),
+                maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+            )
+            .expect("agent state");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+            let mut native = NativeRegistry::default();
+            crate::provide(
+                &mut native,
+                Arc::new(maka_providers::catalog::Catalog::new(
+                    maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+                )),
+                state,
+                std::env::current_exe().expect("current exe"),
+            )
+            .expect("provide agent");
+            native
+                .insert(
+                    "test.gateway".into(),
+                    Arc::new(move |ctx, _| {
+                        let tx = tx.clone();
+                        Box::pin(async move {
+                            if let Some(sender) = tx.lock().await.take() {
+                                let _ = sender.send(ctx.services());
+                            }
+                            NativeActivation {
+                                exports: Ok(BTreeMap::new()),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert gateway");
+            let host = Host::open_with_options(
+                self.store.clone(),
+                self.deployment,
+                native,
+                None,
+                self.host_config.clone(),
+                Options {
+                    lifecycle_mode: LifecycleMode::Ephemeral,
+                    ..Default::default()
                 },
             )
-            .expect("create root"),
-        );
+            .await
+            .expect("open real host");
+            (host, rx.await.expect("gateway services"))
+        }
 
-        let config = Arc::new(
-            ConfigurationStore::for_root(root.clone())
+        async fn send(&self, services: &NativeServices, bot: &str, message: &str) {
+            let id = self.post(services, bot, message, "queue").await;
+            wait_bot_run_completed(services, bot, &id).await;
+        }
+
+        async fn post(
+            &self,
+            services: &NativeServices,
+            bot: &str,
+            message: &str,
+            delivery: &str,
+        ) -> String {
+            let sent = gateway_mutate(
+                services,
+                "send",
+                json!({
+                    "sessionId": bot,
+                    "message": message,
+                    "delivery": delivery,
+                    "backend": self.backend,
+                }),
+            )
+            .await;
+            parse_send_result(sent).expect("send to bot")
+        }
+
+        async fn revision(&self, id: Uuid) -> u64 {
+            self.config
+                .channels(self.deployment, None)
                 .await
-                .expect("open config store"),
-        );
+                .expect("channels")
+                .into_iter()
+                .find(|channel| channel.id == id)
+                .expect("channel")
+                .revision
+        }
+
+        async fn add_account(&self) -> (Uuid, u64) {
+            let id = Uuid::new_v4();
+            let Updated::Applied { generation, .. } = self
+                .config
+                .save_channel(
+                    self.deployment,
+                    Save {
+                        id,
+                        expected_revision: 0,
+                        installation_id: InstanceId(vec![self.agent_key]),
+                        provider_package: TEST_PROVIDER.into(),
+                        channel_kind: "boundary.test".into(),
+                        enabled: true,
+                        config: json!({}),
+                        credential: CredentialAction::Keep,
+                        reset_generation: false,
+                        reset_pairings: false,
+                    },
+                    None,
+                )
+                .await
+                .expect("save channel")
+            else {
+                panic!("expected applied save");
+            };
+            (id, generation)
+        }
+
+        async fn pair(
+            &self,
+            id: Uuid,
+            who: &str,
+            decision: PairingDecision,
+            proactive: Option<bool>,
+        ) {
+            let pair = Pair {
+                id,
+                expected_revision: self.revision(id).await,
+                conversation_id: format!("conv-{who}"),
+                sender_id: format!("user-{who}"),
+                decision,
+                proactive_enabled: proactive,
+            };
+            assert!(matches!(
+                self.config
+                    .pair_channel(self.deployment, pair)
+                    .await
+                    .expect("pair sender"),
+                Updated::Applied { .. }
+            ));
+        }
+
+        async fn remove(&self, id: Uuid) {
+            let remove = Remove {
+                id,
+                expected_revision: self.revision(id).await,
+            };
+            assert!(matches!(
+                self.config
+                    .remove_channel(self.deployment, remove)
+                    .await
+                    .expect("remove channel"),
+                Updated::Applied { .. }
+            ));
+        }
+
+        async fn admit(
+            &self,
+            id: Uuid,
+            generation: u64,
+            who: &str,
+            text: &str,
+            token: &str,
+        ) -> Admission {
+            self.config
+                .channel_admit(
+                    self.deployment,
+                    TEST_PROVIDER.into(),
+                    id,
+                    generation,
+                    Incoming {
+                        conversation_id: format!("conv-{who}"),
+                        sender_id: format!("user-{who}"),
+                        external_message_id: format!("{who}-{token}"),
+                        text: text.into(),
+                        reply_target: target(who, token),
+                    },
+                )
+                .await
+                .expect("admit inbound")
+        }
+
+        async fn accepted(
+            &self,
+            id: Uuid,
+            generation: u64,
+            who: &str,
+            text: &str,
+            token: &str,
+        ) -> i64 {
+            match self.admit(id, generation, who, text, token).await {
+                Admission::Accepted { sequence, .. } => sequence,
+                other => panic!("expected accepted inbound for {who}, got {other:?}"),
+            }
+        }
+
+        async fn pull(
+            &self,
+            id: Uuid,
+            generation: u64,
+        ) -> (Vec<OutboxItem>, Vec<FeedbackSnapshot>) {
+            let OutboxPullResult::Ready { items, feedback } = self
+                .config
+                .channel_outbox_pull(self.deployment, TEST_PROVIDER.into(), id, generation, 20)
+                .await
+                .expect("pull outbox")
+            else {
+                panic!("expected ready pull");
+            };
+            (items, feedback)
+        }
+
+        async fn wait_pull(
+            &self,
+            id: Uuid,
+            generation: u64,
+            ready: impl Fn(&[OutboxItem], &[FeedbackSnapshot]) -> bool,
+        ) -> Vec<OutboxItem> {
+            let mut watch = self.config.subscribe_changes().expect("config watch");
+            tokio::time::timeout(Duration::from_secs(25), async {
+                loop {
+                    watch.borrow_and_update();
+                    let (items, feedback) = self.pull(id, generation).await;
+                    if ready(&items, &feedback) {
+                        break items;
+                    }
+                    tokio::select! {
+                        _ = watch.changed() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for channel outbox")
+        }
+
+        async fn wait_completed(
+            &self,
+            id: Uuid,
+            generation: u64,
+            sequences: &[i64],
+        ) -> Vec<OutboxItem> {
+            self.wait_pull(id, generation, |_, feedback| {
+                sequences.iter().all(|sequence| {
+                    feedback
+                        .iter()
+                        .any(|f| f.sequence == *sequence && f.stage == FeedbackStage::Completed)
+                })
+            })
+            .await
+        }
+
+        async fn assert_quiet(&self, id: Uuid, generation: u64, context: &str) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let (items, _) = self.pull(id, generation).await;
+            assert!(items.is_empty(), "{context}: {items:?}");
+        }
+
+        async fn ack(&self, id: Uuid, generation: u64, outbox: i64, next: Option<Value>) {
+            assert!(matches!(
+                self.config
+                    .channel_outbox_ack(
+                        self.deployment,
+                        TEST_PROVIDER.into(),
+                        id,
+                        generation,
+                        outbox,
+                        OutboxAckOutcome::Delivered,
+                        None,
+                        next,
+                    )
+                    .await
+                    .expect("ack outbox"),
+                OutboxAckResult::Updated { status, .. } if status == "delivered"
+            ));
+        }
+
+        async fn ack_feedback(&self, id: Uuid, generation: u64, through: i64) {
+            assert_eq!(
+                self.config
+                    .channel_feedback_ack(
+                        self.deployment,
+                        TEST_PROVIDER.into(),
+                        id,
+                        generation,
+                        through
+                    )
+                    .await
+                    .expect("ack feedback"),
+                FenceResult::Applied
+            );
+        }
+
+        async fn finish(self, mock: MockAiServer) {
+            self.config.shutdown().await.expect("close config");
+            let panics = mock.shutdown_taking_panics().await;
+            assert!(panics.is_empty(), "mock ai panicked: {panics:?}");
+        }
+    }
+
+    async fn configure_model(config: &Arc<ConfigurationStore>, base: &str) -> String {
         let provider = json!({
             "packageId": "maka.providers",
             "entryId": "maka.providers",
             "scope": "profile",
             "name": "openai-compatible"
         });
-        let base = mock.base_url();
         let CatalogMutationResult::Committed {
             connection: Some(connection),
             ..
@@ -1065,14 +1846,14 @@ mod tests {
                 serde_json::from_value(json!({
                     "expectedCatalogRevision": 0,
                     "connection": {
-                        "slug": "channel-boundary-fixture",
-                        "name": "Channel Boundary Fixture",
+                        "slug": "channel-fixture",
+                        "name": "Channel Fixture",
                         "provider": provider,
                         "configuration": { "baseUrl": base },
                         "enabled": true,
-                        "enabledModelIds": ["channel-fixture"],
+                        "enabledModelIds": [TEST_MODEL],
                         "modelOverrides": {
-                            "channel-fixture": { "contextWindow": 128000, "codeMode": false }
+                            TEST_MODEL: { "contextWindow": 128000, "codeMode": false }
                         }
                     }
                 }))
@@ -1094,15 +1875,12 @@ mod tests {
                             "connectionId": connection.connection_id,
                             "revision": connection.revision,
                             "provider": provider,
-                            "slug": "channel-boundary-fixture",
+                            "slug": "channel-fixture",
                             "configuration": { "baseUrl": base }
                         },
                         "configuration": { "baseUrl": base }
                     },
-                    "authentication": {
-                        "method": "api-key",
-                        "input": { "apiKey": "channel-test-key" }
-                    }
+                    "authentication": { "method": "api-key", "input": { "apiKey": "channel-test-key" } }
                 }))
                 .expect("login input"),
             )
@@ -1131,10 +1909,7 @@ mod tests {
                 .set_default_target(
                     serde_json::from_value(json!({
                         "expectedCatalogRevision": catalog_rev,
-                        "target": {
-                            "connectionId": connection.connection_id,
-                            "modelId": "channel-fixture"
-                        }
+                        "target": { "connectionId": connection.connection_id, "modelId": TEST_MODEL }
                     }))
                     .expect("default target input"),
                 )
@@ -1142,423 +1917,348 @@ mod tests {
                 .expect("set default target"),
             CatalogMutationResult::Committed { .. }
         ));
+        connection.connection_id
+    }
 
-        let mut migrations = ROOT_MIGRATIONS.to_vec();
-        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
-        let store = Arc::new(
-            RootStore::open(root.clone(), &migrations)
-                .await
-                .expect("open root store"),
-        );
-        let data = store.data_writer().expect("data writer");
-        let state = maka_agent_state::Store::new(
-            data.clone(),
-            maka_agent_state::DriverDomain::new(data).expect("driver domain"),
-        )
-        .expect("agent state");
-
-        let mut native = NativeRegistry::default();
-        crate::provide(
-            &mut native,
-            Arc::new(maka_providers::catalog::Catalog::new(
-                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
-            )),
-            state,
-            std::env::current_exe().expect("current exe"),
-        )
-        .expect("provide agent");
-        native
-            .insert(
-                "test.noop".into(),
-                Arc::new(|_, _| {
-                    Box::pin(async {
-                        NativeActivation {
-                            exports: Ok(BTreeMap::new()),
-                            owner: Arc::new(()),
-                        }
-                    })
-                }),
+    async fn gateway_mutate(services: &NativeServices, method: &str, payload: Value) -> Value {
+        let req = services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                CancellationToken::new(),
             )
-            .expect("insert noop");
-
-        let agent_pkg = test_pkg(
-            "test.agent.bot",
-            Declaration {
-                host: Some(EntryDeclaration {
-                    implementation: Implementation::Native {
-                        implementation: crate::IMPLEMENTATION.into(),
-                    },
-                    configuration: crate::configuration_schema().into(),
-                    imports: BTreeMap::new(),
-                    exports: BTreeMap::from([(
-                        crate::EXPORT.into(),
-                        Export {
-                            contract: crate::contract(),
-                            availability: Availability::Required,
-                        },
-                    )]),
-                }),
-                hosts: BTreeMap::new(),
-                ui: None,
-                composition: None,
-            },
-        );
-        let gateway_pkg = test_pkg(
-            "test.gateway",
-            Declaration {
-                host: Some(EntryDeclaration {
-                    implementation: Implementation::Native {
-                        implementation: "test.noop".into(),
-                    },
-                    configuration: json!({ "type": "object" }).into(),
-                    imports: BTreeMap::from([(
-                        "agent".into(),
-                        Import {
-                            contract: crate::contract(),
-                            cardinality: Cardinality::One,
-                        },
-                    )]),
-                    exports: BTreeMap::new(),
-                }),
-                hosts: BTreeMap::new(),
-                ui: None,
-                composition: None,
-            },
-        );
-        let deployment = Uuid::new_v4();
-        let agent_key = Uuid::from_u128(0xB07);
-        let gateway_key = Uuid::from_u128(0x6A7E);
-        let source = store
-            .commit_application(
-                deployment,
+            .expect("gateway request");
+        let reply = req
+            .mutate(
+                "agent",
                 0,
-                serde_json::from_value(json!({
-                    "instances": {
-                        "bot": {
-                            "key": agent_key,
-                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
-                            "usePackage": "host",
-                            "configuration": {
-                                "values": {
-                                    "bot": true,
-                                    "permissions": {
-                                        "access": "read_only",
-                                        "requestPermissions": false
-                                    },
-                                    "tools": []
-                                }
-                            }
-                        },
-                        "gateway": {
-                            "key": gateway_key,
-                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
-                            "usePackage": "host",
-                            "bindings": {
-                                "agent": [{ "kind": "instance", "path": ["bot"], "export": crate::EXPORT }]
-                            }
-                        }
-                    }
-                }))
-                .expect("application spec"),
-                vec![],
-                vec![agent_pkg, gateway_pkg],
+                method.into(),
+                payload,
+                Uuid::new_v4(),
+                json!({}),
+                Attachments::new(),
             )
+            .expect("gateway mutate")
             .await
-            .expect("commit application");
-
-        let host_config = HostConfiguration::PublicHost {
-            endpoints: serde_json::from_value(json!({
-                "agent": {
-                    "consumer": [gateway_key],
-                    "import": "agent",
-                    "grant": {
-                        "methods": ["botOutbox"],
-                        "recovery": false
-                    }
-                }
-            }))
-            .expect("endpoints"),
-            product_methods: Default::default(),
-        };
-        store
-            .select_committed_application_launch(
-                source,
-                serde_json::to_value(&host_config).expect("host config json"),
-            )
-            .await
-            .expect("select launch");
-
-        let host = Host::open_with_options(
-            store.clone(),
-            deployment,
-            native,
-            None,
-            host_config,
-            Options {
-                lifecycle_mode: LifecycleMode::Ephemeral,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("open real host with bot Owner");
-
-        // Configure channel pointing at the real Bot Owner instance and approve sender.
-        let channel_id = Uuid::new_v4();
-        let Updated::Applied {
-            revision: rev1,
-            generation,
-        } = config
-            .save_channel(
-                deployment,
-                Save {
-                    id: channel_id,
-                    expected_revision: 0,
-                    installation_id: InstanceId(vec![agent_key]),
-                    provider_package: TEST_PROVIDER.into(),
-                    channel_kind: "boundary.test".into(),
-                    enabled: true,
-                    config: json!({}),
-                    credential: CredentialAction::Keep,
-                    reset_generation: false,
-                    reset_pairings: false,
-                },
-                None,
-            )
-            .await
-            .expect("save channel")
-        else {
-            panic!("expected applied save");
-        };
-        assert!(matches!(
-            config
-                .pair_channel(
-                    deployment,
-                    Pair {
-                        id: channel_id,
-                        expected_revision: rev1,
-                        conversation_id: "conv-real".into(),
-                        sender_id: "user-real".into(),
-                        decision: PairingDecision::Approved,
+            .expect("gateway reply");
+        match reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
                     },
-                )
-                .await
-                .expect("approve sender"),
-            Updated::Applied { .. }
-        ));
+                ..
+            } => value,
+            other => panic!("unexpected gateway mutate receipt for {method}: {other:?}"),
+        }
+    }
 
-        // Turn 1: real Owner executes openBot -> send -> SendUser (2 parts) -> bot_outbox -> channel_outbox.
-        let Admission::Accepted { sequence: seq1, .. } = config
-            .channel_admit(
-                deployment,
-                TEST_PROVIDER.into(),
-                channel_id,
-                generation,
-                Incoming {
-                    conversation_id: "conv-real".into(),
-                    sender_id: "user-real".into(),
-                    external_message_id: "real-msg-1".into(),
-                    text: "hello real owner".into(),
-                    reply_target: json!({ "chat": "conv-real", "token": "tok-1" }),
+    async fn gateway_query(services: &NativeServices, method: &str, payload: Value) -> Value {
+        let req = services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
                 },
+                CancellationToken::new(),
             )
+            .expect("gateway request");
+        req.call("agent", 0, method.into(), payload, Attachments::new())
+            .expect("gateway query")
             .await
-            .expect("admit msg 1")
-        else {
-            panic!("expected accepted msg 1");
-        };
+            .expect("gateway reply")
+    }
 
-        let mut watch = config.subscribe_changes().expect("config watch");
-        let (items1, feedback1) = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                watch.borrow_and_update();
-                let OutboxPullResult::Ready { items, feedback } = config
-                    .channel_outbox_pull(deployment, TEST_PROVIDER.into(), channel_id, generation, 20)
-                    .await
-                    .expect("pull outbox")
-                else {
-                    panic!("expected ready pull");
-                };
-                if items.len() == 2
-                    && feedback
-                        .iter()
-                        .any(|f| f.sequence == seq1 && f.stage == FeedbackStage::Completed)
-                {
-                    break (items, feedback);
-                }
-                tokio::select! {
-                    _ = watch.changed() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-                }
+    async fn open_bot(services: &NativeServices) -> String {
+        parse_bot_opened(gateway_mutate(services, "openBot", json!({})).await).expect("openBot")
+    }
+
+    async fn bot_through(services: &NativeServices, bot: &str) -> u64 {
+        gateway_query(
+            services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 0 }),
+        )
+        .await["through"]
+            .as_u64()
+            .expect("bot outbox head")
+    }
+
+    async fn wait_bot_outbox_past(services: &NativeServices, bot: &str, through: u64) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while bot_through(services, bot).await <= through {
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| {
-            let conn = rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite"))
-                .expect("open config db");
-            let mut stmt = conn
-                .prepare("SELECT sequence, status, session_id, agent_message_id, feedback_stage, outbox_cursor FROM channel_inbox")
-                .unwrap();
-            let rows: Vec<_> = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, i64>(5)?,
-                    ))
-                })
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-            panic!(
-                "timed out waiting for turn 1; model_calls={}, inbox_rows={rows:?}",
-                model_calls.load(Ordering::SeqCst)
-            );
-        });
+        .expect("timed out waiting for a new bot outbox entry");
+    }
 
-        assert_eq!(items1[0].text, "part 1 from real owner");
-        assert_eq!(items1[1].text, "part 2 from real owner");
-        assert_eq!(
-            items1[0].reply_target,
-            json!({ "chat": "conv-real", "token": "tok-1" })
-        );
-        assert!(
-            feedback1
-                .iter()
-                .any(|f| f.sequence == seq1 && f.stage == FeedbackStage::Completed)
-        );
-
-        // Ack first chunk with rotated token and confirm second pending chunk received it.
-        assert!(matches!(
-            config
-                .channel_outbox_ack(
-                    deployment,
-                    TEST_PROVIDER.into(),
-                    channel_id,
-                    generation,
-                    items1[0].id,
-                    OutboxAckOutcome::Delivered,
-                    None,
-                    Some(json!({ "chat": "conv-real", "token": "tok-2" })),
-                )
-                .await
-                .expect("ack chunk 1"),
-            OutboxAckResult::Updated { status, .. } if status == "delivered"
-        ));
-        let OutboxPullResult::Ready { items: rem1, .. } = config
-            .channel_outbox_pull(deployment, TEST_PROVIDER.into(), channel_id, generation, 20)
-            .await
-            .expect("pull remaining chunk 1")
-        else {
-            panic!("expected ready pull");
-        };
-        assert_eq!(rem1.len(), 1);
-        assert_eq!(
-            rem1[0].reply_target,
-            json!({ "chat": "conv-real", "token": "tok-2" })
-        );
-        assert!(matches!(
-            config
-                .channel_outbox_ack(
-                    deployment,
-                    TEST_PROVIDER.into(),
-                    channel_id,
-                    generation,
-                    rem1[0].id,
-                    OutboxAckOutcome::Delivered,
-                    None,
-                    None,
-                )
-                .await
-                .expect("ack chunk 2"),
-            OutboxAckResult::Updated { status, .. } if status == "delivered"
-        ));
-        assert_eq!(
-            config
-                .channel_feedback_ack(
-                    deployment,
-                    TEST_PROVIDER.into(),
-                    channel_id,
-                    generation,
-                    seq1
-                )
-                .await
-                .expect("ack feedback 1"),
-            FenceResult::Applied
-        );
-
-        // Turn 2: reuses the opened Bot session without replaying Turn 1 messages.
-        let Admission::Accepted { sequence: seq2, .. } = config
-            .channel_admit(
-                deployment,
-                TEST_PROVIDER.into(),
-                channel_id,
-                generation,
-                Incoming {
-                    conversation_id: "conv-real".into(),
-                    sender_id: "user-real".into(),
-                    external_message_id: "real-msg-2".into(),
-                    text: "second turn please".into(),
-                    reply_target: json!({ "chat": "conv-real", "token": "tok-3" }),
-                },
-            )
-            .await
-            .expect("admit msg 2")
-        else {
-            panic!("expected accepted msg 2");
-        };
-
-        let items2 = tokio::time::timeout(Duration::from_secs(20), async {
+    async fn wait_bot_run_completed(services: &NativeServices, session_id: &str, message_id: &str) {
+        let target = json!({ "kind": "message", "messageId": message_id });
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                watch.borrow_and_update();
-                let OutboxPullResult::Ready { items, feedback } = config
-                    .channel_outbox_pull(
-                        deployment,
-                        TEST_PROVIDER.into(),
-                        channel_id,
-                        generation,
-                        20,
-                    )
-                    .await
-                    .expect("pull outbox turn 2")
-                else {
-                    panic!("expected ready pull");
-                };
-                if items.len() == 1
-                    && feedback
-                        .iter()
-                        .any(|f| f.sequence == seq2 && f.stage == FeedbackStage::Completed)
-                {
-                    break items;
+                let work = gateway_query(
+                    services,
+                    "work",
+                    json!({ "sessionId": session_id, "target": target }),
+                )
+                .await;
+                if work["kind"] == "delivered" {
+                    let state = work["execution"]["state"]["kind"].as_str().unwrap_or("");
+                    if state == "completed" {
+                        break;
+                    }
+                    assert!(
+                        matches!(state, "admitted" | "running" | "waiting"),
+                        "unexpected bot run state: {work}"
+                    );
                 }
-                tokio::select! {
-                    _ = watch.changed() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("timed out waiting for real Owner channel bridge turn 2");
+        .expect("timed out waiting for bot run completion");
+    }
 
-        assert_eq!(items2[0].text, "reply two from real owner");
-        assert_eq!(
-            items2[0].reply_target,
-            json!({ "chat": "conv-real", "token": "tok-3" })
-        );
-
-        // Clean non-interrupt retirement exercises Owner::prepare_retirement (producer_gate)
-        // once the bridge settles into Idle after Turn 2 completes.
+    async fn retire(host: &Host) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !host.retire(false, true, false).await.expect("retire host") {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
         .await
-        .expect("timed out waiting for clean Host retirement");
-        config.shutdown().await.expect("close config");
-        let panics = mock.shutdown_taking_panics().await;
-        assert!(panics.is_empty(), "mock ai panicked: {panics:?}");
+        .expect("timed out retiring host");
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_dispatches_open_bot_send_bot_outbox_to_channel_outbox() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, _services) = h.open_host().await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "real", PairingDecision::Approved, None).await;
+
+        let seq1 = h
+            .accepted(ch, generation, "real", "hello real owner", "tok-1")
+            .await;
+        let items = h.wait_completed(ch, generation, &[seq1]).await;
+        let texts: Vec<_> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, ["part 1 from real owner", "part 2 from real owner"]);
+        assert_eq!(items[0].inbox_sequence, Some(seq1));
+        assert_eq!(items[0].reply_target, target("real", "tok-1"));
+
+        h.ack(ch, generation, items[0].id, Some(target("real", "tok-2")))
+            .await;
+        let (remaining, _) = h.pull(ch, generation).await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].reply_target, target("real", "tok-2"));
+        h.ack(ch, generation, remaining[0].id, None).await;
+        h.ack_feedback(ch, generation, seq1).await;
+
+        let seq2 = h
+            .accepted(ch, generation, "real", "second turn please", "tok-3")
+            .await;
+        let items = h.wait_completed(ch, generation, &[seq2]).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "reply two from real owner");
+        assert_eq!(items[0].reply_target, target("real", "tok-3"));
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_routes_proactive_send_user_only_to_opted_in_pairings() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let _ = script.backend.set(h.backend.clone());
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+
+        h.send(&services, &bot, "historical desktop prompt").await;
+        assert_eq!(bot_through(&services, &bot).await, 1);
+
+        let (ch, generation) = h.add_account().await;
+        for (who, proactive) in [
+            ("approved", Some(true)),
+            ("optout", None),
+            ("silent", Some(true)),
+            ("denied", Some(true)),
+        ] {
+            h.pair(ch, who, PairingDecision::Approved, proactive).await;
+        }
+        assert_eq!(
+            h.admit(ch, generation, "stranger", "hello", "tok-0").await,
+            Admission::PairingRequired
+        );
+        let (removed, removed_generation) = h.add_account().await;
+        h.pair(removed, "removed", PairingDecision::Approved, Some(true))
+            .await;
+
+        let approved = h
+            .accepted(ch, generation, "approved", "inbound approved", "tok-1")
+            .await;
+        let optout = h
+            .accepted(ch, generation, "optout", "inbound optout", "tok-o")
+            .await;
+        let replies = h.wait_completed(ch, generation, &[approved, optout]).await;
+        let routed: Vec<_> = replies
+            .iter()
+            .map(|item| (item.sender_id.as_str(), item.inbox_sequence))
+            .collect();
+        assert_eq!(
+            routed,
+            [
+                ("user-approved", Some(approved)),
+                ("user-optout", Some(optout))
+            ]
+        );
+        assert_eq!(replies[0].reply_target, target("approved", "tok-1"));
+        h.ack(
+            ch,
+            generation,
+            replies[0].id,
+            Some(target("approved", "tok-rot-1")),
+        )
+        .await;
+        h.ack(ch, generation, replies[1].id, None).await;
+        h.ack_feedback(ch, generation, optout).await;
+
+        h.send(&services, &bot, "desktop private conversation")
+            .await;
+        h.assert_quiet(ch, generation, "interactive Desktop SendUser reached IM")
+            .await;
+
+        let through = bot_through(&services, &bot).await;
+        h.accepted(ch, generation, "denied", "inbound denied-inflight", "tok-d")
+            .await;
+        script.wait_held(1).await;
+        h.pair(ch, "denied", PairingDecision::Denied, None).await;
+        script.release.notify_one();
+        wait_bot_outbox_past(&services, &bot, through).await;
+
+        let through = bot_through(&services, &bot).await;
+        h.accepted(
+            removed,
+            removed_generation,
+            "removed",
+            "inbound removed-inflight",
+            "tok-r",
+        )
+        .await;
+        script.wait_held(2).await;
+        h.remove(removed).await;
+        script.release.notify_one();
+        wait_bot_outbox_past(&services, &bot, through).await;
+        h.assert_quiet(ch, generation, "in-flight denied/removed reply leaked")
+            .await;
+
+        h.send(&services, &bot, "spawn worker alpha").await;
+        let alpha = h
+            .wait_pull(ch, generation, |items, _| !items.is_empty())
+            .await;
+        assert_eq!(
+            alpha.len(),
+            1,
+            "only the opted-in pairing receives: {alpha:?}"
+        );
+        assert_eq!(alpha[0].sender_id, "user-approved");
+        assert_eq!(alpha[0].inbox_sequence, None);
+        assert_eq!(alpha[0].text, "proactive bot_worker done");
+        assert_eq!(alpha[0].reply_target, target("approved", "tok-rot-1"));
+        h.ack(
+            ch,
+            generation,
+            alpha[0].id,
+            Some(target("approved", "tok-rot-2")),
+        )
+        .await;
+
+        retire(&host).await;
+        let (host, services) = h.open_host().await;
+        h.send(&services, &bot, "desktop after restart").await;
+        h.assert_quiet(ch, generation, "restart redelivered or leaked a turn")
+            .await;
+
+        h.send(&services, &bot, "spawn worker beta").await;
+        let beta = h
+            .wait_pull(ch, generation, |items, _| !items.is_empty())
+            .await;
+        assert_eq!(
+            beta.len(),
+            1,
+            "only the opted-in pairing receives: {beta:?}"
+        );
+        assert_eq!(beta[0].sender_id, "user-approved");
+        assert_eq!(beta[0].inbox_sequence, None);
+        assert_eq!(beta[0].text, "proactive session_completion done");
+        assert_eq!(beta[0].reply_target, target("approved", "tok-rot-2"));
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_blocks_proactive_routing_after_historical_step_human_steering()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let _ = script.backend.set(h.backend.clone());
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "steer", PairingDecision::Approved, Some(true))
+            .await;
+        let first = h
+            .accepted(ch, generation, "steer", "hello channel", "tok-s1")
+            .await;
+        let init = h.wait_completed(ch, generation, &[first]).await;
+        h.ack(ch, generation, init[0].id, None).await;
+
+        h.send(&services, &bot, "spawn worker steered").await;
+        script.wait_held(1).await;
+        let steer = h
+            .post(&services, &bot, "desktop steering on step 2", "steer")
+            .await;
+        script.release.notify_one();
+        wait_bot_run_completed(&services, &bot, &steer).await;
+        assert_eq!(script.steering_seen.load(Ordering::SeqCst), 1);
+        assert_eq!(script.steered_reply.load(Ordering::SeqCst), 1);
+        let outbox = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 20 }),
+        )
+        .await;
+        assert!(
+            outbox["messages"]
+                .as_array()
+                .expect("messages array")
+                .iter()
+                .any(|m| m["text"] == "private reply to desktop steering"),
+            "expected the steered SendUser in bot_outbox: {outbox}"
+        );
+        h.assert_quiet(
+            ch,
+            generation,
+            "SendUser after closed-step Desktop steering reached IM",
+        )
+        .await;
+
+        h.send(&services, &bot, "spawn worker clean").await;
+        let clean = h
+            .wait_pull(ch, generation, |items, _| !items.is_empty())
+            .await;
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].inbox_sequence, None);
+        assert_eq!(clean[0].text, "proactive bot_worker done");
+
+        retire(&host).await;
+        h.finish(mock).await;
     }
 }

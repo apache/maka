@@ -115,6 +115,24 @@ struct Call {
     fingerprint: String,
     first: u64,
     count: u64,
+    #[serde(default)]
+    proactive: bool,
+}
+
+pub(super) fn is_proactive_message_origin(
+    origin: Option<&maka_agent_facts::message::MessageOrigin>,
+) -> bool {
+    use maka_agent_facts::message::MessageOrigin;
+    matches!(
+        origin,
+        Some(
+            MessageOrigin::BotWorker { .. }
+                | MessageOrigin::SessionCompletion { .. }
+                | MessageOrigin::Automation { .. }
+                | MessageOrigin::Goal { .. }
+                | MessageOrigin::DiscoveryReport { .. }
+        )
+    )
 }
 
 pub(super) enum Appended {
@@ -258,6 +276,18 @@ impl Bot {
             .1
             .is_some_and(|call| call.message_id == message))
     }
+    pub(super) async fn is_proactive_call(
+        &self,
+        session: &str,
+        message: &str,
+    ) -> Result<bool, String> {
+        Ok(self
+            .read::<Call>(&call_key(session, message))
+            .await
+            .map_err(|e| e.to_string())?
+            .1
+            .is_some_and(|call| call.message_id == message && call.proactive))
+    }
     pub(super) async fn outbox_message(
         &self,
         session: &str,
@@ -355,6 +385,7 @@ impl Bot {
         &self,
         session: &str,
         turn: &str,
+        proactive: bool,
         message_id: &str,
         fingerprint: &str,
         texts: &[String],
@@ -394,6 +425,7 @@ impl Bot {
                         fingerprint: fingerprint.into(),
                         first: through + 1,
                         count,
+                        proactive,
                     },
                 )
                 .map_err(storage)?,
@@ -720,11 +752,16 @@ impl ToolPreparer for Bot {
                                 Some(captured.validate_discovery_decision(&context, &decision.record, &decision.reason).await?)
                             }
                         } else { None };
+                        let proactive = captured
+                            .is_proactive_bot_run(context.execution.run_id)
+                            .await
+                            .map_err(ToolError::Failed)?;
                         let appended = captured
                             .bot
                             .append(
                                 &context.execution.session_id,
                                 &context.execution.turn_id,
+                                proactive,
                                 &message_id,
                                 &fingerprint,
                                 &texts,
@@ -765,6 +802,120 @@ impl ToolPreparer for Bot {
 }
 
 impl Owner {
+    pub(super) async fn is_proactive_bot_run(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+    ) -> Result<bool, String> {
+        use maka_agent_facts::{durable::Trigger, input::RunInput};
+
+        let mut current = run;
+        let mut visited = std::collections::BTreeSet::new();
+        loop {
+            if !visited.insert(current) {
+                return Ok(false);
+            }
+            let Some(view) = self
+                .durable
+                .find_run(current)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(false);
+            };
+            let ancestor = match &view.spec.trigger {
+                Trigger::ContextCompact | Trigger::HistorySource => return Ok(false),
+                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
+                    Some(*source)
+                }
+                Trigger::Schedule { .. } | Trigger::Goal { .. } | Trigger::Message { .. } => {
+                    let rooted = !matches!(view.spec.trigger, Trigger::Message { .. });
+                    let input: RunInput = self
+                        .run_content(view.run, &view.spec.input)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let admitted = match &input {
+                        RunInput::Message {
+                            source_messages, ..
+                        } if !source_messages.is_empty() => source_messages.iter().all(|source| {
+                            is_proactive_message_origin(source.message.origin.as_ref())
+                        }),
+                        _ => rooted,
+                    };
+                    if !admitted {
+                        return Ok(false);
+                    }
+                    None
+                }
+            };
+            if !self
+                .run_steering_is_proactive(view.run, view.external.is_some())
+                .await?
+            {
+                return Ok(false);
+            }
+            match ancestor {
+                Some(source) => current = source,
+                None => return Ok(true),
+            }
+        }
+    }
+
+    async fn run_steering_is_proactive(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        external: bool,
+    ) -> Result<bool, String> {
+        use maka_agent_facts::{durable::RequestSpec, message::RootSourceMessage};
+        use maka_agent_state::external_steering::ExternalSteeringSpec;
+
+        // find_run loads a sparse frontier that omits closed steps; query agent_steps
+        // directly so mid-run human steering on any historical or ancestor step is never missed.
+        for request_ref in self
+            .durable
+            .step_requests(run)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let request: RequestSpec = self
+                .run_content(run, &request_ref)
+                .await
+                .map_err(|error| error.to_string())?;
+            for steering_ref in &request.steering {
+                let source: RootSourceMessage = self
+                    .run_content(run, steering_ref)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !is_proactive_message_origin(source.message.origin.as_ref()) {
+                    return Ok(false);
+                }
+            }
+        }
+        if !external {
+            return Ok(true);
+        }
+        for descriptor in self
+            .durable
+            .external_steering_descriptors(run)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let spec: ExternalSteeringSpec = self
+                .run_content(run, &descriptor)
+                .await
+                .map_err(|error| error.to_string())?;
+            for entry in &spec.sources {
+                let source: RootSourceMessage = self
+                    .run_content(run, &entry.source)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !is_proactive_message_origin(source.message.origin.as_ref()) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Only steering committed for this logical Run can affect its next step.
     async fn has_steering_for(&self, context: &ToolCallContext) -> Result<bool, String> {
         let queue = self

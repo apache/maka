@@ -6838,6 +6838,7 @@ export interface ServiceMethods {
         conversationId: string;
         senderId: string;
         decision: SettingsChannelPairInput_SettingsChannelPairingDecision;
+        proactiveEnabled?: boolean | null;
       };
       output:
         | {
@@ -10500,6 +10501,7 @@ export interface SettingsChannelQueryOutput_SettingsChannelPairing {
   decision: SettingsChannelQueryOutput_SettingsChannelPairingDecision;
   generation: number;
   replyDelivered: boolean;
+  proactiveEnabled: boolean;
   updatedAt: number;
 }
 export interface SettingsChannelQueryOutput_SettingsChannelInstallation {
@@ -10946,7 +10948,7 @@ export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   id: number;
   accountId: string;
   generation: number;
-  inboxSequence: number;
+  inboxSequence?: number | null;
   botOutboxSequence: number;
   chunkIndex: number;
   conversationId: string;
