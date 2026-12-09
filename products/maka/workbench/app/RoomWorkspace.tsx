@@ -82,6 +82,7 @@ import {
   inputTextStyle,
   isTouchIdiom,
   layered,
+  raisedControlStyle,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
@@ -619,55 +620,60 @@ export function createRoomWorkspace(options: {
         <If when={inlineTitleBar && options.browser().navigationDocked}>
           <SidebarTitleRow toggle={options.browser().toggle} />
         </If>
-        <Button
-          accessibilityLabel={tr('New room')}
-          onPress={newRoom}
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 10,
-            padding: 10,
-            borderRadius: radius(10),
-          }}
-          surface="subtle"
-          focusStyle={quietFocusStyle()}
-        >
-          <Icon name="plus" color={C.secondary} />
-          <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('New room')}</Text>
-        </Button>
         {modeSwitch}
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 6,
-            paddingHorizontal: 8,
-            paddingVertical: 5,
-            borderRadius: radius(8),
-            backgroundColor: C.background,
-          }}
-        >
-          <Icon name="search" size={13} color={C.muted} />
-          <Input
-            accessibilityLabel={tr('Search rooms…')}
-            placeholder={tr('Search rooms…')}
-            value={searchQuery()}
-            onChange={({ value }) => searchQuery.set(value)}
+        {/* The rows above the list are the Conversations sidebar's: New and Search, 32pt high. */}
+        <View style={{ gap: 2 }}>
+          <Button
+            accessibilityLabel={tr('New room')}
+            onPress={newRoom}
             style={{
-              ...(isTouchIdiom() ? inputTextStyle : captionTextStyle),
-              color: C.text,
-              flex: 1,
+              ...raisedControlStyle(),
+              borderRadius: radius(8),
+              paddingHorizontal: 8,
+              height: 32,
+              flexDirection: 'row',
+              gap: 8,
+              alignItems: 'center',
             }}
-          />
-          <If when={Boolean(searchQuery())}>
-            <Button
-              accessibilityLabel={tr('Cancel')}
-              onPress={() => searchQuery.set('')}
-              style={{ padding: 2 }}
-            >
-              <Icon name="close" size={12} color={C.muted} />
-            </Button>
-          </If>
+            hoverStyle={{ backgroundColor: layered(C.sheet, 'quiet') }}
+            activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
+            focusStyle={quietFocusStyle()}
+          >
+            <Icon name="plus" color={C.secondary} />
+            <Text style={{ color: C.secondary, fontSize: fontSizes.body }}>{tr('New room')}</Text>
+          </Button>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingHorizontal: 8,
+              height: 32,
+              borderRadius: radius(8),
+            }}
+          >
+            <Icon name="search" color={C.secondary} />
+            <Input
+              accessibilityLabel={tr('Search rooms…')}
+              placeholder={tr('Search rooms…')}
+              value={searchQuery()}
+              onChange={({ value }) => searchQuery.set(value)}
+              style={{
+                ...(isTouchIdiom() ? inputTextStyle : { fontSize: fontSizes.body }),
+                color: C.text,
+                flex: 1,
+              }}
+            />
+            <If when={Boolean(searchQuery())}>
+              <Button
+                accessibilityLabel={tr('Cancel')}
+                onPress={() => searchQuery.set('')}
+                style={{ padding: 2 }}
+              >
+                <Icon name="close" size={12} color={C.muted} />
+              </Button>
+            </If>
+          </View>
         </View>
         <If when={roomFilter() === 'archived'}>
           <Button
@@ -715,10 +721,10 @@ export function createRoomWorkspace(options: {
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
-                      gap: 10,
-                      paddingHorizontal: 10,
-                      paddingVertical: 8,
-                      borderRadius: radius(10),
+                      gap: 8,
+                      paddingHorizontal: 8,
+                      height: 36,
+                      borderRadius: radius(8),
                       backgroundColor: 'transparent',
                       ...(selected() === session().id ? selectedRowStyle() : {}),
                     }}

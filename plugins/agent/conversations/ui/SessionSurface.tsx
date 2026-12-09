@@ -3591,6 +3591,7 @@ export function createConversationUi(
           {...browserProps}
           active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
           openRooms={input.openRooms}
+          modeSwitch={input.modeSwitch}
           openComputers={input.openComputers}
         />
       );

@@ -131,6 +131,7 @@ import { SidebarUpdateButton } from './SidebarUpdateButton';
 
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
+  modeSwitch?: (() => JSX.Element) | undefined;
   openComputers?: (() => void) | undefined;
 
   docked(): boolean;
@@ -923,6 +924,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const showRoomsNav = () =>
     props.openRooms !== undefined &&
     (platform.idiom === 'terminal' || sidebarPreferences.isPinned('rooms'));
+  // Pinned on the desktop, Rooms is the switch both sidebars draw first, at the same place.
+  const roomsSwitch = () =>
+    platform.idiom !== 'terminal' && props.modeSwitch !== undefined && showRoomsNav();
   const showComputersNav = () =>
     props.openComputers !== undefined &&
     (platform.idiom === 'terminal' || sidebarPreferences.isPinned('computers'));
@@ -1040,6 +1044,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       <If when={platform.idiom !== 'terminal' && titleBarRow()}>
         <SidebarTitleRow toggle={inputAction(props.collapse, props.selected())} />
       </If>
+      <If when={roomsSwitch()}>{props.modeSwitch?.()}</If>
       <View style={{ gap: platform.idiom === 'terminal' ? 8 : 2 }}>
         <Button
           accessibilityLabel={tr('New conversation')}
@@ -1292,7 +1297,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             </Text>
           </Button>
         </If>
-        <If when={showRoomsNav()}>
+        <If when={showRoomsNav() && !roomsSwitch()}>
           <Button
             accessibilityLabel={tr('Rooms')}
             disabled={props.switching()}

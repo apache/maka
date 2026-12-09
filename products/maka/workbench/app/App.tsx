@@ -115,13 +115,13 @@ import {
   controlHoverStyle,
   controlStyle,
   ink,
-  PILL,
   quietActiveStyle,
   quietFocusStyle,
   radius,
   raisedControlStyle,
   SidebarToggle,
   fontSizes,
+  menuDetailTextStyle,
   fontWeights,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
@@ -1705,11 +1705,13 @@ function App(
     <View
       role="tablist"
       accessibilityLabel={tr('Workspace mode')}
+      // A track the height of a sidebar row; its selected tab is New conversation's raised control.
       style={{
         flexDirection: 'row',
         backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
-        padding: 3,
-        borderRadius: radius(PILL),
+        padding: 2,
+        gap: 2,
+        borderRadius: radius(8),
       }}
     >
       <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
@@ -1721,20 +1723,21 @@ function App(
             onPress={() => void switchWorkspace(mode())}
             style={{
               flex: 1,
-              height: 30,
+              height: 28,
               alignItems: 'center',
               justifyContent: 'center',
               ...(workspaceMode() === mode()
                 ? raisedControlStyle()
                 : { backgroundColor: 'transparent' }),
-              borderRadius: radius(PILL),
+              borderRadius: radius(6),
             }}
             surface={workspaceMode() === mode() ? 'bare' : 'quiet'}
             focusStyle={quietFocusStyle()}
           >
             <Text
               style={{
-                fontSize: fontSizes.small,
+                ...menuDetailTextStyle,
+                fontWeight: fontWeights.medium,
                 color: workspaceMode() === mode() ? C.text : C.secondary,
               }}
             >
@@ -2117,6 +2120,7 @@ function App(
                       {
                         shell,
                         openRooms: () => void switchWorkspace('rooms'),
+                        modeSwitch,
                         openComputers,
                       },
                       { loading: () => <SidebarListSkeleton /> },
