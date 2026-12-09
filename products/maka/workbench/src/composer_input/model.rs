@@ -85,7 +85,7 @@ pub(super) fn is_token(node: &Node) -> bool {
 fn token_ranges(text: &str) -> Vec<Range<usize>> {
     static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?P<token>/skill:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*|\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka://session/[A-Za-z0-9_-]+\))",
+            r"(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?P<skill>/skill:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*)|(?P<session>\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka://session/[A-Za-z0-9_-]+\))",
         )
         .expect("the composer token pattern is valid")
     });
@@ -100,7 +100,10 @@ fn token_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut at = 0;
     while let Some(found) = PATTERN.captures_at(text, at) {
-        let token = found.name("token").expect("composer token capture");
+        let token = found
+            .name("skill")
+            .or_else(|| found.name("session"))
+            .expect("composer token capture");
         let range = token.start()..token.end();
         if boundaries.binary_search(&range.start).is_ok()
             && boundaries.binary_search(&range.end).is_ok()
@@ -345,6 +348,14 @@ fn byte_at(source: &str, offset: u32) -> Option<usize> {
     (units == offset).then_some(source.len())
 }
 
+fn selection_blocks_token(from: usize, to: usize, range: &Range<usize>, raw: &str) -> bool {
+    let inside = |pos: usize| pos > range.start && pos < range.end;
+    if inside(from) || inside(to) {
+        return true;
+    }
+    raw.starts_with("/skill:") && from == to && to == range.end
+}
+
 pub(super) fn tokenize(state: &EditorState) -> Option<Transaction> {
     let projection = Projection::new(state.doc());
     let mut byte = 0;
@@ -391,7 +402,12 @@ pub(super) fn tokenize(state: &EditorState) -> Option<Transaction> {
         {
             continue;
         }
-        if state.selection().from() >= range.start && state.selection().to() <= range.end {
+        if selection_blocks_token(
+            state.selection().from(),
+            state.selection().to(),
+            &range,
+            raw,
+        ) {
             continue;
         }
         replacements.push((range, token_node(state.schema(), raw)));

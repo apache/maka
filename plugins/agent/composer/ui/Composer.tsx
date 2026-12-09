@@ -34,6 +34,13 @@ import {
 } from '../../../../products/maka/workbench/app/ui';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { insertPromptTemplateEdit } from '../../../../products/maka/workbench/app/promptTemplatesCore';
+import {
+  promptHistoryDirections,
+  stepPromptHistory,
+  touchPromptHistoryCursor,
+  type PromptHistoryCursor,
+  type PromptHistorySelection,
+} from '../../../../products/maka/workbench/app/promptHistory';
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
@@ -165,6 +172,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
   });
   const listening = () => !!dictation() && dictation()!.listening();
   const predictionEditor = signal<{ owner: ComposerSession; node: ComposerEditor } | null>(null);
+  const editorSelection = signal<PromptHistorySelection>({ start: 0, end: 0 });
+  const historyCursor = signal<PromptHistoryCursor | null>(null);
   const suggestedMessage = () => {
     const owner = props.session();
     if (
@@ -229,6 +238,67 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       editor.node.bindKey(key, () => acceptSuggestedMessage(offered)),
     );
     return () => bindings.forEach((unbind) => unbind());
+  });
+  effect(() => {
+    props.session()?.sessionId;
+    historyCursor.set(null);
+  });
+  effect(() => {
+    const owner = props.session();
+    const cursor = historyCursor();
+    if (cursor !== null && (!owner || owner.draft() !== cursor.text)) {
+      historyCursor.set(null);
+    }
+  });
+  const stepHistory = (direction: -1 | 1) => {
+    const owner = props.session();
+    const current = predictionEditor();
+    if (
+      !owner ||
+      current?.owner !== owner ||
+      !props.active() ||
+      props.blocked?.() ||
+      !owner.editable() ||
+      hasOpenModalSurface() ||
+      completion.composing() ||
+      completion.opened() !== null ||
+      listening()
+    )
+      return;
+    const entries = owner.promptHistory?.() ?? [];
+    const next = stepPromptHistory(entries, historyCursor(), owner.draft(), direction);
+    if (!next) return;
+    completion.suppress(owner, next.text);
+    owner.changeDraft(next.text);
+    historyCursor.set(next.cursor);
+  };
+  effect(() => {
+    const owner = props.session();
+    const current = predictionEditor();
+    if (
+      !owner ||
+      current?.owner !== owner ||
+      !props.active() ||
+      props.blocked?.() ||
+      !owner.editable() ||
+      hasOpenModalSurface() ||
+      completion.composing() ||
+      completion.opened() !== null ||
+      listening()
+    )
+      return;
+    const entries = owner.promptHistory?.() ?? [];
+    const dirs = promptHistoryDirections(
+      entries,
+      historyCursor(),
+      owner.draft(),
+      editorSelection(),
+    );
+    const unbind: (() => void)[] = [];
+    if (dirs.up) unbind.push(current.node.bindKey('up', () => stepHistory(-1), { repeat: true }));
+    if (dirs.down)
+      unbind.push(current.node.bindKey('down', () => stepHistory(1), { repeat: true }));
+    return () => unbind.forEach((remove) => remove());
   });
   const hero = () => props.session() === null || props.session()!.empty();
   // A focused composer darkens its field's ring instead of drawing the accent.
@@ -1047,6 +1117,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                           });
                           node.bindKey('mod+u', toggleAttachments);
                           completion.attach(owner?.sessionId ?? null, node);
+                          editorSelection.set({ start: 0, end: 0 });
+                          historyCursor.set(null);
                           predictionEditor.set(owner ? { owner, node } : null);
                         }}
                         onEscape={escapeComposer}
@@ -1100,6 +1172,12 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                         }}
                         onSelectionChange={(event) => {
                           selection.set({ ...event });
+                          editorSelection.set({ ...event });
+                          if (owner) {
+                            historyCursor.set(
+                              touchPromptHistoryCursor(historyCursor(), owner.draft(), event),
+                            );
+                          }
                           const target = owner ?? local;
                           if (target) completion.selection(target, event);
                         }}
@@ -1133,7 +1211,9 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                           suggestedMessage() !== null
                             ? ''
                             : owner || local
-                              ? tr('Message or run a task…')
+                              ? (owner?.promptHistory?.().length ?? 0) > 0
+                                ? tr('@ reference · $ skills · / commands · ↑ history')
+                                : tr('@ reference · $ skills · / commands')
                               : tr('Choose a workspace to begin…')
                         }
                         style={[

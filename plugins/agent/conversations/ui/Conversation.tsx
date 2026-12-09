@@ -162,6 +162,7 @@ import {
 } from '../../../../products/maka/workbench/app/history';
 import type { Row, Subscription } from '../../../../products/maka/workbench/app/history';
 import { sessionIdFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
+import { dedupePromptHistory } from '../../../../products/maka/workbench/app/promptHistory';
 import {
   TranscriptOverlay,
   type LivePart,
@@ -5330,6 +5331,27 @@ export function Conversation(props: ConversationProps) {
       return keymap.bind('escape', stop, { when: 'always' });
     }
   });
+  const promptHistory = computed(() => {
+    const merged: { id: string; text: string }[] = [];
+    for (const row of [...rows(), ...live()]) {
+      if (
+        row.role === 'user' &&
+        row.field === 'body' &&
+        !row.origin &&
+        row.text.trim().length > 0
+      ) {
+        const prev = merged.at(-1);
+        const id = stableRowId(row);
+        if (prev && prev.id === id) prev.text = row.text;
+        else merged.push({ id, text: row.text });
+      }
+    }
+    const texts = merged.map((entry) => entry.text);
+    for (const status of sendStatuses()) {
+      if (status.state !== 'failed' && status.text.trim().length > 0) texts.push(status.text);
+    }
+    return dedupePromptHistory(texts);
+  });
   const ownHandle: ConversationHandle = {
     navigateAdjacentTurn,
     inspectorInset: () =>
@@ -5438,6 +5460,7 @@ export function Conversation(props: ConversationProps) {
         approximate: value.approximate || value.contextLastKnown,
       };
     },
+    promptHistory,
     changeDraft,
     submit(event) {
       if (props.compact) list?.scrollToEnd({ animated: false });

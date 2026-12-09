@@ -321,6 +321,8 @@ export interface ComposerSession<Element = unknown> {
   metrics(): string;
   /** How much of its model's context the conversation uses, when the model reports a window. */
   contextUsage?(): ComposerContextUsage | null;
+  /** Sent user prompts in chronological order for empty-composer history recall. */
+  promptHistory?(): readonly string[];
   changeDraft(text: string): void;
   submit(event: { text: string }): void;
   sendRendered(action: ComposerSendAction): void;
