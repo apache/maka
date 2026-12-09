@@ -194,9 +194,7 @@ async fn foreground_shell_tool_result_includes_duration_ms() {
     use serde_json::json;
 
     let cwd = tempfile::tempdir().unwrap();
-    let executor = ShellExecutor::new(cwd.path(), maka_sandbox::Sandbox::Disabled)
-        .unwrap()
-        .with_login_shell(false);
+    let executor = ShellExecutor::new(cwd.path(), maka_sandbox::Sandbox::Disabled).unwrap();
     let command = if cfg!(windows) {
         "[Console]::Write('ok')"
     } else {
@@ -205,7 +203,7 @@ async fn foreground_shell_tool_result_includes_duration_ms() {
     let result = executor
         .invoke(
             SHELL_NAME.into(),
-            json!({ "command": command }),
+            json!({ "command": command, "login": false }),
             CancellationToken::new(),
         )
         .await
