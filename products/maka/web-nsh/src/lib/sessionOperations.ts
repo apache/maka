@@ -309,8 +309,7 @@ function isTerminalConfirmedFailure(receipt: MutationOperationReply['receipt'] |
 }
 
 function isBusinessRejectedSend(receipt: MutationOperationReply['receipt'] | null): boolean {
-  const kind = successSendValue(receipt)?.kind;
-  return kind === 'rejected' || kind === 'not_your_worker';
+  return successSendValue(receipt)?.kind === 'rejected';
 }
 
 function isRetryableSend(record: TrackedSendOperation): boolean {

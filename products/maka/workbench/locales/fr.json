@@ -2513,7 +2513,6 @@
   "Reading…": "Lecture…",
   "Reason hop limit": "Limite de boucle de mentions automatiques atteinte — intervention humaine requise",
   "Reason model unavailable": "Aucun modèle configuré sur la session cible",
-  "Reason not your worker": "Permission refusée pour la session cible",
   "Reason reply tool unavailable": "La session cible ne peut pas répondre (SessionSend désactivé)",
   "Reason room has no backend": "Impossible de mentionner un autre salon",
   "Reason self mention": "Impossible de se mentionner soi-même",

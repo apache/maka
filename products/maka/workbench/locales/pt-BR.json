@@ -2513,7 +2513,6 @@
   "Reading…": "Lendo…",
   "Reason hop limit": "Limite de ciclos de menção automática atingido — intervenção humana necessária",
   "Reason model unavailable": "Nenhum modelo configurado na sessão de destino",
-  "Reason not your worker": "Permissão negada para a sessão de destino",
   "Reason reply tool unavailable": "A sessão de destino não pode responder de volta (SessionSend desativado)",
   "Reason room has no backend": "Não é possível mencionar outra Sala",
   "Reason self mention": "Não é possível mencionar a si mesma",

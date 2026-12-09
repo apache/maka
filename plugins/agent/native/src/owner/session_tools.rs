@@ -119,9 +119,6 @@ pub(crate) fn humanize_agent_error(err: String) -> String {
         "agent_cursor_invalid" | "invalid history read" => {
             "Invalid history cursor or position; omit cursor to read from tail/start, or pass beforeCursor/afterCursor unchanged".into()
         }
-        "agent_not_your_worker" => {
-            "Permission denied: an Agent session can only control worker sessions it created".into()
-        }
         _ => err,
     }
 }

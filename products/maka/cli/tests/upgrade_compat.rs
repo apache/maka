@@ -1310,6 +1310,58 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     );
                 }
             }
+            if versions.contains(&86) {
+                let stale_outbox: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM agent_cross_root_outbox
+                         WHERE receipt_json IS NOT NULL
+                           AND json_extract(receipt_json, '$.kind') = 'not_your_worker'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    stale_outbox, 0,
+                    "migration 86 left retired not_your_worker outbox receipts on {rel}"
+                );
+                let stale_inbox: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM agent_cross_root_inbox
+                         WHERE json_extract(receipt_json, '$.kind') = 'not_your_worker'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    stale_inbox, 0,
+                    "migration 86 left retired not_your_worker inbox receipts on {rel}"
+                );
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT body_json FROM agent_room_messages
+                         WHERE instr(body_json, 'agent_not_your_worker') > 0",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let raw: String = row.get(0).unwrap();
+                    let body: Value = serde_json::from_str(&raw).unwrap();
+                    let has_retired = body
+                        .get("deliveries")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| {
+                            items.iter().any(|d| {
+                                d.get("kind").and_then(Value::as_str) == Some("rejected")
+                                    && d.get("reason").and_then(Value::as_str)
+                                        == Some("agent_not_your_worker")
+                            })
+                        });
+                    assert!(
+                        !has_retired,
+                        "migration 86 left retired agent_not_your_worker room delivery on {rel}"
+                    );
+                }
+            }
             if has_runs > 0 && versions.contains(&57) {
                 let body_text = if has_encoding {
                     "maka_content_text(b.payload, b.encoding)"

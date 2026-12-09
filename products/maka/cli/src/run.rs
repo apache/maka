@@ -482,9 +482,7 @@ async fn submit(
         SendResult::Rejected { reason, .. } => {
             return Err(format!("agent.send rejected: {}", format_send_rejection(&reason)).into());
         }
-        SendResult::Started { .. }
-        | SendResult::Posted { .. }
-        | SendResult::NotYourWorker { .. } => {
+        SendResult::Started { .. } | SendResult::Posted { .. } => {
             return Err("unexpected agent.send result".into());
         }
     };

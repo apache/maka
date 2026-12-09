@@ -544,7 +544,7 @@ async fn run_session_with_client(
                     serde_json::to_string(&reason).unwrap_or_default()
                 ));
             }
-            SendResult::Posted { .. } | SendResult::NotYourWorker { .. } => {
+            SendResult::Posted { .. } => {
                 return Err("agent.send did not target an owned agent session".into());
             }
         };

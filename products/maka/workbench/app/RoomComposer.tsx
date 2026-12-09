@@ -932,7 +932,7 @@ export function RoomComposer(props: {
       receipt.outcome.kind === 'returned' && receipt.outcome.result.kind === 'success'
         ? (receipt.outcome.result.value as { kind?: string } | null)
         : null;
-    return value?.kind === 'rejected' || value?.kind === 'not_your_worker';
+    return value?.kind === 'rejected';
   };
   const pendingPreview = () => {
     const draft = pending()?.correlation.draft;

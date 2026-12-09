@@ -125,9 +125,6 @@ fn parse_send_result(value: Value) -> Result<String, BackendError> {
             "channel_send_rejected: {}",
             send_rejection_label(reason)
         ))),
-        Ok(SendResult::NotYourWorker { .. }) => Err(BackendError::Terminal(
-            "channel_send_rejected: not_your_worker".into(),
-        )),
         Err(error) => Err(BackendError::Terminal(format!(
             "channel_send_response_invalid: {error}"
         ))),
@@ -963,17 +960,6 @@ mod tests {
             ),
             Err(BackendError::Terminal(
                 "channel_send_rejected: model_unavailable".into()
-            ))
-        );
-        assert_eq!(
-            parse_send_result(
-                serde_json::to_value(SendResult::NotYourWorker {
-                    session_id: "s-bot-1".into(),
-                })
-                .expect("serialize SendResult::NotYourWorker")
-            ),
-            Err(BackendError::Terminal(
-                "channel_send_rejected: not_your_worker".into()
             ))
         );
     }

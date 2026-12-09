@@ -776,12 +776,11 @@ impl Claim {
         )?.query_row(params![serde_json::to_string(&self.owner)?,self.session,self.after,self.pending,self.route,self.retry,self.epoch,number(self.observed_at)?,number(self.retry_at)?], |r| r.get(0))?)
     }
 
-    pub fn fit(&self, through: u64, source_bytes: usize, ordinary_steering: bool) -> FitClaim {
+    pub fn fit(&self, through: u64, source_bytes: usize) -> FitClaim {
         FitClaim {
             plan: self.clone(),
             through,
             source_bytes,
-            ordinary_steering,
         }
     }
 }
@@ -790,7 +789,6 @@ pub struct FitClaim {
     plan: Claim,
     through: u64,
     source_bytes: usize,
-    ordinary_steering: bool,
 }
 
 impl FitClaim {
@@ -835,7 +833,7 @@ impl Query for FitClaim {
         let guard = Guard {
             cut,
             after: plan.after,
-            background_steering_basis: self.ordinary_steering.then_some(plan.permission_basis),
+            background_steering_basis: Some(plan.permission_basis),
             automatic: Some(AutomaticSource {
                 permission_basis: plan.permission_basis,
                 epoch: plan.epoch,

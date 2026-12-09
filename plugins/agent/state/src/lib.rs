@@ -547,7 +547,64 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 86,
+        description: "rewrite retired not_your_worker send receipts and room delivery reasons",
+        sql: include_str!("../migrations/0086_remove_not_your_worker.sql"),
+        configure: None,
+        data: Some(migrate_remove_not_your_worker),
+    },
 ];
+
+fn migrate_remove_not_your_worker(
+    c: &rusqlite::Connection,
+) -> Result<(), maka_event_log::StoreError> {
+    let mut select = c.prepare(
+        "SELECT owner, session, message, body_json FROM agent_room_messages
+         WHERE instr(body_json, 'agent_not_your_worker') > 0",
+    )?;
+    let rows: Vec<(String, String, String, String)> = select
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    drop(select);
+    let mut update = c.prepare(
+        "UPDATE agent_room_messages SET body_json = ?1
+         WHERE owner = ?2 AND session = ?3 AND message = ?4",
+    )?;
+    for (owner, session, message, raw) in rows {
+        let mut body: serde_json::Value = serde_json::from_str(&raw)?;
+        let mut changed = false;
+        if let Some(deliveries) = body
+            .get_mut("deliveries")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for delivery in deliveries {
+                if delivery.get("kind").and_then(serde_json::Value::as_str) == Some("rejected")
+                    && delivery.get("reason").and_then(serde_json::Value::as_str)
+                        == Some("agent_not_your_worker")
+                    && let Some(map) = delivery.as_object_mut()
+                {
+                    map.insert(
+                        "reason".into(),
+                        serde_json::Value::String("agent_session_unavailable".into()),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            update.execute(rusqlite::params![
+                serde_json::to_string(&body)?,
+                owner,
+                session,
+                message
+            ])?;
+        }
+    }
+    Ok(())
+}
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {
     let mut changed = false;

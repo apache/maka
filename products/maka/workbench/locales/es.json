@@ -2513,7 +2513,6 @@
   "Reading…": "Leyendo…",
   "Reason hop limit": "Se alcanzó el límite de menciones automáticas; se requiere intervención humana",
   "Reason model unavailable": "No hay ningún modelo configurado en la sesión de destino",
-  "Reason not your worker": "Permiso denegado para la sesión de destino",
   "Reason reply tool unavailable": "La sesión de destino no puede responder (SessionSend desactivado)",
   "Reason room has no backend": "No se puede mencionar otra sala",
   "Reason self mention": "No puede mencionarse a sí misma",

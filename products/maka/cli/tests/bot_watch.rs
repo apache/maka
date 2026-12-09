@@ -472,12 +472,16 @@ async fn bot_reports_a_worker_on_its_current_route() {
 async fn bot_controls_existing_sessions_tools_and_prompt() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let other_id = Arc::new(Mutex::new(String::new()));
+    let user_task_id = Arc::new(Mutex::new(String::new()));
     let other_models = Arc::new(Mutex::new(Vec::<String>::new()));
+    let other_answered = Arc::new(Mutex::new(Vec::<String>::new()));
     let bot_system_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
     let tool_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
 
     let mock_other_id = other_id.clone();
+    let mock_user_task_id = user_task_id.clone();
     let mock_other_models = other_models.clone();
+    let mock_other_answered = other_answered.clone();
     let mock_bot_prompts = bot_system_prompts.clone();
     let mock_tool_outputs = tool_outputs.clone();
     let mock_nonce = nonce.clone();
@@ -512,6 +516,48 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                         .finish(FinishReason::Stop);
                 }
 
+                if text.contains(&format!("ask-bot-{mock_nonce}")) {
+                    let asked = request.messages.iter().any(|m| {
+                        m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some("o_ask")
+                    });
+                    if !asked {
+                        if !request.tools.iter().any(|t| t.name == "AskUserQuestion") {
+                            return TurnPlan::new()
+                                .with_response_id("other-ask-search")
+                                .push_tool_call(
+                                    "o_search",
+                                    "tool_search",
+                                    json!({ "query": "AskUserQuestion", "limit": 5 }),
+                                )
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        return TurnPlan::new()
+                            .with_response_id("other-ask")
+                            .push_tool_call(
+                                "o_ask",
+                                "AskUserQuestion",
+                                json!({
+                                    "questions": [{
+                                        "question": "Approve deployment?",
+                                        "options": [{ "label": "Yes" }, { "label": "No" }],
+                                    }]
+                                }),
+                            )
+                            .with_usage(Usage::new(10, 5))
+                            .finish(FinishReason::ToolCalls);
+                    }
+                    mock_other_answered
+                        .lock()
+                        .unwrap()
+                        .push(tool_results.last().copied().unwrap_or_default().to_owned());
+                    return TurnPlan::new()
+                        .with_response_id("other-answered")
+                        .push_text("got-answer")
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::Stop);
+                }
+
                 if text.contains(&format!("coord-{mock_nonce}")) {
                     if let Some(sys) = request.messages.iter().find(|m| {
                         matches!(m.role, NormalizedRole::System | NormalizedRole::Developer)
@@ -527,8 +573,8 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                     "c_search",
                                     "tool_search",
                                     json!({
-                                        "query": "SessionManage NoteSearch SessionSend RequestMemoryExtraction",
-                                        "limit": 10,
+                                        "query": "SessionManage NoteSearch SessionSend SessionRead SessionRespond ScheduledTask RequestMemoryExtraction",
+                                        "limit": 12,
                                     }),
                                 )
                                 .with_usage(Usage::new(10, 5))
@@ -612,6 +658,74 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .push(tool_results[5].to_owned());
                             return TurnPlan::new()
                                 .with_response_id("bot-step-6")
+                                .push_tool_call(
+                                    "c_sched_list",
+                                    "ScheduledTask",
+                                    json!({ "request": { "mode": "list", "after": null } }),
+                                )
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        7 => {
+                            mock_tool_outputs
+                                .lock()
+                                .unwrap()
+                                .push(tool_results[6].to_owned());
+                            let task_id = mock_user_task_id.lock().unwrap().clone();
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-7")
+                                .push_tool_call(
+                                    "c_sched_pause",
+                                    "ScheduledTask",
+                                    json!({ "request": { "mode": "pause", "taskId": task_id, "revision": 1 } }),
+                                )
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        8 => {
+                            mock_tool_outputs
+                                .lock()
+                                .unwrap()
+                                .push(tool_results[7].to_owned());
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-8")
+                                .push_tool_call(
+                                    "c_read_other",
+                                    "SessionRead",
+                                    json!({ "sessionId": target, "view": "status_only" }),
+                                )
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        9 => {
+                            let read_out = tool_results[8].to_owned();
+                            mock_tool_outputs.lock().unwrap().push(read_out.clone());
+                            let parsed: Value = serde_json::from_str(&read_out).unwrap_or_default();
+                            let req_id = parsed["pendingInteractions"][0]["requestId"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-9")
+                                .push_tool_call(
+                                    "c_respond",
+                                    "SessionRespond",
+                                    json!({
+                                        "sessionId": target,
+                                        "requestId": req_id,
+                                        "answer": { "kind": "question", "answers": ["Yes"] },
+                                    }),
+                                )
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        10 => {
+                            mock_tool_outputs
+                                .lock()
+                                .unwrap()
+                                .push(tool_results[9].to_owned());
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-10")
                                 .push_tool_call("c_sleep", "sleep", json!({}))
                                 .with_usage(Usage::new(10, 5))
                                 .finish(FinishReason::ToolCalls);
@@ -716,6 +830,72 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
     let other = created_other["session"]["id"].as_str().unwrap().to_owned();
     *other_id.lock().unwrap() = other.clone();
 
+    let other_session = &created_other["session"];
+    let sched_created = call(
+        &client,
+        "agent",
+        "schedule",
+        json!({
+            "kind": "create",
+            "input": {
+                "timezone": "UTC",
+                "misfire": "skip",
+                "task": {
+                    "title": format!("User task {nonce}"),
+                    "intentBody": "Check status",
+                    "schedule": { "kind": "once", "runAt": 4_102_444_800_000i64 },
+                    "effect": {
+                        "kind": "session",
+                        "target": {
+                            "sessionId": other,
+                            "workspace": other_session["workspace"],
+                            "permissions": other_session["permissions"],
+                            "binding": other_session["binding"],
+                            "boundaryRevision": other_session["boundaryRevision"],
+                        },
+                        "model": { "connectionId": connection, "modelId": "gpt-4.1-mini" },
+                    },
+                },
+            },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sched_created["kind"], "committed", "{sched_created}");
+    let created_task_id = sched_created["taskId"].as_str().unwrap().to_owned();
+    *user_task_id.lock().unwrap() = created_task_id.clone();
+
+    let ask_sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": other,
+            "message": format!("ask-bot-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(ask_sent["kind"], "queued", "{ask_sent}");
+    for _ in 0..200 {
+        let pending = call(
+            &client,
+            "agent",
+            "pendingInteractions",
+            json!({ "sessionId": other }),
+            Attachments::new(),
+        )
+        .await;
+        if pending["entries"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     let sent = call(
         &client,
         "agent",
@@ -796,8 +976,115 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         "RequestMemoryExtraction must record a real automatic memory mark for a Bot user run, got: {}",
         outputs[3]
     );
+    assert!(
+        outputs[5].contains(&created_task_id),
+        "Bot ScheduledTask list must include user-created tasks across conversations, got: {}",
+        outputs[5]
+    );
+    let task_after = call(
+        &client,
+        "agent",
+        "schedules",
+        json!({ "kind": "get", "taskId": created_task_id }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        task_after["detail"]["task"]["status"], "paused",
+        "Bot must be able to pause a user-created ScheduledTask, got: {task_after}"
+    );
+    wait_completed(&client, &other, &ask_sent["messageId"]).await;
+    assert!(
+        other_answered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ans| ans.contains("Yes")),
+        "Bot SessionRespond must deliver the answer to a non-child session, got: {:?}",
+        *other_answered.lock().unwrap()
+    );
 
     server.assert_no_panics();
     host.cleanup().await.unwrap();
     server.shutdown().await;
+}
+
+#[test]
+fn migration_v86_rewrites_retired_not_your_worker_records_in_place() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE agent_cross_root_outbox (
+            owner TEXT NOT NULL,
+            op_id TEXT NOT NULL,
+            receipt_json TEXT CHECK(json_valid(receipt_json))
+         );
+         CREATE TABLE agent_cross_root_inbox (
+            source_root TEXT NOT NULL,
+            op_id TEXT NOT NULL,
+            receipt_json TEXT NOT NULL CHECK(json_valid(receipt_json))
+         );
+         CREATE TABLE agent_room_messages (
+            owner TEXT NOT NULL,
+            session TEXT NOT NULL,
+            message TEXT NOT NULL,
+            body_json TEXT NOT NULL CHECK(json_valid(body_json))
+         );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO agent_cross_root_outbox(owner, op_id, receipt_json) VALUES('o','1',?1)",
+        [r#"{"kind":"not_your_worker","sessionId":"s1"}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO agent_cross_root_inbox(source_root, op_id, receipt_json) VALUES('r','1',?1)",
+        [r#"{"kind":"not_your_worker","sessionId":"s1"}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO agent_room_messages(owner, session, message, body_json) VALUES('o','room','m1',?1)",
+        [r#"{"text":"literal agent_not_your_worker prose","deliveries":[{"kind":"rejected","sessionId":"s1","reason":"agent_not_your_worker"}]}"#],
+    )
+    .unwrap();
+
+    let v86 = maka_agent_state::MIGRATIONS
+        .iter()
+        .find(|m| m.version == 86)
+        .expect("v86 migration registered");
+    conn.execute_batch(v86.sql).unwrap();
+    if let Some(data) = v86.data {
+        data(&conn).unwrap();
+    }
+
+    let outbox: String = conn
+        .query_row(
+            "SELECT receipt_json FROM agent_cross_root_outbox",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&outbox).unwrap(),
+        json!({ "error": "agent_session_unavailable" })
+    );
+    let inbox: String = conn
+        .query_row("SELECT receipt_json FROM agent_cross_root_inbox", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&inbox).unwrap(),
+        json!({ "kind": "rejected", "sessionId": "s1", "reason": "turn_stopped", "skills": null })
+    );
+    let room_body: String = conn
+        .query_row("SELECT body_json FROM agent_room_messages", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&room_body).unwrap();
+    assert_eq!(parsed["text"], "literal agent_not_your_worker prose");
+    assert_eq!(
+        parsed["deliveries"][0]["reason"],
+        "agent_session_unavailable"
+    );
 }

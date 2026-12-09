@@ -329,7 +329,7 @@ async fn pending_checkpoint_survives_shutdown_and_database_faults_before_claim()
     let stop = CancellationToken::new();
     let plan = writer.query(ready(stop.clone())).await.unwrap().unwrap();
     assert!(plan.first_source.unwrap() < cut.through_sequence);
-    let fit = || plan.fit(cut.through_sequence, 4096, true);
+    let fit = || plan.fit(cut.through_sequence, 4096);
 
     db.execute_batch("ALTER TABLE agent_recall_heads RENAME TO unavailable_heads")
         .unwrap();
@@ -372,7 +372,7 @@ async fn pending_checkpoint_survives_shutdown_and_database_faults_before_claim()
         .unwrap();
     assert_eq!(
         fresh
-            .fit(cut.through_sequence, 4096, true)
+            .fit(cut.through_sequence, 4096)
             .resolve(&writer)
             .await
             .unwrap(),

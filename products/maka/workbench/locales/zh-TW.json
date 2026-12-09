@@ -2513,7 +2513,6 @@
   "Reading…": "正在讀取…",
   "Reason hop limit": "已達自動互 @ 輪次上限，需人工介入",
   "Reason model unavailable": "目標會話未設定可用模型",
-  "Reason not your worker": "無權喚醒目標會話",
   "Reason reply tool unavailable": "目標會話未啟用 SessionSend，無法回房發言",
   "Reason room has no backend": "不能 @ 另一個房間",
   "Reason self mention": "不能 @ 自己",

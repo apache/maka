@@ -2513,7 +2513,6 @@
   "Reading…": "읽는 중…",
   "Reason hop limit": "자동 멘션 반복 한도에 도달했습니다 — 사용자 입력이 필요합니다",
   "Reason model unavailable": "대상 세션에 모델이 구성되어 있지 않습니다",
-  "Reason not your worker": "대상 세션에 대한 권한이 거부되었습니다",
   "Reason reply tool unavailable": "대상 세션이 답장할 수 없습니다 (SessionSend 비활성화됨)",
   "Reason room has no backend": "다른 룸은 멘션할 수 없습니다",
   "Reason self mention": "자기 자신은 멘션할 수 없습니다",

@@ -2513,7 +2513,6 @@
   "Reading…": "Чтение…",
   "Reason hop limit": "Достигнут лимит цикла автоупоминаний — требуется вмешательство человека",
   "Reason model unavailable": "В целевой сессии не настроена модель",
-  "Reason not your worker": "Нет доступа к целевой сессии",
   "Reason reply tool unavailable": "Целевая сессия не может отвечать в комнату (SessionSend отключён)",
   "Reason room has no backend": "Нельзя упомянуть другую комнату",
   "Reason self mention": "Нельзя упомянуть саму себя",

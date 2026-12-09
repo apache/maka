@@ -2513,7 +2513,6 @@
   "Reading…": "Reading…",
   "Reason hop limit": "Auto-mention loop limit reached — human input needed",
   "Reason model unavailable": "No model configured on target session",
-  "Reason not your worker": "Permission denied for target session",
   "Reason reply tool unavailable": "Target session cannot post back (SessionSend disabled)",
   "Reason room has no backend": "Cannot mention another Room",
   "Reason self mention": "Cannot mention itself",

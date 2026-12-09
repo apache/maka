@@ -2513,7 +2513,6 @@
   "Reading…": "Wird gelesen…",
   "Reason hop limit": "Limit für automatische Erwähnungsschleifen erreicht — menschliche Eingabe erforderlich",
   "Reason model unavailable": "Kein Modell für die Zielsitzung konfiguriert",
-  "Reason not your worker": "Berechtigung für die Zielsitzung verweigert",
   "Reason reply tool unavailable": "Zielsitzung kann nicht antworten (SessionSend deaktiviert)",
   "Reason room has no backend": "Ein anderer Raum kann nicht erwähnt werden",
   "Reason self mention": "Kann sich nicht selbst erwähnen",

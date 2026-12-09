@@ -290,14 +290,7 @@ impl Owner {
         {
             return Err(workspace_changed());
         }
-        let ordinary_steering = !self
-            .has_bot_history(session)
-            .await
-            .map_err(infrastructure_failure)?;
-        Ok((
-            route,
-            Some(plan.fit(through, source_bytes, ordinary_steering)),
-        ))
+        Ok((route, Some(plan.fit(through, source_bytes))))
     }
 
     async fn extract_automatic_memory(

@@ -37,9 +37,6 @@ use std::sync::{OnceLock, RwLock, Weak};
 pub(super) const SEND_USER: &str = "SendUser";
 /// Ends the Turn and waits for events; it has no duration.
 pub(super) const SLEEP: &str = "sleep";
-/// Fast, non-blocking coordination and personal-assistant tools admitted for the Bot
-/// within its configured Session ceiling. Heavy execution tools stay out so Bot turns
-/// stay responsive and delegate hands-on work to worker conversations.
 pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "ScheduledTask",
     "DiscoveryMemory",
