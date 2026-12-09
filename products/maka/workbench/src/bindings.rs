@@ -109,9 +109,10 @@ async fn resolve_local_file_target(
     .await
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostFilesystem {
     Native,
+    Wsl { distro: String },
     Remote,
 }
 
@@ -135,6 +136,7 @@ struct Owner {
     staged_images: StdMutex<HashMap<Uuid, Arc<maka_ui_support::file::FileSnapshot>>>,
     guide: StdMutex<Option<PermissionGuide>>,
     desktop_owner: Option<std::sync::Weak<Owner>>,
+    initial_wsl_distro: StdMutex<Option<String>>,
     permission_windows:
         StdMutex<Option<tokio::sync::mpsc::UnboundedSender<SystemPermissionWindow>>>,
 }
@@ -303,9 +305,26 @@ impl Bindings {
                 restart: Default::default(),
                 guide: Default::default(),
                 desktop_owner: None,
+                initial_wsl_distro: StdMutex::new(None),
                 permission_windows: Default::default(),
             }),
         }
+    }
+
+    pub fn attach_wsl_provider(
+        &self,
+        provider: Arc<dyn maka_app_client::WslProvider>,
+        initial_distro: Option<String>,
+    ) {
+        self.owner.fleet.set_wsl_provider(provider);
+        *self.owner.initial_wsl_distro.lock().unwrap() = initial_distro;
+    }
+
+    pub fn spawn_wsl_discovery(&self) {
+        let owner = Arc::clone(&self.owner);
+        self.owner.runtime.spawn(async move {
+            let _ = owner.fleet.refresh_wsl_environments().await;
+        });
     }
 
     /// Package assets and immutable tool images read through this original Host.
@@ -693,6 +712,52 @@ impl ApplicationHost {
         .await
     }
 
+    /// Snapshot of locally discovered WSL distributions on this machine.
+    pub fn list_wsl_environments(&self) -> Vec<roots::WslEnvironmentInfo> {
+        self.owner
+            .fleet
+            .wsl_environments()
+            .into_iter()
+            .map(roots::WslEnvironmentInfo::from_fleet)
+            .collect()
+    }
+
+    /// Refreshes the locally installed WSL distributions without starting stopped VMs.
+    pub async fn refresh_wsl_environments(
+        this: Instance<Self>,
+    ) -> Result<Vec<roots::WslEnvironmentInfo>, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            Ok(owner
+                .fleet
+                .refresh_wsl_environments()
+                .await?
+                .into_iter()
+                .map(roots::WslEnvironmentInfo::from_fleet)
+                .collect())
+        })
+        .await
+    }
+
+    /// Lazily provisions, bootstraps, and connects a WSL distribution's Host.
+    pub async fn activate_wsl(
+        this: Instance<Self>,
+        distro: String,
+        override_root: Option<String>,
+    ) -> Result<RootInfo, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            let info = owner.fleet.activate_wsl(&distro, override_root).await?;
+            Ok(RootInfo::for_shell(
+                info,
+                owner.filesystem == HostFilesystem::Native,
+            ))
+        })
+        .await
+    }
+
     /// Bind all application services to one admitted Root.
     pub async fn scope_root(
         this: Instance<Self>,
@@ -712,11 +777,12 @@ impl ApplicationHost {
             {
                 return Ok(scoped);
             }
-            let mut bindings = Bindings::with_host_filesystem(
-                client,
-                owner.runtime.clone(),
-                HostFilesystem::Remote,
-            );
+            let filesystem = match owner.fleet.wsl_distro_for_root(&id) {
+                Some(distro) => HostFilesystem::Wsl { distro },
+                None => HostFilesystem::Remote,
+            };
+            let mut bindings =
+                Bindings::with_host_filesystem(client, owner.runtime.clone(), filesystem);
             let scoped = Arc::get_mut(&mut bindings.owner).expect("new bindings owner");
             scoped.local_root_id.clone_from(&owner.local_root_id);
             scoped.desktop_owner = Some(Arc::downgrade(&owner));
@@ -1486,6 +1552,12 @@ impl ApplicationHost {
     #[getter]
     pub fn initial_session(&self) -> Option<String> {
         self.initial_session.clone()
+    }
+
+    /// The optional WSL distribution initially requested by the launcher.
+    #[getter]
+    pub fn initial_wsl_distro(&self) -> Option<String> {
+        self.owner.initial_wsl_distro.lock().unwrap().clone()
     }
 
     /// Capture a session without rebinding another view's editor or sends.

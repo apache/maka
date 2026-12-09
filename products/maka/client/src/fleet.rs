@@ -55,6 +55,7 @@ const RECONNECT_GRACE: Duration = Duration::from_secs(4);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootKind {
     Local,
+    Wsl,
     Remote,
 }
 
@@ -74,6 +75,7 @@ pub struct RootInfo {
     pub root_id: RootId,
     pub name: String,
     pub kind: RootKind,
+    pub wsl_distro: Option<String>,
     pub state: RootConnectionState,
     pub rtt_ms: Option<u32>,
     pub last_error: Option<String>,
@@ -159,6 +161,7 @@ struct ExternalAttachment {
 /// The shell's original IPC scope and its independently admitted remote Roots.
 pub struct FleetClient {
     local: Client,
+    wsl: crate::wsl::WslManager,
     remotes: Arc<StdMutex<BTreeMap<RootId, Registration>>>,
     mutations: OnceCell<RemoteMutations>,
     server: OnceCell<StdMutex<Option<ExternalAttachment>>>,
@@ -320,6 +323,7 @@ impl Registration {
             root_id: root_id.clone(),
             name: self.name.clone(),
             kind: RootKind::Remote,
+            wsl_distro: None,
             state,
             rtt_ms,
             last_error: self.last_error.clone(),
@@ -495,8 +499,11 @@ impl Drop for RemoteRoot {
 impl FleetClient {
     pub fn new(local: Client) -> Self {
         let (reconnect_tx, reconnect_rx) = mpsc::channel(1);
+        let shutdown = CancellationToken::new();
+        let wsl = crate::wsl::WslManager::new(reconnect_tx.clone(), shutdown.clone());
         Self {
             local,
+            wsl,
             remotes: Default::default(),
             mutations: OnceCell::new(),
             server: OnceCell::new(),
@@ -506,9 +513,33 @@ impl FleetClient {
             revoked: StdMutex::new(HashSet::new()),
             reconnect_tx,
             reconnect_rx: StdMutex::new(Some(reconnect_rx)),
-            shutdown: CancellationToken::new(),
+            shutdown,
             anchors: TaskTracker::new(),
         }
+    }
+
+    pub fn set_wsl_provider(&self, provider: Arc<dyn crate::wsl::WslProvider>) {
+        self.wsl.set_provider(provider);
+    }
+
+    pub async fn refresh_wsl_environments(&self) -> Result<Vec<crate::wsl::WslEnvironment>> {
+        self.wsl.refresh().await
+    }
+
+    pub fn wsl_environments(&self) -> Vec<crate::wsl::WslEnvironment> {
+        self.wsl.environments()
+    }
+
+    pub async fn activate_wsl(
+        &self,
+        distro: &str,
+        override_root: Option<String>,
+    ) -> Result<RootInfo> {
+        self.wsl.activate(distro, override_root).await
+    }
+
+    pub fn wsl_distro_for_root(&self, root_id: &RootId) -> Option<String> {
+        self.wsl.distro_for_root(root_id)
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {
@@ -520,6 +551,9 @@ impl FleetClient {
     }
 
     pub fn has_reconnecting_roots(&self) -> bool {
+        if self.wsl.has_reconnecting() {
+            return true;
+        }
         let now = Instant::now();
         self.remotes.lock().unwrap().values().any(|root| {
             root.connection.is_none()
@@ -569,6 +603,7 @@ impl FleetClient {
             root_id: self.local.source().state_domain.parse().map_err(error)?,
             name: default_host_name(),
             kind: RootKind::Local,
+            wsl_distro: None,
             state: RootConnectionState::Local,
             rtt_ms: None,
             last_error: None,
@@ -583,6 +618,7 @@ impl FleetClient {
     pub async fn roots(&self) -> Result<Vec<RootInfo>> {
         let now = Instant::now();
         let mut roots = vec![self.local_info().await?];
+        roots.extend(self.wsl.roots());
         roots.extend(
             self.remotes
                 .lock()
@@ -1240,7 +1276,12 @@ impl FleetClient {
     pub fn root(&self, root_id: &RootId) -> Result<RootScope<'_>> {
         if root_id.as_str() == self.local.source().state_domain {
             return Ok(RootScope {
-                target: Target::Local(&self.local),
+                target: Target::Local(self.local.clone()),
+            });
+        }
+        if let Some(wsl_client) = self.wsl.client_for_root(root_id) {
+            return Ok(RootScope {
+                target: Target::Local(wsl_client),
             });
         }
         let remotes = self.remotes.lock().unwrap();
@@ -1270,6 +1311,7 @@ impl FleetClient {
             remotes.clear();
             self.anchors.close();
         }
+        self.wsl.close_all().await;
         self.anchors.wait().await;
     }
 
@@ -1302,7 +1344,7 @@ pub struct RootScope<'a> {
 }
 
 enum Target<'a> {
-    Local(&'a Client),
+    Local(Client),
     Remote(&'a FleetClient, Arc<RemoteRoot>),
 }
 
@@ -1310,7 +1352,7 @@ impl RootScope<'_> {
     /// Full application capabilities on the transport pinned by this Root.
     pub async fn application(&self) -> Result<Client> {
         let (fleet, root) = match &self.target {
-            Target::Local(client) => return Ok((*client).clone()),
+            Target::Local(client) => return Ok(client.clone()),
             Target::Remote(fleet, root) => (*fleet, root),
         };
         let application = root.application.get_or_try_init(|| async {
