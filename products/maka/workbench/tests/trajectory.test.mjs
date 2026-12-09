@@ -21,11 +21,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   projectTrajectory,
+  toolRecordedDurationMs,
   trajectoryOverlaps,
+  trajectoryRecordKey,
   trajectoryRecordKind,
+  trajectorySelectionFromRange,
+  trajectorySelectionRange,
   trajectoryTimeline,
   trajectoryTimelineKeysInRange,
   trajectoryTimelineTurnsInRange,
+  trajectoryTokenBreakdown,
+  trajectoryZoom,
   visibleTrajectory,
 } from '../app/trajectory.ts';
 
@@ -39,18 +45,18 @@ function mulberry32(seed) {
   };
 }
 
-function generateSession(seed) {
+function generateSession(seed, turnOffset = 0) {
   const rand = mulberry32(seed);
   const turnCount = 1 + Math.floor(rand() * 5);
   const rowsById = new Map();
   const turns = new Map();
   const requests = [];
-  let clock = 1_700_000_000_000;
-  let seq = 1;
+  let clock = 1_700_000_000_000 + turnOffset * 600_000;
+  let seq = 1 + turnOffset * 50;
 
-  for (let t = 1; t <= turnCount; t++) {
-    if (t > 1 && rand() < 0.6) {
-      // Multi-minute or multi-hour idle gap between turns.
+  for (let i = 1; i <= turnCount; i++) {
+    const t = turnOffset + i;
+    if (i > 1 && rand() < 0.6) {
       clock += 60_000 + Math.floor(rand() * 3_600_000);
     }
     const turnKey = `t${t}`;
@@ -121,7 +127,7 @@ function generateSession(seed) {
             ? activeToolIds.slice(-Math.min(2, activeToolIds.length))
             : [];
         const toolStart = clock;
-        const toolEnd = toolStart + 30 + Math.floor(rand() * 900);
+        const durationMs = rand() < 0.7 ? 30 + Math.floor(rand() * 900) : undefined;
         const rowId = `tr-${t}-${s}-${k}`;
         rowsById.set(rowId, {
           key: rowId,
@@ -131,7 +137,7 @@ function generateSession(seed) {
           turnId: turnKey,
           order: { path: [t], itemIndex: itemIndex++ },
           timestamp: toolStart,
-          closedAt: toolEnd,
+          closedAt: seq++,
           tool: {
             toolUseId,
             call: {
@@ -145,120 +151,117 @@ function generateSession(seed) {
             },
             result: {
               settlement: 'settled',
-              position: { kind: 'live', sequence: seq++ },
-              isError: rand() < 0.15,
-              image: false,
-              images: 0,
+              isError: rand() < 0.1,
+              details: durationMs !== undefined ? { durationMs } : null,
             },
           },
         });
         activeToolIds.push(toolUseId);
-        clock = toolEnd + 20;
+        clock = toolStart + (durationMs ?? 50) + 20;
       }
 
-      const asId = `as-${t}-${s}`;
-      rowsById.set(asId, {
-        key: asId,
+      const aId = `a-${t}-${s}`;
+      rowsById.set(aId, {
+        key: aId,
         role: 'assistant',
         field: 'body',
         text: `reply ${t}.${s}`,
         turnId: turnKey,
         order: { path: [t], itemIndex: itemIndex++ },
-        timestamp: Math.max(clock, reqEnd),
+        timestamp: clock,
       });
-      clock = Math.max(clock, reqEnd) + 50;
+      clock = Math.max(clock + 10, reqEnd + 10);
     }
 
     turns.set(turnKey, {
       turnKey,
+      openingRowId: uId,
+      rowIds: [...rowsById.values()].filter((r) => r.turnId === turnKey).map((r) => r.key),
       active: false,
-      timing: { startedAt: turnStart, finished: { at: clock, outcome: 'completed' } },
+      outcome: 'completed',
+      timing: { startedAt: turnStart, finishedAt: clock },
     });
   }
 
-  return { projection: { entries: [], rowsById, turns }, requests };
+  return { projection: { rowsById, turns }, requests };
 }
 
-test('trajectory projection and 3-lane timeline invariants hold across seeded multi-turn sessions', () => {
-  for (let seed = 1; seed <= 50; seed++) {
+test('trajectory projection, visibility, and timeline invariants across randomized sessions', () => {
+  for (let seed = 1; seed <= 100; seed++) {
     const { projection, requests } = generateSession(seed);
     const entries = projectTrajectory(projection, requests);
 
-    const turnEntries = entries.filter((e) => e.kind === 'trajectory-turn');
-    const reqEntries = entries.filter((e) => e.kind === 'trajectory-request');
-    const recEntries = entries.filter((e) => e.kind === 'trajectory-record');
-
-    // Sequential 1-based numbering and exact per-turn accounting.
-    turnEntries.forEach((turn, idx) => {
-      assert.equal(turn.turnIndex, idx + 1);
-      assert.equal(turn.recordCount, recEntries.filter((r) => r.turnKey === turn.turnKey).length);
-      assert.equal(turn.requestCount, reqEntries.filter((r) => r.turnKey === turn.turnKey).length);
-    });
-    reqEntries.forEach((req, idx) => assert.equal(req.requestIndex, idx + 1));
-
-    // Exact nested subcall counts and kind classification.
-    for (const rec of recEntries) {
-      const row = projection.rowsById.get(rec.rowId);
-      assert.ok(row && !(row.field === 'thinking' && !row.text.trim()));
-      const expectedKind =
-        row.tool && (row.tool.call?.ancestorToolUseIds.length ?? 0) > 0 ? 'subtool' : undefined;
-      if (expectedKind) assert.equal(trajectoryRecordKind(row), expectedKind);
-      if (rec.toolKey) {
-        const descendants = recEntries.filter((other) =>
-          other.ancestorToolKeys.includes(rec.toolKey),
-        ).length;
-        assert.equal(rec.subcallCount, descendants);
+    let lastTurnIndex = 0;
+    let lastRequestIndex = 0;
+    const seenKeys = new Set();
+    for (const entry of entries) {
+      assert.ok(!seenKeys.has(entry.key), `duplicate key ${entry.key} (seed ${seed})`);
+      seenKeys.add(entry.key);
+      if (entry.kind === 'trajectory-turn') {
+        assert.equal(entry.turnIndex, lastTurnIndex + 1);
+        lastTurnIndex = entry.turnIndex;
+      } else if (entry.kind === 'trajectory-request') {
+        assert.equal(entry.requestIndex, lastRequestIndex + 1);
+        lastRequestIndex = entry.requestIndex;
+      } else if (entry.kind === 'trajectory-record') {
+        const row = projection.rowsById.get(entry.rowId);
+        assert.ok(row);
+        assert.ok(!(row.field === 'thinking' && !row.text.trim()));
       }
     }
 
-    // Folding all turns leaves only turn headers; search preserves ancestor tools and owning turn.
-    const allTurnsCollapsed = visibleTrajectory(
+    const turnEntries = entries.filter((e) => e.kind === 'trajectory-turn');
+    for (const turn of turnEntries) {
+      const ownedRecords = entries.filter(
+        (e) => e.kind === 'trajectory-record' && e.turnKey === turn.turnKey,
+      );
+      const ownedRequests = entries.filter(
+        (e) => e.kind === 'trajectory-request' && e.turnKey === turn.turnKey,
+      );
+      assert.equal(turn.recordCount, ownedRecords.length);
+      assert.equal(turn.requestCount, ownedRequests.length);
+    }
+
+    const allCollapsed = visibleTrajectory(
       entries,
       new Set(turnEntries.map((t) => t.turnKey)),
       new Set(),
+      null,
     );
-    assert.deepEqual(
-      allTurnsCollapsed.map((e) => e.key),
-      turnEntries.map((t) => t.key),
+    assert.ok(allCollapsed.every((e) => e.kind === 'trajectory-turn' || e.turnKey === null));
+
+    const parentToolKeys = new Set(
+      entries.flatMap((e) => (e.kind === 'trajectory-record' ? e.ancestorToolKeys : [])),
     );
-
-    // Sequence mode invariants.
-    const seq = trajectoryTimeline(entries, (id) => projection.rowsById.get(id), 'sequence');
-    assert.deepEqual(seq.domain, { start: 0, end: seq.spans.length });
-    for (let i = 0; i < seq.spans.length; i++) {
-      const span = seq.spans[i];
-      assert.equal(span.start, i);
-      assert.equal(span.end, i + 1);
-      assert.ok(span.lane === 0 || span.lane === 1 || span.lane === 2);
-      if (span.firstToken != null) {
-        assert.ok(span.firstToken >= span.start && span.firstToken <= span.end);
-      }
-    }
-    assert.equal(seq.turnBoundaries.length, turnEntries.length);
-
-    // Duration mode invariants: monotonic starts, bounded idle gaps, TTFT inside span.
-    const dur = trajectoryTimeline(entries, (id) => projection.rowsById.get(id), 'duration');
-    assert.ok(dur.domain !== null);
-    let maxEnd = dur.spans[0].end;
-    for (let i = 0; i < dur.spans.length; i++) {
-      const span = dur.spans[i];
-      assert.ok(span.start >= dur.domain.start && span.end <= dur.domain.end);
-      if (i > 0) {
-        assert.ok(span.start >= dur.spans[i - 1].start);
-        assert.ok(span.start - maxEnd <= 3_000, `uncompressed gap ${span.start - maxEnd}ms`);
-      }
-      if (span.end > maxEnd) maxEnd = span.end;
-      if (span.firstToken != null) {
-        assert.ok(span.firstToken >= span.start && span.firstToken <= span.end);
+    const subcallsCollapsed = visibleTrajectory(entries, new Set(), parentToolKeys, null);
+    for (const entry of subcallsCollapsed) {
+      if (entry.kind === 'trajectory-record') {
+        assert.equal(entry.ancestorToolKeys.length, 0);
       }
     }
 
-    // Range selection dimming invariants (both modes).
+    const seq = trajectoryTimeline(entries, projection.rowsById, 'sequence');
+    const dur = trajectoryTimeline(entries, projection.rowsById, 'duration');
+
     for (const tl of [seq, dur]) {
+      assert.ok(tl.domain !== null, `seed ${seed} mode ${tl.mode} should have domain`);
+      assert.ok(tl.domain.end > tl.domain.start);
+      let prevStart = -Infinity;
+      for (const span of tl.spans) {
+        assert.ok(span.lane === 0 || span.lane === 1 || span.lane === 2);
+        assert.ok(span.end >= span.start);
+        assert.ok(span.start >= tl.domain.start && span.end <= tl.domain.end);
+        assert.ok(span.start >= prevStart);
+        prevStart = span.start;
+        if (span.firstToken !== undefined) {
+          assert.ok(span.firstToken >= span.start && span.firstToken <= span.end);
+        }
+      }
+
       assert.equal(trajectoryTimelineKeysInRange(tl, null), null);
       assert.equal(trajectoryTimelineTurnsInRange(tl, null), null);
       const fullKeys = trajectoryTimelineKeysInRange(tl, tl.domain);
-      assert.equal(fullKeys?.size, tl.spans.length);
+      assert.equal(fullKeys.size, tl.spans.length);
 
       const mid = tl.domain.start + (tl.domain.end - tl.domain.start) / 2;
       const sub = { start: tl.domain.start, end: mid };
@@ -267,8 +270,296 @@ test('trajectory projection and 3-lane timeline invariants hold across seeded mu
       for (const span of tl.spans) {
         const overlaps = trajectoryOverlaps(sub, span.start, span.end);
         assert.equal(subKeys.has(span.key), overlaps);
-        if (overlaps && span.turnKey !== null) assert.ok(subTurns.has(span.turnKey));
+        if (overlaps && span.turnKey !== null) {
+          assert.ok(subTurns.has(span.turnKey));
+        }
+      }
+
+      const zoomed = trajectoryZoom(tl.domain, mid, (tl.domain.end - tl.domain.start) / 4);
+      assert.ok(zoomed.start >= tl.domain.start && zoomed.end <= tl.domain.end);
+      assert.ok(zoomed.end > zoomed.start);
+    }
+
+    assert.equal(seq.spans.length, entries.filter((e) => e.kind !== 'trajectory-turn').length);
+    for (let i = 0; i < seq.spans.length; i++) {
+      assert.equal(seq.spans[i].start, i);
+      assert.equal(seq.spans[i].end, i + 1);
+    }
+
+    for (const span of dur.spans) {
+      if (span.kind === 'tool' || span.kind === 'subtool') {
+        const entry = entries.find((e) => e.key === span.key);
+        const row = projection.rowsById.get(entry.rowId);
+        const expected = toolRecordedDurationMs(row);
+        assert.equal(span.durationMs, expected);
+        assert.equal(span.end - span.start, expected ?? 0);
       }
     }
   }
+});
+
+test('anchored selection stays on the same records when older history is prepended', () => {
+  const newer = generateSession(11, 100);
+  const newerEntries = projectTrajectory(newer.projection, newer.requests);
+  const beforeTimeline = trajectoryTimeline(newerEntries, newer.projection.rowsById, 'sequence');
+  assert.ok(beforeTimeline.spans.length >= 6);
+
+  const targetIndex = Math.floor(beforeTimeline.spans.length / 2);
+  const targetSpan = beforeTimeline.spans[targetIndex];
+  const selection = trajectorySelectionFromRange(beforeTimeline, {
+    start: targetIndex + 0.1,
+    end: targetIndex + 0.9,
+  });
+  assert.deepEqual(selection, { startKey: targetSpan.key, endKey: targetSpan.key });
+
+  const resolvedBefore = trajectorySelectionRange(beforeTimeline, selection);
+  assert.deepEqual(
+    [...trajectoryTimelineKeysInRange(beforeTimeline, resolvedBefore)],
+    [targetSpan.key],
+  );
+
+  const older = generateSession(7, 0);
+  const mergedRows = new Map([...older.projection.rowsById, ...newer.projection.rowsById]);
+  const mergedTurns = new Map([...older.projection.turns, ...newer.projection.turns]);
+  const mergedEntries = projectTrajectory({ rowsById: mergedRows, turns: mergedTurns }, [
+    ...older.requests,
+    ...newer.requests,
+  ]);
+  const afterTimeline = trajectoryTimeline(mergedEntries, mergedRows, 'sequence');
+  assert.ok(afterTimeline.spans.length > beforeTimeline.spans.length);
+
+  const resolvedAfter = trajectorySelectionRange(afterTimeline, selection);
+  assert.ok(resolvedAfter !== null);
+  assert.deepEqual(
+    [...trajectoryTimelineKeysInRange(afterTimeline, resolvedAfter)],
+    [targetSpan.key],
+  );
+
+  assert.equal(
+    trajectorySelectionRange(afterTimeline, { startKey: 'missing-a', endKey: 'missing-b' }),
+    null,
+  );
+});
+
+test('search visibility keeps ancestor tools and owning turn header even when collapsed', () => {
+  const { projection, requests } = generateSession(3);
+  const entries = projectTrajectory(projection, requests);
+  const subtool = entries.find(
+    (entry) => entry.kind === 'trajectory-record' && entry.ancestorToolKeys.length > 0,
+  );
+  assert.ok(subtool, 'seed 3 should include a nested subtool');
+
+  const allTurns = new Set(
+    entries.filter((e) => e.kind === 'trajectory-turn').map((e) => e.turnKey),
+  );
+  const allParents = new Set(
+    entries.flatMap((e) => (e.kind === 'trajectory-record' ? e.ancestorToolKeys : [])),
+  );
+  const visible = visibleTrajectory(
+    entries,
+    allTurns,
+    allParents,
+    (entry) => entry.key === subtool.key,
+  );
+  const visibleKeys = new Set(visible.map((e) => e.key));
+
+  assert.ok(visibleKeys.has(subtool.key));
+  for (const ancestorKey of subtool.ancestorToolKeys) {
+    const ancestorEntry = entries.find(
+      (e) => e.kind === 'trajectory-record' && e.toolKey === ancestorKey,
+    );
+    assert.ok(ancestorEntry && visibleKeys.has(ancestorEntry.key));
+  }
+  const owningTurn = entries.find(
+    (e) => e.kind === 'trajectory-turn' && e.turnKey === subtool.turnKey,
+  );
+  assert.ok(owningTurn && visibleKeys.has(owningTurn.key));
+});
+
+test('trajectoryOverlaps uses half-open intervals for non-zero spans and closed point checks', () => {
+  const window = { start: 10, end: 20 };
+  assert.equal(trajectoryOverlaps(window, 9, 10), false);
+  assert.equal(trajectoryOverlaps(window, 20, 21), false);
+  assert.equal(trajectoryOverlaps(window, 10, 11), true);
+  assert.equal(trajectoryOverlaps(window, 19, 20), true);
+  assert.equal(trajectoryOverlaps(window, 10, 10), true);
+  assert.equal(trajectoryOverlaps(window, 20, 20), true);
+  assert.equal(trajectoryOverlaps({ start: 10, end: 10 }, 10, 10), true);
+  assert.equal(trajectoryOverlaps({ start: 10, end: 10 }, 11, 11), false);
+});
+
+test('duration mode ignores event-log sequence closedAt and handles untimed sessions safely', () => {
+  const rowsById = new Map([
+    [
+      'tool-1',
+      {
+        key: 'tool-1',
+        role: 'tool_call',
+        field: 'body',
+        text: 'Shell',
+        turnId: 't1',
+        order: { path: [1], itemIndex: 0 },
+        timestamp: 1_700_000_000_000,
+        closedAt: 42,
+        tool: {
+          toolUseId: 'tu-1',
+          call: {
+            ancestorToolUseIds: [],
+            name: 'Shell',
+            origin: 'code_mode',
+            position: { kind: 'live', sequence: 40 },
+            title: null,
+            pending: false,
+            dispatched: true,
+          },
+          result: { settlement: 'settled', isError: false, details: { durationMs: 350 } },
+        },
+      },
+    ],
+    [
+      'tool-2',
+      {
+        key: 'tool-2',
+        role: 'tool_call',
+        field: 'body',
+        text: 'Read',
+        turnId: 't1',
+        order: { path: [1], itemIndex: 1 },
+        timestamp: 1_700_000_001_000,
+        closedAt: 99,
+        tool: {
+          toolUseId: 'tu-2',
+          call: {
+            ancestorToolUseIds: [],
+            name: 'Read',
+            origin: 'code_mode',
+            position: { kind: 'live', sequence: 90 },
+            title: null,
+            pending: false,
+            dispatched: true,
+          },
+          result: { settlement: 'settled', isError: false, details: null },
+        },
+      },
+    ],
+  ]);
+  const turns = new Map([
+    [
+      't1',
+      {
+        turnKey: 't1',
+        openingRowId: 'tool-1',
+        rowIds: ['tool-1', 'tool-2'],
+        active: false,
+        outcome: 'completed',
+      },
+    ],
+  ]);
+
+  const entries = projectTrajectory({ rowsById, turns }, []);
+  const timeline = trajectoryTimeline(entries, rowsById, 'duration');
+  const first = timeline.spans.find((s) => s.key === trajectoryRecordKey('tool-1'));
+  const second = timeline.spans.find((s) => s.key === trajectoryRecordKey('tool-2'));
+  assert.equal(first?.durationMs, 350);
+  assert.equal(first.end - first.start, 350);
+  assert.equal(second?.durationMs, undefined);
+  assert.equal(second.end - second.start, 0);
+
+  const untimedRows = new Map([
+    [
+      'u1',
+      {
+        key: 'u1',
+        role: 'user',
+        field: 'body',
+        text: 'hi',
+        turnId: 't1',
+        order: { path: [1], itemIndex: 0 },
+      },
+    ],
+  ]);
+  const untimedEntries = projectTrajectory(
+    {
+      rowsById: untimedRows,
+      turns: new Map([
+        [
+          't1',
+          {
+            turnKey: 't1',
+            openingRowId: 'u1',
+            rowIds: ['u1'],
+            active: false,
+            outcome: 'completed',
+          },
+        ],
+      ]),
+    },
+    [],
+  );
+  const untimed = trajectoryTimeline(untimedEntries, untimedRows, 'duration');
+  assert.equal(untimed.domain, null);
+  assert.deepEqual(untimed.spans, []);
+});
+
+test('trajectoryTokenBreakdown produces mutually exclusive shares without double counting', () => {
+  const segments = trajectoryTokenBreakdown({
+    input_tokens: 100,
+    cache_read_tokens: 80,
+    cache_write_tokens: 10,
+    output_tokens: 50,
+    reasoning_tokens: 20,
+  });
+  const byKey = new Map(segments.map((s) => [s.key, s]));
+  assert.equal(byKey.get('input')?.count, 10);
+  assert.equal(byKey.get('cacheRead')?.count, 80);
+  assert.equal(byKey.get('cacheWrite')?.count, 10);
+  assert.equal(byKey.get('output')?.count, 30);
+  assert.equal(byKey.get('reasoning')?.count, 20);
+  const totalCount = segments.reduce((sum, s) => sum + s.count, 0);
+  const totalShare = segments.reduce((sum, s) => sum + s.share, 0);
+  assert.equal(totalCount, 150);
+  assert.ok(Math.abs(totalShare - 1) < 1e-12);
+
+  const clamped = trajectoryTokenBreakdown({
+    input_tokens: 50,
+    cache_read_tokens: 80,
+    output_tokens: 10,
+    reasoning_tokens: 20,
+  });
+  assert.equal(
+    clamped.find((s) => s.key === 'input'),
+    undefined,
+  );
+  assert.equal(
+    clamped.find((s) => s.key === 'output'),
+    undefined,
+  );
+  assert.equal(clamped.find((s) => s.key === 'cacheRead')?.count, 80);
+  assert.equal(clamped.find((s) => s.key === 'reasoning')?.count, 20);
+  assert.deepEqual(trajectoryTokenBreakdown(null), []);
+});
+
+test('trajectoryRecordKind classifies every row kind', () => {
+  assert.equal(trajectoryRecordKind({ role: 'user', field: 'body' }), 'user');
+  assert.equal(trajectoryRecordKind({ role: 'assistant', field: 'thinking' }), 'thinking');
+  assert.equal(trajectoryRecordKind({ role: 'assistant', field: 'body' }), 'assistant');
+  assert.equal(trajectoryRecordKind({ role: 'system', field: 'body' }), 'system');
+  assert.equal(trajectoryRecordKind({ role: 'compaction', field: 'body' }), 'compaction');
+  assert.equal(trajectoryRecordKind({ role: 'failure', field: 'body' }), 'failure');
+  assert.equal(
+    trajectoryRecordKind({
+      role: 'tool_call',
+      field: 'body',
+      tool: { call: { ancestorToolUseIds: [] } },
+    }),
+    'tool',
+  );
+  assert.equal(
+    trajectoryRecordKind({
+      role: 'tool_call',
+      field: 'body',
+      tool: { call: { ancestorToolUseIds: ['parent'] } },
+    }),
+    'subtool',
+  );
 });

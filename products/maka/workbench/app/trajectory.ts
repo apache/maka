@@ -17,7 +17,10 @@
  * under the License.
  */
 
-import type { AgentHistoryRequestsOutput_AgentHistoryRequest as AgentHistoryRequest } from '../../../../packages/plugin-sdk/src/generated/methods.js';
+import type {
+  AgentHistoryRequestsOutput_AgentHistoryRequest as AgentHistoryRequest,
+  AgentHistoryRequestsOutput_ModelUsage as ModelUsage,
+} from '../../../../packages/plugin-sdk/src/generated/methods.js';
 export type { AgentHistoryRequest };
 import { compareHistoryOrder, historyTurnKey } from './history.ts';
 import {
@@ -100,6 +103,11 @@ export function trajectoryRecordKind(
     default:
       return 'context';
   }
+}
+
+export function toolRecordedDurationMs(row: Pick<ProcessRow, 'tool'>): number | undefined {
+  const value = row.tool?.result?.details?.durationMs;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 /** The ordered rows precede Chat's grouping, folding, and retry coalescing. */
@@ -250,6 +258,7 @@ export function trajectoryRecordMatches(
 }
 
 export type TrajectoryRange = { start: number; end: number };
+export type TrajectorySelection = { startKey: string; endKey: string };
 export type TrajectoryTimelineMode = 'sequence' | 'duration';
 export type TrajectoryTimelineLane = 0 | 1 | 2;
 
@@ -283,6 +292,9 @@ export type TrajectoryTimeline = {
 };
 
 export function trajectoryOverlaps(range: TrajectoryRange, start: number, end = start): boolean {
+  if (end > start && range.end > range.start) {
+    return start < range.end && end > range.start;
+  }
   return start <= range.end && end >= range.start;
 }
 
@@ -314,14 +326,11 @@ function laneForKind(kind: TrajectoryRecordKind | 'request'): TrajectoryTimeline
   return 0;
 }
 
-type TimelineRowInfo = Pick<ProcessRow, 'role' | 'field' | 'tool'> & {
-  timestamp?: number;
-  closedAt?: number | null;
-};
+type TimelineRowInfo = Pick<ProcessRow, 'role' | 'field' | 'tool' | 'timestamp'>;
 
 export function trajectoryTimeline(
   entries: readonly TrajectoryEntry[],
-  rowOf?: (rowId: string) => TimelineRowInfo | undefined,
+  rowsById?: ReadonlyMap<string, TimelineRowInfo>,
   mode: TrajectoryTimelineMode = 'sequence',
 ): TrajectoryTimeline {
   const turnMeta = new Map<string, { key: string; turnIndex: number }>();
@@ -376,7 +385,7 @@ export function trajectoryTimeline(
           running: finished == null,
         });
       } else if (entry.kind === 'trajectory-record') {
-        const row = rowOf?.(entry.rowId);
+        const row = rowsById?.get(entry.rowId);
         if (!row) continue;
         const kind = trajectoryRecordKind(row);
         const seq = spans.length;
@@ -386,10 +395,7 @@ export function trajectoryTimeline(
             row.tool?.result?.settlement === 'rejected' ||
             row.role === 'failure',
         );
-        const durationMs =
-          row.timestamp != null && row.closedAt != null && row.closedAt >= row.timestamp
-            ? row.closedAt - row.timestamp
-            : undefined;
+        const durationMs = toolRecordedDurationMs(row);
         spans.push({
           key: entry.key,
           turnKey: entry.turnKey,
@@ -441,15 +447,11 @@ export function trajectoryTimeline(
         running: finished == null,
       });
     } else if (entry.kind === 'trajectory-record') {
-      const row = rowOf?.(entry.rowId);
+      const row = rowsById?.get(entry.rowId);
       if (!row || row.timestamp == null) continue;
       const kind = trajectoryRecordKind(row);
-      const rawEnd =
-        row.closedAt != null && row.closedAt >= row.timestamp ? row.closedAt : row.timestamp;
-      const durationMs =
-        row.closedAt != null && row.closedAt >= row.timestamp
-          ? row.closedAt - row.timestamp
-          : undefined;
+      const durationMs = toolRecordedDurationMs(row);
+      const rawEnd = durationMs != null ? row.timestamp + durationMs : row.timestamp;
       const isError = Boolean(
         row.tool?.result?.isError ||
           row.tool?.result?.settlement === 'rejected' ||
@@ -543,6 +545,37 @@ export function trajectoryTimeline(
   return { mode, domain, spans, turnBoundaries };
 }
 
+export function trajectorySelectionFromRange(
+  timeline: TrajectoryTimeline,
+  range: TrajectoryRange,
+): TrajectorySelection | null {
+  let firstKey: string | null = null;
+  let lastKey: string | null = null;
+  for (const span of timeline.spans) {
+    if (!trajectoryOverlaps(range, span.start, span.end)) continue;
+    if (firstKey === null) firstKey = span.key;
+    lastKey = span.key;
+  }
+  return firstKey !== null && lastKey !== null ? { startKey: firstKey, endKey: lastKey } : null;
+}
+
+export function trajectorySelectionRange(
+  timeline: TrajectoryTimeline,
+  selection: TrajectorySelection | null,
+): TrajectoryRange | null {
+  if (selection === null) return null;
+  let startSpan: TrajectoryTimelineSpan | undefined;
+  let endSpan: TrajectoryTimelineSpan | undefined;
+  for (const span of timeline.spans) {
+    if (span.key === selection.startKey) startSpan = span;
+    if (span.key === selection.endKey) endSpan = span;
+  }
+  const a = startSpan ?? endSpan;
+  const b = endSpan ?? startSpan;
+  if (!a || !b) return null;
+  return { start: Math.min(a.start, b.start), end: Math.max(a.end, b.end) };
+}
+
 export function trajectoryTimelineKeysInRange(
   timeline: TrajectoryTimeline,
   range: TrajectoryRange | null,
@@ -569,4 +602,34 @@ export function trajectoryTimelineTurnsInRange(
     }
   }
   return turns;
+}
+
+export type TokenBarSegment = {
+  key: 'input' | 'cacheRead' | 'cacheWrite' | 'output' | 'reasoning';
+  count: number;
+  share: number;
+};
+
+// input_tokens includes cache_read_tokens + cache_write_tokens and output_tokens
+// includes reasoning_tokens (plugins/agent/facts/src/pricing.rs).
+export function trajectoryTokenBreakdown(usage: ModelUsage | null | undefined): TokenBarSegment[] {
+  if (!usage) return [];
+  const cacheRead = Math.max(0, usage.cache_read_tokens ?? 0);
+  const cacheWrite = Math.max(0, usage.cache_write_tokens ?? 0);
+  const uncachedInput = Math.max(0, (usage.input_tokens ?? 0) - cacheRead - cacheWrite);
+  const reasoning = Math.max(0, usage.reasoning_tokens ?? 0);
+  const nonReasoningOutput = Math.max(0, (usage.output_tokens ?? 0) - reasoning);
+
+  const candidates: Array<{ key: TokenBarSegment['key']; count: number }> = [
+    { key: 'input', count: uncachedInput },
+    { key: 'cacheRead', count: cacheRead },
+    { key: 'cacheWrite', count: cacheWrite },
+    { key: 'output', count: nonReasoningOutput },
+    { key: 'reasoning', count: reasoning },
+  ];
+  const parts = candidates.filter((part) => part.count > 0);
+
+  const total = parts.reduce((sum, part) => sum + part.count, 0);
+  if (total <= 0) return [];
+  return parts.map((part) => ({ ...part, share: part.count / total }));
 }

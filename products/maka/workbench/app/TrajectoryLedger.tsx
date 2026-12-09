@@ -19,8 +19,19 @@
 
 import { viewRuntimeContext } from './plugins/viewContext';
 import { activityTitle, type ToolRendererLookup } from './toolActivityPresentation';
-import { computed, inputAction, PanResponder, platform, Scroll, signal, Text, View } from 'nsh';
-import type { JSX, ViewRef } from 'nsh';
+import {
+  Canvas,
+  computed,
+  effect,
+  inputAction,
+  PanResponder,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  View,
+} from 'nsh';
+import type { CanvasRenderingContext2D, JSX } from 'nsh';
 import { Input } from 'nsh/base';
 import { formatDuration } from './duration';
 import { TokenCount } from './TokenCount';
@@ -28,24 +39,30 @@ import type { Row } from './history';
 import { Icon, type IconName } from './Icon';
 import type { ImagePreview } from './ImageThumbnail';
 import { currentLocale, tr } from './locale';
-import { mix } from './look';
+import { mix, readable } from './look';
 import { MessageRow, type MessageViewState } from './MessageRow';
-import { formatCompactCount, formatCount } from './numberFormat';
+import { formatCompactCount, formatCount, formatDecimal } from './numberFormat';
 import { turnOutcome, type TurnPresentation } from './processGroups';
 import type { ToolActivity } from './toolActivity';
 import {
   type AgentHistoryRequest,
   type TrajectoryRange,
   type TrajectoryRecordKind,
+  type TrajectorySelection,
   type TrajectoryTimeline,
   type TrajectoryTimelineSpan,
+  toolRecordedDurationMs,
   trajectoryOverlaps,
   trajectoryRecordKind,
+  trajectorySelectionFromRange,
+  trajectorySelectionRange,
+  trajectoryTokenBreakdown,
   trajectoryZoom,
 } from './trajectory';
 import {
   Button,
   C,
+  chartColors,
   codeTextStyle,
   fontWeights,
   IconButton,
@@ -67,90 +84,108 @@ type KindVisual = {
   bar: string;
 };
 
+function surfaceTint(base: string, color: string, amount: number): string {
+  return platform.idiom === 'terminal' ? C.surface : mix(base, color, amount);
+}
+
+function badgeFg(color: string, bg: string): string {
+  return platform.idiom === 'terminal' ? color : readable(color, bg, 4.5);
+}
+
+function semanticSeries() {
+  const [, , violet, , , slate] = chartColors();
+  const subtool = platform.idiom === 'terminal' ? C.warning : mix(C.warning, C.muted, 0.25);
+  return { violet: violet!, slate: slate!, subtool };
+}
+
+function kindLabel(kind: TrajectoryRecordKind | 'request'): string {
+  switch (kind) {
+    case 'user':
+      return tr('User');
+    case 'assistant':
+      return tr('Assistant');
+    case 'request':
+      return tr('Model');
+    case 'thinking':
+      return tr('Thinking');
+    case 'tool':
+      return tr('Tool');
+    case 'subtool':
+      return tr('Subtool');
+    case 'context':
+      return tr('Context');
+    case 'compaction':
+      return tr('Compaction');
+    case 'system':
+      return tr('System');
+    case 'failure':
+      return tr('Error');
+  }
+}
+
+function kindBarColor(
+  kind: TrajectoryRecordKind | 'request',
+  series: ReturnType<typeof semanticSeries>,
+): string {
+  switch (kind) {
+    case 'user':
+      return C.accent;
+    case 'assistant':
+    case 'request':
+      return series.violet;
+    case 'thinking':
+      return series.slate;
+    case 'tool':
+      return C.warning;
+    case 'subtool':
+      return series.subtool;
+    case 'context':
+      return C.success;
+    case 'compaction':
+    case 'system':
+      return C.secondary;
+    case 'failure':
+      return C.danger;
+  }
+}
+
 function kindVisual(kind: TrajectoryRecordKind | 'request'): KindVisual {
   const dark = isDark();
   const base = C.background;
-  const violet = dark ? '#b6a3f0' : '#6e4fb3';
-  const slate = dark ? '#96a8c6' : '#4f5e78';
-  const terminal = platform.idiom === 'terminal';
-  const tint = (color: string, amount: number) => (terminal ? C.surface : mix(base, color, amount));
+  const series = semanticSeries();
+  const label = kindLabel(kind);
+  const bar = kindBarColor(kind, series);
+
+  const make = (fg: string, tintColor: string, amount: number) => {
+    const bg = surfaceTint(base, tintColor, amount);
+    return { label, fg: badgeFg(fg, bg), bg, bar };
+  };
 
   switch (kind) {
     case 'user':
-      return {
-        label: tr('User'),
-        fg: C.accentText,
-        bg: tint(C.accent, dark ? 0.18 : 0.12),
-        bar: C.accent,
-      };
+      return make(C.accentText, C.accent, dark ? 0.18 : 0.12);
     case 'assistant':
-      return {
-        label: tr('Assistant'),
-        fg: violet,
-        bg: tint(violet, dark ? 0.18 : 0.12),
-        bar: violet,
-      };
+      return make(series.violet, series.violet, dark ? 0.18 : 0.12);
     case 'request':
-      return {
-        label: tr('Model'),
-        fg: violet,
-        bg: tint(violet, dark ? 0.16 : 0.11),
-        bar: violet,
-      };
+      return make(series.violet, series.violet, dark ? 0.16 : 0.11);
     case 'thinking':
-      return {
-        label: tr('Thinking'),
-        fg: slate,
-        bg: tint(slate, dark ? 0.18 : 0.12),
-        bar: slate,
-      };
+      return make(series.slate, series.slate, dark ? 0.18 : 0.12);
     case 'tool':
-      return {
-        label: tr('Tool'),
-        fg: C.warning,
-        bg: tint(C.warning, dark ? 0.18 : 0.13),
-        bar: C.warning,
-      };
+      return make(C.warning, C.warning, dark ? 0.18 : 0.13);
     case 'subtool':
-      return {
-        label: tr('Subtool'),
-        fg: terminal ? C.warning : mix(C.warning, C.muted, 0.25),
-        bg: tint(C.warning, dark ? 0.12 : 0.08),
-        bar: terminal ? C.warning : mix(C.warning, C.muted, 0.2),
-      };
+      return make(series.subtool, C.warning, dark ? 0.12 : 0.08);
     case 'context':
-      return {
-        label: tr('Context'),
-        fg: C.success,
-        bg: tint(C.success, dark ? 0.18 : 0.12),
-        bar: C.success,
-      };
+      return make(C.success, C.success, dark ? 0.18 : 0.12);
     case 'compaction':
-      return {
-        label: tr('Compaction'),
-        fg: C.secondary,
-        bg: C.surface,
-        bar: C.secondary,
-      };
     case 'system':
-      return {
-        label: tr('System'),
-        fg: C.secondary,
-        bg: C.surface,
-        bar: C.secondary,
-      };
+      return { label, fg: badgeFg(C.secondary, C.surface), bg: C.surface, bar };
     case 'failure':
-      return {
-        label: tr('Error'),
-        fg: C.danger,
-        bg: tint(C.danger, dark ? 0.2 : 0.13),
-        bar: C.danger,
-      };
+      return make(C.danger, C.danger, dark ? 0.2 : 0.13);
   }
 }
 
 export function trajectoryRole(row: Row): string {
-  return kindVisual(trajectoryRecordKind(row)).label;
+  return kindLabel(trajectoryRecordKind(row));
 }
 
 export function trajectoryLabel(row: Row, plugins: ToolRendererLookup | null): string {
@@ -159,6 +194,8 @@ export function trajectoryLabel(row: Row, plugins: ToolRendererLookup | null): s
 }
 
 const dimmedOpacity = () => (isDark() ? 0.26 : 0.34);
+const badgeColumnWidth = (desktop: boolean) => (desktop ? (isCjkLocale() ? 76 : 104) : 72);
+const foldColumnWidth = (desktop: boolean) => (desktop ? 30 : 24);
 
 function timeOfDay(value: number | undefined): string {
   if (value === undefined) return '';
@@ -179,26 +216,29 @@ const ellipsis = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 
 const isCjkLocale = () => /^(zh|ja|ko)/i.test(currentLocale());
 
-function KindBadge(props: { kind(): TrajectoryRecordKind | 'request' }) {
+function KindBadge(props: { kind(): TrajectoryRecordKind | 'request'; dimmed?: () => boolean }) {
   const visual = () => kindVisual(props.kind());
+  const terminal = platform.idiom === 'terminal';
+  const fg = () => (terminal && props.dimmed?.() ? C.muted : visual().fg);
   return (
     <View
       style={{
-        height: platform.idiom === 'terminal' ? 16 : 19,
+        height: terminal ? 16 : 19,
         paddingHorizontal: 5,
         borderRadius: radius(4),
         backgroundColor: visual().bg,
         justifyContent: 'center',
         alignItems: 'center',
-        flexShrink: 0,
+        maxWidth: '100%',
+        flexShrink: 1,
       }}
     >
       <Text
         style={{
-          fontSize: platform.idiom === 'terminal' ? 11 : 10.5,
-          lineHeight: 14,
+          fontSize: terminal ? 11 : 10.5,
+          lineHeight: terminal ? 16 : 14,
           fontWeight: fontWeights.semibold,
-          color: visual().fg,
+          color: fg(),
           ...ellipsis,
         }}
       >
@@ -221,7 +261,7 @@ function ToolbarPill(props: {
   const accent = () => Boolean(props.accent?.());
   const disabled = () => Boolean(props.disabled?.());
   const bg = () => {
-    if (accent()) return mix(C.panel, C.accent, isDark() ? 0.18 : 0.12);
+    if (accent()) return surfaceTint(C.panel, C.accent, isDark() ? 0.18 : 0.12);
     if (pressed()) return stateLayer('selected');
     return 'transparent';
   };
@@ -238,7 +278,7 @@ function ToolbarPill(props: {
       disabled={disabled()}
       onPress={props.onPress}
       style={{
-        height: platform.idiom === 'terminal' ? 18 : 22,
+        height: platform.idiom === 'terminal' ? 16 : 22,
         paddingHorizontal: 7,
         borderRadius: radius(5),
         flexDirection: 'row',
@@ -255,7 +295,7 @@ function ToolbarPill(props: {
       <Text
         style={{
           fontSize: 11.5,
-          lineHeight: 15,
+          lineHeight: platform.idiom === 'terminal' ? 16 : 15,
           fontWeight: pressed() || accent() ? fontWeights.medium : fontWeights.regular,
           color: fg(),
           ...ellipsis,
@@ -302,7 +342,7 @@ export function TrajectoryToolbar(props: {
         flexWrap: 'wrap',
         gap: 6,
         paddingHorizontal: 10,
-        paddingVertical: desktop ? 5 : 3,
+        paddingVertical: desktop ? 5 : 0,
         backgroundColor: C.panel,
         borderBottomWidth: lineWidth(),
         borderBottomColor: C.lineSoft,
@@ -368,7 +408,7 @@ export function TrajectoryToolbar(props: {
           flexDirection: 'row',
           alignItems: 'center',
           gap: 5,
-          height: desktop ? 24 : 18,
+          height: desktop ? 24 : 16,
           width: desktop ? 216 : 160,
           maxWidth: '100%',
           paddingHorizontal: 7,
@@ -389,7 +429,7 @@ export function TrajectoryToolbar(props: {
           style={{
             ...inputTextStyle,
             fontSize: 11.5,
-            lineHeight: 15,
+            lineHeight: desktop ? 15 : 16,
             flex: 1,
             minWidth: 0,
             height: desktop ? 22 : 16,
@@ -428,7 +468,7 @@ function firstTokenLatency(start: number | null | undefined, first: number | nul
 }
 
 function spanTooltip(span: TrajectoryTimelineSpan): string {
-  const parts: string[] = [kindVisual(span.kind).label];
+  const parts: string[] = [kindLabel(span.kind)];
   if (span.timestamp != null) parts.push(timelineTime(span.timestamp, true));
   if (span.durationMs != null) parts.push(formatDuration(span.durationMs, 'milliseconds'));
   if (span.firstTokenMs != null) {
@@ -437,45 +477,90 @@ function spanTooltip(span: TrajectoryTimelineSpan): string {
   return parts.join(' · ');
 }
 
-function spanColor(span: TrajectoryTimelineSpan): string {
+function spanColor(
+  span: TrajectoryTimelineSpan,
+  series: ReturnType<typeof semanticSeries>,
+): string {
   if (span.outcome === 'error') return C.danger;
   if (span.outcome === 'aborted') return C.warning;
   if (span.running) return C.muted;
-  return kindVisual(span.kind).bar;
+  return kindBarColor(span.kind, series);
 }
 
 const LANE_TOP = [8, 22, 36] as const;
 
+function fillRoundRect(
+  cx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const rr = Math.min(r, w / 2, h / 2);
+  if (rr <= 0.5) {
+    cx.fillRect(x, y, w, h);
+    return;
+  }
+  cx.beginPath();
+  cx.moveTo(x + rr, y);
+  cx.lineTo(x + w - rr, y);
+  cx.quadraticCurveTo(x + w, y, x + w, y + rr);
+  cx.lineTo(x + w, y + h - rr);
+  cx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+  cx.lineTo(x + rr, y + h);
+  cx.quadraticCurveTo(x, y + h, x, y + h - rr);
+  cx.lineTo(x, y + rr);
+  cx.quadraticCurveTo(x, y, x + rr, y);
+  cx.closePath();
+  cx.fill();
+}
+
 export function TrajectoryOverview(props: {
   timeline(): TrajectoryTimeline;
-  selection(): TrajectoryRange | null;
-  select(range: TrajectoryRange | null): void;
+  selection(): TrajectorySelection | null;
+  select(selection: TrajectorySelection | null): void;
   jump(key: string): void;
   selectedKey(): string | null;
   searchMatches(): ReadonlySet<string> | null;
 }) {
-  const zoom = signal<{ mode: TrajectoryTimeline['mode']; range: TrajectoryRange } | null>(null);
+  const zoom = signal<TrajectoryRange | null>(null);
   const drag = signal<TrajectoryRange | null>(null);
+  const focusedKey = signal<string | null>(null);
   const width = signal(0);
-  let tracks: ViewRef | undefined;
   let left = 0;
-  let anchor: number | undefined;
+  let anchorPageX: number | undefined;
+  let anchorLocalX = 0;
+  let anchorLocalY = 0;
+  let dragged = false;
   let dragWindow: TrajectoryRange | undefined;
+  let lastMode = props.timeline().mode;
+
+  effect(() => {
+    const mode = props.timeline().mode;
+    if (mode !== lastMode) {
+      lastMode = mode;
+      zoom.set(null);
+      focusedKey.set(null);
+    }
+  });
 
   const domain = () => props.timeline().domain;
+  const resolvedSelection = computed(() =>
+    trajectorySelectionRange(props.timeline(), props.selection()),
+  );
   const window = computed(() => {
     const all = domain();
     if (!all) return null;
-    const current = zoom();
-    if (!current || current.mode !== props.timeline().mode) return all;
-    const view = current.range;
+    const view = zoom();
+    if (!view) return all;
     const clampedStart = Math.max(all.start, Math.min(all.end, view.start));
     const clampedEnd = Math.max(clampedStart, Math.min(all.end, view.end));
     if (clampedEnd - clampedStart >= all.end - all.start || clampedEnd <= clampedStart) return all;
     return trajectoryZoom(all, (clampedStart + clampedEnd) / 2, clampedEnd - clampedStart);
   });
   const span = () => Math.max(1e-6, window()!.end - window()!.start);
-  const activeRange = () => drag() ?? props.selection();
+  const activeRange = () => drag() ?? resolvedSelection();
   const x = (value: number) =>
     Math.min(width(), Math.max(0, ((value - window()!.start) / span()) * width()));
 
@@ -483,48 +568,12 @@ export function TrajectoryOverview(props: {
     const all = domain();
     const view = window();
     if (!all || !view) return;
-    const focus = factor < 1 ? (props.selection() ?? view) : view;
+    const focus = factor < 1 ? (resolvedSelection() ?? view) : view;
     const size =
       factor < 1 ? Math.min(span() / 2, Math.max(1, focus.end - focus.start)) : span() * factor;
     const next = trajectoryZoom(all, (focus.start + focus.end) / 2, size);
-    zoom.set(
-      next.end - next.start < all.end - all.start
-        ? { mode: props.timeline().mode, range: next }
-        : null,
-    );
+    zoom.set(next.end - next.start < all.end - all.start ? next : null);
   };
-
-  const updateDrag = (pageX: number) => {
-    const view = dragWindow;
-    if (anchor === undefined || !view || width() <= 0) return;
-    const at = (position: number) => {
-      const ratio = Math.max(0, Math.min(1, (position - left) / width()));
-      const raw = view.start + ratio * (view.end - view.start);
-      return props.timeline().mode === 'duration' ? Math.round(raw) : raw;
-    };
-    drag.set({ start: at(Math.min(anchor, pageX)), end: at(Math.max(anchor, pageX)) });
-  };
-
-  const pan = PanResponder.create({
-    onStartShouldSetPanResponderCapture: (event) => {
-      anchor = event.pageX;
-      return false;
-    },
-    onMoveShouldSetPanResponderCapture: (_, gesture) =>
-      Math.abs(gesture.dx) >= 5 && Math.abs(gesture.dx) >= Math.abs(gesture.dy),
-    onPanResponderGrant: (event) => {
-      dragWindow = window() ?? undefined;
-      updateDrag(event.pageX);
-    },
-    onPanResponderMove: (event) => updateDrag(event.pageX),
-    onPanResponderRelease: (event) => {
-      updateDrag(event.pageX);
-      const range = drag();
-      drag.set(null);
-      if (range && range.end > range.start) props.select(range);
-    },
-    onPanResponderTerminate: () => drag.set(null),
-  });
 
   const visibleSpans = computed(() => {
     const view = window();
@@ -538,14 +587,177 @@ export function TrajectoryOverview(props: {
     return props.timeline().turnBoundaries.filter((b) => b.at > view.start && b.at < view.end);
   });
 
+  const hitTest = (localX: number, localY: number): TrajectoryTimelineSpan | null => {
+    const items = visibleSpans();
+    if (items.length === 0 || width() <= 0) return null;
+    const targetLane = localY < 18 ? 0 : localY < 34 ? 1 : 2;
+    const gap = props.timeline().mode === 'sequence' ? 1 : 0;
+    let laneBest: TrajectoryTimelineSpan | null = null;
+    let laneDist = Infinity;
+    let anyBest: TrajectoryTimelineSpan | null = null;
+    let anyDist = Infinity;
+    for (const item of items) {
+      const bx = Math.min(Math.max(0, width() - 3), x(item.start));
+      const bw = Math.max(3, x(item.end) - bx - gap);
+      const dist = localX < bx ? bx - localX : localX > bx + bw ? localX - (bx + bw) : 0;
+      if (item.lane === targetLane && dist <= 4 && dist < laneDist) {
+        laneBest = item;
+        laneDist = dist;
+      }
+      if (dist <= 8 && dist < anyDist) {
+        anyBest = item;
+        anyDist = dist;
+      }
+    }
+    return laneBest ?? anyBest;
+  };
+
+  const updateDrag = (pageX: number) => {
+    const view = dragWindow;
+    if (anchorPageX === undefined || !view || width() <= 0) return;
+    const at = (position: number) => {
+      const ratio = Math.max(0, Math.min(1, (position - left) / width()));
+      const raw = view.start + ratio * (view.end - view.start);
+      return props.timeline().mode === 'duration' ? Math.round(raw) : raw;
+    };
+    drag.set({ start: at(Math.min(anchorPageX, pageX)), end: at(Math.max(anchorPageX, pageX)) });
+  };
+
+  const pan = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: (_, gesture) =>
+      Math.abs(gesture.dx) >= 5 && Math.abs(gesture.dx) >= Math.abs(gesture.dy),
+    onPanResponderGrant: (event) => {
+      anchorPageX = event.pageX;
+      anchorLocalX = event.locationX;
+      anchorLocalY = event.locationY;
+      left = event.pageX - event.locationX;
+      dragged = false;
+      dragWindow = window() ?? undefined;
+    },
+    onPanResponderMove: (event, gesture) => {
+      if (!dragged && Math.abs(gesture.dx) >= 5) dragged = true;
+      if (dragged) updateDrag(event.pageX);
+    },
+    onPanResponderRelease: (event) => {
+      if (dragged) {
+        updateDrag(event.pageX);
+        const range = drag();
+        drag.set(null);
+        if (range && range.end > range.start) {
+          const anchored = trajectorySelectionFromRange(props.timeline(), range);
+          if (anchored) props.select(anchored);
+        }
+      } else {
+        drag.set(null);
+        const hit = hitTest(anchorLocalX, anchorLocalY);
+        if (hit) {
+          focusedKey.set(hit.key);
+          props.jump(hit.key);
+        }
+      }
+      dragged = false;
+    },
+    onPanResponderTerminate: () => {
+      drag.set(null);
+      dragged = false;
+    },
+  });
+
   const isZoomed = () => {
     const all = domain();
     const view = window();
     return Boolean(all && view && view.end - view.start < all.end - all.start);
   };
 
+  const stepFocus = (delta: number) => {
+    const items = visibleSpans();
+    if (items.length === 0) return;
+    const current = focusedKey() ?? props.selectedKey();
+    const index = current ? items.findIndex((item) => item.key === current) : -1;
+    const next =
+      index < 0
+        ? delta > 0
+          ? 0
+          : items.length - 1
+        : Math.max(0, Math.min(items.length - 1, index + delta));
+    focusedKey.set(items[next]!.key);
+  };
+
   const desktop = platform.idiom !== 'terminal';
   const laneLabels = () => [tr('User'), tr('Model'), tr('Tool')];
+
+  const drawTimeline = (cx: CanvasRenderingContext2D) => {
+    const w = width();
+    const h = 52;
+    const view = window();
+    if (w <= 0 || !view) return;
+    const lw = lineWidth();
+
+    cx.globalAlpha = 0.6;
+    cx.fillStyle = C.lineSoft;
+    cx.fillRect(0, 18, w, lw);
+    cx.fillRect(0, 33, w, lw);
+
+    cx.globalAlpha = 1;
+    cx.fillStyle = C.line;
+    for (const boundary of visibleBoundaries()) {
+      cx.fillRect(x(boundary.at), 0, lw, h);
+    }
+
+    const range = activeRange();
+    if (range !== null && trajectoryOverlaps(view, range.start, range.end)) {
+      const sx = x(range.start);
+      const ex = x(range.end);
+      const sw = Math.max(2, ex - sx);
+      cx.fillStyle = C.accent;
+      cx.globalAlpha = 0.16;
+      cx.fillRect(sx, 0, sw, h);
+      cx.globalAlpha = 0.8;
+      cx.fillRect(sx, 0, 1.5, h);
+      cx.fillRect(Math.max(0, sx + sw - 1.5), 0, 1.5, h);
+    }
+
+    const gap = props.timeline().mode === 'sequence' ? 1 : 0;
+    const matches = props.searchMatches();
+    const selKey = props.selectedKey();
+    const focKey = focusedKey();
+    const barRadius = radius(2);
+    const series = semanticSeries();
+
+    for (const item of visibleSpans()) {
+      const bx = Math.min(Math.max(0, w - 3), x(item.start));
+      const bw = Math.max(3, x(item.end) - bx - gap);
+      const by = LANE_TOP[item.lane];
+      const bh = 8;
+      const isSelected = selKey === item.key;
+      const isFocused = focKey === item.key;
+      const isDimmed =
+        (range !== null && !trajectoryOverlaps(range, item.start, item.end)) ||
+        (matches !== null && !matches.has(item.key));
+
+      cx.globalAlpha = isSelected || isFocused ? 1 : isDimmed ? 0.22 : 0.88;
+      cx.fillStyle = spanColor(item, series);
+      fillRoundRect(cx, bx, by, bw, bh, barRadius);
+
+      if (item.firstToken != null && item.firstToken > item.start) {
+        const tw = Math.min(bw, Math.max(0, x(item.firstToken) - bx));
+        if (tw > 0.5) {
+          cx.globalAlpha = 0.45;
+          cx.fillStyle = C.surface;
+          cx.fillRect(bx, by, tw, bh);
+        }
+      }
+
+      if (isSelected || isFocused) {
+        cx.globalAlpha = 1;
+        cx.strokeStyle = C.text;
+        cx.lineWidth = 1;
+        cx.strokeRect(bx + 0.5, by + 0.5, Math.max(1, bw - 1), bh - 1);
+      }
+    }
+    cx.globalAlpha = 1;
+  };
 
   return (
     <If when={window() !== null}>
@@ -553,7 +765,7 @@ export function TrajectoryOverview(props: {
         style={{
           flexDirection: 'row',
           alignItems: 'stretch',
-          height: desktop ? 52 : 36,
+          height: desktop ? 52 : 48,
           backgroundColor: C.surface,
           borderBottomWidth: lineWidth(),
           borderBottomColor: C.lineSoft,
@@ -561,12 +773,12 @@ export function TrajectoryOverview(props: {
       >
         <View
           style={{
-            width: desktop ? 48 : 42,
+            width: desktop ? 48 : 56,
             borderRightWidth: lineWidth(),
             borderRightColor: C.lineSoft,
-            paddingRight: 6,
-            paddingVertical: desktop ? 5 : 2,
-            justifyContent: 'space-around',
+            paddingRight: desktop ? 6 : 8,
+            paddingVertical: desktop ? 5 : 0,
+            justifyContent: desktop ? 'space-around' : 'flex-start',
             alignItems: 'flex-end',
           }}
         >
@@ -574,8 +786,9 @@ export function TrajectoryOverview(props: {
             {(label) => (
               <Text
                 style={{
-                  fontSize: 10,
-                  lineHeight: 11,
+                  fontSize: desktop ? 10 : 12,
+                  lineHeight: desktop ? 11 : 16,
+                  height: desktop ? undefined : 16,
                   color: C.muted,
                   ...ellipsis,
                 }}
@@ -586,175 +799,85 @@ export function TrajectoryOverview(props: {
           </Each>
         </View>
         <View
-          ref={tracks}
-          onLayout={async ({ bounds }) => {
-            width.set(bounds.size.width);
-            const measured = await tracks?.measure();
-            if (measured) left = measured.pagePosition.x;
+          focusable={desktop}
+          accessibilityLabel={tr('Trajectory')}
+          onLayout={({ bounds }) => width.set(bounds.size.width)}
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowLeft') {
+              stepFocus(-1);
+            } else if (event.key === 'ArrowRight') {
+              stepFocus(1);
+            } else if (event.key === 'Enter' || event.key === ' ') {
+              const key = focusedKey() ?? props.selectedKey();
+              if (key) props.jump(key);
+            } else if (event.key === 'Escape' && props.selection() !== null) {
+              props.select(null);
+            }
           }}
-          {...pan.panHandlers}
+          {...(desktop ? pan.panHandlers : {})}
           style={{
             position: 'relative',
             flex: 1,
             minWidth: 0,
             overflow: 'hidden',
-            cursor: 'crosshair',
+            cursor: desktop ? 'crosshair' : 'default',
           }}
+          focusStyle={quietFocusStyle()}
         >
-          <If when={desktop}>
-            <View
-              style={{
-                position: 'absolute',
-                pointerEvents: 'none',
-                left: 0,
-                right: 0,
-                top: 18,
-                height: lineWidth(),
-                backgroundColor: C.lineSoft,
-                opacity: 0.6,
-              }}
-            />
-            <View
-              style={{
-                position: 'absolute',
-                pointerEvents: 'none',
-                left: 0,
-                right: 0,
-                top: 33,
-                height: lineWidth(),
-                backgroundColor: C.lineSoft,
-                opacity: 0.6,
-              }}
-            />
-          </If>
-
-          <Each of={visibleBoundaries()} key={(b) => b.key}>
-            {(b) => (
-              <View
-                style={{
-                  position: 'absolute',
-                  pointerEvents: 'none',
-                  top: 0,
-                  bottom: 0,
-                  left: x(b().at),
-                  width: lineWidth(),
-                  backgroundColor: C.line,
-                }}
-              />
-            )}
-          </Each>
-
           <If
-            when={
-              activeRange() !== null &&
-              trajectoryOverlaps(window()!, activeRange()!.start, activeRange()!.end)
+            when={desktop}
+            else={
+              <View style={{ position: 'relative', flex: 1, height: 48 }}>
+                <Each of={visibleSpans().slice(0, 120)} key={(item) => item.key}>
+                  {(item) => {
+                    const bx = () => Math.min(Math.max(0, width() - 8), x(item().start));
+                    const bw = () => Math.max(8, x(item().end) - bx());
+                    const dimmed = () => {
+                      const range = activeRange();
+                      const matches = props.searchMatches();
+                      return (
+                        (range !== null && !trajectoryOverlaps(range, item().start, item().end)) ||
+                        (matches !== null && !matches.has(item().key))
+                      );
+                    };
+                    return (
+                      <Button
+                        focusable={false}
+                        accessibilityLabel={spanTooltip(item())}
+                        onPress={inputAction(props.jump, item().key)}
+                        style={{
+                          position: 'absolute',
+                          left: bx(),
+                          top: item().lane * 16,
+                          width: bw(),
+                          height: 16,
+                          minWidth: 0,
+                          minHeight: 0,
+                          padding: 0,
+                          backgroundColor: dimmed()
+                            ? C.raised
+                            : spanColor(item(), semanticSeries()),
+                        }}
+                        hoverStyle={{ backgroundColor: C.accent }}
+                        activeStyle={{ backgroundColor: C.pressed }}
+                      >
+                        <View />
+                      </Button>
+                    );
+                  }}
+                </Each>
+              </View>
             }
           >
-            <View
-              style={{
-                position: 'absolute',
-                pointerEvents: 'none',
-                left: x(activeRange()!.start),
-                width: Math.max(2, x(activeRange()!.end) - x(activeRange()!.start)),
-                top: 0,
-                bottom: 0,
-                backgroundColor: C.accent,
-                opacity: 0.16,
-              }}
-            />
-            <View
-              style={{
-                position: 'absolute',
-                pointerEvents: 'none',
-                left: x(activeRange()!.start),
-                width: 1.5,
-                top: 0,
-                bottom: 0,
-                backgroundColor: C.accent,
-                opacity: 0.8,
-              }}
-            />
-            <View
-              style={{
-                position: 'absolute',
-                pointerEvents: 'none',
-                left: Math.max(0, x(activeRange()!.end) - 1.5),
-                width: 1.5,
-                top: 0,
-                bottom: 0,
-                backgroundColor: C.accent,
-                opacity: 0.8,
-              }}
+            <Canvas
+              accessibilityElementsHidden
+              style={[
+                { position: 'absolute', left: 0, top: 0, width: width(), height: 52 },
+                { pointerEvents: 'none' },
+              ]}
+              draw={drawTimeline}
             />
           </If>
-
-          <Each of={visibleSpans()} key={(item) => item.key}>
-            {(item) => {
-              const barLeft = () => {
-                const raw = x(item().start);
-                return Math.min(Math.max(0, width() - 3), raw);
-              };
-              const barRight = () => x(item().end);
-              const gap = () => (props.timeline().mode === 'sequence' ? 1 : 0);
-              const barWidth = () => Math.max(3, barRight() - barLeft() - gap());
-              const isSelected = () => props.selectedKey() === item().key;
-              const dimmed = () => {
-                const range = activeRange();
-                if (range && !trajectoryOverlaps(range, item().start, item().end)) return true;
-                const matches = props.searchMatches();
-                if (matches && !matches.has(item().key)) return true;
-                return false;
-              };
-              const ttftWidth = () => {
-                const ft = item().firstToken;
-                if (ft == null || ft <= item().start) return 0;
-                return Math.min(barWidth(), Math.max(0, x(ft) - barLeft()));
-              };
-              const color = () => spanColor(item());
-              return (
-                <Button
-                  accessibilityLabel={spanTooltip(item())}
-                  tooltip={textTooltip(() => spanTooltip(item()))}
-                  onPress={inputAction(props.jump, item().key)}
-                  style={{
-                    position: 'absolute',
-                    left: barLeft(),
-                    top: desktop ? LANE_TOP[item().lane] : 4 + item().lane * 10,
-                    width: barWidth(),
-                    height: desktop ? 8 : 6,
-                    minWidth: 0,
-                    minHeight: 0,
-                    padding: 0,
-                    overflow: 'hidden',
-                    cursor: 'pointer',
-                    backgroundColor: color(),
-                    borderRadius: radius(2),
-                    opacity: isSelected() ? 1 : dimmed() ? 0.22 : 0.88,
-                    borderWidth: isSelected() ? 1 : 0,
-                    borderColor: C.text,
-                  }}
-                  hoverStyle={{ opacity: 1 }}
-                  activeStyle={{ opacity: 0.7 }}
-                  focusStyle={{ borderWidth: 1, borderColor: C.text }}
-                >
-                  <If when={ttftWidth() > 0}>
-                    <View
-                      style={{
-                        pointerEvents: 'none',
-                        position: 'absolute',
-                        left: 0,
-                        top: 0,
-                        bottom: 0,
-                        width: ttftWidth(),
-                        backgroundColor: C.surface,
-                        opacity: 0.45,
-                      }}
-                    />
-                  </If>
-                </Button>
-              );
-            }}
-          </Each>
         </View>
         <If when={desktop && props.timeline().spans.length > 2}>
           <View
@@ -871,18 +994,19 @@ export function TrajectoryTurn(props: {
   const turnNum = () => props.turnIndex();
   const active = () => props.active();
   const desktop = platform.idiom !== 'terminal';
+  const dimText = () => !desktop && props.dimmed();
 
   return (
     <View
       style={{
         position: 'relative',
-        marginTop: turnNum() > 1 ? 6 : 0,
+        marginTop: turnNum() > 1 ? (desktop ? 6 : 0) : 0,
         borderTopWidth: turnNum() > 1 ? (desktop ? 2 : 1) : 0,
         borderTopColor: C.line,
         borderBottomWidth: lineWidth(),
         borderBottomColor: C.lineSoft,
         backgroundColor: C.surface,
-        opacity: props.dimmed() ? dimmedOpacity() : 1,
+        opacity: desktop && props.dimmed() ? dimmedOpacity() : 1,
       }}
     >
       <If when={active()}>
@@ -902,7 +1026,7 @@ export function TrajectoryTurn(props: {
         disabled={!props.canFold()}
         onPress={props.toggle}
         style={{
-          height: desktop ? 28 : 20,
+          height: desktop ? 28 : 16,
           paddingLeft: 10,
           paddingRight: 12,
           flexDirection: 'row',
@@ -920,10 +1044,12 @@ export function TrajectoryTurn(props: {
         </If>
         <View
           style={{
-            height: desktop ? 18 : 14,
+            height: desktop ? 18 : 16,
             paddingHorizontal: 5,
             borderRadius: radius(4),
-            backgroundColor: active() ? mix(C.surface, C.accent, isDark() ? 0.22 : 0.14) : C.raised,
+            backgroundColor: active()
+              ? surfaceTint(C.surface, C.accent, isDark() ? 0.22 : 0.14)
+              : C.raised,
             justifyContent: 'center',
             flexShrink: 0,
           }}
@@ -932,9 +1058,9 @@ export function TrajectoryTurn(props: {
             style={{
               ...codeTextStyle,
               fontSize: 10,
-              lineHeight: 13,
+              lineHeight: desktop ? 13 : 16,
               fontWeight: fontWeights.semibold,
-              color: active() ? C.accentText : C.secondary,
+              color: dimText() ? C.muted : active() ? C.accentText : C.secondary,
             }}
           >
             {tr('Turn {n}', { n: turnNum() })}
@@ -945,7 +1071,7 @@ export function TrajectoryTurn(props: {
             fontSize: 12,
             lineHeight: 16,
             fontWeight: fontWeights.medium,
-            color: C.text,
+            color: dimText() ? C.muted : C.text,
             flex: 1,
             minWidth: 0,
             ...ellipsis,
@@ -954,7 +1080,9 @@ export function TrajectoryTurn(props: {
           {title()}
         </Text>
         <If when={props.collapsed() && props.recordCount() > 0}>
-          <Text style={{ fontSize: 11, lineHeight: 14, color: C.muted, flexShrink: 0 }}>
+          <Text
+            style={{ fontSize: 11, lineHeight: desktop ? 14 : 16, color: C.muted, flexShrink: 0 }}
+          >
             {'… ' + tr('{count} records', { count: props.recordCount() })}
           </Text>
         </If>
@@ -966,14 +1094,14 @@ export function TrajectoryTurn(props: {
                   width: 6,
                   height: 6,
                   borderRadius: 3,
-                  backgroundColor: statusColor(),
+                  backgroundColor: dimText() ? C.muted : statusColor(),
                 }}
               />
               <Text
                 style={{
                   fontSize: 11,
-                  lineHeight: 14,
-                  color: outcome() === 'failed' ? C.danger : C.muted,
+                  lineHeight: desktop ? 14 : 16,
+                  color: dimText() ? C.muted : outcome() === 'failed' ? C.danger : C.muted,
                 }}
               >
                 {statusLabel()}
@@ -981,7 +1109,14 @@ export function TrajectoryTurn(props: {
             </View>
           </If>
           <If when={durationLabel().length > 0}>
-            <Text style={{ ...codeTextStyle, fontSize: 11, lineHeight: 14, color: C.muted }}>
+            <Text
+              style={{
+                ...codeTextStyle,
+                fontSize: 11,
+                lineHeight: desktop ? 14 : 16,
+                color: C.muted,
+              }}
+            >
               {durationLabel()}
             </Text>
           </If>
@@ -1045,11 +1180,13 @@ export function TrajectoryRequest(props: {
   selected(): boolean;
   activeTurn(): boolean;
   dimmed(): boolean;
+  hasFoldColumn(): boolean;
   select(): void;
 }) {
   const desktop = platform.idiom !== 'terminal';
   const isError = () => props.request().finished?.outcome === 'error';
-  const badgeWidth = () => (desktop ? (isCjkLocale() ? 72 : 86) : 56);
+  const badgeWidth = () => badgeColumnWidth(desktop);
+  const dimText = () => !desktop && props.dimmed() && !props.selected();
 
   const tokenSummary = () => {
     const usage = props.request().finished?.usage;
@@ -1074,9 +1211,9 @@ export function TrajectoryRequest(props: {
   };
 
   const selectedBg = () =>
-    platform.idiom === 'terminal'
-      ? C.raised
-      : mix(C.background, isError() ? C.danger : C.accent, isDark() ? 0.14 : 0.08);
+    desktop
+      ? surfaceTint(C.background, isError() ? C.danger : C.accent, isDark() ? 0.14 : 0.08)
+      : C.raised;
 
   return (
     <View
@@ -1085,7 +1222,7 @@ export function TrajectoryRequest(props: {
         borderBottomWidth: lineWidth(),
         borderBottomColor: C.lineSoft,
         backgroundColor: props.selected() ? selectedBg() : C.background,
-        opacity: props.dimmed() && !props.selected() ? dimmedOpacity() : 1,
+        opacity: desktop && props.dimmed() && !props.selected() ? dimmedOpacity() : 1,
       }}
     >
       <If when={props.activeTurn() && !props.selected()}>
@@ -1096,7 +1233,9 @@ export function TrajectoryRequest(props: {
             top: 0,
             bottom: 0,
             width: 2,
-            backgroundColor: mix(C.background, C.accent, isDark() ? 0.45 : 0.35),
+            backgroundColor: desktop
+              ? surfaceTint(C.background, C.accent, isDark() ? 0.45 : 0.35)
+              : C.accent,
           }}
         />
       </If>
@@ -1117,10 +1256,10 @@ export function TrajectoryRequest(props: {
         selected={props.selected()}
         onPress={props.select}
         style={{
-          height: desktop ? 24 : 18,
+          height: desktop ? 24 : 16,
           width: '100%',
           borderRadius: 0,
-          paddingLeft: 10,
+          paddingLeft: 10 + (props.hasFoldColumn() ? foldColumnWidth(desktop) + 4 : 0),
           paddingRight: 12,
           flexDirection: 'row',
           alignItems: 'center',
@@ -1146,7 +1285,7 @@ export function TrajectoryRequest(props: {
               width: 6,
               height: 6,
               borderRadius: 3,
-              backgroundColor: requestDotColor(props.request()),
+              backgroundColor: dimText() ? C.muted : requestDotColor(props.request()),
               flexShrink: 0,
             }}
           />
@@ -1154,8 +1293,10 @@ export function TrajectoryRequest(props: {
             style={{
               ...codeTextStyle,
               fontSize: 10,
-              lineHeight: 13,
-              color: isError() ? C.danger : C.muted,
+              lineHeight: desktop ? 13 : 16,
+              color: dimText() ? C.muted : isError() ? C.danger : C.muted,
+              flexShrink: 1,
+              minWidth: 0,
               ...ellipsis,
             }}
           >
@@ -1175,8 +1316,8 @@ export function TrajectoryRequest(props: {
             style={{
               ...codeTextStyle,
               fontSize: 11,
-              lineHeight: 14,
-              color: C.secondary,
+              lineHeight: desktop ? 14 : 16,
+              color: dimText() ? C.muted : C.secondary,
               flexShrink: 1,
               minWidth: 0,
               ...ellipsis,
@@ -1188,8 +1329,8 @@ export function TrajectoryRequest(props: {
             <Text
               style={{
                 fontSize: 11,
-                lineHeight: 14,
-                color: isError() ? C.danger : C.warning,
+                lineHeight: desktop ? 14 : 16,
+                color: dimText() ? C.muted : isError() ? C.danger : C.warning,
                 flex: 1,
                 minWidth: 0,
                 ...ellipsis,
@@ -1201,7 +1342,14 @@ export function TrajectoryRequest(props: {
         </View>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 }}>
           <If when={tokenSummary().length > 0}>
-            <Text style={{ ...codeTextStyle, fontSize: 10.5, lineHeight: 14, color: C.muted }}>
+            <Text
+              style={{
+                ...codeTextStyle,
+                fontSize: 10.5,
+                lineHeight: desktop ? 14 : 16,
+                color: C.muted,
+              }}
+            >
               {tokenSummary()}
             </Text>
           </If>
@@ -1210,8 +1358,8 @@ export function TrajectoryRequest(props: {
               style={{
                 ...codeTextStyle,
                 fontSize: 10.5,
-                lineHeight: 14,
-                color: isError() ? C.danger : C.muted,
+                lineHeight: desktop ? 14 : 16,
+                color: dimText() ? C.muted : isError() ? C.danger : C.muted,
               }}
             >
               {timingSummary()}
@@ -1244,7 +1392,7 @@ function Inspector(props: {
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
-          height: desktop ? 38 : 26,
+          height: desktop ? 38 : 24,
           paddingLeft: 12,
           paddingRight: 8,
           borderBottomWidth: lineWidth(),
@@ -1288,7 +1436,7 @@ function Inspector(props: {
           style={{
             flexDirection: 'row',
             alignItems: 'stretch',
-            height: desktop ? 32 : 22,
+            height: desktop ? 32 : 20,
             paddingHorizontal: 8,
             gap: 2,
             borderBottomWidth: lineWidth(),
@@ -1423,8 +1571,6 @@ export function TrajectoryRequestInspector(props: {
   requestIndex?(): number;
   close(): void;
 }) {
-  const tab = signal<'overview' | 'timing' | 'usage'>('overview');
-
   const timingRows = computed(() => {
     const { startedAt, firstTokenAt, finished } = props.request();
     const totalMs =
@@ -1440,7 +1586,7 @@ export function TrajectoryRequestInspector(props: {
     const outTokens = finished?.usage?.output_tokens ?? undefined;
     const throughput =
       outTokens != null && outTokens > 0 && genMs != null && genMs >= 50
-        ? ((outTokens * 1000) / genMs).toFixed(1) + ' tok/s'
+        ? tr('{speed} tok/s', { speed: formatDecimal((outTokens * 1000) / genMs, 1, 1) })
         : undefined;
 
     return [
@@ -1484,33 +1630,19 @@ export function TrajectoryRequestInspector(props: {
   });
 
   const tokenBarSegments = computed(() => {
-    const usage = props.request().finished?.usage;
-    if (!usage) return [];
-    const items = [
-      { key: 'input', count: usage.input_tokens ?? 0, color: C.accent },
-      { key: 'cacheRead', count: usage.cache_read_tokens ?? 0, color: C.success },
-      { key: 'cacheWrite', count: usage.cache_write_tokens ?? 0, color: C.warning },
-      {
-        key: 'output',
-        count: usage.output_tokens ?? 0,
-        color: isDark() ? '#b6a3f0' : '#6e4fb3',
-      },
-      {
-        key: 'reasoning',
-        count: usage.reasoning_tokens ?? 0,
-        color: isDark() ? '#96a8c6' : '#52607a',
-      },
-    ].filter((item) => item.count > 0);
-    const total = items.reduce((sum, item) => sum + item.count, 0);
-    if (total <= 0) return [];
-    return items.map((item) => ({ ...item, share: item.count / total }));
+    const { violet, slate } = semanticSeries();
+    const colorOf = {
+      input: C.accent,
+      cacheRead: C.success,
+      cacheWrite: C.warning,
+      output: violet,
+      reasoning: slate,
+    } as const;
+    return trajectoryTokenBreakdown(props.request().finished?.usage).map((seg) => ({
+      ...seg,
+      color: colorOf[seg.key],
+    }));
   });
-
-  const tabs = () => [
-    { id: 'overview', label: tr('Overview') },
-    { id: 'timing', label: tr('Timing') },
-    { id: 'usage', label: tr('Token usage') },
-  ];
 
   const isError = () => props.request().finished?.outcome === 'error';
 
@@ -1520,9 +1652,6 @@ export function TrajectoryRequestInspector(props: {
       title={() => requestLabel(props.request(), props.requestIndex?.())}
       subtitle={() => requestStatus(props.request())}
       subtitleColor={() => requestDotColor(props.request())}
-      tabs={tabs}
-      activeTab={tab}
-      onSelectTab={(id) => tab.set(id as 'overview' | 'timing' | 'usage')}
       close={props.close}
     >
       <View style={{ gap: 10 }}>
@@ -1568,7 +1697,7 @@ export function TrajectoryRequestInspector(props: {
             style={{
               padding: 9,
               borderRadius: radius(6),
-              backgroundColor: mix(
+              backgroundColor: surfaceTint(
                 C.surface,
                 isError() ? C.danger : C.warning,
                 isDark() ? 0.16 : 0.1,
@@ -1591,7 +1720,7 @@ export function TrajectoryRequestInspector(props: {
           </View>
         </If>
 
-        <If when={(tab() === 'overview' || tab() === 'timing') && timingRows().length > 0}>
+        <If when={timingRows().length > 0}>
           <InspectorSection title={tr('Timing')}>
             <Each of={timingRows()} key={(row) => row.label}>
               {(row) => <MetricRow label={row().label} value={row().value} />}
@@ -1599,7 +1728,7 @@ export function TrajectoryRequestInspector(props: {
           </InspectorSection>
         </If>
 
-        <If when={(tab() === 'overview' || tab() === 'usage') && usageRows().length > 0}>
+        <If when={usageRows().length > 0}>
           <InspectorSection title={tr('Token usage')}>
             <If when={tokenBarSegments().length > 0}>
               <View
@@ -1651,6 +1780,15 @@ function toolTargetSummary(row: Row): string {
   return '';
 }
 
+function toolStatusLabel(row: Row): string {
+  const result = row.tool?.result;
+  if (!result) return '';
+  if (result.settlement === 'rejected') return tr('Rejected');
+  if (result.settlement === 'unknown') return tr('Unknown');
+  if (result.isError) return tr('Error');
+  return tr('Completed');
+}
+
 function toolResultSummary(
   row: Row,
   progress: ToolActivity['phase'] | null,
@@ -1678,6 +1816,7 @@ export function TrajectoryRecord(props: {
   selected(): boolean;
   activeTurn(): boolean;
   dimmed(): boolean;
+  hasFoldColumn(): boolean;
   progress(): ToolActivity['phase'] | null;
   select(): void;
   canFold(): boolean;
@@ -1696,7 +1835,8 @@ export function TrajectoryRecord(props: {
         props.row().role === 'failure',
     );
   const depth = () => Math.min(3, props.row().tool?.call?.ancestorToolUseIds.length ?? 0);
-  const badgeWidth = () => (desktop ? (isCjkLocale() ? 72 : 86) : 56);
+  const badgeWidth = () => badgeColumnWidth(desktop);
+  const dimText = () => !desktop && props.dimmed() && !props.selected();
 
   const primaryText = () => {
     const row = props.row();
@@ -1718,9 +1858,9 @@ export function TrajectoryRecord(props: {
   const attachmentCount = () => props.row().attachments?.length ?? 0;
 
   const selectedBg = () =>
-    platform.idiom === 'terminal'
-      ? C.raised
-      : mix(C.background, isError() ? C.danger : C.accent, isDark() ? 0.14 : 0.08);
+    desktop
+      ? surfaceTint(C.background, isError() ? C.danger : C.accent, isDark() ? 0.14 : 0.08)
+      : C.raised;
 
   return (
     <View
@@ -1728,11 +1868,11 @@ export function TrajectoryRecord(props: {
         position: 'relative',
         flexDirection: 'row',
         alignItems: 'center',
-        height: desktop ? 30 : 20,
+        height: desktop ? 30 : 16,
         borderBottomWidth: lineWidth(),
         borderBottomColor: C.lineSoft,
         backgroundColor: props.selected() ? selectedBg() : C.background,
-        opacity: props.dimmed() && !props.selected() ? dimmedOpacity() : 1,
+        opacity: desktop && props.dimmed() && !props.selected() ? dimmedOpacity() : 1,
       }}
     >
       <If when={props.activeTurn() && !props.selected()}>
@@ -1743,7 +1883,9 @@ export function TrajectoryRecord(props: {
             top: 0,
             bottom: 0,
             width: 2,
-            backgroundColor: mix(C.background, C.accent, isDark() ? 0.45 : 0.35),
+            backgroundColor: desktop
+              ? surfaceTint(C.background, C.accent, isDark() ? 0.45 : 0.35)
+              : C.accent,
           }}
         />
       </If>
@@ -1758,6 +1900,56 @@ export function TrajectoryRecord(props: {
             backgroundColor: isError() ? C.danger : C.accent,
           }}
         />
+      </If>
+      <If when={props.hasFoldColumn()}>
+        <View
+          style={{
+            width: foldColumnWidth(desktop),
+            marginLeft: 10,
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'flex-start',
+            flexShrink: 0,
+          }}
+        >
+          <If when={props.canFold()}>
+            <Button
+              accessibilityLabel={
+                props.folded() ? tr('Expand tool subcalls') : tr('Collapse tool subcalls')
+              }
+              tooltip={textTooltip(() =>
+                props.folded() ? tr('Expand tool subcalls') : tr('Collapse tool subcalls'),
+              )}
+              onPress={props.toggle!}
+              style={{
+                height: desktop ? 19 : 16,
+                paddingHorizontal: 3,
+                borderRadius: radius(4),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 2,
+                backgroundColor: props.folded() ? C.surface : 'transparent',
+              }}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name={props.folded() ? 'right' : 'down'} size={11} color={C.muted} />
+              <If when={props.subcallCount() > 0}>
+                <Text
+                  style={{
+                    ...codeTextStyle,
+                    fontSize: 10,
+                    lineHeight: desktop ? 13 : 16,
+                    color: C.muted,
+                  }}
+                >
+                  {String(props.subcallCount())}
+                </Text>
+              </If>
+            </Button>
+          </If>
+        </View>
       </If>
       <Button
         accessibilityLabel={tr('Inspect {record}', {
@@ -1774,7 +1966,7 @@ export function TrajectoryRecord(props: {
           flex: 1,
           minWidth: 0,
           borderRadius: 0,
-          paddingLeft: 10,
+          paddingLeft: props.hasFoldColumn() ? 4 : 10,
           paddingRight: 12,
           flexDirection: 'row',
           alignItems: 'center',
@@ -1794,7 +1986,7 @@ export function TrajectoryRecord(props: {
             flexShrink: 0,
           }}
         >
-          <KindBadge kind={kind} />
+          <KindBadge kind={kind} dimmed={dimText} />
         </View>
         <View
           style={{
@@ -1823,7 +2015,13 @@ export function TrajectoryRecord(props: {
               fontSize: isTool() ? 12 : 12.5,
               lineHeight: 16,
               fontWeight: isTool() ? fontWeights.medium : fontWeights.regular,
-              color: kind() === 'failure' ? C.danger : kind() === 'thinking' ? C.secondary : C.text,
+              color: dimText()
+                ? C.muted
+                : kind() === 'failure'
+                  ? C.danger
+                  : kind() === 'thinking'
+                    ? C.secondary
+                    : C.text,
               flexShrink: secondaryText().length > 0 || inlineResult() !== null ? 0 : 1,
               maxWidth: secondaryText().length > 0 ? '48%' : undefined,
               minWidth: 0,
@@ -1837,8 +2035,8 @@ export function TrajectoryRecord(props: {
               style={{
                 ...codeTextStyle,
                 fontSize: 11.5,
-                lineHeight: 15,
-                color: C.secondary,
+                lineHeight: desktop ? 15 : 16,
+                color: dimText() ? C.muted : C.secondary,
                 flex: 1,
                 minWidth: 0,
                 ...ellipsis,
@@ -1857,14 +2055,15 @@ export function TrajectoryRecord(props: {
                 minWidth: 0,
               }}
             >
-              <Text style={{ fontSize: 11, lineHeight: 14, color: C.muted }}>→</Text>
+              <Text style={{ fontSize: 11, lineHeight: desktop ? 14 : 16, color: C.muted }}>→</Text>
               <Text
                 style={{
                   ...codeTextStyle,
                   fontSize: 11.5,
-                  lineHeight: 15,
-                  color:
-                    inlineResult()!.tone === 'danger'
+                  lineHeight: desktop ? 15 : 16,
+                  color: dimText()
+                    ? C.muted
+                    : inlineResult()!.tone === 'danger'
                       ? C.danger
                       : inlineResult()!.tone === 'warning'
                         ? C.warning
@@ -1890,7 +2089,14 @@ export function TrajectoryRecord(props: {
               }}
             >
               <Icon name="paperclip" size={10} color={C.muted} />
-              <Text style={{ ...codeTextStyle, fontSize: 10, lineHeight: 13, color: C.muted }}>
+              <Text
+                style={{
+                  ...codeTextStyle,
+                  fontSize: 10,
+                  lineHeight: desktop ? 13 : 16,
+                  color: C.muted,
+                }}
+              >
                 {String(attachmentCount())}
               </Text>
             </View>
@@ -1900,7 +2106,7 @@ export function TrajectoryRecord(props: {
           style={{
             ...codeTextStyle,
             fontSize: 11,
-            lineHeight: 14,
+            lineHeight: desktop ? 14 : 16,
             color: C.muted,
             flexShrink: 0,
           }}
@@ -1908,38 +2114,6 @@ export function TrajectoryRecord(props: {
           {timestamp(props.row())}
         </Text>
       </Button>
-      <If when={props.canFold()}>
-        <Button
-          accessibilityLabel={
-            props.folded() ? tr('Expand tool subcalls') : tr('Collapse tool subcalls')
-          }
-          tooltip={textTooltip(() =>
-            props.folded() ? tr('Expand tool subcalls') : tr('Collapse tool subcalls'),
-          )}
-          onPress={props.toggle!}
-          style={{
-            position: 'absolute',
-            left: 8,
-            height: 19,
-            paddingHorizontal: 4,
-            borderRadius: radius(4),
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 2,
-            backgroundColor: props.folded() ? C.surface : 'transparent',
-          }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
-        >
-          <Icon name={props.folded() ? 'right' : 'down'} size={11} color={C.muted} />
-          <If when={props.subcallCount() > 0}>
-            <Text style={{ ...codeTextStyle, fontSize: 10, lineHeight: 13, color: C.muted }}>
-              {String(props.subcallCount())}
-            </Text>
-          </If>
-        </Button>
-      </If>
     </View>
   );
 }
@@ -1974,17 +2148,19 @@ export function TrajectoryInspector(props: {
         value: row.timestamp != null ? timelineTime(row.timestamp, true) : '',
       },
     ];
-    if (row.closedAt != null && row.timestamp != null && row.closedAt >= row.timestamp) {
+    const durationMs = toolRecordedDurationMs(row);
+    if (durationMs != null) {
       rows.push({
         label: tr('Duration'),
-        value: formatDuration(row.closedAt - row.timestamp, 'milliseconds'),
+        value: formatDuration(durationMs, 'milliseconds'),
       });
     }
     if (row.tool?.call?.name) {
       rows.push({ label: tr('Tool'), value: row.tool.call.name });
     }
-    if (row.tool?.result?.settlement) {
-      rows.push({ label: tr('Details'), value: row.tool.result.settlement });
+    const status = toolStatusLabel(row);
+    if (status) {
+      rows.push({ label: tr('Status'), value: status });
     }
     if (row.attachments && row.attachments.length > 0) {
       rows.push({ label: tr('Attachments'), value: formatCount(row.attachments.length) });
@@ -2065,6 +2241,9 @@ export function TrajectoryInspector(props: {
             </If>
             <If when={Boolean(props.row().tool?.call?.origin)}>
               <MetricRow label="origin" value={props.row().tool!.call!.origin} />
+            </If>
+            <If when={Boolean(props.row().tool?.result?.settlement)}>
+              <MetricRow label="settlement" value={props.row().tool!.result!.settlement!} />
             </If>
             <If when={props.row().timestamp != null}>
               <MetricRow label="timestamp" value={String(props.row().timestamp)} />

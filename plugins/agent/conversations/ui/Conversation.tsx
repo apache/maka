@@ -184,12 +184,13 @@ import {
   trajectoryRecordMatches,
   trajectoryRecordKey,
   trajectoryTurnKey,
+  trajectorySelectionRange,
   trajectoryTimeline,
   trajectoryTimelineKeysInRange,
   trajectoryTimelineTurnsInRange,
   visibleTrajectory,
   type TrajectoryEntry,
-  type TrajectoryRange,
+  type TrajectorySelection,
 } from '../../../../products/maka/workbench/app/trajectory';
 import { thinkingSummary } from '../../../../products/maka/workbench/app/thinkingSummary';
 import type {
@@ -804,7 +805,7 @@ export function Conversation(props: ConversationProps) {
   const notice = createTransientText();
   const reading = signal<'chat' | 'trajectory'>('chat');
   const trajectoryQuery = signal('');
-  const trajectoryRange = signal<TrajectoryRange | null>(null);
+  const trajectoryRange = signal<TrajectorySelection | null>(null);
   const trajectoryDurationMode = signal(false);
   const trajectoryFiltering = () => !!trajectoryQuery().trim();
   const trajectoryCollapsed = signal<ReadonlySet<string>>(new Set());
@@ -1506,15 +1507,18 @@ export function Conversation(props: ConversationProps) {
   const trajectoryOverview = computed(() =>
     trajectoryTimeline(
       trajectory(),
-      currentRow,
+      projection().rowsById,
       trajectoryDurationMode() ? 'duration' : 'sequence',
     ),
   );
+  const trajectoryResolvedRange = computed(() =>
+    trajectorySelectionRange(trajectoryOverview(), trajectoryRange()),
+  );
   const trajectoryRangeKeys = computed(() =>
-    trajectoryTimelineKeysInRange(trajectoryOverview(), trajectoryRange()),
+    trajectoryTimelineKeysInRange(trajectoryOverview(), trajectoryResolvedRange()),
   );
   const trajectoryRangeTurns = computed(() =>
-    trajectoryTimelineTurnsInRange(trajectoryOverview(), trajectoryRange()),
+    trajectoryTimelineTurnsInRange(trajectoryOverview(), trajectoryResolvedRange()),
   );
   const trajectorySearchKeys = computed<ReadonlySet<string> | null>(() => {
     const query = trajectoryQuery().trim().toLocaleLowerCase();
@@ -2212,22 +2216,26 @@ export function Conversation(props: ConversationProps) {
     trajectorySelection.set(null);
     if (!historyFollowPaused() && atHistoryTail()) resumeHistoryFollowing();
   };
-  const selectTrajectoryRange = (range: TrajectoryRange | null) => {
+  const selectTrajectoryRange = (selection: TrajectorySelection | null) => {
     cancelPendingRestore();
     batch(() => {
-      trajectoryRange.set(range);
-      if (range) historyFollowPaused.set(true);
+      trajectoryRange.set(selection);
+      if (selection) historyFollowPaused.set(true);
     });
-    if (!range) return;
+    if (!selection) return;
     const rangeKeys = trajectoryRangeKeys();
     const rangeTurns = trajectoryRangeTurns();
     const entries = display();
-    const firstIndex = entries.findIndex((entry) => {
-      if (entry.kind === 'trajectory-turn') return Boolean(rangeTurns?.has(entry.turnKey));
-      if (entry.kind === 'trajectory-request' || entry.kind === 'trajectory-record')
-        return Boolean(rangeKeys?.has(entry.key));
-      return false;
-    });
+    let firstIndex = entries.findIndex(
+      (entry) =>
+        (entry.kind === 'trajectory-request' || entry.kind === 'trajectory-record') &&
+        Boolean(rangeKeys?.has(entry.key)),
+    );
+    if (firstIndex < 0) {
+      firstIndex = entries.findIndex(
+        (entry) => entry.kind === 'trajectory-turn' && Boolean(rangeTurns?.has(entry.turnKey)),
+      );
+    }
     if (firstIndex >= 0) {
       list?.scrollToIndex({ index: firstIndex, viewPosition: 0.08, animated: false });
     }
@@ -2238,7 +2246,7 @@ export function Conversation(props: ConversationProps) {
     cancelPendingRestore();
     batch(() => {
       trajectoryQuery.set('');
-      if (trajectoryRange() !== null) {
+      if (trajectoryResolvedRange() !== null) {
         const inRange =
           entry.kind === 'trajectory-turn'
             ? Boolean(trajectoryRangeTurns()?.has(entry.turnKey))
@@ -2380,7 +2388,7 @@ export function Conversation(props: ConversationProps) {
     if (
       historyMaxOffset - offset > historyFollowThreshold ||
       (!historyFollowPaused() && innerReader() === null) ||
-      (reading() === 'trajectory' && trajectoryRange() !== null) ||
+      (reading() === 'trajectory' && trajectoryResolvedRange() !== null) ||
       !atHistoryTail()
     )
       return;
@@ -6310,6 +6318,7 @@ export function Conversation(props: ConversationProps) {
                 dimmed={() =>
                   trajectoryRangeKeys() !== null && !trajectoryRangeKeys()!.has(initial.key)
                 }
+                hasFoldColumn={() => !trajectoryFiltering() && trajectoryParents().size > 0}
                 select={inputAction(selectTrajectory, initial.key)}
               />
             );
@@ -6330,6 +6339,7 @@ export function Conversation(props: ConversationProps) {
                 }
                 progress={() => (row().tool ? toolProgress(row().tool!.toolUseId) : null)}
                 select={inputAction(selectTrajectory, initial.key)}
+                hasFoldColumn={() => !trajectoryFiltering() && trajectoryParents().size > 0}
                 canFold={() =>
                   !trajectoryFiltering() &&
                   initial.toolKey !== undefined &&
@@ -7164,7 +7174,7 @@ export function Conversation(props: ConversationProps) {
               }
               hasOlder={() => historyWindow()?.before != null}
               loadOlder={loadOlder}
-              hasRange={() => trajectoryRange() !== null}
+              hasRange={() => trajectoryResolvedRange() !== null}
               clearRange={() => selectTrajectoryRange(null)}
             />
             <TrajectoryOverview
@@ -7264,7 +7274,7 @@ export function Conversation(props: ConversationProps) {
                 !historyFollowPaused() &&
                 innerReader() === null &&
                 selectedTrajectory() === null &&
-                (reading() !== 'trajectory' || trajectoryRange() === null) &&
+                (reading() !== 'trajectory' || trajectoryResolvedRange() === null) &&
                 navigation() === null
                   ? { autoscrollToBottomThreshold: historyFollowThreshold }
                   : {}

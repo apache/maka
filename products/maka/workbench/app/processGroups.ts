@@ -39,6 +39,7 @@ export type ProcessRow = Pick<
   | 'tool'
   | 'turnId'
   | 'importedTurn'
+  | 'timestamp'
   | 'timing'
   | 'foldedWork'
   | 'work'
@@ -287,8 +288,13 @@ export function sameProcessRows(
         (row.order?.itemIndex ?? 0) === (next.order?.itemIndex ?? 0) &&
         Boolean(row.tool) === Boolean(next.tool) &&
         row.tool?.toolUseId === next.tool?.toolUseId &&
+        row.timestamp === next.timestamp &&
         Boolean(row.tool?.call) === Boolean(next.tool?.call) &&
+        row.tool?.call?.pending === next.tool?.call?.pending &&
         Boolean(row.tool?.result) === Boolean(next.tool?.result) &&
+        row.tool?.result?.isError === next.tool?.result?.isError &&
+        row.tool?.result?.settlement === next.tool?.result?.settlement &&
+        row.tool?.result?.details?.durationMs === next.tool?.result?.details?.durationMs &&
         row.finalOutput === next.finalOutput &&
         row.finalAnswer === next.finalAnswer &&
         row.sourceCitation === next.sourceCitation &&
