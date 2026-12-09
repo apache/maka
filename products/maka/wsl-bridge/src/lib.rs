@@ -25,6 +25,10 @@
 //! 2. Host `Connect` anchor stream, opened before completing the residency handoff.
 //! 3. Subsequent streams: unmodified Host IPC channels.
 
+pub mod bootstrap;
+pub mod distro;
+pub mod paths;
+
 use serde::{Deserialize, Serialize};
 use std::{future::poll_fn, io, task::Poll};
 use tokio::{
