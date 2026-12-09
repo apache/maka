@@ -312,6 +312,7 @@ async fn shell(
         "mode",
         "revision",
         "exitCode",
+        "durationMs",
         "output",
         "failureMessage",
     ];
@@ -347,7 +348,14 @@ async fn shell(
         return Ok(None);
     }
     let mut metadata = serde_json::Map::new();
-    for name in ["kind", "status", "mode", "revision", "exitCode"] {
+    for name in [
+        "kind",
+        "status",
+        "mode",
+        "revision",
+        "exitCode",
+        "durationMs",
+    ] {
         if !shell_run && matches!(name, "mode" | "revision") {
             continue;
         }
