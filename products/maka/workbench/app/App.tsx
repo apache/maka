@@ -66,7 +66,7 @@ import {
   type ConversationSessionHandle,
   type ConversationPreviewHandle,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
+import { Application, currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
 import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
 import { settingsValue } from './settingsOperations';
@@ -131,16 +131,21 @@ import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
+import { EnvironmentSwitcher, WslActivationPanel } from './EnvironmentSwitcher';
 import { ConnectComputer, RootEmptyState, RootSidebar } from './RootSidebar';
 import { WorkspacePicker } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
 import {
+  activateWsl,
   connectRoot,
+  initialWslDistro,
   listRoots,
+  listWslEnvironments,
   mutateRoot,
   notifyNetworkChange,
   pendingRootWrites,
   refreshDirectory,
+  refreshWslEnvironments,
   rootClient,
   scopeRoot,
 } from './rootClient';
@@ -151,6 +156,7 @@ import {
   type ProjectCheckout,
   type RootInfo,
   type ScopedSessionRef,
+  type WslEnvironmentInfo,
 } from './scopedRoots';
 import { errorText, renderText, UiError } from './text';
 
@@ -164,6 +170,7 @@ type Configuration = {
 type SavedRoot = {
   selection: Selection;
   showComputers?: boolean;
+  activeWslDistro?: string | null;
   targetRootId?: string;
   sideSessionIds?: string[];
   sidebarExpanded: boolean;
@@ -199,7 +206,13 @@ function App(
   const selected = computed(() => (selection().kind === 'agent' ? selection().sessionId : null));
   const rootId = computed(() => selection().rootId);
   const isLocal = () => platform.os !== 'web' && rootId() === localRootId;
-  const showComputers = signal(saved?.showComputers ?? (!isLocal() || platform.os === 'web'));
+  const activeWslDistro = signal<string | null>(saved?.activeWslDistro ?? null);
+  const wslEnvs = signal<WslEnvironmentInfo[]>([]);
+  const activatingWsl = signal<{ distro: string; overrideRoot?: string } | null>(null);
+  const wslError = signal<string | null>(null);
+  const showComputers = signal(
+    saved?.showComputers ?? ((!isLocal() && !saved?.activeWslDistro) || platform.os === 'web'),
+  );
   const computersDialog = signal(false);
   const serverSearch = signal(false);
   const roots = signal<RootInfo[]>([]);
@@ -292,7 +305,7 @@ function App(
   const creates = createRootWrites('create', mutateRoot, onWritesChanged);
   const writeLoads = signal(new Map<string, symbol | true>());
   const canWrite = (root: RootInfo) =>
-    root.kind === 'local' || writeLoads().get(root.rootId) === true;
+    root.kind === 'local' || root.kind === 'wsl' || writeLoads().get(root.rootId) === true;
   const retryCreation = () => {
     writesChanged();
     const root = target();
@@ -481,10 +494,337 @@ function App(
       message: renderText(errorText(reason, 'Could not load computers.')),
     });
   const routeKey = 'maka.workbench.selectedRoot.' + localRootId;
-  if (!saved && !nativeHost.initialSession) {
+  const wslEnvKey = 'maka.workbench.activeWslDistro.' + localRootId;
+  const persistWslDistro = (distro: string | null) => {
+    const write =
+      distro === null ? Storage.removeItem(wslEnvKey) : Storage.setItem(wslEnvKey, distro);
+    void write.catch(reportRoots);
+  };
+  const parseWslLaunchArgs = (
+    args: readonly string[],
+  ): { distro: string; overrideRoot?: string } | null => {
+    let distro: string | null = null;
+    let overrideRoot: string | undefined;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === '--wsl' && i + 1 < args.length && args[i + 1]) {
+        distro = args[++i]!;
+      } else if (arg?.startsWith('--wsl=') && arg.length > '--wsl='.length) {
+        distro = arg.slice('--wsl='.length);
+      } else if (arg === '--wsl-root' && i + 1 < args.length && args[i + 1]) {
+        overrideRoot = args[++i]!;
+      } else if (arg?.startsWith('--wsl-root=') && arg.length > '--wsl-root='.length) {
+        overrideRoot = arg.slice('--wsl-root='.length);
+      }
+    }
+    return distro ? { distro, ...(overrideRoot ? { overrideRoot } : {}) } : null;
+  };
+  let wslActivationGen = 0;
+  let wslLeaveCheckGen = 0;
+  const leaveRoomWorkspace = async (): Promise<boolean> => {
+    const room = roomWorkspace();
+    if (!room) return true;
+    if (room.leave) return await room.leave();
+    await room.flush();
+    return true;
+  };
+  const replaceDistroRoot = (distro: string, confirmed: RootInfo) => {
+    roots.update((current) => [
+      ...current.filter(
+        (item) =>
+          item.rootId !== confirmed.rootId && !(item.kind === 'wsl' && item.wslDistro === distro),
+      ),
+      confirmed,
+    ]);
+  };
+  const supersedePendingOverride = (pending: { distro: string; overrideRoot?: string } | null) => {
+    if (
+      pending?.overrideRoot &&
+      roots().some(
+        (root) => root.kind === 'wsl' && root.wslDistro === pending.distro && root.connected,
+      )
+    ) {
+      const targetDistro = pending.distro;
+      void activateWsl(targetDistro)
+        .then((confirmed) => {
+          if (!alive) return;
+          replaceDistroRoot(targetDistro, confirmed);
+          void refreshRoots().catch(reportRoots);
+        })
+        .catch(() => {
+          if (alive) void refreshRoots().catch(reportRoots);
+        });
+    }
+  };
+  const currentOfflineWslDistro = () => {
+    const root = currentRoot();
+    if (!root || root.kind !== 'wsl' || root.connected || currentReconnectingLive()) return null;
+    return root.wslDistro ?? null;
+  };
+  const selectWslEnvironment = async (
+    distro: string,
+    options?: { restoreSelection?: Selection; overrideRoot?: string },
+  ) => {
+    const startGen = wslActivationGen;
+    const startNavGen = navigationGeneration;
+    const leaveGen = ++wslLeaveCheckGen;
+    const buildSelection = (nextRootId: string): Selection =>
+      options?.restoreSelection && options.restoreSelection.rootId === nextRootId
+        ? options.restoreSelection
+        : { rootId: nextRootId, sessionId: null, kind: 'agent' };
+
+    // Verify active panes (including an open Room workspace) can leave BEFORE incrementing
+    // wslActivationGen so a vetoed selection never orphans an in-flight activation's cleanup.
+    const panes = [
+      session(),
+      ...sides().map((pane) => pane.handle()),
+      sideCard()?.pane()?.handle(),
+    ];
+    try {
+      if (selection().kind === 'room') {
+        if (!(await leaveRoomWorkspace())) return;
+        if (
+          !alive ||
+          wslLeaveCheckGen !== leaveGen ||
+          wslActivationGen !== startGen ||
+          navigationGeneration !== startNavGen
+        ) {
+          return;
+        }
+      }
+      if ((await Promise.all(panes.map((pane) => pane?.leave()))).includes(false)) return;
+      if (
+        !alive ||
+        wslLeaveCheckGen !== leaveGen ||
+        wslActivationGen !== startGen ||
+        navigationGeneration !== startNavGen ||
+        !(await closeLauncher())
+      ) {
+        return;
+      }
+      if (
+        !alive ||
+        wslLeaveCheckGen !== leaveGen ||
+        wslActivationGen !== startGen ||
+        navigationGeneration !== startNavGen
+      ) {
+        return;
+      }
+    } catch {
+      return;
+    }
+    const gen = ++wslActivationGen;
+    // Capture navigation intent at selection time so if the user navigates elsewhere while WSL
+    // is activating, the connection still finishes in the background without hijacking the view.
+    const navGen = ++navigationGeneration;
+
+    const existing = !options?.overrideRoot
+      ? roots().find((root) => root.kind === 'wsl' && root.wslDistro === distro && root.connected)
+      : undefined;
+    if (existing) {
+      const pending = activatingWsl();
+      if (pending && pending.distro !== distro) {
+        supersedePendingOverride(pending);
+      }
+      let confirmed: RootInfo;
+      try {
+        confirmed = await activateWsl(distro);
+      } catch (reason) {
+        if (alive) {
+          void refreshRoots().catch(reportRoots);
+          void listWslEnvironments()
+            .then((latest) => {
+              if (alive) wslEnvs.set(latest);
+            })
+            .catch(() => {});
+        }
+        if (!alive || wslActivationGen !== gen || navigationGeneration !== navGen) return;
+        batch(() => {
+          activatingWsl.set({ distro });
+          wslError.set(renderText(errorText(reason, 'Could not connect to WSL.')));
+          showComputers.set(false);
+        });
+        return;
+      }
+      if (!alive || wslActivationGen !== gen || navigationGeneration !== navGen) {
+        if (alive) {
+          replaceDistroRoot(distro, confirmed);
+          void refreshRoots().catch(reportRoots);
+        }
+        return;
+      }
+      replaceDistroRoot(distro, confirmed);
+      if (confirmed.rootId !== existing.rootId) {
+        void refreshRoots().catch(reportRoots);
+      }
+      batch(() => {
+        activatingWsl.set(null);
+        wslError.set(null);
+      });
+      const switched = await switchSelection(
+        buildSelection(confirmed.rootId),
+        () => alive && !blocked() && navigationGeneration === navGen,
+      );
+      if (switched && alive && wslActivationGen === gen && navigationGeneration === navGen) {
+        chooseTarget(confirmed.rootId);
+      }
+      return;
+    }
+
+    const previousPending = activatingWsl();
+    if (previousPending && previousPending.distro !== distro) {
+      supersedePendingOverride(previousPending);
+    }
+
+    batch(() => {
+      activatingWsl.set({
+        distro,
+        ...(options?.overrideRoot ? { overrideRoot: options.overrideRoot } : {}),
+      });
+      wslError.set(null);
+      showComputers.set(false);
+    });
+    const clearOwnedActivationPanel = () => {
+      if (alive && wslActivationGen === gen && activatingWsl() !== null) {
+        batch(() => {
+          activatingWsl.set(null);
+          wslError.set(null);
+        });
+      }
+    };
+    try {
+      const info = await activateWsl(distro, options?.overrideRoot);
+      if (!alive || wslActivationGen !== gen || navigationGeneration !== navGen) {
+        if (alive) {
+          replaceDistroRoot(distro, info);
+          void refreshRoots().catch(reportRoots);
+          void listWslEnvironments()
+            .then((latest) => {
+              if (alive) wslEnvs.set(latest);
+            })
+            .catch(() => {});
+          clearOwnedActivationPanel();
+        }
+        return;
+      }
+      const [latestEnvs] = await Promise.all([
+        listWslEnvironments().catch(() => wslEnvs()),
+        refreshRoots().catch(reportRoots),
+      ]);
+      if (!alive || wslActivationGen !== gen || navigationGeneration !== navGen) {
+        clearOwnedActivationPanel();
+        return;
+      }
+      wslEnvs.set(latestEnvs);
+      replaceDistroRoot(distro, info);
+      const switched = await switchSelection(
+        buildSelection(info.rootId),
+        () => alive && !blocked() && navigationGeneration === navGen,
+      );
+      if (!alive || wslActivationGen !== gen || navigationGeneration !== navGen) {
+        clearOwnedActivationPanel();
+        return;
+      }
+      activatingWsl.set(null);
+      if (switched) {
+        chooseTarget(info.rootId);
+      }
+    } catch (reason) {
+      if (alive) {
+        void listWslEnvironments()
+          .then((latest) => {
+            if (alive) wslEnvs.set(latest);
+          })
+          .catch(() => {});
+      }
+      if (!alive || wslActivationGen !== gen) return;
+      if (navigationGeneration !== navGen) {
+        clearOwnedActivationPanel();
+        return;
+      }
+      wslError.set(renderText(errorText(reason, 'Could not connect to WSL.')));
+    }
+  };
+  const selectWindowsEnvironment = () => {
+    wslLeaveCheckGen++;
+    wslActivationGen++;
+    supersedePendingOverride(activatingWsl());
+    batch(() => {
+      activatingWsl.set(null);
+      wslError.set(null);
+    });
+    void showLocal();
+  };
+  effect(() => {
+    const pollingActivation = activatingWsl() !== null && wslError() === null;
+    const pollingReconnect = currentReconnectingLive() && currentRoot()?.kind === 'wsl';
+    const offlineWsl = currentOfflineWslDistro() !== null;
+    if (!pollingActivation && !pollingReconnect && !offlineWsl) return;
+    const poll = () => {
+      void listWslEnvironments()
+        .then((latest) => {
+          if (alive) wslEnvs.set(latest);
+        })
+        .catch(() => {});
+    };
+    poll();
+    if (!pollingActivation && !pollingReconnect) return;
+    const timer = setInterval(poll, 500);
+    cleanup(() => clearInterval(timer));
+  });
+  if (desktopAvailable && platform.os !== 'web') {
+    cleanup(
+      Application.on('secondInstance', ({ args }) => {
+        const launch = parseWslLaunchArgs(args);
+        if (launch && alive) {
+          void refreshWslEnvironments()
+            .then((envs) => {
+              if (alive) wslEnvs.set(envs);
+            })
+            .catch(() => {});
+          void selectWslEnvironment(launch.distro, { overrideRoot: launch.overrideRoot });
+        }
+      }),
+    );
+  }
+  if (platform.os !== 'web') {
+    const requestedWsl = saved ? null : initialWslDistro();
+    void refreshWslEnvironments()
+      .then((envs) => {
+        if (!alive) return;
+        wslEnvs.set(envs);
+        if (saved) {
+          if (
+            saved.activeWslDistro &&
+            envs.some((e) => e.distro === saved.activeWslDistro && e.wslVersion !== 1)
+          ) {
+            void selectWslEnvironment(saved.activeWslDistro, {
+              restoreSelection: saved.selection,
+            });
+          }
+          return;
+        }
+        if (requestedWsl) {
+          void selectWslEnvironment(requestedWsl);
+          return;
+        }
+        if (!nativeHost.initialSession) {
+          void Storage.getItem(wslEnvKey)
+            .then((storedDistro) => {
+              if (!alive || !storedDistro || navigationGeneration !== 0) return;
+              if (envs.some((e) => e.distro === storedDistro && e.wslVersion !== 1)) {
+                void selectWslEnvironment(storedDistro);
+              }
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
+  if (!saved && !nativeHost.initialSession && !initialWslDistro()) {
     void Storage.getItem(routeKey)
       .then((stored) => {
-        if (!stored || !alive || navigationGeneration !== 0) return;
+        if (!stored || !alive || navigationGeneration !== 0 || activeWslDistro() !== null) return;
         const route: unknown = JSON.parse(stored);
         if (
           route &&
@@ -503,8 +843,9 @@ function App(
       .catch(reportRoots);
   }
   const persistSelection = (next: Selection) => {
+    const nextRoot = roots().find((root) => root.rootId === next.rootId);
     const write =
-      next.rootId === localRootId
+      next.rootId === localRootId || nextRoot?.kind === 'wsl'
         ? Storage.removeItem(routeKey)
         : Storage.setItem(routeKey, JSON.stringify(next));
     void write.catch(reportRoots);
@@ -555,7 +896,10 @@ function App(
   const hasRemote = () => roots().some((root) => root.kind === 'remote');
   const hasReconnectingRemote = computed(() =>
     roots().some(
-      (root) => root.kind === 'remote' && !root.connected && root.state === 'reconnecting',
+      (root) =>
+        (root.kind === 'remote' || root.kind === 'wsl') &&
+        !root.connected &&
+        root.state === 'reconnecting',
     ),
   );
   const directoryPollMs = computed(() =>
@@ -879,7 +1223,7 @@ function App(
     const changesRoot = original.rootId !== next.rootId;
     try {
       if (original.kind === 'room') {
-        await roomWorkspace()?.flush();
+        if (!(await leaveRoomWorkspace())) return false;
         if (!current()) return false;
       }
       if (changesRoot || next.kind === 'room') {
@@ -915,10 +1259,24 @@ function App(
       }
       if (next.kind === 'agent' && next.sessionId !== original.sessionId) lastAgent.set(next);
       else if (changesRoot) lastAgent.set(null);
+      const nextRoot = roots().find((root) => root.rootId === next.rootId);
       batch(() => {
         settingsOpened.set(false);
+        activatingWsl.set(null);
+        wslError.set(null);
         setSelection(next);
-        if (changesRoot && next.rootId !== localRootId) showComputers.set(true);
+        if (changesRoot) {
+          if (nextRoot?.kind === 'wsl') {
+            const distro = nextRoot.wslDistro ?? null;
+            activeWslDistro.set(distro);
+            persistWslDistro(distro);
+            showComputers.set(false);
+          } else {
+            activeWslDistro.set(null);
+            persistWslDistro(null);
+            if (next.rootId !== localRootId) showComputers.set(true);
+          }
+        }
       });
       return true;
     } catch (reason) {
@@ -1472,7 +1830,14 @@ function App(
     if (id !== undefined && (await closeLauncher())) await showSession(id);
   };
   const openComputers = () => {
-    showComputers.set(true);
+    if (activatingWsl() !== null) {
+      navigationGeneration++;
+    }
+    batch(() => {
+      activatingWsl.set(null);
+      wslError.set(null);
+      showComputers.set(true);
+    });
     if (!shell.sidebarDocked()) computersDialog.set(true);
     checkConnections();
   };
@@ -1499,6 +1864,12 @@ function App(
         { rootId: nextRootId, sessionId: null, kind: 'agent' },
         () => alive && !blocked() && navigationGeneration === generation,
       );
+    } else if (activatingWsl() !== null) {
+      navigationGeneration++;
+      batch(() => {
+        activatingWsl.set(null);
+        wslError.set(null);
+      });
     }
   };
   const targetCreating = () => {
@@ -1628,6 +1999,7 @@ function App(
       return {
         selection: selection(),
         showComputers: showComputers(),
+        activeWslDistro: activeWslDistro(),
         targetRootId: targetRootId(),
         sideSessionIds: besides(),
         sidebarExpanded: sidebarExpanded(),
@@ -1723,16 +2095,35 @@ function App(
           navigation={() => (
             <If
               when={showComputers()}
-              else={runtime.renderView(
-                configuration.navigation,
-                conversationNavigationView,
-                {
-                  shell,
-                  openRooms: () => void switchWorkspace('rooms'),
-                  openComputers,
-                },
-                { loading: () => <SidebarListSkeleton /> },
-              )}
+              else={
+                <View style={{ flex: 1, minHeight: 0 }}>
+                  <If when={wslEnvs().length > 0}>
+                    <EnvironmentSwitcher
+                      environments={wslEnvs}
+                      activeDistro={() =>
+                        currentRoot()?.kind === 'wsl'
+                          ? (currentRoot()?.wslDistro ?? activeWslDistro())
+                          : null
+                      }
+                      activating={() => activatingWsl()?.distro ?? null}
+                      selectWindows={selectWindowsEnvironment}
+                      selectWsl={(distro) => void selectWslEnvironment(distro)}
+                    />
+                  </If>
+                  <If when={viewRuntime()?.ready()} else={<SidebarListSkeleton />}>
+                    {viewRuntime()?.renderView(
+                      configuration.navigation,
+                      conversationNavigationView,
+                      {
+                        shell,
+                        openRooms: () => void switchWorkspace('rooms'),
+                        openComputers,
+                      },
+                      { loading: () => <SidebarListSkeleton /> },
+                    )}
+                  </If>
+                </View>
+              }
             >
               {fleetSidebar()}
             </If>
@@ -1769,44 +2160,84 @@ function App(
             </View>
           </If>
           <If
-            when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
+            when={activatingWsl() !== null}
             else={
               <If
-                when={showEmptyRoot()}
+                when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
                 else={
                   <If
-                    when={viewRuntime()?.ready()}
+                    when={showEmptyRoot()}
                     else={
-                      selected() !== null
-                        ? withFallbackHeader(<ConversationSkeleton />)
-                        : emptyRootView()
+                      <If
+                        when={viewRuntime()?.ready()}
+                        else={
+                          selected() !== null || !showComputers()
+                            ? withFallbackHeader(<ConversationSkeleton />)
+                            : emptyRootView()
+                        }
+                      >
+                        {viewRuntime()?.renderView(
+                          configuration.session,
+                          conversationSessionView,
+                          {
+                            shell,
+                            attach: session.set,
+                          },
+                          { loading: () => withFallbackHeader(<ConversationSkeleton />) },
+                        )}
+                      </If>
                     }
                   >
-                    {viewRuntime()?.renderView(
-                      configuration.session,
-                      conversationSessionView,
-                      {
-                        shell,
-                        attach: session.set,
-                      },
-                      { loading: () => withFallbackHeader(<ConversationSkeleton />) },
-                    )}
+                    {emptyRootView()}
                   </If>
                 }
               >
-                {emptyRootView()}
+                <If
+                  when={currentOfflineWslDistro() !== null}
+                  else={withFallbackHeader(
+                    <MirrorBrowser
+                      root={currentRoot()}
+                      selection={scopedSelection}
+                      open={openScoped}
+                      local={() => void showLocal()}
+                    />,
+                    currentRoot()?.name,
+                  )}
+                >
+                  <WslActivationPanel
+                    distro={currentOfflineWslDistro()!}
+                    environment={() =>
+                      wslEnvs().find((e) => e.distro === currentOfflineWslDistro())
+                    }
+                    error={() =>
+                      currentRoot()?.lastError ??
+                      wslEnvs().find((e) => e.distro === currentOfflineWslDistro())?.lastError ??
+                      tr('Offline')
+                    }
+                    retry={() => {
+                      const distro = currentOfflineWslDistro();
+                      if (distro) void selectWslEnvironment(distro);
+                    }}
+                    backToWindows={selectWindowsEnvironment}
+                  />
+                </If>
               </If>
             }
           >
-            {withFallbackHeader(
-              <MirrorBrowser
-                root={currentRoot()}
-                selection={scopedSelection}
-                open={openScoped}
-                local={() => void showLocal()}
-              />,
-              currentRoot()?.name,
-            )}
+            <WslActivationPanel
+              distro={activatingWsl()!.distro}
+              environment={() => wslEnvs().find((e) => e.distro === activatingWsl()?.distro)}
+              error={wslError}
+              retry={() => {
+                const pending = activatingWsl();
+                if (pending) {
+                  void selectWslEnvironment(pending.distro, {
+                    overrideRoot: pending.overrideRoot,
+                  });
+                }
+              }}
+              backToWindows={selectWindowsEnvironment}
+            />
           </If>
         </Workbench>
         <If when={!shell.sidebarDocked() && !isCompactViewport() && platform.os !== 'web'}>

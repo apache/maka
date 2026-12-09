@@ -205,6 +205,13 @@ export function RoomView(props: {
       }
       await whenSessionScrollIdle();
     },
+    async leave() {
+      if (sideAgentId() !== null && sideHandle) {
+        if (!(await sideHandle.leave())) return false;
+      }
+      await rooms.flush();
+      return true;
+    },
     agentPane: () => ({
       sessionId: sideAgentId,
       handle: () => sideHandle,

@@ -4276,5 +4276,16 @@
   "Generate image": "이미지 생성",
   "Aspect ratio": "화면 비율",
   "Saved to": "저장 위치",
-  "Revised prompt": "수정된 프롬프트"
+  "Revised prompt": "수정된 프롬프트",
+  "Message or run a task…": "메시지를 보내거나 작업을 시작하세요…",
+  "Reason not your worker": "대상 세션에 대한 권한이 거부되었습니다",
+  "Switch environment": "환경 전환",
+  "WSL 1 (unsupported)": "WSL 1(지원되지 않음)",
+  "Checking WSL…": "WSL 확인 중…",
+  "Downloading Maka runtime…": "Maka 런타임 다운로드 중…",
+  "Installing Maka runtime…": "Maka 런타임 설치 중…",
+  "Initializing WSL environment…": "WSL 환경 초기화 중…",
+  "Starting WSL Host…": "WSL 호스트 시작 중…",
+  "Back to Windows": "Windows로 돌아가기",
+  "Could not connect to WSL.": "WSL에 연결할 수 없습니다."
 }

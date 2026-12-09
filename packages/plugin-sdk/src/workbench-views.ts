@@ -350,6 +350,7 @@ export interface RoomWorkspaceHandle {
   title(): string;
   open(sessionId: string): Promise<boolean>;
   flush(): Promise<void>;
+  leave?(): Promise<boolean>;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
   /** Agent conversation currently inspected beside the room, if any. */
