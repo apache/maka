@@ -20,6 +20,7 @@
 //! Root-owned connection catalog and credential vault. These are control
 //! authorities, never model history, and their public revisions are independent.
 pub mod access;
+pub mod bootstrap_export;
 mod catalog;
 mod changes;
 pub mod channels;

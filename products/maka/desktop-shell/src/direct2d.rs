@@ -17,136 +17,22 @@
  * under the License.
  */
 
-//! The Windows workbench in a Direct2D window, with one admitted Host
-//! (or a WSL Host reconnected in-place inside the same window).
+//! The Windows workbench in a Direct2D window, hosting the local Windows Root
+//! and any WSL2 Roots attached through `FleetClient`.
 
 use crate::{
     host::{self, Connection},
     shell::{APP_ID, MIN_SIZE, Requests, SIZE, Shell, TITLE},
     wsl_stdio,
 };
-use maka_workbench::{
-    bindings::Bindings,
-    reload::{Request, UiReload},
-};
-use nsh_core::{
-    desktop::{MenuRole, WindowAttributes},
-    element::{Root, desktop},
-    prelude::*,
-};
+use maka_workbench::reload::{Request, UiReload};
 use nsh_engine::JsonValue;
-use nsh_platform_windows::{AppOptions, AppView, quit_app, run_app_with_config, with_running_view};
-use std::time::{Duration, Instant};
+use nsh_platform_windows::{AppOptions, quit_app, run_app_with_config, with_running_view};
+use std::sync::Arc;
 use tokio::{
     runtime::Runtime,
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
 };
-
-const FIRST_PAUSE: Duration = Duration::from_secs(1);
-const RECONNECT_LIMIT: Duration = Duration::from_secs(30);
-const STEADY: Duration = Duration::from_secs(60);
-
-struct WslReconnect {
-    errors: watch::Receiver<Option<String>>,
-}
-
-#[component]
-fn WslReconnectView() -> impl IntoElement {
-    let reconnect = engine_context::<WslReconnect>().expect("WSL reconnect view context");
-    let mut errors = reconnect.errors.clone();
-    let error = signal(errors.borrow_and_update().clone());
-    spawn(async move {
-        while errors.changed().await.is_ok() {
-            error.set(errors.borrow_and_update().clone());
-        }
-    });
-    let locale = locale();
-    let (connecting, unavailable, quit) = match locale.language() {
-        "zh" if locale.as_str().contains("-Hant")
-            || matches!(locale.region(), Some("TW" | "HK" | "MO")) =>
-        {
-            (
-                "正在重新連線到 WSL Host…",
-                "無法連線到 WSL Host。Maka 會自動重試。",
-                "結束 Maka",
-            )
-        }
-        "zh" => (
-            "正在重新连接 WSL Host…",
-            "无法连接 WSL Host。Maka 会自动重试。",
-            "退出 Maka",
-        ),
-        _ => (
-            "Reconnecting to the WSL Host…",
-            "Could not connect to the WSL Host. Maka will retry automatically.",
-            "Quit Maka",
-        ),
-    };
-    desktop::set_application_menu(vec![desktop::MenuItem::submenu(
-        TITLE,
-        [desktop::MenuItem::role(MenuRole::Quit)
-            .label(quit)
-            .shortcut("ctrl+q")],
-    )]);
-    let mut attrs = WindowAttributes::default();
-    attrs.title = Some(TITLE.into());
-    attrs.title_bar = Some(Default::default());
-    attrs.min_size = Some(Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))));
-    attrs.close_on_press = Some(true);
-    attrs.close_on_escape = Some(false);
-    attrs.close_on_blur = Some(false);
-    let body = move || {
-        view()
-            .h_full()
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .justify_center()
-            .items_center()
-            .child(
-                text(move || {
-                    if error.get().is_some() {
-                        unavailable
-                    } else {
-                        connecting
-                    }
-                })
-                .text_lg()
-                .text_color(AdaptiveColor::rgb(0x171717, 0xf5f5f5)),
-            )
-            .child(when(
-                move || error.get().is_some(),
-                move || {
-                    text(move || error.get().unwrap_or_default())
-                        .selectable(true)
-                        .text_center()
-                        .text_color(AdaptiveColor::rgb(0x525252, 0xa3a3a3))
-                },
-            ))
-    };
-    if engine_context::<nsh_engine::EmbeddedHost>().is_some() {
-        desktop::current_window().set(attrs);
-        body().into_element()
-    } else {
-        desktop::window()
-            .id("main")
-            .attributes(attrs)
-            .restore_bounds(true)
-            .content(body)
-            .into_element()
-    }
-}
-
-fn wsl_reconnect_config(
-    errors: watch::Receiver<Option<String>>,
-    data_dir: Option<std::path::PathBuf>,
-) -> nsh_engine::EngineConfig {
-    let mut config = nsh_engine::EngineConfig::new(Root::of::<WslReconnectView>());
-    config.context = config.context.with(WslReconnect { errors });
-    config.data_dir = data_dir;
-    config
-}
 
 pub(crate) fn start(target: crate::Target) -> Result<(), String> {
     let early = match target.root.canonicalize() {
@@ -174,6 +60,17 @@ pub(crate) fn start(target: crate::Target) -> Result<(), String> {
     };
     let connection =
         runtime.block_on(Connection::admit(host, &location, runtime.handle().clone()))?;
+    let initial_wsl_distro = std::env::var("MAKA_DESKTOP_WSL_DISTRO")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let wsl_provider = Arc::new(wsl_stdio::DesktopWslProvider::new(
+        root.to_owned(),
+        target.launcher.clone(),
+    ));
+    connection
+        .bindings
+        .attach_wsl_provider(wsl_provider, initial_wsl_distro);
+    connection.bindings.spawn_wsl_discovery();
     run(
         connection,
         root.to_owned(),
@@ -232,7 +129,7 @@ fn run(
         shell.events.clone(),
         runtime.handle().clone(),
     );
-    let updater_exit = std::sync::Arc::clone(&updater);
+    let updater_exit = Arc::clone(&updater);
     let shell = shell.with_updater(updater);
     let reloading = config
         .context
@@ -258,80 +155,6 @@ fn run(
     if !*updating_rx.borrow() {
         runtime.block_on(host::quit(bindings));
     }
-    runtime.shutdown_background();
-    if result == std::process::ExitCode::SUCCESS {
-        Ok(())
-    } else {
-        Err("the Direct2D window failed".into())
-    }
-}
-
-pub(crate) fn run_wsl(
-    first: wsl_stdio::Session,
-    target: wsl_stdio::Target,
-    runtime: Runtime,
-    property: nsh_platform_windows::PreclaimedInstance,
-) -> Result<(), String> {
-    let wsl_stdio::Session {
-        connection: Connection { bindings, config },
-        bridge,
-        disconnected,
-        root,
-    } = first;
-    let (active, foreground) = watch::channel(false);
-    let (shell, requests) = Shell::new(foreground);
-    let options = window_options(&shell, property);
-    let Requests {
-        exits,
-        mut folders,
-        mut text_sizes,
-        mut font_weights,
-    } = requests;
-    runtime.spawn(async move {
-        while let Some(call) = folders.recv().await {
-            call.reject("the Windows folder dialog cannot choose Linux paths for a WSL Host");
-        }
-    });
-    runtime.spawn(async move {
-        while let Some(scale) = text_sizes.recv().await {
-            with_running_view(move |view| view.set_font_scale(Some(scale)));
-        }
-    });
-    runtime.spawn(async move {
-        while let Some(offset) = font_weights.recv().await {
-            with_running_view(move |view| view.set_font_weight_offset(Some(offset)));
-        }
-    });
-    let reloading = config
-        .context
-        .get::<UiReload>()
-        .expect("the admitted workbench owns its UI reload channel")
-        .take_requests();
-    let data_dir = config.data_dir.clone();
-    let initial = shell.attach(config);
-    let reload_config = initial.clone();
-    let (closed_tx, closed_rx) = watch::channel(false);
-    let following = runtime.spawn(follow_wsl(
-        bindings,
-        bridge,
-        disconnected,
-        root,
-        data_dir,
-        reload_config,
-        reloading,
-        target,
-        shell,
-        exits,
-        closed_rx,
-    ));
-    let result = run_app_with_config(initial, options, move |is_active| {
-        active.send_replace(is_active);
-    });
-    // Only reached if the Direct2D UI thread failed to start; normal shutdown exits
-    // inside `run_app_with_config` after `follow_wsl` completes quit + bridge cleanup.
-    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
-    let _ = closed_tx.send(true);
-    let _ = runtime.block_on(following);
     runtime.shutdown_background();
     if result == std::process::ExitCode::SUCCESS {
         Ok(())
@@ -369,7 +192,7 @@ fn window_options(shell: &Shell, property: nsh_platform_windows::PreclaimedInsta
     AppOptions {
         window_modifiers: Some(nsh_platform_windows::WindowModifiers {
             id: "quick-launcher".into(),
-            changed: std::sync::Arc::new(move |keys| {
+            changed: Arc::new(move |keys| {
                 if let Some(next) = launcher_ctrl_transition(&held, keys)
                     && let Some(host) = events.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                 {
@@ -387,205 +210,6 @@ fn window_options(shell: &Shell, property: nsh_platform_windows::PreclaimedInsta
         notifications: true,
         ..Default::default()
     }
-}
-
-async fn wait_for_exit(
-    exits: &mut mpsc::UnboundedReceiver<()>,
-    window_closed: &mut watch::Receiver<bool>,
-) {
-    if *window_closed.borrow() {
-        return;
-    }
-    tokio::select! {
-        _ = exits.recv() => {}
-        _ = window_closed.wait_for(|closed| *closed) => {}
-    }
-}
-
-async fn ensure_window_started(
-    window_started: &mut bool,
-    exits: &mut mpsc::UnboundedReceiver<()>,
-    window_closed: &mut watch::Receiver<bool>,
-) -> bool {
-    while !*window_started {
-        let (ready_tx, ready_rx) = oneshot::channel();
-        with_running_view(move |_| {
-            let _ = ready_tx.send(());
-        });
-        if ready_rx.await.is_ok() {
-            *window_started = true;
-            return true;
-        }
-        tokio::select! {
-            biased;
-            _ = wait_for_exit(exits, window_closed) => return false,
-            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-        }
-    }
-    true
-}
-
-async fn run_on_view(
-    window_started: &mut bool,
-    exits: &mut mpsc::UnboundedReceiver<()>,
-    window_closed: &mut watch::Receiver<bool>,
-    action: impl FnOnce(&AppView) + Send + 'static,
-) -> bool {
-    if !ensure_window_started(window_started, exits, window_closed).await {
-        return false;
-    }
-    let (done_tx, done_rx) = oneshot::channel();
-    with_running_view(move |view| {
-        action(view);
-        let _ = done_tx.send(());
-    });
-    done_rx.await.is_ok()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn follow_wsl(
-    bindings: Bindings,
-    bridge: wsl_stdio::Bridge,
-    mut disconnected: oneshot::Receiver<()>,
-    expected_root: String,
-    mut data_dir: Option<std::path::PathBuf>,
-    mut reload_config: nsh_engine::EngineConfig,
-    mut reloading: mpsc::UnboundedReceiver<Request>,
-    target: wsl_stdio::Target,
-    shell: Shell,
-    mut exits: mpsc::UnboundedReceiver<()>,
-    mut window_closed: watch::Receiver<bool>,
-) {
-    let mut bindings = Some(bindings);
-    let mut bridge = Some(bridge);
-    let mut window_started = false;
-    let mut pause = FIRST_PAUSE;
-    'connected: loop {
-        let reached = Instant::now();
-        let mut accepting_reloads = true;
-        let quit = loop {
-            tokio::select! {
-                biased;
-                _ = wait_for_exit(&mut exits, &mut window_closed) => break true,
-                _ = &mut disconnected => break false,
-                request = reloading.recv(), if accepting_reloads => {
-                    if let Some(request) = request {
-                        handle_reload(request, &reload_config);
-                    } else {
-                        accepting_reloads = false;
-                    }
-                }
-            }
-        };
-        if quit {
-            break 'connected;
-        }
-        crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
-        let (report_error, errors) = watch::channel(None);
-        let reconnect_data_dir = data_dir.clone();
-        if !run_on_view(
-            &mut window_started,
-            &mut exits,
-            &mut window_closed,
-            move |view| {
-                view.load_with_config(wsl_reconnect_config(errors, reconnect_data_dir));
-            },
-        )
-        .await
-        {
-            break 'connected;
-        }
-        if let Some(old_bindings) = bindings.take() {
-            match tokio::time::timeout(host::DETACH_LIMIT, old_bindings.close()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => eprintln!("maka-desktop-shell: WSL Host detach: {error}"),
-                Err(_) => eprintln!("maka-desktop-shell: WSL Host detach timed out"),
-            }
-        }
-        if let Some(old_bridge) = bridge.take() {
-            old_bridge.close().await;
-        }
-        let mut wait = reached.elapsed() < STEADY;
-        if !wait {
-            pause = FIRST_PAUSE;
-        }
-        let next = loop {
-            if wait {
-                tokio::select! {
-                    biased;
-                    _ = wait_for_exit(&mut exits, &mut window_closed) => break 'connected,
-                    _ = tokio::time::sleep(pause) => {}
-                }
-                pause = (pause * 2).min(RECONNECT_LIMIT);
-            }
-            wait = true;
-            let attempt = tokio::select! {
-                biased;
-                _ = wait_for_exit(&mut exits, &mut window_closed) => break 'connected,
-                result = target.connect(&expected_root) => result,
-            };
-            match attempt {
-                Ok(session) => break session,
-                Err(error) => {
-                    eprintln!("maka-desktop-shell: reconnecting WSL Host: {error}");
-                    report_error.send_if_modified(|previous| {
-                        if previous.as_ref() == Some(&error) {
-                            return false;
-                        }
-                        *previous = Some(error);
-                        true
-                    });
-                }
-            }
-        };
-        let Connection {
-            bindings: next_bindings,
-            config,
-        } = next.connection;
-        reloading = config
-            .context
-            .get::<UiReload>()
-            .expect("the admitted workbench owns its UI reload channel")
-            .take_requests();
-        data_dir = config.data_dir.clone();
-        let attached = shell.attach(config);
-        reload_config = attached.clone();
-        if !run_on_view(
-            &mut window_started,
-            &mut exits,
-            &mut window_closed,
-            move |view| {
-                view.load_with_config(attached);
-            },
-        )
-        .await
-        {
-            let _ = tokio::time::timeout(host::DETACH_LIMIT, next_bindings.close()).await;
-            next.bridge.close().await;
-            break 'connected;
-        }
-        bindings = Some(next_bindings);
-        bridge = Some(next.bridge);
-        disconnected = next.disconnected;
-    }
-    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
-    let (stopped_tx, stopped_rx) = oneshot::channel();
-    with_running_view(move |view| {
-        view.stop();
-        let _ = stopped_tx.send(());
-    });
-    let _ = stopped_rx.await;
-    if let Some(bindings) = bindings.take()
-        && tokio::time::timeout(host::DETACH_LIMIT, host::quit(bindings))
-            .await
-            .is_err()
-    {
-        eprintln!("maka-desktop-shell: WSL Host quit timed out");
-    }
-    if let Some(bridge) = bridge.take() {
-        bridge.close().await;
-    }
-    quit_app();
 }
 
 fn carry_out(requests: Requests, runtime: &Runtime) {
