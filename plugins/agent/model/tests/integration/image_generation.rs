@@ -56,12 +56,7 @@ async fn serve_once(
         let (mut socket, _) = listener.accept().await.unwrap();
         let captured = http_request(&mut socket).await;
         let head = format!(
-            "HTTP/1.1 {status}
-Content-Type: {content_type}
-Content-Length: {}
-Connection: close
-
-",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             reply_body.len()
         );
         socket.write_all(head.as_bytes()).await.unwrap();
@@ -269,4 +264,124 @@ async fn openrouter_images_and_chat_modalities_and_url_download_strip_auth() {
     .await
     .unwrap_err();
     assert!(matches!(mask_err, ImageGenerationError::Invalid(_)));
+}
+
+#[tokio::test]
+async fn gpt_image_2_preserves_custom_ratios_and_fixed_models_reject_unsupported() {
+    let reply = serde_json::to_vec(&json!({
+        "created": 1,
+        "data": [{ "b64_json": png_b64() }]
+    }))
+    .unwrap();
+    let (url, server) = serve_once("200 OK", "application/json", reply).await;
+    let req = ImageGenerationRequest {
+        wire: ImageWire::OpenAiImages,
+        base_url: url,
+        model: "gpt-image-2".into(),
+        auth: Some(ProviderAuth::ApiKey("sk-test".into())),
+        headers: BTreeMap::new(),
+        network: Default::default(),
+        prompt: "wide mountain panorama".into(),
+        reference_images: vec![],
+        mask: None,
+        aspect_ratio: Some(AspectRatio::Landscape16x9),
+        quality: Some(ImageQuality::High),
+        background: Some(ImageBackground::Opaque),
+    };
+    generate(&req, &CancellationToken::new()).await.unwrap();
+    let (_, body) = server.await.unwrap();
+    let json_body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json_body["size"], "1536x864");
+
+    // Fixed-size gpt-image-1.5 rejects 16:9 instead of silently distorting to 3:2.
+    let err = generate(
+        &ImageGenerationRequest {
+            model: "gpt-image-1.5".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            ..req
+        },
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ImageGenerationError::Invalid(_)));
+}
+
+#[tokio::test]
+async fn dalle_filters_incompatible_params_and_xai_distinguishes_single_vs_multi_edit() {
+    let reply = serde_json::to_vec(&json!({
+        "created": 1,
+        "data": [{ "b64_json": png_b64() }]
+    }))
+    .unwrap();
+
+    // dall-e-3 maps high -> hd, omits background, and requests b64_json.
+    let (dalle_url, dalle_server) = serve_once("200 OK", "application/json", reply.clone()).await;
+    let dalle_req = ImageGenerationRequest {
+        wire: ImageWire::OpenAiImages,
+        base_url: dalle_url,
+        model: "dall-e-3".into(),
+        auth: Some(ProviderAuth::ApiKey("sk-test".into())),
+        headers: BTreeMap::new(),
+        network: Default::default(),
+        prompt: "studio portrait".into(),
+        reference_images: vec![],
+        mask: None,
+        aspect_ratio: Some(AspectRatio::Landscape16x9),
+        quality: Some(ImageQuality::High),
+        background: Some(ImageBackground::Transparent),
+    };
+    generate(&dalle_req, &CancellationToken::new())
+        .await
+        .unwrap();
+    let (_, dalle_body) = dalle_server.await.unwrap();
+    let dalle_json: Value = serde_json::from_slice(&dalle_body).unwrap();
+    assert_eq!(dalle_json["size"], "1792x1024");
+    assert_eq!(dalle_json["quality"], "hd");
+    assert!(dalle_json.get("background").is_none());
+    assert_eq!(dalle_json["response_format"], "b64_json");
+
+    // xAI single-image edit sends singular "image" object; multi-image sends "images" array.
+    let (xai_single_url, xai_single_server) =
+        serve_once("200 OK", "application/json", reply.clone()).await;
+    let single_img = ImageInputBytes {
+        bytes: PNG_1X1.to_vec(),
+        mime_type: "image/png".into(),
+    };
+    let xai_single_req = ImageGenerationRequest {
+        wire: ImageWire::XaiImages,
+        base_url: xai_single_url,
+        model: "grok-imagine-image-2.0".into(),
+        auth: Some(ProviderAuth::ApiKey("xai-test".into())),
+        headers: BTreeMap::new(),
+        network: Default::default(),
+        prompt: "make it snow".into(),
+        reference_images: vec![single_img.clone()],
+        mask: None,
+        aspect_ratio: Some(AspectRatio::Landscape16x9),
+        quality: None,
+        background: None,
+    };
+    generate(&xai_single_req, &CancellationToken::new())
+        .await
+        .unwrap();
+    let (single_head, single_body) = xai_single_server.await.unwrap();
+    assert!(single_head.starts_with("POST /images/edits HTTP/1.1"));
+    let single_json: Value = serde_json::from_slice(&single_body).unwrap();
+    assert!(single_json["image"]["url"].is_string());
+    assert!(single_json.get("images").is_none());
+
+    let (xai_multi_url, xai_multi_server) = serve_once("200 OK", "application/json", reply).await;
+    let xai_multi_req = ImageGenerationRequest {
+        base_url: xai_multi_url,
+        reference_images: vec![single_img.clone(), single_img],
+        ..xai_single_req
+    };
+    generate(&xai_multi_req, &CancellationToken::new())
+        .await
+        .unwrap();
+    let (_, multi_body) = xai_multi_server.await.unwrap();
+    let multi_json: Value = serde_json::from_slice(&multi_body).unwrap();
+    assert_eq!(multi_json["images"].as_array().unwrap().len(), 2);
+    assert!(multi_json.get("image").is_none());
 }

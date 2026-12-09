@@ -67,19 +67,50 @@ impl AspectRatio {
         }
     }
 
-    fn as_openai_size(self, model: &str) -> Option<&'static str> {
+    fn as_openai_size(self, model: &str) -> Result<Option<&'static str>, ImageGenerationError> {
+        let Some(ratio) = self.as_ratio_str() else {
+            return Ok(None);
+        };
         let lower = model.to_ascii_lowercase();
-        let is_dalle = lower.contains("dall-e");
-        match self {
-            Self::Auto => None,
-            Self::Square => Some("1024x1024"),
-            Self::Landscape3x2 | Self::Landscape16x9 | Self::Landscape4x3 => {
-                Some(if is_dalle { "1792x1024" } else { "1536x1024" })
-            }
-            Self::Portrait2x3 | Self::Portrait9x16 | Self::Portrait3x4 => {
-                Some(if is_dalle { "1024x1792" } else { "1024x1536" })
-            }
+        let tail = lower.rsplit('/').next().unwrap_or(&lower);
+        if tail.starts_with("dall-e-2") {
+            return match self {
+                Self::Square => Ok(Some("1024x1024")),
+                _ => Err(ImageGenerationError::Invalid(format!(
+                    "Model '{model}' does not support aspect ratio '{ratio}'; only 1:1 is supported"
+                ))),
+            };
         }
+        if tail.starts_with("dall-e-3") {
+            return match self {
+                Self::Square => Ok(Some("1024x1024")),
+                Self::Landscape16x9 => Ok(Some("1792x1024")),
+                Self::Portrait9x16 => Ok(Some("1024x1792")),
+                _ => Err(ImageGenerationError::Invalid(format!(
+                    "Model '{model}' does not support aspect ratio '{ratio}'; supported aspect ratios are 1:1, 16:9, and 9:16"
+                ))),
+            };
+        }
+        if tail.starts_with("gpt-image-1") || tail == "chatgpt-image-latest" {
+            return match self {
+                Self::Square => Ok(Some("1024x1024")),
+                Self::Landscape3x2 => Ok(Some("1536x1024")),
+                Self::Portrait2x3 => Ok(Some("1024x1536")),
+                _ => Err(ImageGenerationError::Invalid(format!(
+                    "Model '{model}' does not support aspect ratio '{ratio}'; supported aspect ratios are 1:1, 3:2, and 2:3"
+                ))),
+            };
+        }
+        Ok(Some(match self {
+            Self::Auto => unreachable!("handled above"),
+            Self::Square => "1024x1024",
+            Self::Landscape3x2 => "1536x1024",
+            Self::Portrait2x3 => "1024x1536",
+            Self::Landscape16x9 => "1536x864",
+            Self::Portrait9x16 => "864x1536",
+            Self::Landscape4x3 => "1280x960",
+            Self::Portrait3x4 => "960x1280",
+        }))
     }
 }
 
@@ -290,7 +321,9 @@ async fn send_codex_images(
     body.insert("n".into(), json!(1));
     if let Some(size) = request
         .aspect_ratio
-        .and_then(|r| r.as_openai_size(&request.model))
+        .map(|r| r.as_openai_size(&request.model))
+        .transpose()?
+        .flatten()
     {
         body.insert("size".into(), json!(size));
     }
@@ -334,23 +367,44 @@ async fn send_openai_images(
 ) -> Result<ImageGenerationResponse, ImageGenerationError> {
     let base = request.base_url.trim_end_matches('/');
     let lower = request.model.to_ascii_lowercase();
-    let is_dalle = lower.contains("dall-e");
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    let is_dalle2 = tail.starts_with("dall-e-2");
+    let is_dalle3 = tail.starts_with("dall-e-3");
+    let is_dalle = is_dalle2 || is_dalle3;
+    let size = request
+        .aspect_ratio
+        .map(|r| r.as_openai_size(&request.model))
+        .transpose()?
+        .flatten();
+    let quality = if is_dalle2 {
+        None
+    } else if is_dalle3 {
+        match request.quality {
+            Some(ImageQuality::High) => Some("hd"),
+            Some(ImageQuality::Low | ImageQuality::Medium) => Some("standard"),
+            Some(ImageQuality::Auto) | None => None,
+        }
+    } else {
+        request.quality.and_then(ImageQuality::as_str)
+    };
+    let background = if is_dalle {
+        None
+    } else {
+        request.background.and_then(ImageBackground::as_str)
+    };
     let headers = base_headers(request, false)?;
     let bytes = if request.reference_images.is_empty() {
         let mut body = serde_json::Map::new();
         body.insert("model".into(), json!(request.model));
         body.insert("prompt".into(), json!(request.prompt));
         body.insert("n".into(), json!(1));
-        if let Some(size) = request
-            .aspect_ratio
-            .and_then(|r| r.as_openai_size(&request.model))
-        {
+        if let Some(size) = size {
             body.insert("size".into(), json!(size));
         }
-        if let Some(quality) = request.quality.and_then(ImageQuality::as_str) {
+        if let Some(quality) = quality {
             body.insert("quality".into(), json!(quality));
         }
-        if let Some(background) = request.background.and_then(ImageBackground::as_str) {
+        if let Some(background) = background {
             body.insert("background".into(), json!(background));
         }
         // gpt-image-* rejects response_format; only dall-e defaults to URL without it.
@@ -373,16 +427,13 @@ async fn send_openai_images(
             .text("model", request.model.clone())
             .text("prompt", request.prompt.clone())
             .text("n", "1");
-        if let Some(size) = request
-            .aspect_ratio
-            .and_then(|r| r.as_openai_size(&request.model))
-        {
+        if let Some(size) = size {
             form = form.text("size", size.to_owned());
         }
-        if let Some(quality) = request.quality.and_then(ImageQuality::as_str) {
+        if let Some(quality) = quality {
             form = form.text("quality", quality.to_owned());
         }
-        if let Some(background) = request.background.and_then(ImageBackground::as_str) {
+        if let Some(background) = background {
             form = form.text("background", background.to_owned());
         }
         if is_dalle {
@@ -437,12 +488,20 @@ async fn send_xai_images(
     let url = if request.reference_images.is_empty() {
         format!("{base}/images/generations")
     } else {
-        let images: Vec<Value> = request
-            .reference_images
-            .iter()
-            .map(|img| json!({ "type": "image_url", "url": img.data_url() }))
-            .collect();
-        body.insert("images".into(), Value::Array(images));
+        if request.reference_images.len() == 1 {
+            let img = &request.reference_images[0];
+            body.insert(
+                "image".into(),
+                json!({ "type": "image_url", "url": img.data_url() }),
+            );
+        } else {
+            let images: Vec<Value> = request
+                .reference_images
+                .iter()
+                .map(|img| json!({ "type": "image_url", "url": img.data_url() }))
+                .collect();
+            body.insert("images".into(), Value::Array(images));
+        }
         format!("{base}/images/edits")
     };
     let mut headers = base_headers(request, false)?;
@@ -685,12 +744,7 @@ async fn decode_chat_modalities_response(
         }
         _ => {}
     }
-    let text = (!text_parts.is_empty()).then(|| {
-        text_parts.join(
-            "
-",
-        )
-    });
+    let text = (!text_parts.is_empty()).then(|| text_parts.join("\n"));
     if sources.is_empty()
         && let Some(ref body) = text
     {

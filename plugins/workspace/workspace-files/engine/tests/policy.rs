@@ -150,3 +150,143 @@ async fn read_and_mutations_share_nested_policy_including_missing_targets_and_al
     );
     assert_eq!(fs::read_to_string(root.join("src/new")).unwrap(), "normal");
 }
+
+#[tokio::test]
+async fn write_bytes_and_copy_binary_enforce_policy_and_refuse_symlinks() {
+    use cap_std::{ambient_authority, fs::Dir};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    for dir in ["assets", ".agents", ".git/hooks", "private"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join(".git/hooks/post-checkout"), "original hook").unwrap();
+    fs::write(root.join(".agents/policy.md"), "readonly").unwrap();
+    fs::write(root.join("private/secret.png"), b"secret-bytes").unwrap();
+
+    let policy = Arc::new(
+        Policy {
+            default: Access::Deny,
+            rules: vec![
+                Rule::subtree(&root, Access::Write),
+                Rule::subtree(root.join(".git"), Access::Read),
+                Rule::subtree(root.join(".agents"), Access::Read),
+                Rule::subtree(root.join("private"), Access::Deny),
+            ],
+            deny_globs: vec![],
+        }
+        .compile()
+        .unwrap(),
+    );
+
+    let read_dir = Dir::open_ambient_dir(&root, ambient_authority()).unwrap();
+    let read = ReadExecutor::from_directory(root.clone(), read_dir, Some(policy.clone())).unwrap();
+    let write_dir = Dir::open_ambient_dir(&root, ambient_authority()).unwrap();
+    let write = MutationExecutor::from_directory(
+        root.clone(),
+        write_dir,
+        Arc::new(WriteCoordinator::default()),
+        Some(policy),
+    )
+    .unwrap();
+
+    // Writable nested path with missing parent directories succeeds.
+    write
+        .write_bytes(
+            "assets/nested/out.png".into(),
+            b"png-bytes".to_vec(),
+            true,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(root.join("assets/nested/out.png")).unwrap(),
+        b"png-bytes"
+    );
+
+    // copy_binary reads allowed files and blocks denied subtrees.
+    let copied = read
+        .copy_binary(
+            "assets/nested/out.png".into(),
+            |meta| Ok(Vec::with_capacity(meta.bytes as usize)),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(copied, b"png-bytes");
+    assert!(
+        read.copy_binary(
+            "private/secret.png".into(),
+            |meta| Ok(Vec::with_capacity(meta.bytes as usize)),
+            Default::default(),
+        )
+        .await
+        .is_err()
+    );
+
+    // Read-only and denied subtrees reject write_bytes (including missing nested parents).
+    for denied in [
+        ".agents/evil.png",
+        ".agents/sub/evil.png",
+        ".git/hooks/evil.png",
+        "private/evil.png",
+    ] {
+        assert!(
+            write
+                .write_bytes(denied.into(), b"bad".to_vec(), true, Default::default())
+                .await
+                .is_err(),
+            "{denied} should be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            "../.git/hooks/post-checkout",
+            root.join("assets/hook-link.png"),
+        )
+        .unwrap();
+        symlink("../.agents", root.join("assets/agents-link")).unwrap();
+        symlink("../private/secret.png", root.join("assets/secret-link.png")).unwrap();
+
+        assert!(
+            write
+                .write_bytes(
+                    "assets/hook-link.png".into(),
+                    b"pwned".to_vec(),
+                    true,
+                    Default::default(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            write
+                .write_bytes(
+                    "assets/agents-link/evil.png".into(),
+                    b"pwned".to_vec(),
+                    true,
+                    Default::default(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            read.copy_binary(
+                "assets/secret-link.png".into(),
+                |meta| Ok(Vec::with_capacity(meta.bytes as usize)),
+                Default::default(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".git/hooks/post-checkout")).unwrap(),
+            "original hook"
+        );
+        assert!(!root.join(".agents/evil.png").exists());
+    }
+}

@@ -208,12 +208,13 @@ function ConnectionList(props: {
                 value={imageGenerationPolicyValue(props.imageGeneration!.policy())}
                 choices={(() => {
                   const ig = props.imageGeneration!;
+                  const currentPolicy = ig.policy();
                   const resolved = ig.resolved();
                   const autoTitle =
-                    ig.policy().mode === 'auto' && resolved
+                    currentPolicy.mode === 'auto' && resolved
                       ? `${tr('Automatic')} · ${resolved.label} (${resolved.connectionName})`
                       : tr('Automatic');
-                  return [
+                  const items = [
                     { value: 'auto', title: autoTitle },
                     { value: 'disabled', title: tr('Off') },
                     ...ig.choices().map((item) => ({
@@ -221,8 +222,19 @@ function ConnectionList(props: {
                       title: `${item.label} · ${item.connectionName}`,
                     })),
                   ];
+                  if (currentPolicy.mode === 'target') {
+                    const targetKey = imageGenerationChoiceKey(currentPolicy);
+                    if (!items.some((item) => item.value === targetKey)) {
+                      items.push({
+                        value: targetKey,
+                        title: `${currentPolicy.modelId} · ${tr('Unavailable')}`,
+                      });
+                    }
+                  }
+                  return items;
                 })()}
                 disabled={unavailable() || owner.loading() || props.imageGeneration!.disabled()}
+                onOpen={() => void props.imageGeneration!.load()}
                 change={(value) => void props.imageGeneration!.select(value)}
               />
             </SettingsAnchor>

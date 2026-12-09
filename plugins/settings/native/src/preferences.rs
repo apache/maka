@@ -137,6 +137,7 @@ pub enum Updated {
 
 pub(crate) async fn read(
     store: &maka_config::ConfigurationStore,
+    public_catalog: &maka_providers::catalog::Snapshot,
     configured_locale: LanguagePreference,
     native_language: Language,
     input: Value,
@@ -160,17 +161,15 @@ pub(crate) async fn read(
         model_id: c.model_id,
         label: c.display_name,
     };
-    let image_generation_choices =
-        maka_providers::image_generation::candidates(&catalog.connections)
-            .into_iter()
-            .map(to_choice)
-            .collect();
-    let image_generation_resolved = maka_providers::image_generation::resolve(
+    let all_candidates =
+        maka_providers::image_generation::candidates(&catalog.connections, Some(public_catalog));
+    let image_generation_resolved = maka_providers::image_generation::resolve_from_candidates(
         &snapshot.policy.image_generation,
-        &catalog.connections,
+        &all_candidates,
         active_connection_id,
     )
     .map(to_choice);
+    let image_generation_choices = all_candidates.into_iter().map(to_choice).collect();
     let language = snapshot
         .policy
         .language

@@ -230,6 +230,7 @@ fn image_generation_routing_prefers_active_connection_and_falls_back_determinist
         &ImageGenerationPolicy::Auto,
         &connections,
         Some("conn-magpie"),
+        None,
     )
     .unwrap();
     assert_eq!(active_magpie.connection_id, "conn-magpie");
@@ -241,6 +242,7 @@ fn image_generation_routing_prefers_active_connection_and_falls_back_determinist
         &ImageGenerationPolicy::Auto,
         &connections,
         Some("conn-anthropic"),
+        None,
     )
     .unwrap();
     assert_eq!(fallback.connection_id, "conn-codex");
@@ -258,6 +260,7 @@ fn image_generation_routing_prefers_active_connection_and_falls_back_determinist
         },
         &connections,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(or_chat.wire, ImageWire::OpenRouterChat);
@@ -268,6 +271,7 @@ fn image_generation_routing_prefers_active_connection_and_falls_back_determinist
         },
         &connections,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(or_img.wire, ImageWire::OpenRouterImages);
@@ -276,9 +280,156 @@ fn image_generation_routing_prefers_active_connection_and_falls_back_determinist
         resolve(
             &ImageGenerationPolicy::Disabled,
             &connections,
-            Some("conn-magpie")
+            Some("conn-magpie"),
+            None,
         )
         .is_none()
+    );
+}
+
+#[test]
+fn openai_and_xai_bare_discovered_ids_enrich_from_public_snapshot_and_strip_responses_base() {
+    use maka_agent_facts::configuration::{ConnectionCatalogEntry, ModelInfo};
+    use maka_agent_facts::provider::Identity;
+    use maka_plugin_core::scope::Scope;
+    use maka_providers::image_generation::{ImageWire, base_url_for, candidates};
+
+    let snap = snapshot();
+    let openai_conn = ConnectionCatalogEntry {
+        connection_id: "conn-openai".into(),
+        revision: 1,
+        slug: "openai".into(),
+        name: "OpenAI".into(),
+        enabled: true,
+        provider: Identity {
+            package_id: maka_providers::api::ID.into(),
+            entry_id: maka_providers::api::ID.into(),
+            scope: Scope::Profile,
+            name: "openai".into(),
+        },
+        configuration: json!({ "baseUrl": "https://proxy.example.com/v1/responses" }),
+        models: vec![ModelInfo::new("gpt-5.5"), ModelInfo::new("gpt-image-2")],
+        enabled_model_ids: vec!["gpt-5.5".into()],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+    let xai_conn = ConnectionCatalogEntry {
+        connection_id: "conn-xai".into(),
+        revision: 1,
+        slug: "xai".into(),
+        name: "xAI".into(),
+        enabled: true,
+        provider: Identity {
+            package_id: maka_providers::api::ID.into(),
+            entry_id: maka_providers::api::ID.into(),
+            scope: Scope::Profile,
+            name: "xai".into(),
+        },
+        configuration: json!({ "baseUrl": "https://api.x.ai/v1" }),
+        models: vec![ModelInfo::new("grok-imagine-image-2.0")],
+        enabled_model_ids: vec![],
+        model_overrides: None,
+        request_body_overlay: None,
+        model_source: None,
+        models_fetched_at: None,
+        last_test: None,
+    };
+
+    // Without snapshot, bare IDs have no capabilities; with snapshot, discovered IDs resolve.
+    assert!(candidates(&[openai_conn.clone(), xai_conn.clone()], None).is_empty());
+    let found = candidates(&[openai_conn.clone(), xai_conn], Some(&snap));
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].model_id, "gpt-image-2");
+    assert_eq!(found[0].wire, ImageWire::OpenAiImages);
+    assert_eq!(found[1].model_id, "grok-imagine-image-2.0");
+    assert_eq!(found[1].wire, ImageWire::XaiImages);
+    assert_eq!(found[1].display_name, "Grok Imagine Image 2.0");
+
+    // Undiscovered OpenAI image models (e.g. gpt-image-1.5) are NOT fabricated from snapshot.
+    assert!(!found.iter().any(|c| c.model_id == "gpt-image-1.5"));
+
+    // Responses-style base URL reduces to the API base before appending /images/*.
+    assert_eq!(
+        base_url_for(&openai_conn).unwrap(),
+        "https://proxy.example.com/v1"
+    );
+}
+
+#[tokio::test]
+async fn openrouter_discovery_requests_text_and_image_modalities() {
+    use super::DiscoveryTransport;
+    use maka_agent_facts::provider::Credential;
+    use maka_agent_ports::provider::{Context, Discovery};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let provider = binding("openrouter");
+    let configuration = provider
+        .configure(json!({"baseUrl":"https://openrouter.test/api/v1"}))
+        .unwrap();
+    let transport = Arc::new(DiscoveryTransport {
+        requests: Mutex::new(vec![]),
+        response: json!({
+            "data": [
+                {
+                    "id": "black-forest-labs/flux.2-pro",
+                    "name": "FLUX.2 Pro",
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["image"]
+                    }
+                },
+                {
+                    "id": "google/gemini-3-pro-image",
+                    "name": "Nano Banana Pro",
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["text", "image"]
+                    }
+                }
+            ]
+        }),
+    });
+    let discovered = provider
+        .discover(
+            Discovery {
+                connection: Connection {
+                    id: "conn-or".into(),
+                    revision: 1,
+                    configuration,
+                },
+                credential: Some(Credential {
+                    secret: "sk-or-test".into(),
+                    refresh_at: None,
+                }),
+                request_headers: Default::default(),
+            },
+            Context {
+                transport: transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(discovered.len(), 2);
+    let flux = discovered
+        .iter()
+        .find(|m| m.id == "black-forest-labs/flux.2-pro")
+        .unwrap();
+    assert_eq!(flux.capabilities.unwrap().image_generation, Some(true));
+    assert_eq!(flux.capabilities.unwrap().chat, Some(false));
+
+    let requests = transport.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one discovery request");
+    };
+    assert_eq!(
+        request.url,
+        "https://openrouter.test/api/v1/models?output_modalities=text%2Cimage"
     );
 }
 

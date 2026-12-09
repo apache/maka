@@ -48,7 +48,10 @@ pub struct ImageCandidate {
     pub supports_quality: bool,
 }
 
-pub fn candidates(connections: &[ConnectionCatalogEntry]) -> Vec<ImageCandidate> {
+pub fn candidates(
+    connections: &[ConnectionCatalogEntry],
+    snapshot: Option<&crate::catalog::Snapshot>,
+) -> Vec<ImageCandidate> {
     let mut out = Vec::new();
     for row in connections {
         if !row.enabled {
@@ -58,13 +61,13 @@ pub fn candidates(connections: &[ConnectionCatalogEntry]) -> Vec<ImageCandidate>
             row.provider.package_id == crate::codex::ID && row.provider.name == "chatgpt";
         let mut row_candidates = Vec::new();
         for model in &row.models {
-            if let Some(candidate) = candidate_for(row, model, is_codex) {
+            if let Some(candidate) = candidate_for(row, model, is_codex, snapshot) {
                 row_candidates.push(candidate);
             }
         }
         if is_codex && row_candidates.is_empty() {
             let builtin = crate::codex::default_image_model();
-            if let Some(candidate) = candidate_for(row, &builtin, true) {
+            if let Some(candidate) = candidate_for(row, &builtin, true, snapshot) {
                 row_candidates.push(candidate);
             }
         }
@@ -74,23 +77,23 @@ pub fn candidates(connections: &[ConnectionCatalogEntry]) -> Vec<ImageCandidate>
     out
 }
 
-pub fn resolve(
+pub fn resolve_from_candidates(
     policy: &ImageGenerationPolicy,
-    connections: &[ConnectionCatalogEntry],
+    candidates: &[ImageCandidate],
     active_connection_id: Option<&str>,
 ) -> Option<ImageCandidate> {
-    let all = candidates(connections);
     match policy {
         ImageGenerationPolicy::Disabled => None,
         ImageGenerationPolicy::Target {
             connection_id,
             model_id,
-        } => all
-            .into_iter()
-            .find(|c| c.connection_id == *connection_id && c.model_id == *model_id),
+        } => candidates
+            .iter()
+            .find(|c| c.connection_id == *connection_id && c.model_id == *model_id)
+            .cloned(),
         ImageGenerationPolicy::Auto => {
             if let Some(active) = active_connection_id
-                && let Some(same_connection) = all
+                && let Some(same_connection) = candidates
                     .iter()
                     .filter(|c| c.connection_id == active)
                     .min_by(|a, b| compare_within_connection(a, b))
@@ -98,22 +101,48 @@ pub fn resolve(
             {
                 return Some(same_connection);
             }
-            all.into_iter().min_by(compare_global)
+            candidates
+                .iter()
+                .min_by(|a, b| compare_global(a, b))
+                .cloned()
         }
     }
+}
+
+pub fn resolve(
+    policy: &ImageGenerationPolicy,
+    connections: &[ConnectionCatalogEntry],
+    active_connection_id: Option<&str>,
+    snapshot: Option<&crate::catalog::Snapshot>,
+) -> Option<ImageCandidate> {
+    if matches!(policy, ImageGenerationPolicy::Disabled) {
+        return None;
+    }
+    let all = candidates(connections, snapshot);
+    resolve_from_candidates(policy, &all, active_connection_id)
 }
 
 fn candidate_for(
     row: &ConnectionCatalogEntry,
     model: &ModelInfo,
     is_codex: bool,
+    snapshot: Option<&crate::catalog::Snapshot>,
 ) -> Option<ImageCandidate> {
-    if !is_image_model(model) {
+    let public = snapshot.and_then(|s| s.get(&row.provider.name, &model.id));
+    if !is_image_model(model, public) {
         return None;
     }
-    let wire = wire_for(row, model, is_codex)?;
+    let wire = wire_for(row, model, public, is_codex)?;
+    let lower = model.id.to_ascii_lowercase();
+    let is_dalle2 = lower.contains("dall-e-2");
+    let is_dalle3 = lower.contains("dall-e-3");
     let (supports_edits, supports_mask, supports_background, supports_quality) = match wire {
-        ImageWire::CodexImages | ImageWire::OpenAiImages => (true, true, true, true),
+        ImageWire::CodexImages | ImageWire::OpenAiImages => (
+            !is_dalle3,
+            !is_dalle3,
+            !(is_dalle2 || is_dalle3),
+            !is_dalle2,
+        ),
         ImageWire::OpenRouterImages => (true, false, true, true),
         ImageWire::XaiImages | ImageWire::OpenRouterChat => (true, false, false, false),
     };
@@ -122,6 +151,12 @@ fn candidate_for(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            public
+                .and_then(|p| p.display_name.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
         .unwrap_or(&model.id)
         .to_owned();
     Some(ImageCandidate {
@@ -139,18 +174,29 @@ fn candidate_for(
     })
 }
 
-fn is_image_model(model: &ModelInfo) -> bool {
-    model
-        .capabilities
-        .and_then(|caps| caps.image_generation)
-        .unwrap_or(false)
-        || model
-            .modalities
-            .as_ref()
-            .is_some_and(|m| m.output.contains(&ModelModality::Image))
+fn is_image_model(model: &ModelInfo, public: Option<&ModelInfo>) -> bool {
+    if let Some(explicit) = model.capabilities.and_then(|caps| caps.image_generation) {
+        return explicit;
+    }
+    if let Some(modalities) = model.modalities.as_ref() {
+        return modalities.output.contains(&ModelModality::Image);
+    }
+    public.is_some_and(|p| {
+        p.capabilities
+            .and_then(|caps| caps.image_generation)
+            .unwrap_or(false)
+            || p.modalities
+                .as_ref()
+                .is_some_and(|m| m.output.contains(&ModelModality::Image))
+    })
 }
 
-fn wire_for(row: &ConnectionCatalogEntry, model: &ModelInfo, is_codex: bool) -> Option<ImageWire> {
+fn wire_for(
+    row: &ConnectionCatalogEntry,
+    model: &ModelInfo,
+    public: Option<&ModelInfo>,
+    is_codex: bool,
+) -> Option<ImageWire> {
     if is_codex {
         return Some(ImageWire::CodexImages);
     }
@@ -159,10 +205,14 @@ fn wire_for(row: &ConnectionCatalogEntry, model: &ModelInfo, is_codex: bool) -> 
     }
     match row.provider.name.as_str() {
         "openrouter" => {
-            let outputs_text = model
+            if matches!(model.id.as_str(), "openrouter/auto" | "openrouter/free") {
+                return None;
+            }
+            let modalities = model
                 .modalities
                 .as_ref()
-                .is_some_and(|m| m.output.contains(&ModelModality::Text));
+                .or_else(|| public.and_then(|p| p.modalities.as_ref()));
+            let outputs_text = modalities.is_some_and(|m| m.output.contains(&ModelModality::Text));
             if outputs_text {
                 Some(ImageWire::OpenRouterChat)
             } else {
@@ -249,15 +299,33 @@ pub fn base_url_for(row: &ConnectionCatalogEntry) -> Result<String, String> {
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let facts = if row.provider.package_id == crate::api::ID {
+        Some(crate::facts::provider_facts(&row.provider.name).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let raw = if let Some(url) = configured {
         url.to_owned()
     } else if row.provider.package_id == crate::codex::ID {
         "https://chatgpt.com/backend-api/codex".to_owned()
     } else {
-        crate::facts::provider_facts(&row.provider.name)
-            .map_err(|e| e.to_string())?
+        facts
+            .ok_or_else(|| "Unsupported image provider".to_owned())?
             .base_url
             .to_owned()
     };
-    maka_agent_facts::configuration::validation::normalize_base_url(&raw).map_err(|e| e.to_string())
+    let normalized = maka_agent_facts::configuration::validation::normalize_base_url(&raw)
+        .map_err(|e| e.to_string())?;
+    if facts.is_some_and(|f| {
+        matches!(
+            f.runtime_adapter,
+            crate::facts::adapter::RuntimeAdapter::OpenaiResponses { .. }
+        )
+    }) {
+        let mut url = url::Url::parse(&normalized).map_err(|e| e.to_string())?;
+        let base = crate::api::responses_base(url.path()).to_owned();
+        url.set_path(&base);
+        return Ok(url.to_string().trim_end_matches('/').to_owned());
+    }
+    Ok(normalized)
 }

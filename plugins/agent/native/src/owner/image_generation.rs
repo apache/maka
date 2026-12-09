@@ -19,26 +19,29 @@
 
 use super::{Owner, RunAccess};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use cap_std::{ambient_authority, fs::Dir};
+use maka_agent_authority::permissions::Access as _;
+use maka_agent_facts::configuration::CredentialVersionBasis;
 use maka_agent_facts::{
-    attachment::sniff_binary_mime,
     capability::ContentBlock,
+    configuration::policy::ImageGenerationPolicy,
     read::ResourceAddress,
-    tool_call::ToolRejection,
+    tool_call::{ToolOrigin, ToolRejection},
     tool_output::{ToolContent, ToolOutput, ToolSuccess},
     tools::{
         PreparationFuture, PreparedEffect, ToolCallContext, ToolDefinition, ToolError, ToolHandler,
         ToolNesting, ToolPreparer, ToolRegistration, ToolSemantics,
     },
 };
-use maka_agent_ports::provider::{Connection, Context as ProviderContext};
+use maka_agent_ports::provider::{Connection, Context as ProviderContext, Definition, Identity};
 use maka_agent_state::artifacts::SessionScope;
+use maka_fs_tools::{MutationExecutor, ReadExecutor, WriteCoordinator};
 use maka_model::ProviderAuth;
 use maka_model::image_generation::{
     AspectRatio, ImageBackground, ImageGenerationError, ImageGenerationRequest, ImageInputBytes,
     ImageQuality,
 };
 use maka_providers::image_generation::ImageCandidate;
+use maka_sandbox::Sandbox;
 use maka_tools::request::{BindingFuture, BindingRequest, BoundTool, RequestBinding};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -46,7 +49,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use tokio_util::sync::CancellationToken;
 
 pub(in crate::owner) const NAME: &str = "GenerateImage";
@@ -108,20 +111,32 @@ pub(in crate::owner) fn bind_for_run(
     tools
         .with_request_binding(
             [NAME.to_owned()].into(),
-            Arc::new(ImageGenBinding { owner, access }),
+            Arc::new(ImageGenBinding {
+                owner,
+                access,
+                cache: Arc::new(Mutex::new(None)),
+            }),
         )
         .map_err(|_| "agent_image_generation_binding_invalid".to_owned())
+}
+
+struct CandidateCache {
+    catalog_revision: u64,
+    public_snapshot: Weak<maka_providers::catalog::Snapshot>,
+    candidates: Arc<Vec<ImageCandidate>>,
 }
 
 struct ImageGenBinding {
     owner: Arc<Owner>,
     access: Arc<RunAccess>,
+    cache: Arc<Mutex<Option<CandidateCache>>>,
 }
 
 impl RequestBinding for ImageGenBinding {
     fn bind(&self, request: BindingRequest) -> BindingFuture {
         let owner = self.owner.clone();
         let access = self.access.clone();
+        let cache = self.cache.clone();
         Box::pin(async move {
             let mut result = BTreeMap::new();
             if !request.tools.contains(NAME) {
@@ -137,20 +152,87 @@ impl RequestBinding for ImageGenBinding {
                 .runtime_policy()
                 .await
                 .map_err(|_| ToolError::Failed("settings_store_unavailable".into()))?;
-            let catalog = owner
-                .configuration
-                .model_catalog(None)
-                .await
-                .map_err(|_| ToolError::Failed("settings_store_unavailable".into()))?;
-            let active_connection_id = request
-                .model
-                .as_ref()
-                .and_then(|m| m.connection_id.as_deref());
-            let resolved = maka_providers::image_generation::resolve(
-                &policy.policy.image_generation,
-                &catalog.connections,
-                active_connection_id,
-            );
+            let resolved = match &policy.policy.image_generation {
+                ImageGenerationPolicy::Disabled => None,
+                ImageGenerationPolicy::Target { connection_id, .. } => {
+                    let catalog = owner
+                        .configuration
+                        .model_catalog(Some(connection_id))
+                        .await
+                        .map_err(|_| ToolError::Failed("settings_store_unavailable".into()))?;
+                    let snapshot = owner
+                        .catalog
+                        .snapshot
+                        .read()
+                        .await
+                        .clone()
+                        .map_err(ToolError::Failed)?;
+                    maka_providers::image_generation::resolve(
+                        &policy.policy.image_generation,
+                        &catalog.connections,
+                        None,
+                        Some(&snapshot),
+                    )
+                }
+                ImageGenerationPolicy::Auto => {
+                    let catalog_revision = owner
+                        .configuration
+                        .catalog_revision()
+                        .await
+                        .map_err(|_| ToolError::Failed("settings_store_unavailable".into()))?;
+                    let snapshot = owner
+                        .catalog
+                        .snapshot
+                        .read()
+                        .await
+                        .clone()
+                        .map_err(ToolError::Failed)?;
+                    let cached = {
+                        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.as_ref().and_then(|entry| {
+                            if entry.catalog_revision == catalog_revision
+                                && entry
+                                    .public_snapshot
+                                    .upgrade()
+                                    .is_some_and(|existing| Arc::ptr_eq(&existing, &snapshot))
+                            {
+                                Some(Arc::clone(&entry.candidates))
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    let candidates = match cached {
+                        Some(candidates) => candidates,
+                        None => {
+                            let catalog =
+                                owner.configuration.model_catalog(None).await.map_err(|_| {
+                                    ToolError::Failed("settings_store_unavailable".into())
+                                })?;
+                            let computed = Arc::new(maka_providers::image_generation::candidates(
+                                &catalog.connections,
+                                Some(&snapshot),
+                            ));
+                            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            *guard = Some(CandidateCache {
+                                catalog_revision: catalog.revision,
+                                public_snapshot: Arc::downgrade(&snapshot),
+                                candidates: Arc::clone(&computed),
+                            });
+                            computed
+                        }
+                    };
+                    let active_connection_id = request
+                        .model
+                        .as_ref()
+                        .and_then(|m| m.connection_id.as_deref());
+                    maka_providers::image_generation::resolve_from_candidates(
+                        &policy.policy.image_generation,
+                        &candidates,
+                        active_connection_id,
+                    )
+                }
+            };
             let bound = match resolved {
                 Some(candidate) => BoundTool::Prepared(Arc::new(BoundGenerator {
                     owner,
@@ -216,13 +298,16 @@ impl ToolPreparer for BoundGenerator {
                 .transpose()
                 .map_err(invalid)?;
             if let Some(ref rel_path) = output_path {
-                ensure_workspace_write_allowed(&access, rel_path).map_err(invalid)?;
+                precheck_workspace_write(&access, &context.call.origin, rel_path)
+                    .await
+                    .map_err(invalid)?;
             }
             let job = ExecuteGenerateImage {
                 owner,
                 access,
                 candidate,
                 session_id: context.execution.session_id,
+                origin: context.call.origin,
                 prompt: parsed.prompt,
                 reference_images: refs,
                 mask: parsed.mask,
@@ -244,6 +329,7 @@ struct ExecuteGenerateImage {
     access: Arc<RunAccess>,
     candidate: ImageCandidate,
     session_id: String,
+    origin: ToolOrigin,
     prompt: String,
     reference_images: Vec<String>,
     mask: Option<String>,
@@ -262,12 +348,28 @@ impl ExecuteGenerateImage {
             let mut ref_bytes = Vec::with_capacity(self.reference_images.len());
             for source in &self.reference_images {
                 ref_bytes.push(
-                    load_input_image(&self.owner, &self.access, &self.session_id, source).await?,
+                    load_input_image(
+                        &self.owner,
+                        &self.access,
+                        &self.session_id,
+                        &self.origin,
+                        source,
+                        &cancellation,
+                    )
+                    .await?,
                 );
             }
             let mask_bytes = match self.mask.as_deref() {
                 Some(source) => Some(
-                    load_input_image(&self.owner, &self.access, &self.session_id, source).await?,
+                    load_input_image(
+                        &self.owner,
+                        &self.access,
+                        &self.session_id,
+                        &self.origin,
+                        source,
+                        &cancellation,
+                    )
+                    .await?,
                 ),
                 None => None,
             };
@@ -290,7 +392,14 @@ impl ExecuteGenerateImage {
             if let Some(rel_path) = self.output_path.as_ref()
                 && let Some(first) = response.images.first()
             {
-                write_workspace_image(&self.access, rel_path, &first.bytes).await?;
+                write_workspace_image(
+                    &self.access,
+                    &self.origin,
+                    rel_path,
+                    first.bytes.clone(),
+                    &cancellation,
+                )
+                .await?;
                 saved_path_str = Some(rel_path.to_string_lossy().into_owned());
             }
 
@@ -304,22 +413,13 @@ impl ExecuteGenerateImage {
                 self.candidate.connection_name
             );
             if let Some(ref saved) = saved_path_str {
-                summary.push_str(&format!(
-                    "
-Saved to workspace: {saved}"
-                ));
+                summary.push_str(&format!("\nSaved to workspace: {saved}"));
             }
             if let Some(ref revised) = primary.revised_prompt {
-                summary.push_str(&format!(
-                    "
-Revised prompt: {revised}"
-                ));
+                summary.push_str(&format!("\nRevised prompt: {revised}"));
             }
             if let Some(ref text) = response.text {
-                summary.push_str(&format!(
-                    "
-Model note: {text}"
-                ));
+                summary.push_str(&format!("\nModel note: {text}"));
             }
 
             let meta = json!({
@@ -350,6 +450,15 @@ Model note: {text}"
     }
 }
 
+struct OAuthRetry {
+    binding: crate::model::oauth::Credential,
+    rejected_basis: CredentialVersionBasis,
+    provider: Identity,
+    definition: Arc<Definition>,
+    connection: Connection,
+    network: maka_network::Policy,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn invoke_with_refresh(
     owner: &Arc<Owner>,
@@ -363,39 +472,59 @@ async fn invoke_with_refresh(
     background: Option<ImageBackground>,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::image_generation::ImageGenerationResponse, ToolError> {
-    let first_attempt = build_request(
+    let mut prepared = build_request(
         owner,
         candidate,
         session_id,
         prompt,
-        reference_images.clone(),
-        mask.clone(),
+        reference_images,
+        mask,
         aspect_ratio,
         quality,
         background,
-        false,
         cancellation,
     )
     .await?;
 
-    match maka_model::image_generation::generate(&first_attempt.request, cancellation).await {
+    match maka_model::image_generation::generate(&prepared.request, cancellation).await {
         Ok(response) => Ok(response),
-        Err(ImageGenerationError::Unauthorized { .. }) if first_attempt.can_refresh => {
-            let refreshed = build_request(
-                owner,
-                candidate,
-                session_id,
-                prompt,
-                reference_images,
-                mask,
-                aspect_ratio,
-                quality,
-                background,
-                true,
-                cancellation,
-            )
-            .await?;
-            maka_model::image_generation::generate(&refreshed.request, cancellation)
+        Err(ImageGenerationError::Unauthorized { .. })
+            if let Some(retry) = prepared.oauth_retry.take() =>
+        {
+            let transport = owner
+                .credentials
+                .executor
+                .transport(&retry.network)
+                .map_err(|e| ToolError::Failed(e.to_string()))?;
+            let refreshed = retry
+                .binding
+                .force_refresh_native(
+                    retry.rejected_basis,
+                    retry.provider,
+                    retry.definition.clone(),
+                    ProviderContext {
+                        transport,
+                        cancellation: cancellation.clone(),
+                        interaction: None,
+                    },
+                )
+                .await
+                .map_err(|_| {
+                    ToolError::Failed("Image generation authentication refresh failed".into())
+                })?;
+            let credentials = retry
+                .definition
+                .authorize(
+                    retry.connection,
+                    Some(refreshed.credential().clone()),
+                    session_id.to_owned(),
+                )
+                .await
+                .map_err(|e| {
+                    ToolError::Failed(format!("Image generation authorization failed: {e}"))
+                })?;
+            prepared.request.auth = Some(into_provider_auth(credentials));
+            maka_model::image_generation::generate(&prepared.request, cancellation)
                 .await
                 .map_err(map_gen_error)
         }
@@ -405,7 +534,16 @@ async fn invoke_with_refresh(
 
 struct PreparedImageRequest {
     request: ImageGenerationRequest,
-    can_refresh: bool,
+    oauth_retry: Option<OAuthRetry>,
+}
+
+fn into_provider_auth(credentials: maka_agent_ports::model::Credentials) -> ProviderAuth {
+    match credentials {
+        maka_agent_ports::model::Credentials::ApiKey(key) => ProviderAuth::ApiKey(key),
+        maka_agent_ports::model::Credentials::RequestHeaders(headers) => {
+            ProviderAuth::RequestHeaders(headers)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -419,7 +557,6 @@ async fn build_request(
     aspect_ratio: Option<AspectRatio>,
     quality: Option<ImageQuality>,
     background: Option<ImageBackground>,
-    force_refresh: bool,
     cancellation: &CancellationToken,
 ) -> Result<PreparedImageRequest, ToolError> {
     let Some(material) = owner
@@ -451,12 +588,14 @@ async fn build_request(
     .await
     .map_err(|e| ToolError::Failed(format!("Invalid network configuration: {e}")))?;
 
-    let can_refresh = material
-        .credential
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.credential().refresh_at.is_some());
-    let credential = match material.credential.as_ref() {
-        Some(snapshot) if force_refresh || snapshot.credential().refresh_at.is_some() => {
+    let connection = Connection {
+        id: row.connection_id.clone(),
+        revision: row.revision,
+        configuration: row.configuration.clone(),
+    };
+
+    let (credential, oauth_retry) = match material.credential.as_ref() {
+        Some(snapshot) if snapshot.credential().refresh_at.is_some() => {
             let transport = owner
                 .credentials
                 .executor
@@ -469,7 +608,6 @@ async fn build_request(
                 .map_err(|_| {
                     ToolError::Failed("Image generation authentication unavailable".into())
                 })?;
-            let _ = force_refresh;
             let resolved = binding
                 .resolve_native(
                     row.provider.clone(),
@@ -481,38 +619,34 @@ async fn build_request(
                     },
                 )
                 .await
-                .map(|resolved| resolved.credential().clone())
                 .map_err(|_| {
                     ToolError::Failed("Image generation authentication refresh failed".into())
-                });
-            Some(resolved?)
+                })?;
+            let retry = OAuthRetry {
+                binding,
+                rejected_basis: resolved.basis().clone(),
+                provider: row.provider.clone(),
+                definition: definition.clone(),
+                connection: connection.clone(),
+                network: network.clone(),
+            };
+            (Some(resolved.credential().clone()), Some(retry))
         }
-        Some(snapshot) => Some(snapshot.credential().clone()),
-        None => None,
+        Some(snapshot) => (Some(snapshot.credential().clone()), None),
+        None => (None, None),
     };
 
-    let connection = Connection {
-        id: row.connection_id.clone(),
-        revision: row.revision,
-        configuration: row.configuration.clone(),
-    };
     let credentials = definition
         .authorize(connection, credential, session_id.to_owned())
         .await
         .map_err(|e| ToolError::Failed(format!("Image generation authorization failed: {e}")))?;
-    let auth = match credentials {
-        maka_agent_ports::model::Credentials::ApiKey(key) => Some(ProviderAuth::ApiKey(key)),
-        maka_agent_ports::model::Credentials::RequestHeaders(headers) => {
-            Some(ProviderAuth::RequestHeaders(headers))
-        }
-    };
 
     Ok(PreparedImageRequest {
         request: ImageGenerationRequest {
             wire: candidate.wire,
             base_url,
             model: candidate.model_id.clone(),
-            auth,
+            auth: Some(into_provider_auth(credentials)),
             headers: material.request_headers,
             network,
             prompt: prompt.to_owned(),
@@ -522,7 +656,7 @@ async fn build_request(
             quality,
             background,
         },
-        can_refresh,
+        oauth_retry,
     })
 }
 
@@ -530,11 +664,65 @@ fn map_gen_error(error: ImageGenerationError) -> ToolError {
     ToolError::Failed(error.to_string())
 }
 
+async fn capture_workspace_policy(
+    access: &Arc<RunAccess>,
+    origin: &ToolOrigin,
+) -> Result<
+    (
+        PathBuf,
+        cap_std::fs::Dir,
+        Option<Arc<maka_sandbox::filesystem::Compiled>>,
+    ),
+    ToolError,
+> {
+    let sandbox = access.sandbox_floor(origin).await?;
+    let policy = match sandbox {
+        Sandbox::Managed { filesystem, .. } => {
+            Some(Arc::new(filesystem.compile().map_err(|e| {
+                ToolError::Failed(format!("Invalid filesystem policy: {e}"))
+            })?))
+        }
+        Sandbox::Disabled => None,
+        Sandbox::External { .. } => {
+            return Err(ToolError::Failed(
+                "Workspace image file access requires a local workspace".into(),
+            ));
+        }
+    };
+    let live = access.live_configuration().await?;
+    let workspace = live.workspace;
+    let (path, dir, _identity) =
+        tokio::task::spawn_blocking(move || maka_workspace_support::capture_selected(&workspace))
+            .await
+            .map_err(|e| ToolError::Failed(format!("Workspace capture failed: {e}")))?
+            .map_err(|e| ToolError::Failed(format!("Workspace unavailable: {e}")))?;
+    Ok((path, dir, policy))
+}
+
+async fn precheck_workspace_write(
+    access: &Arc<RunAccess>,
+    origin: &ToolOrigin,
+    rel_path: &Path,
+) -> Result<(), String> {
+    let (captured_path, _dir, policy) = capture_workspace_policy(access, origin)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(compiled) = policy {
+        let target = captured_path.join(rel_path);
+        if !compiled.access(&target).can_write() {
+            return Err("Workspace write permission is required to save output_path".into());
+        }
+    }
+    Ok(())
+}
+
 async fn load_input_image(
     owner: &Arc<Owner>,
     access: &Arc<RunAccess>,
     session_id: &str,
+    origin: &ToolOrigin,
     source: &str,
+    cancellation: &CancellationToken,
 ) -> Result<ImageInputBytes, ToolError> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
@@ -550,7 +738,7 @@ async fn load_input_image(
         let loaded = owner
             .durable
             .artifacts()
-            .with_content(scope, artifact_id, |_artifact, reader| {
+            .with_reference_content(scope, artifact_id, |_artifact, reader| {
                 let mut buf = Vec::new();
                 reader
                     .take((MAX_REFERENCE_IMAGE_BYTES + 1) as u64)
@@ -569,35 +757,29 @@ async fn load_input_image(
         loaded
     } else {
         let rel = validate_relative_workspace_path(trimmed).map_err(ToolError::Failed)?;
-        let workspace = PathBuf::from(&access.spec().workspace);
-        tokio::task::spawn_blocking(move || {
-            let dir = Dir::open_ambient_dir(&workspace, ambient_authority())
-                .map_err(|e| format!("Workspace unavailable: {e}"))?;
-            let mut file = dir
-                .open(&rel)
-                .map_err(|e| format!("Reference image not found ({}): {e}", rel.display()))?;
-            let mut buf = Vec::new();
-            file.by_ref()
-                .take((MAX_REFERENCE_IMAGE_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to read reference image: {e}"))?;
-            if buf.len() > MAX_REFERENCE_IMAGE_BYTES {
-                return Err("Reference image exceeds size limit".into());
-            }
-            Ok::<_, String>(buf)
-        })
-        .await
-        .map_err(|e| ToolError::Failed(format!("Failed to read reference image: {e}")))?
-        .map_err(ToolError::Failed)?
+        let (path, dir, policy) = capture_workspace_policy(access, origin).await?;
+        let executor = ReadExecutor::from_directory(path, dir, policy)?;
+        let rel_str = rel.to_string_lossy().into_owned();
+        executor
+            .copy_binary(
+                rel_str,
+                |meta| {
+                    if meta.bytes > MAX_REFERENCE_IMAGE_BYTES as u64 {
+                        return Err(ToolError::Failed(
+                            "Reference image exceeds size limit".into(),
+                        ));
+                    }
+                    Ok(Vec::with_capacity(meta.bytes as usize))
+                },
+                cancellation.clone(),
+            )
+            .await?
     };
-    let mime = match sniff_binary_mime(&bytes) {
-        Some(mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp")) => mime,
-        _ => {
-            return Err(ToolError::Failed(format!(
-                "Reference image must be PNG, JPEG, GIF, or WebP: {trimmed}"
-            )));
-        }
-    };
+    let mime = maka_fs_tools::image::validate(&bytes).map_err(|_| {
+        ToolError::Failed(format!(
+            "Reference image must be a valid PNG, JPEG, GIF, or WebP: {trimmed}"
+        ))
+    })?;
     Ok(ImageInputBytes {
         bytes,
         mime_type: mime.to_owned(),
@@ -638,7 +820,7 @@ fn parse_session_artifact_id(source: &str, session_id: &str) -> Result<Option<St
 
 fn validate_relative_workspace_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains(' ') {
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("path must not be empty".into());
     }
     let path = Path::new(trimmed);
@@ -648,12 +830,7 @@ fn validate_relative_workspace_path(raw: &str) -> Result<PathBuf, String> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::Normal(seg) => {
-                if seg.eq_ignore_ascii_case(".git") {
-                    return Err("path cannot access .git".into());
-                }
-                normalized.push(seg);
-            }
+            Component::Normal(seg) => normalized.push(seg),
             Component::CurDir => {}
             _ => return Err("path must stay inside the workspace without '..'".into()),
         }
@@ -664,44 +841,52 @@ fn validate_relative_workspace_path(raw: &str) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
-fn ensure_workspace_write_allowed(access: &RunAccess, rel_path: &Path) -> Result<(), String> {
-    let target = PathBuf::from(&access.spec().workspace).join(rel_path);
-    match &access.spec().permission_ceiling.sandbox {
-        maka_sandbox::Sandbox::Disabled | maka_sandbox::Sandbox::External { .. } => Ok(()),
-        maka_sandbox::Sandbox::Managed { filesystem, .. } => {
-            let compiled = filesystem
-                .compile()
-                .map_err(|e| format!("Invalid filesystem policy: {e}"))?;
-            if !compiled.access(&target).can_write() {
-                return Err("Workspace write permission is required to save output_path".into());
-            }
-            Ok(())
-        }
-    }
-}
-
 async fn write_workspace_image(
     access: &Arc<RunAccess>,
+    origin: &ToolOrigin,
     rel_path: &Path,
-    bytes: &[u8],
+    bytes: Vec<u8>,
+    cancellation: &CancellationToken,
 ) -> Result<(), ToolError> {
-    let workspace = PathBuf::from(&access.spec().workspace);
-    let rel_path = rel_path.to_path_buf();
-    let bytes = bytes.to_vec();
-    tokio::task::spawn_blocking(move || {
-        let dir = Dir::open_ambient_dir(&workspace, ambient_authority())
-            .map_err(|e| format!("Workspace unavailable: {e}"))?;
-        if let Some(parent) = rel_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            dir.create_dir_all(parent)
-                .map_err(|e| format!("Failed to create output directory: {e}"))?;
-        }
-        dir.write(&rel_path, &bytes)
-            .map_err(|e| format!("Failed to write generated image: {e}"))?;
-        Ok::<_, String>(())
-    })
-    .await
-    .map_err(|e| ToolError::Failed(format!("Failed to write generated image: {e}")))?
-    .map_err(ToolError::Failed)
+    let (path, dir, policy) = capture_workspace_policy(access, origin).await?;
+    let executor = MutationExecutor::from_directory(path, dir, WriteCoordinator::shared(), policy)?;
+    executor
+        .write_bytes(rel_path.to_path_buf(), bytes, true, cancellation.clone())
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_artifact_uri_enforces_same_session_scope() {
+        assert_eq!(
+            parse_session_artifact_id("attachment:art-1", "sess-a").unwrap(),
+            Some("art-1".into())
+        );
+        assert_eq!(
+            parse_session_artifact_id("maka://session/sess-a/attachments/art-2", "sess-a").unwrap(),
+            Some("art-2".into())
+        );
+        assert!(
+            parse_session_artifact_id("maka://session/sess-b/attachments/art-2", "sess-a").is_err()
+        );
+        assert_eq!(
+            parse_session_artifact_id("assets/photo.png", "sess-a").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn relative_workspace_path_rejects_escape_and_nul() {
+        assert!(validate_relative_workspace_path("").is_err());
+        assert!(validate_relative_workspace_path("foo\0bar.png").is_err());
+        assert!(validate_relative_workspace_path("/etc/passwd").is_err());
+        assert!(validate_relative_workspace_path("../escape.png").is_err());
+        assert_eq!(
+            validate_relative_workspace_path("./assets/out.png").unwrap(),
+            PathBuf::from("assets/out.png")
+        );
+    }
 }
