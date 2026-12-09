@@ -264,7 +264,7 @@ export function createPersonalNotesStore(host: Host) {
     const id = cleanFolder
       ? `${cleanFolder}/n-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
       : undefined;
-    const attempt = await host.settingsMutation('notes', 'create', {
+    const attempt = await host.mutation('notes', 'create', {
       ...(id ? { id } : {}),
       title,
       ...(content !== undefined ? { content } : {}),
@@ -282,7 +282,7 @@ export function createPersonalNotesStore(host: Host) {
   };
 
   const createFolder = async (path: string): Promise<string> => {
-    const attempt = await host.settingsMutation('notes', 'createFolder', { path });
+    const attempt = await host.mutation('notes', 'createFolder', { path });
     const out = unwrapMutationReply<ServiceMethods['notes']['createFolder']['output']>(attempt);
     if (!out?.path) throw new Error('Unable to create note folder on Host.');
     const next = new Set(folders());
@@ -295,7 +295,7 @@ export function createPersonalNotesStore(host: Host) {
   };
 
   const deleteFolder = async (path: string): Promise<boolean> => {
-    const attempt = await host.settingsMutation('notes', 'deleteFolder', { path });
+    const attempt = await host.mutation('notes', 'deleteFolder', { path });
     const out = unwrapMutationReply<ServiceMethods['notes']['deleteFolder']['output']>(attempt);
     if (out?.deleted) {
       folders.set(folders().filter((f) => f !== path));
@@ -308,7 +308,7 @@ export function createPersonalNotesStore(host: Host) {
     path: string,
     targetPath: string,
   ): Promise<ServiceMethods['notes']['moveFolder']['output']> => {
-    const attempt = await host.settingsMutation('notes', 'moveFolder', { path, targetPath });
+    const attempt = await host.mutation('notes', 'moveFolder', { path, targetPath });
     const out = unwrapMutationReply<ServiceMethods['notes']['moveFolder']['output']>(attempt);
     if (!out?.path) throw new Error('Unable to move note folder on Host.');
     for (const item of out.movedNotes) {
@@ -321,7 +321,7 @@ export function createPersonalNotesStore(host: Host) {
   };
 
   const moveNote = async (id: string, targetId: string): Promise<PersonalNote> => {
-    const attempt = await host.settingsMutation('notes', 'moveNote', { id, targetId });
+    const attempt = await host.mutation('notes', 'moveNote', { id, targetId });
     const out = unwrapMutationReply<ServiceMethods['notes']['moveNote']['output']>(attempt);
     if (!out?.note) throw new Error('Unable to move note on Host.');
     contentCache.delete(id);
@@ -337,7 +337,7 @@ export function createPersonalNotesStore(host: Host) {
     content: string,
     expectedRevision?: string,
   ): Promise<NotesEditOutput> => {
-    const attempt = await host.settingsMutation('notes', 'edit', {
+    const attempt = await host.mutation('notes', 'edit', {
       id,
       content,
       ...(expectedRevision ? { expectedRevision } : {}),
@@ -353,7 +353,7 @@ export function createPersonalNotesStore(host: Host) {
   };
 
   const deleteNote = async (id: string): Promise<void> => {
-    const attempt = await host.settingsMutation('notes', 'delete', { id });
+    const attempt = await host.mutation('notes', 'delete', { id });
     const out = unwrapMutationReply<{ deleted?: boolean }>(attempt);
     if (!out) throw new Error('Unable to delete note on Host.');
     contentCache.delete(id);
@@ -384,7 +384,7 @@ export function createPersonalNotesStore(host: Host) {
     dataBase64: string,
     filename?: string,
   ): Promise<NotesStoreAssetOutput> => {
-    const attempt = await host.settingsMutation('notes', 'storeAsset', {
+    const attempt = await host.mutation('notes', 'storeAsset', {
       mimeType,
       dataBase64,
       ...(filename ? { filename } : {}),
@@ -414,7 +414,7 @@ export function createPersonalNotesStore(host: Host) {
       return storeAsset(mimeType, bytesToBase64(bytes), filename);
     }
     const began = unwrapMutationReply<ServiceMethods['notes']['beginAssetUpload']['output']>(
-      await host.settingsMutation('notes', 'beginAssetUpload', {
+      await host.mutation('notes', 'beginAssetUpload', {
         mimeType,
         ...(filename ? { filename } : {}),
       }),
@@ -429,7 +429,7 @@ export function createPersonalNotesStore(host: Host) {
       while (offset < bytes.byteLength) {
         const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + chunkBytes));
         unwrapMutationReply(
-          await host.settingsMutation('notes', 'appendAssetChunk', {
+          await host.mutation('notes', 'appendAssetChunk', {
             uploadId: began.uploadId,
             offset,
             dataBase64: bytesToBase64(slice),
@@ -438,7 +438,7 @@ export function createPersonalNotesStore(host: Host) {
         offset += slice.byteLength;
       }
       const out = unwrapMutationReply<NotesStoreAssetOutput>(
-        await host.settingsMutation('notes', 'finishAssetUpload', {
+        await host.mutation('notes', 'finishAssetUpload', {
           uploadId: began.uploadId,
         }),
       );
@@ -449,14 +449,14 @@ export function createPersonalNotesStore(host: Host) {
       return out;
     } catch (reason) {
       void host
-        .settingsMutation('notes', 'abortAssetUpload', { uploadId: began.uploadId })
+        .mutation('notes', 'abortAssetUpload', { uploadId: began.uploadId })
         .catch(() => undefined);
       throw reason;
     }
   };
 
   const importAsset = async (path: string): Promise<NotesStoreAssetOutput> => {
-    const attempt = await host.settingsMutation('notes', 'importAsset', { path });
+    const attempt = await host.mutation('notes', 'importAsset', { path });
     const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
     if (!out?.uri) throw new Error('Unable to import dropped media asset into Host.');
     if (host.localFolderPicker && out.playbackUrl) {
@@ -554,7 +554,7 @@ export function createPersonalNotesStore(host: Host) {
     ids?: string[];
     unreferencedOnly?: boolean;
   }): Promise<NotesDeleteAssetsOutput> => {
-    const attempt = await host.settingsMutation('notes', 'deleteAssets', {
+    const attempt = await host.mutation('notes', 'deleteAssets', {
       ids: options.ids ?? [],
       unreferencedOnly: options.unreferencedOnly ?? false,
     });

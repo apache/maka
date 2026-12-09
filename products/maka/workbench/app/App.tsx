@@ -207,7 +207,7 @@ function App(
   const ensureLegacyNotesMigrated = createLegacyQuickNotesMigrator(
     Storage,
     async (input) => {
-      settingsValue((await appHost.settingsMutation('notes', 'create', input)).reply);
+      settingsValue((await appHost.mutation('notes', 'create', input)).reply);
     },
     () => (platform.os === 'web' ? false : appHost.hasService('notes')),
   );
