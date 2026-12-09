@@ -294,6 +294,7 @@ pub(super) async fn requests(
                         at: millis(finished.at)?,
                         outcome: finished.outcome,
                         usage: finished.usage,
+                        model_time_ms: finished.model_time_ms,
                         diagnostic: finished.diagnostic,
                     })
                 })
