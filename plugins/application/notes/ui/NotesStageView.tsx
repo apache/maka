@@ -1201,7 +1201,10 @@ export function NotesStageView(props: {
         const uri = raw.trim();
         if (!uri) continue;
         const isLocal =
-          uri.startsWith('file://') || uri.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(uri);
+          uri.startsWith('file://') ||
+          uri.startsWith('/') ||
+          uri.startsWith('\\\\') ||
+          /^[a-zA-Z]:[\\/]/.test(uri);
         if (VIDEO_ASSET_EXT_RE.test(uri)) {
           let src = uri;
           if (isLocal) {
@@ -1212,6 +1215,7 @@ export function NotesStageView(props: {
                 imported.playbackUrl ?? (await store.resolveAssetPlaybackUrl(imported.uri));
               if (!docSession.isCurrent(targetDoc)) return;
               if (playable) {
+                if (playable.startsWith('blob:')) ownedBlobUrls.add(playable);
                 runtimeUrlToAssetUri.set(playable, imported.uri);
                 src = playable;
               } else {

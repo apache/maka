@@ -79,7 +79,11 @@ impl Args {
             maka_workbench::host::admit(native, &path, "terminal").await?;
         let runtime = tokio::runtime::Handle::current();
         let bindings = Bindings::new(client, runtime.clone());
-        let mut config = configuration(bindings.registry(self.session), runtime);
+        let mut media_roots = vec![path.join("plugin-data")];
+        if let Some(cache) = maka_workbench::note_asset_cache_dir() {
+            media_roots.push(cache);
+        }
+        let mut config = configuration(bindings.registry(self.session), runtime, media_roots);
         config.context = config.context.with(bindings.reload());
         config.data_dir = Some(client_directory);
         config.assets = Some(bindings.assets());
@@ -135,6 +139,7 @@ impl Args {
 fn configuration(
     registry: nsh_core::element::Registry,
     runtime: tokio::runtime::Handle,
+    media_roots: Vec<PathBuf>,
 ) -> EngineConfig {
     let viewport = Size::new(Points(960.0), Points(640.0));
     EngineConfig {
@@ -145,7 +150,7 @@ fn configuration(
             window: viewport,
             ..Default::default()
         },
-        ..maka_workbench::configuration(registry, runtime)
+        ..maka_workbench::configuration_with_media_roots(registry, runtime, media_roots)
     }
 }
 

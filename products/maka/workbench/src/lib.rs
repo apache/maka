@@ -76,10 +76,18 @@ fn normalize_fs_read_root_str(raw: &str) -> Option<String> {
             .get(..4)
             .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
         {
-            return Some(format!(r"\\{}", &rest[4..]));
+            let plain = format!(r"\\{}", &rest[4..]);
+            if plain.len() < 260 {
+                return Some(plain);
+            }
+            return Some(raw.to_owned());
         }
         let bytes = rest.as_bytes();
-        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\" {
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && &bytes[1..3] == b":\\"
+            && rest.len() < 260
+        {
             return Some(rest.to_owned());
         }
     }

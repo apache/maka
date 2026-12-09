@@ -126,49 +126,91 @@ fn validate_asset_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn file_url_for_path(path: &Path) -> String {
+fn file_url_for_path(path: &Path) -> Result<String, String> {
     url::Url::from_file_path(path)
         .map(String::from)
-        .unwrap_or_else(|()| file_url_for_raw_path(&path.to_string_lossy()))
+        .map_err(|()| format!("Invalid local file URL path: {}", path.display()))
 }
 
-fn file_url_for_raw_path(raw: &str) -> String {
-    let (prefix, path_part) = if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        if rest
-            .get(..4)
-            .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
-        {
-            ("file://", rest[4..].replace('\\', "/"))
-        } else {
-            ("file:///", rest.replace('\\', "/"))
-        }
-    } else if let Some(rest) = raw.strip_prefix(r"\\") {
-        ("file://", rest.replace('\\', "/"))
-    } else {
-        let normalized = raw.replace('\\', "/");
-        if normalized.starts_with('/') {
-            ("file://", normalized)
-        } else {
-            ("file:///", normalized)
-        }
-    };
+/// Ensures temporary cache files are closed and removed off the async executor
+/// even if the surrounding upload or download future is cancelled.
+struct AsyncTempFile {
+    file: Option<fs::File>,
+    path: Option<PathBuf>,
+}
 
-    let mut encoded = String::with_capacity(prefix.len() + path_part.len() + 16);
-    encoded.push_str(prefix);
-    for byte in path_part.as_bytes() {
-        match *byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
-                encoded.push(*byte as char);
-            }
-            b => {
-                encoded.push('%');
-                let hex_chars = b"0123456789ABCDEF";
-                encoded.push(hex_chars[(b >> 4) as usize] as char);
-                encoded.push(hex_chars[(b & 0x0f) as usize] as char);
-            }
+impl AsyncTempFile {
+    fn new(path: PathBuf, file: fs::File) -> Self {
+        Self {
+            file: Some(file),
+            path: Some(path),
         }
     }
-    encoded
+
+    fn take_file(&mut self) -> Option<fs::File> {
+        self.file.take()
+    }
+
+    fn put_file(&mut self, file: fs::File) {
+        self.file = Some(file);
+    }
+
+    fn disarm(&mut self) -> (Option<fs::File>, Option<PathBuf>) {
+        (self.file.take(), self.path.take())
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl Drop for AsyncTempFile {
+    fn drop(&mut self) {
+        let file = self.file.take();
+        let path = self.path.take();
+        if file.is_none() && path.is_none() {
+            return;
+        }
+        let cleanup = move || {
+            drop(file);
+            if let Some(path) = path {
+                let _ = fs::remove_file(path);
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(cleanup);
+        } else {
+            cleanup();
+        }
+    }
+}
+
+fn sweep_stale_cache_temps(dir: &Path) {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(60 * 60))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    sweep_stale_cache_temps_before(dir, cutoff);
+}
+
+fn sweep_stale_cache_temps_before(dir: &Path, cutoff: std::time::SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with(".up-") || name.starts_with(".dl-")) || !name.ends_with(".tmp") {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+            && meta.modified().is_ok_and(|m| m < cutoff)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Stream a local file from the client machine directly into the target Host's
@@ -220,25 +262,26 @@ pub(super) async fn upload_local_note_asset(
         .unwrap_or(STREAM_CHUNK_BYTES)
         .max(64 * 1024);
 
-    let cache_setup: Option<(PathBuf, PathBuf, fs::File)> = match cache_dir() {
+    let cache_setup: Option<(PathBuf, AsyncTempFile)> = match cache_dir() {
         Ok(dir) => {
             let tmp_path = dir.join(format!(".up-{}.tmp", Uuid::now_v7().simple()));
             let dir_for_create = dir.clone();
             let tmp_for_create = tmp_path.clone();
             tokio::task::spawn_blocking(move || {
                 ensure_private_dir(&dir_for_create)?;
+                sweep_stale_cache_temps(&dir_for_create);
                 create_private_file(&tmp_for_create)
             })
             .await
             .ok()
             .and_then(Result::ok)
-            .map(|f| (dir, tmp_path, f))
+            .map(|f| (dir, AsyncTempFile::new(tmp_path, f)))
         }
         Err(_) => None,
     };
-    let (cache_root, mut cache_tmp_path, mut cache_file) = match cache_setup {
-        Some((dir, tmp, f)) => (Some(dir), Some(tmp), Some(f)),
-        None => (None, None, None),
+    let (cache_root, mut cache_temp) = match cache_setup {
+        Some((dir, temp)) => (Some(dir), Some(temp)),
+        None => (None, None),
     };
 
     let mut file = Some(file);
@@ -248,33 +291,49 @@ pub(super) async fn upload_local_note_asset(
             let mut handle = file
                 .take()
                 .ok_or_else(|| "Upload file handle lost".to_owned())?;
-            let mut cache_handle = cache_file.take();
+            let mut cache_handle = cache_temp.as_mut().and_then(AsyncTempFile::take_file);
+            let cache_path_for_err = cache_temp
+                .as_ref()
+                .and_then(|t| t.path().map(Path::to_path_buf));
             let to_read = ((total_len - offset) as usize).min(max_chunk);
-            let (handle, cache_handle, chunk) = tokio::task::spawn_blocking(move || {
-                let mut buf = vec![0u8; to_read];
-                let mut filled = 0usize;
-                while filled < to_read {
-                    let n = handle
-                        .read(&mut buf[filled..])
-                        .map_err(|e| format!("Read local file chunk: {e}"))?;
-                    if n == 0 {
-                        break;
+            let (handle, cache_handle, cache_failed, chunk) =
+                tokio::task::spawn_blocking(move || {
+                    let mut buf = vec![0u8; to_read];
+                    let mut filled = 0usize;
+                    while filled < to_read {
+                        let n = handle
+                            .read(&mut buf[filled..])
+                            .map_err(|e| format!("Read local file chunk: {e}"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
                     }
-                    filled += n;
-                }
-                buf.truncate(filled);
-                if !buf.is_empty()
-                    && let Some(ref mut cached) = cache_handle
-                    && cached.write_all(&buf).is_err()
-                {
-                    cache_handle = None;
-                }
-                Ok::<_, String>((handle, cache_handle, buf))
-            })
-            .await
-            .map_err(|_| "Local chunk read task failed".to_owned())??;
+                    buf.truncate(filled);
+                    let mut failed = false;
+                    if !buf.is_empty()
+                        && let Some(ref mut cached) = cache_handle
+                        && cached.write_all(&buf).is_err()
+                    {
+                        cache_handle = None;
+                        if let Some(path) = cache_path_for_err {
+                            let _ = fs::remove_file(path);
+                        }
+                        failed = true;
+                    }
+                    Ok::<_, String>((handle, cache_handle, failed, buf))
+                })
+                .await
+                .map_err(|_| "Local chunk read task failed".to_owned())??;
             file = Some(handle);
-            cache_file = cache_handle;
+            if cache_failed {
+                if let Some(ref mut temp) = cache_temp {
+                    let _ = temp.disarm();
+                }
+                cache_temp = None;
+            } else if let (Some(temp), Some(cached)) = (cache_temp.as_mut(), cache_handle) {
+                temp.put_file(cached);
+            }
             if chunk.is_empty() {
                 break;
             }
@@ -303,18 +362,22 @@ pub(super) async fn upload_local_note_asset(
     }
     .await;
 
+    // Close source file handle off the async executor before returning.
+    if let Some(src_handle) = file.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(src_handle)).await;
+    }
+
     match stream_res {
         Ok(mut finished) => {
             let cached_url = match (
                 cache_root,
-                cache_tmp_path.take(),
-                cache_file.take(),
+                cache_temp.as_mut().map(AsyncTempFile::disarm),
                 finished
                     .get("id")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
             ) {
-                (Some(dir), Some(tmp_path), Some(handle), Some(id))
+                (Some(dir), Some((Some(handle), Some(tmp_path))), Some(id))
                     if validate_asset_id(&id).is_ok() =>
                 {
                     let final_path = dir.join(&id);
@@ -325,15 +388,21 @@ pub(super) async fn upload_local_note_asset(
                     .await
                     .ok()
                     .and_then(Result::ok);
-                    committed.map(|()| file_url_for_path(&final_for_url))
+                    committed.and_then(|()| file_url_for_path(&final_for_url).ok())
                 }
-                (_, tmp_path, handle, _) => {
-                    drop(handle);
-                    if let Some(path) = tmp_path {
-                        let _ = fs::remove_file(path);
+                (_, Some((handle, tmp_path)), _) => {
+                    if handle.is_some() || tmp_path.is_some() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            drop(handle);
+                            if let Some(path) = tmp_path {
+                                let _ = fs::remove_file(path);
+                            }
+                        })
+                        .await;
                     }
                     None
                 }
+                _ => None,
             };
             if let Some(obj) = finished.as_object_mut() {
                 match cached_url {
@@ -348,9 +417,17 @@ pub(super) async fn upload_local_note_asset(
             Ok(finished)
         }
         Err(err) => {
-            drop(cache_file);
-            if let Some(path) = cache_tmp_path.take() {
-                let _ = fs::remove_file(path);
+            if let Some(mut temp) = cache_temp.take() {
+                let (handle, tmp_path) = temp.disarm();
+                if handle.is_some() || tmp_path.is_some() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        drop(handle);
+                        if let Some(path) = tmp_path {
+                            let _ = fs::remove_file(path);
+                        }
+                    })
+                    .await;
+                }
             }
             let _ = notes_mutation(
                 client,
@@ -455,8 +532,14 @@ pub(super) async fn materialize_note_asset(
 
     let dir = cache_dir()?;
     let final_path = dir.join(&clean);
-    if fs::metadata(&final_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return Ok(file_url_for_path(&final_path));
+    let final_check = final_path.clone();
+    let already_cached = tokio::task::spawn_blocking(move || {
+        fs::metadata(&final_check).is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
+    .await
+    .map_err(|_| "Asset cache stat task failed".to_owned())?;
+    if already_cached {
+        return file_url_for_path(&final_path);
     }
 
     require_contract(
@@ -468,14 +551,14 @@ pub(super) async fn materialize_note_asset(
     let tmp_path = dir.join(format!(".dl-{}.tmp", Uuid::now_v7().simple()));
     let tmp_for_create = tmp_path.clone();
     let dir_for_create = dir.clone();
-    let mut file = Some(
-        tokio::task::spawn_blocking(move || {
-            ensure_private_dir(&dir_for_create)?;
-            create_private_file(&tmp_for_create)
-        })
-        .await
-        .map_err(|_| "Asset cache init task failed".to_owned())??,
-    );
+    let created = tokio::task::spawn_blocking(move || {
+        ensure_private_dir(&dir_for_create)?;
+        sweep_stale_cache_temps(&dir_for_create);
+        create_private_file(&tmp_for_create)
+    })
+    .await
+    .map_err(|_| "Asset cache init task failed".to_owned())??;
+    let mut temp = AsyncTempFile::new(tmp_path.clone(), created);
 
     let mut offset = 0u64;
     let download_res: Result<(), String> = async {
@@ -504,8 +587,8 @@ pub(super) async fn materialize_note_asset(
                 .map_err(|e| format!("Decode asset chunk: {e}"))?;
             let len = bytes.len() as u64;
             if len > 0 {
-                let mut handle = file
-                    .take()
+                let mut handle = temp
+                    .take_file()
                     .ok_or_else(|| "Cache file handle lost".to_owned())?;
                 let handle = tokio::task::spawn_blocking(move || {
                     handle
@@ -515,17 +598,16 @@ pub(super) async fn materialize_note_asset(
                 })
                 .await
                 .map_err(|_| "Asset cache write task failed".to_owned())??;
-                file = Some(handle);
+                temp.put_file(handle);
                 offset = offset.saturating_add(len);
             }
             if eof || len == 0 {
                 break;
             }
         }
-        let handle = file
-            .take()
-            .ok_or_else(|| "Cache file handle lost".to_owned())?;
-        let tmp_finish = tmp_path.clone();
+        let (handle, tmp_finish) = temp.disarm();
+        let handle = handle.ok_or_else(|| "Cache file handle lost".to_owned())?;
+        let tmp_finish = tmp_finish.unwrap_or(tmp_path);
         let final_finish = final_path.clone();
         tokio::task::spawn_blocking(move || commit_cached_file(handle, &tmp_finish, &final_finish))
             .await
@@ -535,12 +617,20 @@ pub(super) async fn materialize_note_asset(
     .await;
 
     if let Err(err) = download_res {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
+        let (handle, path) = temp.disarm();
+        if handle.is_some() || path.is_some() {
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(handle);
+                if let Some(path) = path {
+                    let _ = fs::remove_file(path);
+                }
+            })
+            .await;
+        }
         return Err(err);
     }
 
-    Ok(file_url_for_path(&final_path))
+    file_url_for_path(&final_path)
 }
 
 fn find_headless_browser() -> Option<PathBuf> {
@@ -713,7 +803,7 @@ pub(super) async fn export_note_document(
     if let Some(chrome) = browser {
         let _cleanup = TempFileGuard(Some(tmp_html.clone()));
         let pdf_arg = format!("--print-to-pdf={}", target_path.to_string_lossy());
-        let url_arg = file_url_for_path(&tmp_html);
+        let url_arg = file_url_for_path(&tmp_html)?;
         let status = tokio::process::Command::new(&chrome)
             .args([
                 "--headless=new",
@@ -753,18 +843,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_url_normalizes_windows_verbatim_unc_and_unix_paths() {
+    fn file_url_round_trips_with_nsh_file_url_path() {
+        let dir =
+            std::env::temp_dir().join(format!("maka-note-assets-url-{}", Uuid::now_v7().simple()));
+        let sample = dir.join("note assets").join("clip #1.mp4");
+        let url = file_url_for_path(&sample).expect("file URL");
         assert_eq!(
-            file_url_for_raw_path(r"\\?\C:\Users\m4n5t\AppData\Local\maka\note-assets\clip 1.mp4"),
-            "file:///C:/Users/m4n5t/AppData/Local/maka/note-assets/clip%201.mp4"
+            nsh_core::access::file_url_path(&url).as_deref(),
+            Some(sample.as_path())
         );
-        assert_eq!(
-            file_url_for_raw_path(r"\\?\UNC\server\share\notes\clip #2.mp4"),
-            "file://server/share/notes/clip%20%232.mp4"
-        );
-        assert_eq!(
-            file_url_for_path(Path::new("/tmp/maka/note assets/demo.mp4")),
-            "file:///tmp/maka/note%20assets/demo.mp4"
-        );
+    }
+
+    #[test]
+    fn commit_cached_file_commits_new_and_discards_duplicate_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "maka-note-assets-commit-{}",
+            Uuid::now_v7().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let final_path = dir.join("asset.mp4");
+        let tmp1 = dir.join(".up-1.tmp");
+        let mut f1 = create_private_file(&tmp1).unwrap();
+        f1.write_all(b"first").unwrap();
+        commit_cached_file(f1, &tmp1, &final_path).unwrap();
+        assert_eq!(fs::read(&final_path).unwrap(), b"first");
+        assert!(!tmp1.exists());
+
+        let tmp2 = dir.join(".up-2.tmp");
+        let mut f2 = create_private_file(&tmp2).unwrap();
+        f2.write_all(b"second").unwrap();
+        commit_cached_file(f2, &tmp2, &final_path).unwrap();
+        assert_eq!(fs::read(&final_path).unwrap(), b"first");
+        assert!(!tmp2.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_stale_cache_temps_removes_expired_temps_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "maka-note-assets-sweep-{}",
+            Uuid::now_v7().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let committed = dir.join("deadbeef.mp4");
+        let stale_up = dir.join(".up-old.tmp");
+        let stale_dl = dir.join(".dl-old.tmp");
+        fs::write(&committed, b"ok").unwrap();
+        fs::write(&stale_up, b"up").unwrap();
+        fs::write(&stale_dl, b"dl").unwrap();
+
+        // Cutoff in the past leaves fresh temps untouched.
+        sweep_stale_cache_temps(&dir);
+        assert!(committed.exists());
+        assert!(stale_up.exists());
+        assert!(stale_dl.exists());
+
+        // Cutoff in the future evicts stale .up- / .dl- temps while preserving committed assets.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        sweep_stale_cache_temps_before(&dir, future);
+        assert!(committed.exists());
+        assert!(!stale_up.exists());
+        assert!(!stale_dl.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
