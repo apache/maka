@@ -587,6 +587,12 @@ pub fn contract() -> Contract {
                     ),
                 ),
                 (
+                    "watchAssistantPreferences".into(),
+                    method::<crate::preferences::Read, crate::preferences::Preferences>(
+                        MethodMode::Subscription,
+                    ),
+                ),
+                (
                     "updateAssistantPreferences".into(),
                     method::<crate::preferences::Update, crate::preferences::Updated>(
                         MethodMode::Mutation,

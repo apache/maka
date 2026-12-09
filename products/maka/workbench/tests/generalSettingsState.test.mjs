@@ -1,0 +1,362 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const cleanupHandlers = [];
+globalThis.__makaTestNsh = {
+  signal(initial) {
+    let value = initial;
+    const read = () => value;
+    read.set = (next) => {
+      value = next;
+    };
+    read.update = (fn) => {
+      value = fn(value);
+    };
+    return read;
+  },
+  batch(fn) {
+    return fn();
+  },
+  cleanup(fn) {
+    cleanupHandlers.push(fn);
+  },
+  effect(fn) {
+    fn();
+  },
+  untracked(fn) {
+    return fn();
+  },
+  openUrl() {
+    return Promise.resolve();
+  },
+};
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'nsh') return { url: 'maka-test:///nsh', shortCircuit: true };
+    if (specifier === 'maka/host') return { url: 'maka-test:///maka-host', shortCircuit: true };
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL) {
+      try {
+        return nextResolve(specifier, context);
+      } catch {
+        const base = new URL(specifier, context.parentURL);
+        const tsPath = specifier.endsWith('.js')
+          ? fileURLToPath(base).replace(/\.js$/, '.ts')
+          : `${fileURLToPath(base)}.ts`;
+        if (existsSync(tsPath)) return { url: pathToFileURL(tsPath).href, shortCircuit: true };
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === 'maka-test:///nsh') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source:
+          'const api = globalThis.__makaTestNsh; export const { signal, batch, cleanup, effect, untracked, openUrl } = api;',
+      };
+    }
+    if (url === 'maka-test:///maka-host') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: 'export const host = { systemLocale: "en" };',
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const { createGeneralSettings } = await import('../app/generalSettingsState.ts');
+const { createDecisionModelSettings } = await import('../app/decisionModelSettingsState.ts');
+
+function drainCleanups() {
+  while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
+}
+
+function resetGlobals() {
+  const localeState = globalThis[Symbol.for('maka.workbench.i18n')];
+  if (localeState) {
+    localeState.observedRevision = -1;
+    localeState.currentLocale.set('en');
+  }
+  const templatesState = globalThis[Symbol.for('maka.prompt-templates')];
+  if (templatesState) {
+    templatesState.revision = null;
+    templatesState.templates.set([]);
+  }
+}
+
+function makePreferences(overrides = {}) {
+  return {
+    revision: 1,
+    language: 'auto',
+    resolvedLanguage: 'en',
+    displayName: 'Ada',
+    avatar: null,
+    memory: { enabled: true, agentReadEnabled: false },
+    workspaceInstructions: true,
+    predictions: {
+      enabled: true,
+      ordinarySessionsOnly: false,
+      liveSamplePercent: 100,
+      catchUpSamplePercent: 100,
+      prompt: null,
+    },
+    defaultPredictionPrompt: 'Default prediction',
+    compactionPrompt: 'Default compaction',
+    defaultCompactionPrompt: 'Default compaction',
+    defaultSandboxMode: 'workspace_write',
+    shell: { preference: 'auto', executable: '', titles: true },
+    decisions: { recommendTools: true, recommendSkills: true },
+    promptTemplates: [],
+    imageGeneration: { mode: 'auto' },
+    imageGenerationChoices: [],
+    imageGenerationResolved: null,
+    ...overrides,
+  };
+}
+
+function makeOperations() {
+  const s = globalThis.__makaTestNsh.signal;
+  const error = s('');
+  return {
+    error,
+    notice: s(''),
+    busy: s(false),
+    pendingKnown: s(true),
+    pending: s([]),
+    report(reason) {
+      error.set(String(reason));
+    },
+    run(fn) {
+      return fn();
+    },
+    mutate() {
+      return Promise.resolve({ kind: 'committed', revision: 1 });
+    },
+  };
+}
+
+function makeStream() {
+  const queue = [];
+  const waiters = [];
+  let closed = false;
+  return {
+    push(value) {
+      if (waiters.length > 0) waiters.shift().resolve(value);
+      else queue.push({ kind: 'value', value });
+    },
+    fail(error) {
+      if (waiters.length > 0) waiters.shift().reject(error);
+      else queue.push({ kind: 'error', error });
+    },
+    end() {
+      this.push(null);
+    },
+    next() {
+      if (queue.length > 0) {
+        const item = queue.shift();
+        return item.kind === 'error' ? Promise.reject(item.error) : Promise.resolve(item.value);
+      }
+      if (closed) return Promise.resolve(null);
+      return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+    },
+    async close() {
+      closed = true;
+      while (waiters.length > 0) waiters.shift().resolve(null);
+    },
+  };
+}
+
+async function flush(turns = 8) {
+  for (let i = 0; i < turns; i += 1) await Promise.resolve();
+}
+
+test('watch hot-syncs preferences, ignores stale revisions, and preserves open editor drafts', async () => {
+  resetGlobals();
+  const stream = makeStream();
+  const locales = [];
+  let latestQuery = makePreferences({ revision: 1 });
+  const host = {
+    async query(service, method) {
+      if (service === 'settings' && method === 'assistantPreferences') return latestQuery;
+      throw new Error(`unexpected query ${service}.${method}`);
+    },
+    async subscribe(service, method) {
+      assert.equal(service, 'settings');
+      assert.equal(method, 'watchAssistantPreferences');
+      return stream;
+    },
+  };
+  const decisionSettings = createDecisionModelSettings(host, makeOperations(), () => true);
+  const general = createGeneralSettings(
+    host,
+    makeOperations(),
+    () => true,
+    undefined,
+    (locale) => locales.push(locale),
+    (prefs) => decisionSettings.observePreferences(prefs),
+  );
+  try {
+    general.activate();
+    const init = general.initializeLanguage();
+    stream.push(makePreferences({ revision: 2, language: 'zh-CN', resolvedLanguage: 'zh-CN' }));
+    await init;
+    assert.equal(general.facts()?.revision, 2);
+    assert.equal(locales.at(-1), 'zh-CN');
+
+    // Stale revision is ignored.
+    stream.push(makePreferences({ revision: 1, language: 'ja', resolvedLanguage: 'ja' }));
+    await flush();
+    assert.equal(general.facts()?.revision, 2);
+
+    // Newer revision updates facts and decisionModelSettings together.
+    stream.push(
+      makePreferences({
+        revision: 3,
+        language: 'ja',
+        resolvedLanguage: 'ja',
+        decisions: { recommendTools: false, recommendSkills: true },
+      }),
+    );
+    await flush();
+    assert.equal(general.facts()?.revision, 3);
+    assert.equal(locales.at(-1), 'ja');
+    assert.equal(decisionSettings.policy().recommendTools, false);
+
+    // Open editor draft stays intact across watch updates and refreshes once closed.
+    general.open({ request: general.action(), kind: 'personalization' });
+    general.editName(general.action(), 'Unsaved Draft');
+    latestQuery = makePreferences({ revision: 4, displayName: 'Remote Update' });
+    stream.push(latestQuery);
+    await flush();
+    assert.equal(general.editor()?.kind, 'personalization');
+    assert.equal(general.editor()?.displayName, 'Unsaved Draft');
+    assert.equal(general.facts()?.revision, 3);
+
+    general.cancel(general.action());
+    await flush();
+    assert.equal(general.editor(), null);
+    assert.equal(general.facts()?.revision, 4);
+    assert.equal(general.facts()?.displayName, 'Remote Update');
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('non-transient watch errors fall back once and do not schedule retries', async () => {
+  resetGlobals();
+  let subscribeCalls = 0;
+  let queryCalls = 0;
+  const scheduled = [];
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, delay) => {
+    scheduled.push({ fn, delay });
+    return scheduled.length;
+  };
+  try {
+    const host = {
+      async query() {
+        queryCalls += 1;
+        return makePreferences({ revision: 5, language: 'ja', resolvedLanguage: 'ja' });
+      },
+      async subscribe() {
+        subscribeCalls += 1;
+        throw new Error('unsupported method: watchAssistantPreferences');
+      },
+    };
+    let observed = null;
+    const general = createGeneralSettings(
+      host,
+      makeOperations(),
+      () => true,
+      undefined,
+      undefined,
+      (prefs) => {
+        observed = prefs;
+      },
+    );
+    await general.initializeLanguage();
+    await flush();
+
+    assert.equal(subscribeCalls, 1);
+    assert.equal(queryCalls, 1);
+    assert.equal(observed?.revision, 5);
+    assert.equal(scheduled.length, 0);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    drainCleanups();
+  }
+});
+
+test('transient watch disconnects back off and stop after consecutive retry cap', async () => {
+  resetGlobals();
+  const scheduled = [];
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, delay) => {
+    scheduled.push({ fn, delay });
+    return scheduled.length;
+  };
+  let attempts = 0;
+  try {
+    const host = {
+      async query() {
+        return makePreferences({ revision: 1 });
+      },
+      async subscribe() {
+        attempts += 1;
+        const stream = makeStream();
+        if (attempts === 1) {
+          stream.push(makePreferences({ revision: 1 }));
+          stream.fail(new Error('settings_observation_cancelled'));
+        } else {
+          stream.end();
+        }
+        return stream;
+      },
+    };
+    const general = createGeneralSettings(host, makeOperations(), () => true);
+    general.activate();
+    await general.initializeLanguage();
+    await flush();
+
+    const delays = [];
+    while (scheduled.length > 0 && delays.length < 10) {
+      const next = scheduled.shift();
+      delays.push(next.delay);
+      next.fn();
+      await flush();
+    }
+
+    assert.deepEqual(delays, [250, 500, 1000, 2000, 4000]);
+    assert.equal(attempts, 6);
+    assert.equal(scheduled.length, 0);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    drainCleanups();
+  }
+});

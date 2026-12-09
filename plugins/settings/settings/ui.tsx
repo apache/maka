@@ -186,12 +186,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     undefined,
     supportsDictation() ? dictationPreferences.enableForConnection : undefined,
   );
+  const decisionModel = createDecisionModelSettings(
+    host,
+    operations,
+    active('connections'),
+    (revision) => imageGeneration.syncRevision(revision),
+  );
   const general = createGeneralSettings(
     host,
     operations,
     active('general'),
     restored?.general,
     (locale) => runtime.setLocale(locale),
+    (observed) => decisionModel.observePreferences(observed),
   );
   const webSearch = createWebSearchSettings(host, operations, active('web-search'));
   const permissions = createPermissionSettings(host);
@@ -214,12 +221,6 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       if (connections.page() === 'connection' && connections.selectedExternal() === runtime)
         connections.reset();
     },
-  );
-  const decisionModel = createDecisionModelSettings(
-    host,
-    operations,
-    active('connections'),
-    (revision) => imageGeneration.syncRevision(revision),
   );
   const imageGeneration = createImageGenerationSettings(
     host,
