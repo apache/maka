@@ -2476,6 +2476,7 @@ function App(
                 target={{
                   name: root.name,
                   hostFs: root.hostFs,
+                  wslDistro: root.wslDistro,
                   query: rootClient(root.rootId).query,
                 }}
                 current={() =>

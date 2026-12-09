@@ -87,6 +87,7 @@ export function WorkspacePicker(props: {
   target?: {
     name: string;
     hostFs: boolean;
+    wslDistro?: string | null;
     query: RootClient['query'];
   };
 }) {
@@ -227,7 +228,11 @@ export function WorkspacePicker(props: {
     void (async () => {
       try {
         // The dialog stays open as long as the user needs it.
-        const path: string | null = await shell.call('workspace.chooseFolder', {}, { timeout: 0 });
+        const wslDistro = props.target ? props.target.wslDistro : host.wslDistro;
+        const folderParams = wslDistro ? { wslDistro } : {};
+        const path: string | null = await shell.call('workspace.chooseFolder', folderParams, {
+          timeout: 0,
+        });
         if (!path || !alive || !props.current()) return;
         if (props.close(props.instance)) void props.create({ kind: 'directory', path }, path);
       } catch (reason) {

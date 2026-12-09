@@ -344,7 +344,10 @@ export async function removeSidebarProject(input: {
 
 /** Owner-scoped sidebar project registration controller; avoids stacked dialogs across resizes. */
 export function createProjectRegistrationController(input: {
-  host: ProjectRegistrationHost & { readonly localFolderPicker?: boolean };
+  host: ProjectRegistrationHost & {
+    readonly localFolderPicker?: boolean;
+    readonly wslDistro?: string | null;
+  };
   useNativeFolderPicker(): boolean;
   alive(): boolean;
   blocked?(): boolean;
@@ -385,8 +388,12 @@ export function createProjectRegistrationController(input: {
   const addProject = () => {
     if (!input.alive() || adding() || input.blocked?.()) return;
     if (input.useNativeFolderPicker() && input.host.localFolderPicker !== false) {
+      const folderParams = input.host.wslDistro ? { wslDistro: input.host.wslDistro } : {};
       void run(
-        () => shell.call('workspace.chooseFolder', {}, { timeout: 0 }) as Promise<string | null>,
+        () =>
+          shell.call('workspace.chooseFolder', folderParams, { timeout: 0 }) as Promise<
+            string | null
+          >,
       );
       return;
     }
