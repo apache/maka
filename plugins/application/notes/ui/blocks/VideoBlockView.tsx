@@ -60,10 +60,19 @@ export interface VideoBlockCallbacks {
     markers: VideoMarker[];
     frame?: CapturedVideoFrame;
   }): void;
-  insertFrameImage?(frame: CapturedVideoFrame, insertAfterPos?: number): void | Promise<void>;
+  insertFrameImage?(
+    frame: CapturedVideoFrame,
+    getInsertAfterPos?: () => number | undefined,
+  ): void | Promise<void>;
 }
 
 const RATES = [1, 1.5, 2] as const;
+
+function formatFrameDimensions(frame: CapturedVideoFrame | null): string {
+  return frame && frame.width > 0 && frame.height > 0
+    ? `${Math.round(frame.width)}×${Math.round(frame.height)} PNG`
+    : tr('PNG frame');
+}
 const CAPTURE_TIMEOUT_MS = 4500;
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const BASE64_LOOKUP = (() => {
@@ -692,119 +701,113 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
             </If>
 
             <If when={capturedFrame() !== null}>
-              {() => {
-                const frame = capturedFrame()!;
-                return (
-                  <View
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 10,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  borderTopWidth: lineWidth(),
+                  borderTopColor: C.lineSoft,
+                  backgroundColor: C.raised,
+                }}
+              >
+                <Image
+                  src={capturedFrame()?.uri ?? ''}
+                  style={{
+                    width: 72,
+                    height: 42,
+                    borderRadius: radius(6),
+                    backgroundColor: '#000000',
+                    objectFit: 'cover',
+                  }}
+                />
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text
                     style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 10,
-                      paddingHorizontal: 10,
-                      paddingVertical: 8,
-                      borderTopWidth: lineWidth(),
-                      borderTopColor: C.lineSoft,
-                      backgroundColor: C.raised,
+                      ...captionTextStyle,
+                      color: C.text,
+                      fontWeight: fontWeights.medium,
                     }}
                   >
-                    <Image
-                      src={frame.uri}
-                      style={{
-                        width: 72,
-                        height: 42,
-                        borderRadius: radius(6),
-                        backgroundColor: '#000000',
-                        objectFit: 'cover',
-                      }}
-                    />
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text
-                        style={{
-                          ...captionTextStyle,
-                          color: C.text,
-                          fontWeight: fontWeights.medium,
-                        }}
-                      >
-                        {tr('Frame @{time}', { time: formatTimestamp(frame.time) })}
-                      </Text>
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
-                        {frame.width > 0 && frame.height > 0
-                          ? `${Math.round(frame.width)}×${Math.round(frame.height)} PNG`
-                          : tr('PNG frame')}
-                      </Text>
-                    </View>
-                    <If when={Boolean(callbacks.insertFrameImage)}>
-                      <Button
-                        accessibilityLabel={tr('Insert captured frame into note')}
-                        disabled={insertingFrame()}
-                        onPress={() => {
-                          if (insertingFrame() || !callbacks.insertFrameImage) return;
+                    {tr('Frame @{time}', { time: formatTimestamp(capturedFrame()?.time ?? 0) })}
+                  </Text>
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>
+                    {formatFrameDimensions(capturedFrame())}
+                  </Text>
+                </View>
+                <If when={Boolean(callbacks.insertFrameImage)}>
+                  <Button
+                    accessibilityLabel={tr('Insert captured frame into note')}
+                    disabled={insertingFrame()}
+                    onPress={() => {
+                      const frame = capturedFrame();
+                      if (!frame || insertingFrame() || !callbacks.insertFrameImage) return;
+                      insertingFrame.set(true);
+                      void Promise.resolve(
+                        callbacks.insertFrameImage(frame, () => {
+                          if (!alive) return undefined;
                           const pos = props.getPos();
-                          insertingFrame.set(true);
-                          void Promise.resolve(
-                            callbacks.insertFrameImage(
-                              frame,
-                              typeof pos === 'number' ? pos + 1 : undefined,
-                            ),
-                          ).finally(() => {
-                            if (alive) insertingFrame.set(false);
-                          });
-                        }}
-                        style={{
-                          height: 24,
-                          paddingHorizontal: 8,
-                          borderRadius: radius(6),
-                          backgroundColor: C.card,
-                          borderWidth: lineWidth(),
-                          borderColor: C.lineSoft,
-                          justifyContent: 'center',
-                          opacity: insertingFrame() ? 0.5 : 1,
-                        }}
-                      >
-                        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Insert')}</Text>
-                      </Button>
-                    </If>
-                    <Button
-                      accessibilityLabel={tr('Attach captured frame to Session')}
-                      onPress={() =>
-                        callbacks.quoteVideo({
-                          src: src(),
-                          time: frame.time,
-                          duration: duration(),
-                          markers: markers(),
-                          frame,
-                        })
-                      }
-                      style={{
-                        height: 24,
-                        paddingHorizontal: 8,
-                        borderRadius: radius(6),
-                        backgroundColor: C.card,
-                        borderWidth: lineWidth(),
-                        borderColor: C.accent,
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Text style={{ ...captionTextStyle, color: C.accentText }}>
-                        {tr('Quote')}
-                      </Text>
-                    </Button>
-                    <Button
-                      accessibilityLabel={tr('Dismiss frame preview')}
-                      onPress={() => capturedFrame.set(null)}
-                      style={{
-                        width: 22,
-                        height: 22,
-                        borderRadius: radius(6),
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Icon name="close" size={12} color={C.muted} />
-                    </Button>
-                  </View>
-                );
-              }}
+                          return typeof pos === 'number' ? pos + 1 : undefined;
+                        }),
+                      ).finally(() => {
+                        if (alive) insertingFrame.set(false);
+                      });
+                    }}
+                    style={{
+                      height: 24,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(6),
+                      backgroundColor: C.card,
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                      justifyContent: 'center',
+                      opacity: insertingFrame() ? 0.5 : 1,
+                    }}
+                  >
+                    <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Insert')}</Text>
+                  </Button>
+                </If>
+                <Button
+                  accessibilityLabel={tr('Attach captured frame to Session')}
+                  onPress={() => {
+                    const frame = capturedFrame();
+                    if (!frame) return;
+                    callbacks.quoteVideo({
+                      src: src(),
+                      time: frame.time,
+                      duration: duration(),
+                      markers: markers(),
+                      frame,
+                    });
+                  }}
+                  style={{
+                    height: 24,
+                    paddingHorizontal: 8,
+                    borderRadius: radius(6),
+                    backgroundColor: C.card,
+                    borderWidth: lineWidth(),
+                    borderColor: C.accent,
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Quote')}</Text>
+                </Button>
+                <Button
+                  accessibilityLabel={tr('Dismiss frame preview')}
+                  onPress={() => capturedFrame.set(null)}
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: radius(6),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon name="close" size={12} color={C.muted} />
+                </Button>
+              </View>
             </If>
 
             <If when={addingMarker()}>

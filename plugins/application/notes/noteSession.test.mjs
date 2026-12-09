@@ -681,3 +681,90 @@ test('applyFrontmatterMarkdown cancels in-flight exitRawMarkdown handoff and con
   assert.equal(h.session.current?.rawDraft, '---\nstatus: done\n---\n# Raw local edit');
   h.session.dispose();
 });
+
+test('same-doc overlapping saves serialize without self-conflict, coalesce latest edits, and never blind-retry failures', async () => {
+  const firstAck = deferred();
+  let callIndex = 0;
+  let activeSaves = 0;
+  let maxConcurrent = 0;
+  const h = makeHarness({
+    savePersonal: async (id, content, expectedRevision) => {
+      callIndex += 1;
+      activeSaves += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeSaves);
+      try {
+        if (callIndex === 1) await firstAck.promise;
+        const cur = h.personal.get(id);
+        if (!cur) return { kind: 'not_found' };
+        if (cur.revision !== expectedRevision) {
+          return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+        }
+        const nextRev = `${cur.revision}+1`;
+        h.personal.set(id, { id, content, revision: nextRev });
+        return { kind: 'saved', version: nextRev, diskText: content };
+      } finally {
+        activeSaves -= 1;
+      }
+    },
+  });
+
+  await h.session.openPersonal('a');
+  h.editor.setBody('# A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const save1 = h.session.flushSave();
+
+  // Edit twice and fire overlapping flushes (simulating autosave + doc switch) while save1 is in flight.
+  h.editor.setBody('# AB');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const save2 = h.session.flushSave();
+
+  h.editor.setBody('# ABC');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const switchToB = h.session.openPersonal('b');
+
+  assert.equal(h.savedCalls.length, 1);
+  assert.equal(maxConcurrent, 1);
+
+  firstAck.resolve();
+  assert.equal(await save1, false);
+  assert.equal(await save2, true);
+  assert.equal(await switchToB, true);
+
+  assert.equal(maxConcurrent, 1);
+  assert.deepEqual(
+    h.savedCalls.map((c) => ({ content: c.content, expectedRevision: c.expectedRevision })),
+    [
+      { content: '# A', expectedRevision: 'rA1' },
+      { content: '# ABC', expectedRevision: 'rA1+1' },
+    ],
+  );
+  assert.equal(h.personal.get('a')?.content, '# ABC');
+  assert.equal(h.personal.get('a')?.revision, 'rA1+1+1');
+  assert.equal(h.session.current?.target.kind, 'personal');
+  assert.equal(h.session.current?.target.id, 'b');
+  h.session.dispose();
+
+  // Failed in-flight save must not cause a queued waiter to immediately fire another failing write.
+  const failGate = deferred();
+  const hFail = makeHarness({
+    savePersonal: async () => {
+      await failGate.promise;
+      throw new Error('network_down');
+    },
+  });
+  await hFail.session.openPersonal('a');
+  hFail.editor.setBody('# Fail A');
+  hFail.session.markEditorUpdated(hFail.editor.getDocJson());
+  const fail1 = hFail.session.flushSave();
+  hFail.editor.setBody('# Fail AB');
+  hFail.session.markEditorUpdated(hFail.editor.getDocJson());
+  const fail2 = hFail.session.flushSave();
+
+  failGate.resolve();
+  assert.equal(await fail1, false);
+  assert.equal(await fail2, false);
+  assert.equal(hFail.savedCalls.length, 1);
+  assert.equal(hFail.session.current?.save.kind, 'dirty');
+  assert.equal(hFail.session.current?.error, 'network_down');
+  hFail.session.dispose();
+});

@@ -243,7 +243,11 @@ export interface LoadedDoc {
   lastSavedDocJson: string;
   save: SaveState;
   error: string | null;
-  inflightSave: { readonly editVersion: number; readonly markdown: string } | null;
+  inflightSave: {
+    readonly editVersion: number;
+    readonly markdown: string;
+    readonly promise: Promise<'clean' | 'retry' | 'failed'>;
+  } | null;
   pendingExternalLoad: symbol | null;
   stopWatch: () => void;
 }
@@ -471,17 +475,34 @@ export function createNotesDocSession(options: {
     clearSaveTimer();
     const doc = current;
     if (!doc) return true;
-    if (doc.save.kind === 'conflict') return false;
-    if (doc.save.kind === 'clean') return true;
+    let saveState: SaveState = doc.save;
+    if (saveState.kind === 'conflict') return false;
+    if (saveState.kind === 'clean') return true;
     if (opening !== null) return false;
 
-    const savingVersion = doc.save.editVersion;
+    while (doc.inflightSave) {
+      const prev = await doc.inflightSave.promise;
+      if (!alive || current !== doc) return true;
+      saveState = current.save;
+      if (saveState.kind === 'clean') return true;
+      if (saveState.kind === 'conflict') return false;
+      if (opening !== null) return false;
+      if (prev === 'failed') return false;
+      clearSaveTimer();
+    }
+
+    const savingVersion = saveState.editVersion;
     const savingDocJson = editor.getDocJson();
     const text = serializeCurrentMarkdown(doc);
     const expectedVersion = doc.version;
     const vault = backend.vault();
-    const inflight = { editVersion: savingVersion, markdown: text };
+    let resolveInflight!: (outcome: 'clean' | 'retry' | 'failed') => void;
+    const inflightPromise = new Promise<'clean' | 'retry' | 'failed'>((resolve) => {
+      resolveInflight = resolve;
+    });
+    const inflight = { editVersion: savingVersion, markdown: text, promise: inflightPromise };
     doc.inflightSave = inflight;
+    let outcome: 'clean' | 'retry' | 'failed' = 'failed';
 
     const recordFailedDraft = (hasConflict: boolean, errorMsg: string | null) => {
       vault.save(doc.docKey, {
@@ -504,7 +525,10 @@ export function createNotesDocSession(options: {
 
       if (result.kind === 'saved') {
         vault.clear(doc.docKey, savingVersion);
-        if (!alive || current !== doc) return true;
+        if (!alive || current !== doc) {
+          outcome = 'clean';
+          return true;
+        }
         doc.version = result.version;
         doc.diskText = result.diskText;
         doc.lastSavedDocJson = savingDocJson;
@@ -521,6 +545,7 @@ export function createNotesDocSession(options: {
         ) {
           doc.save = { kind: 'clean' };
           emit();
+          outcome = 'clean';
           return true;
         }
         if (currentSave.kind === 'clean') {
@@ -530,6 +555,7 @@ export function createNotesDocSession(options: {
           scheduleSave();
         }
         emit();
+        outcome = 'retry';
         return false;
       }
 
@@ -545,6 +571,7 @@ export function createNotesDocSession(options: {
         if (alive && current === doc && doc.save.kind === 'dirty') {
           scheduleSave();
         }
+        outcome = 'retry';
         return false;
       }
       const msg = t('Note no longer exists on Host.');
@@ -568,6 +595,9 @@ export function createNotesDocSession(options: {
         emit();
       }
       return false;
+    } finally {
+      if (doc.inflightSave === inflight) doc.inflightSave = null;
+      resolveInflight(outcome);
     }
   };
 
