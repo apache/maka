@@ -1543,7 +1543,7 @@ mod tests {
             result: Value::Null,
         })
         .unwrap();
-        let start_commit = store
+        store
             .append(
                 &claim2,
                 effect2_commit.head,
@@ -1577,10 +1577,82 @@ mod tests {
             )
             .await
             .unwrap();
+        // Before Completed, a Running return carrying Run 1's projected image must already be
+        // readable at the Run 2 cut (e.g. after yield_control()).
+        let running_return = ContentBlob::json(&StoredExternalReturn::from_output(
+            &ToolOutput::Json(json!({ "state": "running", "cell_id": cell_id })),
+            false,
+            &maka_agent_facts::tool_output::DurableToolProjection::Content {
+                parts: vec![maka_agent_facts::tool_output::ProjectionPart::Artifact {
+                    image: ImageOutput {
+                        mime_type: "image/png".into(),
+                        reference: StorageRef::SessionFile {
+                            session_id: session_id.into(),
+                            relative_path: artifact_id.clone(),
+                        },
+                        detail: None,
+                    },
+                }],
+            },
+            vec![],
+            None,
+        ))
+        .unwrap();
+        let running_commit = store
+            .observe_artifacts(
+                run2_id,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::CleanupObserved {
+                                key: effect2,
+                                cleanup: OperationCleanup::Confirmed,
+                            },
+                        },
+                        UnixMillis(17),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Returned {
+                                key: effect2,
+                                output: running_return.reference().clone(),
+                                finish_turn: false,
+                            },
+                        },
+                        UnixMillis(18),
+                    ),
+                ],
+                vec![running_return],
+                vec![],
+            )
+            .await
+            .expect("Running return referencing Run 1's projected image must commit");
+
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer);
+        let running_bytes = artifacts
+            .with_content(
+                maka_agent_state::artifacts::ArtifactScope {
+                    owner: owner.clone(),
+                    session: session_id.into(),
+                    run: run2_id,
+                    through: running_commit.head.revision,
+                },
+                artifact_id.clone(),
+                |_artifact, reader| {
+                    let mut buf = Vec::new();
+                    reader.read_to_end(&mut buf).unwrap();
+                    buf
+                },
+            )
+            .await
+            .unwrap()
+            .expect("cross-Run image must be readable at the Running cut before Cell completion");
+        assert_eq!(running_bytes, PNG_1X1);
+
         store
             .append(
                 &claim2,
-                start_commit.head,
+                running_commit.head,
                 vec![Change::new(
                     Fact::Cell {
                         event: CellEvent::Completed {
@@ -1592,7 +1664,7 @@ mod tests {
                             },
                         },
                     },
-                    UnixMillis(17),
+                    UnixMillis(19),
                 )],
                 vec![cell_obs],
             )
@@ -1600,8 +1672,6 @@ mod tests {
             .expect(
                 "same-session cross-Run CellEvent::Completed must bind Run 1's projected image",
             );
-
-        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer);
         artifacts
             .rebuild_session(maka_agent_state::artifacts::SessionScope {
                 owner,

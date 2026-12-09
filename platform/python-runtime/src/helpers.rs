@@ -149,6 +149,7 @@ fn image_detail(value: &Value, explicit: &Value) -> Value {
     } else {
         value
             .get("detail")
+            .filter(|detail| !detail.is_null())
             .or_else(|| value.pointer("/_meta/codex~1imageDetail"))
             .cloned()
             .unwrap_or(Value::Null)
@@ -249,8 +250,25 @@ mod tests {
             .is_err()
         );
 
+        invoke(
+            "generated_image",
+            vec![json!({
+                "mimeType": "image/png",
+                "ref": {
+                    "kind": "session_file",
+                    "sessionId": "sess-py",
+                    "relativePath": "tool-projection-2"
+                },
+                "detail": null,
+                "_meta": { "codex/imageDetail": "high" }
+            })],
+            serde_json::Map::new(),
+            &context,
+        )
+        .unwrap();
+
         let outputs = context.take_output();
-        assert_eq!(outputs.len(), 5);
+        assert_eq!(outputs.len(), 6);
         assert!(matches!(
             &outputs[0],
             CellOutput::Image { image } if image.detail == Some(maka_agent_facts::tool_output::ImageDetail::High)
@@ -261,5 +279,9 @@ mod tests {
         assert!(matches!(outputs[2], CellOutput::Media { .. }));
         assert!(matches!(&outputs[3], CellOutput::Text { text } if text == "legacy hint"));
         assert!(matches!(outputs[4], CellOutput::Media { .. }));
+        assert!(matches!(
+            &outputs[5],
+            CellOutput::Image { image } if image.detail == Some(maka_agent_facts::tool_output::ImageDetail::High)
+        ));
     }
 }
