@@ -79,7 +79,8 @@ impl Args {
             maka_workbench::host::admit(native, &path, "terminal").await?;
         let runtime = tokio::runtime::Handle::current();
         let bindings = Bindings::new(client, runtime.clone());
-        let mut media_roots = vec![path.join("plugin-data")];
+        let root_dir = client_directory.parent().unwrap_or(&path);
+        let mut media_roots = vec![root_dir.join("plugin-data")];
         if let Some(cache) = maka_workbench::note_asset_cache_dir() {
             media_roots.push(cache);
         }

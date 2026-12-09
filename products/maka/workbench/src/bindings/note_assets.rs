@@ -26,6 +26,7 @@ use std::{
     fs,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use uuid::Uuid;
 
@@ -185,7 +186,12 @@ impl Drop for AsyncTempFile {
     }
 }
 
-fn sweep_stale_cache_temps(dir: &Path) {
+static CACHE_TEMP_SWEPT: AtomicBool = AtomicBool::new(false);
+
+fn sweep_stale_cache_temps_once(dir: &Path) {
+    if CACHE_TEMP_SWEPT.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(60 * 60))
         .unwrap_or(std::time::UNIX_EPOCH);
@@ -269,7 +275,7 @@ pub(super) async fn upload_local_note_asset(
             let tmp_for_create = tmp_path.clone();
             tokio::task::spawn_blocking(move || {
                 ensure_private_dir(&dir_for_create)?;
-                sweep_stale_cache_temps(&dir_for_create);
+                sweep_stale_cache_temps_once(&dir_for_create);
                 create_private_file(&tmp_for_create)
             })
             .await
@@ -553,7 +559,7 @@ pub(super) async fn materialize_note_asset(
     let dir_for_create = dir.clone();
     let created = tokio::task::spawn_blocking(move || {
         ensure_private_dir(&dir_for_create)?;
-        sweep_stale_cache_temps(&dir_for_create);
+        sweep_stale_cache_temps_once(&dir_for_create);
         create_private_file(&tmp_for_create)
     })
     .await
@@ -895,7 +901,10 @@ mod tests {
         fs::write(&stale_dl, b"dl").unwrap();
 
         // Cutoff in the past leaves fresh temps untouched.
-        sweep_stale_cache_temps(&dir);
+        let past = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(60 * 60))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        sweep_stale_cache_temps_before(&dir, past);
         assert!(committed.exists());
         assert!(stale_up.exists());
         assert!(stale_dl.exists());
