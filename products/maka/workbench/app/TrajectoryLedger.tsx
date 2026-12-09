@@ -19,18 +19,7 @@
 
 import { viewRuntimeContext } from './plugins/viewContext';
 import { activityTitle, type ToolRendererLookup } from './toolActivityPresentation';
-import {
-  Canvas,
-  computed,
-  effect,
-  inputAction,
-  PanResponder,
-  platform,
-  Scroll,
-  signal,
-  Text,
-  View,
-} from 'nsh';
+import { Canvas, computed, effect, PanResponder, platform, Scroll, signal, Text, View } from 'nsh';
 import type { CanvasRenderingContext2D, JSX } from 'nsh';
 import { Input } from 'nsh/base';
 import { formatDuration } from './duration';
@@ -42,7 +31,7 @@ import { currentLocale, tr } from './locale';
 import { mix, readable } from './look';
 import { MessageRow, type MessageViewState } from './MessageRow';
 import { formatCompactCount, formatCount, formatDecimal } from './numberFormat';
-import { turnOutcome, type TurnPresentation } from './processGroups';
+import { turnOutcome, type ToolRowTiming, type TurnPresentation } from './processGroups';
 import type { ToolActivity } from './toolActivity';
 import {
   type AgentHistoryRequest,
@@ -51,13 +40,17 @@ import {
   type TrajectorySelection,
   type TrajectoryTimeline,
   type TrajectoryTimelineSpan,
-  toolRecordedDurationMs,
+  type TrajectoryZoomAnchor,
+  resolveToolTiming,
+  trajectoryHitTest,
   trajectoryOverlaps,
   trajectoryRecordKind,
   trajectorySelectionFromRange,
   trajectorySelectionRange,
   trajectoryTokenBreakdown,
   trajectoryZoom,
+  trajectoryZoomAnchorFromRange,
+  trajectoryZoomAnchorRange,
 } from './trajectory';
 import {
   Button,
@@ -195,7 +188,7 @@ export function trajectoryLabel(row: Row, plugins: ToolRendererLookup | null): s
 
 const dimmedOpacity = () => (isDark() ? 0.26 : 0.34);
 const badgeColumnWidth = (desktop: boolean) => (desktop ? (isCjkLocale() ? 76 : 104) : 72);
-const foldColumnWidth = (desktop: boolean) => (desktop ? 30 : 24);
+const foldColumnWidth = (desktop: boolean) => (desktop ? 36 : 32);
 
 function timeOfDay(value: number | undefined): string {
   if (value === undefined) return '';
@@ -488,6 +481,7 @@ function spanColor(
 }
 
 const LANE_TOP = [8, 22, 36] as const;
+const TERMINAL_LANE_TOP = [2, 18, 34] as const;
 
 function fillRoundRect(
   cx: CanvasRenderingContext2D,
@@ -524,7 +518,9 @@ export function TrajectoryOverview(props: {
   selectedKey(): string | null;
   searchMatches(): ReadonlySet<string> | null;
 }) {
-  const zoom = signal<TrajectoryRange | null>(null);
+  const desktop = platform.idiom !== 'terminal';
+  const trackHeight = desktop ? 52 : 48;
+  const zoom = signal<TrajectoryZoomAnchor | null>(null);
   const drag = signal<TrajectoryRange | null>(null);
   const focusedKey = signal<string | null>(null);
   const width = signal(0);
@@ -552,12 +548,7 @@ export function TrajectoryOverview(props: {
   const window = computed(() => {
     const all = domain();
     if (!all) return null;
-    const view = zoom();
-    if (!view) return all;
-    const clampedStart = Math.max(all.start, Math.min(all.end, view.start));
-    const clampedEnd = Math.max(clampedStart, Math.min(all.end, view.end));
-    if (clampedEnd - clampedStart >= all.end - all.start || clampedEnd <= clampedStart) return all;
-    return trajectoryZoom(all, (clampedStart + clampedEnd) / 2, clampedEnd - clampedStart);
+    return trajectoryZoomAnchorRange(props.timeline(), zoom()) ?? all;
   });
   const span = () => Math.max(1e-6, window()!.end - window()!.start);
   const activeRange = () => drag() ?? resolvedSelection();
@@ -565,14 +556,15 @@ export function TrajectoryOverview(props: {
     Math.min(width(), Math.max(0, ((value - window()!.start) / span()) * width()));
 
   const zoomBy = (factor: number) => {
-    const all = domain();
+    const timeline = props.timeline();
+    const all = timeline.domain;
     const view = window();
     if (!all || !view) return;
     const focus = factor < 1 ? (resolvedSelection() ?? view) : view;
     const size =
       factor < 1 ? Math.min(span() / 2, Math.max(1, focus.end - focus.start)) : span() * factor;
     const next = trajectoryZoom(all, (focus.start + focus.end) / 2, size);
-    zoom.set(next.end - next.start < all.end - all.start ? next : null);
+    zoom.set(trajectoryZoomAnchorFromRange(timeline, next));
   };
 
   const visibleSpans = computed(() => {
@@ -588,28 +580,17 @@ export function TrajectoryOverview(props: {
   });
 
   const hitTest = (localX: number, localY: number): TrajectoryTimelineSpan | null => {
-    const items = visibleSpans();
-    if (items.length === 0 || width() <= 0) return null;
-    const targetLane = localY < 18 ? 0 : localY < 34 ? 1 : 2;
-    const gap = props.timeline().mode === 'sequence' ? 1 : 0;
-    let laneBest: TrajectoryTimelineSpan | null = null;
-    let laneDist = Infinity;
-    let anyBest: TrajectoryTimelineSpan | null = null;
-    let anyDist = Infinity;
-    for (const item of items) {
-      const bx = Math.min(Math.max(0, width() - 3), x(item.start));
-      const bw = Math.max(3, x(item.end) - bx - gap);
-      const dist = localX < bx ? bx - localX : localX > bx + bw ? localX - (bx + bw) : 0;
-      if (item.lane === targetLane && dist <= 4 && dist < laneDist) {
-        laneBest = item;
-        laneDist = dist;
-      }
-      if (dist <= 8 && dist < anyDist) {
-        anyBest = item;
-        anyDist = dist;
-      }
-    }
-    return laneBest ?? anyBest;
+    const view = window();
+    if (!view) return null;
+    return trajectoryHitTest(
+      visibleSpans(),
+      view,
+      width(),
+      props.timeline().mode,
+      localX,
+      localY,
+      trackHeight,
+    );
   };
 
   const updateDrag = (pageX: number) => {
@@ -684,20 +665,27 @@ export function TrajectoryOverview(props: {
     focusedKey.set(items[next]!.key);
   };
 
-  const desktop = platform.idiom !== 'terminal';
   const laneLabels = () => [tr('User'), tr('Model'), tr('Tool')];
+  const trackLabel = computed(() => {
+    const key = focusedKey();
+    if (!key) return tr('Trajectory');
+    const item = visibleSpans().find((span) => span.key === key);
+    return item ? `${tr('Trajectory')}: ${spanTooltip(item)}` : tr('Trajectory');
+  });
 
   const drawTimeline = (cx: CanvasRenderingContext2D) => {
     const w = width();
-    const h = 52;
+    const h = trackHeight;
     const view = window();
     if (w <= 0 || !view) return;
     const lw = lineWidth();
+    const laneTop = desktop ? LANE_TOP : TERMINAL_LANE_TOP;
+    const bh = desktop ? 8 : 12;
 
     cx.globalAlpha = 0.6;
     cx.fillStyle = C.lineSoft;
-    cx.fillRect(0, 18, w, lw);
-    cx.fillRect(0, 33, w, lw);
+    cx.fillRect(0, desktop ? 18 : 16, w, lw);
+    cx.fillRect(0, desktop ? 33 : 32, w, lw);
 
     cx.globalAlpha = 1;
     cx.fillStyle = C.line;
@@ -722,14 +710,13 @@ export function TrajectoryOverview(props: {
     const matches = props.searchMatches();
     const selKey = props.selectedKey();
     const focKey = focusedKey();
-    const barRadius = radius(2);
+    const barRadius = desktop ? radius(2) : 0;
     const series = semanticSeries();
 
     for (const item of visibleSpans()) {
       const bx = Math.min(Math.max(0, w - 3), x(item.start));
       const bw = Math.max(3, x(item.end) - bx - gap);
-      const by = LANE_TOP[item.lane];
-      const bh = 8;
+      const by = laneTop[item.lane];
       const isSelected = selKey === item.key;
       const isFocused = focKey === item.key;
       const isDimmed =
@@ -799,9 +786,10 @@ export function TrajectoryOverview(props: {
           </Each>
         </View>
         <View
-          focusable={desktop}
-          accessibilityLabel={tr('Trajectory')}
+          focusable
+          accessibilityLabel={trackLabel()}
           onLayout={({ bounds }) => width.set(bounds.size.width)}
+          onBlur={() => focusedKey.set(null)}
           onKeyDown={(event) => {
             if (event.key === 'ArrowLeft') {
               stepFocus(-1);
@@ -814,7 +802,7 @@ export function TrajectoryOverview(props: {
               props.select(null);
             }
           }}
-          {...(desktop ? pan.panHandlers : {})}
+          {...pan.panHandlers}
           style={{
             position: 'relative',
             flex: 1,
@@ -824,65 +812,19 @@ export function TrajectoryOverview(props: {
           }}
           focusStyle={quietFocusStyle()}
         >
-          <If
-            when={desktop}
-            else={
-              <View style={{ position: 'relative', flex: 1, height: 48 }}>
-                <Each of={visibleSpans().slice(0, 120)} key={(item) => item.key}>
-                  {(item) => {
-                    const bx = () => Math.min(Math.max(0, width() - 8), x(item().start));
-                    const bw = () => Math.max(8, x(item().end) - bx());
-                    const dimmed = () => {
-                      const range = activeRange();
-                      const matches = props.searchMatches();
-                      return (
-                        (range !== null && !trajectoryOverlaps(range, item().start, item().end)) ||
-                        (matches !== null && !matches.has(item().key))
-                      );
-                    };
-                    return (
-                      <Button
-                        focusable={false}
-                        accessibilityLabel={spanTooltip(item())}
-                        onPress={inputAction(props.jump, item().key)}
-                        style={{
-                          position: 'absolute',
-                          left: bx(),
-                          top: item().lane * 16,
-                          width: bw(),
-                          height: 16,
-                          minWidth: 0,
-                          minHeight: 0,
-                          padding: 0,
-                          backgroundColor: dimmed()
-                            ? C.raised
-                            : spanColor(item(), semanticSeries()),
-                        }}
-                        hoverStyle={{ backgroundColor: C.accent }}
-                        activeStyle={{ backgroundColor: C.pressed }}
-                      >
-                        <View />
-                      </Button>
-                    );
-                  }}
-                </Each>
-              </View>
-            }
-          >
-            <Canvas
-              accessibilityElementsHidden
-              style={[
-                { position: 'absolute', left: 0, top: 0, width: width(), height: 52 },
-                { pointerEvents: 'none' },
-              ]}
-              draw={drawTimeline}
-            />
-          </If>
+          <Canvas
+            accessibilityElementsHidden
+            style={[
+              { position: 'absolute', left: 0, top: 0, width: width(), height: trackHeight },
+              { pointerEvents: 'none' },
+            ]}
+            draw={drawTimeline}
+          />
         </View>
-        <If when={desktop && props.timeline().spans.length > 2}>
+        <If when={props.timeline().spans.length > 2}>
           <View
             style={{
-              width: isZoomed() ? 64 : 44,
+              width: desktop ? (isZoomed() ? 64 : 44) : isZoomed() ? 72 : 48,
               borderLeftWidth: lineWidth(),
               borderLeftColor: C.lineSoft,
               flexDirection: 'row',
@@ -1813,6 +1755,7 @@ function toolResultSummary(
 
 export function TrajectoryRecord(props: {
   row(): Row;
+  timing?: () => ToolRowTiming | undefined;
   selected(): boolean;
   activeTurn(): boolean;
   dimmed(): boolean;
@@ -2111,7 +2054,12 @@ export function TrajectoryRecord(props: {
             flexShrink: 0,
           }}
         >
-          {timestamp(props.row())}
+          {(() => {
+            const row = props.row();
+            if (!row.tool) return timestamp(row);
+            const timing = resolveToolTiming(row, props.timing?.());
+            return timeOfDay(timing.startedAt ?? timing.finishedAt);
+          })()}
         </Text>
       </Button>
     </View>
@@ -2121,6 +2069,7 @@ export function TrajectoryRecord(props: {
 export function TrajectoryInspector(props: {
   row(): Row;
   rowId: string;
+  timing?: () => ToolRowTiming | undefined;
   sessionId: string;
   through(): number;
   previewImage(image: ImagePreview): void;
@@ -2140,19 +2089,27 @@ export function TrajectoryInspector(props: {
     { id: 'raw', label: tr('Raw') },
   ];
 
+  const resolvedTiming = computed(() => {
+    const row = props.row();
+    return row.tool
+      ? resolveToolTiming(row, props.timing?.())
+      : { startedAt: row.timestamp, finishedAt: undefined, durationMs: undefined };
+  });
+
   const metaRows = computed(() => {
     const row = props.row();
-    const rows: Array<{ label: string; value: string }> = [
-      {
-        label: tr('Started at'),
-        value: row.timestamp != null ? timelineTime(row.timestamp, true) : '',
-      },
-    ];
-    const durationMs = toolRecordedDurationMs(row);
-    if (durationMs != null) {
+    const timing = resolvedTiming();
+    const rows: Array<{ label: string; value: string }> = [];
+    if (timing.startedAt != null) {
+      rows.push({ label: tr('Started at'), value: timelineTime(timing.startedAt, true) });
+    }
+    if (timing.finishedAt != null) {
+      rows.push({ label: tr('Finished at'), value: timelineTime(timing.finishedAt, true) });
+    }
+    if (timing.durationMs != null) {
       rows.push({
         label: tr('Duration'),
-        value: formatDuration(durationMs, 'milliseconds'),
+        value: formatDuration(timing.durationMs, 'milliseconds'),
       });
     }
     if (row.tool?.call?.name) {
@@ -2172,7 +2129,7 @@ export function TrajectoryInspector(props: {
     <Inspector
       kind={kind}
       title={() => trajectoryLabel(props.row(), plugins)}
-      subtitle={() => timestamp(props.row())}
+      subtitle={() => timeOfDay(resolvedTiming().startedAt ?? resolvedTiming().finishedAt)}
       tabs={tabs}
       activeTab={tab}
       onSelectTab={(id) => tab.set(id as 'details' | 'raw')}

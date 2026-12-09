@@ -100,10 +100,13 @@ export type TurnPresentation = {
   /** Whether the turn did anything besides its final answer: steps or text between them. */
   worked: boolean;
 };
+export type ToolRowTiming = { startedAt?: number; finishedAt?: number };
+
 export type ProcessProjection = {
   entries: ProcessEntry[];
   turns: Map<string, TurnPresentation>;
   rowsById: Map<string, ProcessRow>;
+  toolTiming: Map<string, ToolRowTiming>;
 };
 
 export function turnOutcome(turn: TurnPresentation): string | null {
@@ -378,6 +381,7 @@ export function projectProcessGroups(input: {
   const entries: ProcessEntry[] = [];
   const turns = new Map<string, TurnPresentation>();
   const rowsById = new Map<string, ProcessRow>();
+  const toolTiming = new Map<string, ToolRowTiming>();
   const positions: { rowId: string; order: HistoryOrder | undefined }[] = [];
   const canonicalTools = new Set<string>();
   const timingThrough = new Map<string, number | null>();
@@ -412,6 +416,16 @@ export function projectProcessGroups(input: {
       });
     // A paired result refreshes the original call's seat, not a second row.
     if (!rowsById.has(rowId) || !row.tool?.call || row.tool.result) rowsById.set(rowId, row);
+    if (row.tool && row.timestamp != null) {
+      const existing = toolTiming.get(rowId) ?? {};
+      if (row.role === 'tool_result') {
+        if (existing.finishedAt == null || row.timestamp > existing.finishedAt)
+          existing.finishedAt = row.timestamp;
+      } else if (existing.startedAt == null || row.timestamp < existing.startedAt) {
+        existing.startedAt = row.timestamp;
+      }
+      toolTiming.set(rowId, existing);
+    }
     if (row.tool && (row.position === undefined || row.position.kind === 'live'))
       canonicalTools.add(row.tool.toolUseId);
     const rowTurn = historyTurnKey(row);
@@ -716,5 +730,5 @@ export function projectProcessGroups(input: {
       closed: true,
     });
   }
-  return { entries, turns, rowsById };
+  return { entries, turns, rowsById, toolTiming };
 }

@@ -318,6 +318,7 @@ import type {
   ProcessProjection,
   ProcessGroup,
   ProcessRow,
+  ToolRowTiming,
   TurnPresentation,
 } from '../../../../products/maka/workbench/app/processGroups';
 import {
@@ -1136,12 +1137,32 @@ export function Conversation(props: ConversationProps) {
     const entries: ProcessEntry[] = [];
     const turns = new Map<string, TurnPresentation>();
     const rowsById = new Map<string, ProcessRow>();
+    const toolTiming = new Map<string, ToolRowTiming>();
     for (const section of projectionSections()) {
       entries.push(...section.entries);
       for (const [key, turn] of section.turns) turns.set(key, turn);
       for (const [id, row] of section.rowsById) rowsById.set(id, row);
+      for (const [id, timing] of section.toolTiming) {
+        const prev = toolTiming.get(id);
+        if (!prev) {
+          toolTiming.set(id, { ...timing });
+        } else {
+          if (
+            timing.startedAt != null &&
+            (prev.startedAt == null || timing.startedAt < prev.startedAt)
+          ) {
+            prev.startedAt = timing.startedAt;
+          }
+          if (
+            timing.finishedAt != null &&
+            (prev.finishedAt == null || timing.finishedAt > prev.finishedAt)
+          ) {
+            prev.finishedAt = timing.finishedAt;
+          }
+        }
+      }
     }
-    return { entries, turns, rowsById };
+    return { entries, turns, rowsById, toolTiming };
   };
   const projectedSection = (key: string) => sectionsByTurn().get(key);
   const projectedTurn = (key: string) => projectedSection(key)?.turns.get(key);
@@ -1500,17 +1521,24 @@ export function Conversation(props: ConversationProps) {
       }),
     failed: (reason) => report(reason),
   });
-  const trajectory = computed(() =>
-    reading() === 'trajectory' ? projectTrajectory(projection(), trajectoryRequests()) : [],
-  );
+  const trajectoryData = computed(() => {
+    if (reading() !== 'trajectory') return null;
+    const projected = projection();
+    return {
+      entries: projectTrajectory(projected, trajectoryRequests()),
+      rowsById: projected.rowsById,
+      toolTiming: projected.toolTiming,
+    };
+  });
+  const trajectory = computed(() => trajectoryData()?.entries ?? []);
   const trajectoryByKey = computed(() => new Map(trajectory().map((entry) => [entry.key, entry])));
-  const trajectoryOverview = computed(() =>
-    trajectoryTimeline(
-      trajectory(),
-      projection().rowsById,
-      trajectoryDurationMode() ? 'duration' : 'sequence',
-    ),
-  );
+  const trajectoryOverview = computed(() => {
+    const data = trajectoryData();
+    const mode = trajectoryDurationMode() ? 'duration' : 'sequence';
+    return data
+      ? trajectoryTimeline(data.entries, data.rowsById, mode, data.toolTiming)
+      : trajectoryTimeline([], undefined, mode);
+  });
   const trajectoryResolvedRange = computed(() =>
     trajectorySelectionRange(trajectoryOverview(), trajectoryRange()),
   );
@@ -1520,9 +1548,20 @@ export function Conversation(props: ConversationProps) {
   const trajectoryRangeTurns = computed(() =>
     trajectoryTimelineTurnsInRange(trajectoryOverview(), trajectoryResolvedRange()),
   );
-  const trajectorySearchKeys = computed<ReadonlySet<string> | null>(() => {
+  const sameKeySet = (left: ReadonlySet<string> | null, right: ReadonlySet<string> | null) =>
+    left === right ||
+    (left !== null &&
+      right !== null &&
+      left.size === right.size &&
+      [...left].every((key) => right.has(key)));
+  const trajectoryDurableSearch = computed<{
+    query: string;
+    keys: ReadonlySet<string>;
+  } | null>(() => {
     const query = trajectoryQuery().trim().toLocaleLowerCase();
     if (!query || reading() !== 'trajectory') return null;
+    const durable = historyRows().byId;
+    const pendingById = new Map(shownPending().map((row) => [stableRowId(row), row]));
     const keys = new Set<string>();
     for (const entry of trajectory()) {
       if (entry.kind === 'trajectory-request') {
@@ -1534,14 +1573,36 @@ export function Conversation(props: ConversationProps) {
           keys.add(entry.key);
         }
       } else if (entry.kind === 'trajectory-record') {
-        const row = currentRow(entry.rowId);
+        const row = durable.get(entry.rowId) ?? pendingById.get(entry.rowId);
         if (row && trajectoryRecordMatches(row, query, trajectoryLabel(row, plugins))) {
           keys.add(entry.key);
         }
       }
     }
-    return keys;
+    return { query, keys };
   });
+  const trajectorySearchKeys = computed<ReadonlySet<string> | null>(
+    () => {
+      const base = trajectoryDurableSearch();
+      if (!base) return null;
+      const durable = historyRows().byId;
+      const liveById = liveRows().byId;
+      if (liveById.size === 0) return base.keys;
+      const byKey = trajectoryByKey();
+      let merged: Set<string> | null = null;
+      for (const [rowId, row] of liveById) {
+        if (durable.has(rowId)) continue;
+        const entryKey = trajectoryRecordKey(rowId);
+        if (!byKey.has(entryKey)) continue;
+        if (trajectoryRecordMatches(row, base.query, trajectoryLabel(row, plugins))) {
+          if (!merged) merged = new Set(base.keys);
+          merged.add(entryKey);
+        }
+      }
+      return merged ?? base.keys;
+    },
+    { equals: sameKeySet },
+  );
   const trajectoryTurns = computed(() =>
     trajectory().flatMap((entry) => (entry.kind === 'trajectory-turn' ? [entry.turnKey] : [])),
   );
@@ -6330,6 +6391,7 @@ export function Conversation(props: ConversationProps) {
             return (
               <TrajectoryRecord
                 row={row}
+                timing={() => trajectoryData()?.toolTiming.get(initial.rowId)}
                 selected={() => trajectorySelection() === initial.key}
                 activeTurn={() =>
                   initial.turnKey !== null && selectedTrajectory()?.turnKey === initial.turnKey
@@ -7462,6 +7524,7 @@ export function Conversation(props: ConversationProps) {
                 <TrajectoryInspector
                   row={() => currentRow(selected.rowId)!}
                   rowId={selected.rowId}
+                  timing={() => trajectoryData()?.toolTiming.get(selected.rowId)}
                   sessionId={sessionId}
                   through={() => latestKnown}
                   previewImage={props.previewImage}

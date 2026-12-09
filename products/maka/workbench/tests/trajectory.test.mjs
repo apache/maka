@@ -19,9 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { projectProcessGroups } from '../app/processGroups.ts';
 import {
   projectTrajectory,
+  resolveToolTiming,
   toolRecordedDurationMs,
+  trajectoryHitTest,
   trajectoryOverlaps,
   trajectoryRecordKey,
   trajectoryRecordKind,
@@ -32,6 +35,8 @@ import {
   trajectoryTimelineTurnsInRange,
   trajectoryTokenBreakdown,
   trajectoryZoom,
+  trajectoryZoomAnchorFromRange,
+  trajectoryZoomAnchorRange,
   visibleTrajectory,
 } from '../app/trajectory.ts';
 
@@ -50,6 +55,7 @@ function generateSession(seed, turnOffset = 0) {
   const turnCount = 1 + Math.floor(rand() * 5);
   const rowsById = new Map();
   const turns = new Map();
+  const toolTiming = new Map();
   const requests = [];
   let clock = 1_700_000_000_000 + turnOffset * 600_000;
   let seq = 1 + turnOffset * 50;
@@ -128,15 +134,16 @@ function generateSession(seed, turnOffset = 0) {
             : [];
         const toolStart = clock;
         const durationMs = rand() < 0.7 ? 30 + Math.floor(rand() * 900) : undefined;
+        const toolEnd = toolStart + (durationMs ?? 50);
         const rowId = `tr-${t}-${s}-${k}`;
         rowsById.set(rowId, {
           key: rowId,
-          role: 'tool_call',
+          role: 'tool_result',
           field: 'body',
           text: `run ${toolUseId}`,
           turnId: turnKey,
           order: { path: [t], itemIndex: itemIndex++ },
-          timestamp: toolStart,
+          timestamp: toolEnd,
           closedAt: seq++,
           tool: {
             toolUseId,
@@ -156,8 +163,9 @@ function generateSession(seed, turnOffset = 0) {
             },
           },
         });
+        toolTiming.set(rowId, { startedAt: toolStart, finishedAt: toolEnd });
         activeToolIds.push(toolUseId);
-        clock = toolStart + (durationMs ?? 50) + 20;
+        clock = toolEnd + 20;
       }
 
       const aId = `a-${t}-${s}`;
@@ -183,7 +191,7 @@ function generateSession(seed, turnOffset = 0) {
     });
   }
 
-  return { projection: { rowsById, turns }, requests };
+  return { projection: { rowsById, turns, toolTiming }, requests };
 }
 
 test('trajectory projection, visibility, and timeline invariants across randomized sessions', () => {
@@ -240,8 +248,8 @@ test('trajectory projection, visibility, and timeline invariants across randomiz
       }
     }
 
-    const seq = trajectoryTimeline(entries, projection.rowsById, 'sequence');
-    const dur = trajectoryTimeline(entries, projection.rowsById, 'duration');
+    const seq = trajectoryTimeline(entries, projection.rowsById, 'sequence', projection.toolTiming);
+    const dur = trajectoryTimeline(entries, projection.rowsById, 'duration', projection.toolTiming);
 
     for (const tl of [seq, dur]) {
       assert.ok(tl.domain !== null, `seed ${seed} mode ${tl.mode} should have domain`);
@@ -290,18 +298,246 @@ test('trajectory projection, visibility, and timeline invariants across randomiz
       if (span.kind === 'tool' || span.kind === 'subtool') {
         const entry = entries.find((e) => e.key === span.key);
         const row = projection.rowsById.get(entry.rowId);
-        const expected = toolRecordedDurationMs(row);
-        assert.equal(span.durationMs, expected);
-        assert.equal(span.end - span.start, expected ?? 0);
+        const expected = resolveToolTiming(row, projection.toolTiming.get(entry.rowId));
+        assert.equal(span.durationMs, expected.durationMs);
+        assert.equal(
+          span.end - span.start,
+          (expected.finishedAt ?? expected.startedAt) - expected.startedAt,
+        );
       }
     }
   }
 });
 
-test('anchored selection stays on the same records when older history is prepended', () => {
+test('paired tool_call and tool_result place tool span on [start, end] rather than after finish', () => {
+  const callPos = { kind: 'live', sequence: 10, fact: 'f1', itemIndex: 0 };
+  const resultPos = { kind: 'live', sequence: 12, fact: 'f2', itemIndex: 0 };
+  const projected = projectProcessGroups({
+    rows: [
+      {
+        role: 'user',
+        field: 'body',
+        text: 'run shell',
+        turnId: 't1',
+        position: { kind: 'live', sequence: 1, fact: 'f0', itemIndex: 0 },
+        order: { path: [1], itemIndex: 0 },
+        timestamp: 0,
+      },
+      {
+        role: 'tool_call',
+        field: 'body',
+        text: 'ls',
+        turnId: 't1',
+        position: callPos,
+        order: { path: [1], itemIndex: 1 },
+        timestamp: 0,
+        tool: {
+          toolUseId: 'tu-1',
+          call: {
+            ancestorToolUseIds: [],
+            name: 'Shell',
+            origin: 'code_mode',
+            position: callPos,
+            title: null,
+            pending: false,
+            dispatched: true,
+          },
+          result: null,
+        },
+      },
+      {
+        role: 'tool_result',
+        field: 'body',
+        text: 'done',
+        turnId: 't1',
+        position: resultPos,
+        order: { path: [1], itemIndex: 2 },
+        timestamp: 10_000,
+        tool: {
+          toolUseId: 'tu-1',
+          call: {
+            ancestorToolUseIds: [],
+            name: 'Shell',
+            origin: 'code_mode',
+            position: callPos,
+            title: null,
+            pending: false,
+            dispatched: true,
+          },
+          result: {
+            settlement: 'settled',
+            isError: false,
+            details: { durationMs: 10_000 },
+          },
+        },
+      },
+    ],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+
+  const entries = projectTrajectory(projected, []);
+  const dur = trajectoryTimeline(entries, projected.rowsById, 'duration', projected.toolTiming);
+  const toolSpan = dur.spans.find((s) => s.kind === 'tool');
+  assert.ok(toolSpan);
+  assert.equal(toolSpan.start, 0);
+  assert.equal(toolSpan.end, 10_000);
+  assert.equal(toolSpan.timestamp, 0);
+  assert.equal(toolSpan.durationMs, 10_000);
+
+  const unpairedWithDuration = resolveToolTiming({
+    role: 'tool_result',
+    timestamp: 10_000,
+    tool: { result: { details: { durationMs: 4_000 } } },
+  });
+  assert.deepEqual(unpairedWithDuration, {
+    startedAt: 6_000,
+    finishedAt: 10_000,
+    durationMs: 4_000,
+  });
+
+  const unpairedWithoutDuration = resolveToolTiming({
+    role: 'tool_result',
+    timestamp: 10_000,
+    tool: { result: { details: null } },
+  });
+  assert.deepEqual(unpairedWithoutDuration, {
+    startedAt: undefined,
+    finishedAt: 10_000,
+    durationMs: undefined,
+  });
+});
+
+test('duration brush keeps exact brushed bounds without expanding to enclosing request and survives history prepend', () => {
+  const rowsById = new Map([
+    [
+      'r-early',
+      {
+        key: 'r-early',
+        role: 'assistant',
+        field: 'thinking',
+        text: 'early thought',
+        turnId: 't2',
+        order: { path: [2], itemIndex: 1 },
+        timestamp: 1_000_001_000,
+      },
+    ],
+    [
+      'r-late',
+      {
+        key: 'r-late',
+        role: 'assistant',
+        field: 'thinking',
+        text: 'late thought',
+        turnId: 't2',
+        order: { path: [2], itemIndex: 2 },
+        timestamp: 1_000_008_500,
+      },
+    ],
+  ]);
+  const turns = new Map([
+    [
+      't2',
+      {
+        turnKey: 't2',
+        timing: null,
+        active: false,
+        finalOutputIds: [],
+        answerOutputIds: [],
+        finalAnswerStarted: false,
+        interleavedInput: false,
+        worked: true,
+      },
+    ],
+  ]);
+  const requests = [
+    {
+      turnKey: 't2',
+      request: {
+        order: { path: [2], itemIndex: 0 },
+        stepId: 's1',
+        attemptId: 'a1',
+        modelId: 'model-a',
+        purpose: 'main',
+        startedAt: 1_000_000_000,
+        firstTokenAt: 1_000_000_500,
+        estimatedInputTokens: 100,
+        finished: { at: 1_000_010_000, outcome: 'success', usage: null },
+      },
+    },
+  ];
+  const entries = projectTrajectory({ rowsById, turns, toolTiming: new Map() }, requests);
+  const dur = trajectoryTimeline(entries, rowsById, 'duration');
+
+  const selection = trajectorySelectionFromRange(dur, {
+    start: 1_000_008_400,
+    end: 1_000_008_600,
+  });
+  assert.deepEqual(selection, {
+    kind: 'time',
+    startMs: 1_000_008_400,
+    endMs: 1_000_008_600,
+  });
+
+  const resolved = trajectorySelectionRange(dur, selection);
+  assert.deepEqual(resolved, { start: 1_000_008_400, end: 1_000_008_600 });
+  const keys = trajectoryTimelineKeysInRange(dur, resolved);
+  assert.equal(keys.has(trajectoryRecordKey('r-late')), true);
+  assert.equal(keys.has(trajectoryRecordKey('r-early')), false);
+
+  const olderRows = new Map([
+    [
+      'r-old',
+      {
+        key: 'r-old',
+        role: 'user',
+        field: 'body',
+        text: 'older turn',
+        turnId: 't1',
+        order: { path: [1], itemIndex: 0 },
+        timestamp: 999_000_000,
+      },
+    ],
+    ...rowsById,
+  ]);
+  const olderTurns = new Map([
+    [
+      't1',
+      {
+        turnKey: 't1',
+        timing: null,
+        active: false,
+        finalOutputIds: [],
+        answerOutputIds: [],
+        finalAnswerStarted: false,
+        interleavedInput: false,
+        worked: false,
+      },
+    ],
+    ...turns,
+  ]);
+  const mergedEntries = projectTrajectory(
+    { rowsById: olderRows, turns: olderTurns, toolTiming: new Map() },
+    requests,
+  );
+  const afterDur = trajectoryTimeline(mergedEntries, olderRows, 'duration');
+  const resolvedAfter = trajectorySelectionRange(afterDur, selection);
+  assert.ok(resolvedAfter !== null);
+  const keysAfter = trajectoryTimelineKeysInRange(afterDur, resolvedAfter);
+  assert.equal(keysAfter.has(trajectoryRecordKey('r-late')), true);
+  assert.equal(keysAfter.has(trajectoryRecordKey('r-early')), false);
+  assert.equal(keysAfter.has(trajectoryRecordKey('r-old')), false);
+});
+
+test('anchored selection and zoom stay locked on the same records when older history is prepended', () => {
   const newer = generateSession(11, 100);
   const newerEntries = projectTrajectory(newer.projection, newer.requests);
-  const beforeTimeline = trajectoryTimeline(newerEntries, newer.projection.rowsById, 'sequence');
+  const beforeTimeline = trajectoryTimeline(
+    newerEntries,
+    newer.projection.rowsById,
+    'sequence',
+    newer.projection.toolTiming,
+  );
   assert.ok(beforeTimeline.spans.length >= 6);
 
   const targetIndex = Math.floor(beforeTimeline.spans.length / 2);
@@ -310,22 +546,27 @@ test('anchored selection stays on the same records when older history is prepend
     start: targetIndex + 0.1,
     end: targetIndex + 0.9,
   });
-  assert.deepEqual(selection, { startKey: targetSpan.key, endKey: targetSpan.key });
+  assert.deepEqual(selection, {
+    kind: 'keys',
+    startKey: targetSpan.key,
+    endKey: targetSpan.key,
+  });
 
-  const resolvedBefore = trajectorySelectionRange(beforeTimeline, selection);
-  assert.deepEqual(
-    [...trajectoryTimelineKeysInRange(beforeTimeline, resolvedBefore)],
-    [targetSpan.key],
-  );
+  const zoomAnchor = trajectoryZoomAnchorFromRange(beforeTimeline, {
+    start: targetIndex,
+    end: targetIndex + 2,
+  });
+  assert.ok(zoomAnchor !== null);
 
   const older = generateSession(7, 0);
   const mergedRows = new Map([...older.projection.rowsById, ...newer.projection.rowsById]);
   const mergedTurns = new Map([...older.projection.turns, ...newer.projection.turns]);
-  const mergedEntries = projectTrajectory({ rowsById: mergedRows, turns: mergedTurns }, [
-    ...older.requests,
-    ...newer.requests,
-  ]);
-  const afterTimeline = trajectoryTimeline(mergedEntries, mergedRows, 'sequence');
+  const mergedTiming = new Map([...older.projection.toolTiming, ...newer.projection.toolTiming]);
+  const mergedEntries = projectTrajectory(
+    { rowsById: mergedRows, turns: mergedTurns, toolTiming: mergedTiming },
+    [...older.requests, ...newer.requests],
+  );
+  const afterTimeline = trajectoryTimeline(mergedEntries, mergedRows, 'sequence', mergedTiming);
   assert.ok(afterTimeline.spans.length > beforeTimeline.spans.length);
 
   const resolvedAfter = trajectorySelectionRange(afterTimeline, selection);
@@ -335,10 +576,32 @@ test('anchored selection stays on the same records when older history is prepend
     [targetSpan.key],
   );
 
+  const zoomedAfter = trajectoryZoomAnchorRange(afterTimeline, zoomAnchor);
+  assert.ok(zoomedAfter !== null);
+  const targetAfter = afterTimeline.spans.find((s) => s.key === targetSpan.key);
+  assert.ok(targetAfter);
+  assert.equal(trajectoryOverlaps(zoomedAfter, targetAfter.start, targetAfter.end), true);
+
   assert.equal(
-    trajectorySelectionRange(afterTimeline, { startKey: 'missing-a', endKey: 'missing-b' }),
+    trajectorySelectionRange(afterTimeline, {
+      kind: 'keys',
+      startKey: 'missing-a',
+      endKey: 'missing-b',
+    }),
     null,
   );
+});
+
+test('trajectoryHitTest prefers later-painted overlapping span in the same lane', () => {
+  const spans = [
+    { key: 'req-1', turnKey: 't1', lane: 1, kind: 'request', start: 0, end: 10_000 },
+    { key: 'think-1', turnKey: 't1', lane: 1, kind: 'thinking', start: 8_500, end: 8_500 },
+  ];
+  const hit = trajectoryHitTest(spans, { start: 0, end: 10_000 }, 1000, 'duration', 851, 26, 52);
+  assert.equal(hit?.key, 'think-1');
+
+  const reqHit = trajectoryHitTest(spans, { start: 0, end: 10_000 }, 1000, 'duration', 400, 26, 52);
+  assert.equal(reqHit?.key, 'req-1');
 });
 
 test('search visibility keeps ancestor tools and owning turn header even when collapsed', () => {
@@ -456,10 +719,11 @@ test('duration mode ignores event-log sequence closedAt and handles untimed sess
     ],
   ]);
 
-  const entries = projectTrajectory({ rowsById, turns }, []);
+  const entries = projectTrajectory({ rowsById, turns, toolTiming: new Map() }, []);
   const timeline = trajectoryTimeline(entries, rowsById, 'duration');
   const first = timeline.spans.find((s) => s.key === trajectoryRecordKey('tool-1'));
   const second = timeline.spans.find((s) => s.key === trajectoryRecordKey('tool-2'));
+  assert.equal(toolRecordedDurationMs(rowsById.get('tool-1')), 350);
   assert.equal(first?.durationMs, 350);
   assert.equal(first.end - first.start, 350);
   assert.equal(second?.durationMs, undefined);
@@ -493,6 +757,7 @@ test('duration mode ignores event-log sequence closedAt and handles untimed sess
           },
         ],
       ]),
+      toolTiming: new Map(),
     },
     [],
   );

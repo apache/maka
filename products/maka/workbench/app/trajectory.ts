@@ -27,6 +27,7 @@ import {
   displayOrder,
   type ProcessProjection,
   type ProcessRow,
+  type ToolRowTiming,
   type TurnPresentation,
 } from './processGroups.ts';
 
@@ -108,6 +109,27 @@ export function trajectoryRecordKind(
 export function toolRecordedDurationMs(row: Pick<ProcessRow, 'tool'>): number | undefined {
   const value = row.tool?.result?.details?.durationMs;
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+export function resolveToolTiming(
+  row: Pick<ProcessRow, 'role' | 'timestamp' | 'tool'>,
+  paired?: ToolRowTiming,
+): { startedAt?: number; finishedAt?: number; durationMs?: number } {
+  const recordedMs = toolRecordedDurationMs(row);
+  const isResultRow = row.role === 'tool_result';
+  const finishedAt = paired?.finishedAt ?? (isResultRow ? row.timestamp : undefined);
+  let startedAt = paired?.startedAt ?? (!isResultRow ? row.timestamp : undefined);
+  if (startedAt == null && finishedAt != null && recordedMs != null) {
+    startedAt = finishedAt - recordedMs;
+  }
+  const resolvedFinishedAt =
+    finishedAt ?? (startedAt != null && recordedMs != null ? startedAt + recordedMs : undefined);
+  const durationMs =
+    recordedMs ??
+    (startedAt != null && resolvedFinishedAt != null && resolvedFinishedAt >= startedAt
+      ? resolvedFinishedAt - startedAt
+      : undefined);
+  return { startedAt, finishedAt: resolvedFinishedAt, durationMs };
 }
 
 /** The ordered rows precede Chat's grouping, folding, and retry coalescing. */
@@ -258,9 +280,20 @@ export function trajectoryRecordMatches(
 }
 
 export type TrajectoryRange = { start: number; end: number };
-export type TrajectorySelection = { startKey: string; endKey: string };
+export type TrajectorySelection =
+  | { kind: 'keys'; startKey: string; endKey: string }
+  | { kind: 'time'; startMs: number; endMs: number };
+export type TrajectoryZoomAnchor =
+  | { kind: 'sequence'; anchorKey: string; offset: number; span: number }
+  | { kind: 'time'; startMs: number; endMs: number };
 export type TrajectoryTimelineMode = 'sequence' | 'duration';
 export type TrajectoryTimelineLane = 0 | 1 | 2;
+export type TrajectoryTimeGap = {
+  rawStart: number;
+  rawEnd: number;
+  compressedAt: number;
+  removedAfter: number;
+};
 
 export type TrajectoryTimelineSpan = {
   key: string;
@@ -289,6 +322,7 @@ export type TrajectoryTimeline = {
   domain: TrajectoryRange | null;
   spans: TrajectoryTimelineSpan[];
   turnBoundaries: TrajectoryTimelineBoundary[];
+  timeGaps?: readonly TrajectoryTimeGap[];
 };
 
 export function trajectoryOverlaps(range: TrajectoryRange, start: number, end = start): boolean {
@@ -332,6 +366,7 @@ export function trajectoryTimeline(
   entries: readonly TrajectoryEntry[],
   rowsById?: ReadonlyMap<string, TimelineRowInfo>,
   mode: TrajectoryTimelineMode = 'sequence',
+  toolTiming?: ReadonlyMap<string, ToolRowTiming>,
 ): TrajectoryTimeline {
   const turnMeta = new Map<string, { key: string; turnIndex: number }>();
   for (const entry of entries) {
@@ -395,7 +430,9 @@ export function trajectoryTimeline(
             row.tool?.result?.settlement === 'rejected' ||
             row.role === 'failure',
         );
-        const durationMs = toolRecordedDurationMs(row);
+        const timing = row.tool
+          ? resolveToolTiming(row, toolTiming?.get(entry.rowId))
+          : { startedAt: row.timestamp, finishedAt: undefined, durationMs: undefined };
         spans.push({
           key: entry.key,
           turnKey: entry.turnKey,
@@ -403,8 +440,8 @@ export function trajectoryTimeline(
           kind,
           start: seq,
           end: seq + 1,
-          timestamp: row.timestamp,
-          durationMs,
+          timestamp: timing.startedAt ?? timing.finishedAt,
+          durationMs: timing.durationMs,
           outcome: isError ? 'error' : undefined,
           running: Boolean(row.tool?.call?.pending && !row.tool?.result),
         });
@@ -448,10 +485,15 @@ export function trajectoryTimeline(
       });
     } else if (entry.kind === 'trajectory-record') {
       const row = rowsById?.get(entry.rowId);
-      if (!row || row.timestamp == null) continue;
+      if (!row) continue;
+      const timing = row.tool
+        ? resolveToolTiming(row, toolTiming?.get(entry.rowId))
+        : { startedAt: row.timestamp, finishedAt: undefined, durationMs: undefined };
+      const rawStart = timing.startedAt ?? timing.finishedAt;
+      if (rawStart == null) continue;
+      const rawEnd =
+        timing.finishedAt != null && timing.finishedAt >= rawStart ? timing.finishedAt : rawStart;
       const kind = trajectoryRecordKind(row);
-      const durationMs = toolRecordedDurationMs(row);
-      const rawEnd = durationMs != null ? row.timestamp + durationMs : row.timestamp;
       const isError = Boolean(
         row.tool?.result?.isError ||
           row.tool?.result?.settlement === 'rejected' ||
@@ -462,12 +504,12 @@ export function trajectoryTimeline(
         turnKey: entry.turnKey,
         lane: laneForKind(kind),
         kind,
-        start: row.timestamp,
+        start: rawStart,
         end: rawEnd,
-        rawStart: row.timestamp,
+        rawStart,
         rawEnd,
-        timestamp: row.timestamp,
-        durationMs,
+        timestamp: rawStart,
+        durationMs: timing.durationMs,
         outcome: isError ? 'error' : undefined,
         running: Boolean(row.tool?.call?.pending && !row.tool?.result),
       });
@@ -496,11 +538,21 @@ export function trajectoryTimeline(
   let coveredUntil: number | null = null;
   const spans: TrajectoryTimelineSpan[] = [];
   const turnBoundaries: TrajectoryTimelineBoundary[] = [];
+  const timeGaps: TrajectoryTimeGap[] = [];
   const seenTurns = new Set<string>();
 
   for (const item of ordered) {
     if (coveredUntil !== null && item.rawStart > coveredUntil + maxIdleGapMs) {
-      removedIdle += item.rawStart - coveredUntil - maxIdleGapMs;
+      const gapRawStart = coveredUntil + maxIdleGapMs;
+      const gapRawEnd = item.rawStart;
+      const removedBefore = removedIdle;
+      removedIdle += gapRawEnd - gapRawStart;
+      timeGaps.push({
+        rawStart: gapRawStart,
+        rawEnd: gapRawEnd,
+        compressedAt: gapRawStart - removedBefore,
+        removedAfter: removedIdle,
+      });
     }
     const start = item.rawStart - removedIdle;
     const end = item.rawEnd - removedIdle;
@@ -542,13 +594,45 @@ export function trajectoryTimeline(
     last = Math.max(last, span.start, span.end, span.firstToken ?? span.start);
   }
   const domain = Number.isFinite(first) ? { start: first, end: Math.max(first + 1, last) } : null;
-  return { mode, domain, spans, turnBoundaries };
+  return { mode, domain, spans, turnBoundaries, timeGaps };
+}
+
+function rawToCompressed(rawMs: number, gaps: readonly TrajectoryTimeGap[] | undefined): number {
+  if (!gaps || gaps.length === 0) return rawMs;
+  for (let i = gaps.length - 1; i >= 0; i--) {
+    const gap = gaps[i];
+    if (rawMs >= gap.rawStart) {
+      return rawMs <= gap.rawEnd ? gap.compressedAt : rawMs - gap.removedAfter;
+    }
+  }
+  return rawMs;
+}
+
+function compressedToRaw(
+  compressed: number,
+  gaps: readonly TrajectoryTimeGap[] | undefined,
+): number {
+  if (!gaps || gaps.length === 0) return compressed;
+  for (let i = gaps.length - 1; i >= 0; i--) {
+    const gap = gaps[i];
+    if (compressed >= gap.compressedAt) {
+      return compressed + gap.removedAfter;
+    }
+  }
+  return compressed;
 }
 
 export function trajectorySelectionFromRange(
   timeline: TrajectoryTimeline,
   range: TrajectoryRange,
 ): TrajectorySelection | null {
+  if (timeline.mode === 'duration') {
+    const hasMatch = timeline.spans.some((span) => trajectoryOverlaps(range, span.start, span.end));
+    if (!hasMatch) return null;
+    const startMs = compressedToRaw(Math.min(range.start, range.end), timeline.timeGaps);
+    const endMs = compressedToRaw(Math.max(range.start, range.end), timeline.timeGaps);
+    return { kind: 'time', startMs, endMs };
+  }
   let firstKey: string | null = null;
   let lastKey: string | null = null;
   for (const span of timeline.spans) {
@@ -556,14 +640,28 @@ export function trajectorySelectionFromRange(
     if (firstKey === null) firstKey = span.key;
     lastKey = span.key;
   }
-  return firstKey !== null && lastKey !== null ? { startKey: firstKey, endKey: lastKey } : null;
+  return firstKey !== null && lastKey !== null
+    ? { kind: 'keys', startKey: firstKey, endKey: lastKey }
+    : null;
 }
 
 export function trajectorySelectionRange(
   timeline: TrajectoryTimeline,
   selection: TrajectorySelection | null,
 ): TrajectoryRange | null {
-  if (selection === null) return null;
+  if (selection === null || timeline.domain === null) return null;
+  if (selection.kind === 'time') {
+    if (timeline.mode !== 'duration') return null;
+    const start = rawToCompressed(selection.startMs, timeline.timeGaps);
+    const end = rawToCompressed(selection.endMs, timeline.timeGaps);
+    const lo = Math.min(start, end);
+    const hi = Math.max(start, end);
+    if (hi < timeline.domain.start || lo > timeline.domain.end) return null;
+    return {
+      start: Math.max(timeline.domain.start, lo),
+      end: Math.min(timeline.domain.end, hi),
+    };
+  }
   let startSpan: TrajectoryTimelineSpan | undefined;
   let endSpan: TrajectoryTimelineSpan | undefined;
   for (const span of timeline.spans) {
@@ -574,6 +672,95 @@ export function trajectorySelectionRange(
   const b = endSpan ?? startSpan;
   if (!a || !b) return null;
   return { start: Math.min(a.start, b.start), end: Math.max(a.end, b.end) };
+}
+
+export function trajectoryZoomAnchorFromRange(
+  timeline: TrajectoryTimeline,
+  range: TrajectoryRange,
+): TrajectoryZoomAnchor | null {
+  if (timeline.domain === null || range.end <= range.start) return null;
+  if (range.end - range.start >= timeline.domain.end - timeline.domain.start) return null;
+  if (timeline.mode === 'duration') {
+    return {
+      kind: 'time',
+      startMs: compressedToRaw(range.start, timeline.timeGaps),
+      endMs: compressedToRaw(range.end, timeline.timeGaps),
+    };
+  }
+  if (timeline.spans.length === 0) return null;
+  const idx = Math.max(0, Math.min(timeline.spans.length - 1, Math.floor(range.start)));
+  const anchor = timeline.spans[idx];
+  return {
+    kind: 'sequence',
+    anchorKey: anchor.key,
+    offset: range.start - anchor.start,
+    span: Math.max(1, range.end - range.start),
+  };
+}
+
+export function trajectoryZoomAnchorRange(
+  timeline: TrajectoryTimeline,
+  anchor: TrajectoryZoomAnchor | null,
+): TrajectoryRange | null {
+  const all = timeline.domain;
+  if (anchor === null || all === null) return null;
+  if (anchor.kind === 'time') {
+    if (timeline.mode !== 'duration') return null;
+    const start = rawToCompressed(anchor.startMs, timeline.timeGaps);
+    const end = rawToCompressed(anchor.endMs, timeline.timeGaps);
+    const lo = Math.max(all.start, Math.min(start, end));
+    const hi = Math.min(all.end, Math.max(start, end));
+    if (hi <= lo || hi - lo >= all.end - all.start) return null;
+    return trajectoryZoom(all, (lo + hi) / 2, hi - lo);
+  }
+  if (timeline.mode !== 'sequence') return null;
+  const span = timeline.spans.find((item) => item.key === anchor.anchorKey);
+  if (!span) return null;
+  const start = span.start + anchor.offset;
+  const end = start + anchor.span;
+  const width = end - start;
+  if (width >= all.end - all.start) return null;
+  return trajectoryZoom(all, (start + end) / 2, width);
+}
+
+export function trajectoryHitTest(
+  spans: readonly TrajectoryTimelineSpan[],
+  view: TrajectoryRange,
+  width: number,
+  mode: TrajectoryTimelineMode,
+  localX: number,
+  localY: number,
+  trackHeight: number,
+): TrajectoryTimelineSpan | null {
+  if (spans.length === 0 || width <= 0) return null;
+  const viewSpan = Math.max(1e-6, view.end - view.start);
+  const toX = (value: number) =>
+    Math.min(width, Math.max(0, ((value - view.start) / viewSpan) * width));
+  const targetLane: TrajectoryTimelineLane =
+    localY < trackHeight / 3 ? 0 : localY < (trackHeight * 2) / 3 ? 1 : 2;
+  const gap = mode === 'sequence' ? 1 : 0;
+
+  let laneBest: TrajectoryTimelineSpan | null = null;
+  let laneDist = Infinity;
+  let anyBest: TrajectoryTimelineSpan | null = null;
+  let anyDist = Infinity;
+
+  for (let i = spans.length - 1; i >= 0; i--) {
+    const item = spans[i];
+    const bx = Math.min(Math.max(0, width - 3), toX(item.start));
+    const bw = Math.max(3, toX(item.end) - bx - gap);
+    const dist = localX < bx ? bx - localX : localX > bx + bw ? localX - (bx + bw) : 0;
+    if (item.lane === targetLane && dist === 0) return item;
+    if (item.lane === targetLane && dist <= 4 && dist < laneDist) {
+      laneBest = item;
+      laneDist = dist;
+    }
+    if (dist <= 8 && dist < anyDist) {
+      anyBest = item;
+      anyDist = dist;
+    }
+  }
+  return laneBest ?? anyBest;
 }
 
 export function trajectoryTimelineKeysInRange(
