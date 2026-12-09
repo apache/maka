@@ -46,7 +46,9 @@ use maka_agent_facts::{
     tools::{EffectCustody, ToolCallContext, ToolError, ToolFuture},
 };
 use maka_agent_state::fold::RunView;
-use maka_agent_state::{Change, ContentBlob, Head, cells::CellsStore, fold::tool_key};
+use maka_agent_state::{
+    Change, ContentBlob, Head, artifacts::ArtifactStore, cells::CellsStore, fold::tool_key,
+};
 use maka_capabilities::call::Identity;
 use maka_host_runtime::application::NativeRequest;
 use maka_plugin_core::operation::{OperationCleanup, OperationReply, Receipt};
@@ -154,13 +156,20 @@ impl RunCells {
             .durable
             .with_data_writer(data.clone())
             .map_err(persistence)?;
+        let runtime = tokio::runtime::Handle::current();
+        let artifacts = ArtifactStore::new(data.clone());
         let cells = CellsStore::new(data);
-        let reader = cells.reader(
-            access.execution().session_id.clone(),
-            tokio::runtime::Handle::current(),
+        let reader = cells.reader(access.execution().session_id.clone(), runtime.clone());
+        let authorizer = Arc::new(RunImageAuthorizer {
+            artifacts,
+            run: access.execution().run_id,
+            runtime,
+        });
+        let coordinator = CodeCells::with_image_authorizer(
+            executor.clone(),
+            maka_code_runtime::CellStore::new(reader),
+            authorizer,
         );
-        let coordinator =
-            CodeCells::new(executor.clone(), maka_code_runtime::CellStore::new(reader));
         Ok(Arc::new(Self {
             owner,
             access,
@@ -624,21 +633,11 @@ impl RunCells {
                         message,
                     };
                 }
-                Err(error)
-                    if original.local.is_none()
-                        && original.changes.len() == 1
-                        && matches!(
-                            original.changes[0].fact,
-                            Fact::Cell {
-                                event: CellEvent::Completed { .. }
-                            }
-                        )
-                        && deterministic_invalid(&error).is_some() =>
+                Err(ref error)
+                    if let Some(message) = rejected_completed_message(original, error) =>
                 {
                     let outcome = PublicationOutcome::Rejected {
-                        message: deterministic_invalid(&error)
-                            .expect("checked above")
-                            .to_owned(),
+                        message: message.to_owned(),
                     };
                     *settling = PublicationState::Settled(outcome.clone());
                     self.release_publication(original)?;
@@ -2456,7 +2455,7 @@ pub(super) fn operation_output(
     operation_output_with_images(reply, projection).map(|returned| returned.output)
 }
 
-fn operation_output_with_images(
+pub(super) fn operation_output_with_images(
     reply: OperationReply,
     projection: Option<OperationImageProjection>,
 ) -> Result<ChildToolOutput, ToolError> {
@@ -2607,12 +2606,60 @@ fn needs_observation(child: &CellChild) -> bool {
         && (!child.known() || !child.cleanup_terminal())
 }
 
-// Unwrap Shared only; RollbackFailed keeps DB state uncertain.
-fn deterministic_invalid(error: &maka_event_log::StoreError) -> Option<&str> {
-    match error {
-        maka_event_log::StoreError::Shared(inner) => deterministic_invalid(inner),
-        maka_event_log::StoreError::InvalidTransition(reason) => Some(reason.as_str()),
-        _ => None,
+// Only top-level InvalidTransition comes from this statement's own isolated rejection;
+// StoreError::Shared means a peer statement aborted the DataWriter batch.
+fn rejected_completed_message<'a>(
+    original: &OriginalPublication,
+    error: &'a maka_event_log::StoreError,
+) -> Option<&'a str> {
+    if original.local.is_none()
+        && original.changes.len() == 1
+        && matches!(
+            original.changes[0].fact,
+            Fact::Cell {
+                event: CellEvent::Completed { .. }
+            }
+        )
+        && let maka_event_log::StoreError::InvalidTransition(reason) = error
+    {
+        Some(reason.as_str())
+    } else {
+        None
+    }
+}
+
+struct RunImageAuthorizer {
+    artifacts: ArtifactStore,
+    run: maka_agent_facts::durable::RunId,
+    runtime: tokio::runtime::Handle,
+}
+
+impl maka_code_runtime::ImageAuthorizer for RunImageAuthorizer {
+    fn verify(
+        &self,
+        image: &maka_agent_facts::tool_output::ImageOutput,
+    ) -> Result<(), maka_code_runtime::ImageAuthorizationError> {
+        let artifacts = self.artifacts.clone();
+        let run = self.run;
+        let image = image.clone();
+        let (reply, observed) = std::sync::mpsc::sync_channel(1);
+        self.runtime.spawn(async move {
+            let _ = reply.send(artifacts.verify_cell_image(run, image).await);
+        });
+        let result = observed.recv().map_err(|_| {
+            maka_code_runtime::ImageAuthorizationError::Unavailable(
+                "canonical artifact verifier closed".into(),
+            )
+        })?;
+        match result {
+            Ok(()) => Ok(()),
+            Err(maka_event_log::StoreError::InvalidTransition(reason)) => {
+                Err(maka_code_runtime::ImageAuthorizationError::Rejected(reason))
+            }
+            Err(error) => Err(maka_code_runtime::ImageAuthorizationError::Unavailable(
+                error.to_string(),
+            )),
+        }
     }
 }
 
@@ -2679,26 +2726,534 @@ impl CellPorts for RunCells {
 
 #[cfg(test)]
 mod tests {
-    use super::deterministic_invalid;
-    use maka_event_log::StoreError;
-    use std::sync::Arc;
+    use super::*;
+    use maka_agent_facts::{
+        artifact::{Artifact, ArtifactKind, ArtifactSource},
+        attachment::StorageRef,
+        cells::{CellObservation, CellPriorOutput, SessionPublication},
+        durable::{RunOwner, RunSpec, Terminal},
+        tool_output::ImageOutput,
+    };
+    use maka_agent_state::{
+        Admission, DriverDomain, Store as AgentStateStore,
+        artifacts::{SessionScope, Upload},
+    };
+    use maka_code_runtime::{CellOutput, ImageAuthorizationError, ImageAuthorizer};
+    use maka_event_log::{
+        ROOT_MIGRATIONS, StoreError,
+        root::{RootNamespaces, RootOwner},
+        root_store::RootStore,
+    };
+    use serde_json::json;
 
-    #[test]
-    fn deterministic_invalid_excludes_uncertain_rollback_and_commit_errors() {
-        let direct = StoreError::InvalidTransition("bad image".into());
-        assert_eq!(deterministic_invalid(&direct), Some("bad image"));
+    fn test_run_spec(
+        session: &str,
+        owner: &RunOwner,
+        turn: &str,
+        placeholder: &ContentRef,
+        input: &ContentRef,
+    ) -> RunSpec {
+        serde_json::from_value(json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "sessionId": session,
+            "owner": owner,
+            "turnId": turn,
+            "origin": { "kind": "local" },
+            "trigger": { "kind": "message", "message_id": turn },
+            "workspace": "/",
+            "permissionBasis": {
+                "boundaryRevision": 0,
+                "binding": { "id": Uuid::new_v4(), "permissionEpoch": 0 }
+            },
+            "permissionCeiling": {
+                "sandbox": { "kind": "disabled" },
+                "approval": { "kind": "never" }
+            },
+            "backend": {
+                "kind": "executor",
+                "selection": {
+                    "executor": "external",
+                    "settings": {}
+                },
+                "descriptor": placeholder
+            },
+            "collaboration": "agent",
+            "language": "en",
+            "toolDiscovery": false,
+            "memoryAdmission": "disabled",
+            "automaticMemoryEpoch": null,
+            "systemPrompt": placeholder,
+            "toolSelection": placeholder,
+            "input": input,
+            "budget": { "retries": 0 }
+        }))
+        .expect("build test RunSpec")
+    }
 
-        let shared =
-            StoreError::Shared(Arc::new(StoreError::InvalidTransition("bad image".into())));
-        assert_eq!(deterministic_invalid(&shared), Some("bad image"));
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_store_image_authorizer_and_completed_rejection_preserve_followup_admission() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("ownership"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .expect("create isolated root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root_store = RootStore::open(root, &migrations)
+            .await
+            .expect("open root store");
+        let data = root_store.data_writer().expect("data writer");
+        let state = AgentStateStore::new(
+            data.clone(),
+            DriverDomain::new(data.clone()).expect("driver domain"),
+        )
+        .expect("agent state");
+        let artifacts = ArtifactStore::new(data);
 
+        let owner: RunOwner = serde_json::from_value(json!({
+            "deployment": Uuid::new_v4(),
+            "namespace": [Uuid::new_v4()]
+        }))
+        .expect("build RunOwner");
+        let session = "session-native-boundary";
+        let placeholder = ContentBlob::json(&json!({})).expect("placeholder blob");
+        let placeholder_ref = placeholder.reference().clone();
+        let input_blob = ContentBlob::json(&maka_agent_facts::input::RunInput::Message {
+            content: "hello".into(),
+            request_fingerprint: None,
+            source_messages: vec![],
+        })
+        .expect("input blob");
+        let input_ref = input_blob.reference().clone();
+
+        // Register a same-session user upload (e.g. later surfaced by Recall).
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png".to_vec();
+        let logical_id = "upload-png-1";
+        let upload_id = maka_agent_facts::artifact::upload_artifact_id(session, logical_id);
+        let upload_artifact = Artifact {
+            id: upload_id.clone(),
+            session_id: session.into(),
+            turn_id: format!("upload_{logical_id}"),
+            created_at: 1_796_804_700_000,
+            name: "photo.png".into(),
+            kind: ArtifactKind::Image,
+            size_bytes: png_bytes.len() as u64,
+            mime_type: Some("image/png".into()),
+            source: ArtifactSource::UserUpload,
+            summary: Some(maka_agent_facts::artifact::content_digest(&png_bytes)),
+        };
+        let upload = Upload::new(
+            SessionScope {
+                owner: owner.clone(),
+                session: session.into(),
+            },
+            "upload-op-1".into(),
+            logical_id.into(),
+            upload_artifact,
+            png_bytes,
+        );
+        artifacts.upload(upload).await.expect("commit upload");
+
+        // Admit Run 1 and terminate it.
+        let run1_spec = test_run_spec(session, &owner, "turn-1", &placeholder_ref, &input_ref);
+        let run1_admission = Admission::new(
+            run1_spec,
+            UnixMillis(1),
+            vec![placeholder.clone(), input_blob.clone()],
+        );
+        let run1 = run1_admission.run();
+        let run1_commit = state.admit(run1_admission).await.expect("admit run 1");
+        let run1_claim = state.claim(run1).await.expect("claim run 1");
+        state
+            .append(
+                &run1_claim,
+                run1_commit.head,
+                vec![Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis(2),
+                )],
+                vec![],
+            )
+            .await
+            .expect("terminate run 1");
+
+        // Admit Run 2 and verify RunImageAuthorizer matches canonical store scope.
+        let run2_spec = test_run_spec(session, &owner, "turn-2", &placeholder_ref, &input_ref);
+        let run2_admission = Admission::new(
+            run2_spec,
+            UnixMillis(3),
+            vec![placeholder.clone(), input_blob.clone()],
+        );
+        let run2 = run2_admission.run();
+        let run2_commit = state.admit(run2_admission).await.expect("admit run 2");
+        let run2_claim = state.claim(run2).await.expect("claim run 2");
+
+        let authorizer = RunImageAuthorizer {
+            artifacts: artifacts.clone(),
+            run: run2,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let uploaded_img = ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: StorageRef::SessionFile {
+                session_id: session.into(),
+                relative_path: upload_id.clone(),
+            },
+        };
+        let tampered_mime = ImageOutput {
+            detail: None,
+            mime_type: "image/jpeg".into(),
+            reference: uploaded_img.reference.clone(),
+        };
+        let forged_img = ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: StorageRef::SessionFile {
+                session_id: session.into(),
+                relative_path: "tool-projection-from-earlier-run".into(),
+            },
+        };
+        let foreign_img = ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: StorageRef::SessionFile {
+                session_id: "other-session".into(),
+                relative_path: upload_id,
+            },
+        };
+
+        let verify_result = tokio::task::spawn_blocking(move || {
+            let ok = authorizer.verify(&uploaded_img);
+            let bad_mime = authorizer.verify(&tampered_mime);
+            let bad_forged = authorizer.verify(&forged_img);
+            let bad_foreign = authorizer.verify(&foreign_img);
+            (ok, bad_mime, bad_forged, bad_foreign)
+        })
+        .await
+        .expect("blocking verify");
+
+        assert_eq!(verify_result.0, Ok(()));
+        assert!(matches!(
+            verify_result.1,
+            Err(ImageAuthorizationError::Rejected(msg)) if msg.contains("MIME")
+        ));
+        assert!(matches!(
+            verify_result.2,
+            Err(ImageAuthorizationError::Rejected(msg)) if msg.contains("artifact evidence")
+        ));
+        assert!(matches!(
+            verify_result.3,
+            Err(ImageAuthorizationError::Rejected(msg)) if msg.contains("session copy")
+        ));
+
+        // Start a real cell on Run 2, attempt to publish a Completed event with a forged image
+        // through real SQLite observe_artifacts, and verify it yields an isolated InvalidTransition.
+        let task_id = maka_agent_facts::durable::ExternalTaskId::new();
+        let effect_key = maka_agent_facts::external_effects::ExternalEffectKey {
+            task: task_id,
+            operation: Uuid::new_v4(),
+        };
+        let source_blob = ContentBlob::new(b"text('hi')".to_vec());
+        let vm_blob = ContentBlob::json(&json!({ "pid": 1 })).expect("vm descriptor");
+        let activation = Uuid::new_v4();
+        let task_desc_blob = ContentBlob::json(&json!({
+            "protocol": "maka.native-executor-task",
+            "source": {
+                "executor_id": "external",
+                "package_id": "maka.agent.agent",
+                "entry_id": "external",
+                "activation": activation
+            },
+            "payload": {}
+        }))
+        .expect("task desc");
+        let def_blob = ContentBlob::json(&json!({
+            "name": "exec",
+            "description": "run script",
+            "inputSchema": { "type": "object" }
+        }))
+        .expect("tool def blob");
+        let effect_desc_blob = ContentBlob::json(&json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "protocol": "maka.external-host-effect",
+            "execution": {
+                "sessionId": session,
+                "turnId": "turn-2",
+                "runId": run2
+            },
+            "key": effect_key,
+            "origin": {
+                "kind": "external",
+                "task": task_id,
+                "operation": effect_key.operation,
+                "package_id": "maka.agent.agent",
+                "entry_id": "external",
+                "activation": activation
+            },
+            "operationId": format!("external:{}:{}", task_id, effect_key.operation),
+            "name": "exec",
+            "input": { "code": "text('hi')" },
+            "definitionRef": def_blob.reference(),
+            "catalogDigest": placeholder_ref.digest,
+            "resources": []
+        }))
+        .expect("effect desc");
+        let cell_owner = CellOwner::External {
+            run: run2,
+            key: effect_key,
+        };
+        let cell_id = cell_owner.cell_id().expect("external cell id");
+        let task_head = state
+            .append(
+                &run2_claim,
+                run2_commit.head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task: task_id,
+                            descriptor: task_desc_blob.reference().clone(),
+                            live_workspace: false,
+                        },
+                        UnixMillis(4),
+                    ),
+                    Change::new(Fact::ExternalTaskAdmitted { task: task_id }, UnixMillis(5)),
+                ],
+                vec![task_desc_blob],
+            )
+            .await
+            .expect("admit external task")
+            .head;
+        let started_head = state
+            .append(
+                &run2_claim,
+                task_head,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event:
+                                maka_agent_facts::external_effects::ExternalEffectEvent::Prepared {
+                                    key: effect_key,
+                                    descriptor: effect_desc_blob.reference().clone(),
+                                },
+                        },
+                        UnixMillis(6),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event:
+                                maka_agent_facts::external_effects::ExternalEffectEvent::Admitted {
+                                    key: effect_key,
+                                    approval: None,
+                                },
+                        },
+                        UnixMillis(7),
+                    ),
+                    Change {
+                        id: cell_id.started_fact_id(),
+                        at: UnixMillis(8),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell: cell_id,
+                                owner: cell_owner,
+                                source: source_blob.reference().clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::VmBound {
+                                cell: cell_id,
+                                binding: CellVmBinding {
+                                    runtime: "maka.javascript.v8-host".into(),
+                                    version: 1,
+                                    descriptor: vm_blob.reference().clone(),
+                                },
+                            },
+                        },
+                        UnixMillis(9),
+                    ),
+                ],
+                vec![def_blob, effect_desc_blob, source_blob, vm_blob],
+            )
+            .await
+            .expect("start cell on run 2")
+            .head;
+
+        let bad_completed_obs = CellObservation::Completed {
+            cell_id,
+            content: vec![CellOutput::Image {
+                image: ImageOutput {
+                    detail: None,
+                    mime_type: "image/png".into(),
+                    reference: StorageRef::SessionFile {
+                        session_id: session.into(),
+                        relative_path: "tool-projection-missing".into(),
+                    },
+                },
+            }],
+            result: json!({ "ok": true }),
+        };
+        let bad_completed_blob = ContentBlob::json(&bad_completed_obs).expect("completed blob");
+        let completed_change = Change::new(
+            Fact::Cell {
+                event: CellEvent::Completed {
+                    cell: cell_id,
+                    result: bad_completed_blob.reference().clone(),
+                    publication: SessionPublication {
+                        values: BTreeMap::new(),
+                        loaded_tools: None,
+                    },
+                },
+            },
+            UnixMillis(6),
+        );
+        let original = OriginalPublication {
+            changes: vec![completed_change.clone()],
+            contents: vec![bad_completed_blob.clone()],
+            artifacts: vec![],
+            admission: false,
+            local: None,
+            settling: tokio::sync::Mutex::new(PublicationState::Pending { attempted: true }),
+        };
+
+        let store_err = state
+            .observe_artifacts(
+                run2,
+                vec![completed_change],
+                vec![bad_completed_blob],
+                vec![],
+            )
+            .await
+            .expect_err("SQLite artifacts::cell::completed must reject missing artifact");
+        assert!(
+            rejected_completed_message(&original, &store_err)
+                .is_some_and(|msg| msg.contains("lacks original Run/session artifact evidence")),
+            "real top-level InvalidTransition must classify as deterministic rejection: {store_err}"
+        );
+
+        // Peer batch abort wrapped in StoreError::Shared must NOT be misclassified as Rejected.
+        let shared_peer_abort = StoreError::Shared(Arc::new(store_err));
+        assert_eq!(
+            rejected_completed_message(&original, &shared_peer_abort),
+            None,
+            "StoreError::Shared from a peer statement abort must never discard a completed cell"
+        );
         let rollback_failed = StoreError::RollbackFailed {
             cause: Arc::new(StoreError::InvalidTransition("bad image".into())),
             cleanup: rusqlite::Error::InvalidQuery,
         };
-        assert_eq!(deterministic_invalid(&rollback_failed), None);
+        assert_eq!(
+            rejected_completed_message(&original, &rollback_failed),
+            None
+        );
 
-        let commit_unknown = StoreError::CommitUnknown(rusqlite::Error::InvalidQuery);
-        assert_eq!(deterministic_invalid(&commit_unknown), None);
+        // Settle the rejected cell as Interrupted and terminate Run 2 -> blocks_followup stays false
+        // and Run 3 admission succeeds cleanly.
+        let interruption_blob = ContentBlob::json(&CellInterruption {
+            cell: cell_id,
+            diagnostic: "Cell image lacks original Run/session artifact evidence".into(),
+            children: BTreeMap::new(),
+            prior_output: Some(CellPriorOutput { content: vec![] }),
+        })
+        .expect("interruption blob");
+        let returned_blob = ContentBlob::json(
+            &maka_agent_facts::external_effects::StoredExternalReturn::from_output(
+                &ToolOutput::Text("interrupted".into()),
+                true,
+                &maka_agent_facts::tool_output::DurableToolProjection::Text {
+                    text: "interrupted".into(),
+                },
+                vec![],
+                None,
+            ),
+        )
+        .expect("external return blob");
+        state
+            .append(
+                &run2_claim,
+                started_head,
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::Interrupted {
+                                cell: cell_id,
+                                report: interruption_blob.reference().clone(),
+                            },
+                        },
+                        UnixMillis(10),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event:
+                                maka_agent_facts::external_effects::ExternalEffectEvent::CleanupObserved {
+                                    key: effect_key,
+                                    cleanup: OperationCleanup::Confirmed,
+                                },
+                        },
+                        UnixMillis(10),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event:
+                                maka_agent_facts::external_effects::ExternalEffectEvent::Returned {
+                                    key: effect_key,
+                                    output: returned_blob.reference().clone(),
+                                    finish_turn: false,
+                                },
+                        },
+                        UnixMillis(11),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskClosed {
+                            task: task_id,
+                            outcome: Terminal::Failed,
+                            diagnostic: Some("cell interrupted".into()),
+                            final_message: None,
+                        },
+                        UnixMillis(12),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskCleanupObserved {
+                            task: task_id,
+                            cleanup: OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(13),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Failed,
+                            diagnostic: Some("cell interrupted".into()),
+                        },
+                        UnixMillis(14),
+                    ),
+                ],
+                vec![interruption_blob, returned_blob],
+            )
+            .await
+            .expect("settle cell as interrupted and complete run 2");
+
+        let run2_view = state.frontier(run2).await.expect("read run 2 frontier");
+        assert!(
+            !run2_view.blocks_followup(),
+            "settled Interrupted cell must never lock subsequent turns"
+        );
+
+        let run3_spec = test_run_spec(session, &owner, "turn-3", &placeholder_ref, &input_ref);
+        let run3_admission =
+            Admission::new(run3_spec, UnixMillis(9), vec![placeholder, input_blob]);
+        state
+            .admit(run3_admission)
+            .await
+            .expect("follow-up Run 3 admission must succeed");
     }
 }

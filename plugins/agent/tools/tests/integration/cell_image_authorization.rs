@@ -25,13 +25,16 @@ use maka_agent_facts::{
     tool_output::{ImageDetail, ImageOutput, ToolOutput},
     tools::{ToolError, ToolFuture, ToolHandler},
 };
-use maka_code_runtime::{CellLimits, CellOutput, CellStore};
+use maka_code_runtime::{
+    CellLimits, CellOutput, CellStore, ImageAuthorizationError, ImageAuthorizer,
+};
 use maka_tools::{
     CellAdmission, CellChange, CellContent, CellFuture, CellPersistence, ChildToolOutput,
     CodeCells, CodeExecutor, ObservedCell, ToolCatalog, ToolDefinition, ToolNesting,
     ToolRegistration, ToolSemantics,
 };
 use serde_json::{Value, json};
+use std::sync::atomic::AtomicUsize;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -415,5 +418,178 @@ async fn deterministic_completed_rejection_settles_cell_as_interrupted_without_l
             .display()
             .iter()
             .any(|item| matches!(item, CellOutput::Text { text } if text == "still-alive"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorizer_fallback_allows_session_attachment_and_caches_verified_ref() {
+    struct SessionUploadAuthorizer {
+        allowed: ImageOutput,
+        calls: AtomicUsize,
+    }
+    impl ImageAuthorizer for SessionUploadAuthorizer {
+        fn verify(&self, image: &ImageOutput) -> Result<(), ImageAuthorizationError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if image.reference == self.allowed.reference
+                && image.mime_type == self.allowed.mime_type
+            {
+                Ok(())
+            } else {
+                Err(ImageAuthorizationError::Rejected(
+                    "Cell image lacks original Run/session artifact evidence".into(),
+                ))
+            }
+        }
+    }
+
+    let uploaded = ImageOutput {
+        detail: None,
+        mime_type: "image/png".into(),
+        reference: StorageRef::SessionFile {
+            session_id: "session-recall".into(),
+            relative_path: "upload-abc".into(),
+        },
+    };
+    let authorizer = Arc::new(SessionUploadAuthorizer {
+        allowed: uploaded.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let port = MemoryCellPort::new("session-recall");
+    let executor = CodeExecutor::new(CellLimits::default())
+        .expect("create executor")
+        .with_language(CodeLanguage::JavaScript);
+    let cells = CodeCells::with_image_authorizer(
+        executor,
+        CellStore::temporary().expect("temp store"),
+        authorizer.clone(),
+    );
+
+    // Simulates passing a same-session Recall attachment directly to image() without Read.
+    let (_, observed) = run_cell(
+        &cells,
+        &port,
+        r#"
+        const recalled = {
+          kind: "image",
+          mimeType: "image/png",
+          ref: {
+            kind: "session_file",
+            sessionId: "session-recall",
+            relativePath: "upload-abc"
+          }
+        };
+        image(recalled, "high");
+        image(recalled, "low");
+
+        let err = null;
+        try {
+          image({
+            kind: "image",
+            mimeType: "image/png",
+            ref: {
+              kind: "session_file",
+              sessionId: "session-recall",
+              relativePath: "tool-projection-old-run"
+            }
+          });
+        } catch (e) {
+          err = String(e);
+        }
+        text(err ?? "NOT_CAUGHT");
+        "#,
+    )
+    .await;
+
+    assert!(matches!(observed.state, CellReplyState::Completed { .. }));
+    let images: Vec<&ImageOutput> = observed
+        .display()
+        .iter()
+        .filter_map(|item| match item {
+            CellOutput::Image { image } => Some(image),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0].detail, Some(ImageDetail::High));
+    assert_eq!(images[1].detail, Some(ImageDetail::Low));
+    assert!(observed.display().iter().any(|item| matches!(
+        item,
+        CellOutput::Text { text } if text.contains("lacks original Run/session artifact evidence")
+    )));
+    // First valid image() queried the verifier once (cached for second call), forged ref queried once.
+    assert_eq!(authorizer.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_completed_preserves_display_cursor_after_running_image_yield() {
+    let port = MemoryCellPort::new("session-cursor");
+    let executor = CodeExecutor::new(CellLimits::default())
+        .expect("create executor")
+        .with_language(CodeLanguage::JavaScript);
+    let cells = CodeCells::new(executor, CellStore::temporary().expect("temp store"));
+
+    port.reject_completed_once.store(true, Ordering::SeqCst);
+    let code = r#"
+        const hostImg = await tools.ReadHostImage({});
+        image(hostImg);
+        text("shown-before-yield");
+        await yield_control();
+        await new Promise((r) => setTimeout(r, 80));
+        text("after-yield");
+    "#;
+    let admission = CellAdmission::new(code.to_owned(), port.owner(), port.now());
+    let id = cells
+        .start_cell(
+            &admission,
+            catalog(),
+            port.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("start cell");
+
+    let running = cells
+        .observe_cell(
+            id,
+            Duration::from_secs(5),
+            false,
+            port.clone(),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("observe running yield");
+    assert!(
+        matches!(running.state, CellReplyState::Running),
+        "first observation should stop on yield_control()"
+    );
+    assert_eq!(running.display().len(), 2);
+    assert!(matches!(running.display()[0], CellOutput::Image { .. }));
+    assert!(matches!(
+        &running.display()[1],
+        CellOutput::Text { text } if text == "shown-before-yield"
+    ));
+
+    let final_obs = cells
+        .observe_cell(
+            id,
+            Duration::from_secs(5),
+            false,
+            port.clone(),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("observe interrupted completion");
+    assert!(matches!(
+        final_obs.state,
+        CellReplyState::Interrupted { .. }
+    ));
+    assert_eq!(
+        final_obs.display(),
+        &[CellOutput::Text {
+            text: "after-yield".into()
+        }],
+        "final wait must deliver post-yield text without skipping it or replaying earlier text"
     );
 }

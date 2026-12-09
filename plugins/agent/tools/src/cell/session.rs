@@ -29,7 +29,7 @@ use maka_agent_facts::{
     tools::{ToolError, ToolExecutor, ToolFuture},
 };
 use maka_code_runtime::{
-    AuthorizedImages, CellContext, CellOutput, CellResult, CellStore, ToolMetadata,
+    AuthorizedImages, CellContext, CellOutput, CellResult, CellStore, ImageAuthorizer, ToolMetadata,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -121,6 +121,12 @@ impl From<ToolOutput> for ChildToolOutput {
     }
 }
 
+#[derive(Default)]
+struct DisplayProgress {
+    shown: usize,
+    omitted_indices: Vec<usize>,
+}
+
 #[derive(Clone)]
 pub struct CodeCells(Arc<State>);
 struct State {
@@ -128,7 +134,7 @@ struct State {
     store: CellStore,
     authorized_images: AuthorizedImages,
     live: Mutex<BTreeMap<CellId, Arc<Live>>>,
-    displayed: Mutex<BTreeMap<CellId, usize>>,
+    displayed: Mutex<BTreeMap<CellId, DisplayProgress>>,
     starting: Mutex<BTreeSet<CellId>>,
     tasks: TaskTracker,
     physical_changes: watch::Sender<()>,
@@ -207,10 +213,26 @@ impl ObservedCell {
 
 impl CodeCells {
     pub fn new(executor: CodeExecutor, store: CellStore) -> Self {
+        Self::with_authorized_images(executor, store, AuthorizedImages::default())
+    }
+
+    pub fn with_image_authorizer(
+        executor: CodeExecutor,
+        store: CellStore,
+        authorizer: Arc<dyn ImageAuthorizer>,
+    ) -> Self {
+        Self::with_authorized_images(executor, store, AuthorizedImages::with_verifier(authorizer))
+    }
+
+    fn with_authorized_images(
+        executor: CodeExecutor,
+        store: CellStore,
+        authorized_images: AuthorizedImages,
+    ) -> Self {
         Self(Arc::new(State {
             executor,
             store,
-            authorized_images: AuthorizedImages::default(),
+            authorized_images,
             live: Mutex::default(),
             displayed: Mutex::default(),
             starting: Mutex::default(),
@@ -710,12 +732,29 @@ impl CodeCells {
         };
         let display_from = match &observation {
             CellObservation::Running { content, .. } => {
-                *self.0.displayed.lock().unwrap().entry(id).or_default() += content.len();
+                self.0
+                    .displayed
+                    .lock()
+                    .unwrap()
+                    .entry(id)
+                    .or_default()
+                    .shown += content.len();
                 0
             }
-            CellObservation::Completed { .. } | CellObservation::Interrupted { .. } => {
-                self.0.displayed.lock().unwrap().remove(&id).unwrap_or(0)
-            }
+            CellObservation::Completed { .. } | CellObservation::Interrupted { .. } => self
+                .0
+                .displayed
+                .lock()
+                .unwrap()
+                .remove(&id)
+                .map_or(0, |progress| {
+                    let removed = progress
+                        .omitted_indices
+                        .iter()
+                        .filter(|&&index| index < progress.shown)
+                        .count();
+                    progress.shown.saturating_sub(removed)
+                }),
         };
         Ok(ObservedCell {
             state: evidence,
@@ -888,10 +927,24 @@ async fn run_cell(
             match port.append(vec![change], contents).await {
                 Ok(()) => Ok(()),
                 Err(ToolError::Failed(diagnostic)) => {
-                    let safe_output = output
-                        .into_iter()
-                        .filter(|item| !matches!(item, CellOutput::Image { .. }))
-                        .collect();
+                    let mut omitted_indices = Vec::new();
+                    let mut safe_output = Vec::with_capacity(output.len());
+                    for (index, item) in output.into_iter().enumerate() {
+                        if matches!(item, CellOutput::Image { .. }) {
+                            omitted_indices.push(index);
+                        } else {
+                            safe_output.push(item);
+                        }
+                    }
+                    if !omitted_indices.is_empty() {
+                        state
+                            .displayed
+                            .lock()
+                            .unwrap()
+                            .entry(id)
+                            .or_default()
+                            .omitted_indices = omitted_indices;
+                    }
                     record_closed_interruption(
                         &port,
                         id,

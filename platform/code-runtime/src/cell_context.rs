@@ -76,17 +76,39 @@ struct AuthorizedImageKey {
     mime_type: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageAuthorizationError {
+    Rejected(String),
+    Unavailable(String),
+}
+
+/// Canonical Run/session verifier consulted on cache miss; must only run on
+/// dedicated interpreter or blocking threads.
+pub trait ImageAuthorizer: Send + Sync {
+    fn verify(&self, image: &ImageOutput) -> Result<(), ImageAuthorizationError>;
+}
+
 #[derive(Clone, Default)]
-pub struct AuthorizedImages(Arc<Mutex<BTreeSet<AuthorizedImageKey>>>);
+pub struct AuthorizedImages {
+    cache: Arc<Mutex<BTreeSet<AuthorizedImageKey>>>,
+    verifier: Option<Arc<dyn ImageAuthorizer>>,
+}
 
 impl AuthorizedImages {
+    pub fn with_verifier(verifier: Arc<dyn ImageAuthorizer>) -> Self {
+        Self {
+            cache: Arc::default(),
+            verifier: Some(verifier),
+        }
+    }
+
     pub fn authorize(&self, image: &ImageOutput) {
         if let StorageRef::SessionFile {
             session_id,
             relative_path,
         } = &image.reference
         {
-            self.0.lock().unwrap().insert(AuthorizedImageKey {
+            self.cache.lock().unwrap().insert(AuthorizedImageKey {
                 session_id: session_id.clone(),
                 relative_path: relative_path.clone(),
                 mime_type: image.mime_type.clone(),
@@ -102,11 +124,25 @@ impl AuthorizedImages {
         else {
             return false;
         };
-        self.0.lock().unwrap().contains(&AuthorizedImageKey {
+        self.cache.lock().unwrap().contains(&AuthorizedImageKey {
             session_id: session_id.clone(),
             relative_path: relative_path.clone(),
             mime_type: image.mime_type.clone(),
         })
+    }
+
+    pub fn verify(&self, image: &ImageOutput) -> Result<(), ImageAuthorizationError> {
+        if self.contains(image) {
+            return Ok(());
+        }
+        let Some(verifier) = &self.verifier else {
+            return Err(ImageAuthorizationError::Rejected(
+                "image() ref must be a Host image returned by a tool in this session".into(),
+            ));
+        };
+        verifier.verify(image)?;
+        self.authorize(image);
+        Ok(())
     }
 }
 
@@ -312,12 +348,17 @@ impl CellContext {
 
     pub fn emit(&self, output: CellOutput) -> Result<(), CellDiagnostic> {
         if let CellOutput::Image { image } = &output
-            && !self.0.authorized_images.contains(image)
+            && let Err(error) = self.0.authorized_images.verify(image)
         {
-            return Err(CellDiagnostic::new(
-                crate::CellDiagnosticKind::ExecutionError,
-                "image() ref must be a Host image returned by a tool in this session",
-            ));
+            return Err(match error {
+                ImageAuthorizationError::Rejected(message) => {
+                    CellDiagnostic::new(crate::CellDiagnosticKind::ExecutionError, message)
+                }
+                ImageAuthorizationError::Unavailable(message) => {
+                    self.fail(ToolError::Persistence(message.clone()));
+                    CellDiagnostic::new(crate::CellDiagnosticKind::ExecutionError, message)
+                }
+            });
         }
         if let CellOutput::Media { content, .. } = &output
             && !matches!(

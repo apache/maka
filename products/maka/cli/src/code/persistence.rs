@@ -57,15 +57,6 @@ fn persistence(error: impl std::fmt::Display) -> ToolError {
     ToolError::Persistence(error.to_string())
 }
 
-// Unwrap Shared only; RollbackFailed keeps DB state uncertain.
-fn deterministic_invalid(error: &maka_event_log::StoreError) -> Option<&str> {
-    match error {
-        maka_event_log::StoreError::Shared(inner) => deterministic_invalid(inner),
-        maka_event_log::StoreError::InvalidTransition(reason) => Some(reason.as_str()),
-        _ => None,
-    }
-}
-
 impl CellPersistence for Standalone {
     fn owner(&self) -> CellOwner {
         CellOwner::Standalone {
@@ -99,20 +90,12 @@ impl CellPersistence for Standalone {
             })
             .await
             .map_err(persistence)??;
-            let completed_only =
-                events.len() == 1 && matches!(events[0].event, CellEvent::Completed { .. });
             let batch = StandaloneBatch::with_publications(self.session.clone(), events, contents)
                 .map_err(persistence)?;
             self.cells
                 .append_standalone(&self.root, self.custody.clone(), batch)
                 .await
-                .map_err(|error| {
-                    if completed_only && let Some(reason) = deterministic_invalid(&error) {
-                        ToolError::Failed(reason.to_owned())
-                    } else {
-                        persistence(error)
-                    }
-                })
+                .map_err(persistence)
         })
     }
     fn read(&self, cell: CellId) -> CellFuture<'_, Option<CellView>> {

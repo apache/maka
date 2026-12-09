@@ -351,7 +351,7 @@ async fn drive(
                         Err(error) => Reply::Error { error },
                     }
                 } else if let Some(name) = name.strip_prefix("helper:") {
-                    let outcome = if matches!(name, "load" | "store") {
+                    let outcome = if matches!(name, "load" | "store" | "image" | "generated_image") {
                         let helper = name.to_owned();
                         let context = context.clone();
                         tokio::task::spawn_blocking(move || {
