@@ -384,6 +384,7 @@ export function buildWebUiCatalog() {
           skills: { kind: 'settings', title: text('Skills') },
           mcp: { kind: 'settings', title: text('MCP servers') },
           'web-search': { kind: 'settings', title: text('Web search') },
+          channels: { kind: 'settings', title: text('Channels') },
           network: { kind: 'settings', title: text('Network') },
           storage: { kind: 'settings', title: text('Storage') },
           'system-permissions': { kind: 'settings', title: text('System permissions') },

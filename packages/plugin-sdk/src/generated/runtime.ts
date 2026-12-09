@@ -527,7 +527,9 @@ export type UiContribution =
   | {
       kind: 'settings';
       title: UiText;
+      section?: SettingsSection | null;
     };
+export type SettingsSection = 'channels';
 export type DesktopCapability = 'keyMapping' | 'menuBarItems';
 /**
  * A fixed committed source for continuation; no runtime or permission claim.

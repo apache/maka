@@ -1,0 +1,233 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildChannelSearchItems,
+  channelSettingsPages,
+  decodeChannelSearchTarget,
+  encodeChannelSearchTarget,
+  isChannelSettingsContribution,
+  nextChannelKey,
+  resolveSelectedChannel,
+} from '../app/channelSettingsCore.ts';
+import { filterSettings } from '../app/settingsSearch.ts';
+
+function makeSettingsContribution({
+  key,
+  id = 'settings',
+  packageId,
+  title,
+  translations = {},
+  section,
+  displayName,
+  localizations = {},
+}) {
+  return {
+    key,
+    id,
+    instance: {
+      instance: [key],
+      path: [key],
+      package: { id: packageId, revision: 'sha256-test' },
+      presentation: {
+        displayName: displayName ?? title,
+        description: '',
+        localizations,
+      },
+      configuration: {},
+      module: 'ui/index.js',
+      definitionBasis: 'def',
+      bindingBasis: 'bind',
+      imports: {},
+      contributions: {},
+    },
+    declaration: {
+      kind: 'settings',
+      title: { fallback: title, translations },
+      ...(section !== undefined ? { section } : {}),
+    },
+  };
+}
+
+test('channelSettingsPages filters strictly to kind=settings with section=channels', () => {
+  const general = makeSettingsContribution({
+    key: 'settings:general',
+    id: 'general',
+    packageId: 'maka.agent.settings',
+    title: 'General',
+  });
+  const nullSection = makeSettingsContribution({
+    key: 'settings:network',
+    id: 'network',
+    packageId: 'maka.agent.settings',
+    title: 'Network',
+    section: null,
+  });
+  const alpha = makeSettingsContribution({
+    key: 'channel-alpha:settings',
+    packageId: 'example.channel.alpha',
+    title: 'Alpha Chat',
+    section: 'channels',
+  });
+  const beta = makeSettingsContribution({
+    key: 'channel-beta:settings',
+    packageId: 'example.channel.beta',
+    title: 'Beta Chat',
+    section: 'channels',
+  });
+  const nonSettings = {
+    ...alpha,
+    key: 'channel-alpha:view',
+    declaration: { kind: 'view', contract: 'example.view' },
+  };
+
+  assert.equal(isChannelSettingsContribution(general), false);
+  assert.equal(isChannelSettingsContribution(nullSection), false);
+  assert.equal(isChannelSettingsContribution(nonSettings), false);
+  assert.equal(isChannelSettingsContribution(alpha), true);
+
+  const discovered = channelSettingsPages([general, alpha, nullSection, nonSettings, beta]);
+  assert.deepEqual(
+    discovered.map((item) => item.key),
+    ['channel-alpha:settings', 'channel-beta:settings'],
+  );
+});
+
+test('resolveSelectedChannel auto-selects first channel and recovers when active channel disappears', () => {
+  const alpha = makeSettingsContribution({
+    key: 'channel-alpha:settings',
+    packageId: 'example.channel.alpha',
+    title: 'Alpha Chat',
+    section: 'channels',
+  });
+  const beta = makeSettingsContribution({
+    key: 'channel-beta:settings',
+    packageId: 'example.channel.beta',
+    title: 'Beta Chat',
+    section: 'channels',
+  });
+
+  assert.equal(resolveSelectedChannel([], null), null);
+  assert.equal(resolveSelectedChannel([], alpha.key), null);
+  assert.equal(resolveSelectedChannel([alpha], null)?.key, alpha.key);
+  assert.equal(resolveSelectedChannel([alpha, beta], null)?.key, alpha.key);
+  assert.equal(resolveSelectedChannel([alpha, beta], beta.key)?.key, beta.key);
+  // Active channel removed -> automatically falls back to first remaining channel.
+  assert.equal(resolveSelectedChannel([alpha], beta.key)?.key, alpha.key);
+});
+
+test('nextChannelKey wraps across channels for arrow and Home/End keys', () => {
+  const channels = ['a', 'b', 'c'].map((name) =>
+    makeSettingsContribution({
+      key: `channel-${name}:settings`,
+      packageId: `example.channel.${name}`,
+      title: name.toUpperCase(),
+      section: 'channels',
+    }),
+  );
+
+  assert.equal(nextChannelKey([], null, 'ArrowRight'), null);
+  assert.equal(nextChannelKey([channels[0]], channels[0].key, 'ArrowRight'), null);
+
+  assert.equal(nextChannelKey(channels, channels[0].key, 'ArrowRight'), channels[1].key);
+  assert.equal(nextChannelKey(channels, channels[2].key, 'ArrowRight'), channels[0].key);
+  assert.equal(nextChannelKey(channels, channels[0].key, 'ArrowDown'), channels[1].key);
+  assert.equal(nextChannelKey(channels, channels[0].key, 'ArrowLeft'), channels[2].key);
+  assert.equal(nextChannelKey(channels, channels[1].key, 'ArrowUp'), channels[0].key);
+  assert.equal(nextChannelKey(channels, channels[1].key, 'Home'), channels[0].key);
+  assert.equal(nextChannelKey(channels, channels[0].key, 'Home'), null);
+  assert.equal(nextChannelKey(channels, channels[0].key, 'End'), channels[2].key);
+  assert.equal(nextChannelKey(channels, channels[2].key, 'End'), null);
+  assert.equal(nextChannelKey(channels, channels[0].key, 'Enter'), null);
+});
+
+test('channel search targets round-trip safely and reject malformed inputs', () => {
+  const rootEncoded = encodeChannelSearchTarget('channel-alpha:settings', null);
+  assert.deepEqual(decodeChannelSearchTarget(rootEncoded), {
+    channelKey: 'channel-alpha:settings',
+    anchorId: null,
+  });
+
+  const anchorEncoded = encodeChannelSearchTarget('channel-alpha:settings', 'qr-login');
+  assert.deepEqual(decodeChannelSearchTarget(anchorEncoded), {
+    channelKey: 'channel-alpha:settings',
+    anchorId: 'qr-login',
+  });
+
+  assert.equal(decodeChannelSearchTarget('not-json'), null);
+  assert.equal(decodeChannelSearchTarget('[]'), null);
+  assert.equal(decodeChannelSearchTarget('["", null]'), null);
+  assert.equal(decodeChannelSearchTarget('["k", 123]'), null);
+});
+
+test('buildChannelSearchItems preserves sub-channel and anchor searchability through filterSettings', () => {
+  const alpha = makeSettingsContribution({
+    key: 'channel-alpha:settings',
+    packageId: 'example.channel.alpha',
+    title: 'Alpha Messenger',
+    translations: { 'zh-CN': '阿尔法消息' },
+    section: 'channels',
+  });
+  const beta = makeSettingsContribution({
+    key: 'channel-beta:settings',
+    packageId: 'example.channel.beta',
+    title: 'Beta Relay',
+    translations: { 'zh-CN': '贝塔通道' },
+    section: 'channels',
+  });
+
+  const childMap = new Map([
+    [
+      alpha.key,
+      [
+        { id: 'alpha-qr', title: 'QR sign-in', keywords: ['qr', '扫码'] },
+        { id: 'alpha-pairings', title: 'Sender pairings', keywords: ['approve', '审批'] },
+      ],
+    ],
+    [beta.key, [{ id: 'beta-webhook', title: 'Webhook token', keywords: ['webhook'] }]],
+  ]);
+
+  const items = buildChannelSearchItems(
+    [alpha, beta],
+    (item) => item.declaration.title.fallback,
+    (item) => childMap.get(item.key) ?? [],
+  );
+
+  const destinations = items.map((item) => ({
+    ...item,
+    page: 'settings:channels',
+    group: item.group ?? 'Channels',
+  }));
+
+  const byChineseName = filterSettings(destinations, '阿尔法消息');
+  assert.ok(byChineseName.length >= 1);
+  assert.deepEqual(decodeChannelSearchTarget(byChineseName[0].id), {
+    channelKey: alpha.key,
+    anchorId: null,
+  });
+
+  const byAnchor = filterSettings(destinations, 'Webhook token');
+  assert.equal(byAnchor.length, 1);
+  assert.deepEqual(decodeChannelSearchTarget(byAnchor[0].id), {
+    channelKey: beta.key,
+    anchorId: 'beta-webhook',
+  });
+});

@@ -54,6 +54,10 @@ import { createRemoteAccessSettings } from '../../../products/maka/workbench/app
 import { NetworkSettings } from '../../../products/maka/workbench/app/NetworkSettings';
 import { StorageSettings } from '../../../products/maka/workbench/app/StorageSettings';
 import { createStorageSettings } from '../../../products/maka/workbench/app/storageSettingsState';
+import {
+  ChannelsSettings,
+  channelsSettingsSearch,
+} from '../../../products/maka/workbench/app/ChannelsSettings';
 import { WebSearchSettings } from '../../../products/maka/workbench/app/WebSearchSettings';
 import { createWebSearchSettings } from '../../../products/maka/workbench/app/webSearchSettingsState';
 import { PluginSettings } from '../../../products/maka/workbench/app/PluginSettings';
@@ -110,6 +114,7 @@ import {
 type Snapshot = {
   roles?: RoleSettingsSnapshot;
   route: SettingsRoute | null;
+  channels?: { selectedKey: string | null };
   connections: ModelSettingsSnapshot;
   general: GeneralSettingsSnapshot;
   network: NetworkSettingsSnapshot;
@@ -144,6 +149,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           ? pluginsRoute
           : restored.route
       : defaultRoute,
+  );
+  const selectedChannelKey = signal<string | null>(
+    typeof restored?.channels?.selectedKey === 'string' ? restored.channels.selectedKey : null,
   );
   const restoredConnections: ModelSettingsSnapshot | undefined =
     isOwnExternalAgents(restored?.route) && restored?.connections
@@ -861,6 +869,23 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             () => <WebSearchSettings owner={webSearch} />,
           ),
       },
+      channels: {
+        kind: 'settings',
+        search: () => channelsSettingsSearch(runtime),
+        render: (props) => (
+          <ChannelsSettings
+            runtime={runtime}
+            input={props.input as SettingsPageInput<JSX.Element> | undefined}
+            selectedKey={selectedChannelKey}
+            busy={operations.navigationBusy}
+            openPlugins={() => {
+              if (operations.navigationBusy()) return;
+              plugins.returnToRoot();
+              route.set(pluginsRoute);
+            }}
+          />
+        ),
+      },
       network: {
         kind: 'settings',
         search: () => settingsItems('network'),
@@ -1008,6 +1033,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       return {
         route: route(),
         roles: roles.snapshot(),
+        channels: { selectedKey: selectedChannelKey() },
         connections: connections.snapshot(),
         general: general.snapshot(),
         network: network.snapshotState(),
