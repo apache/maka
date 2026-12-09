@@ -125,9 +125,6 @@ fn parse_send_result(value: Value) -> Result<String, BackendError> {
             "channel_send_rejected: {}",
             send_rejection_label(reason)
         ))),
-        Ok(SendResult::NotYourWorker { .. }) => Err(BackendError::Terminal(
-            "channel_send_rejected: not_your_worker".into(),
-        )),
         Err(error) => Err(BackendError::Terminal(format!(
             "channel_send_response_invalid: {error}"
         ))),
@@ -420,11 +417,23 @@ impl Owner {
         &self,
         session_id: &str,
     ) -> Result<Option<BackendPreference>, BackendError> {
-        if self
-            .session(session_id)
-            .await
-            .ok()
-            .is_some_and(|session| session.configuration.backend.is_some())
+        let session = self.session(session_id).await.map_err(|error| {
+            if error == "agent_session_unavailable" {
+                BackendError::Terminal(error)
+            } else {
+                BackendError::Transient(format!("channel_session_read_failed: {error}"))
+            }
+        })?;
+        if session.configuration.backend.is_some()
+            || self
+                .remembered_backend(session_id)
+                .await
+                .map_err(|error| {
+                    BackendError::Transient(format!(
+                        "channel_remembered_backend_read_failed: {error}"
+                    ))
+                })?
+                .is_some()
         {
             return Ok(None);
         }
@@ -951,17 +960,6 @@ mod tests {
             ),
             Err(BackendError::Terminal(
                 "channel_send_rejected: model_unavailable".into()
-            ))
-        );
-        assert_eq!(
-            parse_send_result(
-                serde_json::to_value(SendResult::NotYourWorker {
-                    session_id: "s-bot-1".into(),
-                })
-                .expect("serialize SendResult::NotYourWorker")
-            ),
-            Err(BackendError::Terminal(
-                "channel_send_rejected: not_your_worker".into()
             ))
         );
     }

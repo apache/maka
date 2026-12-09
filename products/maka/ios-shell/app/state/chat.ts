@@ -825,8 +825,8 @@ function deliverDraft(
   );
 }
 
-function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' | 'not_your_worker' }>) {
-  switch (result.kind === 'rejected' ? result.reason : result.kind) {
+function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>) {
+  switch (result.reason) {
     case 'turn_stopped':
       return stoppedSend();
     case 'workspace_unavailable':
@@ -839,8 +839,6 @@ function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' | 'no
       );
     case 'skills_unavailable':
       return tr('The requested skill is unavailable. Edit the message or try again.');
-    case 'not_your_worker':
-      return tr('Could not send the message.');
   }
 }
 
@@ -892,8 +890,7 @@ export async function sendDraft(
           : unconfirmedSend(),
       );
     }
-    if (result.kind === 'rejected' || result.kind === 'not_your_worker')
-      return fail(tr('Could not send the message.'));
+    if (result.kind === 'rejected') return fail(tr('Could not send the message.'));
     consumeDraft(rootId, sessionId, snapshot);
     hapticSelection();
     void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
@@ -951,7 +948,7 @@ function settledSend(
 ): ComposerSend {
   const send = { id, generation, historyThrough, draft, delivery };
   if (!result) return { ...send, state: 'failed', detail: tr('Could not send the message.') };
-  if (result.kind === 'rejected' || result.kind === 'not_your_worker')
+  if (result.kind === 'rejected')
     return { ...send, state: 'failed', detail: sendRejection(result) };
   const { messageId } = result;
   return result.kind === 'queued'

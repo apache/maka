@@ -1683,7 +1683,6 @@ fn enrich_messages(
                     json_extract(receipt_json, '$.error'),
                     CASE json_extract(receipt_json, '$.kind')
                       WHEN 'rejected' THEN json_extract(receipt_json, '$.reason')
-                      WHEN 'not_your_worker' THEN 'agent_not_your_worker'
                     END),
                 remote_status,
                 last_error

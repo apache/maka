@@ -190,14 +190,12 @@ impl Owner {
 
     pub(super) fn memory_admission(
         &self,
-        session: &str,
         configuration: &ResolvedConfiguration,
         user_run: bool,
         policy: &RuntimePolicySnapshot,
     ) -> maka_agent_facts::memory::MemoryAdmission {
         use maka_agent_facts::memory::MemoryAdmission;
         if !user_run
-            || self.bot.is(session)
             || configuration.incognito
             || configuration.parent_session_id.is_some()
             || configuration.tools.is_some()
@@ -223,7 +221,7 @@ impl Owner {
         ),
         String,
     > {
-        let admission = self.memory_admission(session, configuration, user_run, policy);
+        let admission = self.memory_admission(configuration, user_run, policy);
         let memory = if admission == maka_agent_facts::memory::MemoryAdmission::Enabled {
             self.capture_pinned(session, configuration, policy.revision)
                 .await?

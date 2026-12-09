@@ -405,7 +405,11 @@ impl Statement for Mark {
         let (spec, _) = crate::sql::spec(c, self.run)?;
         if spec.automatic_memory_epoch != Some(epoch)
             || !matches!(spec.trigger, Trigger::Message { .. })
-            || spec.allowed_tools.is_some()
+            || !matches!(
+                spec.memory_admission,
+                maka_agent_facts::memory::MemoryAdmission::Enabled
+                    | maka_agent_facts::memory::MemoryAdmission::Disabled
+            )
             || serde_json::to_string(&spec.permission_basis)? != basis
         {
             return Ok(prepared(false, false));
@@ -465,7 +469,6 @@ pub(crate) fn checkpoint_run(spec: &RunSpec) -> bool {
                 | Trigger::Continuation { .. }
                 | Trigger::CheckpointHandoff { .. }
         )
-        && spec.allowed_tools.is_none()
 }
 
 pub(crate) fn checkpoint(
@@ -773,12 +776,11 @@ impl Claim {
         )?.query_row(params![serde_json::to_string(&self.owner)?,self.session,self.after,self.pending,self.route,self.retry,self.epoch,number(self.observed_at)?,number(self.retry_at)?], |r| r.get(0))?)
     }
 
-    pub fn fit(&self, through: u64, source_bytes: usize, ordinary_steering: bool) -> FitClaim {
+    pub fn fit(&self, through: u64, source_bytes: usize) -> FitClaim {
         FitClaim {
             plan: self.clone(),
             through,
             source_bytes,
-            ordinary_steering,
         }
     }
 }
@@ -787,7 +789,6 @@ pub struct FitClaim {
     plan: Claim,
     through: u64,
     source_bytes: usize,
-    ordinary_steering: bool,
 }
 
 impl FitClaim {
@@ -832,7 +833,7 @@ impl Query for FitClaim {
         let guard = Guard {
             cut,
             after: plan.after,
-            background_steering_basis: self.ordinary_steering.then_some(plan.permission_basis),
+            background_steering_basis: Some(plan.permission_basis),
             automatic: Some(AutomaticSource {
                 permission_basis: plan.permission_basis,
                 epoch: plan.epoch,

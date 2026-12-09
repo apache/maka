@@ -793,7 +793,7 @@ pub(crate) fn retryable_send(operation: &Operation) -> bool {
         || matches!(&operation.receipt,
             Some(Receipt::Recorded {
                 outcome: OperationOutcome::Returned { result: OperationResult::Success { value } }, ..
-            }) if matches!(value.get("kind").and_then(Value::as_str), Some("rejected" | "not_your_worker")))
+            }) if matches!(value.get("kind").and_then(Value::as_str), Some("rejected")))
 }
 fn error(error: impl std::fmt::Display) -> String {
     error.to_string()

@@ -312,10 +312,6 @@ async function extendSessionWindow(rootId: string, hostName: string, snapshot: S
   }
 }
 
-export function isBotSession(rootId: string, sessionId: string) {
-  return botsByHost()[rootId]?.sessionId === sessionId;
-}
-
 export function watchSideQuestions(item: ScopedSession, enabled: () => boolean) {
   return watchRelatedSessions(item.rootId, item.session.id, enabled, 'side_questions');
 }

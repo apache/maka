@@ -229,7 +229,6 @@ impl Owner {
             || config.incognito
             || config.parent_session_id.is_some()
             || config.tools.is_some()
-            || self.bot.is(&input.session_id)
             || maka_agent_state::room::RoomStore::new(writer.clone(), self.run_owner())
                 .exists(&input.session_id)
                 .await
@@ -330,10 +329,7 @@ impl Owner {
             ),
             None => (route, None),
         };
-        // Older steering records identify the sender, but a former Bot's background Run
-        // cannot prove it received the message during the Session's ordinary lifetime.
-        let background_steering_basis =
-            (!self.has_bot_history(&input.session_id).await?).then(|| config.permission_basis());
+        let background_steering_basis = Some(config.permission_basis());
         let mut authority = ExtractionAuthority {
             project,
             guard: ExtractionGuard {

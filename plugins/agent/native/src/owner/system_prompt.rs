@@ -26,12 +26,6 @@ impl Owner {
         if !self.owns(&input.session_id) {
             return Err("agent_session_unavailable".into());
         }
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| error.to_string())?;
-            if self.bot.is(&input.session_id) {
-                return Err("agent_session_unavailable".into());
-            }
-        }
         let record = self
             .canonical_catalog()?
             .record(&input.session_id)
@@ -56,9 +50,6 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         _operation: &maka_plugin_core::operation::RecoveryRef,
     ) -> Result<NativeMutation<MetadataResult>, String> {
-        if scope.identity.agent().is_some() && !self.may_control(scope, &input.session_id).await? {
-            return Err("agent_not_your_worker".into());
-        }
         let rejected = |reason| {
             Ok(NativeMutation::Returned(MetadataResult::Rejected {
                 reason,
@@ -74,12 +65,6 @@ impl Owner {
         }
         if !self.owns(&input.session_id) {
             return rejected(Rejection::SessionUnavailable);
-        }
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| error.to_string())?;
-            if self.bot.is(&input.session_id) {
-                return rejected(Rejection::SessionUnavailable);
-            }
         }
         let Some(record) = self
             .canonical_catalog()?

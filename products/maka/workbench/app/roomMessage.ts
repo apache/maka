@@ -482,7 +482,6 @@ export type RoomDeliveryReasonKey =
   | 'Reason hop limit'
   | 'Reason reply tool unavailable'
   | 'Reason session unavailable'
-  | 'Reason not your worker'
   | 'Reason turn stopped'
   | 'Reason room has no backend';
 
@@ -498,8 +497,6 @@ export function roomDeliveryReasonKey(reason: string): RoomDeliveryReasonKey | n
       return 'Reason reply tool unavailable';
     case 'agent_session_unavailable':
       return 'Reason session unavailable';
-    case 'agent_not_your_worker':
-      return 'Reason not your worker';
     case 'agent_turn_stopped':
       return 'Reason turn stopped';
     case 'agent_room_has_no_backend':

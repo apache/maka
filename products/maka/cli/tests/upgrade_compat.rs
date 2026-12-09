@@ -1310,6 +1310,112 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     );
                 }
             }
+            if versions.contains(&86) {
+                let stale_outbox: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM agent_cross_root_outbox
+                         WHERE receipt_json IS NOT NULL
+                           AND json_extract(receipt_json, '$.kind') = 'not_your_worker'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    stale_outbox, 0,
+                    "migration 86 left retired not_your_worker outbox receipts on {rel}"
+                );
+                let stale_inbox: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM agent_cross_root_inbox
+                         WHERE json_extract(receipt_json, '$.kind') = 'not_your_worker'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    stale_inbox, 0,
+                    "migration 86 left retired not_your_worker inbox receipts on {rel}"
+                );
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT body_json FROM agent_room_messages
+                         WHERE instr(body_json, 'agent_not_your_worker') > 0",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let raw: String = row.get(0).unwrap();
+                    let body: Value = serde_json::from_str(&raw).unwrap();
+                    let has_retired = body
+                        .get("deliveries")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| {
+                            items.iter().any(|d| {
+                                d.get("kind").and_then(Value::as_str) == Some("rejected")
+                                    && d.get("reason").and_then(Value::as_str)
+                                        == Some("agent_not_your_worker")
+                            })
+                        });
+                    assert!(
+                        !has_retired,
+                        "migration 86 left retired agent_not_your_worker room delivery on {rel}"
+                    );
+                }
+                let has_req_enc: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('application_operations') WHERE name = 'request_encoding')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let op_select_sql = if has_req_enc {
+                    "SELECT request_json, request_encoding, outcome_content_id
+                     FROM application_operations
+                     WHERE outcome_content_id IS NOT NULL
+                       AND json_extract(outcome_json, '$.kind') = 'returned'"
+                } else {
+                    "SELECT request_json, 0, outcome_content_id
+                     FROM application_operations
+                     WHERE outcome_content_id IS NOT NULL
+                       AND json_extract(outcome_json, '$.kind') = 'returned'"
+                };
+                let content_select_sql = if has_encoding {
+                    "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id = ?1"
+                } else {
+                    "SELECT payload FROM contents WHERE id = ?1"
+                };
+                let mut stmt = conn.prepare(op_select_sql).unwrap();
+                let mut content_stmt = conn.prepare(content_select_sql).unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let req_enc: i64 = row.get(1).unwrap();
+                    let req_raw = maka_event_log::content::decode_inline_text(
+                        row.get_ref(0).unwrap(),
+                        req_enc,
+                    )
+                    .unwrap();
+                    let req: Value = serde_json::from_str(&req_raw).unwrap();
+                    if !matches!(
+                        req.get("method").and_then(Value::as_str),
+                        Some("send" | "sessionSend")
+                    ) || req.pointer("/contract/name").and_then(Value::as_str)
+                        != Some("maka.agent.Agent")
+                    {
+                        continue;
+                    }
+                    let outcome_content_id: i64 = row.get(2).unwrap();
+                    let outcome_bytes: Vec<u8> = content_stmt
+                        .query_row([outcome_content_id], |r| r.get(0))
+                        .unwrap();
+                    if let Ok(outcome) = serde_json::from_slice::<Value>(&outcome_bytes) {
+                        assert_ne!(
+                            outcome.pointer("/value/kind").and_then(Value::as_str),
+                            Some("not_your_worker"),
+                            "migration 86 left retired not_your_worker operation receipt on {rel}"
+                        );
+                    }
+                }
+            }
             if has_runs > 0 && versions.contains(&57) {
                 let body_text = if has_encoding {
                     "maka_content_text(b.payload, b.encoding)"
