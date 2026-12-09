@@ -24,6 +24,7 @@ import { HistoryAttachments } from './Attachments';
 import { Icon } from './Icon';
 import type { ImagePreview } from './ImageThumbnail';
 import { LoadingIndicator } from './Loading';
+import { DayDivider, NewDivider, type DayLabel } from './TimelineDividers';
 import { MarkdownBody } from './MarkdownBody';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import { createMessageSelection } from './messageSelection';
@@ -66,14 +67,6 @@ import {
   fontWeights,
 } from './ui';
 
-export function RoomDayDivider(props: { label: string }) {
-  return (
-    <View style={{ alignItems: 'center', paddingVertical: 8 }}>
-      <Text style={{ ...captionTextStyle, color: C.muted }}>{props.label}</Text>
-    </View>
-  );
-}
-
 export function RoomMessageRow(props: {
   sessionId: string;
   through(): number;
@@ -81,7 +74,8 @@ export function RoomMessageRow(props: {
   isFirst(): boolean;
   isContinuation(): boolean;
   showDateDivider(): boolean;
-  dayLabel: string;
+  showNewDivider?(): boolean;
+  dayLabel(): DayLabel;
   timeLabel: string;
   isLive(): boolean;
   isHighlighted(): boolean;
@@ -421,7 +415,7 @@ export function RoomMessageRow(props: {
         {
           marginTop: props.isFirst()
             ? 0
-            : props.showDateDivider()
+            : props.showDateDivider() || props.showNewDivider?.()
               ? 10
               : props.isContinuation()
                 ? 3
@@ -431,7 +425,10 @@ export function RoomMessageRow(props: {
       ]}
     >
       <If when={props.showDateDivider()}>
-        <RoomDayDivider label={props.dayLabel} />
+        <DayDivider label={props.dayLabel} tight={props.showNewDivider?.()} />
+      </If>
+      <If when={props.showNewDivider?.()}>
+        <NewDivider />
       </If>
 
       <ContextMenu

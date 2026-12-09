@@ -47,6 +47,7 @@ import type {
   StageActiveContext,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { createForeground } from './activation';
 import { createBrowsing } from './browsing';
 import {
   captureRoomReadingPosition,
@@ -106,6 +107,7 @@ import {
   type RoomComposerPromptAction,
 } from './RoomComposer';
 import { RoomMessageRow } from './RoomMessageRow';
+import { dayLabel } from './TimelineDividers';
 import {
   RoomEmptySeating,
   RoomHeaderControls,
@@ -1208,6 +1210,28 @@ export function RoomTimeline(props: {
   let initialScrollDone = false;
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let lastMarked: string | null = null;
+  let viewportHeight = 0;
+  // Reading needs the app in front; coming back to it starts a new visit.
+  const foreground = createForeground();
+  const viewing = () => props.visible() && foreground();
+  const todayKey = signal(roomDayKey(Date.now()));
+
+  // The New line marks the messages that were unread when this visit began. It is a snapshot:
+  // markRead moves the Host's read position moments later, and the line must stay put.
+  const readBefore = signal<number | null>(null);
+  // markRead waits until the visit has read the previous position and chosen where to open.
+  const capturing = signal(false);
+  let visit = 0;
+  let boundary: { id: string; visit: number } | null = null;
+  let reveal: { id: string; visit: number } | null = null;
+  const firstUnreadId = () => {
+    const sequence = readBefore();
+    if (sequence === null) return null;
+    return (
+      messages().find((message) => message.sequence > sequence && message.author.kind !== 'human')
+        ?.id ?? null
+    );
+  };
 
   const cancelRoomRestore = () => {
     pendingRestore = null;
@@ -1318,6 +1342,7 @@ export function RoomTimeline(props: {
         watchState.through = Math.max(watchState.through, tailSeq);
       }
       throughSignal.set(Math.max(throughSignal(), page.through));
+      todayKey.set(roomDayKey(Date.now()));
       if (after() === null && tailSeq >= watchState.through) unseenCount.set(0);
       ready.set(true);
     });
@@ -1362,6 +1387,103 @@ export function RoomTimeline(props: {
     } else if (pendingRestore?.messageId === messageId && contentHeight > 0) {
       tryApplyRestore();
     }
+    const waiting = reveal;
+    if (waiting?.id === messageId) {
+      reveal = null;
+      // Let the content height from the same layout pass arrive first.
+      setTimeout(() => decideReveal(waiting.id, waiting.visit), 0);
+    }
+  };
+
+  // Open at the New line only when its first message would be above the viewport at the tail.
+  const decideReveal = (id: string, ticket: number) => {
+    if (!alive || ticket !== visit) return;
+    const y = rowOffsets.get(id);
+    if (y !== undefined && scroll && viewportHeight > 0 && y < contentHeight - viewportHeight) {
+      atEnd.set(false);
+      scroll.scrollTo({ y: Math.max(0, y - 80), animated: false });
+    }
+    capturing.set(false);
+  };
+
+  // Runs inside `runTimeline`, once history is loaded.
+  const placeNewLineLocked = async () => {
+    const pending = boundary;
+    if (!pending || !ready()) return;
+    boundary = null;
+    const ticket = pending.visit;
+    if (!alive || ticket !== visit) return;
+    try {
+      const loaded = messages().find((message) => message.id === pending.id);
+      if (!loaded) {
+        const page = await read({ kind: 'around_message', messageId: pending.id });
+        if (!alive || ticket !== visit) return;
+        const found = page.items.find((message) => message.id === pending.id);
+        const target =
+          found &&
+          page.items.find(
+            (message) => message.sequence > found.sequence && message.author.kind !== 'human',
+          );
+        if (found && target) {
+          atEnd.set(false);
+          rowOffsets.clear();
+          pendingScrollId = target.id;
+          publish(page, 'replace');
+          readBefore.set(found.sequence);
+        }
+        capturing.set(false);
+        return;
+      }
+      readBefore.set(loaded.sequence);
+      const target = firstUnreadId();
+      if (!target) {
+        capturing.set(false);
+      } else if (rowOffsets.has(target)) {
+        setTimeout(() => decideReveal(target, ticket), 0);
+      } else {
+        reveal = { id: target, visit: ticket };
+        setTimeout(() => {
+          if (reveal?.visit === ticket) {
+            reveal = null;
+            decideReveal(target, ticket);
+          }
+        }, 1000);
+      }
+    } catch {
+      if (alive && ticket === visit) capturing.set(false);
+    }
+  };
+
+  const beginVisit = async () => {
+    const ticket = ++visit;
+    boundary = null;
+    reveal = null;
+    readBefore.set(null);
+    capturing.set(true);
+    todayKey.set(roomDayKey(Date.now()));
+    try {
+      const { session } = await props.host.query('agent', 'observe', {
+        sessionId: props.sessionId,
+      });
+      if (!alive || ticket !== visit) return;
+      const id = session.hasUnread ? session.lastReadMessageId : null;
+      if (!id) {
+        capturing.set(false);
+        return;
+      }
+      boundary = { id, visit: ticket };
+      await runTimeline(placeNewLineLocked);
+    } catch {
+      if (alive && ticket === visit) capturing.set(false);
+    }
+  };
+
+  const endVisit = () => {
+    visit++;
+    boundary = null;
+    reveal = null;
+    readBefore.set(null);
+    capturing.set(false);
   };
 
   // Walk from the first loaded row up to `upToSequence` so edits/deletes/reactions refresh in-place without evicting earlier rows.
@@ -1627,6 +1749,7 @@ export function RoomTimeline(props: {
         if (!pendingRestore) initialScrollDone = true;
         publish(page, 'replace');
         watchState.revision = first.revision;
+        await placeNewLineLocked();
         return true;
       });
       if (!initialOk && alive) throw new Error(tr('Live updates ended.'));
@@ -1679,9 +1802,16 @@ export function RoomTimeline(props: {
     void closeStream();
   });
 
+  let wasVisible = false;
   effect(() => {
+    const visible = viewing();
+    if (visible !== wasVisible) {
+      wasVisible = visible;
+      untracked(() => (visible ? void beginVisit() : endVisit()));
+    }
     const tail = messages().at(-1)?.id;
-    if (!props.visible() || !atEnd() || after() !== null || !tail || lastMarked === tail) return;
+    if (!visible || capturing() || !atEnd() || after() !== null || !tail || lastMarked === tail)
+      return;
     lastMarked = tail;
     void props.host
       .control('markRead', { sessionId: props.sessionId, messageId: tail })
@@ -1810,17 +1940,7 @@ export function RoomTimeline(props: {
   const time = (at: number) =>
     new Date(at).toLocaleTimeString(currentLocale(), { hour: '2-digit', minute: '2-digit' });
 
-  const dayLabel = (at: number) => {
-    const key = roomDayKey(at);
-    const todayKey = roomDayKey(Date.now());
-    if (key === todayKey) return tr('Today');
-    const yesterdayKey = roomDayKey(Date.now() - 86_400_000);
-    if (key === yesterdayKey) return tr('Yesterday');
-    return new Date(at).toLocaleDateString(currentLocale(), {
-      month: 'short',
-      day: 'numeric',
-    });
-  };
+  const dayLabelOf = (at: number) => dayLabel(at, todayKey());
 
   const roomMenuExtras = () => (
     <>
@@ -1875,6 +1995,9 @@ export function RoomTimeline(props: {
             scroll = node;
           }}
           style={{ flex: 1, minHeight: 0 }}
+          onLayout={({ bounds }) => {
+            viewportHeight = bounds.size.height;
+          }}
           onScrollDragStart={() => {
             cancelRoomRestore();
           }}
@@ -1883,6 +2006,7 @@ export function RoomTimeline(props: {
           }}
           onScroll={(event) => {
             scrollY = event.offset.y;
+            viewportHeight = event.size.height;
             if (pendingRestore === null) {
               atEnd.set(event.offset.y >= event.contentSize.height - event.size.height - 48);
               scheduleRoomScrollSave();
@@ -1939,7 +2063,8 @@ export function RoomTimeline(props: {
                   const p = prev();
                   return !p || roomDayKey(p.at) !== roomDayKey(message().at);
                 };
-                const continuation = () => isGroupContinuation(prev(), message());
+                const startsNew = () => firstUnreadId() === message().id;
+                const continuation = () => !startsNew() && isGroupContinuation(prev(), message());
                 return (
                   <RoomMessageRow
                     sessionId={props.sessionId}
@@ -1948,7 +2073,8 @@ export function RoomTimeline(props: {
                     isFirst={() => index() === 0}
                     isContinuation={continuation}
                     showDateDivider={showDate}
-                    dayLabel={dayLabel(message().at)}
+                    showNewDivider={startsNew}
+                    dayLabel={() => dayLabelOf(message().at)}
                     timeLabel={time(message().at)}
                     isLive={() => liveAddedIds.has(message().id)}
                     isHighlighted={() => highlightedId() === message().id}
@@ -2002,7 +2128,7 @@ export function RoomTimeline(props: {
                       const p = prev();
                       return !p || roomDayKey(p.at) !== roomDayKey(outgoing().at);
                     }}
-                    dayLabel={dayLabel(outgoing().at)}
+                    dayLabel={() => dayLabelOf(outgoing().at)}
                     timeLabel={time(outgoing().at)}
                     isLive={() => true}
                     isHighlighted={() => false}
@@ -2115,6 +2241,7 @@ export function RoomTimeline(props: {
           await refresh();
         }}
         sending={(message) => {
+          if (message) readBefore.set(null);
           sending.set(message ? { message, after: sending()?.after ?? loadedSequence() } : null);
           if (message && after() === null) {
             cancelRoomRestore();

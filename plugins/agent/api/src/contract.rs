@@ -963,6 +963,9 @@ pub struct Session {
     /// Exact durable visible tail accepted by markRead; independent of preview clocks.
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub tail_message_id: Option<String>,
+    /// Message id last accepted by markRead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_message_id: Option<String>,
     pub activity: SessionActivity,
     /// Terminal outcome of the latest settled Run when the session is idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
