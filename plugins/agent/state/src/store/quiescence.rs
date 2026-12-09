@@ -92,6 +92,19 @@ impl Store {
     ) -> Result<SessionQuiescence, StoreError> {
         self.quiescence_guard(owner, session)?.observe().await
     }
+
+    pub async fn unarchived_descendants(
+        &self,
+        prefix: &str,
+        root_session: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.data
+            .query(ReadUnarchivedDescendants(
+                prefix.to_owned(),
+                root_session.to_owned(),
+            ))
+            .await
+    }
 }
 impl SessionQuiescenceGuard {
     /// The Root composition checks actual owner affinity against this writer;
@@ -126,6 +139,49 @@ impl Query for ReadQuiescence {
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         observe(c, &self.0, &self.1)
     }
+}
+
+struct ReadUnarchivedDescendants(String, String);
+impl Query for ReadUnarchivedDescendants {
+    type Output = Vec<String>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        unarchived_descendants_in_tx(c, &self.0, &self.1)
+    }
+}
+
+pub fn unarchived_descendants_in_tx(
+    c: &Connection,
+    prefix: &str,
+    root_session: &str,
+) -> Result<Vec<String>, StoreError> {
+    // SQLite skips the expression index `session_catalog_children` in the recursive
+    // step unless `p.id` strips affinity via `+p.id` and `p` drives the join.
+    let mut stmt = c.prepare_cached(
+        "WITH RECURSIVE descendants(id) AS (
+            SELECT s.id
+            FROM session_control s
+            CROSS JOIN session_creations c ON c.session_id=s.id AND c.ready=1 AND c.visible=1
+            WHERE json_extract(s.configuration,'$.parentSessionId')=?2
+              AND substr(s.id,1,length(?1))=?1
+              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+            UNION
+            SELECT s.id
+            FROM descendants p
+            CROSS JOIN session_control s ON json_extract(s.configuration,'$.parentSessionId')=+p.id
+            CROSS JOIN session_creations c ON c.session_id=s.id AND c.ready=1 AND c.visible=1
+            WHERE substr(s.id,1,length(?1))=?1
+              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+        )
+        SELECT s.id
+        FROM descendants d
+        CROSS JOIN session_control s ON s.id=d.id
+        WHERE s.archived=0 AND s.id!=?2
+        ORDER BY s.id",
+    )?;
+    let ids = stmt
+        .query_map(params![prefix, root_session], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(ids)
 }
 
 pub(crate) fn observe(
