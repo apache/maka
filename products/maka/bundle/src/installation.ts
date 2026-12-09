@@ -52,7 +52,7 @@ export function installation(
     'files',
     'read',
     'Read',
-    'Read UTF-8 files or PNG/JPEG/GIF/WebP images under the selected workspace permissions, or Maka resources (maka://session/<id>, maka://session/<id>/tool-results/<event-id>, attachment:<id>, archive:<event-id>). Line offset is 0-based; relative paths resolve against the selected workspace. In Code Mode, pass an image result to image() to show it to the model.',
+    'Read UTF-8 files or PNG/JPEG/GIF/WebP images under the selected workspace permissions. Line offset is 0-based; relative paths resolve against the selected workspace. In Code Mode, pass an image result to image() to show it to the model.',
     'image',
   );
   add(
@@ -65,7 +65,7 @@ export function installation(
     'files',
     'edit',
     'Edit',
-    'Replace an exact, unique old_string with new_string in an existing UTF-8 file under the selected workspace permissions. Read the file first; relative paths resolve against the selected workspace and edit paths cannot contain ".." or cross symlinks.',
+    'Replace an exact, unique old_string with new_string in an existing UTF-8 file under the selected workspace permissions. Relative paths resolve against the selected workspace and edit paths cannot contain ".." or cross symlinks.',
   );
   add(
     'files',
@@ -115,6 +115,14 @@ export function installation(
     'computer',
   );
   add('questions', 'ask', 'AskUserQuestion', 'Ask the user for decisions needed to continue.');
+  const mutatingPluginMethods = new Set([
+    'installSource',
+    'installUrl',
+    'editComposition',
+    'setEnabled',
+    'configure',
+    'replaceSource',
+  ]);
   for (const [method, name, description] of [
     [
       'read',
@@ -182,14 +190,12 @@ export function installation(
       'PluginReplaceDeployment',
       'Replace the canonical deployment source and package selection using its observed revision.',
     ],
-  ] as const)
-    add(
-      'ui',
-      method,
-      name,
-      description +
-        ' Consult the maka-plugin-authoring skill for the shared UI contract; if a mutation outcome is uncertain, re-read the current state before retrying.',
-    );
+  ] as const) {
+    const suffix = mutatingPluginMethods.has(method)
+      ? ' Consult the maka-plugin-authoring skill for the shared UI contract; if a mutation outcome is uncertain, re-read the current state before retrying.'
+      : '';
+    add('ui', method, name, description + suffix);
+  }
 
   add('skills', 'search', 'SkillSearch', 'Find applicable skills in the selected collections.');
   add('skills', 'load', 'Skill', 'Read a selected skill and its resources.');

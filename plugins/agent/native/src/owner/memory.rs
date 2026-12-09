@@ -766,7 +766,10 @@ impl Owner {
                                     operation.clone(),
                                     dispatch.clone(),
                                 ),
-                                system: include_str!("memory/resolution-prompt.md").into(),
+                                system: extraction::strip_leading_license_comment(include_str!(
+                                    "memory/resolution-prompt.md"
+                                ))
+                                .into(),
                                 prompt,
                                 attempt,
                                 authority: None,

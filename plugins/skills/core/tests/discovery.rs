@@ -321,4 +321,46 @@ async fn bundled_generative_ui_skill_is_discoverable_and_loadable() {
     );
     assert!(loaded.instructions.contains("```spec"));
     assert!(loaded.instructions.contains("CLIENT-ONLY BOUNDARY"));
+    assert!(
+        !loaded
+            .instructions
+            .contains("Licensed to the Apache Software Foundation")
+    );
+    assert!(
+        loaded
+            .skill
+            .document
+            .body
+            .contains("Licensed to the Apache Software Foundation")
+    );
+}
+
+#[tokio::test]
+async fn skill_load_preserves_non_license_html_comments() {
+    let temporary = tempfile::tempdir().unwrap();
+    let project = temporary.path();
+    skill(
+        &project.join(".agents/skills/notes"),
+        "notes",
+        "",
+        "<!-- Author note -->\n\nFollow these steps.",
+    );
+    let owner = owner();
+    let project_files = view(&owner, project).await;
+    let snapshot = scan(
+        &sources(Some(&project_files), None),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let catalog = Catalog {
+        discovery: &snapshot,
+        preferences: &Preferences::Available(BTreeMap::new()),
+        host: &HostCapabilities::default(),
+    };
+    let loaded = catalog.load("notes").unwrap();
+    assert_eq!(
+        loaded.instructions,
+        "<!-- Author note -->\n\nFollow these steps."
+    );
 }
