@@ -326,10 +326,13 @@ export function RoomView(props: {
           </View>
         </WindowDialog>
       </If>
-      <Each of={resources.imageViewer() ? [resources.imageViewer()!] : []} key={(viewer) => viewer}>
+      <Each
+        of={input.visible() && resources.imageViewer() ? [resources.imageViewer()!] : []}
+        key={(viewer) => viewer}
+      >
         {(viewer) => <ImageViewer images={[viewer().image]} close={viewer().close} />}
       </Each>
-      <Each of={resources.overlays()} key={(entry) => entry.id}>
+      <Each of={input.visible() ? resources.overlays() : []} key={(entry) => entry.id}>
         {(entry) => {
           const current = entry();
           return current.render(() => {

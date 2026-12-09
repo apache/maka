@@ -390,7 +390,6 @@ function App(
     }
   });
   const lastAgent = signal<Selection | null>(selection().kind === 'agent' ? selection() : null);
-  // The room shown last, so Rooms reopens it and its timeline stays mounted while hidden.
   const lastRoom = signal<Selection | null>(selection().kind === 'room' ? selection() : null);
   effect(() => {
     const route = selection();
@@ -400,7 +399,6 @@ function App(
     const room = lastRoom();
     return room?.rootId === root ? room.sessionId : null;
   };
-  // Rooms mounts on its first visit to a root and stays mounted, hidden, while Conversations shows.
   const roomsRoot = signal<string | null>(selection().kind === 'room' ? selection().rootId : null);
   effect(() => {
     if (workspaceMode() === 'rooms') roomsRoot.set(rootId());
@@ -1237,6 +1235,12 @@ function App(
       if (original.kind === 'room') {
         if (!(await leaveRoomWorkspace())) return false;
         if (!current()) return false;
+        // Rooms stays mounted while Conversations shows; its side conversation must not, or the
+        // session would be open in two panes.
+        const side = next.kind === 'room' ? undefined : roomWorkspace()?.agentPane?.();
+        const sideId = side?.sessionId() ?? null;
+        if (side && sideId !== null && !(await side.close(sideId))) return false;
+        if (!current()) return false;
       }
       if (changesRoot || next.kind === 'room') {
         const panes = [
@@ -1265,6 +1269,7 @@ function App(
           session.set(null);
           preview.set(null);
           roomWorkspace.set(null);
+          roomsRoot.set(next.kind === 'room' ? next.rootId : null);
         });
       } else if (
         original.kind === 'room' &&
@@ -1297,9 +1302,6 @@ function App(
           }
         }
       });
-      // A Rooms view kept from an earlier visit opens the room now that the route is a room.
-      if (original.kind !== 'room' && next.kind === 'room' && next.sessionId && roomWorkspace())
-        await roomWorkspace()!.open(next.sessionId);
       return true;
     } catch (reason) {
       reportRoots(reason);
@@ -2567,8 +2569,6 @@ function RootPluginInstances(props: {
   return <PluginInstances plugins={plugins} />;
 }
 
-// Top-level workspaces swap within one frame, as desktop apps do: a fade over the whole window
-// reads as a reload.
 function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) {
   return (
     <View
