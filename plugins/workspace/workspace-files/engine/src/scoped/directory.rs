@@ -97,6 +97,7 @@ impl Directory {
     /// Create missing parent directories under this capability without ever
     /// following symlinks or crossing read-only/denied policy boundaries.
     pub(crate) fn ensure_write_parents(&self, relative: &Path) -> io::Result<()> {
+        self.check(relative, Access::Write)?;
         let Some(parent) = relative.parent() else {
             return Ok(());
         };

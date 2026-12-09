@@ -164,16 +164,24 @@ async fn write_bytes_and_copy_binary_enforce_policy_and_refuse_symlinks() {
     fs::write(root.join(".agents/policy.md"), "readonly").unwrap();
     fs::write(root.join("private/secret.png"), b"secret-bytes").unwrap();
 
+    let outside = tempfile::tempdir().unwrap();
+    let outside_img = dunce::canonicalize(outside.path())
+        .unwrap()
+        .join("outside.png");
+    fs::write(&outside_img, b"outside-secret").unwrap();
+
+    // Even when the policy defaults to Access::Read (like ReadOnly / WorkspaceWrite),
+    // copy_workspace_binary must never escape the captured workspace root via symlinks.
     let policy = Arc::new(
         Policy {
-            default: Access::Deny,
+            default: Access::Read,
             rules: vec![
                 Rule::subtree(&root, Access::Write),
                 Rule::subtree(root.join(".git"), Access::Read),
                 Rule::subtree(root.join(".agents"), Access::Read),
                 Rule::subtree(root.join("private"), Access::Deny),
             ],
-            deny_globs: vec![],
+            deny_globs: vec![format!("{}/**/*.denied", root.display())],
         }
         .compile()
         .unwrap(),
@@ -205,9 +213,9 @@ async fn write_bytes_and_copy_binary_enforce_policy_and_refuse_symlinks() {
         b"png-bytes"
     );
 
-    // copy_binary reads allowed files and blocks denied subtrees.
+    // copy_workspace_binary reads allowed files and blocks denied subtrees.
     let copied = read
-        .copy_binary(
+        .copy_workspace_binary(
             "assets/nested/out.png".into(),
             |meta| Ok(Vec::with_capacity(meta.bytes as usize)),
             Default::default(),
@@ -216,7 +224,7 @@ async fn write_bytes_and_copy_binary_enforce_policy_and_refuse_symlinks() {
         .unwrap();
     assert_eq!(copied, b"png-bytes");
     assert!(
-        read.copy_binary(
+        read.copy_workspace_binary(
             "private/secret.png".into(),
             |meta| Ok(Vec::with_capacity(meta.bytes as usize)),
             Default::default(),
@@ -224,6 +232,20 @@ async fn write_bytes_and_copy_binary_enforce_policy_and_refuse_symlinks() {
         .await
         .is_err()
     );
+
+    // Denied target filename must not leave orphaned parent directories behind.
+    assert!(
+        write
+            .write_bytes(
+                "assets/orphan-dir/file.denied".into(),
+                b"bad".to_vec(),
+                true,
+                Default::default(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(!root.join("assets/orphan-dir").exists());
 
     // Read-only and denied subtrees reject write_bytes (including missing nested parents).
     for denied in [
@@ -251,6 +273,7 @@ async fn write_bytes_and_copy_binary_enforce_policy_and_refuse_symlinks() {
         .unwrap();
         symlink("../.agents", root.join("assets/agents-link")).unwrap();
         symlink("../private/secret.png", root.join("assets/secret-link.png")).unwrap();
+        symlink(&outside_img, root.join("assets/outside-link.png")).unwrap();
 
         assert!(
             write
@@ -275,8 +298,17 @@ async fn write_bytes_and_copy_binary_enforce_policy_and_refuse_symlinks() {
                 .is_err()
         );
         assert!(
-            read.copy_binary(
+            read.copy_workspace_binary(
                 "assets/secret-link.png".into(),
+                |meta| Ok(Vec::with_capacity(meta.bytes as usize)),
+                Default::default(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read.copy_workspace_binary(
+                "assets/outside-link.png".into(),
                 |meta| Ok(Vec::with_capacity(meta.bytes as usize)),
                 Default::default(),
             )

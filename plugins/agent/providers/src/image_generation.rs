@@ -205,7 +205,9 @@ fn wire_for(
     }
     match row.provider.name.as_str() {
         "openrouter" => {
-            if matches!(model.id.as_str(), "openrouter/auto" | "openrouter/free") {
+            if matches!(model.id.as_str(), "openrouter/auto" | "openrouter/free")
+                || model.id.ends_with(":batch")
+            {
                 return None;
             }
             let modalities = model

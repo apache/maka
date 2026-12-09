@@ -267,8 +267,8 @@ impl Generation {
                                     )
                                     .await
                             };
-                            sender.send_replace(Some(result));
                             *flight.lock().unwrap() = None;
+                            sender.send_replace(Some(result));
                         }
                         .instrument(span),
                     );

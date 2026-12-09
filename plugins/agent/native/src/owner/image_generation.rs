@@ -49,7 +49,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
 
 pub(in crate::owner) const NAME: &str = "GenerateImage";
@@ -111,16 +111,12 @@ pub(in crate::owner) fn bind_for_run(
     tools
         .with_request_binding(
             [NAME.to_owned()].into(),
-            Arc::new(ImageGenBinding {
-                owner,
-                access,
-                cache: Arc::new(Mutex::new(None)),
-            }),
+            Arc::new(ImageGenBinding { owner, access }),
         )
         .map_err(|_| "agent_image_generation_binding_invalid".to_owned())
 }
 
-struct CandidateCache {
+pub(super) struct CandidateCache {
     catalog_revision: u64,
     public_snapshot: Weak<maka_providers::catalog::Snapshot>,
     candidates: Arc<Vec<ImageCandidate>>,
@@ -129,14 +125,12 @@ struct CandidateCache {
 struct ImageGenBinding {
     owner: Arc<Owner>,
     access: Arc<RunAccess>,
-    cache: Arc<Mutex<Option<CandidateCache>>>,
 }
 
 impl RequestBinding for ImageGenBinding {
     fn bind(&self, request: BindingRequest) -> BindingFuture {
         let owner = self.owner.clone();
         let access = self.access.clone();
-        let cache = self.cache.clone();
         Box::pin(async move {
             let mut result = BTreeMap::new();
             if !request.tools.contains(NAME) {
@@ -188,7 +182,10 @@ impl RequestBinding for ImageGenBinding {
                         .clone()
                         .map_err(ToolError::Failed)?;
                     let cached = {
-                        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        let guard = owner
+                            .image_generation_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         guard.as_ref().and_then(|entry| {
                             if entry.catalog_revision == catalog_revision
                                 && entry
@@ -213,7 +210,10 @@ impl RequestBinding for ImageGenBinding {
                                 &catalog.connections,
                                 Some(&snapshot),
                             ));
-                            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut guard = owner
+                                .image_generation_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
                             *guard = Some(CandidateCache {
                                 catalog_revision: catalog.revision,
                                 public_snapshot: Arc::downgrade(&snapshot),
@@ -284,6 +284,12 @@ impl ToolPreparer for BoundGenerator {
             let refs = parsed.reference_images.unwrap_or_default();
             if parsed.mask.is_some() && refs.is_empty() {
                 return Err(invalid("mask requires at least one reference image".into()));
+            }
+            if !refs.is_empty() && !candidate.supports_edits {
+                return Err(invalid(format!(
+                    "model {} does not support image editing",
+                    candidate.model_id
+                )));
             }
             if parsed.mask.is_some() && !candidate.supports_mask {
                 return Err(invalid(format!(
@@ -759,10 +765,9 @@ async fn load_input_image(
         let rel = validate_relative_workspace_path(trimmed).map_err(ToolError::Failed)?;
         let (path, dir, policy) = capture_workspace_policy(access, origin).await?;
         let executor = ReadExecutor::from_directory(path, dir, policy)?;
-        let rel_str = rel.to_string_lossy().into_owned();
         executor
-            .copy_binary(
-                rel_str,
+            .copy_workspace_binary(
+                rel,
                 |meta| {
                     if meta.bytes > MAX_REFERENCE_IMAGE_BYTES as u64 {
                         return Err(ToolError::Failed(

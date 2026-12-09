@@ -377,6 +377,16 @@ async fn openrouter_discovery_requests_text_and_image_modalities() {
                 {
                     "id": "black-forest-labs/flux.2-pro",
                     "name": "FLUX.2 Pro",
+                    "endpoints": ["/api/v1/images"],
+                    "architecture": {
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["image"]
+                    }
+                },
+                {
+                    "id": "openai/gpt-image-2.6-flare:batch",
+                    "name": "GPT Image 2.6 Flare (batch)",
+                    "endpoints": ["/api/v1/batches"],
                     "architecture": {
                         "input_modalities": ["text", "image"],
                         "output_modalities": ["image"]
@@ -385,6 +395,7 @@ async fn openrouter_discovery_requests_text_and_image_modalities() {
                 {
                     "id": "google/gemini-3-pro-image",
                     "name": "Nano Banana Pro",
+                    "endpoints": ["/api/v1/chat/completions"],
                     "architecture": {
                         "input_modalities": ["text", "image"],
                         "output_modalities": ["text", "image"]
@@ -415,13 +426,20 @@ async fn openrouter_discovery_requests_text_and_image_modalities() {
         )
         .await
         .unwrap();
-    assert_eq!(discovered.len(), 2);
+    assert_eq!(discovered.len(), 3);
     let flux = discovered
         .iter()
         .find(|m| m.id == "black-forest-labs/flux.2-pro")
         .unwrap();
     assert_eq!(flux.capabilities.unwrap().image_generation, Some(true));
     assert_eq!(flux.capabilities.unwrap().chat, Some(false));
+
+    let batch = discovered
+        .iter()
+        .find(|m| m.id == "openai/gpt-image-2.6-flare:batch")
+        .unwrap();
+    assert_eq!(batch.capabilities.unwrap().image_generation, Some(false));
+    assert_eq!(batch.capabilities.unwrap().chat, Some(false));
 
     let requests = transport.requests.lock().unwrap();
     let [request] = requests.as_slice() else {
