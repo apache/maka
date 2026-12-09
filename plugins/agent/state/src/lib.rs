@@ -48,7 +48,7 @@ pub use store::{
     DriverDomain, DriverPurpose, Head, ImmutableContentBody, LiveAuthority, LocalResult,
     ModelCleanupItem, NotificationAttention, NotificationState, ProviderToolLookup,
     PublicationRead, ReadyCause, ReadyRun, RunObservation, SessionObligation, SessionQuiescence,
-    SessionQuiescenceGuard, StopOutcome, StopRun, Store,
+    SessionQuiescenceGuard, StopOutcome, StopRun, Store, unarchived_descendants_in_tx,
 };
 
 pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
@@ -554,7 +554,138 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: Some(maka_event_log::content::register_sql_functions),
         data: Some(migrate_remove_not_your_worker),
     },
+    maka_event_log::migration::Migration {
+        version: 87,
+        description: "archive quiescent unarchived descendants of archived Bot sessions",
+        sql: include_str!("../migrations/0087_archive_former_bot_descendants.sql"),
+        configure: None,
+        data: Some(migrate_archive_former_bot_descendants),
+    },
 ];
+
+fn v87_session_is_quiescent(
+    c: &rusqlite::Connection,
+    session: &str,
+) -> Result<bool, maka_event_log::StoreError> {
+    let busy: bool = c.prepare_cached(
+        "SELECT
+            EXISTS(SELECT 1 FROM agent_queue_items WHERE session=?1 AND state='pending')
+            OR EXISTS(SELECT 1 FROM agent_runs WHERE session=?1 AND local=1 AND terminal IS NULL)
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND a.pending=1))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND json_extract(r.terminal,'$') IS NOT 'cancelled' AND EXISTS(SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND json_extract(r.external,'$.admitted')=1 AND (json_extract(r.external,'$.cleanup.kind') IS NOT 'confirmed' OR (json_extract(r.external,'$.closed') IS NULL AND json_extract(r.terminal,'$') IS NOT 'cancelled')))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_external_steering s WHERE s.run=r.run AND s.admitted_fact IS NULL))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=r.run AND e.pending=1))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_external_publications p WHERE p.run=r.run AND NOT (json_extract(p.body,'$.admitted') IS NOT NULL AND json_extract(p.body,'$.settled') IS NOT NULL AND (json_extract(p.body,'$.admitted')=json_extract(p.body,'$.settled') OR (json_extract(p.body,'$.settled')+1=json_extract(p.body,'$.admitted') AND EXISTS(SELECT 1 FROM agent_external_publication_items pi WHERE pi.run=p.run AND pi.publication=p.publication AND pi.item_index=json_extract(p.body,'$.settled') AND json_extract(pi.body,'$.cleanup.kind')='confirmed'))))))
+            OR EXISTS(SELECT 1 FROM agent_cells cell LEFT JOIN agent_runs r ON r.run=cell.run WHERE cell.session=?1 AND cell.pending=1 AND (cell.run IS NULL OR r.local=1))
+            OR EXISTS(SELECT 1 FROM agent_cell_notifications n LEFT JOIN agent_runs r ON r.run=n.run WHERE n.session=?1 AND n.consumed_step IS NULL AND (n.run IS NULL OR (r.local=1 AND r.terminal IS NULL)))",
+    )?
+    .query_row(rusqlite::params![session], |r| r.get(0))?;
+    Ok(!busy)
+}
+
+fn migrate_archive_former_bot_descendants(
+    c: &rusqlite::Connection,
+) -> Result<(), maka_event_log::StoreError> {
+    use std::collections::BTreeSet;
+
+    let mut bot_sessions: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut missing_former_keys: BTreeSet<String> = BTreeSet::new();
+    let mut existing_former_keys: BTreeSet<String> = BTreeSet::new();
+
+    {
+        let mut stmt = c.prepare(
+            "SELECT key, CASE WHEN key = 'bot' OR key LIKE '%_bot' THEN value_json ELSE NULL END
+             FROM plugin_data
+             WHERE package_id = 'maka.bot' AND scope_id = 'profile' AND value_json IS NOT NULL
+               AND (key = 'bot' OR key LIKE '%_bot' OR instr(key, 'former/') > 0 OR instr(key, 'outbox/') > 0)",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if let Some((prefix, session_id)) = key.split_once("former/") {
+                if !session_id.is_empty() && session_id.starts_with(prefix) {
+                    existing_former_keys.insert(key.clone());
+                    bot_sessions.insert((prefix.to_owned(), session_id.to_owned()));
+                }
+            } else if let Some((prefix, rest)) = key.split_once("outbox/") {
+                if let Some((session_id, _)) = rest.split_once('/')
+                    && !session_id.is_empty()
+                    && session_id.starts_with(prefix)
+                {
+                    bot_sessions.insert((prefix.to_owned(), session_id.to_owned()));
+                    missing_former_keys.insert(format!("{prefix}former/{session_id}"));
+                }
+            } else if key == "bot" || key.ends_with("_bot") {
+                let prefix = &key[..key.len() - "bot".len()];
+                if let Some(value_json) = row.get::<_, Option<String>>(1)?
+                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&value_json)
+                    && let Some(session_id) =
+                        value.get("sessionId").and_then(serde_json::Value::as_str)
+                    && !session_id.is_empty()
+                    && session_id.starts_with(prefix)
+                {
+                    bot_sessions.insert((prefix.to_owned(), session_id.to_owned()));
+                    missing_former_keys.insert(format!("{prefix}former/{session_id}"));
+                }
+            }
+        }
+    }
+
+    let mut insert_former = c.prepare(
+        "INSERT OR IGNORE INTO plugin_data (package_id, scope_id, key, revision, value_json)
+         VALUES ('maka.bot', 'profile', ?1, 1, '{}')",
+    )?;
+    for former_key in missing_former_keys {
+        if !existing_former_keys.contains(&former_key) {
+            insert_former.execute(rusqlite::params![former_key])?;
+        }
+    }
+    drop(insert_former);
+
+    let mut archived_check = c.prepare(
+        "SELECT EXISTS(
+            SELECT 1 FROM session_control s
+            JOIN session_creations r ON r.session_id = s.id AND r.ready = 1 AND r.visible = 1
+            WHERE s.id = ?1 AND s.archived = 1
+              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id = s.id AND d.remove_session = 1)
+        )",
+    )?;
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for (prefix, bot_id) in &bot_sessions {
+        let is_archived_bot: bool =
+            archived_check.query_row(rusqlite::params![bot_id], |r| r.get(0))?;
+        if is_archived_bot {
+            for descendant in unarchived_descendants_in_tx(c, prefix, bot_id)? {
+                candidates.insert(descendant);
+            }
+        }
+    }
+    drop(archived_check);
+
+    let mut update = c.prepare(
+        "UPDATE session_control
+         SET archived = 1, revision = revision + 1
+         WHERE id = ?1 AND archived = 0 AND revision < 9007199254740991",
+    )?;
+    let mut archived_any = false;
+    for session_id in candidates {
+        if v87_session_is_quiescent(c, &session_id)? {
+            let changed = update.execute(rusqlite::params![session_id])?;
+            archived_any |= changed > 0;
+        }
+    }
+    drop(update);
+
+    if archived_any {
+        c.execute(
+            "UPDATE session_catalog_revision SET revision = revision + 1 WHERE singleton = 1",
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 fn migrate_remove_not_your_worker(
     c: &rusqlite::Connection,

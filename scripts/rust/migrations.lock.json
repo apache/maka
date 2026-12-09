@@ -341,6 +341,10 @@
       "plugins/agent/state/migrations/0086_remove_not_your_worker.sql": {
         "version": 86,
         "sha384": "58346e9ee3475a5c2164573f33c81826c95850670f8fd7c3b77455a5da2fa8f3667fd2fd832cb8108fd2bd6a69055849"
+      },
+      "plugins/agent/state/migrations/0087_archive_former_bot_descendants.sql": {
+        "version": 87,
+        "sha384": "f699d2dea911d536efacfc4e20b80a90d0cb7d10aa6ef6e3e2f88950a81a0a9d92e908de027aaebdea3da543f3de5fec"
       }
     },
     "checkpoint-repository": {

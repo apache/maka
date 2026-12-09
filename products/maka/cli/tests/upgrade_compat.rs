@@ -1416,6 +1416,49 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     }
                 }
             }
+            if versions.contains(&87) && has_runs > 0 {
+                let mut expected_former = std::collections::BTreeSet::new();
+                let mut existing_former = std::collections::BTreeSet::new();
+                let mut bot_stmt = conn
+                    .prepare(
+                        "SELECT key, CASE WHEN key = 'bot' OR key LIKE '%_bot' THEN value_json ELSE NULL END
+                         FROM plugin_data
+                         WHERE package_id = 'maka.bot' AND scope_id = 'profile' AND value_json IS NOT NULL
+                           AND (key = 'bot' OR key LIKE '%_bot' OR instr(key, 'former/') > 0 OR instr(key, 'outbox/') > 0)",
+                    )
+                    .unwrap();
+                let mut rows = bot_stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let key: String = row.get(0).unwrap();
+                    if let Some((prefix, session_id)) = key.split_once("former/") {
+                        if !session_id.is_empty() && session_id.starts_with(prefix) {
+                            existing_former.insert(key);
+                        }
+                    } else if let Some((prefix, rest)) = key.split_once("outbox/") {
+                        if let Some((session_id, _)) = rest.split_once('/')
+                            && !session_id.is_empty()
+                            && session_id.starts_with(prefix)
+                        {
+                            expected_former.insert(format!("{prefix}former/{session_id}"));
+                        }
+                    } else if key == "bot" || key.ends_with("_bot") {
+                        let prefix = &key[..key.len() - "bot".len()];
+                        if let Some(value_json) = row.get::<_, Option<String>>(1).unwrap()
+                            && let Ok(value) = serde_json::from_str::<Value>(&value_json)
+                            && let Some(session_id) = value.get("sessionId").and_then(Value::as_str)
+                            && !session_id.is_empty()
+                            && session_id.starts_with(prefix)
+                        {
+                            expected_former.insert(format!("{prefix}former/{session_id}"));
+                        }
+                    }
+                }
+                for missing in expected_former.difference(&existing_former) {
+                    panic!(
+                        "migration 87 left Bot identity without former/ marker {missing} on {rel}"
+                    );
+                }
+            }
             if has_runs > 0 && versions.contains(&57) {
                 let body_text = if has_encoding {
                     "maka_content_text(b.payload, b.encoding)"

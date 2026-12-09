@@ -72,7 +72,7 @@ export function BotRestart(props: { restart(): Promise<void> }) {
           <DialogHeader
             title={tr('Start the Bot over?')}
             detail={tr(
-              'This opens a new Bot. The current Bot is archived with its conversation. Its checklist and scheduled tasks are not carried over.',
+              'This opens a new Bot. The current Bot and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
             )}
           />
           <If when={error() !== null}>

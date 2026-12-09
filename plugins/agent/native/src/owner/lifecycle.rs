@@ -18,13 +18,15 @@
  */
 
 use super::*;
-use maka_agent_state::SessionQuiescenceGuard;
+use maka_agent_state::{SessionQuiescenceGuard, unarchived_descendants_in_tx};
 use maka_event_log::{
     StoreError,
+    root_store::SessionArchive,
     sessions::SessionRetirement,
     writeback::{Notification, Prepared, Statement},
 };
 use maka_plugin_core::operation::RecoveryRef;
+use std::collections::BTreeSet;
 
 impl Owner {
     pub async fn change_session(
@@ -32,21 +34,63 @@ impl Owner {
         input: ChangeSession,
         _operation: &RecoveryRef,
     ) -> Result<NativeMutation<SessionChanged>, String> {
-        let _producer = if matches!(input.action, SessionAction::Restore) {
-            Some(self.producer_gate.lock().await)
-        } else {
-            None
-        };
         if !self.owns(&input.session_id) {
             return Ok(session_rejected(Rejection::SessionUnavailable));
         }
-        let ordered = Arc::new(self.runs.ordered(&input.session_id).await);
+        if matches!(input.action, SessionAction::Archive) {
+            self.bot.load().await.map_err(|error| error.to_string())?;
+        }
+        let mut cascade_descendants =
+            matches!(input.action, SessionAction::Archive) && self.bot.is(&input.session_id);
+        let producer = if matches!(input.action, SessionAction::Restore) || cascade_descendants {
+            Some(Arc::new(self.producer_gate.clone().lock_owned().await))
+        } else {
+            None
+        };
+        if cascade_descendants {
+            self.bot.load().await.map_err(|error| error.to_string())?;
+            cascade_descendants = self.bot.is(&input.session_id);
+        }
+        let (descendants, ordered) = loop {
+            if self.stop.is_cancelled() {
+                return Ok(session_rejected(Rejection::Closed));
+            }
+            let descendants = if cascade_descendants {
+                self.durable
+                    .unarchived_descendants(&self.prefix, &input.session_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+            } else {
+                Vec::new()
+            };
+            let mut lock_ids = BTreeSet::new();
+            lock_ids.insert(input.session_id.clone());
+            lock_ids.extend(descendants.iter().cloned());
+            let mut ordered = Vec::with_capacity(lock_ids.len());
+            for id in &lock_ids {
+                ordered.push(Arc::new(self.runs.ordered(id).await));
+            }
+            if !cascade_descendants {
+                break (descendants, ordered);
+            }
+            let refreshed = self
+                .durable
+                .unarchived_descendants(&self.prefix, &input.session_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            if refreshed == descendants {
+                break (descendants, ordered);
+            }
+        };
         {
             let runs = self.runs.state().await;
             if runs.closing || self.stop.is_cancelled() {
                 return Ok(session_rejected(Rejection::Closed));
             }
-            if runs.busy(&input.session_id) || self.mcp_projects.has_any_client(&input.session_id) {
+            if std::iter::once(&input.session_id)
+                .chain(&descendants)
+                .any(|id| runs.busy(id) || self.mcp_projects.has_any_client(id))
+            {
                 return Ok(session_rejected(Rejection::Busy));
             }
         }
@@ -78,6 +122,22 @@ impl Owner {
         {
             return Ok(session_rejected(Rejection::Busy));
         }
+        let mut additional_guards = Vec::with_capacity(descendants.len());
+        for descendant in &descendants {
+            let descendant_guard = self
+                .durable
+                .quiescence_guard(self.run_owner(), descendant.clone())
+                .map_err(|error| error.to_string())?;
+            if !descendant_guard
+                .observe()
+                .await
+                .map_err(|error| error.to_string())?
+                .is_quiescent()
+            {
+                return Ok(session_rejected(Rejection::Busy));
+            }
+            additional_guards.push(descendant_guard);
+        }
         let Some(mut record) = self
             .canonical_catalog()?
             .record(&input.session_id)
@@ -93,10 +153,12 @@ impl Owner {
             }));
         }
         if !matches!(input.action, SessionAction::Restore) {
-            self.titles
-                .cancel_and_wait(&input.session_id)
-                .await
-                .map_err(|()| "agent_session_change_unknown".to_owned())?;
+            for id in std::iter::once(&input.session_id).chain(&descendants) {
+                self.titles
+                    .cancel_and_wait(id)
+                    .await
+                    .map_err(|()| "agent_session_change_unknown".to_owned())?;
+            }
         }
         if record.metadata.archived && matches!(input.action, SessionAction::Restore) {
             self.retire_caller_completions(&input.session_id).await?;
@@ -111,8 +173,12 @@ impl Owner {
         });
         let statement = SessionLifecycle {
             guard,
+            additional_guards,
             ordered,
+            producer: cascade_descendants.then(|| producer.clone()).flatten(),
             cleanup,
+            cascade_root: cascade_descendants
+                .then(|| (self.prefix.clone(), input.session_id.clone())),
         };
         match input.action {
             SessionAction::Remove => match self
@@ -135,11 +201,14 @@ impl Owner {
             },
             SessionAction::Archive | SessionAction::Restore => match self
                 .store
-                .prepare_session_archived::<serde_json::Value, _>(
-                    &input.session_id,
-                    input.expected_revision,
-                    matches!(input.action, SessionAction::Archive),
-                    now(),
+                .prepare_sessions_archived::<serde_json::Value, _>(
+                    SessionArchive {
+                        id: &input.session_id,
+                        expected: input.expected_revision,
+                        additional: &descendants,
+                        archived: matches!(input.action, SessionAction::Archive),
+                        now: now(),
+                    },
                     &writer,
                     statement,
                 )
@@ -311,14 +380,26 @@ impl Owner {
 }
 struct SessionLifecycle {
     guard: SessionQuiescenceGuard,
-    ordered: Arc<runs::Ordered>,
+    additional_guards: Vec<SessionQuiescenceGuard>,
+    ordered: Vec<Arc<runs::Ordered>>,
+    producer: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
     cleanup: Option<(Arc<Owner>, String, tokio::runtime::Handle)>,
+    cascade_root: Option<(String, String)>,
 }
 impl Statement for SessionLifecycle {
     type Value = Option<(Arc<Owner>, String, tokio::runtime::Handle)>;
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
-        vec![self.ordered.clone()]
+        let mut retained: Vec<Arc<dyn std::marker::Send + Sync>> = self
+            .ordered
+            .iter()
+            .cloned()
+            .map(|ordered| ordered as Arc<dyn std::marker::Send + Sync>)
+            .collect();
+        if let Some(producer) = &self.producer {
+            retained.push(producer.clone());
+        }
+        retained
     }
     fn execute(
         &self,
@@ -333,6 +414,14 @@ impl Statement for SessionLifecycle {
             (released.changed, released.notification)
         } else {
             self.guard.validate(connection)?;
+            for extra in &self.additional_guards {
+                extra.validate(connection)?;
+            }
+            if let Some((prefix, root)) = &self.cascade_root
+                && !unarchived_descendants_in_tx(connection, prefix, root)?.is_empty()
+            {
+                return Err(StoreError::SessionBusy);
+            }
             (false, Notification::NONE)
         };
         Ok(Prepared {

@@ -55,6 +55,7 @@ pub use checkpoints::{Checkout, HistoryCheckpoints, handoff, portable};
 mod plugins;
 mod recovery;
 mod retirement;
+pub use retirement::SessionArchive;
 mod subscriptions;
 pub use subscriptions::RootSubscription;
 pub(crate) mod catalog;
