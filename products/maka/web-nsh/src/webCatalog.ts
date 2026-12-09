@@ -126,8 +126,8 @@ export function buildWebUiCatalog() {
           },
           bot: {
             kind: 'command',
-            title: text('Open Bot'),
-            description: text('Your persistent Bot conversation, created on first use'),
+            title: text('Open Baka'),
+            description: text('Your persistent Baka conversation, created on first use'),
             order: 25,
             trigger: 'bot',
           },

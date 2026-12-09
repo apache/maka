@@ -359,9 +359,9 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     entries: () => [
       {
         id: 'bot',
-        title: 'Maka Bot',
-        icon: 'maka',
-        keywords: localizedKeywords(['bot', 'Maka Bot'], 'launcher.keywords.bot'),
+        title: tr('Baka'),
+        icon: 'baka',
+        keywords: localizedKeywords(['baka', 'bot', 'Baka'], 'launcher.keywords.bot'),
         detail: unread()?.preview,
         unread: unread() !== null,
         trailing: unread() ? messageTime(unread()!.at) : undefined,

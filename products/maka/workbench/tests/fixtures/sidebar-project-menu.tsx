@@ -87,7 +87,7 @@ function Fixture() {
     makeProject('p-beta', 'Beta', '/work/beta'),
   ];
   let serverSessions: AgentSession[] = [
-    makeSession('s-bot', 'Maka Bot', '/work/alpha', { projectId: 'p-alpha' }),
+    makeSession('s-bot', 'Baka', '/work/alpha', { projectId: 'p-alpha' }),
     makeSession('s-bot-worker', 'Bot task', '/work/alpha', {
       projectId: 'p-alpha',
       parentSessionId: 's-bot',

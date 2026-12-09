@@ -50,7 +50,7 @@ function returnedSample(reply: OperationReply): SampleResult {
   if ('diagnostic' in failure) {
     throw Error(
       failure.diagnostic === 'agent_sample_model_unavailable'
-        ? tr('Select a model for Maka Bot first.')
+        ? tr('Select a model for Baka first.')
         : failure.diagnostic,
     );
   }

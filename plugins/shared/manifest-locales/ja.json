@@ -57,7 +57,7 @@
   "pkg.maka.file-search.displayName": "ファイル検索",
   "pkg.maka.notes.description": "リッチメディア、インタラクティブブロック、ワークスペース Markdown の統合編集に対応した Agent ネイティブのライブドキュメント。",
   "pkg.maka.notes.displayName": "ノート",
-  "pkg.maka.quick-chat.description": "クイックランチャーから Maka Bot とチャットしたり、最近のセッションを再開したり、ロールを指定して新しい会話を始められます。",
+  "pkg.maka.quick-chat.description": "クイックランチャーから Baka とチャットしたり、最近のセッションを再開したり、ロールを指定して新しい会話を始められます。",
   "pkg.maka.quick-chat.displayName": "クイックチャット",
   "pkg.maka.quick-library.description": "設定で管理するスニペットやリンクをクイックランチャーからすぐに検索できます。",
   "pkg.maka.quick-library.displayName": "クイックライブラリ",
@@ -103,7 +103,7 @@
   "title.Network": "ネットワーク",
   "title.New conversation": "新しい会話",
   "title.Notes": "メモ",
-  "title.Open Bot": "Bot を開く",
+  "title.Open Baka": "Baka を開く",
   "title.Open live notes in the right stage": "右側のステージでライブノートを開く",
   "title.Plugins": "プラグイン",
   "title.Quick Links": "クイックリンク",
@@ -133,5 +133,5 @@
   "title.Web search": "ウェブ検索",
   "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "ノートに書き込む",
-  "title.Your persistent Bot conversation, created on first use": "初回利用時に作成される常駐 Bot との会話"
+  "title.Your persistent Baka conversation, created on first use": "初回利用時に作成される常駐 Baka との会話"
 }

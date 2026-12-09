@@ -57,7 +57,7 @@
   "pkg.maka.file-search.displayName": "Поиск файлов",
   "pkg.maka.notes.description": "Интерактивные документы с поддержкой медиа, интерактивных блоков и единого редактирования Markdown в рабочей области.",
   "pkg.maka.notes.displayName": "Заметки",
-  "pkg.maka.quick-chat.description": "Общайтесь с Maka Bot, возвращайтесь к недавним сессиям или начинайте новый диалог с ролью из быстрого запуска.",
+  "pkg.maka.quick-chat.description": "Общайтесь с Baka, возвращайтесь к недавним сессиям или начинайте новый диалог с ролью из быстрого запуска.",
   "pkg.maka.quick-chat.displayName": "Быстрый чат",
   "pkg.maka.quick-library.description": "Фрагменты и ссылки из «Настроек», доступные в один запрос через быстрый запуск.",
   "pkg.maka.quick-library.displayName": "Быстрая библиотека",
@@ -103,7 +103,7 @@
   "title.Network": "Сеть",
   "title.New conversation": "Новый диалог",
   "title.Notes": "Заметки",
-  "title.Open Bot": "Открыть Bot",
+  "title.Open Baka": "Открыть Baka",
   "title.Open live notes in the right stage": "Открыть живые заметки на правой панели",
   "title.Plugins": "Плагины",
   "title.Quick Links": "Быстрые ссылки",
@@ -133,5 +133,5 @@
   "title.Web search": "Поиск в интернете",
   "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "Записать заметку",
-  "title.Your persistent Bot conversation, created on first use": "Ваш постоянный диалог с Bot, создаваемый при первом использовании"
+  "title.Your persistent Baka conversation, created on first use": "Ваш постоянный диалог с Baka, создаваемый при первом использовании"
 }
