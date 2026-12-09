@@ -4294,5 +4294,20 @@
   "Initializing WSL environment…": "WSL 환경 초기화 중…",
   "Starting WSL Host…": "WSL 호스트 시작 중…",
   "Back to Windows": "Windows로 돌아가기",
-  "Could not connect to WSL.": "WSL에 연결할 수 없습니다."
+  "Could not connect to WSL.": "WSL에 연결할 수 없습니다.",
+  "Subtool": "하위 도구",
+  "Subcalls": "하위 호출",
+  "Compaction": "압축",
+  "Timing": "타이밍",
+  "Overview": "개요",
+  "Raw": "원본",
+  "Throughput": "처리량",
+  "Generation": "생성",
+  "Turn {n}": "턴 {n}",
+  "Request #{n}": "요청 #{n}",
+  "Compaction #{n}": "압축 #{n}",
+  "Use actual duration on timeline": "타임라인에 실제 소요 시간 표시",
+  "Reset timeline zoom": "타임라인 확대/축소 초기화",
+  "{count} records": "기록 {count}개",
+  "Token usage": "사용량"
 }

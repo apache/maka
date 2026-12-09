@@ -1081,6 +1081,27 @@ export function SidebarToggle(props: { expanded: boolean; toggle(): void }) {
   );
 }
 
+/** Segmented container for pane header views (Chat / Trajectory). */
+export function ViewSegmentGroup(props: { children: JSX.Element }) {
+  return (
+    <View
+      role="tablist"
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 2,
+        padding: 2,
+        borderRadius: radius(8),
+        backgroundColor: C.surface,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
 /** One segment of a pane's views in its header: a compact segmented control. */
 export function ViewSegment(props: { label: string; selected: boolean; onPress: () => void }) {
   return (
@@ -1090,21 +1111,28 @@ export function ViewSegment(props: { label: string; selected: boolean; onPress: 
       selected={props.selected}
       onPress={props.onPress}
       style={{
-        height: 28,
-        paddingHorizontal: 8,
-        borderRadius: radius(8),
+        height: 24,
+        paddingHorizontal: 9,
+        borderRadius: radius(6),
         justifyContent: 'center',
-        backgroundColor: props.selected ? C.card : 'transparent',
+        backgroundColor: props.selected ? C.background : 'transparent',
+        ...(props.selected
+          ? {
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+            }
+          : {}),
       }}
-      hoverStyle={quietHoverStyle()}
+      hoverStyle={props.selected ? {} : quietHoverStyle()}
       activeStyle={quietActiveStyle()}
       focusStyle={quietFocusStyle()}
     >
       <Text
         style={{
-          ...captionTextStyle,
-          color: props.selected ? C.text : C.secondary,
-          fontWeight: props.selected ? fontWeights.medium : undefined,
+          fontSize: 12,
+          lineHeight: 16,
+          color: props.selected ? C.text : C.muted,
+          fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
         }}
       >
         {props.label}

@@ -4294,5 +4294,20 @@
   "Initializing WSL environment…": "Инициализация окружения WSL…",
   "Starting WSL Host…": "Запуск хоста WSL…",
   "Back to Windows": "Вернуться в Windows",
-  "Could not connect to WSL.": "Не удалось подключиться к WSL."
+  "Could not connect to WSL.": "Не удалось подключиться к WSL.",
+  "Subtool": "Подвызов",
+  "Subcalls": "Подвызовы",
+  "Compaction": "Сжатие",
+  "Timing": "Тайминги",
+  "Overview": "Обзор",
+  "Raw": "Исходный вид",
+  "Throughput": "Скорость",
+  "Generation": "Генерация",
+  "Turn {n}": "Ход {n}",
+  "Request #{n}": "Запрос #{n}",
+  "Compaction #{n}": "Сжатие #{n}",
+  "Use actual duration on timeline": "Показывать реальную длительность на шкале",
+  "Reset timeline zoom": "Сбросить масштаб шкалы",
+  "{count} records": "{count} записей",
+  "Token usage": "Использование"
 }

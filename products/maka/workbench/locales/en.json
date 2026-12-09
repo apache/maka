@@ -4294,5 +4294,20 @@
   "Initializing WSL environment…": "Initializing WSL environment…",
   "Starting WSL Host…": "Starting WSL Host…",
   "Back to Windows": "Back to Windows",
-  "Could not connect to WSL.": "Could not connect to WSL."
+  "Could not connect to WSL.": "Could not connect to WSL.",
+  "Subtool": "Subtool",
+  "Subcalls": "Subcalls",
+  "Compaction": "Compaction",
+  "Timing": "Timing",
+  "Overview": "Overview",
+  "Raw": "Raw",
+  "Throughput": "Throughput",
+  "Generation": "Generation",
+  "Turn {n}": "Turn {n}",
+  "Request #{n}": "Request #{n}",
+  "Compaction #{n}": "Compaction #{n}",
+  "Use actual duration on timeline": "Use actual duration on timeline",
+  "Reset timeline zoom": "Reset timeline zoom",
+  "{count} records": "{count} records",
+  "Token usage": "Usage"
 }

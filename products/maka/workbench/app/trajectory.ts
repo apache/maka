@@ -28,8 +28,26 @@ import {
 } from './processGroups.ts';
 
 export type ScopedTrajectoryRequest = { turnKey: string; request: AgentHistoryRequest };
+
+export type TrajectoryRecordKind =
+  | 'user'
+  | 'assistant'
+  | 'thinking'
+  | 'tool'
+  | 'subtool'
+  | 'context'
+  | 'system'
+  | 'compaction'
+  | 'failure';
+
 export type TrajectoryDetailEntry =
-  | { kind: 'trajectory-request'; key: string; turnKey: string; request: AgentHistoryRequest }
+  | {
+      kind: 'trajectory-request';
+      key: string;
+      turnKey: string;
+      requestIndex: number;
+      request: AgentHistoryRequest;
+    }
   | {
       kind: 'trajectory-record';
       key: string;
@@ -37,13 +55,18 @@ export type TrajectoryDetailEntry =
       rowId: string;
       toolKey?: string;
       ancestorToolKeys: string[];
+      subcallCount: number;
     };
+
 export type TrajectoryEntry =
   | TrajectoryDetailEntry
   | {
       kind: 'trajectory-turn';
       key: string;
       turnKey: string;
+      turnIndex: number;
+      recordCount: number;
+      requestCount: number;
       turn: TurnPresentation;
       rowId: string;
     };
@@ -52,6 +75,32 @@ export const trajectoryTurnKey = (turnKey: string) => `trajectory/turn/${turnKey
 export const trajectoryRecordKey = (rowId: string) => `trajectory/record/${rowId}`;
 const trajectoryToolKey = (turnKey: string | null, toolId: string) =>
   JSON.stringify([turnKey, toolId]);
+
+export function trajectoryRecordKind(
+  row: Pick<ProcessRow, 'role' | 'field' | 'tool'>,
+): TrajectoryRecordKind {
+  if (row.tool) {
+    return (row.tool.call?.ancestorToolUseIds.length ?? 0) > 0 ? 'subtool' : 'tool';
+  }
+  if (row.role === 'tool_call' || row.role === 'tool_result') return 'tool';
+  if (row.field === 'thinking') return 'thinking';
+  switch (row.role) {
+    case 'user':
+      return 'user';
+    case 'assistant':
+      return 'assistant';
+    case 'compaction':
+      return 'compaction';
+    case 'system':
+      return 'system';
+    case 'context':
+      return 'context';
+    case 'failure':
+      return 'failure';
+    default:
+      return 'context';
+  }
+}
 
 /** The ordered rows precede Chat's grouping, folding, and retry coalescing. */
 export function projectTrajectory(
@@ -67,29 +116,45 @@ export function projectTrajectory(
     const turn = historyTurnKey(row);
     if (turn !== undefined && !firstRows.has(turn)) firstRows.set(turn, rowId);
   }
-  const turns = new Set<string>();
+  const turnEntries = new Map<string, Extract<TrajectoryEntry, { kind: 'trajectory-turn' }>>();
+  let turnCounter = 0;
+  let requestCounter = 0;
+
   const beginTurn = (turnKey: string) => {
-    if (turns.has(turnKey)) return;
-    turns.add(turnKey);
-    entries.push({
+    if (turnEntries.has(turnKey)) return;
+    turnCounter += 1;
+    const turnEntry: Extract<TrajectoryEntry, { kind: 'trajectory-turn' }> = {
       kind: 'trajectory-turn',
       key: trajectoryTurnKey(turnKey),
       turnKey,
+      turnIndex: turnCounter,
+      recordCount: 0,
+      requestCount: 0,
       turn: projection.turns.get(turnKey)!,
       rowId: firstRows.get(turnKey)!,
-    });
+    };
+    turnEntries.set(turnKey, turnEntry);
+    entries.push(turnEntry);
   };
+
   let nextRequest = 0;
   const emitRequest = ({ turnKey, request }: ScopedTrajectoryRequest) => {
     if (!firstRows.has(turnKey)) return;
     beginTurn(turnKey);
+    requestCounter += 1;
+    const owner = turnEntries.get(turnKey);
+    if (owner) owner.requestCount += 1;
     entries.push({
       kind: 'trajectory-request',
       key: `trajectory/request/${JSON.stringify([turnKey, request.attemptId])}`,
       turnKey,
+      requestIndex: requestCounter,
       request,
     });
   };
+
+  const subcallCounts = new Map<string, number>();
+
   for (const [rowId, row] of projection.rowsById) {
     const order = displayOrder(row);
     while (
@@ -102,19 +167,34 @@ export function projectTrajectory(
     const turnKey = historyTurnKey(row) ?? null;
     if (turnKey !== null) beginTurn(turnKey);
     if (row.field === 'thinking' && !row.text.trim()) continue;
+    if (turnKey !== null) {
+      const owner = turnEntries.get(turnKey);
+      if (owner) owner.recordCount += 1;
+    }
     const tool = row.tool;
+    const ancestorToolKeys =
+      tool?.call?.ancestorToolUseIds.map((id) => trajectoryToolKey(turnKey, id)) ?? [];
+    for (const ancestor of ancestorToolKeys) {
+      subcallCounts.set(ancestor, (subcallCounts.get(ancestor) ?? 0) + 1);
+    }
     entries.push({
       kind: 'trajectory-record',
       key: trajectoryRecordKey(rowId),
       rowId,
       turnKey,
       toolKey: tool ? trajectoryToolKey(turnKey, tool.toolUseId) : undefined,
-      ancestorToolKeys:
-        tool?.call?.ancestorToolUseIds.map((id) => trajectoryToolKey(turnKey, id)) ?? [],
+      ancestorToolKeys,
+      subcallCount: 0,
     });
   }
   for (; nextRequest < orderedRequests.length; nextRequest++)
     emitRequest(orderedRequests[nextRequest]);
+
+  for (const entry of entries) {
+    if (entry.kind === 'trajectory-record' && entry.toolKey) {
+      entry.subcallCount = subcallCounts.get(entry.toolKey) ?? 0;
+    }
+  }
   return entries;
 }
 
@@ -170,6 +250,37 @@ export function trajectoryRecordMatches(
 }
 
 export type TrajectoryRange = { start: number; end: number };
+export type TrajectoryTimelineMode = 'sequence' | 'duration';
+export type TrajectoryTimelineLane = 0 | 1 | 2;
+
+export type TrajectoryTimelineSpan = {
+  key: string;
+  turnKey: string | null;
+  lane: TrajectoryTimelineLane;
+  kind: TrajectoryRecordKind | 'request';
+  start: number;
+  end: number;
+  firstToken?: number;
+  timestamp?: number;
+  durationMs?: number;
+  firstTokenMs?: number;
+  outcome?: 'error' | 'aborted';
+  running?: boolean;
+};
+
+export type TrajectoryTimelineBoundary = {
+  key: string;
+  turnKey: string;
+  turnIndex: number;
+  at: number;
+};
+
+export type TrajectoryTimeline = {
+  mode: TrajectoryTimelineMode;
+  domain: TrajectoryRange | null;
+  spans: TrajectoryTimelineSpan[];
+  turnBoundaries: TrajectoryTimelineBoundary[];
+};
 
 export function trajectoryOverlaps(range: TrajectoryRange, start: number, end = start): boolean {
   return start <= range.end && end >= range.start;
@@ -189,53 +300,273 @@ export function trajectoryZoom(
   return { start, end: start + width };
 }
 
-export function trajectoryTimeline(entries: readonly TrajectoryEntry[]) {
-  type Point = {
-    key: string;
-    start: number;
-    end?: number;
-    firstToken?: number;
-    outcome?: 'error' | 'aborted';
-  };
-  const turns: Point[] = [];
-  const requests: Point[] = [];
+function laneForKind(kind: TrajectoryRecordKind | 'request'): TrajectoryTimelineLane {
+  if (kind === 'tool' || kind === 'subtool') return 2;
+  if (
+    kind === 'request' ||
+    kind === 'assistant' ||
+    kind === 'thinking' ||
+    kind === 'compaction' ||
+    kind === 'failure'
+  ) {
+    return 1;
+  }
+  return 0;
+}
+
+type TimelineRowInfo = Pick<ProcessRow, 'role' | 'field' | 'tool'> & {
+  timestamp?: number;
+  closedAt?: number | null;
+};
+
+export function trajectoryTimeline(
+  entries: readonly TrajectoryEntry[],
+  rowOf?: (rowId: string) => TimelineRowInfo | undefined,
+  mode: TrajectoryTimelineMode = 'sequence',
+): TrajectoryTimeline {
+  const turnMeta = new Map<string, { key: string; turnIndex: number }>();
   for (const entry of entries) {
-    if (entry.kind === 'trajectory-turn' && entry.turn.timing) {
-      const { startedAt, finished } = entry.turn.timing;
-      turns.push({
-        key: entry.key,
-        start: startedAt,
-        end: finished?.at,
-        outcome:
-          finished?.outcome === 'failed'
-            ? 'error'
-            : finished?.outcome === 'aborted'
-              ? 'aborted'
-              : undefined,
-      });
+    if (entry.kind === 'trajectory-turn') {
+      turnMeta.set(entry.turnKey, { key: entry.key, turnIndex: entry.turnIndex });
     }
+  }
+
+  if (mode === 'sequence') {
+    const spans: TrajectoryTimelineSpan[] = [];
+    const turnBoundaries: TrajectoryTimelineBoundary[] = [];
+    const seenTurns = new Set<string>();
+
+    const markTurn = (turnKey: string | null, at: number) => {
+      if (turnKey === null || seenTurns.has(turnKey)) return;
+      seenTurns.add(turnKey);
+      const meta = turnMeta.get(turnKey);
+      if (meta) turnBoundaries.push({ key: meta.key, turnKey, turnIndex: meta.turnIndex, at });
+    };
+
+    for (const entry of entries) {
+      if (entry.kind === 'trajectory-request') {
+        const { startedAt, firstTokenAt, finished } = entry.request;
+        const durationMs =
+          startedAt != null && finished ? Math.max(0, finished.at - startedAt) : undefined;
+        const firstTokenMs =
+          startedAt != null && firstTokenAt != null && firstTokenAt >= startedAt
+            ? firstTokenAt - startedAt
+            : undefined;
+        const ttftRatio =
+          firstTokenMs != null && durationMs != null && durationMs > 0
+            ? Math.min(1, firstTokenMs / durationMs)
+            : undefined;
+        const seq = spans.length;
+        markTurn(entry.turnKey, seq);
+        spans.push({
+          key: entry.key,
+          turnKey: entry.turnKey,
+          lane: 1,
+          kind: 'request',
+          start: seq,
+          end: seq + 1,
+          firstToken: ttftRatio != null ? seq + ttftRatio : undefined,
+          timestamp: startedAt ?? undefined,
+          durationMs,
+          firstTokenMs,
+          outcome:
+            finished?.outcome === 'error' || finished?.outcome === 'aborted'
+              ? finished.outcome
+              : undefined,
+          running: finished == null,
+        });
+      } else if (entry.kind === 'trajectory-record') {
+        const row = rowOf?.(entry.rowId);
+        if (!row) continue;
+        const kind = trajectoryRecordKind(row);
+        const seq = spans.length;
+        markTurn(entry.turnKey, seq);
+        const isError = Boolean(
+          row.tool?.result?.isError ||
+            row.tool?.result?.settlement === 'rejected' ||
+            row.role === 'failure',
+        );
+        const durationMs =
+          row.timestamp != null && row.closedAt != null && row.closedAt >= row.timestamp
+            ? row.closedAt - row.timestamp
+            : undefined;
+        spans.push({
+          key: entry.key,
+          turnKey: entry.turnKey,
+          lane: laneForKind(kind),
+          kind,
+          start: seq,
+          end: seq + 1,
+          timestamp: row.timestamp,
+          durationMs,
+          outcome: isError ? 'error' : undefined,
+          running: Boolean(row.tool?.call?.pending && !row.tool?.result),
+        });
+      }
+    }
+
+    const domain = spans.length > 0 ? { start: 0, end: spans.length } : null;
+    return { mode, domain, spans, turnBoundaries };
+  }
+
+  type RawSpan = TrajectoryTimelineSpan & { rawStart: number; rawEnd: number; rawFirst?: number };
+  const raw: RawSpan[] = [];
+  for (const entry of entries) {
     if (entry.kind === 'trajectory-request' && entry.request.startedAt != null) {
       const { startedAt, firstTokenAt, finished } = entry.request;
-      requests.push({
+      const rawEnd = Math.max(startedAt, finished?.at ?? firstTokenAt ?? startedAt);
+      const durationMs = finished ? Math.max(0, finished.at - startedAt) : undefined;
+      const firstTokenMs =
+        firstTokenAt != null && firstTokenAt >= startedAt ? firstTokenAt - startedAt : undefined;
+      raw.push({
         key: entry.key,
+        turnKey: entry.turnKey,
+        lane: 1,
+        kind: 'request',
         start: startedAt,
-        end: finished?.at,
-        firstToken: firstTokenAt ?? undefined,
+        end: rawEnd,
+        rawStart: startedAt,
+        rawEnd,
+        rawFirst:
+          firstTokenAt != null && firstTokenAt >= startedAt && firstTokenAt <= rawEnd
+            ? firstTokenAt
+            : undefined,
+        timestamp: startedAt,
+        durationMs,
+        firstTokenMs,
         outcome:
           finished?.outcome === 'error' || finished?.outcome === 'aborted'
             ? finished.outcome
             : undefined,
+        running: finished == null,
+      });
+    } else if (entry.kind === 'trajectory-record') {
+      const row = rowOf?.(entry.rowId);
+      if (!row || row.timestamp == null) continue;
+      const kind = trajectoryRecordKind(row);
+      const rawEnd =
+        row.closedAt != null && row.closedAt >= row.timestamp ? row.closedAt : row.timestamp;
+      const durationMs =
+        row.closedAt != null && row.closedAt >= row.timestamp
+          ? row.closedAt - row.timestamp
+          : undefined;
+      const isError = Boolean(
+        row.tool?.result?.isError ||
+          row.tool?.result?.settlement === 'rejected' ||
+          row.role === 'failure',
+      );
+      raw.push({
+        key: entry.key,
+        turnKey: entry.turnKey,
+        lane: laneForKind(kind),
+        kind,
+        start: row.timestamp,
+        end: rawEnd,
+        rawStart: row.timestamp,
+        rawEnd,
+        timestamp: row.timestamp,
+        durationMs,
+        outcome: isError ? 'error' : undefined,
+        running: Boolean(row.tool?.call?.pending && !row.tool?.result),
       });
     }
   }
+
+  if (raw.length === 0) {
+    return { mode, domain: null, spans: [], turnBoundaries: [] };
+  }
+
+  const ordered = raw
+    .map((item, idx) => ({ item, idx }))
+    .toSorted((a, b) => a.item.rawStart - b.item.rawStart || a.idx - b.idx)
+    .map(({ item }) => item);
+
+  let activeMs = 0;
+  let unionEnd = ordered[0].rawStart;
+  for (const item of ordered) {
+    const start = Math.max(item.rawStart, unionEnd);
+    if (item.rawEnd > start) activeMs += item.rawEnd - start;
+    if (item.rawEnd > unionEnd) unionEnd = item.rawEnd;
+  }
+  const maxIdleGapMs = Math.min(3_000, Math.max(400, Math.round(activeMs * 0.04)));
+
+  let removedIdle = 0;
+  let coveredUntil: number | null = null;
+  const spans: TrajectoryTimelineSpan[] = [];
+  const turnBoundaries: TrajectoryTimelineBoundary[] = [];
+  const seenTurns = new Set<string>();
+
+  for (const item of ordered) {
+    if (coveredUntil !== null && item.rawStart > coveredUntil + maxIdleGapMs) {
+      removedIdle += item.rawStart - coveredUntil - maxIdleGapMs;
+    }
+    const start = item.rawStart - removedIdle;
+    const end = item.rawEnd - removedIdle;
+    const firstToken = item.rawFirst != null ? item.rawFirst - removedIdle : undefined;
+    if (coveredUntil === null || item.rawEnd > coveredUntil) {
+      coveredUntil = item.rawEnd;
+    }
+    if (item.turnKey !== null && !seenTurns.has(item.turnKey)) {
+      seenTurns.add(item.turnKey);
+      const meta = turnMeta.get(item.turnKey);
+      if (meta)
+        turnBoundaries.push({
+          key: meta.key,
+          turnKey: item.turnKey,
+          turnIndex: meta.turnIndex,
+          at: start,
+        });
+    }
+    spans.push({
+      key: item.key,
+      turnKey: item.turnKey,
+      lane: item.lane,
+      kind: item.kind,
+      start,
+      end,
+      firstToken,
+      timestamp: item.timestamp,
+      durationMs: item.durationMs,
+      firstTokenMs: item.firstTokenMs,
+      outcome: item.outcome,
+      running: item.running,
+    });
+  }
+
   let first = Infinity;
   let last = -Infinity;
-  for (const points of [turns, requests]) {
-    for (const point of points) {
-      first = Math.min(first, point.start);
-      last = Math.max(last, point.start, point.end ?? point.firstToken ?? point.start);
-    }
+  for (const span of spans) {
+    first = Math.min(first, span.start);
+    last = Math.max(last, span.start, span.end, span.firstToken ?? span.start);
   }
   const domain = Number.isFinite(first) ? { start: first, end: Math.max(first + 1, last) } : null;
-  return { domain, turns, requests };
+  return { mode, domain, spans, turnBoundaries };
+}
+
+export function trajectoryTimelineKeysInRange(
+  timeline: TrajectoryTimeline,
+  range: TrajectoryRange | null,
+): ReadonlySet<string> | null {
+  if (range === null) return null;
+  const keys = new Set<string>();
+  for (const span of timeline.spans) {
+    if (trajectoryOverlaps(range, span.start, span.end)) {
+      keys.add(span.key);
+    }
+  }
+  return keys;
+}
+
+export function trajectoryTimelineTurnsInRange(
+  timeline: TrajectoryTimeline,
+  range: TrajectoryRange | null,
+): ReadonlySet<string> | null {
+  if (range === null) return null;
+  const turns = new Set<string>();
+  for (const span of timeline.spans) {
+    if (span.turnKey !== null && trajectoryOverlaps(range, span.start, span.end)) {
+      turns.add(span.turnKey);
+    }
+  }
+  return turns;
 }
