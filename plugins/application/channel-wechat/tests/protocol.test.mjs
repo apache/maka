@@ -532,3 +532,62 @@ test('decodeGetUpdatesResponse skips malformed or over-limit entries without abo
     (err) => err.kind === 'protocol',
   );
 });
+
+test('parseIlinkJson preserves exact 64-bit integer message_id values without corrupting strings or syntax errors', () => {
+  const rawBody = `{
+    "ret": 0,
+    "get_updates_buf": "cur-64",
+    "msgs": [
+      {
+        "message_type": 1,
+        "message_id": 7441535359615655688,
+        "from_user_id": "wx_user@im.wechat",
+        "context_token": "ctx-1",
+        "item_list": [{ "type": 1, "text_item": { "text": "literal \\"message_id\\": 7441535359615655688 stays intact" } }]
+      },
+      {
+        "message_type": 1,
+        "message_id": 7441535359615655689,
+        "from_user_id": "wx_user@im.wechat",
+        "context_token": "ctx-2",
+        "item_list": [{ "type": 1, "text_item": { "text": "adjacent id" } }]
+      },
+      {
+        "message_type": 1,
+        "\\u006dessage_id": 18446744073709551615,
+        "from_user_id": "wx_user@im.wechat",
+        "context_token": "ctx-3",
+        "item_list": [{ "type": 1, "text_item": { "text": "uint64 max" } }]
+      },
+      {
+        "message_type": 1,
+        "message_id": -9223372036854775808,
+        "from_user_id": "wx_user@im.wechat",
+        "context_token": "ctx-4",
+        "item_list": [{ "type": 1, "text_item": { "text": "int64 min" } }]
+      },
+      {
+        "message_type": 1,
+        "message_id": 12.34,
+        "from_user_id": "wx_user@im.wechat",
+        "context_token": "ctx-5",
+        "item_list": [{ "type": 1, "text_item": { "text": "float rejected" } }]
+      }
+    ]
+  }`;
+
+  const parsed = protocol.parseIlinkJson(rawBody);
+  const batch = protocol.decodeGetUpdatesResponse(parsed, 'cur-prev');
+  assert.equal(batch.skippedCount, 1);
+  assert.deepEqual(
+    batch.messages.map((m) => m.externalMessageId),
+    ['7441535359615655688', '7441535359615655689', '18446744073709551615', '-9223372036854775808'],
+  );
+  assert.equal(batch.messages[0].text, 'literal "message_id": 7441535359615655688 stays intact');
+
+  // Invalid JSON must still throw SyntaxError instead of being turned into strings.
+  assert.throws(() => protocol.parseIlinkJson('{"message_id": 0123}'), SyntaxError);
+  assert.throws(() => protocol.parseIlinkJson('{"message_id": 123abc}'), SyntaxError);
+  assert.throws(() => protocol.parseIlinkJson('{"message_id": -}'), SyntaxError);
+  assert.throws(() => protocol.parseIlinkJson('{"message_id": "unclosed'), SyntaxError);
+});
