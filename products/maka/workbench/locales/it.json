@@ -4261,5 +4261,15 @@
   "Could not update the plugin.": "Impossibile aggiornare il plugin.",
   "Could not remove the plugin.": "Impossibile rimuovere il plugin.",
   "Remove plugin": "Rimuovi plugin",
-  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "Rimuove il plugin e tutte le sue istanze da questo Host. Le altre impostazioni rimangono invariate."
+  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "Rimuove il plugin e tutte le sue istanze da questo Host. Le altre impostazioni rimangono invariate.",
+  "Automatically check and download updates": "Verifica e scarica automaticamente gli aggiornamenti",
+  "Check for and download updates in the background.": "Verifica e scarica gli aggiornamenti in background.",
+  "Schedule daily restart to install updates": "Pianifica riavvio giornaliero per installare gli aggiornamenti",
+  "Restart at the scheduled time when no tasks are running.": "Riavvia all'orario pianificato quando non ci sono attività in corso.",
+  "Daily restart time": "Orario di riavvio giornaliero",
+  "Restart hour": "Ora di riavvio",
+  "Restart minute": "Minuto di riavvio",
+  "Restarting in {seconds}s to update to {version}": "Riavvio tra {seconds} s per aggiornare a {version}",
+  "Restart now": "Riavvia ora",
+  "Skip this time": "Salta questa volta"
 }

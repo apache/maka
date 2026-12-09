@@ -560,7 +560,12 @@ struct Dispatch {
 }
 
 pub(super) enum Command {
+    IsIdle {
+        allow_observations: bool,
+        reply: oneshot::Sender<Result<bool>>,
+    },
     ShutdownIdle {
+        allow_observations: bool,
         reply: oneshot::Sender<Result<bool>>,
     },
     CaptureImport {
@@ -1019,10 +1024,37 @@ impl Application {
         self.stop.cancel();
         self.wait_closed().await
     }
+    /// Read-only check for whether invocations and native background work are
+    /// currently idle without committing retirement or interrupting execution.
+    /// When `allow_observations` is true, passive read-only subscriptions (such
+    /// as open idle desktop UI watches) do not count as busy work.
+    pub async fn is_idle(&self, allow_observations: bool) -> Result<bool> {
+        if self.client.snapshot().closing {
+            return Ok(false);
+        }
+        let (reply, receive) = oneshot::channel();
+        self.client
+            .dispatch
+            .commands
+            .send(Command::IsIdle {
+                allow_observations,
+                reply,
+            })
+            .map_err(|_| "Host owner disappeared before idle check".to_string())?;
+        receive
+            .await
+            .map_err(|_| "Host owner disappeared before idle check".to_string())?
+    }
     /// Atomically retire only if invocations and native background work are
     /// idle. A busy result preserves admission. Success awaits real cleanup;
     /// dropping this observer never cancels an already committed retirement.
     pub async fn shutdown_if_idle(&self) -> Result<bool> {
+        self.shutdown_if_idle_with_options(false).await
+    }
+    /// Like [`Self::shutdown_if_idle`], optionally allowing passive read-only
+    /// observation subscriptions to be cancelled once all active work and
+    /// native background producers are verified idle.
+    pub async fn shutdown_if_idle_with_options(&self, allow_observations: bool) -> Result<bool> {
         if self.client.snapshot().closing {
             self.wait_closed().await?;
             return Ok(true);
@@ -1031,7 +1063,10 @@ impl Application {
         self.client
             .dispatch
             .commands
-            .send(Command::ShutdownIdle { reply })
+            .send(Command::ShutdownIdle {
+                allow_observations,
+                reply,
+            })
             .map_err(|_| "Host owner disappeared before idle retirement".to_string())?;
         if !receive
             .await

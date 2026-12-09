@@ -52,11 +52,38 @@ impl Drop for Connection {
     }
 }
 impl Host {
+    /// Non-destructive check for whether the Host has no active background
+    /// tasks or invocations in flight, without disconnecting desktop clients.
+    pub async fn is_idle(&self, allow_observations: bool) -> Result<bool> {
+        if self.stop.is_cancelled() {
+            return Ok(false);
+        }
+        let _gate = self.access_gate.lock().await;
+        if self.stop.is_cancelled() {
+            return Ok(false);
+        }
+        self.application.is_idle(allow_observations).await
+    }
     pub async fn retire(
         &self,
         interrupt: bool,
         allow_idle_connections: bool,
         refuse_active_sessions: bool,
+    ) -> Result<bool> {
+        self.retire_with_options(
+            interrupt,
+            allow_idle_connections,
+            refuse_active_sessions,
+            false,
+        )
+        .await
+    }
+    pub async fn retire_with_options(
+        &self,
+        interrupt: bool,
+        allow_idle_connections: bool,
+        refuse_active_sessions: bool,
+        allow_observations: bool,
     ) -> Result<bool> {
         if !interrupt {
             let mut updates = self.application.client().updates;
@@ -102,7 +129,10 @@ impl Host {
             return Ok(true);
         }
         // Never cancel accepted execution just to manufacture an idle result.
-        let result = self.application.shutdown_if_idle().await;
+        let result = self
+            .application
+            .shutdown_if_idle_with_options(allow_observations)
+            .await;
         if matches!(result, Ok(true)) || self.application.client().snapshot().closing {
             self.stop.cancel();
         }

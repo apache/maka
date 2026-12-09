@@ -512,10 +512,14 @@ async fn native_peers_can_call_but_cannot_control_the_host_and_are_revocable() {
             previous: configuration.clone(),
             configuration,
         },
+        Request::IdleStatus {
+            allow_observations: true,
+        },
         Request::Retire {
             interrupt: true,
             allow_idle_connections: true,
             refuse_active_sessions: false,
+            allow_observations: false,
         },
         Request::Quit {
             session: connected.session,

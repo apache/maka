@@ -7410,6 +7410,7 @@ dependencies = [
  "clipboard-win",
  "dispatch2",
  "embed-resource",
+ "jiff 1.0.3",
  "libc",
  "maka-app-client",
  "maka-event-log",

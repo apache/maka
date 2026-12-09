@@ -800,6 +800,11 @@ impl Host {
                 drop(gate);
                 wire::write(&mut output, &Response::Status(self.status())).await
             }
+            Request::IdleStatus { allow_observations } => {
+                authority.local()?;
+                let result = self.is_idle(allow_observations).await;
+                wire::write(&mut output, &Response::Idle(result)).await
+            }
             Request::Publication {
                 include_authorized_methods,
             } => {
@@ -945,10 +950,16 @@ impl Host {
                 interrupt,
                 allow_idle_connections,
                 refuse_active_sessions,
+                allow_observations,
             } => {
                 authority.local()?;
                 let result = self
-                    .retire(interrupt, allow_idle_connections, refuse_active_sessions)
+                    .retire_with_options(
+                        interrupt,
+                        allow_idle_connections,
+                        refuse_active_sessions,
+                        allow_observations,
+                    )
                     .await;
                 wire::write(&mut output, &Response::Retired(result)).await
             }

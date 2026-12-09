@@ -4261,5 +4261,15 @@
   "Could not update the plugin.": "无法更新此插件。",
   "Could not remove the plugin.": "无法移除此插件。",
   "Remove plugin": "移除插件",
-  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "这将从此 Host 移除该插件及其所有实例，你的其他设置保持不变。"
+  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "这将从此 Host 移除该插件及其所有实例，你的其他设置保持不变。",
+  "Automatically check and download updates": "自动检查并下载更新",
+  "Check for and download updates in the background.": "在后台自动检查并下载更新。",
+  "Schedule daily restart to install updates": "每日定时重启安装更新",
+  "Restart at the scheduled time when no tasks are running.": "在设定时间且无运行中任务时自动重启。",
+  "Daily restart time": "每日重启时间",
+  "Restart hour": "重启小时",
+  "Restart minute": "重启分钟",
+  "Restarting in {seconds}s to update to {version}": "将在 {seconds} 秒后自动重启更新至 {version}",
+  "Restart now": "立即重启",
+  "Skip this time": "跳过本次"
 }

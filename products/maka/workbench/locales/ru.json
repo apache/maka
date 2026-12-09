@@ -4261,5 +4261,15 @@
   "Could not update the plugin.": "Не удалось обновить плагин.",
   "Could not remove the plugin.": "Не удалось удалить плагин.",
   "Remove plugin": "Удалить плагин",
-  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "Плагин и все его экземпляры будут удалены с этого Host. Остальные настройки останутся без изменений."
+  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "Плагин и все его экземпляры будут удалены с этого Host. Остальные настройки останутся без изменений.",
+  "Automatically check and download updates": "Автоматически проверять и загружать обновления",
+  "Check for and download updates in the background.": "Проверяет и загружает обновления в фоновом режиме.",
+  "Schedule daily restart to install updates": "Ежедневный запланированный перезапуск для установки обновлений",
+  "Restart at the scheduled time when no tasks are running.": "Перезапускается в заданное время, когда нет активных задач.",
+  "Daily restart time": "Время ежедневного перезапуска",
+  "Restart hour": "Час перезапуска",
+  "Restart minute": "Минута перезапуска",
+  "Restarting in {seconds}s to update to {version}": "Перезапуск через {seconds} с для обновления до {version}",
+  "Restart now": "Перезапустить сейчас",
+  "Skip this time": "Пропустить в этот раз"
 }
