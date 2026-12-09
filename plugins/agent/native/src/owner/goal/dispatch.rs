@@ -231,6 +231,9 @@ impl Owner {
                                 saved.goal.pending = None;
                                 return self.goals.save(saved).await;
                             }
+                            if !self.goal_session_tree_idle(&session).await? {
+                                return Ok(());
+                            }
                             let basis = match self.prepare_goal_continuation(&saved.goal).await {
                                 Ok(basis) => basis,
                                 Err(error) => {
@@ -324,7 +327,7 @@ impl Owner {
             }
             return Ok(());
         }
-        if saved.goal.status != Status::Active || !self.goal_session_idle(&session).await? {
+        if saved.goal.status != Status::Active || !self.goal_session_tree_idle(&session).await? {
             return Ok(());
         }
         saved.goal.meter(self.goal_meter(&session).await?)?;

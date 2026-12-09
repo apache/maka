@@ -248,7 +248,7 @@ impl Owner {
         }
         Ok(())
     }
-    async fn goal_session_idle(&self, session: &str) -> Result<bool, String> {
+    async fn goal_session_tree_idle(&self, session: &str) -> Result<bool, String> {
         let runs = self.runs.state().await;
         if runs.closing {
             return Err("agent_closed".into());
@@ -257,12 +257,10 @@ impl Owner {
             return Ok(false);
         }
         drop(runs);
-        Ok(self
-            .durable
-            .session_quiescence(self.run_owner(), session.to_owned())
+        self.durable
+            .session_tree_admits_run(self.run_owner(), session.to_owned())
             .await
-            .map_err(reason)?
-            .admits_run())
+            .map_err(reason)
     }
     pub(super) async fn retire_goal(&self, session: &str) -> Result<(), String> {
         let _gate = self.goals.gate.lock().await;

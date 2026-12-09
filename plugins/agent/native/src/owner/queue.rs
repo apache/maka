@@ -557,6 +557,15 @@ impl Owner {
                     Err(error)
                         if matches!(
                             error.underlying(),
+                            maka_event_log::StoreError::SessionBusy
+                        ) =>
+                    {
+                        // The descendant's queue or Run transition will wake the scheduler.
+                        return Ok(None);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.underlying(),
                             maka_event_log::StoreError::InvalidTransition(reason)
                                 if reason == GOAL_ALLOWANCE_CHANGED
                         ) =>

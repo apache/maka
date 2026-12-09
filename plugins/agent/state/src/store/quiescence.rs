@@ -105,6 +105,47 @@ impl Store {
             ))
             .await
     }
+
+    pub async fn session_tree_admits_run(
+        &self,
+        owner: RunOwner,
+        session: String,
+    ) -> Result<bool, StoreError> {
+        self.data.query(ReadTreeAdmission(owner, session)).await
+    }
+}
+
+struct ReadTreeAdmission(RunOwner, String);
+impl Query for ReadTreeAdmission {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        Ok(observe(c, &self.0, &self.1)?.admits_run() && descendants_idle(c, &self.0, &self.1)?)
+    }
+}
+
+pub(crate) fn descendants_idle(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+) -> Result<bool, StoreError> {
+    // Walk only this conversation's children through session_catalog_children.
+    // A waiting Run is still live; held input alone will not start a Run.
+    let busy: bool = c.prepare_cached(
+        "WITH RECURSIVE tree(id) AS (
+           SELECT ?2
+           UNION
+           SELECT s.id FROM tree t
+           JOIN session_control s ON json_extract(s.configuration,'$.parentSessionId')=t.id
+           JOIN session_creations r ON r.session_id=s.id AND r.ready=1 AND r.visible=1
+           WHERE s.archived=0
+             AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+         )
+         SELECT EXISTS(SELECT 1 FROM tree t WHERE t.id<>?2 AND (
+           EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=t.id AND w.live=1)
+           OR EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.owner=?1 AND q.session=t.id AND q.state='pending' AND q.lane<>'held')
+         ))",
+    )?.query_row(params![serde_json::to_string(owner)?, session], |row| row.get(0))?;
+    Ok(!busy)
 }
 impl SessionQuiescenceGuard {
     /// The Root composition checks actual owner affinity against this writer;

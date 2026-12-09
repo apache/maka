@@ -1552,6 +1552,7 @@ impl Statement for Admit {
             error,
             StoreError::InvalidTransition(_)
                 | StoreError::EventConflict
+                | StoreError::SessionBusy
                 | StoreError::RevisionConflict { .. }
         )
     }
