@@ -280,6 +280,12 @@ fn bind_images(
                 "Cell image requires an explicitly authorized session copy",
             ));
         }
+        if let Err(error) = identity(relative_path) {
+            if on_invalid == InvalidImagePolicy::Skip {
+                continue;
+            }
+            return Err(error);
+        }
         let (material, already_in_run) = match read::lookup(c, &run_scope, relative_path)? {
             Some(material) => (material, true),
             None => match read::lookup(c, &session_scope, relative_path)? {

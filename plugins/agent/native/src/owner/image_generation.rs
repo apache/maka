@@ -1716,16 +1716,28 @@ mod tests {
             diagnostic: "script threw".into(),
             children: BTreeMap::new(),
             prior_output: Some(maka_agent_facts::cells::CellPriorOutput {
-                content: vec![CellOutput::Image {
-                    image: ImageOutput {
-                        mime_type: "image/png".into(),
-                        reference: StorageRef::SessionFile {
-                            session_id: "other-session".into(),
-                            relative_path: "foreign-art".into(),
+                content: vec![
+                    CellOutput::Image {
+                        image: ImageOutput {
+                            mime_type: "image/png".into(),
+                            reference: StorageRef::SessionFile {
+                                session_id: "other-session".into(),
+                                relative_path: "foreign-art".into(),
+                            },
+                            detail: None,
                         },
-                        detail: None,
                     },
-                }],
+                    CellOutput::Image {
+                        image: ImageOutput {
+                            mime_type: "image/png".into(),
+                            reference: StorageRef::SessionFile {
+                                session_id: session_id.into(),
+                                relative_path: "preview.png".into(),
+                            },
+                            detail: None,
+                        },
+                    },
+                ],
             }),
         })
         .unwrap();
