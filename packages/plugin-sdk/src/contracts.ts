@@ -670,7 +670,7 @@ export const contracts: {
                   },
                   hasActiveChildren: {
                     description:
-                      'Whether at least one direct unarchived child conversation is currently working.',
+                      'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
                   },
@@ -63955,7 +63955,7 @@ export const contracts: {
                   },
                   hasActiveChildren: {
                     description:
-                      'Whether at least one direct unarchived child conversation is currently working.',
+                      'Whether an unarchived descendant conversation is currently working.',
                     type: 'boolean',
                     default: false,
                   },

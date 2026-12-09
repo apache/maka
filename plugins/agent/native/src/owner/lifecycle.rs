@@ -427,7 +427,7 @@ impl Statement for SessionLifecycle {
         Ok(Prepared {
             value: self.cleanup.clone(),
             changed,
-            notification,
+            notification: notification.with_topic(maka_event_log::CommitTopic::Queue),
         })
     }
     fn committed(cleanup: Self::Value) {

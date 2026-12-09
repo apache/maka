@@ -110,16 +110,20 @@ impl Store {
         &self,
         owner: RunOwner,
         session: String,
+        completion_owner: String,
     ) -> Result<bool, StoreError> {
-        self.data.query(ReadTreeAdmission(owner, session)).await
+        self.data
+            .query(ReadTreeAdmission(owner, session, completion_owner))
+            .await
     }
 }
 
-struct ReadTreeAdmission(RunOwner, String);
+struct ReadTreeAdmission(RunOwner, String, String);
 impl Query for ReadTreeAdmission {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<bool, StoreError> {
-        Ok(observe(c, &self.0, &self.1)?.admits_run() && descendants_idle(c, &self.0, &self.1)?)
+        Ok(observe(c, &self.0, &self.1)?.admits_run()
+            && descendants_idle(c, &self.0, &self.1, &self.2)?)
     }
 }
 
@@ -127,10 +131,11 @@ pub(crate) fn descendants_idle(
     c: &Connection,
     owner: &RunOwner,
     session: &str,
+    completion_owner: &str,
 ) -> Result<bool, StoreError> {
     // Walk only this conversation's children through session_catalog_children.
     // A waiting Run is still live; held input alone will not start a Run.
-    let busy: bool = c.prepare_cached(
+    let mut statement = c.prepare_cached(
         "WITH RECURSIVE tree(id) AS (
            SELECT ?2
            UNION
@@ -140,12 +145,26 @@ pub(crate) fn descendants_idle(
            WHERE s.archived=0
              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
          )
-         SELECT EXISTS(SELECT 1 FROM tree t WHERE t.id<>?2 AND (
+         SELECT t.id, (
            EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=t.id AND w.live=1)
            OR EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.owner=?1 AND q.session=t.id AND q.state='pending' AND q.lane<>'held')
-         ))",
-    )?.query_row(params![serde_json::to_string(owner)?, session], |row| row.get(0))?;
-    Ok(!busy)
+         ) FROM tree t WHERE t.id<>?2",
+    )?;
+    let mut rows = statement.query(params![serde_json::to_string(owner)?, session])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, bool>(1)? {
+            return Ok(false);
+        }
+        if maka_event_log::root_store::completions::has_message_completions(
+            c,
+            completion_owner,
+            &row.get::<_, String>(0)?,
+            session,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 impl SessionQuiescenceGuard {
     /// The Root composition checks actual owner affinity against this writer;

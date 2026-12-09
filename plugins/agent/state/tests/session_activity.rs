@@ -19,15 +19,19 @@
 
 use maka_agent_facts::{
     durable::{
-        BackendSpec, Budget, Fact, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, Terminal, Trigger,
-        UnixMillis,
+        BackendSpec, Budget, Fact, FactId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, Terminal,
+        Trigger, UnixMillis,
     },
     execution::{CollaborationMode, ModelBinding},
-    input::RunInput,
+    input::{DeliveredMessage, MessageInput, RunInput},
     language::Language,
+    message::{
+        MessageDisposition, MessageOrigin, Placement as SubmittedPlacement, RootSourceMessage,
+    },
 };
 use maka_agent_state::{
     Admission, Change, ContentBlob, DriverDomain, Store,
+    queue::{Consume, Placement, PreparedRequest, QueueCommand, QueueEdit, RequestId},
     session_catalog::{Filter, Position, SessionCatalog, SideQuestions},
 };
 use maka_event_log::{
@@ -56,7 +60,7 @@ async fn open_store(base: &std::path::Path) -> (RootStore, Store) {
     (root, store)
 }
 
-fn admission(owner: &RunOwner, session: &str, trigger: Trigger) -> Admission {
+fn material(owner: &RunOwner, session: &str, trigger: Trigger) -> (RunSpec, ContentBlob) {
     let input = ContentBlob::json(&RunInput::Message {
         content: "fixture".to_owned().into(),
         request_fingerprint: None,
@@ -112,7 +116,67 @@ fn admission(owner: &RunOwner, session: &str, trigger: Trigger) -> Admission {
         },
         budget_basis: None,
     };
-    Admission::new(spec, UnixMillis(1000), vec![input])
+    (spec, input)
+}
+
+async fn enqueue(
+    store: &Store,
+    mut spec: RunSpec,
+    input: ContentBlob,
+    message_id: &str,
+    (origin, placement): (Option<MessageOrigin>, Placement),
+) {
+    let origin = match spec.trigger {
+        Trigger::Goal { goal_id } => {
+            spec.budget_basis = Some(input.reference().clone());
+            Some(MessageOrigin::Goal {
+                goal_id: goal_id.to_string(),
+                objective: "fixture".into(),
+            })
+        }
+        _ => origin,
+    };
+    let content: MessageInput = "fixture".to_owned().into();
+    let source = ContentBlob::json(&RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: message_id.into(),
+            origin,
+            submitted_content_digest: content.content_digest().unwrap(),
+            content: content.clone(),
+        },
+        unprepared_content: content,
+        submitted_placement: SubmittedPlacement::NextTurn,
+        disposition: MessageDisposition::Followup,
+        submitted_intent: None,
+    })
+    .unwrap();
+    let queue = store.queue();
+    let session = spec.session_id.clone();
+    let revision = queue.revision(session.clone()).await.unwrap();
+    queue
+        .execute(
+            session,
+            QueueCommand {
+                id: FactId::new(),
+                at: UnixMillis(1000),
+                expected_revision: revision,
+                edit: QueueEdit::Enqueue {
+                    placement,
+                    request: Box::new(PreparedRequest {
+                        id: RequestId(message_id.into()),
+                        message_id: message_id.into(),
+                        enqueue_memory_epoch: None,
+                        source: source.reference().clone(),
+                        resources: input.reference().clone(),
+                        spec,
+                        required_tools: Default::default(),
+                    }),
+                },
+            },
+            vec![input, source],
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -136,13 +200,14 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
     }
 
     let start = |session: &str| {
-        admission(
+        let (spec, input) = material(
             &owner,
             session,
             Trigger::Message {
                 message_id: Uuid::new_v4().to_string(),
             },
-        )
+        );
+        Admission::new(spec, UnixMillis(1000), vec![input])
     };
     let settle = |run, head| {
         let store = &store;
@@ -165,6 +230,27 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
                 .unwrap();
         }
     };
+    let queue = store.queue();
+    let head = || queue.admittable_followup(owner.clone(), "s_root".into(), "s_".into());
+    let (goal_spec, input) = material(
+        &owner,
+        "s_root",
+        Trigger::Goal {
+            goal_id: Uuid::new_v4(),
+        },
+    );
+    enqueue(
+        &store,
+        goal_spec.clone(),
+        input.clone(),
+        "goal-message",
+        (None, Placement::Followup),
+    )
+    .await;
+    assert_eq!(
+        head().await.unwrap().unwrap().1.request.message_id,
+        "goal-message"
+    );
     store.admit(start("s_other")).await.unwrap();
     let child = start("s_child");
     let child_run = child.run();
@@ -172,15 +258,9 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
     let deep = start("s_grandchild");
     let deep_run = deep.run();
     let deep_head = store.admit(deep).await.unwrap().head;
-    let goal = admission(
-        &owner,
-        "s_root",
-        Trigger::Goal {
-            goal_id: Uuid::new_v4(),
-        },
-    );
-    let idle = || store.session_tree_admits_run(owner.clone(), "s_root".into());
-    assert!(!idle().await.unwrap());
+    let goal = Admission::new(goal_spec, UnixMillis(1000), vec![input])
+        .with_goal_completion_owner("s_".into());
+    assert!(head().await.unwrap().is_none());
     settle(child_run, child_head).await;
 
     let badge = || async {
@@ -215,19 +295,92 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
         badge().await,
         "work below an idle child still lights up the root"
     );
-    assert!(!idle().await.unwrap());
     let error = store.admit(goal.clone()).await.unwrap_err();
     assert!(
         matches!(error.underlying(), maka_event_log::StoreError::SessionBusy),
         "{error}"
     );
     assert!(store.latest_run("s_root".into()).await.unwrap().is_none());
+    let (user, input) = material(
+        &owner,
+        "s_root",
+        Trigger::Message {
+            message_id: "user-message".into(),
+        },
+    );
+    enqueue(
+        &store,
+        user,
+        input,
+        "user-message",
+        (None, Placement::Followup),
+    )
+    .await;
+    let consume = async |message: &str| {
+        let (revision, entry) = head().await.unwrap().unwrap();
+        assert_eq!(entry.request.message_id, message);
+        let admission =
+            Admission::new(entry.request.spec, UnixMillis(1000), vec![]).with_queue(Consume {
+                session: "s_root".into(),
+                requests: vec![entry.request.id],
+                expected_revision: revision,
+            });
+        let run = admission.run();
+        let admitted = store.admit(admission).await.unwrap();
+        settle(run, admitted.head).await;
+        run
+    };
+    let caller = consume("user-message").await;
 
+    root.register_message_completion("s_", "s_grandchild", "worker-message", "s_root", json!({}))
+        .await
+        .unwrap();
     settle(deep_run, deep_head).await;
     assert!(!badge().await);
     assert!(
-        idle().await.unwrap(),
-        "unrelated work must not delay the Goal"
+        head().await.unwrap().is_none(),
+        "the finished child still owes its result to the parent"
+    );
+    let error = store.admit(goal.clone()).await.unwrap_err();
+    assert!(
+        matches!(error.underlying(), maka_event_log::StoreError::SessionBusy),
+        "{error}"
+    );
+    let watch = root
+        .message_completions_for_recipient("s_", "s_grandchild", "s_root", None)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let (mut completion, input) = material(
+        &owner,
+        "s_root",
+        Trigger::Message {
+            message_id: "completion".into(),
+        },
+    );
+    completion.permission_basis = store.frontier(caller).await.unwrap().spec.permission_basis;
+    enqueue(
+        &store,
+        completion,
+        input,
+        "completion",
+        (
+            Some(MessageOrigin::SessionCompletion {
+                session_id: "s_grandchild".into(),
+                message_id: "worker-message".into(),
+            }),
+            Placement::Completion { caller },
+        ),
+    )
+    .await;
+    root.settle_message_completion("s_", &watch.key, None)
+        .await
+        .unwrap();
+    consume("completion").await;
+    assert!(
+        head().await.unwrap().unwrap().1.request.message_id == "goal-message",
+        "the pending Goal becomes runnable even while an unrelated Run is active"
     );
     let run = goal.run();
     store.admit(goal).await.unwrap();

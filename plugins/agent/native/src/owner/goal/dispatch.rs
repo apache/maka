@@ -36,6 +36,7 @@ impl Owner {
             };
             let mut queue = owner.store.subscribe_topic(maka_event_log::CommitTopic::Queue);
             let mut runs = owner.store.subscribe_topic(maka_event_log::CommitTopic::RunScheduling);
+            let mut completions = owner.store.subscribe_topic(maka_event_log::CommitTopic::MessageCompletions);
             let mut previous_error = None;
             let mut retry: Option<Retry> = None;
             let mut reconciled = false;
@@ -43,6 +44,7 @@ impl Owner {
                 changes.borrow_and_update();
                 queue.borrow_and_update();
                 runs.borrow_and_update();
+                completions.borrow_and_update();
                 let Some(producer) = owner.producer().await else {
                     return;
                 };
@@ -93,6 +95,7 @@ impl Owner {
                     changed = changes.changed() => if changed.is_err() { return; },
                     changed = queue.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
                     changed = runs.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
+                    changed = completions.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
                     () = async {
                         if let Some(at) = deadline {
                             tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))).await;

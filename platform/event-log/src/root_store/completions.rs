@@ -61,6 +61,18 @@ fn read(db: &Connection, key: &str) -> Result<Option<Completion>, StoreError> {
         })
         .transpose()
 }
+pub fn has_message_completions(
+    db: &Connection,
+    owner: &str,
+    session: &str,
+    recipient: &str,
+) -> Result<bool, StoreError> {
+    let prefix = recipient_prefix(owner, session, recipient);
+    let upper = format!("{prefix}g");
+    Ok(db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM plugin_data WHERE package_id=? AND scope_id='profile' AND key>=? AND key<?)",
+    )?.query_row(rusqlite::params![PACKAGE, prefix, upper], |r| r.get(0))?)
+}
 impl RootStore {
     /// Called after message admission. Failure must not resend or reject that task.
     pub async fn register_message_completion(
@@ -113,12 +125,12 @@ impl RootStore {
         recipient: &str,
     ) -> Result<bool, StoreError> {
         self.require_open()?;
-        let prefix = recipient_prefix(owner, session, recipient);
-        let upper = format!("{prefix}g"); // Next component is hexadecimal.
-        self.log.connection.read(move |db| Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM plugin_data WHERE package_id=? AND scope_id='profile' AND key>=? AND key<?)",
-            rusqlite::params![PACKAGE, prefix, upper], |r| r.get(0),
-        )?)).await
+        let (owner, session, recipient) =
+            (owner.to_owned(), session.to_owned(), recipient.to_owned());
+        self.log
+            .connection
+            .read(move |db| has_message_completions(db, &owner, &session, &recipient))
+            .await
     }
     /// Range scans read only outstanding subscriptions, bounded by count and bytes.
     pub async fn message_completions(

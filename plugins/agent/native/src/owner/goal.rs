@@ -258,7 +258,7 @@ impl Owner {
         }
         drop(runs);
         self.durable
-            .session_tree_admits_run(self.run_owner(), session.to_owned())
+            .session_tree_admits_run(self.run_owner(), session.to_owned(), self.prefix.clone())
             .await
             .map_err(reason)
     }
