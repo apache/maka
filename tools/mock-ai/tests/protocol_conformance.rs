@@ -1706,3 +1706,132 @@ async fn intermediate_web_search_started_sse_comment_and_ring_control_budget() {
     );
     server.shutdown().await;
 }
+
+#[test]
+fn protocol_decoders_preserve_absence_vs_explicit_zero_and_required_fields() {
+    use maka_provider_protocol::{
+        anthropic, chat_completions,
+        output::{Event as WireEvent, Finish, Usage as WireUsage},
+    };
+
+    let dims = |u: &WireUsage| (u.input, u.output, u.cache_read, u.cache_write, u.reasoning);
+    let mut seq = 0u64;
+    let mut next_id = || {
+        seq += 1;
+        format!("u-{seq}")
+    };
+    let finish_usage = |events: Vec<WireEvent>| {
+        events
+            .into_iter()
+            .find_map(|ev| match ev {
+                WireEvent::Finish(Finish { usage, .. }) => usage,
+                _ => None,
+            })
+            .expect("finish usage")
+    };
+
+    // Chat Completions: omitted completion/reasoning/cache stay None; explicit 0 stays Some(0).
+    let chat_sparse = serde_json::to_vec(&json!({
+        "id": "c", "model": "m",
+        "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": 120 }
+    })).unwrap();
+    assert_eq!(
+        dims(
+            chat_completions::generate(&chat_sparse, "openai", &mut next_id)
+                .unwrap()
+                .finish
+                .usage
+                .as_ref()
+                .unwrap()
+        ),
+        (Some(120), None, None, None, None),
+    );
+    for (usage_json, expected) in [
+        (
+            r#"{"prompt_tokens":90}"#,
+            (Some(90), None, None, None, None),
+        ),
+        (
+            r#"{"prompt_tokens":80,"completion_tokens":0,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}"#,
+            (Some(80), Some(0), Some(0), Some(0), Some(0)),
+        ),
+    ] {
+        let wire = format!(
+            "data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"hi\"}},\"finish_reason\":null}}]}}\n\n\
+             data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+             data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[],\"usage\":{usage_json}}}\n\n\
+             data: [DONE]\n\n"
+        );
+        let mut s = chat_completions::Stream::new("openai".into());
+        let mut evs = s.push(wire.as_bytes(), &mut next_id).unwrap();
+        evs.extend(s.finish(&mut next_id).unwrap());
+        assert_eq!(dims(&finish_usage(evs)), expected);
+    }
+
+    // Anthropic: non-streaming requires input/output, preserves None vs explicit 0; streaming never fabricates output=0 or cache_write=0.
+    let anth = |usage: Value| {
+        serde_json::to_vec(&json!({
+            "id": "m", "type": "message", "role": "assistant", "model": "claude-test",
+            "content": [{ "type": "text", "text": "ok" }], "stop_reason": "end_turn", "usage": usage
+        }))
+        .unwrap()
+    };
+    for bad in [
+        json!({}),
+        json!({"input_tokens": 10}),
+        json!({"output_tokens": 5}),
+    ] {
+        assert!(anthropic::response::decode(&anth(bad), Default::default(), &mut next_id).is_err());
+    }
+    assert_eq!(
+        dims(
+            anthropic::response::decode(
+                &anth(json!({"input_tokens": 50, "output_tokens": 12})),
+                Default::default(),
+                &mut next_id
+            )
+            .unwrap()
+            .finish
+            .usage
+            .as_ref()
+            .unwrap()
+        ),
+        (Some(50), Some(12), None, None, None),
+    );
+    assert_eq!(
+        dims(anthropic::response::decode(&anth(json!({"input_tokens": 50, "output_tokens": 12, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 30, "output_tokens_details": {"thinking_tokens": 0}})), Default::default(), &mut next_id).unwrap().finish.usage.as_ref().unwrap()),
+        (Some(80), Some(12), Some(30), Some(0), Some(0)),
+    );
+    let early = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"c\",\"content\":[],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":40}}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let mut s = anthropic::stream::Stream::new(Default::default());
+    assert_eq!(
+        dims(&finish_usage(
+            s.push(early.as_bytes(), &mut next_id, |_| {}).unwrap()
+        )),
+        (Some(40), None, None, None, None)
+    );
+
+    let overflow = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"c\",\"content\":[],\"usage\":{\"input_tokens\":400,\"cache_read_input_tokens\":50}}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":12}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let mut s = anthropic::stream::Stream::new(Default::default());
+    let overflow_usage = s
+        .push(overflow.as_bytes(), &mut next_id, |_| {})
+        .unwrap()
+        .into_iter()
+        .find_map(|ev| match ev {
+            WireEvent::ProviderError { usage, .. } => usage,
+            _ => None,
+        })
+        .expect("overflow usage");
+    assert_eq!(
+        dims(&overflow_usage),
+        (Some(450), Some(12), Some(50), None, None)
+    );
+}

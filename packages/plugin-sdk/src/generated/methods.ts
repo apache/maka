@@ -9015,6 +9015,7 @@ export interface AgentHistoryRequestsOutput_AgentHistoryRequestFinished {
   at: number;
   outcome: AgentHistoryRequestsOutput_UsageOutcome;
   usage: AgentHistoryRequestsOutput_ModelUsage;
+  modelTimeMs?: number | null;
   diagnostic?: string | null;
   [k: string]: unknown | undefined;
 }
