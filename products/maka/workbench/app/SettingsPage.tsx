@@ -1121,29 +1121,26 @@ export function SettingsInput(props: {
               readonly={props.readonly || props.disabled}
               autoCapitalize="none"
               autoCorrect={false}
-              style={
-                terminal
+              style={{
+                ...(terminal
                   ? {
                       ...fieldStyle(props.disabled, !!props.error),
-                      flex: 1,
-                      minWidth: 0,
                       height: 16,
                     }
                   : {
                       ...inputTextStyle,
                       ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
-                      // RichEdit can clip the text and caret with theme fonts such as Maple Mono NF CN.
-                      ...(platform.os === 'windows' ? { fontFamily: 'ui-monospace' } : {}),
                       color: props.disabled ? C.muted : C.text,
                       placeholderColor: C.muted,
-                      flex: 1,
-                      minWidth: 0,
-                      alignSelf: 'stretch',
+                      alignSelf: 'stretch' as const,
                       paddingLeft: 10,
                       paddingRight: 4,
                       paddingVertical: 0,
-                    }
-              }
+                    }),
+                fontFamily: 'ui-monospace',
+                flex: 1,
+                minWidth: 0,
+              }}
               focusStyle={terminal ? { borderColor: C.accent } : undefined}
             />
             <Button
