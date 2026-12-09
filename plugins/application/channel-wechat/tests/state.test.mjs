@@ -434,3 +434,52 @@ test('reloginAccount starts from default endpoint, cancels active QR defensively
     store.dispose();
   }
 });
+
+test('setPairingProactive toggles an approved pairing through channelPair and ignores other decisions', async () => {
+  const approved = {
+    conversationId: 'conv-1',
+    senderId: 'sender-1',
+    decision: 'approved',
+    generation: 1,
+    replyDelivered: true,
+    proactiveEnabled: false,
+    updatedAt: 1,
+  };
+  const denied = { ...approved, senderId: 'sender-2', decision: 'denied' };
+  const account = makeAccount('acc-proactive', { revision: 7, pairings: [approved, denied] });
+  const mutations = [];
+  const settings = {
+    async query() {
+      return { channels: [account], installations: [{ id: ['bot'], name: 'Bot' }] };
+    },
+    async mutation(method, input) {
+      mutations.push({ method, input });
+      return okReply({ kind: 'applied', revision: 8, generation: 1 });
+    },
+  };
+  const store = stateMod.createWechatSettingsStore(settings, undefined);
+  try {
+    await store.load(false);
+    await store.setPairingProactive(account, denied, true);
+    assert.deepEqual(mutations, []);
+
+    await store.setPairingProactive(account, approved, true);
+    assert.deepEqual(mutations, [
+      {
+        method: 'channelPair',
+        input: {
+          id: 'acc-proactive',
+          expectedRevision: 7,
+          conversationId: 'conv-1',
+          senderId: 'sender-1',
+          decision: 'approved',
+          proactiveEnabled: true,
+        },
+      },
+    ]);
+    assert.equal(store.errorKey(), null);
+    assert.equal(store.busy(), false);
+  } finally {
+    store.dispose();
+  }
+});

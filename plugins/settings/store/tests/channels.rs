@@ -21,10 +21,10 @@ use crate::support;
 use maka_config::ConfigurationStore;
 use maka_config::channels::{
     Admission, BumpGeneration, CredentialAction, CredentialReadResult, FeedbackStage, FenceResult,
-    InboxFinalStatus, Incoming, MAX_OUTBOX_ATTEMPTS, MAX_RETAINED_REJECTED_INBOX,
-    MAX_RETAINED_TERMINAL_INBOX, MAX_UNACKED_TERMINAL_FEEDBACK, OutboxAckOutcome, OutboxAckResult,
-    OutboxPullResult, PAYLOAD_LIMIT_BYTES, Pair, PairingDecision, ProactiveTargets, Remove, Save,
-    Updated,
+    InboxFinalStatus, Incoming, MAX_OUTBOX_ATTEMPTS, MAX_PENDING_PROACTIVE_MESSAGES,
+    MAX_RETAINED_REJECTED_INBOX, MAX_RETAINED_TERMINAL_INBOX, MAX_UNACKED_TERMINAL_FEEDBACK,
+    OutboxAckOutcome, OutboxAckResult, OutboxPullResult, PAYLOAD_LIMIT_BYTES, Pair,
+    PairingDecision, ProactiveTargets, Remove, Save, Updated,
 };
 use maka_event_log::root::RootOwner;
 use maka_plugin_core::composition::InstanceId;
@@ -72,7 +72,37 @@ fn pair_req(id: Uuid, rev: u64, decision: PairingDecision) -> Pair {
         conversation_id: "conv-1".into(),
         sender_id: "sender-1".into(),
         decision,
+        proactive_enabled: None,
     }
+}
+
+async fn opt_in(
+    store: &ConfigurationStore,
+    dep: Uuid,
+    ch: Uuid,
+    rev: u64,
+    conv: &str,
+    sender: &str,
+    enabled: bool,
+) -> u64 {
+    let Updated::Applied { revision, .. } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: ch,
+                expected_revision: rev,
+                conversation_id: conv.into(),
+                sender_id: sender.into(),
+                decision: PairingDecision::Approved,
+                proactive_enabled: Some(enabled),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected proactive toggle for {sender}");
+    };
+    revision
 }
 
 fn msg(ext_id: &str, text: &str) -> Incoming {
@@ -1047,6 +1077,7 @@ async fn delivered_outbox_ack_propagates_next_reply_target_to_pending_peers() {
                     conversation_id: "conv-other".into(),
                     sender_id: "sender-other".into(),
                     decision: PairingDecision::Approved,
+                    proactive_enabled: None,
                 },
             )
             .await
@@ -1411,7 +1442,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
         panic!("expected applied save");
     };
 
-    // Approve Alice, Bob, and Eve; Eve never sends an inbound message so she has no reply_target.
     let mut rev = rev1;
     for (conv, sender) in [
         ("conv-alice", "alice"),
@@ -1427,6 +1457,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                     conversation_id: conv.into(),
                     sender_id: sender.into(),
                     decision: PairingDecision::Approved,
+                    proactive_enabled: Some(true),
                 },
             )
             .await
@@ -1437,7 +1468,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
         rev = revision;
     }
 
-    // No sender has an established reply_target yet, so proactive targets are empty.
     assert_eq!(
         store
             .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
@@ -1449,7 +1479,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
         })
     );
 
-    // Alice sends her first message while bot-s1 already has historical sequences 1..=10.
     let Admission::Accepted {
         sequence: alice_seq,
         ..
@@ -1512,8 +1541,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
             .unwrap()
     );
 
-    // Pull & ack Alice's inbound reply with next_reply_target rotation, then ack feedback
-    // (which clears channel_inbox.reply_target to '{}').
     let OutboxPullResult::Ready { items, .. } = store
         .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 10)
         .await
@@ -1522,7 +1549,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
         panic!("expected ready");
     };
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].inbox_sequence, alice_seq);
+    assert_eq!(items[0].inbox_sequence, Some(alice_seq));
     assert!(matches!(
         store
             .channel_outbox_ack(
@@ -1547,7 +1574,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
         FenceResult::Applied
     );
 
-    // Advance past inbound seq 11, then Bob joins at head 12 (unanchored until anchored at 12).
     assert!(
         store
             .channel_proactive_advance(dep, ch, generation, "bot-s1".into(), 11)
@@ -1573,7 +1599,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
             .unwrap(),
         Admission::Accepted { .. }
     ));
-    // Anchor Bob at cursor 12 without overwriting Alice's cursor 11.
     assert_eq!(
         store
             .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
@@ -1592,8 +1617,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
         Some(11)
     );
 
-    // Proactive seq 12 must reach Alice (cursor 11 < 12) with her rotated tok-a2,
-    // NOT Bob (anchored at 12) and NOT Eve (no reply_target).
     assert!(
         store
             .channel_proactive_enqueue(
@@ -1607,7 +1630,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
             .await
             .unwrap()
     );
-    // Proactive seq 13 reaches both Alice and Bob (still not Eve).
     assert!(
         store
             .channel_proactive_enqueue(
@@ -1621,7 +1643,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
             .await
             .unwrap()
     );
-    // Re-enqueuing seq 12 and 13 is a strict no-op (cursor already at 13 + unique index).
     assert!(
         store
             .channel_proactive_enqueue(
@@ -1636,7 +1657,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
             .unwrap()
     );
 
-    // Reopen store to verify durability across restart.
     store.close().await.unwrap();
     let store = reopen(dir.path()).await;
 
@@ -1648,17 +1668,17 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
         panic!("expected ready after reopen");
     };
     assert_eq!(items.len(), 3);
-    assert_eq!(items[0].inbox_sequence, 0);
+    assert_eq!(items[0].inbox_sequence, None);
     assert_eq!(items[0].sender_id, "alice");
     assert_eq!(items[0].text, "proactive for alice only");
     assert_eq!(
         items[0].reply_target,
         json!({ "chat": "conv-alice", "token": "tok-a2" })
     );
-    assert_eq!(items[1].inbox_sequence, 0);
+    assert_eq!(items[1].inbox_sequence, None);
     assert_eq!(items[1].sender_id, "alice");
     assert_eq!(items[1].text, "proactive for both");
-    assert_eq!(items[2].inbox_sequence, 0);
+    assert_eq!(items[2].inbox_sequence, None);
     assert_eq!(items[2].sender_id, "bob");
     assert_eq!(items[2].text, "proactive for both");
     assert_eq!(
@@ -1684,8 +1704,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
         ));
     }
 
-    // Replacing the Bot session (bot-s2 starting at sequence 1) re-anchors cleanly without
-    // colliding with bot-s1's sequences.
     assert_eq!(
         store
             .channel_proactive_targets(dep, ch, generation, "bot-s2".into())
@@ -1776,6 +1794,7 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
                 conversation_id: "conv-1".into(),
                 sender_id: "user-1".into(),
                 decision: PairingDecision::Approved,
+                proactive_enabled: Some(true),
             },
         )
         .await
@@ -1816,7 +1835,6 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
             .unwrap()
     );
 
-    // Disabling the account closes pending proactive outbox items and clears proactive cursors.
     let mut disable = save_req(ch, inst.clone(), rev2, CredentialAction::Keep);
     disable.enabled = false;
     let Updated::Applied {
@@ -1833,8 +1851,6 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
             .unwrap()
     );
 
-    // Re-enabling sees the pairing unanchored so the bridge anchors to the current head (e.g. 20)
-    // and never floods messages 7..=20 that occurred while disabled.
     let Updated::Applied {
         revision: rev4,
         generation: gen3,
@@ -1884,7 +1900,6 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
             .unwrap()
     );
 
-    // Denying the sender immediately closes the pending proactive item and clears reply_target.
     let Updated::Applied { .. } = store
         .pair_channel(
             dep,
@@ -1894,6 +1909,7 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
                 conversation_id: "conv-1".into(),
                 sender_id: "user-1".into(),
                 decision: PairingDecision::Denied,
+                proactive_enabled: None,
             },
         )
         .await
@@ -1926,8 +1942,6 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
 async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_autoincrement() {
     const MIGRATION_0010_SQL: &str = include_str!("../migrations/0010_channels.sql");
 
-    // Part A: Populate an authentic v10 database with diverse pairing/inbox/outbox states,
-    // then upgrade in-place to v11 via ConfigurationStore::for_root.
     let dir = tempfile::tempdir().unwrap();
     let owner = support::root(dir.path());
     let init = ConfigurationStore::for_root(owner.clone()).await.unwrap();
@@ -1984,7 +1998,6 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
             .unwrap();
         }
 
-        // 1) u-pending: feedback already acked (reply_target wiped to '{}'), active pending outbox at ts=2000.
         conn.execute(
             "INSERT INTO channel_inbox(
                  sequence, account_id, generation, conversation_id, sender_id, external_message_id,
@@ -2002,7 +2015,6 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
         )
         .unwrap();
 
-        // 2) u-newer: old delivered outbox at ts=1000, newer unacked inbox at ts=2000 -> inbox must win.
         conn.execute(
             "INSERT INTO channel_inbox(
                  sequence, account_id, generation, conversation_id, sender_id, external_message_id,
@@ -2024,7 +2036,6 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
         )
         .unwrap();
 
-        // 3) u-tie: same updated_at=3000 on delivered outbox (rotated token) and unacked inbox -> outbox must win.
         conn.execute(
             "INSERT INTO channel_inbox(
                  sequence, account_id, generation, conversation_id, sender_id, external_message_id,
@@ -2046,7 +2057,6 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
         )
         .unwrap();
 
-        // 3b) u-reapproved: previously delivered then denied & re-approved (reply_delivered = 0) with no new message -> must stay NULL.
         conn.execute(
             "INSERT INTO channel_inbox(
                  sequence, account_id, generation, conversation_id, sender_id, external_message_id,
@@ -2064,7 +2074,6 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
         )
         .unwrap();
 
-        // 4) u-failed: only failed_terminal outbox + acked inbox -> must NOT backfill dirty failed_terminal target.
         conn.execute(
             "INSERT INTO channel_inbox(
                  sequence, account_id, generation, conversation_id, sender_id, external_message_id,
@@ -2082,7 +2091,6 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
         )
         .unwrap();
 
-        // 5) u-denied: denied pairing with historical delivered outbox -> must stay NULL.
         conn.execute(
             "INSERT INTO channel_inbox(
                  sequence, account_id, generation, conversation_id, sender_id, external_message_id,
@@ -2101,8 +2109,29 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
         .unwrap();
     }
 
-    // Upgrade in-place from v10 -> v11.
     let upgraded = ConfigurationStore::for_root(owner).await.unwrap();
+    assert_eq!(
+        upgraded
+            .channel_proactive_targets(dep, ch, 1, "bot-upgrade".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 0,
+            min_cursor: None,
+        }),
+        "upgraded pairings must stay opted out of proactive delivery"
+    );
+    let mut rev = 1;
+    for (conv, sender) in [
+        ("conv-pending", "u-pending"),
+        ("conv-newer", "u-newer"),
+        ("conv-tie", "u-tie"),
+        ("conv-reapproved", "u-reapproved"),
+        ("conv-failed", "u-failed"),
+        ("conv-empty", "u-empty"),
+    ] {
+        rev = opt_in(&upgraded, dep, ch, rev, conv, sender, true).await;
+    }
     assert_eq!(
         upgraded
             .channel_proactive_targets(dep, ch, 1, "bot-upgrade".into())
@@ -2141,16 +2170,15 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     else {
         panic!("expected ready after v10->v11 upgrade");
     };
-    // 1 pre-existing pending inbound outbox item (id=10) + 3 backfilled proactive targets.
     assert_eq!(items.len(), 4);
     assert_eq!(items[0].id, 10);
-    assert_eq!(items[0].inbox_sequence, 1);
+    assert_eq!(items[0].inbox_sequence, Some(1));
     assert_eq!(items[0].text, "still queued");
 
     let proactive_by_sender: std::collections::BTreeMap<&str, &serde_json::Value> = items[1..]
         .iter()
         .map(|item| {
-            assert_eq!(item.inbox_sequence, 0);
+            assert_eq!(item.inbox_sequence, None);
             assert!(item.id > 15);
             (item.sender_id.as_str(), &item.reply_target)
         })
@@ -2174,7 +2202,6 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     assert!(!proactive_by_sender.contains_key("u-denied"));
     upgraded.close().await.unwrap();
 
-    // Part B: Empty channel_outbox with high sqlite_sequence (42) must preserve id monotonicity.
     let dir_empty = tempfile::tempdir().unwrap();
     let owner_empty = support::root(dir_empty.path());
     let init_empty = ConfigurationStore::for_root(owner_empty.clone())
@@ -2236,11 +2263,11 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
             rusqlite::params![ch.to_string(), json!({ "tok": "seq-tok" }).to_string()],
         )
         .unwrap();
-        // Empty the table while sqlite_sequence remains at 42.
         conn.execute("DELETE FROM channel_outbox", []).unwrap();
     }
 
     let upgraded_empty = ConfigurationStore::for_root(owner_empty).await.unwrap();
+    opt_in(&upgraded_empty, dep, ch, 1, "conv-seq", "u-seq", true).await;
     assert_eq!(
         upgraded_empty
             .channel_proactive_anchor(dep, ch, 1, "bot-seq".into(), 0)
@@ -2267,4 +2294,307 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
         "AUTOINCREMENT sequence must continue after 42 even when channel_outbox was empty at migration"
     );
     upgraded_empty.close().await.unwrap();
+}
+
+async fn opted_in_channel(
+    dir: &Path,
+    proactive: bool,
+) -> (ConfigurationStore, Uuid, Uuid, u64, u64, i64) {
+    let store = ConfigurationStore::for_root(support::root(dir))
+        .await
+        .unwrap();
+    let (dep, ch) = (Uuid::new_v4(), Uuid::new_v4());
+    let Updated::Applied {
+        revision,
+        generation,
+    } = store
+        .save_channel(
+            dep,
+            save_req(
+                ch,
+                InstanceId(vec![Uuid::new_v4()]),
+                0,
+                CredentialAction::Keep,
+            ),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save");
+    };
+    let rev = opt_in(&store, dep, ch, revision, "conv-1", "sender-1", proactive).await;
+    let Admission::Accepted { sequence, .. } = store
+        .channel_admit(dep, PROVIDER_A.into(), ch, generation, msg("m-1", "hello"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted inbound");
+    };
+    (store, dep, ch, rev, generation, sequence)
+}
+
+async fn pending_items(
+    store: &ConfigurationStore,
+    dep: Uuid,
+    ch: Uuid,
+    generation: u64,
+) -> Vec<maka_config::channels::OutboxItem> {
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 100)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready pull");
+    };
+    items
+}
+
+async fn proactive_targets(
+    store: &ConfigurationStore,
+    dep: Uuid,
+    ch: Uuid,
+    generation: u64,
+) -> ProactiveTargets {
+    store
+        .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn proactive_delivery_is_opt_in_and_reanchors_after_toggle_or_reauth() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, dep, ch, rev, generation, inbound) = opted_in_channel(dir.path(), false).await;
+    let unanchored = |unanchored| ProactiveTargets {
+        unanchored,
+        min_cursor: None,
+    };
+
+    assert_eq!(
+        proactive_targets(&store, dep, ch, generation).await,
+        unanchored(0)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), 1, "private".into())
+            .await
+            .unwrap()
+    );
+    assert!(pending_items(&store, dep, ch, generation).await.is_empty());
+
+    let rev = opt_in(&store, dep, ch, rev, "conv-1", "sender-1", true).await;
+    let listed = store.channels(dep, None).await.unwrap();
+    assert!(listed[0].pairings[0].proactive_enabled);
+    assert_eq!(
+        proactive_targets(&store, dep, ch, generation).await,
+        unanchored(1)
+    );
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 1)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), 2, "first".into())
+            .await
+            .unwrap()
+    );
+    let items = pending_items(&store, dep, ch, generation).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].inbox_sequence, None);
+    assert_eq!(items[0].reply_target, json!({ "chat": "conv-1" }));
+
+    let rev = opt_in(&store, dep, ch, rev, "conv-1", "sender-1", false).await;
+    assert!(pending_items(&store, dep, ch, generation).await.is_empty());
+    assert_eq!(
+        proactive_targets(&store, dep, ch, generation).await,
+        unanchored(0)
+    );
+
+    let rev = opt_in(&store, dep, ch, rev, "conv-1", "sender-1", true).await;
+    assert_eq!(
+        proactive_targets(&store, dep, ch, generation).await,
+        unanchored(1)
+    );
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 10)
+            .await
+            .unwrap(),
+        Some(10)
+    );
+    for (seq, text) in [(9, "stale while off"), (11, "after re-enable")] {
+        assert!(
+            store
+                .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), seq, text.into())
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, inbound, 12, "inbound reply".into())
+            .await
+            .unwrap()
+    );
+    let texts: Vec<_> = pending_items(&store, dep, ch, generation)
+        .await
+        .into_iter()
+        .map(|item| item.text)
+        .collect();
+    assert_eq!(texts, ["after re-enable", "inbound reply"]);
+
+    assert_eq!(
+        store
+            .channel_credential_write(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                Some("relogin".into())
+            )
+            .await
+            .unwrap(),
+        FenceResult::Applied
+    );
+    let items = pending_items(&store, dep, ch, generation).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].inbox_sequence, Some(inbound));
+    assert_eq!(
+        proactive_targets(&store, dep, ch, generation).await,
+        unanchored(1)
+    );
+
+    let Updated::Applied { revision: rev, .. } = store
+        .pair_channel(dep, pair_req(ch, rev, PairingDecision::Denied))
+        .await
+        .unwrap()
+    else {
+        panic!("expected deny applied");
+    };
+    let mut denied_opt_in = pair_req(ch, rev, PairingDecision::Denied);
+    denied_opt_in.proactive_enabled = Some(true);
+    assert_eq!(
+        store.pair_channel(dep, denied_opt_in).await.unwrap(),
+        Updated::Rejected
+    );
+    let Updated::Applied { .. } = store
+        .pair_channel(dep, pair_req(ch, rev, PairingDecision::Approved))
+        .await
+        .unwrap()
+    else {
+        panic!("expected re-approve applied");
+    };
+    let listed = store.channels(dep, None).await.unwrap();
+    assert!(!listed[0].pairings[0].proactive_enabled);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn proactive_backlog_keeps_only_latest_messages_per_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, dep, ch, _, generation, _) = opted_in_channel(dir.path(), true).await;
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 0)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    let budget = u64::try_from(MAX_PENDING_PROACTIVE_MESSAGES).unwrap();
+    let oversized = "x".repeat(PAYLOAD_LIMIT_BYTES + 1);
+    for seq in 1..=budget + 3 {
+        let text = if seq == 3 {
+            oversized.clone()
+        } else {
+            format!("alert {seq}")
+        };
+        assert!(
+            store
+                .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), seq, text)
+                .await
+                .unwrap()
+        );
+        let items = pending_items(&store, dep, ch, generation).await;
+        let mut sequences: Vec<_> = items.iter().map(|item| item.bot_outbox_sequence).collect();
+        sequences.dedup();
+        let oldest = seq.saturating_sub(budget) + 1;
+        assert_eq!(sequences, (oldest..=seq).collect::<Vec<_>>());
+        let oversized_chunks = items
+            .iter()
+            .filter(|item| item.bot_outbox_sequence == 3)
+            .count();
+        assert_eq!(
+            oversized_chunks,
+            if (oldest..=seq).contains(&3) { 2 } else { 0 }
+        );
+    }
+    store.close().await.unwrap();
+
+    let conn =
+        rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite")).unwrap();
+    let superseded: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM channel_outbox
+             WHERE status = 'failed_terminal' AND last_error = 'proactive_superseded' AND text = ''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(superseded, 4);
+}
+
+#[tokio::test]
+async fn inbound_reply_uses_reply_target_rotated_by_proactive_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, dep, ch, _, generation, inbound) = opted_in_channel(dir.path(), true).await;
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 0)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(dep, ch, generation, "bot-s1".into(), 1, "alert".into())
+            .await
+            .unwrap()
+    );
+    let proactive = pending_items(&store, dep, ch, generation).await;
+    assert!(matches!(
+        store
+            .channel_outbox_ack(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                proactive[0].id,
+                OutboxAckOutcome::Delivered,
+                None,
+                Some(json!({ "chat": "conv-1", "token": "rotated" })),
+            )
+            .await
+            .unwrap(),
+        OutboxAckResult::Updated { status, .. } if status == "delivered"
+    ));
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, inbound, 2, "in-flight reply".into())
+            .await
+            .unwrap()
+    );
+    let items = pending_items(&store, dep, ch, generation).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].inbox_sequence, Some(inbound));
+    assert_eq!(
+        items[0].reply_target,
+        json!({ "chat": "conv-1", "token": "rotated" })
+    );
+    store.close().await.unwrap();
 }

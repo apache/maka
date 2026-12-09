@@ -25,6 +25,8 @@ ALTER TABLE channel_pairings
 ALTER TABLE channel_pairings
     ADD COLUMN proactive_outbox_cursor INTEGER
         CHECK(proactive_outbox_cursor IS NULL OR proactive_outbox_cursor >= 0);
+ALTER TABLE channel_pairings
+    ADD COLUMN proactive_enabled INTEGER NOT NULL DEFAULT 0 CHECK(proactive_enabled IN (0, 1));
 
 UPDATE channel_pairings
 SET reply_target = (

@@ -5054,6 +5054,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                             conversation_id: "compat-conv".into(),
                             sender_id: "compat-sender".into(),
                             decision: PairingDecision::Approved,
+                            proactive_enabled: Some(true),
                         },
                     )
                     .await
@@ -5166,7 +5167,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             {
                 OutboxPullResult::Ready { items, .. } => {
                     assert_eq!(items.len(), 1);
-                    assert_eq!(items[0].inbox_sequence, 0);
+                    assert_eq!(items[0].inbox_sequence, None);
                     assert_eq!(items[0].text, "proactive compat");
                     assert_eq!(
                         items[0].reply_target,
