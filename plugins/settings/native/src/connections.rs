@@ -317,6 +317,13 @@ pub(crate) async fn detail(store: &ConfigurationStore, input: Value) -> Result<V
                 .revision
                 .is_none_or(|revision| row.revision == revision) =>
         {
+            let discovered_model_ids = expected.include_editing_facts.then(|| {
+                row.models
+                    .iter()
+                    .filter(|model| maka_config::model_catalog::is_chat_capable(&row, model))
+                    .map(|model| model.id.clone())
+                    .collect()
+            });
             encode(ConnectionDetail::Ready {
                 target: Box::new(ConnectionCredentialTarget {
                     connection_id: row.connection_id,
@@ -328,18 +335,12 @@ pub(crate) async fn detail(store: &ConfigurationStore, input: Value) -> Result<V
                 name: row.name,
                 enabled: row.enabled,
                 enabled_model_count: row.enabled_model_ids.len(),
-                editing: expected
-                    .include_editing_facts
-                    .then(|| ConnectionEditingFacts {
-                        discovered_model_ids: row
-                            .models
-                            .into_iter()
-                            .map(|model| model.id)
-                            .collect(),
-                        enabled_model_ids: row.enabled_model_ids,
-                        model_overrides: row.model_overrides,
-                        request_body_overlay: row.request_body_overlay,
-                    }),
+                editing: discovered_model_ids.map(|discovered_model_ids| ConnectionEditingFacts {
+                    discovered_model_ids,
+                    enabled_model_ids: row.enabled_model_ids,
+                    model_overrides: row.model_overrides,
+                    request_body_overlay: row.request_body_overlay,
+                }),
             })
         }
         actual => encode(ConnectionDetail::Stale {

@@ -377,6 +377,16 @@ impl ArtifactStore {
             })
             .await
     }
+    pub async fn with_reference_content<T: Send + 'static>(
+        &self,
+        scope: SessionScope,
+        id: String,
+        read: impl FnOnce(&Artifact, &mut dyn Read) -> T + Send + 'static,
+    ) -> Result<Option<T>, StoreError> {
+        self.data
+            .query(read::ReferenceWithContent { scope, id, read })
+            .await
+    }
     /// The callback runs in the Root's existing blocking read lane and one read
     /// transaction. The SQLite BLOB is closed before this query completes.
     pub async fn with_content<T: Send + 'static>(

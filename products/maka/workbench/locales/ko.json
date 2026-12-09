@@ -4271,5 +4271,10 @@
   "Restart minute": "재시작 분",
   "Restarting in {seconds}s to update to {version}": "{seconds}초 후 재시작하여 {version} 버전으로 업데이트합니다",
   "Restart now": "지금 재시작",
-  "Skip this time": "이번에는 건너뛰기"
+  "Skip this time": "이번에는 건너뛰기",
+  "Image generation": "이미지 생성",
+  "Generate image": "이미지 생성",
+  "Aspect ratio": "화면 비율",
+  "Saved to": "저장 위치",
+  "Revised prompt": "수정된 프롬프트"
 }

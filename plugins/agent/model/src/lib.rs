@@ -34,6 +34,7 @@ pub use maka_agent_facts::model::request::RequestCompression;
 pub use maka_agent_facts::model::request::ToolChoiceMode;
 pub mod adapters;
 mod conversation;
+pub mod image_generation;
 mod network;
 pub mod reasoning;
 pub use conversation::Conversation;
@@ -60,6 +61,8 @@ pub use auth::{AuthResolver, ProviderAuth};
 pub struct ProviderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
+    #[serde(skip)]
+    pub connection_id: Option<String>,
     #[serde(skip)]
     pub capabilities: maka_agent_facts::configuration::ModelCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,6 +104,7 @@ impl ProviderConfig {
         use maka_agent_facts::tools::ProviderToolProtocol;
         maka_agent_facts::tools::ModelToolContext {
             model: self.model.clone(),
+            connection_id: self.connection_id.clone(),
             capabilities: self.capabilities,
             provider_tools: match self.kind {
                 ProviderKind::OpenaiResponses => Some(ProviderToolProtocol::OpenaiResponses),

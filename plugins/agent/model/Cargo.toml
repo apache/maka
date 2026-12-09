@@ -38,9 +38,11 @@ sha2.workspace = true
 jiff.workspace = true
 regex = "1.13.2"
 base64 = "0.23.1"
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-reqwest = { workspace = true, features = ["form", "stream"] }
+imagesize.workspace = true
+reqwest = { workspace = true, features = ["form", "multipart", "stream"] }
 maka-network.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

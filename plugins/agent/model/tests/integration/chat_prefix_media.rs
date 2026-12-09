@@ -65,6 +65,7 @@ fn chat_encoding() -> WireEncoding {
     let provider = ProviderConfig {
         image_input: None,
         adapter: None,
+        connection_id: None,
         capabilities: Default::default(),
         kind: ProviderKind::OpenaiChatCompletions,
         model: "fixture".into(),

@@ -423,50 +423,56 @@ impl Authority {
     {
         check_cancelled(&cancellation)?;
         let absolute = path::resolve(&self.cwd, Path::new(&path))?;
-        let mut file = self.open(&absolute)?;
-        let before = file.metadata().map_err(io_error)?;
-        if !before.is_file() {
-            return Err(failed("Read supports only regular files"));
-        }
+        let file = self.open(&absolute)?;
         let name = absolute
             .file_name()
             .ok_or_else(|| failed("Binary Read requires a file name"))?
             .to_string_lossy()
             .into_owned();
+        copy_opened_binary(file, name, create, cancellation)
+    }
+
+    /// Copy a regular file strictly inside the captured workspace directory
+    /// capability, enforcing the filesystem policy without falling back to the
+    /// host namespace when a symlink points outside the workspace.
+    pub(crate) fn copy_workspace_binary<W, F>(
+        &self,
+        relative: PathBuf,
+        create: F,
+        cancellation: CancellationToken,
+    ) -> Result<W, ToolError>
+    where
+        W: Write,
+        F: FnOnce(BinaryFileMetadata) -> Result<W, ToolError>,
+    {
         check_cancelled(&cancellation)?;
-        let mut writer = create(BinaryFileMetadata {
-            name,
-            bytes: before.len(),
-            modified: before
-                .modified()
-                .ok()
-                .map(cap_std::time::SystemTime::into_std),
-        })?;
-        let mut copied = 0u64;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            check_cancelled(&cancellation)?;
-            let count = file.read(&mut buffer).map_err(io_error)?;
-            if count == 0 {
-                break;
-            }
-            copied = copied
-                .checked_add(count as u64)
-                .filter(|&length| length <= before.len())
-                .ok_or_else(|| failed("Read file changed during binary copy"))?;
-            check_cancelled(&cancellation)?;
-            writer.write_all(&buffer[..count]).map_err(io_error)?;
-        }
-        check_cancelled(&cancellation)?;
-        let after = file.metadata().map_err(io_error)?;
-        if copied != before.len()
-            || after.len() != before.len()
-            || after.modified().ok() != before.modified().ok()
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
         {
-            return Err(failed("Read file changed during binary copy"));
+            return Err(failed(
+                "Workspace Read requires a relative path inside the workspace",
+            ));
         }
-        check_cancelled(&cancellation)?;
-        Ok(writer)
+        let route = self
+            .publication_route(&relative)?
+            .ok_or_else(|| failed("Workspace Read requires a captured workspace root"))?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = route
+            .root
+            .open_with(&route.relative, &options)
+            .map_err(io_error)?;
+        let name = route
+            .relative
+            .file_name()
+            .ok_or_else(|| failed("Binary Read requires a file name"))?
+            .to_string_lossy()
+            .into_owned();
+        copy_opened_binary(file, name, create, cancellation)
     }
 
     pub(crate) fn read(
@@ -563,6 +569,56 @@ fn text_page(
         return Err(failed("Read does not support binary files"));
     }
     scan.finish().map_err(|error| failed(error.to_string()))
+}
+
+fn copy_opened_binary<W, F>(
+    mut file: File,
+    name: String,
+    create: F,
+    cancellation: CancellationToken,
+) -> Result<W, ToolError>
+where
+    W: Write,
+    F: FnOnce(BinaryFileMetadata) -> Result<W, ToolError>,
+{
+    let before = file.metadata().map_err(io_error)?;
+    if !before.is_file() {
+        return Err(failed("Read supports only regular files"));
+    }
+    check_cancelled(&cancellation)?;
+    let mut writer = create(BinaryFileMetadata {
+        name,
+        bytes: before.len(),
+        modified: before
+            .modified()
+            .ok()
+            .map(cap_std::time::SystemTime::into_std),
+    })?;
+    let mut copied = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        check_cancelled(&cancellation)?;
+        let count = file.read(&mut buffer).map_err(io_error)?;
+        if count == 0 {
+            break;
+        }
+        copied = copied
+            .checked_add(count as u64)
+            .filter(|&length| length <= before.len())
+            .ok_or_else(|| failed("Read file changed during binary copy"))?;
+        check_cancelled(&cancellation)?;
+        writer.write_all(&buffer[..count]).map_err(io_error)?;
+    }
+    check_cancelled(&cancellation)?;
+    let after = file.metadata().map_err(io_error)?;
+    if copied != before.len()
+        || after.len() != before.len()
+        || after.modified().ok() != before.modified().ok()
+    {
+        return Err(failed("Read file changed during binary copy"));
+    }
+    check_cancelled(&cancellation)?;
+    Ok(writer)
 }
 
 fn check_cancelled(token: &CancellationToken) -> Result<(), ToolError> {

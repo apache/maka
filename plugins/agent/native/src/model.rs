@@ -475,6 +475,7 @@ impl Source {
             provider_id: self.accepted.provider.name.clone(),
             provider: ProviderConfig {
                 adapter: Some(model.adapter),
+                connection_id: Some(self.accepted.binding.connection_id.clone()),
                 capabilities,
                 image_input: model.info.image_input.clone(),
                 kind: model.protocol,

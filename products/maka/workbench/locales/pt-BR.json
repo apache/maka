@@ -4271,5 +4271,10 @@
   "Restart minute": "Minuto da reinicialização",
   "Restarting in {seconds}s to update to {version}": "Reiniciando em {seconds}s para atualizar para {version}",
   "Restart now": "Reiniciar agora",
-  "Skip this time": "Pular desta vez"
+  "Skip this time": "Pular desta vez",
+  "Image generation": "Geração de imagens",
+  "Generate image": "Gerar imagem",
+  "Aspect ratio": "Proporção",
+  "Saved to": "Salvo em",
+  "Revised prompt": "Prompt revisado"
 }

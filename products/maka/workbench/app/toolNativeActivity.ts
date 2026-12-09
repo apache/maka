@@ -321,6 +321,46 @@ function botResult(value: unknown): ToolSection[] | null {
 }
 
 export const nativeToolPresentations: Record<string, ActivityPresentation> = {
+  'maka.agent.Builtin@1/GenerateImage': {
+    title: () => tr('Generate image'),
+    icon: 'image',
+    arguments: (value) => {
+      const input = record(value);
+      if (!input) return null;
+      return [
+        ...section(tr('Prompt'), input.prompt),
+        ...section(tr('Aspect ratio'), input.aspect_ratio),
+        ...section(tr('Saved to'), input.output_path),
+      ];
+    },
+    result: (value) => {
+      const result = record(value);
+      if (result) {
+        const model =
+          typeof result.displayName === 'string' && typeof result.connection === 'string'
+            ? `${result.displayName} · ${result.connection}`
+            : result.model;
+        const dims =
+          typeof result.width === 'number' && typeof result.height === 'number'
+            ? `${result.width}×${result.height}`
+            : null;
+        return [
+          ...section(tr('Model'), dims && typeof model === 'string' ? `${model} (${dims})` : model),
+          ...section(tr('Saved to'), result.savedPath),
+          ...section(tr('Revised prompt'), result.revisedPrompt),
+        ];
+      }
+      if (Array.isArray(value)) {
+        const text = value
+          .map((item) => record(item))
+          .filter((item) => item?.kind === 'text' && typeof item.text === 'string')
+          .map((item) => String(item!.text))
+          .join('\n');
+        return text ? [{ label: tr('Output'), text }] : [];
+      }
+      return null;
+    },
+  },
   'maka.agent.Builtin@1/CompactContext': {
     title: () => tr('Compact context'),
     icon: 'compaction',

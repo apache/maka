@@ -170,6 +170,26 @@ impl ReadExecutor {
             .await
             .map_err(|error| failed(format!("Binary Read worker failed: {error}")))?
     }
+
+    /// Copy a regular file strictly inside the captured workspace directory
+    /// capability while still enforcing the active filesystem policy.
+    pub async fn copy_workspace_binary<W, F>(
+        &self,
+        relative: PathBuf,
+        create: F,
+        cancellation: CancellationToken,
+    ) -> Result<W, ToolError>
+    where
+        W: std::io::Write + Send + 'static,
+        F: FnOnce(BinaryFileMetadata) -> Result<W, ToolError> + Send + 'static,
+    {
+        let authority = self.authority.clone();
+        tokio::task::spawn_blocking(move || {
+            authority.copy_workspace_binary(relative, create, cancellation)
+        })
+        .await
+        .map_err(|error| failed(format!("Binary Read worker failed: {error}")))?
+    }
 }
 
 impl ToolExecutor for ReadExecutor {

@@ -155,6 +155,14 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn observe_enabled_connection(
+        self: &Arc<Self>,
+        connection_id: String,
+    ) -> Result<Option<ConnectionObservation>> {
+        validation::entity_id(&connection_id).map_err(ConfigError::Invalid)?;
+        self.observe_model_if(connection_id, |_| true).await
+    }
+
     async fn observe_model_if(
         self: &Arc<Self>,
         id: String,

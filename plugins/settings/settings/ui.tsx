@@ -59,6 +59,7 @@ import { createWebSearchSettings } from '../../../products/maka/workbench/app/we
 import { PluginSettings } from '../../../products/maka/workbench/app/PluginSettings';
 import { SkillSettings } from '../../../products/maka/workbench/app/SkillSettings';
 import { createDecisionModelSettings } from '../../../products/maka/workbench/app/decisionModelSettingsState';
+import { createImageGenerationSettings } from '../../../products/maka/workbench/app/imageGenerationSettingsState';
 import { createExternalAgentSettings } from '../../../products/maka/workbench/app/externalAgentSettingsState';
 import { McpSettings } from '../../../products/maka/workbench/app/McpSettings';
 import { createSkillSettings } from '../../../products/maka/workbench/app/skillSettingsState';
@@ -214,17 +215,47 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         connections.reset();
     },
   );
-  const decisionModel = createDecisionModelSettings(host, operations, active('connections'));
+  const decisionModel = createDecisionModelSettings(
+    host,
+    operations,
+    active('connections'),
+    (revision) => imageGeneration.syncRevision(revision),
+  );
+  const imageGeneration = createImageGenerationSettings(
+    host,
+    operations,
+    active('connections'),
+    (revision) => decisionModel.syncPreferencesRevision(revision),
+  );
+  let lastCatalogSignature: string | null = null;
+  effect(() => {
+    const signature = JSON.stringify([
+      connections
+        .connections()
+        .map((c) => [c.basis.connectionId, c.basis.revision, c.enabled, c.enabledModelCount]),
+      connections.defaultModel(),
+    ]);
+    if (
+      lastCatalogSignature !== null &&
+      lastCatalogSignature !== signature &&
+      active('connections')()
+    ) {
+      untracked(() => imageGeneration.refresh());
+    }
+    lastCatalogSignature = signature;
+  });
   const modelsOwner: PageOwner = {
     activate() {
       connections.activate();
       externalAgents.activate();
       decisionModel.activate();
+      imageGeneration.activate();
     },
     deactivate() {
       connections.deactivate();
       externalAgents.deactivate();
       decisionModel.deactivate();
+      imageGeneration.deactivate();
     },
     navigation: () =>
       JSON.stringify([
@@ -241,6 +272,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       connections.refresh();
       externalAgents.refresh();
       decisionModel.refresh();
+      imageGeneration.refresh();
     },
   };
   const configurationWorkspace = createConfigurationWorkspace(operations);
@@ -322,10 +354,12 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     } else if (original.method === 'updateAssistantPreferences') {
       general.reset();
       await decisionModel.loadPreferences();
+      await imageGeneration.load();
     } else if (original.method === 'updateNetwork') network.reset();
     else if (original.method === 'storageCleanup') storage.reload();
     else {
       connections.reset();
+      await imageGeneration.load();
     }
   });
   operations.startPendingRecovery();
@@ -688,6 +722,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 owner={connections}
                 externalAgents={externalAgents}
                 decisionModel={decisionModel}
+                imageGeneration={imageGeneration}
               />
             ),
           );

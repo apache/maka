@@ -152,7 +152,7 @@ pub(crate) fn resolve<'a>(
 
 /// Inference, probes and model discovery share the configured Responses API
 /// base; a pasted `/responses` endpoint reduces to that base.
-pub(super) fn responses_base(path: &str) -> &str {
+pub(crate) fn responses_base(path: &str) -> &str {
     let path = path.trim_end_matches('/');
     if path.to_ascii_lowercase().ends_with("/responses") {
         &path[..path.len() - "/responses".len()]

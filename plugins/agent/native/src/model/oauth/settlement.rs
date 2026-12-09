@@ -39,6 +39,7 @@ impl State {
         provider: RefreshProvider,
         connection: Connection,
         context: Context,
+        force_if_basis: Option<&maka_agent_facts::configuration::CredentialVersionBasis>,
         shutdown: &CancellationToken,
         superseded: &CancellationToken,
     ) -> Result<ProviderCredential, ModelError> {
@@ -64,12 +65,14 @@ impl State {
         if current.basis() != self.credential.basis() {
             return Err(failure("Provider credential was superseded"));
         }
+        let forced = force_if_basis.is_some_and(|rejected| rejected == self.credential.basis());
         let now = now()?;
-        if self
-            .credential
-            .credential()
-            .refresh_at
-            .is_none_or(|at| at > now)
+        if !forced
+            && self
+                .credential
+                .credential()
+                .refresh_at
+                .is_none_or(|at| at > now)
         {
             return Ok(self.credential.clone());
         }

@@ -276,6 +276,9 @@ impl Owner {
             .map_err(RunError::InvalidInput)?;
         let owner = access.owner().map_err(RunError::InvalidInput)?;
         let can_mark_memory = access.spec().automatic_memory_epoch.is_some();
+        let live_tools =
+            super::image_generation::bind_for_run(owner.clone(), access.clone(), live_tools)
+                .map_err(RunError::InvalidInput)?;
         let live_tools = super::mcp::tools::bind_for_run(owner, access, &self.tools, live_tools)
             .map_err(RunError::InvalidInput)?;
         // Keep the admitted tool declarations across Host activations.
@@ -308,7 +311,7 @@ impl Owner {
             )
             .collect();
         let catalog = live_tools.excluding(&excluded);
-        let always_visible: Vec<_> = [bot::SEND_USER, bot::SLEEP]
+        let always_visible: Vec<_> = [bot::SEND_USER, bot::SLEEP, super::image_generation::NAME]
             .into_iter()
             .chain(discovery::VISIBLE_TOOLS.iter().copied())
             .filter(|name| catalog.contains(name))

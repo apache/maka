@@ -78,7 +78,11 @@ impl PreparedOnboarding {
                     row.enabled = true;
                 }
                 if row.models_fetched_at.is_none() && row.enabled_model_ids.is_empty() {
-                    row.enabled_model_ids = models.iter().map(|model| model.id.clone()).collect();
+                    row.enabled_model_ids = models
+                        .iter()
+                        .filter(|model| crate::model_catalog::is_chat_capable(&row, model))
+                        .map(|model| model.id.clone())
+                        .collect();
                 }
                 row.models = models;
                 row.model_source = Some(ModelDiscoverySource::Fetched);

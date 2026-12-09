@@ -68,6 +68,7 @@ mod git;
 mod github;
 mod global_instructions;
 mod goal;
+mod image_generation;
 mod imports;
 mod initialization;
 mod interactions;
@@ -298,6 +299,7 @@ pub(crate) struct Owner {
             Arc<crate::tools::SelectionSnapshot>,
         )>,
     >,
+    image_generation_cache: std::sync::Mutex<Option<image_generation::CandidateCache>>,
     mcp: crate::mcp::Servers,
     mcp_projects: Arc<crate::mcp::Projects>,
     tool_providers: Arc<tool_providers::Registry>,
@@ -620,6 +622,7 @@ impl Owner {
         if settings.bot {
             additional.extend(bot.tools());
         }
+        additional.push(image_generation::declaration());
         additional.extend(mcp::tools::declarations());
         let mut mcp = match crate::mcp::Servers::open(&settings.mcp_servers, &configuration).await {
             Ok(mcp) => mcp,
@@ -639,7 +642,7 @@ impl Owner {
             .chain(mcp_registrations.iter())
             .map(|tool| tool.definition.clone())
             .collect();
-        let always_visible: Vec<_> = [bot::SEND_USER, bot::SLEEP]
+        let always_visible: Vec<_> = [bot::SEND_USER, bot::SLEEP, image_generation::NAME]
             .into_iter()
             .chain(discovery::VISIBLE_TOOLS.iter().copied())
             .chain(
@@ -791,6 +794,7 @@ impl Owner {
             tools,
             tool_catalog,
             selection_cache: std::sync::Mutex::new(Vec::new()),
+            image_generation_cache: std::sync::Mutex::new(None),
             mcp,
             mcp_projects,
             tool_providers,

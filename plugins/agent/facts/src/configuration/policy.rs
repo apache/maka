@@ -62,6 +62,8 @@ pub struct RuntimePolicy {
     pub language: Option<LanguagePreference>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_templates: Vec<PromptTemplate>,
+    #[serde(default, skip_serializing_if = "ImageGenerationPolicy::is_auto")]
+    pub image_generation: ImageGenerationPolicy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +118,7 @@ impl Default for RuntimePolicy {
             external_agents: ExternalAgents::default(),
             decisions: DecisionPolicy::default(),
             prompt_templates: Vec::new(),
+            image_generation: ImageGenerationPolicy::Auto,
         }
     }
 }
@@ -145,6 +148,7 @@ pub enum RuntimePolicyMutation {
     SetExternalAgents { value: ExternalAgents },
     SetDecisions { value: DecisionPolicy },
     SetPromptTemplates { value: Vec<PromptTemplate> },
+    SetImageGeneration { value: ImageGenerationPolicy },
     PatchAgentSettings { value: AgentSettingsPatch },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
