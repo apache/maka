@@ -8653,6 +8653,7 @@ dependencies = [
  "maka-ui-build",
  "maka-ui-support",
  "maka-workspace-api",
+ "maka-wsl-bridge",
  "nsh-base",
  "nsh-bundler",
  "nsh-core",

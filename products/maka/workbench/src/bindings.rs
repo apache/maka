@@ -74,19 +74,57 @@ fn absolute_local_path(path: String) -> Result<String, String> {
     }
 }
 
+fn translate_host_path(filesystem: &HostFilesystem, path: String) -> Result<String, String> {
+    match filesystem {
+        HostFilesystem::Native => absolute_local_path(path),
+        HostFilesystem::Wsl { distro } => {
+            if path.starts_with('/') {
+                maka_wsl_bridge::paths::linux_to_unc(distro, &path)
+                    .map_err(|error| error.to_string())
+            } else {
+                absolute_local_path(path)
+            }
+        }
+        HostFilesystem::Remote => Err("Requires local Host".into()),
+    }
+}
+
 async fn resolve_local_file_target(
     owner: Arc<Owner>,
     source: ApplicationClient,
     session_id: String,
     path: JsonValue,
 ) -> Result<String, String> {
-    if owner.filesystem != HostFilesystem::Native {
-        return Err("Requires local Host".into());
-    }
+    let wsl_distro = match &owner.filesystem {
+        HostFilesystem::Native => None,
+        HostFilesystem::Wsl { distro } => Some(distro.clone()),
+        HostFilesystem::Remote => return Err("Requires local Host".into()),
+    };
     execute(owner.clone(), async move {
         let client = source.resolve(&owner).await?;
-        if !client.is_local_owner().await || client.source().state_domain != owner.local_root_id {
-            return Err("Requires local Host".into());
+        let domain = client.source().state_domain.clone();
+        match &wsl_distro {
+            None => {
+                if !client.is_local_owner().await || domain != owner.local_root_id {
+                    return Err("Requires local Host".into());
+                }
+            }
+            Some(distro) => {
+                let matched_distro = domain.parse::<RootId>().ok().and_then(|id| {
+                    owner
+                        .desktop_owner
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .and_then(|desktop| desktop.fleet.wsl_distro_for_root(&id))
+                        .or_else(|| owner.fleet.wsl_distro_for_root(&id))
+                });
+                if !client.is_local_owner().await
+                    || domain != owner.client().source().state_domain
+                    || matched_distro.as_deref() != Some(distro.as_str())
+                {
+                    return Err("Requires matching WSL Host".into());
+                }
+            }
         }
         // A UI import with a matching schema is not authority over the local filesystem.
         let bound = client.describe(AGENT).await?;
@@ -104,7 +142,13 @@ async fn resolve_local_file_target(
                 }),
             )
             .await?;
-        serde_json::from_value::<String>(target).map_err(|_| "Invalid reveal target".into())
+        let resolved = serde_json::from_value::<String>(target)
+            .map_err(|_| "Invalid reveal target".to_owned())?;
+        match &wsl_distro {
+            None => Ok(resolved),
+            Some(distro) => maka_wsl_bridge::paths::linux_to_unc(distro, &resolved)
+                .map_err(|error| error.to_string()),
+        }
     })
     .await
 }
@@ -1288,13 +1332,15 @@ impl ApplicationHost {
     }
 
     pub async fn open_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
+        let filesystem = this.with(|host| host.owner.filesystem.clone());
         drop(this);
-        nsh_core::element::open_path(absolute_local_path(path)?).await
+        nsh_core::element::open_path(translate_host_path(&filesystem, path)?).await
     }
 
     pub async fn reveal_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
+        let filesystem = this.with(|host| host.owner.filesystem.clone());
         drop(this);
-        nsh_core::element::reveal_path(absolute_local_path(path)?).await
+        nsh_core::element::reveal_path(translate_host_path(&filesystem, path)?).await
     }
 
     pub async fn frontmost_application(this: Instance<Self>) -> Result<Option<String>, String> {
@@ -1491,7 +1537,19 @@ impl ApplicationHost {
     /// Whether the shell's native folder picker yields paths valid on the Host.
     #[getter]
     pub fn local_folder_picker(&self) -> bool {
-        self.owner.filesystem == HostFilesystem::Native
+        matches!(
+            self.owner.filesystem,
+            HostFilesystem::Native | HostFilesystem::Wsl { .. }
+        )
+    }
+
+    /// The WSL distribution name when this Host is scoped to a WSL2 Root.
+    #[getter]
+    pub fn wsl_distro(&self) -> Option<String> {
+        match &self.owner.filesystem {
+            HostFilesystem::Wsl { distro } => Some(distro.clone()),
+            _ => None,
+        }
     }
 
     /// Re-layout and rasterize at the requested density, using the same input geometry.

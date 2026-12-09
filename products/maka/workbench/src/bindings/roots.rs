@@ -84,7 +84,8 @@ impl RootInfo {
             connecting: info.connecting,
             mirrored: info.mirrored,
             admission: info.admission,
-            host_fs: info.kind == FleetRootKind::Local && local_filesystem,
+            host_fs: matches!(info.kind, FleetRootKind::Local | FleetRootKind::Wsl)
+                && local_filesystem,
             endpoints: info.endpoints,
         }
     }

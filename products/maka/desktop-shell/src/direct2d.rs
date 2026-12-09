@@ -242,16 +242,86 @@ fn carry_out(requests: Requests, runtime: &Runtime) {
 }
 
 pub(crate) fn choose_local_folder(call: nsh_engine::HostCall) {
+    let wsl_distro = call
+        .data()
+        .get("wslDistro")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
     with_running_view(move |view| {
         view.choose_directory(move |path| match path {
             Ok(Some(path)) => match path.to_str() {
-                Some(path) => call.resolve(JsonValue::from(path)),
+                Some(path) => match &wsl_distro {
+                    None => call.resolve(JsonValue::from(path)),
+                    Some(distro) => match maka_wsl_bridge::paths::windows_to_linux(distro, path) {
+                        Ok(maka_wsl_bridge::paths::TranslatedWindowsPath::NativeLinux(linux)) => {
+                            call.resolve(JsonValue::from(linux));
+                        }
+                        Ok(maka_wsl_bridge::paths::TranslatedWindowsPath::WindowsDrive {
+                            ..
+                        }) => {
+                            // Resolve Windows drive paths through the target distro's wslpath
+                            // off the UI thread so custom /etc/wsl.conf automount.root layouts
+                            // resolve accurately instead of assuming /mnt/<drive>.
+                            let distro = distro.clone();
+                            let win_path = path.to_owned();
+                            std::thread::spawn(move || {
+                                match resolve_windows_drive_via_wslpath(&distro, &win_path) {
+                                    Ok(linux) => call.resolve(JsonValue::from(linux)),
+                                    Err(error) => call.reject(error),
+                                }
+                            });
+                        }
+                        Err(error) => call.reject(error.to_string()),
+                    },
+                },
                 None => call.reject("the folder's path is not valid UTF-8"),
             },
             Ok(None) => call.resolve(JsonValue::Null),
             Err(error) => call.reject(error),
         });
     });
+}
+
+fn resolve_windows_drive_via_wslpath(distro: &str, win_path: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Stdio;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = maka_wsl_bridge::distro::WslLaunchEnv::resolve_blocking().std_command();
+    cmd.args([
+        "--distribution",
+        distro,
+        "--cd",
+        "~",
+        "--exec",
+        "wslpath",
+        "-u",
+        win_path,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .creation_flags(CREATE_NO_WINDOW);
+    let output = cmd
+        .output()
+        .map_err(|error| format!("failed to run wslpath in {distro}: {error}"))?;
+    if !output.status.success() {
+        let stderr = maka_wsl_bridge::distro::decode_wsl_output(&output.stderr);
+        return Err(format!(
+            "cannot access Windows folder from WSL {distro}: {}",
+            stderr.trim()
+        ));
+    }
+    let resolved = maka_wsl_bridge::distro::decode_wsl_output(&output.stdout)
+        .trim()
+        .to_owned();
+    if !resolved.starts_with('/') {
+        return Err(format!(
+            "WSL {distro} returned an invalid Linux path for {win_path}: {resolved}"
+        ));
+    }
+    Ok(resolved)
 }
 
 async fn serve_reloads(
