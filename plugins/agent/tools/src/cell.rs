@@ -21,7 +21,7 @@ mod declarations;
 mod session;
 pub use session::{
     CellAdmission, CellChange, CellContent, CellFuture, CellObservation, CellPersistence,
-    CodeCells, ObservedCell,
+    ChildToolOutput, CodeCells, ObservedCell,
 };
 pub(super) fn declarations<'a>(
     definitions: impl IntoIterator<Item = &'a ToolDefinition>,
@@ -156,7 +156,7 @@ Helpers:
 - text(value): emit a string or JSON value.
 - image(value, detail?): emit a Host image, MCP image block or base64 data URL; image_url objects are accepted. detail is auto/low/high/original; an explicit argument overrides embedded detail.
 - audio(value): emit an MCP audio block, audio_url object or base64 data URL. Audio bytes are delivered as native model input when supported; unsupported adapters receive an explicit notice. PCM WAV clips shorter than 25 ms are omitted with a text notice.
-- generatedImage({image_url, output_hint?}): emit image content and its hint.
+- generatedImage(value): emit a Host image (e.g. GenerateImage result with {mimeType, ref}) or {image_url, output_hint?}.
 - store(key, value), load(key): retain JSON between exec calls in this session, including across turns, compaction and Host restart. No JS globals survive. Writes publish only with successful canonical Cell final-result acceptance; failed/interrupted drafts are discarded.
 - notify(value): inject output into model history without wait, yielding or finishing the cell. Notifications during a model request arrive on the next step.
 - await yield_control(): return accumulated output while the cell continues.

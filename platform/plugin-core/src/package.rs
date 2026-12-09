@@ -140,6 +140,14 @@ pub struct UiText {
     pub translations: BTreeMap<String, String>,
 }
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSection {
+    Channels,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UiContribution {
@@ -188,6 +196,8 @@ pub enum UiContribution {
     },
     Settings {
         title: UiText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<SettingsSection>,
     },
 }
 
@@ -253,7 +263,7 @@ impl UiEntry {
                     }
                     &title.fallback
                 }
-                UiContribution::Settings { title } => &title.fallback,
+                UiContribution::Settings { title, .. } => &title.fallback,
                 UiContribution::ToolRenderer {
                     presentation,
                     title,
@@ -632,5 +642,72 @@ mod tests {
             ui.desktop_capabilities,
             vec![DesktopCapability::MenuBarItems]
         );
+    }
+
+    #[test]
+    fn settings_contribution_section_is_optional_typed_and_omitted_when_none() {
+        let omitted: UiContribution = serde_json::from_value(json!({
+            "kind": "settings",
+            "title": { "fallback": "General" }
+        }))
+        .unwrap();
+        assert_eq!(
+            omitted,
+            UiContribution::Settings {
+                title: UiText {
+                    fallback: "General".into(),
+                    translations: BTreeMap::new(),
+                },
+                section: None,
+            }
+        );
+        assert!(
+            serde_json::to_value(&omitted)
+                .unwrap()
+                .get("section")
+                .is_none()
+        );
+
+        let channels: UiContribution = serde_json::from_value(json!({
+            "kind": "settings",
+            "title": { "fallback": "WeChat iLink" },
+            "section": "channels"
+        }))
+        .unwrap();
+        assert_eq!(
+            channels,
+            UiContribution::Settings {
+                title: UiText {
+                    fallback: "WeChat iLink".into(),
+                    translations: BTreeMap::new(),
+                },
+                section: Some(SettingsSection::Channels),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&channels).unwrap()["section"],
+            json!("channels")
+        );
+
+        let entry: UiEntry = serde_json::from_value(json!({
+            "module": "ui/index.js",
+            "configuration": { "type": "object" },
+            "contributions": {
+                "settings": {
+                    "kind": "settings",
+                    "title": { "fallback": "WeChat iLink" },
+                    "section": "channels"
+                }
+            }
+        }))
+        .unwrap();
+        entry.validate().unwrap();
+
+        let unknown = serde_json::from_value::<UiContribution>(json!({
+            "kind": "settings",
+            "title": { "fallback": "Unknown" },
+            "section": "invalid_section"
+        }));
+        assert!(unknown.is_err());
     }
 }

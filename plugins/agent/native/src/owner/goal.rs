@@ -101,6 +101,7 @@ impl Goals {
 fn detail(saved: Saved<BackgroundGrant>) -> GoalDetail {
     let goal = saved.goal;
     let note = goal.display_note().to_owned();
+    let elapsed_seconds = goal.elapsed_seconds();
     GoalDetail {
         id: goal.id,
         revision: saved.revision,
@@ -113,7 +114,7 @@ fn detail(saved: Saved<BackgroundGrant>) -> GoalDetail {
             .token_budget
             .filter(|_| goal.consumed.missing == 0)
             .map(|budget| budget.saturating_sub(goal.consumed.known)),
-        elapsed_seconds: goal.elapsed_seconds(),
+        elapsed_seconds,
         created_at: goal.created_at,
         retry_at: goal.retry_at,
         consumed: goal.consumed,

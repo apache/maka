@@ -503,3 +503,67 @@ pub fn tool_identifier(name: &str) -> String {
         .collect();
     if name.is_empty() { "_".into() } else { name }
 }
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+    use maka_agent_facts::tools::{ToolError, ToolFuture};
+    use serde_json::Value;
+
+    struct EmptyTools;
+    impl ToolExecutor for EmptyTools {
+        fn names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn invoke(
+            &self,
+            _name: String,
+            _input: Value,
+            _cancellation: CancellationToken,
+        ) -> ToolFuture {
+            Box::pin(async { Err(ToolError::Failed("unused".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn generated_image_helper_accepts_host_ref_and_legacy_image_url() {
+        let executor = CodeExecutor::new(CellLimits::default()).unwrap();
+        let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        context.authorize_image(&maka_agent_facts::tool_output::ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: maka_agent_facts::attachment::StorageRef::SessionFile {
+                session_id: "sess-js".into(),
+                relative_path: "tool-projection-1".into(),
+            },
+        });
+        let result = executor
+            .execute_with_context(
+                r#"
+                generatedImage({
+                    kind: "image",
+                    mimeType: "image/png",
+                    ref: { kind: "session_file", sessionId: "sess-js", relativePath: "tool-projection-1" },
+                    output_hint: "from ref",
+                });
+                generatedImage({
+                    image_url: "data:image/png;base64,AA==",
+                    output_hint: "from url",
+                });
+                "#
+                .into(),
+                Arc::new(EmptyTools),
+                CancellationToken::new(),
+                context.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, CellResult::Success { .. }), "{result:?}");
+        let outputs = context.take_output();
+        assert_eq!(outputs.len(), 4);
+        assert!(matches!(outputs[0], CellOutput::Image { .. }));
+        assert!(matches!(&outputs[1], CellOutput::Text { text } if text == "from ref"));
+        assert!(matches!(outputs[2], CellOutput::Media { .. }));
+        assert!(matches!(&outputs[3], CellOutput::Text { text } if text == "from url"));
+    }
+}

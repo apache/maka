@@ -41,6 +41,7 @@ pub struct ToolSuccess {
     loaded_tools: BTreeSet<String>,
     display_budget_chars: Option<usize>,
     operation_binding_confirmed: bool,
+    attach_image_refs: bool,
 }
 
 #[derive(Debug)]
@@ -89,6 +90,7 @@ impl From<ToolSuccessValue> for ToolSuccess {
             loaded_tools: BTreeSet::new(),
             display_budget_chars: None,
             operation_binding_confirmed: false,
+            attach_image_refs: false,
         }
     }
 }
@@ -124,6 +126,14 @@ impl ToolSuccess {
 
     pub fn with_display_budget_chars(mut self, display_budget_chars: usize) -> Self {
         self.display_budget_chars = Some(display_budget_chars);
+        self
+    }
+
+    /// Populate projected session image references (`artifactId`, `attachment`,
+    /// `uri`, `ref`, and `images[]`) into a JSON object output and summary text
+    /// once T2 normalization assigns immutable Session artifact IDs.
+    pub fn with_attached_image_refs(mut self) -> Self {
+        self.attach_image_refs = true;
         self
     }
 
@@ -194,8 +204,9 @@ impl ToolSuccess {
         time: SystemTime,
         execution: &ExecutionIdentity,
     ) -> Result<NormalizedToolSuccess, &'static str> {
+        let attach_image_refs = self.attach_image_refs;
         let (output, pending_image) = match self.value {
-            ToolSuccessValue::Content { output, parts } => {
+            ToolSuccessValue::Content { mut output, parts } => {
                 let mut projection = Vec::new();
                 let mut artifacts = Vec::new();
                 let mut valid = true;
@@ -253,6 +264,8 @@ impl ToolSuccess {
                 if !valid || projection.validate(&execution.session_id).is_err() {
                     projection = DurableToolProjection::Failure;
                     artifacts.clear();
+                } else if attach_image_refs {
+                    attach_projected_image_refs(&mut output, &mut projection);
                 }
                 return Ok(NormalizedToolSuccess {
                     is_error: self.is_error,
@@ -305,7 +318,7 @@ impl ToolSuccess {
     }
 }
 
-pub(super) fn normalize_mime(mime: &str) -> Option<String> {
+pub fn normalize_mime(mime: &str) -> Option<String> {
     let mime = mime.trim().to_ascii_lowercase();
     matches!(
         mime.as_str(),
@@ -409,4 +422,188 @@ pub(super) fn media_artifact(
     };
     artifact.validate()?;
     Ok((reference, ProjectionArtifactWrite::new(artifact, bytes)))
+}
+
+fn attach_projected_image_refs(output: &mut ToolOutput, projection: &mut DurableToolProjection) {
+    let DurableToolProjection::Content { parts } = projection else {
+        return;
+    };
+    let images: Vec<(String, String, String, String, Value)> = parts
+        .iter()
+        .filter_map(|part| {
+            let super::ProjectionPart::Artifact { image } = part else {
+                return None;
+            };
+            let StorageRef::SessionFile {
+                session_id,
+                relative_path,
+            } = &image.reference
+            else {
+                return None;
+            };
+            let ref_json = serde_json::to_value(&image.reference).ok()?;
+            Some((
+                relative_path.clone(),
+                format!("attachment:{relative_path}"),
+                format!("maka://session/{session_id}/attachments/{relative_path}"),
+                image.mime_type.clone(),
+                ref_json,
+            ))
+        })
+        .collect();
+    if images.is_empty() {
+        return;
+    }
+
+    if let ToolOutput::Json(Value::Object(map)) = output {
+        let entries = map
+            .entry("images")
+            .or_insert_with(|| Value::Array(Vec::with_capacity(images.len())));
+        if !entries.is_array() {
+            *entries = Value::Array(Vec::with_capacity(images.len()));
+        }
+        let array = entries.as_array_mut().expect("images is array");
+        for (idx, (artifact_id, attachment, uri, mime_type, ref_json)) in images.iter().enumerate()
+        {
+            while array.len() <= idx {
+                array.push(Value::Object(serde_json::Map::new()));
+            }
+            if !array[idx].is_object() {
+                array[idx] = Value::Object(serde_json::Map::new());
+            }
+            let item = array[idx].as_object_mut().expect("image item is object");
+            item.insert("kind".into(), Value::String("image".into()));
+            item.insert("artifactId".into(), Value::String(artifact_id.clone()));
+            item.insert("attachment".into(), Value::String(attachment.clone()));
+            item.insert("uri".into(), Value::String(uri.clone()));
+            item.insert("mimeType".into(), Value::String(mime_type.clone()));
+            item.insert("ref".into(), ref_json.clone());
+        }
+        let (artifact_id, attachment, uri, mime_type, ref_json) = &images[0];
+        map.insert("kind".into(), Value::String("image".into()));
+        map.insert("artifactId".into(), Value::String(artifact_id.clone()));
+        map.insert("attachment".into(), Value::String(attachment.clone()));
+        map.insert("uri".into(), Value::String(uri.clone()));
+        map.insert("mimeType".into(), Value::String(mime_type.clone()));
+        map.insert("ref".into(), ref_json.clone());
+    }
+
+    if let Some(super::ProjectionPart::Text { text }) = parts
+        .iter_mut()
+        .find(|part| matches!(part, super::ProjectionPart::Text { .. }))
+    {
+        if images.len() == 1 {
+            let attachment = &images[0].1;
+            text.push_str(&format!(
+                "\nAttachment: {attachment} (embed in your reply with ![description]({attachment}) to show it to the user, or pass {attachment} in reference_images to edit it)"
+            ));
+        } else {
+            let list: Vec<&str> = images.iter().map(|(_, a, _, _, _)| a.as_str()).collect();
+            let joined = list.join(", ");
+            text.push_str(&format!(
+                "\nAttachments: {joined} (embed in your reply with ![description](attachment:<id>) to show them to the user, or pass attachment:<id> in reference_images to edit them)"
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod image_ref_tests {
+    use super::*;
+    use crate::capability::ContentBlock;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn attached_image_refs_enrich_json_output_and_summary_without_duplicating_artifacts() {
+        let execution = ExecutionIdentity {
+            session_id: "sess-img".into(),
+            turn_id: "turn-1".into(),
+            run_id: crate::durable::RunId::new(),
+        };
+        let meta = serde_json::json!({
+            "model": "gpt-image-2",
+            "width": 1,
+            "height": 1,
+            "count": 2,
+            "images": [
+                { "width": 1, "height": 1, "mimeType": "image/png", "revisedPrompt": "first" },
+                { "width": 1, "height": 1, "mimeType": "image/png", "revisedPrompt": "second" }
+            ]
+        });
+        let b64 = STANDARD.encode(PNG_1X1);
+        let success = ToolSuccess::content(
+            ToolOutput::Json(meta),
+            vec![
+                ToolContent::Text("Generated image".into()),
+                ToolContent::Media {
+                    content: ContentBlock::Image {
+                        data: b64.clone(),
+                        mime_type: "image/png".into(),
+                    },
+                    detail: None,
+                },
+                ToolContent::Media {
+                    content: ContentBlock::Image {
+                        data: b64,
+                        mime_type: "image/png".into(),
+                    },
+                    detail: None,
+                },
+            ],
+        )
+        .with_attached_image_refs();
+
+        let normalized = success
+            .into_durable("event-42", SystemTime::UNIX_EPOCH, &execution)
+            .unwrap();
+        assert_eq!(normalized.artifacts.len(), 2);
+        let id0 = normalized.artifacts[0].artifact().id.clone();
+        let id1 = normalized.artifacts[1].artifact().id.clone();
+
+        let ToolOutput::Json(value) = normalized.output else {
+            panic!("expected Json output");
+        };
+        assert_eq!(value["kind"], "image");
+        assert_eq!(value["mimeType"], "image/png");
+        assert_eq!(value["artifactId"], id0);
+        assert_eq!(value["attachment"], format!("attachment:{id0}"));
+        assert_eq!(
+            value["uri"],
+            format!("maka://session/sess-img/attachments/{id0}")
+        );
+        assert_eq!(
+            value["ref"],
+            serde_json::json!({
+                "kind": "session_file",
+                "sessionId": "sess-img",
+                "relativePath": id0,
+            })
+        );
+        assert_eq!(value["images"][0]["width"], 1);
+        assert_eq!(value["images"][0]["revisedPrompt"], "first");
+        assert_eq!(value["images"][0]["artifactId"], id0);
+        assert_eq!(value["images"][1]["revisedPrompt"], "second");
+        assert_eq!(value["images"][1]["artifactId"], id1);
+        assert_eq!(
+            value["images"][1]["attachment"],
+            format!("attachment:{id1}")
+        );
+
+        let DurableToolProjection::Content { parts } = normalized.projection else {
+            panic!("expected Content projection");
+        };
+        let crate::tool_output::ProjectionPart::Text { text } = &parts[0] else {
+            panic!("expected leading text part");
+        };
+        assert!(text.contains(&format!("attachment:{id0}")));
+        assert!(text.contains(&format!("attachment:{id1}")));
+    }
 }

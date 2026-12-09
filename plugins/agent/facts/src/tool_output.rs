@@ -42,7 +42,9 @@ pub use durable::{
     DURABLE_TOOL_PROJECTION_FAILURE_MESSAGE, DurableToolProjection, ProjectionPart,
     RawToolResultRef, decode_raw_tool_result,
 };
-pub use media::{NormalizedToolSuccess, ToolContent, ToolSuccess};
+pub use media::{
+    NormalizedToolSuccess, ToolContent, ToolSuccess, normalize_mime as normalize_image_mime,
+};
 
 /// Live successful output. Durable evidence and projection are encoded separately.
 /// JSON with MCP-looking fields is still JSON unless its executor says otherwise.
