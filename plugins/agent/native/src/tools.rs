@@ -719,7 +719,7 @@ pub(crate) fn catalog(
             basis.push(selected);
             let mut description = selection.description.clone();
             if binding.contract() == &file_contract && selection.method == "read" {
-                append_file_reader_guidance(&mut description);
+                description.push_str("\n\nAlso reads Maka resources (maka://session/<id>, maka://session/<id>/tool-results/<event-id>, attachment:<id>, archive:<event-id>). Pass page.next unchanged to continue reading.");
             }
             if contract == &process_contract {
                 let guidance = match selection.method.as_str() {
@@ -1252,14 +1252,6 @@ fn mutation_result(reply: OperationReply, language: Language) -> Result<ToolSucc
     }
 }
 
-fn append_file_reader_guidance(description: &mut String) {
-    if !description.contains("maka://") {
-        description.push_str("\n\nAlso reads Maka resources (maka://session/<id>, maka://session/<id>/tool-results/<event-id>, attachment:<id>, archive:<event-id>). Pass page.next unchanged to continue reading.");
-    } else if !description.contains("page.next") {
-        description.push_str(" Pass page.next unchanged to continue reading.");
-    }
-}
-
 // Skills compare requirements with the actual workspace/request tool ceiling.
 // Keeping this on the request binding also respects editing styles.
 struct SkillBinding(Service);
@@ -1277,33 +1269,5 @@ impl maka_tools::request::RequestBinding for SkillBinding {
                 maka_tools::request::BoundTool::Prepared(Arc::new(service) as Arc<dyn ToolPreparer>),
             )]))
         })
-    }
-}
-
-#[cfg(test)]
-mod file_reader_guidance_tests {
-    use super::append_file_reader_guidance;
-
-    #[test]
-    fn appends_maka_resources_once_without_duplicating() {
-        let mut base = "Read UTF-8 files under the selected workspace permissions.".to_owned();
-        append_file_reader_guidance(&mut base);
-        append_file_reader_guidance(&mut base);
-        assert_eq!(base.matches("Also reads Maka resources").count(), 1);
-        assert_eq!(base.matches("page.next").count(), 1);
-
-        let mut already_mentions_uris = "Read files or maka://session/<id> resources.".to_owned();
-        append_file_reader_guidance(&mut already_mentions_uris);
-        assert_eq!(
-            already_mentions_uris
-                .matches("Also reads Maka resources")
-                .count(),
-            0
-        );
-        assert_eq!(
-            already_mentions_uris.matches("maka://session/<id>").count(),
-            1
-        );
-        assert_eq!(already_mentions_uris.matches("page.next").count(), 1);
     }
 }

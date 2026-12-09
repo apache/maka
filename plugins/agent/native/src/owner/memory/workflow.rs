@@ -395,9 +395,7 @@ impl Owner {
                     .parse(
                         &authority,
                         ExtractionStage::Relation,
-                        extraction::strip_leading_license_comment(include_str!(
-                            "extraction-relations.md"
-                        )),
+                        include_str!("extraction-relations.md"),
                         prompt,
                         |judgments: &Vec<resolution::Judgment>| judgments.len() == unresolved.len(),
                     )

@@ -65,7 +65,7 @@ export function installation(
     'files',
     'edit',
     'Edit',
-    'Replace an exact, unique old_string with new_string in an existing UTF-8 file under the selected workspace permissions. Relative paths resolve against the selected workspace and edit paths cannot contain ".." or cross symlinks.',
+    'Replace an exact, unique old_string with new_string in an existing UTF-8 file under the selected workspace permissions. Read the file first; relative paths resolve against the selected workspace and edit paths cannot contain ".." or cross symlinks.',
   );
   add(
     'files',
@@ -115,14 +115,6 @@ export function installation(
     'computer',
   );
   add('questions', 'ask', 'AskUserQuestion', 'Ask the user for decisions needed to continue.');
-  const mutatingPluginMethods = new Set([
-    'installSource',
-    'installUrl',
-    'editComposition',
-    'setEnabled',
-    'configure',
-    'replaceSource',
-  ]);
   for (const [method, name, description] of [
     [
       'read',
@@ -150,6 +142,25 @@ export function installation(
       'Read a source file from an immutable installed plugin package.',
     ],
     [
+      'readSettings',
+      'PluginReadSettings',
+      'Read configuration fields and values for an existing instance.',
+    ],
+    [
+      'bindingCandidates',
+      'PluginBindingCandidates',
+      'Inspect compatible bindings in the current deployment.',
+    ],
+    [
+      'packageSettings',
+      'PluginPackageSettings',
+      'Read the configuration fields for a selected Host, UI or composition entry.',
+    ],
+  ] as const)
+    add('ui', method, name, description);
+
+  for (const [method, name, description] of [
+    [
       'installSource',
       'PluginInstallSource',
       'Install plugin files into this deployment. Installation makes a package available; enable a UI instance with PluginEditComposition to show it.',
@@ -166,36 +177,23 @@ export function installation(
       'Enable or disable an existing Host, UI or composition instance using the observed source revision.',
     ],
     [
-      'readSettings',
-      'PluginReadSettings',
-      'Read configuration fields and values for an existing instance.',
-    ],
-    [
       'configure',
       'PluginConfigure',
       'Update an instance configuration using its observed source revision.',
-    ],
-    [
-      'bindingCandidates',
-      'PluginBindingCandidates',
-      'Inspect compatible bindings in the current deployment.',
-    ],
-    [
-      'packageSettings',
-      'PluginPackageSettings',
-      'Read the configuration fields for a selected Host, UI or composition entry.',
     ],
     [
       'replaceSource',
       'PluginReplaceDeployment',
       'Replace the canonical deployment source and package selection using its observed revision.',
     ],
-  ] as const) {
-    const suffix = mutatingPluginMethods.has(method)
-      ? ' Consult the maka-plugin-authoring skill for the shared UI contract; if a mutation outcome is uncertain, re-read the current state before retrying.'
-      : '';
-    add('ui', method, name, description + suffix);
-  }
+  ] as const)
+    add(
+      'ui',
+      method,
+      name,
+      description +
+        ' Consult the maka-plugin-authoring skill for the shared UI contract; if a mutation outcome is uncertain, re-read the current state before retrying.',
+    );
 
   add('skills', 'search', 'SkillSearch', 'Find applicable skills in the selected collections.');
   add('skills', 'load', 'Skill', 'Read a selected skill and its resources.');

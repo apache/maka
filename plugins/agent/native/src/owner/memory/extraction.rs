@@ -56,19 +56,6 @@ struct Review {
     verdicts: Vec<Verdict>,
 }
 
-/// Strip a leading ASF HTML license comment from embedded prompt Markdown so
-/// legal boilerplate is not sent to the model.
-pub(super) fn strip_leading_license_comment(text: &str) -> &str {
-    let trimmed = text.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("<!--")
-        && let Some(end) = rest.find("-->")
-        && rest[..end].contains("Licensed to the Apache Software Foundation")
-    {
-        return rest[end + 3..].trim_start();
-    }
-    trimmed
-}
-
 pub(super) fn parse_json<T: serde::de::DeserializeOwned>(response: &str) -> serde_json::Result<T> {
     let trimmed = response.trim();
     let json = match trimmed.split_once('\n') {
@@ -421,27 +408,5 @@ impl Generation<'_> {
             )
             .await?;
         Ok(reviewed(writes, review, &input.intent))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::strip_leading_license_comment;
-
-    #[test]
-    fn strips_asf_license_headers_from_embedded_memory_prompts() {
-        for prompt in [
-            include_str!("resolution-prompt.md"),
-            include_str!("extraction-relations.md"),
-        ] {
-            let stripped = strip_leading_license_comment(prompt);
-            assert!(!stripped.contains("Licensed to the Apache Software Foundation"));
-            assert!(!stripped.starts_with("<!--"));
-            assert!(!stripped.is_empty());
-        }
-        assert_eq!(
-            strip_leading_license_comment("<!-- custom note -->\n\nKeep me."),
-            "<!-- custom note -->\n\nKeep me."
-        );
     }
 }

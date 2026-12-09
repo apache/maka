@@ -170,7 +170,7 @@ impl Catalog<'_> {
         if !self.compatible(skill) {
             return Err(SkillFailureReason::HostIncompatible);
         }
-        let instructions = fields::clean(strip_leading_license_comment(&skill.document.body));
+        let instructions = fields::clean(&skill.document.body);
         let relative_path = skill
             .location
             .path
@@ -222,15 +222,4 @@ impl DiscoverySnapshot {
             }
         }
     }
-}
-
-fn strip_leading_license_comment(text: &str) -> &str {
-    let trimmed = text.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("<!--")
-        && let Some(end) = rest.find("-->")
-        && rest[..end].contains("Licensed to the Apache Software Foundation")
-    {
-        return rest[end + 3..].trim_start();
-    }
-    trimmed
 }
