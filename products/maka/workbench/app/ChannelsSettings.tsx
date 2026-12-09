@@ -127,11 +127,18 @@ export function ChannelsSettings(props: {
 
   effect(() => {
     const pending = pendingInnerReveal();
+    if (!pending) return;
+    const activeSelected = selected();
     const activeInner = inner();
-    if (!pending || selected()?.key !== pending.key || !activeInner?.revealTarget) return;
     untracked(() => {
-      pendingInnerReveal.set(null);
-      activeInner.revealTarget?.(pending.anchorId);
+      if (!activeSelected || activeSelected.key !== pending.key) {
+        pendingInnerReveal.set(null);
+        return;
+      }
+      if (activeInner !== null) {
+        pendingInnerReveal.set(null);
+        activeInner.revealTarget?.(pending.anchorId);
+      }
     });
   });
 
@@ -152,13 +159,12 @@ export function ChannelsSettings(props: {
     };
 
   const selectChannel = (targetKey: string) => {
+    // Only block opening a new transition behind an existing modal; leaveInner() may
+    // confirm via a modal whose cleanup runs after next() returns.
+    if (hasOpenModalSurface()) return;
     const fromKey = selected()?.key ?? null;
     const valid = () =>
-      alive &&
-      !busy() &&
-      !hasOpenModalSurface() &&
-      (selected()?.key ?? null) === fromKey &&
-      fromKey !== targetKey;
+      alive && !busy() && (selected()?.key ?? null) === fromKey && fromKey !== targetKey;
     if (!valid()) return;
     leaveInner(() => {
       const target = channels().find((item) => item.key === targetKey);
@@ -169,8 +175,6 @@ export function ChannelsSettings(props: {
     });
   };
 
-  // Keymap bindings mirror onKeyDown so arrow/Home/End tab switching works identically on
-  // macOS, Windows, Linux, and terminal where raw onKeyDown delivery varies by host backend.
   effect(() => {
     if (
       !tabBarFocused() ||
@@ -206,7 +210,13 @@ export function ChannelsSettings(props: {
   if (parent) {
     cleanup(
       parent.attach({
-        title: () => (inner()?.nested() ? (inner()?.title() ?? tr('Channels')) : tr('Channels')),
+        title: () => {
+          if (inner()?.nested()) return inner()?.title() ?? tr('Channels');
+          if (channels().length === 1 && selected()) {
+            return inner()?.title() ?? contributionTitle(selected()!);
+          }
+          return tr('Channels');
+        },
         titleIcon: () => (inner()?.nested() ? inner()?.titleIcon?.() : undefined),
         nested: () => inner()?.nested() ?? false,
         navigation: () =>
@@ -286,7 +296,7 @@ export function ChannelsSettings(props: {
         }
       >
         <View style={{ flex: 1, minHeight: 0 }}>
-          <If when={!(inner()?.nested() ?? false)}>
+          <If when={channels().length > 1 && !(inner()?.nested() ?? false)}>
             <View
               style={{
                 ...settingsColumnStyle(),
@@ -295,12 +305,13 @@ export function ChannelsSettings(props: {
             >
               <View style={{ paddingHorizontal: settingsInset, alignItems: 'flex-start' }}>
                 <View
+                  role="tablist"
+                  ref={() => {
+                    // NSH does not dispatch onFocusOut when a focused subtree unmounts.
+                    cleanup(() => tabBarFocused.set(false));
+                  }}
                   onFocusIn={() => tabBarFocused.set(true)}
                   onFocusOut={() => tabBarFocused.set(false)}
-                  onKeyDown={(event) => {
-                    const next = nextChannelKey(channels(), selected()?.key ?? null, event.key);
-                    if (next !== null) selectChannel(next);
-                  }}
                   style={{
                     flexDirection: 'row',
                     flexWrap: 'wrap',
@@ -316,6 +327,7 @@ export function ChannelsSettings(props: {
                       const active = () => selected()?.key === item().key;
                       return (
                         <Button
+                          role="tab"
                           ref={(node) => {
                             const key = item().key;
                             tabNodes.set(key, node);
@@ -341,6 +353,8 @@ export function ChannelsSettings(props: {
                             justifyContent: 'center',
                             gap: 6,
                             maxWidth: '100%',
+                            minWidth: 0,
+                            flexShrink: 1,
                             backgroundColor: active() ? C.cardRaised : undefined,
                             ...(active() && !terminal ? raisedControlStyle() : {}),
                           }}
@@ -363,6 +377,8 @@ export function ChannelsSettings(props: {
                                 lineHeight: terminal ? 16 : 20,
                                 fontWeight: active() ? fontWeights.medium : undefined,
                                 color: active() ? C.text : C.secondary,
+                                minWidth: 0,
+                                flexShrink: 1,
                               },
                               { numberOfLines: 1, textOverflow: 'ellipsis' },
                             ]}

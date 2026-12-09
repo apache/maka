@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, mount, signal, Text, View, type JSX } from 'nsh';
+import { batch, cleanup, mount, signal, Text, View, type JSX } from 'nsh';
 import type {
   SettingsSearchItem,
   UiContext,
@@ -35,7 +35,14 @@ import { ChannelsSettings, channelsSettingsSearch } from '../../app/ChannelsSett
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { ModelSettings } from '../../app/ModelSettings';
 import { SettingsAnchor } from '../../app/SettingsAnchor';
-import { SettingsBody, SettingsButton, SettingsRow, SettingsSection } from '../../app/SettingsPage';
+import {
+  SettingsBody,
+  SettingsButton,
+  SettingsDiscard,
+  SettingsInput,
+  SettingsRow,
+  SettingsSection,
+} from '../../app/SettingsPage';
 import type { SettingsOperations } from '../../app/settingsOperations';
 
 installWorkbenchLocaleCatalog();
@@ -125,10 +132,11 @@ const betaChannel = makePage({
 function ChannelFixture() {
   const enabledChannels = signal<UiContributionRef[]>([alphaChannel, betaChannel]);
   const route = signal<SettingsRoute | null>({ instance: settingsInstance, id: 'general' });
-  const alphaDirty = signal(false);
+  const alphaNote = signal('');
+  const alphaNested = signal(false);
+  const alphaPendingLeave = signal<{ run(): void } | null>(null);
   const alphaUnmounts = signal(0);
   const betaAnchorRevealed = signal(0);
-  const blockedLeaves = signal(0);
 
   const settings = () => [generalPage, channelsPage, pluginsPage, ...enabledChannels()];
   const searchMap = new Map<string, readonly SettingsSearchItem[]>([
@@ -166,14 +174,20 @@ function ChannelFixture() {
               <SettingsRow
                 label="General body"
                 trailing={
-                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                     <SettingsButton
                       label="Disable all channels"
                       onPress={() => enabledChannels.set([])}
                     />
                     <SettingsButton
-                      label="Enable channels"
-                      onPress={() => enabledChannels.set([alphaChannel, betaChannel])}
+                      label="Single alpha only"
+                      onPress={() => enabledChannels.set([alphaChannel])}
+                    />
+                    <SettingsButton
+                      label="Restore legacy beta route"
+                      onPress={() =>
+                        route.set({ instance: betaChannel.instance.instance, id: betaChannel.id })
+                      }
                     />
                   </View>
                 }
@@ -201,18 +215,28 @@ function ChannelFixture() {
         );
       }
       if (contribution.key === alphaChannel.key) {
-        cleanup(() => alphaUnmounts.set(alphaUnmounts() + 1));
+        cleanup(() => {
+          alphaPendingLeave.set(null);
+          alphaUnmounts.set(alphaUnmounts() + 1);
+        });
         const input = props.input as SettingsPageInput<JSX.Element> | undefined;
         if (input?.settings) {
           cleanup(
             input.settings.attach({
-              title: () => 'Alpha Channel',
-              nested: () => false,
-              navigation: () => 'alpha',
-              back: () => true,
+              title: () => (alphaNested() ? 'Alpha detail' : 'Alpha Channel'),
+              nested: () => alphaNested(),
+              navigation: () => (alphaNested() ? 'alpha/detail' : 'alpha'),
+              back: () => {
+                if (alphaNested()) {
+                  alphaNested.set(false);
+                  return false;
+                }
+                return true;
+              },
+              returnToRoot: () => alphaNested.set(false),
               leave(next) {
-                if (alphaDirty()) {
-                  blockedLeaves.set(blockedLeaves() + 1);
+                if (alphaNote().length > 0) {
+                  alphaPendingLeave.set({ run: next });
                   return;
                 }
                 next();
@@ -221,26 +245,73 @@ function ChannelFixture() {
           );
         }
         return (
-          <SettingsBody>
-            <SettingsSection>
-              <SettingsRow
-                label="Alpha panel active"
-                trailing={
-                  <SettingsButton
-                    label={alphaDirty() ? 'Clear alpha draft' : 'Mark alpha dirty'}
-                    onPress={() => alphaDirty.set(!alphaDirty())}
-                  />
+          <>
+            <SettingsBody>
+              <If
+                when={alphaNested()}
+                else={
+                  <SettingsSection>
+                    <SettingsRow
+                      label="Alpha panel active"
+                      trailing={
+                        <SettingsButton
+                          label="Open alpha detail"
+                          onPress={() => alphaNested.set(true)}
+                        />
+                      }
+                    />
+                    <SettingsInput
+                      label="Alpha note"
+                      placeholder="Write alpha draft"
+                      value={alphaNote()}
+                      change={(value) => alphaNote.set(value)}
+                    />
+                  </SettingsSection>
                 }
+              >
+                <SettingsSection>
+                  <SettingsRow
+                    label="Alpha nested detail body"
+                    trailing={
+                      <SettingsButton
+                        label="Leave alpha detail"
+                        onPress={() => alphaNested.set(false)}
+                      />
+                    }
+                  />
+                </SettingsSection>
+              </If>
+            </SettingsBody>
+            <If when={alphaPendingLeave() !== null}>
+              <SettingsDiscard
+                name="Alpha note"
+                onKeep={() => alphaPendingLeave.set(null)}
+                onDiscard={() => {
+                  const pending = alphaPendingLeave();
+                  batch(() => {
+                    alphaPendingLeave.set(null);
+                    alphaNote.set('');
+                    pending?.run();
+                  });
+                }}
               />
-            </SettingsSection>
-          </SettingsBody>
+            </If>
+          </>
         );
       }
       if (contribution.key === betaChannel.key) {
         return (
           <SettingsBody>
             <SettingsSection>
-              <SettingsRow label="Beta panel active" />
+              <SettingsRow
+                label="Beta panel active"
+                trailing={
+                  <SettingsButton
+                    label="Disable beta channel"
+                    onPress={() => enabledChannels.set([alphaChannel])}
+                  />
+                }
+              />
               <SettingsAnchor
                 id="beta-pairings"
                 onReveal={() => betaAnchorRevealed.set(betaAnchorRevealed() + 1)}
@@ -274,9 +345,7 @@ function ChannelFixture() {
         defaultRoute={{ instance: settingsInstance, id: 'general' }}
         operations={operations}
       />
-      <Text>
-        {`state:unmounts=${alphaUnmounts()};blocked=${blockedLeaves()};revealed=${betaAnchorRevealed()}`}
-      </Text>
+      <Text>{`state:unmounts=${alphaUnmounts()};revealed=${betaAnchorRevealed()}`}</Text>
     </View>
   );
 }

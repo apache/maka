@@ -61,7 +61,11 @@ import { InlineCallout } from './Feedback';
 import { hasOpenModalSurface } from './ModalDialog';
 import { toast } from './toastStore';
 import { SettingsAnchorProvider, type AnchorRequest } from './SettingsAnchor';
-import { CHANNELS_SETTINGS_ID, isChannelSettingsContribution } from './channelSettingsCore';
+import {
+  CHANNELS_SETTINGS_ID,
+  encodeChannelSearchTarget,
+  isChannelSettingsContribution,
+} from './channelSettingsCore';
 import { filterSettings, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
@@ -161,6 +165,7 @@ export function ModelSettings(props: {
   cleanup(() => {
     alive = false;
   });
+  const pending = signal<SearchDestination | null>(null);
   effect(() => {
     if (!runtime.ready() || contributed()) return;
     const requested = props.route();
@@ -172,6 +177,15 @@ export function ModelSettings(props: {
     const channelsPage = channelMatch
       ? pages().find((item) => item.id === CHANNELS_SETTINGS_ID)
       : undefined;
+    if (channelMatch && channelsPage) {
+      pending.set({
+        page: channelsPage.key,
+        id: encodeChannelSearchTarget(channelMatch.key, null),
+        title: '',
+        group: '',
+        keywords: [],
+      });
+    }
     const fallback =
       channelsPage ?? pages().find((item) => matches(item, props.defaultRoute)) ?? pages()[0];
     props.route.set(fallback ? { instance: fallback.instance.instance, id: fallback.id } : null);
@@ -206,7 +220,6 @@ export function ModelSettings(props: {
   const composing = signal(false);
   const field = signal<InputRef | null>(null);
   const cursor = signal(0);
-  const pending = signal<SearchDestination | null>(null);
   const anchor = signal<AnchorRequest | null>(null);
   const highlight = (id: string) => anchor.set({ id, finish: () => anchor.set(null) });
   const resultNodes = new Map<string, ViewRef>();

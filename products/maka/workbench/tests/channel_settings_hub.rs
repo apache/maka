@@ -89,11 +89,11 @@ fn channels_hub_app() -> nsh_testing::Headless {
 }
 
 #[test]
-fn channels_hub_hides_channel_sidebar_entries_switches_with_leave_guard_and_keyboard() {
+fn channels_hub_modal_discard_guard_keyboard_switching_and_modifier_safety() {
     let mut app = channels_hub_app();
     app.wait_for("text:General body").unwrap();
 
-    // Channel plugins are consolidated under Channels and not shown as top-level sidebar buttons.
+    // Channel plugins are consolidated under Channels and not shown in the sidebar.
     assert!(!app.shows("Alpha Channel"));
     assert!(!app.shows("Beta Channel"));
 
@@ -101,23 +101,94 @@ fn channels_hub_hides_channel_sidebar_entries_switches_with_leave_guard_and_keyb
     app.press("role:button[Settings section Channels]").unwrap();
     app.wait_for("text:Alpha panel active").unwrap();
 
-    // Mark Alpha dirty -> switching to Beta is blocked by Alpha's leave guard.
-    app.press("role:button[Mark alpha dirty]").unwrap();
-    app.press("role:button[Channel Beta Channel]").unwrap();
-    app.wait_for("text:state:unmounts=0;blocked=1;revealed=0")
-        .unwrap();
+    // Typing and pressing arrow/Home/End inside a channel input must not switch channels.
+    app.type_text("text:Write alpha draft", "unsaved").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("home").unwrap();
+    app.press_key("end").unwrap();
     assert!(app.shows("Alpha panel active"));
 
-    // Clear dirty draft -> clicking Beta switches cleanly and disposes Alpha.
-    app.press("role:button[Clear alpha draft]").unwrap();
-    app.press("role:button[Channel Beta Channel]").unwrap();
-    app.wait_for("text:Beta panel active").unwrap();
-    app.wait_for("text:state:unmounts=1;blocked=1;revealed=0")
-        .unwrap();
+    // Switching tabs with a dirty draft opens a real SettingsDiscard modal; confirming
+    // inside batch() must complete the transition instead of being blocked by the closing modal.
+    app.press("role:tab[Channel Beta Channel]").unwrap();
+    app.wait_for("text:Discard unsaved changes?").unwrap();
+    app.press("role:button[Keep editing]").unwrap();
+    assert!(app.shows("Alpha panel active"));
 
-    // Keyboard ArrowLeft on the active channel tab switches back to Alpha.
+    app.press("role:tab[Channel Beta Channel]").unwrap();
+    app.wait_for("text:Discard unsaved changes?").unwrap();
+    app.press("role:button[Discard changes]").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+    app.wait_for("text:state:unmounts=1;revealed=0").unwrap();
+
+    // Modified arrow keys on a focused tab must not accidentally switch channels.
+    app.press_key("alt+left").unwrap();
+    app.press_key("mod+left").unwrap();
+    app.press_key("shift+home").unwrap();
+    assert!(app.shows("Beta panel active"));
+
+    // Unmodified ArrowLeft on the focused tab switches back to Alpha.
     app.press_key("left").unwrap();
     app.wait_for("text:Alpha panel active").unwrap();
+}
+
+#[test]
+fn tablist_unmount_clears_focus_state_and_does_not_hijack_arrows_after_returning() {
+    let mut app = channels_hub_app();
+    app.wait_for("text:General body").unwrap();
+
+    app.press("role:button[Settings section Channels]").unwrap();
+    app.wait_for("text:Alpha panel active").unwrap();
+
+    // Focus the tab bar via switching Beta -> Alpha, then enter nested detail (unmounting tablist).
+    app.press("role:tab[Channel Beta Channel]").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:Alpha panel active").unwrap();
+
+    app.press("role:button[Open alpha detail]").unwrap();
+    app.wait_for("text:Alpha nested detail body").unwrap();
+    app.press("role:button[Leave alpha detail]").unwrap();
+    app.wait_for("text:Alpha panel active").unwrap();
+
+    // Tab bar is no longer focused after remounting, so pressing Right must not hijack navigation.
+    app.press_key("right").unwrap();
+    app.press_key("end").unwrap();
+    assert!(app.shows("Alpha panel active"));
+    assert!(!app.shows("Beta panel active"));
+}
+
+#[test]
+fn legacy_channel_route_restores_exact_target_subchannel() {
+    let mut app = channels_hub_app();
+    app.wait_for("text:General body").unwrap();
+
+    app.press("role:button[Restore legacy beta route]").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+}
+
+#[test]
+fn single_channel_hides_tablist_and_hot_disabling_active_channel_falls_back() {
+    let mut app = channels_hub_app();
+    app.wait_for("text:General body").unwrap();
+
+    // Start with 2 channels, switch to Beta, then hot-disable Beta while active.
+    app.press("role:button[Settings section Channels]").unwrap();
+    app.press("role:tab[Channel Beta Channel]").unwrap();
+    app.wait_for("text:Beta panel active").unwrap();
+
+    app.press("role:button[Disable beta channel]").unwrap();
+    app.wait_for("text:Alpha panel active").unwrap();
+    // Single remaining channel renders directly without a dead tab switcher.
+    assert!(
+        app.wait_for_within(
+            "role:tab[Channel Alpha Channel]",
+            std::time::Duration::from_millis(100),
+        )
+        .is_err()
+    );
+    assert!(app.shows("Alpha Channel"));
 }
 
 #[test]
@@ -131,8 +202,7 @@ fn settings_search_jumps_into_channels_hub_subchannel_and_reveals_anchor() {
     app.press("text:Beta Channel › Beta pairings").unwrap();
 
     app.wait_for("text:Beta panel active").unwrap();
-    app.wait_for("text:state:unmounts=1;blocked=0;revealed=1")
-        .unwrap();
+    app.wait_for("text:state:unmounts=1;revealed=1").unwrap();
 }
 
 #[test]
