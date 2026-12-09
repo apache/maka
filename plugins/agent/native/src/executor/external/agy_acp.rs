@@ -40,6 +40,13 @@ and sandboxed workspace modes deny Host private task directories. Otherwise, avo
 built-in file, terminal, and interactive question tools. You can use the built-in search_web for \
 web searches. Do not spawn subagents or leave background processes or tasks running. Maka shuts \
 down this agy process tree at the end of each turn.";
+const HOST_GUIDANCE_INLINE: &str = "Use the available Maka MCP tools (mcp_maka_* or mcp_maka_exec) \
+for Host actions (such as coordinating sessions and Rooms, recalling context, and managing \
+automation). Prior conversation context is provided inline in the prompt; use SessionRead or \
+Recall when available to inspect earlier history. Avoid Antigravity's built-in file, terminal, \
+and interactive question tools. You can use the built-in search_web for web searches. Do not \
+spawn subagents or leave background processes or tasks running. Maka shuts down this agy process \
+tree at the end of each turn.";
 
 #[expect(
     clippy::too_many_arguments,
@@ -174,7 +181,10 @@ struct Protocol<'a> {
 
 impl Protocol<'_> {
     async fn converse(mut self, io: &mut Pipe) -> Result<Outcome, Error> {
-        let instructions = turn_instructions(self.request["instructions"].as_str());
+        let instructions = turn_instructions(
+            self.request["instructions"].as_str(),
+            self.bridge.history_delivery(),
+        );
         let setup = self.prepare(io, &instructions).await;
         let (session, blocks, model, system_prompt_append, setup_title) = match setup {
             Ok(setup) => setup,
@@ -295,10 +305,17 @@ fn supports_system_prompt_append(initialized: &Value) -> bool {
         == Some(&Value::Bool(true))
 }
 
-fn turn_instructions(instructions: Option<&str>) -> Cow<'static, str> {
+fn turn_instructions(
+    instructions: Option<&str>,
+    delivery: history::HistoryDelivery,
+) -> Cow<'static, str> {
+    let guidance = match delivery {
+        history::HistoryDelivery::File => HOST_GUIDANCE,
+        history::HistoryDelivery::Inline { .. } => HOST_GUIDANCE_INLINE,
+    };
     match instructions.filter(|text| !text.trim().is_empty()) {
-        Some(text) => format!("{HOST_GUIDANCE}\n\n{text}").into(),
-        None => HOST_GUIDANCE.into(),
+        Some(text) => format!("{guidance}\n\n{text}").into(),
+        None => guidance.into(),
     }
 }
 
@@ -850,5 +867,42 @@ pub(super) async fn replay(
         if let Some(outcome) = turn.event(event, output).await? {
             return Ok(outcome);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_instructions_preserve_file_guidance_and_avoid_read_file_in_inline_mode() {
+        let file = turn_instructions(Some("Extra instructions"), history::HistoryDelivery::File);
+        assert!(file.starts_with(HOST_GUIDANCE));
+        assert!(file.contains("built-in read_file tool"));
+        assert!(file.contains("prior conversation context files"));
+        assert!(file.ends_with("\n\nExtra instructions"));
+
+        let inline = turn_instructions(
+            Some("Bot standing instructions"),
+            history::HistoryDelivery::Inline {
+                max_bytes: history::DEFAULT_INLINE_HISTORY_MAX_BYTES,
+            },
+        );
+        assert!(inline.starts_with(HOST_GUIDANCE_INLINE));
+        assert!(!inline.contains("read_file"));
+        assert!(!inline.contains("prior conversation context files"));
+        assert!(!inline.contains("Maka's Read tool"));
+        assert!(inline.contains("inline"));
+        assert!(inline.contains("SessionRead"));
+        assert!(inline.contains("Recall"));
+        assert!(inline.ends_with("\n\nBot standing instructions"));
+
+        let inline_empty = turn_instructions(
+            Some("   "),
+            history::HistoryDelivery::Inline {
+                max_bytes: history::DEFAULT_INLINE_HISTORY_MAX_BYTES,
+            },
+        );
+        assert_eq!(inline_empty.as_ref(), HOST_GUIDANCE_INLINE);
     }
 }

@@ -113,6 +113,12 @@ impl Tools {
         })
     }
 
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools
+            .as_ref()
+            .is_some_and(|tools| tools.catalog.contains(name))
+    }
+
     pub fn finish_signal(&self) -> CancellationToken {
         self.tools
             .as_ref()
@@ -352,4 +358,123 @@ fn map_tool_error(operation_id: &str, error: ToolError) -> (Value, Option<Error>
 
 fn mcp_error(value: Value) -> Value {
     mcp(value, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        durable::{ExecutionIdentity, ExternalTaskId, RunId},
+        tools::{ToolHandler, ToolNesting, ToolSemantics},
+    };
+    use maka_tools::ToolRegistration;
+    use serde_json::json;
+
+    struct StubCustody;
+    impl WorkCustody for StubCustody {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    struct StubEffects;
+    impl HostEffects for StubEffects {
+        fn invoke(
+            &self,
+            _catalog: ToolCatalog,
+            _context: ToolCallContext,
+            _definition: ToolDefinition,
+            _input: Value,
+            _cancellation: CancellationToken,
+        ) -> BoxFuture<'static, Result<ReturnedToolResult, ToolError>> {
+            unreachable!("invoke not called in capability selection tests")
+        }
+
+        fn finish_signal(&self) -> CancellationToken {
+            CancellationToken::new()
+        }
+
+        fn content<'a>(
+            &'a self,
+            _returned: &'a ReturnedToolResult,
+            _cancellation: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<Vec<ContentPart>, String>> {
+            unreachable!("content not called in capability selection tests")
+        }
+    }
+
+    fn tools_with(catalog: Option<ToolCatalog>) -> Tools {
+        Tools {
+            tools: catalog.map(|catalog| BoundTools {
+                definitions: catalog.definitions().cloned().collect(),
+                catalog,
+                effects: Arc::new(StubEffects),
+            }),
+            execution: ExecutionIdentity {
+                session_id: "session-test".into(),
+                turn_id: "turn-test".into(),
+                run_id: RunId::new(),
+            },
+            custody: Arc::new(StubCustody),
+            task: ExternalTaskId::new(),
+            source: maka_agent_facts::executor::Binding {
+                executor_id: "external".to_owned().try_into().expect("executor id"),
+                package_id: "maka.agent".into(),
+                entry_id: "external".into(),
+                activation: "test".into(),
+            },
+        }
+    }
+
+    fn catalog(names: &[&str]) -> ToolCatalog {
+        let registrations = names.iter().map(|name| ToolRegistration {
+            definition: ToolDefinition {
+                provider: None,
+                name: (*name).into(),
+                description: format!("{name} tool"),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                freeform: None,
+            },
+            nesting: ToolNesting::Nestable,
+            semantics: ToolSemantics::Parallel,
+            handler: ToolHandler::Declaration((*name).into()),
+        });
+        ToolCatalog::new(registrations).expect("test catalog")
+    }
+
+    #[test]
+    fn tools_select_inline_for_bot_or_no_read_and_file_when_read_authorized() {
+        let bot_tools = tools_with(Some(catalog(&[
+            "ScheduledTask",
+            "Recall",
+            "SessionList",
+            "SessionRead",
+            "SessionSend",
+        ])));
+        assert!(!bot_tools.has_tool("Read"));
+        assert!(bot_tools.has_tool("SessionRead"));
+        assert_eq!(
+            history::HistoryDelivery::for_tools(&bot_tools),
+            history::HistoryDelivery::Inline {
+                max_bytes: history::DEFAULT_INLINE_HISTORY_MAX_BYTES,
+            }
+        );
+
+        let normal_tools = tools_with(Some(catalog(&["Read", "Edit", "Shell", "SessionRead"])));
+        assert!(normal_tools.has_tool("Read"));
+        assert_eq!(
+            history::HistoryDelivery::for_tools(&normal_tools),
+            history::HistoryDelivery::File
+        );
+
+        let unbound = tools_with(None);
+        assert!(!unbound.has_tool("Read"));
+        assert_eq!(
+            history::HistoryDelivery::for_tools(&unbound),
+            history::HistoryDelivery::Inline {
+                max_bytes: history::DEFAULT_INLINE_HISTORY_MAX_BYTES,
+            }
+        );
+    }
 }
