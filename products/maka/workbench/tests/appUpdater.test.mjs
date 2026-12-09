@@ -30,6 +30,7 @@ import {
   remainingCountdownSeconds,
   RESTART_HOUR_CHOICES,
   RESTART_MINUTE_CHOICES,
+  restartMinuteChoices,
   sameSnapshot,
   splitRestartTime,
 } from '../app/appUpdaterCore.ts';
@@ -64,10 +65,17 @@ function makeSnapshot(overrides = {}) {
 
 test('restart time validation, splitting, formatting and choices', () => {
   assert.equal(RESTART_HOUR_CHOICES.length, 24);
-  assert.equal(RESTART_MINUTE_CHOICES.length, 60);
+  assert.deepEqual(
+    RESTART_MINUTE_CHOICES.map((c) => c.value),
+    ['00', '15', '30', '45'],
+  );
   assert.equal(RESTART_HOUR_CHOICES[0].value, '00');
   assert.equal(RESTART_HOUR_CHOICES[23].value, '23');
-  assert.equal(RESTART_MINUTE_CHOICES[59].value, '59');
+  assert.equal(restartMinuteChoices('15'), RESTART_MINUTE_CHOICES);
+  assert.deepEqual(
+    restartMinuteChoices('23').map((c) => c.value),
+    ['00', '15', '23', '30', '45'],
+  );
 
   for (const valid of ['00:00', '04:00', '23:45', '23:59']) {
     assert.equal(isValidRestartTime(valid), true);
@@ -121,7 +129,7 @@ test('sameSnapshot tracks preference and countdown changes', () => {
     sameSnapshot(
       base,
       makeSnapshot({
-        countdown: { version: '0.4.0', endsAtMs: 20_000, remainingSecs: 10 },
+        countdown: { version: '0.4.0', endsAtMs: 20_000 },
       }),
     ),
     false,
@@ -129,7 +137,7 @@ test('sameSnapshot tracks preference and countdown changes', () => {
 });
 
 test('remainingCountdownSeconds computes live ceiling and clamps at zero', () => {
-  const cd = { version: '0.4.0', endsAtMs: 100_000, remainingSecs: 60 };
+  const cd = { version: '0.4.0', endsAtMs: 100_000 };
   assert.equal(remainingCountdownSeconds(cd, 40_000), 60);
   assert.equal(remainingCountdownSeconds(cd, 99_100), 1);
   assert.equal(remainingCountdownSeconds(cd, 100_000), 0);
@@ -157,7 +165,7 @@ test('createAppUpdaterWithSignal handles setPreferences, countdown, and cancelSc
   const calls = [];
   let listener = null;
   let currentServerState = makeSnapshot({
-    countdown: { version: '0.4.0', endsAtMs: 500_000, remainingSecs: 55 },
+    countdown: { version: '0.4.0', endsAtMs: 500_000 },
   });
 
   const updater = createAppUpdaterWithSignal(
@@ -216,7 +224,7 @@ test('createAppUpdaterWithSignal handles setPreferences, countdown, and cancelSc
   assert.match(updater.preferencesError() ?? '', /00:00 and 23:59/);
   assert.equal(updater.snapshot()?.status, 'ready');
 
-  // Skip tonight clears countdown and stays Ready.
+  // Skip this time clears countdown and stays Ready.
   await updater.cancelScheduledRestart();
   assert.equal(updater.countdown(), null);
   assert.equal(updater.snapshot()?.status, 'ready');
@@ -224,7 +232,7 @@ test('createAppUpdaterWithSignal handles setPreferences, countdown, and cancelSc
   // Live push from desktop-shell updates countdown.
   listener?.(
     makeSnapshot({
-      countdown: { version: '0.4.1', endsAtMs: 600_000, remainingSecs: 60 },
+      countdown: { version: '0.4.1', endsAtMs: 600_000 },
     }),
   );
   assert.equal(updater.countdown()?.version, '0.4.1');

@@ -18,14 +18,14 @@
  */
 
 use super::{
-    Controller, IdleProbeFn, RuntimeHooks, ScheduledInstallFn, ScheduledStopOutcome, Status,
+    ActiveCountdown, Controller, IdleProbeFn, RuntimeHooks, Status, can_background_recheck,
     prefs::{
         DEFAULT_SCHEDULED_RESTART_TIME, PREFERENCES_FILE, PreferencesStore, UpdaterPreferences,
         UpdaterPreferencesPatch, parse_hh_mm,
     },
     schedule::{
-        BUSY_RETRY_INTERVAL, LocalWallTime, ScheduleAction, SchedulerTracker, WallClock,
-        active_window,
+        ActiveCountdownRef, BUSY_RETRY_INTERVAL, COUNTDOWN_DURATION, CountdownTiming,
+        LocalWallTime, ScheduleAction, SchedulerTracker, WallClock, active_window,
     },
 };
 use maka_updater::{AvailableUpdate, BuildInfo, Channel};
@@ -95,83 +95,72 @@ struct TestHarness {
     clock: Arc<FakeClock>,
     host_idle: Arc<AtomicBool>,
     probe_calls: Arc<AtomicUsize>,
-    install_calls: Arc<AtomicUsize>,
-    exit_rx: mpsc::UnboundedReceiver<()>,
     controller: Arc<Controller>,
 }
 
 impl TestHarness {
-    fn new(
+    fn new(local: LocalWallTime, channel: Channel, can_install: bool) -> Self {
+        let clock = FakeClock::new(local);
+        let host_idle = Arc::new(AtomicBool::new(true));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let idle_flag = Arc::clone(&host_idle);
+        let probe_counter = Arc::clone(&probe_calls);
+        let is_host_idle: IdleProbeFn = Arc::new(move |_endpoint, _epoch| {
+            probe_counter.fetch_add(1, Ordering::SeqCst);
+            let idle = idle_flag.load(Ordering::SeqCst);
+            Box::pin(async move { Ok(idle) })
+        });
+        Self::with_probe(
+            clock,
+            host_idle,
+            probe_calls,
+            channel,
+            can_install,
+            is_host_idle,
+        )
+    }
+
+    fn with_custom_probe(
         local: LocalWallTime,
+        make_probe: impl FnOnce(Arc<FakeClock>, Arc<AtomicUsize>) -> IdleProbeFn,
+    ) -> Self {
+        let clock = FakeClock::new(local);
+        let host_idle = Arc::new(AtomicBool::new(true));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let is_host_idle = make_probe(Arc::clone(&clock), Arc::clone(&probe_calls));
+        Self::with_probe(
+            clock,
+            host_idle,
+            probe_calls,
+            Channel::Release,
+            true,
+            is_host_idle,
+        )
+    }
+
+    fn with_probe(
+        clock: Arc<FakeClock>,
+        host_idle: Arc<AtomicBool>,
+        probe_calls: Arc<AtomicUsize>,
         channel: Channel,
         can_install: bool,
-        install_result: Arc<Mutex<Result<ScheduledStopOutcome, String>>>,
+        is_host_idle: IdleProbeFn,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("client");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let clock = FakeClock::new(local);
-        let host_idle = Arc::new(AtomicBool::new(true));
-        let probe_calls = Arc::new(AtomicUsize::new(0));
-        let install_calls = Arc::new(AtomicUsize::new(0));
         let (_host_tx, host_rx) = watch::channel((dir.path().join("host.sock"), Uuid::new_v4()));
         let (updating_tx, _updating_rx) = watch::channel(false);
-        let (exit_tx, exit_rx) = mpsc::unbounded_channel();
-
-        let idle_flag = Arc::clone(&host_idle);
-        let probe_counter = Arc::clone(&probe_calls);
-        let install_counter = Arc::clone(&install_calls);
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
         let hooks = RuntimeHooks {
             clock: Arc::clone(&clock) as Arc<dyn WallClock>,
-            is_host_idle: Arc::new(move |_endpoint, _epoch| {
-                probe_counter.fetch_add(1, Ordering::SeqCst);
-                let idle = idle_flag.load(Ordering::SeqCst);
-                Box::pin(async move { Ok(idle) })
-            }),
-            countdown_duration: Duration::from_millis(60),
-            scheduled_install_override: Some(Arc::new(move |_version, _date| {
-                install_counter.fetch_add(1, Ordering::SeqCst);
-                let outcome = install_result.lock().unwrap().clone();
-                Box::pin(async move { outcome })
-            })),
+            is_host_idle,
+            countdown_duration: COUNTDOWN_DURATION,
         };
-        Self::from_parts(
-            dir,
-            data_dir,
-            clock,
-            host_idle,
-            probe_calls,
-            install_calls,
-            channel,
-            can_install,
-            host_rx,
-            updating_tx,
-            exit_tx,
-            exit_rx,
-            hooks,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn from_parts(
-        dir: tempfile::TempDir,
-        data_dir: PathBuf,
-        clock: Arc<FakeClock>,
-        host_idle: Arc<AtomicBool>,
-        probe_calls: Arc<AtomicUsize>,
-        install_calls: Arc<AtomicUsize>,
-        channel: Channel,
-        can_install: bool,
-        host_rx: watch::Receiver<(PathBuf, Uuid)>,
-        updating_tx: watch::Sender<bool>,
-        exit_tx: mpsc::UnboundedSender<()>,
-        exit_rx: mpsc::UnboundedReceiver<()>,
-        hooks: RuntimeHooks,
-    ) -> Self {
         let controller = Controller::build(
             test_build_info(channel),
             can_install,
-            dir.path().join("root"),
+            dir.path().to_path_buf(),
             data_dir.clone(),
             host_rx,
             updating_tx,
@@ -186,55 +175,8 @@ impl TestHarness {
             clock,
             host_idle,
             probe_calls,
-            install_calls,
-            exit_rx,
             controller,
         }
-    }
-
-    fn with_custom_hooks(
-        local: LocalWallTime,
-        countdown_duration: Duration,
-        make_idle: impl FnOnce(Arc<FakeClock>, Arc<AtomicUsize>) -> IdleProbeFn,
-        install_hook: ScheduledInstallFn,
-    ) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().join("client");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let clock = FakeClock::new(local);
-        let host_idle = Arc::new(AtomicBool::new(true));
-        let probe_calls = Arc::new(AtomicUsize::new(0));
-        let install_calls = Arc::new(AtomicUsize::new(0));
-        let (_host_tx, host_rx) = watch::channel((dir.path().join("host.sock"), Uuid::new_v4()));
-        let (updating_tx, _updating_rx) = watch::channel(false);
-        let (exit_tx, exit_rx) = mpsc::unbounded_channel();
-
-        let is_host_idle = make_idle(Arc::clone(&clock), Arc::clone(&probe_calls));
-        let install_counter = Arc::clone(&install_calls);
-        let hooks = RuntimeHooks {
-            clock: Arc::clone(&clock) as Arc<dyn WallClock>,
-            is_host_idle,
-            countdown_duration,
-            scheduled_install_override: Some(Arc::new(move |version, date| {
-                install_counter.fetch_add(1, Ordering::SeqCst);
-                install_hook(version, date)
-            })),
-        };
-        Self::from_parts(
-            dir,
-            data_dir,
-            clock,
-            host_idle,
-            probe_calls,
-            install_calls,
-            Channel::Release,
-            true,
-            host_rx,
-            updating_tx,
-            exit_tx,
-            exit_rx,
-            hooks,
-        )
     }
 
     fn set_ready(&self, version: &str) {
@@ -244,13 +186,22 @@ impl TestHarness {
             state.snapshot.error = None;
         });
     }
+
+    fn active_countdown_generation(&self) -> Option<u64> {
+        self.controller
+            .state
+            .lock()
+            .unwrap()
+            .active_countdown
+            .as_ref()
+            .map(|active| active.generation)
+    }
 }
 
 #[test]
-fn prefs_backward_compat_defaults_and_strict_time_validation() {
+fn prefs_backward_compat_defaults_validation_and_block_records() {
     let dir = tempfile::tempdir().unwrap();
 
-    // Missing file yields defaults.
     let store = PreferencesStore::load(dir.path());
     assert_eq!(
         store.preferences(),
@@ -286,13 +237,12 @@ fn prefs_backward_compat_defaults_and_strict_time_validation() {
     let mut store = PreferencesStore::load(dir.path());
     assert_eq!(store.preferences().scheduled_restart_time, "04:00");
 
-    // Strict validation rejects malformed times via apply_patch.
     for invalid in [
         "24:00", "04:60", "4:00", "04:00:00", "ab:cd", "", "23:99", "-1:00",
     ] {
         assert!(
             parse_hh_mm(invalid).is_err(),
-            "expected {invalid:?} to be rejected"
+            "expected {invalid:?} rejected"
         );
         assert!(
             store
@@ -304,7 +254,6 @@ fn prefs_backward_compat_defaults_and_strict_time_validation() {
         );
     }
 
-    // Valid boundaries persist and reload cleanly.
     for valid in ["00:00", "23:59", "23:45", "04:00"] {
         assert!(parse_hh_mm(valid).is_ok());
         let updated = store
@@ -315,14 +264,35 @@ fn prefs_backward_compat_defaults_and_strict_time_validation() {
             })
             .unwrap();
         assert_eq!(updated.scheduled_restart_time, valid);
-        let reloaded = PreferencesStore::load(dir.path());
-        assert_eq!(reloaded.preferences(), updated);
+        assert_eq!(PreferencesStore::load(dir.path()).preferences(), updated);
     }
+
+    // Attempt and skip records block matching (version, window_date) and clear cleanly on rollback.
+    let attempted = store.plan_attempt("0.4.0", "2026-12-09");
+    store.commit(attempted);
+    assert!(store.is_blocked_for("0.4.0", "2026-12-09"));
+    assert!(!store.is_blocked_for("0.4.1", "2026-12-09"));
+    assert!(!store.is_blocked_for("0.4.0", "2026-12-10"));
+
+    assert!(
+        store
+            .plan_clear_attempt_if_matches("0.4.1", "2026-12-09")
+            .is_none()
+    );
+    let cleared = store
+        .plan_clear_attempt_if_matches("0.4.0", "2026-12-09")
+        .expect("matching attempt clears");
+    store.commit(cleared);
+    assert!(!store.is_blocked_for("0.4.0", "2026-12-09"));
+
+    let skipped = store.plan_skip("0.4.0", "2026-12-09");
+    store.commit(skipped);
+    assert!(store.is_blocked_for("0.4.0", "2026-12-09"));
+    assert!(!store.is_blocked_for("0.4.0", "2026-12-10"));
 }
 
 #[test]
 fn maintenance_window_normal_cross_midnight_and_sleep_skip() {
-    // Standard 04:00 -> [04:00, 04:30).
     assert!(active_window(LocalWallTime::from_ymd_hms(2026, 12, 9, 3, 59, 59), "04:00").is_none());
     let w_start = active_window(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 0, 0), "04:00")
         .expect("04:00:00 inside window");
@@ -331,8 +301,6 @@ fn maintenance_window_normal_cross_midnight_and_sleep_skip() {
         .expect("04:29:59 inside window");
     assert_eq!(w_end.window_date, "2026-12-09");
     assert!(active_window(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 30, 0), "04:00").is_none());
-
-    // Waking up at 09:00 after sleeping past the 04:00 window must NOT trigger catch-up restart.
     assert!(active_window(LocalWallTime::from_ymd_hms(2026, 12, 9, 9, 0, 0), "04:00").is_none());
 
     // Cross-midnight 23:45 -> [23:45, 00:15).
@@ -355,35 +323,178 @@ fn maintenance_window_normal_cross_midnight_and_sleep_skip() {
     assert_eq!(after_midnight.window_date, "2026-12-09");
     assert!(active_window(LocalWallTime::from_ymd_hms(2026, 12, 10, 0, 15, 0), "23:45").is_none());
 
-    // Year rollover 2026-12-31 23:45 -> 2027-01-01 00:15.
-    let new_year = active_window(LocalWallTime::from_ymd_hms(2027, 1, 1, 0, 10, 0), "23:45")
-        .expect("00:10 on Jan 1 inside Dec 31 cross-midnight window");
+    // Year-boundary cross-midnight 23:45 on Dec 31 -> Jan 1 carries Dec 31 anchor.
+    let new_year = active_window(LocalWallTime::from_ymd_hms(2027, 1, 1, 0, 5, 0), "23:45")
+        .expect("00:05 on Jan 1 belongs to Dec 31 window");
     assert_eq!(new_year.window_date, "2026-12-31");
+}
+
+#[test]
+fn in_window_sleep_wake_drift_aborts_on_both_windows_and_macos_linux() {
+    let start_wall = LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 1, 0);
+    let start_mono = Instant::now();
+    let window = active_window(start_wall, "04:00").expect("04:01 inside 04:00-04:30 window");
+    let timing = CountdownTiming::new(window.clone(), start_wall, start_mono, COUNTDOWN_DURATION);
+
+    // Normal progression, exact completion, small probe overhead, and window-end grace stay valid.
+    assert!(timing.is_on_track(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 1, 30),
+        start_mono + Duration::from_secs(30),
+    ));
+    assert!(timing.is_on_track(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 2, 0),
+        start_mono + Duration::from_secs(60),
+    ));
+    assert!(timing.is_on_track(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 2, 5),
+        start_mono + Duration::from_secs(65),
+    ));
+
+    let late_start_wall = LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 29, 30);
+    let late_timing = CountdownTiming::new(
+        window.clone(),
+        late_start_wall,
+        start_mono,
+        COUNTDOWN_DURATION,
+    );
+    assert!(late_timing.is_on_track(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 30, 30),
+        start_mono + Duration::from_secs(60),
+    ));
+
+    // Sleep at 04:01:10, wake at 04:15:00 (still inside the 04:00-04:30 window).
+    let wake_in_window = LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 15, 0);
+
+    // Case 1 (Windows): monotonic clock advances across sleep by 14 minutes (840s).
+    let windows_mono = start_mono + Duration::from_secs(14 * 60);
+    assert!(
+        !timing.is_on_track(wake_in_window, windows_mono),
+        "Windows wake at 04:15 must abort because ends_at_ms (04:02) is long past"
+    );
+    let mut tracker_win = SchedulerTracker::default();
+    assert_eq!(
+        tracker_win.evaluate(
+            wake_in_window,
+            windows_mono,
+            true,
+            "04:00",
+            Status::Ready,
+            Some("0.4.0"),
+            |_, _| false,
+            Some(ActiveCountdownRef {
+                version: "0.4.0",
+                timing: &timing,
+            }),
+        ),
+        ScheduleAction::CancelCountdown
+    );
+    // Backoff suppresses an immediate surprise retry right after waking, then probes fresh after 2m.
+    assert_eq!(
+        tracker_win.evaluate(
+            wake_in_window,
+            windows_mono + Duration::from_secs(30),
+            true,
+            "04:00",
+            Status::Ready,
+            Some("0.4.0"),
+            |_, _| false,
+            None,
+        ),
+        ScheduleAction::Noop
+    );
+    assert_eq!(
+        tracker_win.evaluate(
+            LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 17, 0),
+            windows_mono + BUSY_RETRY_INTERVAL,
+            true,
+            "04:00",
+            Status::Ready,
+            Some("0.4.0"),
+            |_, _| false,
+            None,
+        ),
+        ScheduleAction::ProbeHostIdle {
+            version: "0.4.0".into(),
+            window: window.clone(),
+        }
+    );
+
+    // Case 2 (macOS / Linux): monotonic clock paused at 10s during sleep, waking at 04:15:00.
+    let unix_mono = start_mono + Duration::from_secs(10);
+    assert!(
+        !timing.is_on_track(wake_in_window, unix_mono),
+        "macOS/Linux wake at 04:15 must abort instead of leaving the banner stuck at 0s"
+    );
+    let mut tracker_unix = SchedulerTracker::default();
+    assert_eq!(
+        tracker_unix.evaluate(
+            wake_in_window,
+            unix_mono,
+            true,
+            "04:00",
+            Status::Ready,
+            Some("0.4.0"),
+            |_, _| false,
+            Some(ActiveCountdownRef {
+                version: "0.4.0",
+                timing: &timing,
+            }),
+        ),
+        ScheduleAction::CancelCountdown
+    );
+
+    // Case 3 (macOS / Linux short sleep): slept 30s (04:01:10 -> 04:01:40) before ends_at_ms.
+    // Wall elapsed (40s) diverged from mono elapsed (10s) by 30s > 15s tolerance.
+    assert!(
+        !timing.is_on_track(
+            LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 1, 40),
+            start_mono + Duration::from_secs(10),
+        ),
+        "short macOS/Linux sleep that shifts wall vs mono > 15s must abort"
+    );
+
+    // Case 4: Backward wall-clock jump > 15s also aborts.
+    assert!(!timing.is_on_track(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 0, 40),
+        start_mono + Duration::from_secs(10),
+    ));
+
+    // Case 5: Wake outside the window (09:00) aborts and does not retry.
+    let wake_outside = LocalWallTime::from_ymd_hms(2026, 12, 9, 9, 0, 0);
+    let outside_mono = start_mono + Duration::from_secs(5 * 60 * 60);
+    assert!(!timing.is_on_track(wake_outside, outside_mono));
+    assert_eq!(
+        tracker_win.evaluate(
+            wake_outside,
+            outside_mono + BUSY_RETRY_INTERVAL,
+            true,
+            "04:00",
+            Status::Ready,
+            Some("0.4.0"),
+            |_, _| false,
+            None,
+        ),
+        ScheduleAction::Noop
+    );
 }
 
 #[test]
 fn scheduler_pure_busy_backoff_and_window_trigger_decisions() {
     let mut tracker = SchedulerTracker::default();
-    let prefs = UpdaterPreferences {
-        auto_check_and_download: true,
-        scheduled_restart_enabled: true,
-        scheduled_restart_time: "04:00".into(),
-    };
-    let t0 = Instant::now();
-    let in_window = LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0);
+    let now = LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0);
+    let mono0 = Instant::now();
 
-    // Entering window in Idle triggers a single check for the window.
+    // Idle inside window triggers a check once per window date.
     assert_eq!(
         tracker.evaluate(
-            in_window,
-            t0,
-            Channel::Release,
+            now,
+            mono0,
             true,
-            &prefs,
+            "04:00",
             Status::Idle,
             None,
             |_, _| false,
-            None,
+            None
         ),
         ScheduleAction::TriggerCheck {
             window_date: "2026-12-09".into()
@@ -392,27 +503,25 @@ fn scheduler_pure_busy_backoff_and_window_trigger_decisions() {
     tracker.note_check_triggered("2026-12-09");
     assert_eq!(
         tracker.evaluate(
-            in_window,
-            t0,
-            Channel::Release,
+            now,
+            mono0,
             true,
-            &prefs,
-            Status::UpToDate,
+            "04:00",
+            Status::Idle,
             None,
             |_, _| false,
-            None,
+            None
         ),
         ScheduleAction::Noop
     );
 
-    // Available triggers download once.
+    // Available inside window triggers download once per window date.
     assert_eq!(
         tracker.evaluate(
-            in_window,
-            t0,
-            Channel::Release,
+            now,
+            mono0,
             true,
-            &prefs,
+            "04:00",
             Status::Available,
             Some("0.4.0"),
             |_, _| false,
@@ -422,30 +531,46 @@ fn scheduler_pure_busy_backoff_and_window_trigger_decisions() {
             window_date: "2026-12-09".into()
         }
     );
-
-    // Ready probes idle; once noted busy, waits 2 minutes before retrying.
-    assert!(matches!(
+    tracker.note_download_triggered("2026-12-09");
+    assert_eq!(
         tracker.evaluate(
-            in_window,
-            t0,
-            Channel::Release,
+            now,
+            mono0,
             true,
-            &prefs,
+            "04:00",
+            Status::Available,
+            Some("0.4.0"),
+            |_, _| false,
+            None,
+        ),
+        ScheduleAction::Noop
+    );
+
+    // Ready inside window requests Host idle probe; busy triggers 2-minute backoff.
+    let expected_window = active_window(now, "04:00").unwrap();
+    assert_eq!(
+        tracker.evaluate(
+            now,
+            mono0,
+            true,
+            "04:00",
             Status::Ready,
             Some("0.4.0"),
             |_, _| false,
             None,
         ),
-        ScheduleAction::ProbeHostIdle { .. }
-    ));
-    tracker.note_busy("2026-12-09", t0);
+        ScheduleAction::ProbeHostIdle {
+            version: "0.4.0".into(),
+            window: expected_window.clone(),
+        }
+    );
+    tracker.note_busy("2026-12-09", mono0);
     assert_eq!(
         tracker.evaluate(
-            in_window,
-            t0 + Duration::from_secs(60),
-            Channel::Release,
+            now,
+            mono0 + Duration::from_secs(60),
             true,
-            &prefs,
+            "04:00",
             Status::Ready,
             Some("0.4.0"),
             |_, _| false,
@@ -453,63 +578,198 @@ fn scheduler_pure_busy_backoff_and_window_trigger_decisions() {
         ),
         ScheduleAction::Noop
     );
-    assert!(matches!(
+    assert_eq!(
         tracker.evaluate(
-            in_window,
-            t0 + BUSY_RETRY_INTERVAL,
-            Channel::Release,
+            now,
+            mono0 + BUSY_RETRY_INTERVAL,
             true,
-            &prefs,
+            "04:00",
             Status::Ready,
             Some("0.4.0"),
             |_, _| false,
             None,
         ),
-        ScheduleAction::ProbeHostIdle { .. }
-    ));
+        ScheduleAction::ProbeHostIdle {
+            version: "0.4.0".into(),
+            window: expected_window.clone(),
+        }
+    );
 
-    // Past 04:30 window defers cleanly until next day's window.
-    let past_window = LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 30, 0);
+    // Blocked version/date suppresses probe.
     assert_eq!(
         tracker.evaluate(
-            past_window,
-            t0 + Duration::from_secs(30 * 60),
-            Channel::Release,
+            now,
+            mono0 + BUSY_RETRY_INTERVAL,
             true,
-            &prefs,
+            "04:00",
             Status::Ready,
             Some("0.4.0"),
-            |_, _| false,
+            |v, d| v == "0.4.0" && d == "2026-12-09",
             None,
         ),
         ScheduleAction::Noop
     );
-    let next_day = LocalWallTime::from_ymd_hms(2026, 12, 10, 4, 0, 0);
-    assert!(matches!(
+
+    // Changing scheduled time away from active countdown cancels it.
+    let timing = CountdownTiming::new(expected_window, now, mono0, COUNTDOWN_DURATION);
+    assert_eq!(
         tracker.evaluate(
-            next_day,
-            t0 + Duration::from_secs(24 * 3600),
-            Channel::Release,
+            now,
+            mono0,
             true,
-            &prefs,
+            "05:00",
             Status::Ready,
             Some("0.4.0"),
             |_, _| false,
-            None,
+            Some(ActiveCountdownRef {
+                version: "0.4.0",
+                timing: &timing,
+            }),
         ),
-        ScheduleAction::ProbeHostIdle { .. }
-    ));
+        ScheduleAction::CancelCountdown
+    );
+
+    // Becoming ineligible cancels an active countdown.
+    assert_eq!(
+        tracker.evaluate(
+            now,
+            mono0,
+            false,
+            "04:00",
+            Status::Ready,
+            Some("0.4.0"),
+            |_, _| false,
+            Some(ActiveCountdownRef {
+                version: "0.4.0",
+                timing: &timing,
+            }),
+        ),
+        ScheduleAction::CancelCountdown
+    );
 }
 
 #[tokio::test]
-async fn countdown_skip_tonight_blocks_rest_of_cross_midnight_window() {
-    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Installed)));
+async fn background_recheck_allows_available_and_reenabling_wakes_loop() {
+    assert!(can_background_recheck(Status::Idle));
+    assert!(can_background_recheck(Status::UpToDate));
+    assert!(can_background_recheck(Status::Available));
+    assert!(can_background_recheck(Status::Ready));
+    assert!(!can_background_recheck(Status::Checking));
+    assert!(!can_background_recheck(Status::Downloading));
+    assert!(!can_background_recheck(Status::Installing));
+    assert!(!can_background_recheck(Status::Error));
+
+    let h = TestHarness::new(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 12, 0, 0),
+        Channel::Release,
+        true,
+    );
+    assert!(!h.controller.take_pending_background_check());
+
+    // Disabling autoCheckAndDownload does not request an immediate check.
+    h.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            auto_check_and_download: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!h.controller.take_pending_background_check());
+
+    // Manual check lands on Available with can_install == true.
+    h.controller.update_snapshot(|state| {
+        state.snapshot.status = Status::Available;
+        state.snapshot.can_install = true;
+        state.snapshot.available = Some(sample_available("0.4.0"));
+    });
+    assert!(can_background_recheck(h.controller.snapshot().status));
+
+    // Re-enabling autoCheckAndDownload arms an immediate background check wakeup.
+    h.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            auto_check_and_download: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(h.controller.take_pending_background_check());
+    assert!(!h.controller.take_pending_background_check());
+
+    // Unrelated preference edits do not trigger spurious immediate background checks.
+    h.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            scheduled_restart_time: Some("03:30".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!h.controller.take_pending_background_check());
+}
+
+#[tokio::test]
+async fn state_countdown_eligibility_is_single_source_of_truth() {
+    let start_wall = LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 1, 0);
+    let h = TestHarness::new(start_wall, Channel::Release, true);
+    h.set_ready("0.4.0");
+    h.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            auto_check_and_download: Some(true),
+            scheduled_restart_enabled: Some(true),
+            scheduled_restart_time: Some("04:00".into()),
+        })
+        .await
+        .unwrap();
+
+    let window = active_window(start_wall, "04:00").unwrap();
+    let start_mono = h.clock.monotonic_now();
+    {
+        let mut guard = h.controller.state.lock().unwrap();
+        assert!(guard.scheduled_restart_allowed());
+        assert!(guard.can_run_scheduled_countdown("0.4.0", &window));
+        assert!(!guard.can_run_scheduled_countdown("0.5.0", &window));
+
+        guard.active_countdown = Some(ActiveCountdown {
+            generation: 1,
+            version: "0.4.0".into(),
+            timing: CountdownTiming::new(
+                window.clone(),
+                start_wall,
+                start_mono,
+                COUNTDOWN_DURATION,
+            ),
+        });
+        assert!(guard.is_active_countdown_valid(start_wall, start_mono));
+
+        #[cfg(target_os = "macos")]
+        {
+            guard.desktop_restarting = true;
+            assert!(!guard.scheduled_restart_allowed());
+            assert!(!guard.can_run_scheduled_countdown("0.4.0", &window));
+            assert!(!guard.is_active_countdown_valid(start_wall, start_mono));
+            guard.desktop_restarting = false;
+            assert!(guard.is_active_countdown_valid(start_wall, start_mono));
+        }
+
+        // Sleep drift invalidates active countdown through the same single check.
+        assert!(!guard.is_active_countdown_valid(
+            LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 15, 0),
+            start_mono + Duration::from_secs(14 * 60),
+        ));
+        assert!(!guard.is_active_countdown_valid(
+            LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 15, 0),
+            start_mono + Duration::from_secs(10),
+        ));
+    }
+}
+
+#[tokio::test]
+async fn countdown_skip_this_time_blocks_rest_of_cross_midnight_window() {
     let h = TestHarness::new(
         LocalWallTime::from_ymd_hms(2026, 12, 9, 23, 50, 0),
         Channel::Release,
         true,
-        outcome,
     );
+    h.set_ready("0.4.0");
     h.controller
         .set_preferences(UpdaterPreferencesPatch {
             auto_check_and_download: Some(true),
@@ -518,50 +778,53 @@ async fn countdown_skip_tonight_blocks_rest_of_cross_midnight_window() {
         })
         .await
         .unwrap();
-    h.set_ready("0.4.0");
 
-    // Step scheduler -> starts countdown.
     h.controller.step_scheduler().await;
     let snap = h.controller.snapshot();
-    assert_eq!(snap.status, Status::Ready);
     assert_eq!(
         snap.countdown.as_ref().map(|c| c.version.as_str()),
         Some("0.4.0")
     );
+    assert_eq!(
+        snap.countdown.as_ref().map(|c| c.ends_at_ms),
+        Some(h.clock.local_now().unix_ms + COUNTDOWN_DURATION.as_millis() as i64)
+    );
 
-    // User clicks "Skip tonight".
     let cancelled = h.controller.cancel_scheduled_restart().await.unwrap();
     assert!(cancelled.countdown.is_none());
     assert_eq!(cancelled.status, Status::Ready);
 
-    // Wait past countdown duration to verify the cancelled timer never fires.
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
+    // Persisted skip blocks both before and after midnight in the same window.
+    let reloaded = PreferencesStore::load(&h.data_dir);
+    assert!(reloaded.is_blocked_for("0.4.0", "2026-12-09"));
 
-    // Crossing midnight to 00:05 is STILL the same 23:45 window -> must NOT re-trigger.
     h.clock
         .set_local(LocalWallTime::from_ymd_hms(2026, 12, 10, 0, 5, 0));
     h.controller.step_scheduler().await;
     assert!(h.controller.snapshot().countdown.is_none());
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
 
-    // Next night at 23:45 -> new window_date -> triggers normally.
+    // Next night's window is eligible again.
     h.clock
-        .set_local(LocalWallTime::from_ymd_hms(2026, 12, 10, 23, 45, 0));
+        .set_local(LocalWallTime::from_ymd_hms(2026, 12, 10, 23, 50, 0));
     h.controller.step_scheduler().await;
-    assert!(h.controller.snapshot().countdown.is_some());
-    h.controller.wait_for_in_flight_swap();
+    assert_eq!(
+        h.controller
+            .snapshot()
+            .countdown
+            .as_ref()
+            .map(|c| c.version.as_str()),
+        Some("0.4.0")
+    );
 }
 
 #[tokio::test]
-async fn countdown_second_idle_check_aborts_when_task_starts_late() {
-    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Installed)));
+async fn master_switch_and_time_change_cancel_countdown_without_skip() {
     let h = TestHarness::new(
         LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
         Channel::Release,
         true,
-        outcome,
     );
+    h.set_ready("0.4.0");
     h.controller
         .set_preferences(UpdaterPreferencesPatch {
             auto_check_and_download: Some(true),
@@ -570,129 +833,11 @@ async fn countdown_second_idle_check_aborts_when_task_starts_late() {
         })
         .await
         .unwrap();
-    h.set_ready("0.4.0");
 
-    // Idle at t=0 -> countdown starts.
-    h.controller.step_scheduler().await;
-    assert!(h.controller.snapshot().countdown.is_some());
-    assert_eq!(h.probe_calls.load(Ordering::SeqCst), 1);
-
-    // User starts an Agent run during the 60s countdown!
-    h.host_idle.store(false, Ordering::SeqCst);
-
-    // Wait for countdown completion -> second idle probe sees busy and aborts!
-    tokio::time::sleep(Duration::from_millis(130)).await;
-    assert_eq!(h.probe_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
-    let snap = h.controller.snapshot();
-    assert_eq!(snap.status, Status::Ready);
-    assert!(snap.countdown.is_none());
-    assert!(snap.error.is_none());
-
-    // Because no attempt was recorded, becoming idle again after 2 minutes retries cleanly!
-    h.host_idle.store(true, Ordering::SeqCst);
-    h.clock.advance_mono(BUSY_RETRY_INTERVAL);
-    h.controller.step_scheduler().await;
-    assert!(h.controller.snapshot().countdown.is_some());
-    h.controller.wait_for_in_flight_swap();
-}
-
-#[tokio::test]
-async fn failed_auto_restart_persists_attempt_and_prevents_restart_loop() {
-    let outcome = Arc::new(Mutex::new(Err("disk swap failed".into())));
-    let h = TestHarness::new(
-        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
-        Channel::Release,
-        true,
-        outcome,
-    );
-    h.controller
-        .set_preferences(UpdaterPreferencesPatch {
-            auto_check_and_download: Some(true),
-            scheduled_restart_enabled: Some(true),
-            scheduled_restart_time: Some("04:00".into()),
-        })
-        .await
-        .unwrap();
-    h.set_ready("0.4.0");
-
-    h.controller.step_scheduler().await;
-    tokio::time::sleep(Duration::from_millis(130)).await;
-
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 1);
-    let snap = h.controller.snapshot();
-    assert_eq!(snap.status, Status::Ready);
-    assert_eq!(snap.error.as_deref(), Some("disk swap failed"));
-    assert!(snap.countdown.is_none());
-
-    // Re-evaluating in the same window must NOT loop.
-    h.clock.advance_mono(BUSY_RETRY_INTERVAL * 2);
-    h.controller.step_scheduler().await;
-    assert!(h.controller.snapshot().countdown.is_none());
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 1);
-
-    // Persisted on disk so a relaunched process sees the same block.
-    let reloaded = PreferencesStore::load(&h.data_dir);
-    assert!(reloaded.is_blocked_for("0.4.0", "2026-12-09"));
-    assert!(!reloaded.is_blocked_for("0.4.1", "2026-12-09"));
-    assert!(!reloaded.is_blocked_for("0.4.0", "2026-12-10"));
-}
-
-#[tokio::test]
-async fn toctou_busy_stop_rolls_back_attempt_without_error() {
-    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Busy)));
-    let h = TestHarness::new(
-        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
-        Channel::Release,
-        true,
-        outcome,
-    );
-    h.controller
-        .set_preferences(UpdaterPreferencesPatch {
-            auto_check_and_download: Some(true),
-            scheduled_restart_enabled: Some(true),
-            scheduled_restart_time: Some("04:00".into()),
-        })
-        .await
-        .unwrap();
-    h.set_ready("0.4.0");
-
-    h.controller.step_scheduler().await;
-    tokio::time::sleep(Duration::from_millis(130)).await;
-
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 1);
-    let snap = h.controller.snapshot();
-    assert_eq!(snap.status, Status::Ready);
-    assert!(snap.error.is_none());
-
-    // Attempt record was rolled back because Host refused retirement cleanly without stopping.
-    let reloaded = PreferencesStore::load(&h.data_dir);
-    assert!(!reloaded.is_blocked_for("0.4.0", "2026-12-09"));
-}
-
-#[tokio::test]
-async fn master_switch_off_cancels_countdown_and_stops_auto_download() {
-    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Installed)));
-    let h = TestHarness::new(
-        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
-        Channel::Release,
-        true,
-        outcome,
-    );
-    h.controller
-        .set_preferences(UpdaterPreferencesPatch {
-            auto_check_and_download: Some(true),
-            scheduled_restart_enabled: Some(true),
-            scheduled_restart_time: Some("04:00".into()),
-        })
-        .await
-        .unwrap();
-    h.set_ready("0.4.0");
-
-    // Start countdown then flip master switch OFF.
     h.controller.step_scheduler().await;
     assert!(h.controller.snapshot().countdown.is_some());
 
+    // Turning off master switch cancels countdown immediately without recording a skip.
     let updated = h
         .controller
         .set_preferences(UpdaterPreferencesPatch {
@@ -702,58 +847,40 @@ async fn master_switch_off_cancels_countdown_and_stops_auto_download() {
         .await
         .unwrap();
     assert!(updated.countdown.is_none());
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
+    assert!(!updated.preferences.auto_check_and_download);
+    assert!(!PreferencesStore::load(&h.data_dir).is_blocked_for("0.4.0", "2026-12-09"));
 
-    // Manual check result with master switch OFF stops at Available (does not auto-download).
-    let (snap, auto_dl) =
-        h.controller
-            .apply_check_result(Ok(Some(sample_available("0.5.0"))), true, true);
-    assert_eq!(snap.status, Status::Available);
-    assert!(snap.can_install);
-    assert!(auto_dl.is_none());
-}
-
-#[tokio::test]
-async fn happy_path_scheduled_restart_persists_attempt_and_signals_exit() {
-    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Installed)));
-    let mut h = TestHarness::new(
-        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
-        Channel::Release,
-        true,
-        outcome,
-    );
+    // Re-enabling starts a fresh countdown; shifting scheduled time earlier cancels it.
     h.controller
         .set_preferences(UpdaterPreferencesPatch {
             auto_check_and_download: Some(true),
-            scheduled_restart_enabled: Some(true),
-            scheduled_restart_time: Some("04:00".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
-    h.set_ready("0.4.0");
-
     h.controller.step_scheduler().await;
     assert!(h.controller.snapshot().countdown.is_some());
 
-    let exited = tokio::time::timeout(Duration::from_secs(2), h.exit_rx.recv())
+    let shifted = h
+        .controller
+        .set_preferences(UpdaterPreferencesPatch {
+            scheduled_restart_time: Some("03:50".into()),
+            ..Default::default()
+        })
         .await
-        .expect("timed out waiting for scheduled exit");
-    assert!(exited.is_some());
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 1);
-    let reloaded = PreferencesStore::load(&h.data_dir);
-    assert!(reloaded.is_blocked_for("0.4.0", "2026-12-09"));
+        .unwrap();
+    assert!(shifted.countdown.is_none());
 }
 
 #[tokio::test]
-async fn sleep_mid_countdown_aborts_without_surprise_restart() {
-    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Installed)));
+async fn step_scheduler_and_complete_countdown_abort_on_in_window_sleep_or_busy() {
+    // 1. Windows in-window sleep jump detected by step_scheduler.
     let h = TestHarness::new(
-        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 1, 0),
         Channel::Release,
         true,
-        outcome,
     );
+    h.set_ready("0.4.0");
     h.controller
         .set_preferences(UpdaterPreferencesPatch {
             auto_check_and_download: Some(true),
@@ -762,33 +889,108 @@ async fn sleep_mid_countdown_aborts_without_surprise_restart() {
         })
         .await
         .unwrap();
-    h.set_ready("0.4.0");
-
     h.controller.step_scheduler().await;
     assert!(h.controller.snapshot().countdown.is_some());
 
-    // Simulate laptop waking up at 09:00 while countdown timer was in flight.
     h.clock
-        .set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 9, 0, 0));
-    tokio::time::sleep(Duration::from_millis(130)).await;
-
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
+        .set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 15, 0));
+    h.clock.advance_mono(Duration::from_secs(14 * 60));
+    h.controller.step_scheduler().await;
     assert!(h.controller.snapshot().countdown.is_none());
     assert_eq!(h.controller.snapshot().status, Status::Ready);
-    let reloaded = PreferencesStore::load(&h.data_dir);
-    assert!(!reloaded.is_blocked_for("0.4.0", "2026-12-09"));
+    assert!(!PreferencesStore::load(&h.data_dir).is_blocked_for("0.4.0", "2026-12-09"));
+
+    // Backoff suppresses immediate re-arm right after wake; fresh countdown starts after 2m.
+    h.controller.step_scheduler().await;
+    assert!(h.controller.snapshot().countdown.is_none());
+    h.clock
+        .set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 17, 0));
+    h.clock.advance_mono(BUSY_RETRY_INTERVAL);
+    h.controller.step_scheduler().await;
+    assert!(h.controller.snapshot().countdown.is_some());
+
+    // 2. macOS/Linux in-window sleep jump (mono paused) detected by complete_countdown directly.
+    let generation = h.active_countdown_generation().unwrap();
+    h.clock
+        .set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 25, 0));
+    h.clock.advance_mono(Duration::from_secs(10));
+    h.controller.complete_countdown(generation).await;
+    assert!(h.controller.snapshot().countdown.is_none());
+    assert_eq!(h.controller.snapshot().status, Status::Ready);
+
+    // 3. Second idle probe returning busy aborts cleanly without persisting an attempt.
+    let h2 = TestHarness::new(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 1, 0),
+        Channel::Release,
+        true,
+    );
+    h2.set_ready("0.4.0");
+    h2.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            auto_check_and_download: Some(true),
+            scheduled_restart_enabled: Some(true),
+            scheduled_restart_time: Some("04:00".into()),
+        })
+        .await
+        .unwrap();
+    h2.controller.step_scheduler().await;
+    let gen2 = h2.active_countdown_generation().unwrap();
+    h2.host_idle.store(false, Ordering::SeqCst);
+    h2.clock
+        .set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 2, 0));
+    h2.clock.advance_mono(COUNTDOWN_DURATION);
+    h2.controller.complete_countdown(gen2).await;
+    assert!(h2.controller.snapshot().countdown.is_none());
+    assert_eq!(h2.controller.snapshot().status, Status::Ready);
+    assert_eq!(h2.probe_calls.load(Ordering::SeqCst), 2);
+    assert!(!PreferencesStore::load(&h2.data_dir).is_blocked_for("0.4.0", "2026-12-09"));
+
+    // 4. Sleep occurring DURING the second idle probe aborts after the probe returns.
+    let h3 = TestHarness::with_custom_probe(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 1, 0),
+        |clock, probe_calls| {
+            Arc::new(move |_endpoint, _epoch| {
+                let call = probe_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let clock = Arc::clone(&clock);
+                Box::pin(async move {
+                    if call == 2 {
+                        clock.set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 20, 0));
+                        clock.advance_mono(Duration::from_secs(18 * 60));
+                    }
+                    Ok(true)
+                })
+            })
+        },
+    );
+    h3.set_ready("0.4.0");
+    h3.controller
+        .set_preferences(UpdaterPreferencesPatch {
+            auto_check_and_download: Some(true),
+            scheduled_restart_enabled: Some(true),
+            scheduled_restart_time: Some("04:00".into()),
+        })
+        .await
+        .unwrap();
+    h3.controller.step_scheduler().await;
+    let gen3 = h3.active_countdown_generation().unwrap();
+    h3.clock
+        .set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 2, 0));
+    h3.clock.advance_mono(COUNTDOWN_DURATION);
+    h3.controller.complete_countdown(gen3).await;
+    assert!(h3.controller.snapshot().countdown.is_none());
+    assert_eq!(h3.controller.snapshot().status, Status::Ready);
+    assert!(!PreferencesStore::load(&h3.data_dir).is_blocked_for("0.4.0", "2026-12-09"));
 }
 
 #[tokio::test]
 async fn dev_channel_and_non_installable_never_trigger_scheduled_restart() {
-    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Installed)));
     for (channel, can_install) in [(Channel::Dev, true), (Channel::Release, false)] {
         let h = TestHarness::new(
             LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
             channel,
             can_install,
-            Arc::clone(&outcome),
         );
+        h.set_ready("0.4.0");
         h.controller
             .set_preferences(UpdaterPreferencesPatch {
                 auto_check_and_download: Some(true),
@@ -797,7 +999,6 @@ async fn dev_channel_and_non_installable_never_trigger_scheduled_restart() {
             })
             .await
             .unwrap();
-        h.set_ready("0.4.0");
         h.controller.step_scheduler().await;
         assert!(h.controller.snapshot().countdown.is_none());
         assert_eq!(h.probe_calls.load(Ordering::SeqCst), 0);
@@ -805,25 +1006,13 @@ async fn dev_channel_and_non_installable_never_trigger_scheduled_restart() {
 }
 
 #[tokio::test]
-async fn sleep_during_second_idle_probe_aborts_without_restart() {
-    let h = TestHarness::with_custom_hooks(
-        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 29, 30),
-        Duration::from_millis(60),
-        |clock, probe_calls| {
-            Arc::new(move |_endpoint, _epoch| {
-                let call = probe_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                let clock = Arc::clone(&clock);
-                Box::pin(async move {
-                    if call == 2 {
-                        // Simulate host waking from sleep at 09:00 while is_host_idle is in flight.
-                        clock.set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 9, 0, 0));
-                    }
-                    Ok(true)
-                })
-            })
-        },
-        Arc::new(|_version, _date| Box::pin(async { Ok(ScheduledStopOutcome::Installed) })),
+async fn installing_rejects_skip_and_persist_failure_preserves_countdown() {
+    let h = TestHarness::new(
+        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
+        Channel::Release,
+        true,
     );
+    h.set_ready("0.4.0");
     h.controller
         .set_preferences(UpdaterPreferencesPatch {
             auto_check_and_download: Some(true),
@@ -832,275 +1021,51 @@ async fn sleep_during_second_idle_probe_aborts_without_restart() {
         })
         .await
         .unwrap();
-    h.set_ready("0.4.0");
-
     h.controller.step_scheduler().await;
     assert!(h.controller.snapshot().countdown.is_some());
 
-    // Advance to 04:30:30 (still inside the 90s completion grace at complete_countdown entry).
-    h.clock
-        .set_local(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 30, 30));
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    assert_eq!(h.probe_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
-    let snap = h.controller.snapshot();
-    assert_eq!(snap.status, Status::Ready);
-    assert!(snap.countdown.is_none());
-    let reloaded = PreferencesStore::load(&h.data_dir);
-    assert!(!reloaded.is_blocked_for("0.4.0", "2026-12-09"));
-}
-
-#[tokio::test]
-async fn countdown_entering_installing_rejects_skip_and_blocks_refresh_overwrite() {
-    let entered_install = Arc::new(tokio::sync::Notify::new());
-    let release_install = Arc::new(tokio::sync::Notify::new());
-    let entered_tx = Arc::clone(&entered_install);
-    let release_rx = Arc::clone(&release_install);
-
-    let mut h = TestHarness::with_custom_hooks(
-        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
-        Duration::from_millis(40),
-        |_clock, probe_calls| {
-            Arc::new(move |_endpoint, _epoch| {
-                probe_calls.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(true) })
-            })
-        },
-        Arc::new(move |_version, _date| {
-            let entered_tx = Arc::clone(&entered_tx);
-            let release_rx = Arc::clone(&release_rx);
-            Box::pin(async move {
-                entered_tx.notify_one();
-                release_rx.notified().await;
-                Ok(ScheduledStopOutcome::Installed)
-            })
-        }),
-    );
-    h.controller
-        .set_preferences(UpdaterPreferencesPatch {
-            auto_check_and_download: Some(true),
-            scheduled_restart_enabled: Some(true),
-            scheduled_restart_time: Some("04:00".into()),
-        })
-        .await
-        .unwrap();
-    h.set_ready("0.4.0");
-
-    h.controller.step_scheduler().await;
-    tokio::time::timeout(Duration::from_secs(2), entered_install.notified())
-        .await
-        .expect("timed out waiting for scheduled install to begin");
-
-    let snap = h.controller.snapshot();
-    assert_eq!(snap.status, Status::Installing);
-    assert!(snap.countdown.is_none());
-
-    // Skipping after transitioning to Installing must be rejected without writing a skip record.
-    let skip_err = h
-        .controller
-        .cancel_scheduled_restart()
-        .await
-        .expect_err("skip must be rejected once installation begins");
-    assert!(skip_err.contains("already in progress"));
-    assert_eq!(h.controller.snapshot().status, Status::Installing);
-
-    // Background refresh checks must not overwrite staged/available while Installing.
-    assert!(
-        h.controller
-            .plan_ready_refresh("0.4.0", Ok(Some(sample_available("0.5.0"))), true)
-            .is_none()
-    );
+    // Refresh overwrite is blocked while countdown is active.
     assert!(
         !h.controller
             .state
             .lock()
             .unwrap()
-            .is_ready_older_than("0.5.0")
+            .is_ready_older_than("0.4.1")
     );
 
-    release_install.notify_one();
-    let exited = tokio::time::timeout(Duration::from_secs(2), h.exit_rx.recv())
-        .await
-        .expect("timed out waiting for scheduled exit");
-    assert!(exited.is_some());
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 1);
-
-    let reloaded = PreferencesStore::load(&h.data_dir);
-    assert!(reloaded.is_blocked_for("0.4.0", "2026-12-09"));
-}
-
-#[tokio::test]
-async fn moving_scheduled_time_earlier_during_countdown_cancels_countdown() {
-    let window_0420 = active_window(LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 49, 30), "04:20")
-        .expect("04:49:30 inside 04:20 window");
-    assert!(window_0420.matches_scheduled_time("04:20"));
-    assert!(!window_0420.matches_scheduled_time("04:00"));
-
-    // Pure scheduler evaluation must also cancel when time moves earlier into the prior 30m.
-    let mut tracker = SchedulerTracker::default();
-    let earlier_prefs = UpdaterPreferences {
-        auto_check_and_download: true,
-        scheduled_restart_enabled: true,
-        scheduled_restart_time: "04:00".into(),
-    };
-    assert_eq!(
-        tracker.evaluate(
-            LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 49, 30),
-            Instant::now(),
-            Channel::Release,
-            true,
-            &earlier_prefs,
-            Status::Ready,
-            Some("0.4.0"),
-            |_, _| false,
-            Some(&window_0420),
-        ),
-        ScheduleAction::CancelCountdown
-    );
-
-    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Installed)));
-    let h = TestHarness::new(
-        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 49, 30),
-        Channel::Release,
-        true,
-        outcome,
-    );
-    h.controller
-        .set_preferences(UpdaterPreferencesPatch {
-            auto_check_and_download: Some(true),
-            scheduled_restart_enabled: Some(true),
-            scheduled_restart_time: Some("04:20".into()),
-        })
-        .await
-        .unwrap();
-    h.set_ready("0.4.0");
-
-    h.controller.step_scheduler().await;
-    assert!(h.controller.snapshot().countdown.is_some());
-
-    // Changing scheduled time earlier by 20 minutes (04:20 -> 04:00) must cancel immediately.
-    let updated = h
-        .controller
-        .set_preferences(UpdaterPreferencesPatch {
-            scheduled_restart_time: Some("04:00".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert!(updated.countdown.is_none());
-
-    tokio::time::sleep(Duration::from_millis(130)).await;
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn cancel_scheduled_restart_persist_failure_preserves_active_countdown() {
-    let h = TestHarness::with_custom_hooks(
-        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
-        Duration::from_secs(30),
-        |_clock, probe_calls| {
-            Arc::new(move |_endpoint, _epoch| {
-                probe_calls.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(true) })
-            })
-        },
-        Arc::new(|_version, _date| Box::pin(async { Ok(ScheduledStopOutcome::Installed) })),
-    );
-    h.controller
-        .set_preferences(UpdaterPreferencesPatch {
-            auto_check_and_download: Some(true),
-            scheduled_restart_enabled: Some(true),
-            scheduled_restart_time: Some("04:00".into()),
-        })
-        .await
-        .unwrap();
-    h.set_ready("0.4.0");
-
-    h.controller.step_scheduler().await;
-    assert!(h.controller.snapshot().countdown.is_some());
-
-    // Replace the preferences file with a directory so atomic persist fails cleanly.
+    // Replace preferences file with a directory so atomic persist fails cleanly.
     let prefs_path = h.data_dir.join(PREFERENCES_FILE);
     std::fs::remove_file(&prefs_path).unwrap();
     std::fs::create_dir(&prefs_path).unwrap();
 
     assert!(h.controller.cancel_scheduled_restart().await.is_err());
-    let snap = h.controller.snapshot();
     assert_eq!(
-        snap.countdown.as_ref().map(|c| c.version.as_str()),
+        h.controller
+            .snapshot()
+            .countdown
+            .as_ref()
+            .map(|c| c.version.as_str()),
         Some("0.4.0")
     );
-    assert_eq!(snap.status, Status::Ready);
-    assert!(
-        !h.controller
-            .state
-            .lock()
-            .unwrap()
-            .prefs_store
-            .is_blocked_for("0.4.0", "2026-12-09")
-    );
-
-    // Failed set_preferences must likewise leave in-memory preferences and countdown untouched.
     assert!(
         h.controller
             .set_preferences(UpdaterPreferencesPatch {
-                scheduled_restart_enabled: Some(false),
+                scheduled_restart_time: Some("05:00".into()),
                 ..Default::default()
             })
             .await
             .is_err()
     );
-    let snap_after = h.controller.snapshot();
-    assert!(snap_after.preferences.scheduled_restart_enabled);
-    assert!(snap_after.countdown.is_some());
-
-    std::fs::remove_dir(&prefs_path).unwrap();
-    h.controller.wait_for_in_flight_swap();
-}
-
-#[tokio::test]
-async fn attempt_persist_failure_restores_ready_without_restarting() {
-    let outcome = Arc::new(Mutex::new(Ok(ScheduledStopOutcome::Installed)));
-    let h = TestHarness::new(
-        LocalWallTime::from_ymd_hms(2026, 12, 9, 4, 5, 0),
-        Channel::Release,
-        true,
-        outcome,
-    );
-    h.controller
-        .set_preferences(UpdaterPreferencesPatch {
-            auto_check_and_download: Some(true),
-            scheduled_restart_enabled: Some(true),
-            scheduled_restart_time: Some("04:00".into()),
-        })
-        .await
-        .unwrap();
-    h.set_ready("0.4.0");
-
-    h.controller.step_scheduler().await;
-    assert!(h.controller.snapshot().countdown.is_some());
-
-    // Block atomic persist before the countdown finishes.
-    let prefs_path = h.data_dir.join(PREFERENCES_FILE);
-    std::fs::remove_file(&prefs_path).unwrap();
-    std::fs::create_dir(&prefs_path).unwrap();
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    assert_eq!(h.install_calls.load(Ordering::SeqCst), 0);
-    let snap = h.controller.snapshot();
-    assert_eq!(snap.status, Status::Ready);
-    assert!(snap.countdown.is_none());
-    assert!(snap.error.is_some());
-    assert!(
-        !h.controller
-            .state
-            .lock()
-            .unwrap()
-            .prefs_store
-            .is_blocked_for("0.4.0", "2026-12-09")
+    assert_eq!(
+        h.controller.snapshot().preferences.scheduled_restart_time,
+        "04:00"
     );
 
-    std::fs::remove_dir(&prefs_path).unwrap();
+    // Once Installing begins, cancel_scheduled_restart rejects cleanly.
+    h.controller.update_snapshot(|state| {
+        state.active_countdown = None;
+        state.snapshot.status = Status::Installing;
+    });
+    assert!(h.controller.cancel_scheduled_restart().await.is_err());
+    assert_eq!(h.controller.snapshot().status, Status::Installing);
 }

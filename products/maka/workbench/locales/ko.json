@@ -4263,13 +4263,13 @@
   "Remove plugin": "플러그인 제거",
   "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "이 Host에서 플러그인과 모든 인스턴스를 제거합니다. 다른 설정은 그대로 유지됩니다.",
   "Automatically check and download updates": "업데이트 자동 확인 및 다운로드",
-  "Check in the background and prepare updates automatically. You can still check manually anytime.": "백그라운드에서 자동으로 확인하고 업데이트를 준비합니다. 언제든 수동으로 확인할 수도 있습니다.",
+  "Check for and download updates in the background.": "백그라운드에서 업데이트를 확인하고 다운로드합니다.",
   "Schedule daily restart to install updates": "매일 예약 시간에 재시작하여 업데이트 설치",
-  "Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.": "설정한 시간부터 30분 동안 실행 중인 작업이 없을 때 재시작합니다. 절전 상태로 지나간 경우 다음 날로 이월됩니다.",
+  "Restart at the scheduled time when no tasks are running.": "실행 중인 작업이 없을 때 예약된 시간에 재시작합니다.",
   "Daily restart time": "매일 재시작 시간",
   "Restart hour": "재시작 시",
   "Restart minute": "재시작 분",
   "Restarting in {seconds}s to update to {version}": "{seconds}초 후 재시작하여 {version} 버전으로 업데이트합니다",
   "Restart now": "지금 재시작",
-  "Skip tonight": "오늘 밤 건너뛰기"
+  "Skip this time": "이번에는 건너뛰기"
 }

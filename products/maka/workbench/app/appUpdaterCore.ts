@@ -53,7 +53,6 @@ export type UpdaterPreferencesPatch = Partial<UpdaterPreferences>;
 export type ScheduledCountdown = {
   version: string;
   endsAtMs: number;
-  remainingSecs: number;
 };
 
 export type UpdaterSnapshot = {
@@ -98,10 +97,22 @@ export const RESTART_HOUR_CHOICES = Array.from({ length: 24 }, (_, index) => {
   return { value, title: value };
 });
 
-export const RESTART_MINUTE_CHOICES = Array.from({ length: 60 }, (_, index) => {
-  const value = String(index).padStart(2, '0');
-  return { value, title: value };
-});
+export const RESTART_MINUTE_CHOICES = ['00', '15', '30', '45'].map((value) => ({
+  value,
+  title: value,
+}));
+
+export function restartMinuteChoices(currentMinute: string): { value: string; title: string }[] {
+  if (
+    !/^[0-5]\d$/.test(currentMinute) ||
+    RESTART_MINUTE_CHOICES.some((choice) => choice.value === currentMinute)
+  ) {
+    return RESTART_MINUTE_CHOICES;
+  }
+  return [...RESTART_MINUTE_CHOICES, { value: currentMinute, title: currentMinute }].sort((a, b) =>
+    a.value.localeCompare(b.value),
+  );
+}
 
 export function normalizePreferences(value: unknown): UpdaterPreferences {
   if (!value || typeof value !== 'object') {
@@ -131,9 +142,7 @@ export function isScheduledCountdown(value: unknown): value is ScheduledCountdow
   return (
     typeof raw.version === 'string' &&
     typeof raw.endsAtMs === 'number' &&
-    Number.isFinite(raw.endsAtMs) &&
-    typeof raw.remainingSecs === 'number' &&
-    Number.isFinite(raw.remainingSecs)
+    Number.isFinite(raw.endsAtMs)
   );
 }
 
@@ -177,8 +186,7 @@ export function sameSnapshot(a: UpdaterSnapshot | null, b: UpdaterSnapshot): boo
     ap.scheduledRestartEnabled === bp.scheduledRestartEnabled &&
     ap.scheduledRestartTime === bp.scheduledRestartTime &&
     (a.countdown?.version ?? null) === (b.countdown?.version ?? null) &&
-    (a.countdown?.endsAtMs ?? null) === (b.countdown?.endsAtMs ?? null) &&
-    (a.countdown?.remainingSecs ?? null) === (b.countdown?.remainingSecs ?? null)
+    (a.countdown?.endsAtMs ?? null) === (b.countdown?.endsAtMs ?? null)
   );
 }
 
@@ -188,10 +196,7 @@ export function remainingCountdownSeconds(
 ): number {
   if (!countdown) return 0;
   const diffMs = countdown.endsAtMs - nowMs;
-  if (Number.isFinite(diffMs)) {
-    return Math.max(0, Math.ceil(diffMs / 1000));
-  }
-  return Math.max(0, Math.ceil(countdown.remainingSecs));
+  return Number.isFinite(diffMs) ? Math.max(0, Math.ceil(diffMs / 1000)) : 0;
 }
 
 export function canConfigureScheduledRestart(snapshot: UpdaterSnapshot | null): boolean {

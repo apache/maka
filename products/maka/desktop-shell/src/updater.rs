@@ -27,8 +27,8 @@ mod tests;
 use self::{
     prefs::{PersistedUpdaterState, PreferencesStore, UpdaterPreferences, UpdaterPreferencesPatch},
     schedule::{
-        ActiveWindow, COUNTDOWN_DURATION, ScheduleAction, SchedulerTracker, SystemWallClock,
-        WallClock, active_window, within_countdown_completion_grace,
+        ActiveCountdownRef, ActiveWindow, COUNTDOWN_DURATION, CountdownTiming, LocalWallTime,
+        ScheduleAction, SchedulerTracker, SystemWallClock, WallClock, active_window,
     },
 };
 use maka_updater::{AvailableUpdate, BuildInfo, Channel, Progress, StagedUpdate};
@@ -52,6 +52,14 @@ const NIGHTLY_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const RELEASE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 const SCHEDULER_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const COUNTDOWN_DRIFT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+pub(crate) fn can_background_recheck(status: Status) -> bool {
+    matches!(
+        status,
+        Status::Idle | Status::UpToDate | Status::Available | Status::Ready
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,7 +79,6 @@ pub(crate) enum Status {
 pub(crate) struct ScheduledCountdown {
     pub version: String,
     pub ends_at_ms: i64,
-    pub remaining_secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -91,27 +98,23 @@ pub(crate) struct Snapshot {
 struct ActiveCountdown {
     generation: u64,
     version: String,
-    window: ActiveWindow,
-    deadline: Instant,
-    ends_at_ms: i64,
+    timing: CountdownTiming,
 }
 
 impl ActiveCountdown {
-    fn to_public(&self, monotonic_now: Instant) -> ScheduledCountdown {
-        let remaining = self.deadline.saturating_duration_since(monotonic_now);
-        let remaining_secs = remaining.as_millis().div_ceil(1000) as u64;
+    fn to_public(&self) -> ScheduledCountdown {
         ScheduledCountdown {
             version: self.version.clone(),
-            ends_at_ms: self.ends_at_ms,
-            remaining_secs,
+            ends_at_ms: self.timing.ends_at_ms,
         }
     }
 }
 
-struct State {
+pub(crate) struct State {
     #[cfg(target_os = "macos")]
     desktop_restarting: bool,
     refresh_in_flight: bool,
+    pending_background_check: bool,
     snapshot: Snapshot,
     staged: Option<StagedUpdate>,
     prefs_store: PreferencesStore,
@@ -121,9 +124,48 @@ struct State {
 }
 
 impl State {
-    fn is_ready_older_than(&self, candidate_version: &str) -> bool {
+    fn desktop_restarting(&self) -> bool {
         #[cfg(target_os = "macos")]
-        if self.desktop_restarting {
+        {
+            self.desktop_restarting
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn scheduled_restart_allowed(&self) -> bool {
+        !self.desktop_restarting()
+            && self.snapshot.channel != Channel::Dev
+            && self.snapshot.can_install
+            && self.snapshot.preferences.auto_check_and_download
+            && self.snapshot.preferences.scheduled_restart_enabled
+    }
+
+    pub(crate) fn can_run_scheduled_countdown(&self, version: &str, window: &ActiveWindow) -> bool {
+        self.scheduled_restart_allowed()
+            && self.snapshot.status == Status::Ready
+            && window.matches_scheduled_time(&self.snapshot.preferences.scheduled_restart_time)
+            && self
+                .snapshot
+                .available
+                .as_ref()
+                .is_some_and(|available| available.version == version)
+            && !self
+                .prefs_store
+                .is_blocked_for(version, &window.window_date)
+    }
+
+    pub(crate) fn is_active_countdown_valid(&self, now: LocalWallTime, mono_now: Instant) -> bool {
+        self.active_countdown.as_ref().is_some_and(|active| {
+            self.can_run_scheduled_countdown(&active.version, &active.timing.window)
+                && active.timing.is_on_track(now, mono_now)
+        })
+    }
+
+    pub(crate) fn is_ready_older_than(&self, candidate_version: &str) -> bool {
+        if self.desktop_restarting() {
             return false;
         }
         self.active_countdown.is_none()
@@ -134,12 +176,12 @@ impl State {
             })
     }
 
-    fn snapshot_at(&self, monotonic_now: Instant) -> Snapshot {
+    fn snapshot(&self) -> Snapshot {
         let mut snapshot = self.snapshot.clone();
         snapshot.countdown = self
             .active_countdown
             .as_ref()
-            .map(|countdown| countdown.to_public(monotonic_now));
+            .map(ActiveCountdown::to_public);
         snapshot
     }
 }
@@ -150,29 +192,10 @@ type IdleProbeFn = Arc<
         + Sync,
 >;
 
-#[cfg(test)]
-type ScheduledInstallFn = Arc<
-    dyn Fn(
-            String,
-            String,
-        ) -> Pin<Box<dyn Future<Output = Result<ScheduledStopOutcome, String>> + Send>>
-        + Send
-        + Sync,
->;
-
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ScheduledStopOutcome {
-    Busy,
-    Installed,
-}
-
 struct RuntimeHooks {
     clock: Arc<dyn WallClock>,
     is_host_idle: IdleProbeFn,
     countdown_duration: Duration,
-    #[cfg(test)]
-    scheduled_install_override: Option<ScheduledInstallFn>,
 }
 
 impl RuntimeHooks {
@@ -187,8 +210,6 @@ impl RuntimeHooks {
                 })
             }),
             countdown_duration: COUNTDOWN_DURATION,
-            #[cfg(test)]
-            scheduled_install_override: None,
         }
     }
 }
@@ -384,6 +405,7 @@ impl Controller {
                 #[cfg(target_os = "macos")]
                 desktop_restarting: false,
                 refresh_in_flight: false,
+                pending_background_check: false,
                 snapshot,
                 staged: None,
                 prefs_store,
@@ -392,6 +414,11 @@ impl Controller {
                 countdown_generation: 0,
             }),
         })
+    }
+
+    fn take_pending_background_check(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut state.pending_background_check)
     }
 
     fn spawn_background_check_loop(self: &Arc<Self>) {
@@ -415,38 +442,38 @@ impl Controller {
                         _ = prefs_notify.notified() => continue,
                     }
                 }
-                let delay = if initial_done {
-                    check_every
-                } else {
-                    INITIAL_CHECK_DELAY
-                };
-                let sleep = tokio::time::sleep(delay);
-                tokio::pin!(sleep);
-                let mut disabled_while_waiting = false;
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.wait_for(|&closed| closed) => return,
-                        _ = &mut sleep => break,
-                        _ = prefs_notify.notified() => {
-                            if !background.auto_check_and_download() {
-                                disabled_while_waiting = true;
-                                break;
+                if !background.take_pending_background_check() {
+                    let delay = if initial_done {
+                        check_every
+                    } else {
+                        INITIAL_CHECK_DELAY
+                    };
+                    let sleep = tokio::time::sleep(delay);
+                    tokio::pin!(sleep);
+                    let mut disabled_while_waiting = false;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.wait_for(|&closed| closed) => return,
+                            _ = &mut sleep => break,
+                            _ = prefs_notify.notified() => {
+                                if !background.auto_check_and_download() {
+                                    disabled_while_waiting = true;
+                                    break;
+                                }
+                                if background.take_pending_background_check() {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                if disabled_while_waiting || !background.auto_check_and_download() {
-                    continue;
+                    if disabled_while_waiting || !background.auto_check_and_download() {
+                        continue;
+                    }
                 }
                 initial_done = true;
                 let snapshot = background.snapshot();
-                let can_recheck = matches!(
-                    snapshot.status,
-                    Status::Idle | Status::UpToDate | Status::Ready
-                ) || (snapshot.status == Status::Available
-                    && !snapshot.can_install);
-                if can_recheck {
+                if can_background_recheck(snapshot.status) {
                     background.check(false).await;
                 }
             }
@@ -490,11 +517,10 @@ impl Controller {
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
-        let mono_now = self.hooks.clock.monotonic_now();
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .snapshot_at(mono_now)
+            .snapshot()
     }
 
     fn emit(&self, snapshot: &Snapshot) {
@@ -510,11 +536,10 @@ impl Controller {
     }
 
     fn update_snapshot(&self, mutate: impl FnOnce(&mut State)) -> Snapshot {
-        let mono_now = self.hooks.clock.monotonic_now();
         let snapshot = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             mutate(&mut guard);
-            guard.snapshot_at(mono_now)
+            guard.snapshot()
         };
         self.emit(&snapshot);
         snapshot
@@ -540,30 +565,27 @@ impl Controller {
             (guard.prefs_store.path().to_path_buf(), next_state)
         };
         Self::persist_preferences_file(path, next_state.clone()).await?;
-        let mono_now = self.hooks.clock.monotonic_now();
         let (snapshot, cancel_countdown) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_auto_check = guard.snapshot.preferences.auto_check_and_download;
             guard.prefs_store.commit(next_state);
             let next_prefs = guard.prefs_store.preferences();
             guard.snapshot.preferences = next_prefs.clone();
-            let mut cancel_countdown = false;
-            if let Some(active) = &guard.active_countdown {
-                let still_eligible = self.info.channel != Channel::Dev
-                    && guard.snapshot.can_install
-                    && next_prefs.auto_check_and_download
-                    && next_prefs.scheduled_restart_enabled;
-                let still_matches_window = active
-                    .window
-                    .matches_scheduled_time(&next_prefs.scheduled_restart_time);
-                if !still_eligible || !still_matches_window {
-                    guard.active_countdown = None;
-                    cancel_countdown = true;
-                }
+            if !prev_auto_check && next_prefs.auto_check_and_download {
+                guard.pending_background_check = true;
+            } else if !next_prefs.auto_check_and_download {
+                guard.pending_background_check = false;
+            }
+            let cancel_countdown = guard.active_countdown.as_ref().is_some_and(|active| {
+                !guard.can_run_scheduled_countdown(&active.version, &active.timing.window)
+            });
+            if cancel_countdown {
+                guard.active_countdown = None;
             }
             if !next_prefs.auto_check_and_download || !next_prefs.scheduled_restart_enabled {
                 guard.scheduler.clear_busy();
             }
-            (guard.snapshot_at(mono_now), cancel_countdown)
+            (guard.snapshot(), cancel_countdown)
         };
         drop(persist_guard);
         if cancel_countdown {
@@ -585,7 +607,10 @@ impl Controller {
                 return Err("Scheduled update installation is already in progress.".into());
             }
             let target = if let Some(active) = &guard.active_countdown {
-                Some((active.version.clone(), active.window.window_date.clone()))
+                Some((
+                    active.version.clone(),
+                    active.timing.window.window_date.clone(),
+                ))
             } else if guard.snapshot.status == Status::Ready {
                 guard.snapshot.available.as_ref().and_then(|available| {
                     active_window(now, &guard.snapshot.preferences.scheduled_restart_time)
@@ -595,7 +620,7 @@ impl Controller {
                 None
             };
             let Some((version, window_date)) = target else {
-                return Ok(guard.snapshot_at(self.hooks.clock.monotonic_now()));
+                return Ok(guard.snapshot());
             };
             (
                 guard.prefs_store.path().to_path_buf(),
@@ -603,12 +628,11 @@ impl Controller {
             )
         };
         Self::persist_preferences_file(path, next_state.clone()).await?;
-        let mono_now = self.hooks.clock.monotonic_now();
         let (snapshot, cancelled) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.prefs_store.commit(next_state);
             let cancelled = guard.active_countdown.take().is_some();
-            (guard.snapshot_at(mono_now), cancelled)
+            (guard.snapshot(), cancelled)
         };
         drop(persist_guard);
         if cancelled {
@@ -628,6 +652,7 @@ impl Controller {
         let mono_now = self.hooks.clock.monotonic_now();
         let action = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let eligible = guard.scheduled_restart_allowed();
             let State {
                 snapshot,
                 prefs_store,
@@ -636,17 +661,19 @@ impl Controller {
                 ..
             } = &mut *guard;
             let ready_version = snapshot.available.as_ref().map(|a| a.version.as_str());
-            let active_window_ref = active_countdown.as_ref().map(|c| &c.window);
+            let active_ref = active_countdown.as_ref().map(|c| ActiveCountdownRef {
+                version: &c.version,
+                timing: &c.timing,
+            });
             scheduler.evaluate(
                 now,
                 mono_now,
-                self.info.channel,
-                snapshot.can_install,
-                &snapshot.preferences,
+                eligible,
+                &snapshot.preferences.scheduled_restart_time,
                 snapshot.status,
                 ready_version,
                 |version, window_date| prefs_store.is_blocked_for(version, window_date),
-                active_window_ref,
+                active_ref,
             )
         };
 
@@ -676,7 +703,7 @@ impl Controller {
                         });
                         guard.snapshot.error = None;
                         guard.staged = None;
-                        let snapshot = guard.snapshot_at(self.hooks.clock.monotonic_now());
+                        let snapshot = guard.snapshot();
                         drop(guard);
                         self.emit(&snapshot);
                         Some(available)
@@ -708,16 +735,32 @@ impl Controller {
     }
 
     fn cancel_active_countdown_without_skip(&self) {
-        let mono_now = self.hooks.clock.monotonic_now();
         let snapshot = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active_countdown.take().is_none() {
                 return;
             }
-            guard.snapshot_at(mono_now)
+            guard.snapshot()
         };
         self.countdown_cancel
             .send_modify(|generation| *generation += 1);
+        self.emit(&snapshot);
+    }
+
+    fn abort_countdown_on_drift(&self, generation: u64, window_date: &str, mono_now: Instant) {
+        let snapshot = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .active_countdown
+                .as_ref()
+                .is_none_or(|active| active.generation != generation)
+            {
+                return;
+            }
+            guard.active_countdown = None;
+            guard.scheduler.note_busy(window_date, mono_now);
+            guard.snapshot()
+        };
         self.emit(&snapshot);
     }
 
@@ -725,25 +768,13 @@ impl Controller {
         let now = self.hooks.clock.local_now();
         let mono_now = self.hooks.clock.monotonic_now();
         let duration = self.hooks.countdown_duration;
-        let deadline = mono_now + duration;
-        let ends_at_ms = now.unix_ms + duration.as_millis() as i64;
+        let timing = CountdownTiming::new(window.clone(), now, mono_now, duration);
         let (snapshot, generation) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active_countdown.is_some()
-                || guard.snapshot.status != Status::Ready
-                || !guard.snapshot.can_install
-                || !guard.snapshot.preferences.auto_check_and_download
-                || !guard.snapshot.preferences.scheduled_restart_enabled
+                || !guard.can_run_scheduled_countdown(&version, &window)
                 || active_window(now, &guard.snapshot.preferences.scheduled_restart_time).as_ref()
                     != Some(&window)
-                || guard
-                    .snapshot
-                    .available
-                    .as_ref()
-                    .is_none_or(|a| a.version != version)
-                || guard
-                    .prefs_store
-                    .is_blocked_for(&version, &window.window_date)
             {
                 return;
             }
@@ -752,11 +783,9 @@ impl Controller {
             guard.active_countdown = Some(ActiveCountdown {
                 generation,
                 version,
-                window,
-                deadline,
-                ends_at_ms,
+                timing: timing.clone(),
             });
-            (guard.snapshot_at(mono_now), generation)
+            (guard.snapshot(), generation)
         };
         self.emit(&snapshot);
 
@@ -764,12 +793,31 @@ impl Controller {
         let mut shutdown = self.shutdown.subscribe();
         let mut cancel_rx = self.countdown_cancel.subscribe();
         let _ = cancel_rx.borrow_and_update();
+        let sleep_deadline = tokio::time::Instant::now() + duration;
         self.runtime.spawn(async move {
-            tokio::select! {
-                biased;
-                _ = shutdown.wait_for(|&closed| closed) => return,
-                _ = cancel_rx.changed() => return,
-                _ = tokio::time::sleep(duration) => {}
+            loop {
+                let remaining =
+                    sleep_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let slice = remaining.min(COUNTDOWN_DRIFT_POLL_INTERVAL);
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|&closed| closed) => return,
+                    _ = cancel_rx.changed() => return,
+                    _ = tokio::time::sleep(slice) => {}
+                }
+                let wall_now = controller.hooks.clock.local_now();
+                let mono_now = controller.hooks.clock.monotonic_now();
+                if !timing.is_on_track(wall_now, mono_now) {
+                    controller.abort_countdown_on_drift(
+                        generation,
+                        &timing.window.window_date,
+                        mono_now,
+                    );
+                    return;
+                }
             }
             controller.complete_countdown(generation).await;
         });
@@ -783,40 +831,31 @@ impl Controller {
         let mono_now = self.hooks.clock.monotonic_now();
         let candidate = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let valid = guard.active_countdown.as_ref().is_some_and(|active| {
-                active.generation == generation
-                    && guard.snapshot.status == Status::Ready
-                    && guard.snapshot.can_install
-                    && guard.snapshot.preferences.auto_check_and_download
-                    && guard.snapshot.preferences.scheduled_restart_enabled
-                    && active
-                        .window
-                        .matches_scheduled_time(&guard.snapshot.preferences.scheduled_restart_time)
-                    && guard
-                        .snapshot
-                        .available
-                        .as_ref()
-                        .is_some_and(|a| a.version == active.version)
-                    && within_countdown_completion_grace(now, &active.window)
-                    && !guard
-                        .prefs_store
-                        .is_blocked_for(&active.version, &active.window.window_date)
-            });
+            let valid = guard
+                .active_countdown
+                .as_ref()
+                .is_some_and(|active| active.generation == generation)
+                && guard.is_active_countdown_valid(now, mono_now);
             if !valid {
                 if guard
                     .active_countdown
                     .as_ref()
                     .is_some_and(|active| active.generation == generation)
                 {
-                    guard.active_countdown = None;
-                    let snapshot = guard.snapshot_at(mono_now);
+                    let active = guard.active_countdown.take().expect("checked active");
+                    if !active.timing.is_on_track(now, mono_now) {
+                        guard
+                            .scheduler
+                            .note_busy(&active.timing.window.window_date, mono_now);
+                    }
+                    let snapshot = guard.snapshot();
                     drop(guard);
                     self.emit(&snapshot);
                 }
                 return;
             }
             let active = guard.active_countdown.as_ref().expect("validated active");
-            (active.version.clone(), active.window.clone())
+            (active.version.clone(), active.timing.window.clone())
         };
         let (version, window) = candidate;
 
@@ -837,7 +876,7 @@ impl Controller {
                 }
                 guard.active_countdown = None;
                 guard.scheduler.note_busy(&window.window_date, busy_at);
-                guard.snapshot_at(busy_at)
+                guard.snapshot()
             };
             self.emit(&snapshot);
             return;
@@ -846,23 +885,12 @@ impl Controller {
             return;
         }
 
-        let has_install_hook = {
-            #[cfg(test)]
-            {
-                self.hooks.scheduled_install_override.is_some()
-            }
-            #[cfg(not(test))]
-            {
-                false
-            }
-        };
-
         enum CommitPlan {
             Abort {
                 emit: Option<Snapshot>,
             },
             Proceed {
-                staged: Option<StagedUpdate>,
+                staged: StagedUpdate,
                 path: PathBuf,
                 next_state: PersistedUpdaterState,
             },
@@ -876,47 +904,28 @@ impl Controller {
             let matches_active = guard.active_countdown.as_ref().is_some_and(|active| {
                 active.generation == generation
                     && active.version == version
-                    && active.window == window
+                    && active.timing.window == window
             });
             if !matches_active {
                 CommitPlan::Abort { emit: None }
             } else {
-                #[cfg(target_os = "macos")]
-                let desktop_restarting = guard.desktop_restarting;
-                #[cfg(not(target_os = "macos"))]
-                let desktop_restarting = false;
-
                 let invariants_hold = !*self.shutdown.borrow()
-                    && !desktop_restarting
-                    && guard.snapshot.status == Status::Ready
-                    && guard.snapshot.can_install
-                    && guard.snapshot.preferences.auto_check_and_download
-                    && guard.snapshot.preferences.scheduled_restart_enabled
-                    && window
-                        .matches_scheduled_time(&guard.snapshot.preferences.scheduled_restart_time)
-                    && within_countdown_completion_grace(now_after_probe, &window)
-                    && guard
-                        .snapshot
-                        .available
-                        .as_ref()
-                        .is_some_and(|a| a.version == version)
-                    && !guard
-                        .prefs_store
-                        .is_blocked_for(&version, &window.window_date)
-                    && (has_install_hook || guard.staged.is_some());
+                    && guard.is_active_countdown_valid(now_after_probe, mono_now)
+                    && guard.staged.is_some();
 
                 if !invariants_hold {
-                    guard.active_countdown = None;
+                    let active = guard.active_countdown.take().expect("matched active");
+                    if !active.timing.is_on_track(now_after_probe, mono_now) {
+                        guard
+                            .scheduler
+                            .note_busy(&active.timing.window.window_date, mono_now);
+                    }
                     CommitPlan::Abort {
-                        emit: Some(guard.snapshot_at(mono_now)),
+                        emit: Some(guard.snapshot()),
                     }
                 } else {
                     guard.active_countdown = None;
-                    let staged = if has_install_hook {
-                        guard.staged.take()
-                    } else {
-                        Some(guard.staged.take().expect("validated staged update"))
-                    };
+                    let staged = guard.staged.take().expect("validated staged update");
                     guard.snapshot.status = Status::Installing;
                     guard.snapshot.error = None;
                     let path = guard.prefs_store.path().to_path_buf();
@@ -949,19 +958,17 @@ impl Controller {
 
         if let Err(error) = Self::persist_preferences_file(path, next_state.clone()).await {
             let shutdown = *self.shutdown.borrow();
+            if shutdown {
+                drop(persist_guard);
+                let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
+                return;
+            }
             let snapshot = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !shutdown {
-                    guard.staged = staged;
-                } else if let Some(staged) = staged {
-                    drop(guard);
-                    drop(persist_guard);
-                    let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
-                    return;
-                }
+                guard.staged = Some(staged);
                 guard.snapshot.status = Status::Ready;
                 guard.snapshot.error = Some(error);
-                guard.snapshot_at(self.hooks.clock.monotonic_now())
+                guard.snapshot()
             };
             drop(persist_guard);
             self.emit(&snapshot);
@@ -971,14 +978,12 @@ impl Controller {
         let installing_snapshot = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.prefs_store.commit(next_state);
-            guard.snapshot_at(self.hooks.clock.monotonic_now())
+            guard.snapshot()
         };
         drop(persist_guard);
 
         if *self.shutdown.borrow() {
-            if let Some(staged) = staged {
-                let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
-            }
+            let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
             return;
         }
         self.emit(&installing_snapshot);
@@ -999,7 +1004,7 @@ impl Controller {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.snapshot.status == Status::Ready {
                 if guard.refresh_in_flight || guard.active_countdown.is_some() {
-                    return guard.snapshot_at(self.hooks.clock.monotonic_now());
+                    return guard.snapshot();
                 }
                 let Some(staged_version) = guard
                     .snapshot
@@ -1007,7 +1012,7 @@ impl Controller {
                     .as_ref()
                     .map(|available| available.version.clone())
                 else {
-                    return guard.snapshot_at(self.hooks.clock.monotonic_now());
+                    return guard.snapshot();
                 };
                 guard.refresh_in_flight = true;
                 Some((
@@ -1020,11 +1025,11 @@ impl Controller {
                     guard.snapshot.status,
                     Status::Checking | Status::Downloading | Status::Installing
                 ) {
-                    return guard.snapshot_at(self.hooks.clock.monotonic_now());
+                    return guard.snapshot();
                 }
                 guard.snapshot.status = Status::Checking;
                 guard.snapshot.error = None;
-                let snapshot = guard.snapshot_at(self.hooks.clock.monotonic_now());
+                let snapshot = guard.snapshot();
                 drop(guard);
                 self.emit(&snapshot);
                 None
@@ -1143,7 +1148,7 @@ impl Controller {
         let available = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.snapshot.status == Status::Ready {
-                return Ok(guard.snapshot_at(self.hooks.clock.monotonic_now()));
+                return Ok(guard.snapshot());
             }
             if matches!(
                 guard.snapshot.status,
@@ -1161,7 +1166,7 @@ impl Controller {
             });
             guard.snapshot.error = None;
             guard.staged = None;
-            let snapshot = guard.snapshot_at(self.hooks.clock.monotonic_now());
+            let snapshot = guard.snapshot();
             drop(guard);
             self.emit(&snapshot);
             available
@@ -1283,11 +1288,10 @@ impl Controller {
                     .is_some_and(|total| progress.received >= total);
                 if finished || last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
                     last_emit = Instant::now();
-                    let mono_now = self.hooks.clock.monotonic_now();
                     let snapshot = {
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.snapshot.progress = Some(progress);
-                        guard.snapshot_at(mono_now)
+                        guard.snapshot()
                     };
                     self.emit(&snapshot);
                 }
@@ -1428,7 +1432,6 @@ impl Controller {
             return Ok(self.snapshot());
         }
 
-        let mono_now = self.hooks.clock.monotonic_now();
         let (snapshot, replaced, unused) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_ready_older_than(&available.version) {
@@ -1436,9 +1439,9 @@ impl Controller {
                 guard.snapshot.available = Some(available);
                 guard.snapshot.progress = None;
                 guard.snapshot.error = None;
-                (guard.snapshot_at(mono_now), old_staged, None)
+                (guard.snapshot(), old_staged, None)
             } else {
-                (guard.snapshot_at(mono_now), None, Some(new_staged))
+                (guard.snapshot(), None, Some(new_staged))
             }
         };
 
@@ -1520,7 +1523,7 @@ impl Controller {
             let had_countdown = guard.active_countdown.take().is_some();
             guard.snapshot.status = Status::Installing;
             guard.snapshot.error = None;
-            let snapshot = guard.snapshot_at(self.hooks.clock.monotonic_now());
+            let snapshot = guard.snapshot();
             drop(guard);
             self.emit(&snapshot);
             (staged, had_countdown)
@@ -1566,7 +1569,7 @@ impl Controller {
 
     async fn rollback_busy_scheduled_attempt(
         &self,
-        staged: Option<StagedUpdate>,
+        staged: StagedUpdate,
         version: &str,
         window_date: &str,
     ) {
@@ -1600,15 +1603,15 @@ impl Controller {
                 guard.prefs_store.commit(next_state);
             }
             let dropped_staged = if shutdown {
-                staged
+                Some(staged)
             } else {
-                guard.staged = staged;
+                guard.staged = Some(staged);
                 None
             };
             guard.scheduler.note_busy(window_date, busy_at);
             guard.snapshot.status = Status::Ready;
             guard.snapshot.error = None;
-            (guard.snapshot_at(busy_at), dropped_staged)
+            (guard.snapshot(), dropped_staged)
         };
         drop(persist_guard);
         if let Some(staged) = dropped_staged {
@@ -1619,41 +1622,12 @@ impl Controller {
 
     async fn install_and_restart_scheduled(
         &self,
-        staged: Option<StagedUpdate>,
+        staged: StagedUpdate,
         version: &str,
         window_date: &str,
     ) -> Result<(), String> {
         self.refresh_cancel
             .send_modify(|generation| *generation += 1);
-
-        #[cfg(test)]
-        if let Some(hook) = self.hooks.scheduled_install_override.clone() {
-            return match hook(version.to_owned(), window_date.to_owned()).await {
-                Ok(ScheduledStopOutcome::Installed) => {
-                    let _ = self.exit.send(());
-                    Ok(())
-                }
-                Ok(ScheduledStopOutcome::Busy) => {
-                    self.rollback_busy_scheduled_attempt(staged, version, window_date)
-                        .await;
-                    Ok(())
-                }
-                Err(message) => {
-                    self.update_snapshot(|state| {
-                        state.staged = staged;
-                        state.snapshot.status = Status::Ready;
-                        state.snapshot.error = Some(message.clone());
-                    });
-                    Err(message)
-                }
-            };
-        }
-
-        let Some(staged) = staged else {
-            let message = "No staged update found.".to_owned();
-            self.set_error(&message);
-            return Err(message);
-        };
 
         if !staged.scratch_dir().is_dir() {
             let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
@@ -1672,7 +1646,7 @@ impl Controller {
             Ok(Some(lease)) => lease,
             Ok(None) => {
                 self.updating.send_replace(false);
-                self.rollback_busy_scheduled_attempt(Some(staged), version, window_date)
+                self.rollback_busy_scheduled_attempt(staged, version, window_date)
                     .await;
                 return Ok(());
             }

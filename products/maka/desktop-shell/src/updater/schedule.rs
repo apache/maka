@@ -20,19 +20,16 @@
 //! Pure, clock-injectable scheduled auto-restart maintenance window logic.
 
 use super::Status;
-use super::prefs::{UpdaterPreferences, parse_hh_mm};
+use super::prefs::parse_hh_mm;
 use jiff::ToSpan;
 use jiff::civil::{Date, DateTime, Time};
-use maka_updater::Channel;
 use std::time::{Duration, Instant};
 
 pub(crate) const MAINTENANCE_WINDOW_MINS: i64 = 30;
 pub(crate) const BUSY_RETRY_INTERVAL: Duration = Duration::from_secs(2 * 60);
 pub(crate) const COUNTDOWN_DURATION: Duration = Duration::from_secs(60);
-/// Grace beyond the 30-minute window end for an already-running 60s countdown
-/// (e.g., started at 04:29:30 and completing at 04:30:30), while still rejecting
-/// multi-hour laptop sleep jumps.
 pub(crate) const COUNTDOWN_WINDOW_GRACE_SECS: i64 = 90;
+pub(crate) const COUNTDOWN_CLOCK_DRIFT_TOLERANCE_MS: i64 = 15_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LocalWallTime {
@@ -136,8 +133,6 @@ pub(crate) fn active_window(now: LocalWallTime, scheduled_time: &str) -> Option<
     None
 }
 
-/// Checks whether a countdown that started inside `window` is still within the
-/// window plus a short completion grace (rejecting multi-hour wake-from-sleep jumps).
 pub(crate) fn within_countdown_completion_grace(now: LocalWallTime, window: &ActiveWindow) -> bool {
     let Ok(limit) = window
         .window_end
@@ -146,6 +141,63 @@ pub(crate) fn within_countdown_completion_grace(now: LocalWallTime, window: &Act
         return false;
     };
     now.datetime >= window.window_start && now.datetime <= limit
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CountdownTiming {
+    pub window: ActiveWindow,
+    pub started_wall_ms: i64,
+    pub started_mono: Instant,
+    pub ends_at_ms: i64,
+}
+
+impl CountdownTiming {
+    pub(crate) fn new(
+        window: ActiveWindow,
+        started_wall: LocalWallTime,
+        started_mono: Instant,
+        duration: Duration,
+    ) -> Self {
+        let duration_ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+        Self {
+            window,
+            started_wall_ms: started_wall.unix_ms,
+            started_mono,
+            ends_at_ms: started_wall.unix_ms.saturating_add(duration_ms),
+        }
+    }
+
+    // OS sleep/wake hazard: on Windows std::time::Instant advances across sleep
+    // (leaving wall and monotonic elapsed equal even when ends_at_ms is already
+    // past), while on macOS/Linux Instant pauses during sleep (diverging from
+    // wall elapsed time). Checking both bounds aborts in-window sleep jumps on
+    // every platform instead of surprise-restarting or sticking the UI at 0s.
+    pub(crate) fn is_on_track(&self, now: LocalWallTime, monotonic_now: Instant) -> bool {
+        if !within_countdown_completion_grace(now, &self.window) {
+            return false;
+        }
+        if now.unix_ms
+            > self
+                .ends_at_ms
+                .saturating_add(COUNTDOWN_CLOCK_DRIFT_TOLERANCE_MS)
+        {
+            return false;
+        }
+        let wall_elapsed_ms = now.unix_ms.saturating_sub(self.started_wall_ms);
+        let mono_elapsed_ms = i64::try_from(
+            monotonic_now
+                .saturating_duration_since(self.started_mono)
+                .as_millis(),
+        )
+        .unwrap_or(i64::MAX);
+        wall_elapsed_ms.abs_diff(mono_elapsed_ms) <= COUNTDOWN_CLOCK_DRIFT_TOLERANCE_MS as u64
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActiveCountdownRef<'a> {
+    pub version: &'a str,
+    pub timing: &'a CountdownTiming,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,44 +241,46 @@ impl SchedulerTracker {
         self.last_busy = None;
     }
 
-    /// Pure decision step for the scheduled auto-restart controller.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate(
         &mut self,
         now: LocalWallTime,
         monotonic_now: Instant,
-        channel: Channel,
-        can_install: bool,
-        prefs: &UpdaterPreferences,
+        eligible: bool,
+        scheduled_restart_time: &str,
         status: Status,
         ready_version: Option<&str>,
         blocked_for_window: impl FnOnce(&str, &str) -> bool,
-        countdown_active_for: Option<&ActiveWindow>,
+        active_countdown: Option<ActiveCountdownRef<'_>>,
     ) -> ScheduleAction {
-        let eligible = channel != Channel::Dev
-            && can_install
-            && prefs.auto_check_and_download
-            && prefs.scheduled_restart_enabled;
         if !eligible {
             self.clear_busy();
-            return if countdown_active_for.is_some() {
+            return if active_countdown.is_some() {
                 ScheduleAction::CancelCountdown
             } else {
                 ScheduleAction::Noop
             };
         }
 
-        if let Some(active_countdown_window) = countdown_active_for {
-            if active_countdown_window.matches_scheduled_time(&prefs.scheduled_restart_time)
+        if let Some(active) = active_countdown {
+            let still_matches = active
+                .timing
+                .window
+                .matches_scheduled_time(scheduled_restart_time)
                 && status == Status::Ready
-                && within_countdown_completion_grace(now, active_countdown_window)
-            {
-                return ScheduleAction::Noop;
+                && ready_version == Some(active.version)
+                && !blocked_for_window(active.version, &active.timing.window.window_date);
+            if !still_matches {
+                return ScheduleAction::CancelCountdown;
             }
-            return ScheduleAction::CancelCountdown;
+            if !active.timing.is_on_track(now, monotonic_now) {
+                self.note_busy(&active.timing.window.window_date, monotonic_now);
+                return ScheduleAction::CancelCountdown;
+            }
+            return ScheduleAction::Noop;
         }
 
-        let Some(window) = active_window(now, &prefs.scheduled_restart_time) else {
+        let Some(window) = active_window(now, scheduled_restart_time) else {
             self.clear_busy();
             return ScheduleAction::Noop;
         };

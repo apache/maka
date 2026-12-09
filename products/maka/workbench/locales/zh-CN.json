@@ -4263,13 +4263,13 @@
   "Remove plugin": "移除插件",
   "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "这将从此 Host 移除该插件及其所有实例，你的其他设置保持不变。",
   "Automatically check and download updates": "自动检查并下载更新",
-  "Check in the background and prepare updates automatically. You can still check manually anytime.": "在后台自动检查并准备好更新。你随时仍可手动检查。",
+  "Check for and download updates in the background.": "在后台自动检查并下载更新。",
   "Schedule daily restart to install updates": "每日定时重启安装更新",
-  "Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.": "将在设定时间起的 30 分钟窗口内、无活跃任务时重启，休眠错过自动顺延至次日。",
+  "Restart at the scheduled time when no tasks are running.": "在设定时间且无运行中任务时自动重启。",
   "Daily restart time": "每日重启时间",
   "Restart hour": "重启小时",
   "Restart minute": "重启分钟",
   "Restarting in {seconds}s to update to {version}": "将在 {seconds} 秒后自动重启更新至 {version}",
   "Restart now": "立即重启",
-  "Skip tonight": "今晚跳过"
+  "Skip this time": "跳过本次"
 }

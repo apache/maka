@@ -4263,13 +4263,13 @@
   "Remove plugin": "Удалить плагин",
   "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "Плагин и все его экземпляры будут удалены с этого Host. Остальные настройки останутся без изменений.",
   "Automatically check and download updates": "Автоматически проверять и загружать обновления",
-  "Check in the background and prepare updates automatically. You can still check manually anytime.": "Проверяет в фоне и автоматически подготавливает обновления. Ручная проверка всегда доступна.",
+  "Check for and download updates in the background.": "Проверяет и загружает обновления в фоновом режиме.",
   "Schedule daily restart to install updates": "Ежедневный запланированный перезапуск для установки обновлений",
-  "Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.": "Перезапускается в течение 30 минут с выбранного времени, если нет активных задач. Пропущенное во время сна окно переносится на следующий день.",
+  "Restart at the scheduled time when no tasks are running.": "Перезапускается в заданное время, когда нет активных задач.",
   "Daily restart time": "Время ежедневного перезапуска",
   "Restart hour": "Час перезапуска",
   "Restart minute": "Минута перезапуска",
   "Restarting in {seconds}s to update to {version}": "Перезапуск через {seconds} с для обновления до {version}",
   "Restart now": "Перезапустить сейчас",
-  "Skip tonight": "Пропустить сегодня"
+  "Skip this time": "Пропустить в этот раз"
 }

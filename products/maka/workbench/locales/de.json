@@ -4263,13 +4263,13 @@
   "Remove plugin": "Plugin entfernen",
   "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "Dadurch werden das Plugin und alle zugehörigen Instanzen von diesem Host entfernt. Deine übrigen Einstellungen bleiben erhalten.",
   "Automatically check and download updates": "Updates automatisch suchen und herunterladen",
-  "Check in the background and prepare updates automatically. You can still check manually anytime.": "Sucht im Hintergrund und bereitet Updates automatisch vor. Manuelles Prüfen bleibt jederzeit möglich.",
+  "Check for and download updates in the background.": "Sucht im Hintergrund nach Updates und lädt sie herunter.",
   "Schedule daily restart to install updates": "Täglichen Neustart zur Update-Installation planen",
-  "Restarts within a 30-minute window starting at your chosen time when no tasks are running. Missed windows while asleep roll over to the next day.": "Startet innerhalb eines 30-Minuten-Fensters ab der gewählten Uhrzeit neu, wenn keine Aufgaben laufen. Im Ruhezustand verpasste Fenster werden auf den nächsten Tag verschoben.",
+  "Restart at the scheduled time when no tasks are running.": "Startet zur festgelegten Zeit neu, wenn keine Aufgaben laufen.",
   "Daily restart time": "Tägliche Neustartzeit",
   "Restart hour": "Neustartstunde",
   "Restart minute": "Neustartminute",
   "Restarting in {seconds}s to update to {version}": "Neustart in {seconds} s zum Aktualisieren auf {version}",
   "Restart now": "Jetzt neu starten",
-  "Skip tonight": "Heute Nacht überspringen"
+  "Skip this time": "Dieses Mal überspringen"
 }

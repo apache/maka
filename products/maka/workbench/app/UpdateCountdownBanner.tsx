@@ -62,7 +62,7 @@ export function UpdateCountdownBanner() {
 
   const version = () => activeCountdown()?.version ?? '';
 
-  const skipTonight = () => {
+  const skipThisTime = () => {
     if (busy()) return;
     busy.set(true);
     void appUpdater.cancelScheduledRestart().finally(() => busy.set(false));
@@ -123,9 +123,9 @@ export function UpdateCountdownBanner() {
         </Text>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           <Button
-            accessibilityLabel={tr('Skip tonight')}
+            accessibilityLabel={tr('Skip this time')}
             disabled={busy()}
-            onPress={skipTonight}
+            onPress={skipThisTime}
             style={{
               height: 26,
               paddingHorizontal: 10,
@@ -137,7 +137,7 @@ export function UpdateCountdownBanner() {
             activeStyle={quietActiveStyle()}
             focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Skip tonight')}</Text>
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Skip this time')}</Text>
           </Button>
           <Button
             accessibilityLabel={tr('Restart now')}
