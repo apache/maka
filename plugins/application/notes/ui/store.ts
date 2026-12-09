@@ -475,7 +475,11 @@ export function createPersonalNotesStore(host: Host) {
       return importAsset(path);
     }
     if (host.uploadLocalNoteAsset) {
-      return host.uploadLocalNoteAsset(path);
+      const out = await host.uploadLocalNoteAsset(path);
+      if (out?.uri && out.playbackUrl) {
+        assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
+      }
+      return out;
     }
     throw new Error('Local file drops are not supported in this environment.');
   };

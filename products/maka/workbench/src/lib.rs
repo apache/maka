@@ -31,6 +31,7 @@ mod locales;
 pub mod reload;
 
 use nsh_engine::{Bundle, Capabilities, EngineConfig, Limits, Policy};
+use std::path::{Path, PathBuf};
 use tokio::sync::watch;
 
 /// Whether the terminal or window the workbench shows in is in the
@@ -57,10 +58,58 @@ pub fn mermaid_chunk_source() -> String {
     bundle_source(include_bytes!(concat!(env!("OUT_DIR"), "/mermaid.js.zst")))
 }
 
+/// Local user-private cache directory where remote Note media assets are materialized.
+pub fn note_asset_cache_dir() -> Option<PathBuf> {
+    bindings::note_assets::cache_dir().ok()
+}
+
+fn normalize_fs_read_root(path: &Path) -> Option<String> {
+    normalize_fs_read_root_str(path.to_str()?)
+}
+
+fn normalize_fs_read_root_str(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
+        {
+            let plain = format!(r"\\{}", &rest[4..]);
+            if plain.len() < 260 {
+                return Some(plain);
+            }
+            return Some(raw.to_owned());
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && &bytes[1..3] == b":\\"
+            && rest.len() < 260
+        {
+            return Some(rest.to_owned());
+        }
+    }
+    Some(raw.to_owned())
+}
+
 /// The common loader for trusted UI packages, without a product root or assets.
 pub fn bootstrap_bundle() -> Bundle {
+    bootstrap_bundle_with_media_roots(std::iter::empty())
+}
+
+/// The common loader with explicit `capabilities.fs.read` roots for Maka-managed media playback.
+pub fn bootstrap_bundle_with_media_roots(media_roots: impl IntoIterator<Item = PathBuf>) -> Bundle {
     let mut capabilities = Capabilities::all();
     capabilities.host = vec!["*".into()];
+    for root in media_roots {
+        if let Some(normalized) = normalize_fs_read_root(&root)
+            && !capabilities.fs.read.contains(&normalized)
+        {
+            capabilities.fs.read.push(normalized);
+        }
+    }
     Bundle::source(bundle_source(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/bootstrap.js.zst"
@@ -96,12 +145,98 @@ pub fn configuration(
     registry: nsh_core::element::Registry,
     runtime: tokio::runtime::Handle,
 ) -> EngineConfig {
+    configuration_with_media_roots(registry, runtime, std::iter::empty())
+}
+
+/// Runs the UI bootstrap with explicit `capabilities.fs.read` roots for Maka-managed media files.
+pub fn configuration_with_media_roots(
+    registry: nsh_core::element::Registry,
+    runtime: tokio::runtime::Handle,
+    media_roots: impl IntoIterator<Item = PathBuf>,
+) -> EngineConfig {
     EngineConfig {
         header_heights: nsh_core::NO_NATIVE_HEADER,
         limits: Limits::standalone(),
         ui_sets: vec![nsh_base::registry(), registry],
         network: Some(nsh_engine::net::network()),
         runtime: Some(runtime),
-        ..EngineConfig::new(bootstrap_bundle())
+        ..EngineConfig::new(bootstrap_bundle_with_media_roots(media_roots))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::access::{MediaFiles, TrustedPaths};
+
+    #[test]
+    fn normalize_fs_read_root_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            normalize_fs_read_root_str(r"\\?\C:\Users\m4n5t\.maka\application\host\plugin-data"),
+            Some(r"C:\Users\m4n5t\.maka\application\host\plugin-data".to_owned())
+        );
+        assert_eq!(
+            normalize_fs_read_root_str(r"\\?\UNC\fileserver\share\maka\plugin-data"),
+            Some(r"\\fileserver\share\maka\plugin-data".to_owned())
+        );
+        assert_eq!(
+            normalize_fs_read_root_str("/Users/m4n5ter/.maka/application/host/plugin-data"),
+            Some("/Users/m4n5ter/.maka/application/host/plugin-data".to_owned())
+        );
+    }
+
+    #[test]
+    fn media_read_roots_grant_managed_assets_and_refuse_outside_files() {
+        let base = std::env::temp_dir().join(format!(
+            "maka-media-roots-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let plugin_data = base.join("plugin-data");
+        let cache_dir = base.join("note-assets");
+        let outside = base.join("outside.mp4");
+        std::fs::write(&outside, b"outside").unwrap();
+
+        // Build MediaFiles before plugin-data and note-assets exist (cold-start behavior).
+        let bundle = bootstrap_bundle_with_media_roots([plugin_data.clone(), cache_dir.clone()]);
+        let access = bundle.policy.access();
+        let files = MediaFiles::new(&access, None, &TrustedPaths::default(), true);
+
+        let local_video = plugin_data.join("abc").join("assets").join("clip.mp4");
+        std::fs::create_dir_all(local_video.parent().unwrap()).unwrap();
+        std::fs::write(&local_video, b"local").unwrap();
+
+        let cached_video = cache_dir.join("cached.mp4");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(&cached_video, b"cached").unwrap();
+
+        let local_url = url::Url::from_file_path(&local_video).unwrap().to_string();
+        let cached_url = url::Url::from_file_path(&cached_video).unwrap().to_string();
+        let outside_url = url::Url::from_file_path(&outside).unwrap().to_string();
+        let traversal_url = format!(
+            "{}/../outside.mp4",
+            url::Url::from_file_path(&plugin_data).unwrap()
+        );
+
+        assert!(
+            access.media_url(&local_url, None, Some(&files)).is_some(),
+            "local managed plugin-data video should be granted"
+        );
+        assert!(
+            access.media_url(&cached_url, None, Some(&files)).is_some(),
+            "cached remote note-assets video should be granted"
+        );
+        assert!(
+            access.media_url(&outside_url, None, Some(&files)).is_none(),
+            "arbitrary files outside managed roots must stay refused"
+        );
+        assert!(
+            access
+                .media_url(&traversal_url, None, Some(&files))
+                .is_none(),
+            "parent traversal out of managed roots must stay refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

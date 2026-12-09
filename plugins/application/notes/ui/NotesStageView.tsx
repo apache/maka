@@ -1201,17 +1201,26 @@ export function NotesStageView(props: {
         const uri = raw.trim();
         if (!uri) continue;
         const isLocal =
-          uri.startsWith('file://') || uri.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(uri);
+          uri.startsWith('file://') ||
+          uri.startsWith('/') ||
+          uri.startsWith('\\\\') ||
+          /^[a-zA-Z]:[\\/]/.test(uri);
         if (VIDEO_ASSET_EXT_RE.test(uri)) {
           let src = uri;
           if (isLocal) {
             try {
               const imported = await store.importLocalAsset(uri);
               if (!docSession.isCurrent(targetDoc)) return;
-              // Local Host returns a direct file:// playbackUrl; remote Host drops already exist on this machine at `uri`.
-              const playable = host.localFolderPicker ? (imported.playbackUrl ?? uri) : uri;
-              runtimeUrlToAssetUri.set(playable, imported.uri);
-              src = playable;
+              const playable =
+                imported.playbackUrl ?? (await store.resolveAssetPlaybackUrl(imported.uri));
+              if (!docSession.isCurrent(targetDoc)) return;
+              if (playable) {
+                if (playable.startsWith('blob:')) ownedBlobUrls.add(playable);
+                runtimeUrlToAssetUri.set(playable, imported.uri);
+                src = playable;
+              } else {
+                src = imported.uri;
+              }
             } catch (reason) {
               if (docSession.isCurrent(targetDoc)) {
                 docSession.setError(
