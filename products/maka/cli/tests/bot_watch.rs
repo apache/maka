@@ -1083,7 +1083,7 @@ fn migration_v86_rewrites_retired_not_your_worker_records_in_place() {
         r#"INSERT INTO application_operations(deployment, namespace, operation, request_json, request_encoding, outcome_json, outcome_content_id)
          VALUES('d1', '["other"]', 'op-other-1', ?1, 0, ?2, ?3)"#,
         rusqlite::params![
-            r#"{"method":"otherOp","contract":{"name":"other.Plugin","version":1}}"#,
+            r#"{"method":"send","contract":{"name":"other.Plugin","version":1}}"#,
             r#"{"kind":"returned","resultVersion":1}"#,
             legacy_content_id,
         ],

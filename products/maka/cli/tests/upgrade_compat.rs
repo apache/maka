@@ -1361,20 +1361,31 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         "migration 86 left retired agent_not_your_worker room delivery on {rel}"
                     );
                 }
-                let op_outcome_sql = if has_encoding {
-                    "SELECT o.request_json, o.request_encoding, maka_content_bytes(c.payload, c.encoding)
-                     FROM application_operations o
-                     JOIN contents c ON c.id = o.outcome_content_id
-                     WHERE o.outcome_content_id IS NOT NULL
-                       AND json_extract(o.outcome_json, '$.kind') = 'returned'"
+                let has_req_enc: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('application_operations') WHERE name = 'request_encoding')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let op_select_sql = if has_req_enc {
+                    "SELECT request_json, request_encoding, outcome_content_id
+                     FROM application_operations
+                     WHERE outcome_content_id IS NOT NULL
+                       AND json_extract(outcome_json, '$.kind') = 'returned'"
                 } else {
-                    "SELECT o.request_json, 0, c.payload
-                     FROM application_operations o
-                     JOIN contents c ON c.id = o.outcome_content_id
-                     WHERE o.outcome_content_id IS NOT NULL
-                       AND json_extract(o.outcome_json, '$.kind') = 'returned'"
+                    "SELECT request_json, 0, outcome_content_id
+                     FROM application_operations
+                     WHERE outcome_content_id IS NOT NULL
+                       AND json_extract(outcome_json, '$.kind') = 'returned'"
                 };
-                let mut stmt = conn.prepare(op_outcome_sql).unwrap();
+                let content_select_sql = if has_encoding {
+                    "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id = ?1"
+                } else {
+                    "SELECT payload FROM contents WHERE id = ?1"
+                };
+                let mut stmt = conn.prepare(op_select_sql).unwrap();
+                let mut content_stmt = conn.prepare(content_select_sql).unwrap();
                 let mut rows = stmt.query([]).unwrap();
                 while let Some(row) = rows.next().unwrap() {
                     let req_enc: i64 = row.get(1).unwrap();
@@ -1387,10 +1398,15 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     if !matches!(
                         req.get("method").and_then(Value::as_str),
                         Some("send" | "sessionSend")
-                    ) {
+                    ) || req.pointer("/contract/name").and_then(Value::as_str)
+                        != Some("maka.agent.Agent")
+                    {
                         continue;
                     }
-                    let outcome_bytes: Vec<u8> = row.get(2).unwrap();
+                    let outcome_content_id: i64 = row.get(2).unwrap();
+                    let outcome_bytes: Vec<u8> = content_stmt
+                        .query_row([outcome_content_id], |r| r.get(0))
+                        .unwrap();
                     if let Ok(outcome) = serde_json::from_slice::<Value>(&outcome_bytes) {
                         assert_ne!(
                             outcome.pointer("/value/kind").and_then(Value::as_str),
