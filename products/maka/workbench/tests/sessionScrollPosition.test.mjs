@@ -98,14 +98,24 @@ test('store isolates conversation and room positions, persists trajectory mode, 
   assert.deepEqual(await reloaded.loadRoom('s-room'), roomPos);
 });
 
-test('per-session storage keys prevent concurrent tabs from clobbering each other', async () => {
+test('per-session storage keys prevent concurrent tabs from clobbering each other and observe fresh cross-tab updates', async () => {
   const storage = createMemoryStorage();
   const tabA = createSessionScrollPositionStore(storage, { keyPrefix: 'scroll.' });
   const tabB = createSessionScrollPositionStore(storage, { keyPrefix: 'scroll.' });
 
+  assert.equal(await tabA.loadRoom('session-X'), null);
+
   tabA.set('session-A', { kind: 'room', messageId: 'm-a', offset: 15, nearTail: true });
   tabB.set('session-B', { kind: 'room', messageId: 'm-b', offset: 30, nearTail: false });
+  tabB.set('session-X', { kind: 'room', messageId: 'm-x', offset: 88, nearTail: false });
   await Promise.all([tabA.whenIdle(), tabB.whenIdle()]);
+
+  assert.deepEqual(await tabA.loadRoom('session-X'), {
+    kind: 'room',
+    messageId: 'm-x',
+    offset: 88,
+    nearTail: false,
+  });
 
   const fresh = createSessionScrollPositionStore(storage, { keyPrefix: 'scroll.' });
   assert.deepEqual(await fresh.loadRoom('session-A'), {
@@ -120,6 +130,19 @@ test('per-session storage keys prevent concurrent tabs from clobbering each othe
     offset: 30,
     nearTail: false,
   });
+});
+
+test('write queue does not drop clear or set issued right as the previous worker drains', async () => {
+  const storage = createMemoryStorage();
+  const store = createSessionScrollPositionStore(storage, { keyPrefix: 'scroll.' });
+
+  store.set('session-A', { kind: 'room', messageId: 'm-1', offset: 24, nearTail: true });
+  await store.loadRoom('session-A');
+  store.clear('session-A');
+  await store.whenIdle();
+
+  const reloaded = createSessionScrollPositionStore(storage, { keyPrefix: 'scroll.' });
+  assert.equal(await reloaded.loadRoom('session-A'), null);
 });
 
 test('clear before any read removes persisted entry so it never resurrects after reload', async () => {
@@ -291,6 +314,15 @@ test('resolveConversationRestoreTarget respects allowTurnFallback and fragmentOf
 test('isMissingHistoryAnchorError distinguishes permanent anchor errors from transient disconnects', () => {
   assert.equal(isMissingHistoryAnchorError(new Error('agent_history_source_missing')), true);
   assert.equal(isMissingHistoryAnchorError(new Error('agent_cursor_invalid')), true);
+  assert.equal(isMissingHistoryAnchorError(new Error('invalid history read')), true);
+  assert.equal(
+    isMissingHistoryAnchorError(
+      new Error(
+        'invalid event transition: history address is outside this actual visible source tree',
+      ),
+    ),
+    true,
+  );
   assert.equal(
     isMissingHistoryAnchorError(new Error('Room message is outside the history cut')),
     true,

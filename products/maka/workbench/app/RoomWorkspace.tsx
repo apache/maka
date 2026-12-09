@@ -1543,26 +1543,44 @@ export function RoomTimeline(props: {
           ? new Error('client subscription cancelled')
           : new Error(tr('Live updates ended.'));
       if (first.kind !== 'room') throw new Error(tr('Live updates ended.'));
-      await runTimeline(async () => {
+      const reconcileWatch = (update: { through: number; revision: number }) =>
+        applyRoomWatchUpdate(watchState, update, {
+          hasAfterCursor: () => after() !== null,
+          loadedThrough: loadedSequence,
+          onThrough: (nextThrough) => throughSignal.set(Math.max(throughSignal(), nextThrough)),
+          onUnseenDelta: (delta) => unseenCount.set(unseenCount() + delta),
+          appendNew: (refreshExisting, targetThrough) =>
+            refreshLocked(refreshExisting, targetThrough),
+          refreshExisting: () => refreshVisibleMetadata(),
+        });
+      const initialOk = await runTimeline(async () => {
         if (ready()) {
-          await refreshLocked(true);
-          if (!alive) return;
-          watchState.revision = first.revision;
-          return;
+          return reconcileWatch(first);
         }
         const saved = !initialScrollDone ? await loadRoomReadingPosition(props.sessionId) : null;
-        if (!alive) return;
+        if (!alive) return true;
         if (saved) {
           pendingRestore = saved;
           atEnd.set(false);
         }
-        const readAroundOrNull = async (
+        const readAroundOrFallbackTail = async (
           messageId: string,
-        ): Promise<AgentRoomHistoryPage | null> => {
+          existingTail?: AgentRoomHistoryPage,
+        ): Promise<{ page: AgentRoomHistoryPage; matched: boolean }> => {
           try {
-            return await read({ kind: 'around_message', messageId });
+            const around = await read({ kind: 'around_message', messageId });
+            if (around.items.some((message) => message.id === messageId)) {
+              return { page: around, matched: true };
+            }
+            return { page: existingTail ?? (await read({ kind: 'tail' })), matched: false };
           } catch (reason) {
-            if (isMissingHistoryAnchorError(reason)) return null;
+            if (isMissingHistoryAnchorError(reason)) {
+              return { page: existingTail ?? (await read({ kind: 'tail' })), matched: false };
+            }
+            if (!isObservationCancelled(reason)) {
+              const tailPage = await read({ kind: 'tail' });
+              return { page: tailPage, matched: false };
+            }
             throw reason;
           }
         };
@@ -1571,28 +1589,28 @@ export function RoomTimeline(props: {
           if (saved.nearTail) {
             const tailPage = await read({ kind: 'tail' });
             if (tailPage.items.some((message) => message.id === saved.messageId)) return tailPage;
-            const around = await readAroundOrNull(saved.messageId);
-            if (around && around.items.some((message) => message.id === saved.messageId))
-              return around;
+            const resolved = await readAroundOrFallbackTail(saved.messageId, tailPage);
+            if (resolved.matched) return resolved.page;
             clearSessionReadingPosition(props.sessionId);
             cancelRoomRestore();
             atEnd.set(true);
-            return tailPage;
+            return resolved.page;
           }
-          const around = await readAroundOrNull(saved.messageId);
-          if (around && around.items.some((message) => message.id === saved.messageId))
-            return around;
+          const resolved = await readAroundOrFallbackTail(saved.messageId);
+          if (resolved.matched) return resolved.page;
           clearSessionReadingPosition(props.sessionId);
           cancelRoomRestore();
           atEnd.set(true);
-          return read({ kind: 'tail' });
+          return resolved.page;
         };
         const [page] = await Promise.all([loadInitialPage(), loadState()]);
-        if (!alive) return;
+        if (!alive) return true;
         if (!pendingRestore) initialScrollDone = true;
         publish(page, 'replace');
         watchState.revision = first.revision;
+        return true;
       });
+      if (!initialOk && alive) throw new Error(tr('Live updates ended.'));
       if (!alive) return;
       reconnectBackoff = 1000;
       for (;;) {
@@ -1604,17 +1622,7 @@ export function RoomTimeline(props: {
             : new Error(tr('Live updates ended.'));
         immediateRetry = true;
         if (update.kind === 'room') {
-          const ok = await runTimeline(() =>
-            applyRoomWatchUpdate(watchState, update, {
-              hasAfterCursor: () => after() !== null,
-              loadedThrough: loadedSequence,
-              onThrough: (nextThrough) => throughSignal.set(Math.max(throughSignal(), nextThrough)),
-              onUnseenDelta: (delta) => unseenCount.set(unseenCount() + delta),
-              appendNew: (refreshExisting, targetThrough) =>
-                refreshLocked(refreshExisting, targetThrough),
-              refreshExisting: () => refreshVisibleMetadata(),
-            }),
-          );
+          const ok = await runTimeline(() => reconcileWatch(update));
           if (!ok && alive) throw new Error(tr('Live updates ended.'));
         }
       }

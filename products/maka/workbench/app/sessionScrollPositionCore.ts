@@ -279,6 +279,8 @@ export function isMissingHistoryAnchorError(reason: unknown): boolean {
   return (
     message.includes('agent_history_source_missing') ||
     message.includes('agent_cursor_invalid') ||
+    message.includes('invalid history read') ||
+    message.includes('invalid event transition:') ||
     message.includes('Room message is outside the history cut')
   );
 }
@@ -307,11 +309,14 @@ export function createSessionScrollPositionStore(
     if (!storage) return;
     queuedWrites.set(sessionId, op);
     if (activeWrites.has(sessionId)) return;
-    const task = Promise.resolve()
-      .then(async () => {
+    const task = Promise.resolve().then(async () => {
+      try {
         for (;;) {
           const next = queuedWrites.get(sessionId);
-          if (!next) break;
+          if (!next) {
+            if (activeWrites.get(sessionId) === task) activeWrites.delete(sessionId);
+            break;
+          }
           queuedWrites.delete(sessionId);
           try {
             if (next.kind === 'set') {
@@ -323,17 +328,18 @@ export function createSessionScrollPositionStore(
             continue;
           }
         }
-      })
-      .finally(() => {
-        activeWrites.delete(sessionId);
-      });
+      } finally {
+        if (activeWrites.get(sessionId) === task) activeWrites.delete(sessionId);
+      }
+    });
     activeWrites.set(sessionId, task);
   };
 
   const load = async (sessionId: string): Promise<SessionReadingPosition | null> => {
     if (!sessionId) return null;
-    if (cache.has(sessionId)) return cache.get(sessionId) ?? null;
-    if (!storage) return null;
+    if (!storage || activeWrites.has(sessionId) || queuedWrites.has(sessionId)) {
+      return cache.get(sessionId) ?? null;
+    }
     const existing = inflightLoads.get(sessionId);
     if (existing) return existing;
     const generation = generations.get(sessionId) ?? 0;

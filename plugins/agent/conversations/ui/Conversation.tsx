@@ -3259,11 +3259,8 @@ export function Conversation(props: ConversationProps) {
           )
             return;
           if (!isMissingHistoryAnchorError(reason)) {
-            cancelPendingRestore();
-            historyFollowPaused.set(false);
-            innerReader.set(null);
-            list?.scrollToEnd({ animated: false });
-            return;
+            historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
+            throw reason;
           }
           reopened = false;
         }
@@ -3372,7 +3369,11 @@ export function Conversation(props: ConversationProps) {
       if (!alive) return;
       const preserveNavigationError = historyDestination.failed && pendingRestore === null;
       if (ready()) {
-        if (latestKnown > (historyWindow()?.through ?? -1) || refreshFrom !== null) await follow();
+        if (pendingRestore !== null && !historyDestination.explicit && navigation() === null) {
+          await finishInitialScroll(true, observed.through);
+        }
+        if (alive && (latestKnown > (historyWindow()?.through ?? -1) || refreshFrom !== null))
+          await follow();
       } else {
         if (historyDestination.failed) {
           if (pendingRestore !== null && !historyDestination.explicit) {
@@ -3382,21 +3383,31 @@ export function Conversation(props: ConversationProps) {
           }
         }
         if (!historyDestination.explicit) {
-          const openingRow = historyDestination.position.kind === 'row' && pendingRestore !== null;
+          const savedDestination = historyDestination;
+          const openingRow = savedDestination.position.kind === 'row' && pendingRestore !== null;
           let opened = false;
           try {
-            opened = await resetHistory(historyDestination.position, observed.through);
+            opened = await resetHistory(savedDestination.position, observed.through);
           } catch (reason) {
             if (
               openingRow &&
               alive &&
               !historyDestination.explicit &&
-              isMissingHistoryAnchorError(reason)
+              (isMissingHistoryAnchorError(reason) || !isObservationCancelled(reason))
             ) {
-              clearSessionReadingPosition(sessionId);
-              cancelPendingRestore();
               historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
-              opened = await resetHistory(historyDestination.position, observed.through);
+              try {
+                opened = await resetHistory(historyDestination.position, observed.through);
+              } catch {
+                if (!historyDestination.explicit) {
+                  historyDestination = { ...savedDestination, failed: false };
+                }
+                throw reason;
+              }
+              if (opened && alive && !historyDestination.explicit) {
+                clearSessionReadingPosition(sessionId);
+                cancelPendingRestore();
+              }
             } else {
               throw reason;
             }
