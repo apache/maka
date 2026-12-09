@@ -404,7 +404,7 @@
       },
       "plugins/settings/store/migrations/0011_channel_proactive_routing.sql": {
         "version": 11,
-        "sha384": "27ec6b16349afe8361e60ae413ee723d1c1fa7e261502e6f5d739cf191ddae0840c91647eef1101bf89624a61a7dc72f"
+        "sha384": "60c662eb312ba826648a08312bf734514df5691c6effaa7a3696d35d31b6021bb08abb8d41754687a974bcf2ff1a1485"
       }
     },
     "deployment": {

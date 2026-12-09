@@ -1494,12 +1494,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
     );
     assert!(
         store
-            .channel_inbox_bind_turn(dep, ch, generation, alice_seq, "turn-alice-1".into())
-            .await
-            .unwrap()
-    );
-    assert!(
-        store
             .channel_outbox_enqueue(dep, ch, generation, alice_seq, 11, "inbound reply".into())
             .await
             .unwrap()
@@ -1516,25 +1510,6 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
             )
             .await
             .unwrap()
-    );
-
-    // Inbound turn is recorded in installation inbound state, so proactive routing skips seq 11.
-    let inbound_state = store
-        .channel_installation_inbound_state(
-            dep,
-            inst.clone(),
-            "bot-s1".into(),
-            vec!["turn-alice-1".into(), "turn-proactive-1".into()],
-        )
-        .await
-        .unwrap();
-    assert!(!inbound_state.has_unsubmitted);
-    assert!(inbound_state.unresolved_dispatched.is_empty());
-    assert!(inbound_state.known_inbound_turns.contains("turn-alice-1"));
-    assert!(
-        !inbound_state
-            .known_inbound_turns
-            .contains("turn-proactive-1")
     );
 
     // Pull & ack Alice's inbound reply with next_reply_target rotation, then ack feedback
@@ -1752,35 +1727,18 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
     assert!(items.iter().all(|item| item.bot_outbox_sequence == 1));
     store.close().await.unwrap();
 
-    // Verify channel_inbox_turn index is used for inbound turn lookups.
     let conn =
         rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite")).unwrap();
-    let plan: Vec<String> = conn
-        .prepare(
-            "EXPLAIN QUERY PLAN SELECT EXISTS(
-                 SELECT 1 FROM channel_inbox i
-                 JOIN channel_accounts a ON a.id = i.account_id
-                 WHERE i.session_id = ? AND i.turn_id = ?
-                   AND a.deployment = ? AND a.installation = ? AND a.deleted = 0
-             )",
-        )
+    let fk_errors: Vec<String> = conn
+        .prepare("PRAGMA foreign_key_check")
         .unwrap()
-        .query_map(
-            rusqlite::params![
-                "bot-s1",
-                "turn-alice-1",
-                dep.to_string(),
-                serde_json::to_string(&inst).unwrap()
-            ],
-            |r| r.get::<_, String>(3),
-        )
+        .query_map([], |r| r.get::<_, String>(0))
         .unwrap()
         .collect::<std::result::Result<_, _>>()
         .unwrap();
-    let plan_text = plan.join(" | ");
     assert!(
-        plan_text.contains("channel_inbox_turn"),
-        "expected channel_inbox_turn index in query plan, got: {plan_text}"
+        fk_errors.is_empty(),
+        "foreign key check failed: {fk_errors:?}"
     );
 }
 
@@ -1962,4 +1920,331 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
         })
     );
     store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_autoincrement() {
+    const MIGRATION_0010_SQL: &str = include_str!("../migrations/0010_channels.sql");
+
+    // Part A: Populate an authentic v10 database with diverse pairing/inbox/outbox states,
+    // then upgrade in-place to v11 via ConfigurationStore::for_root.
+    let dir = tempfile::tempdir().unwrap();
+    let owner = support::root(dir.path());
+    let init = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    init.close().await.unwrap();
+
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let db_path = dir.path().join("root/configuration-rust.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             DROP TABLE channel_outbox;
+             DROP TABLE channel_inbox;
+             DROP TABLE channel_pairings;
+             DROP TABLE channel_accounts;
+             DELETE FROM _sqlx_migrations WHERE version = 11;",
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATION_0010_SQL).unwrap();
+
+        conn.execute(
+            "INSERT INTO channel_accounts(
+                 id, deployment, installation, provider_package, revision, generation,
+                 channel_kind, enabled, config, deleted, status, status_detail, updated_at
+             ) VALUES(?, ?, ?, ?, 1, 1, 'loopback.mock', 1, '{}', 0, 'connected', NULL, 100)",
+            rusqlite::params![
+                ch.to_string(),
+                dep.to_string(),
+                serde_json::to_string(&inst).unwrap(),
+                PROVIDER_A,
+            ],
+        )
+        .unwrap();
+
+        for (conv, sender, decision) in [
+            ("conv-pending", "u-pending", "approved"),
+            ("conv-newer", "u-newer", "approved"),
+            ("conv-tie", "u-tie", "approved"),
+            ("conv-failed", "u-failed", "approved"),
+            ("conv-empty", "u-empty", "approved"),
+            ("conv-denied", "u-denied", "denied"),
+        ] {
+            conn.execute(
+                "INSERT INTO channel_pairings(
+                     account_id, conversation_id, sender_id, decision, generation, reply_delivered, updated_at
+                 ) VALUES(?, ?, ?, ?, 1, 0, 100)",
+                rusqlite::params![ch.to_string(), conv, sender, decision],
+            )
+            .unwrap();
+        }
+
+        // 1) u-pending: feedback already acked (reply_target wiped to '{}'), active pending outbox at ts=2000.
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(1, ?, 1, 'conv-pending', 'u-pending', 'ext-1', '', '{}', ?, 'completed', 'completed', 1, 2500)",
+            rusqlite::params![ch.to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(10, ?, 1, 1, 1, 0, 'conv-pending', 'u-pending', ?, 'still queued', 'pending', 0, 0, 2000)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "pending-outbox" }).to_string()],
+        )
+        .unwrap();
+
+        // 2) u-newer: old delivered outbox at ts=1000, newer unacked inbox at ts=2000 -> inbox must win.
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(2, ?, 1, 'conv-newer', 'u-newer', 'ext-2', 'hi', ?, ?, 'completed', 'completed', 0, 2000)",
+            rusqlite::params![
+                ch.to_string(),
+                json!({ "tok": "newer-inbox" }).to_string(),
+                Uuid::new_v4().to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(11, ?, 1, 2, 2, 0, 'conv-newer', 'u-newer', ?, '', 'delivered', 0, 1000, 1000)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "old-outbox" }).to_string()],
+        )
+        .unwrap();
+
+        // 3) u-tie: same updated_at=3000 on delivered outbox (rotated token) and unacked inbox -> outbox must win.
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(3, ?, 1, 'conv-tie', 'u-tie', 'ext-3', 'hi', ?, ?, 'completed', 'completed', 0, 3000)",
+            rusqlite::params![
+                ch.to_string(),
+                json!({ "tok": "inbox-same-ts" }).to_string(),
+                Uuid::new_v4().to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(12, ?, 1, 3, 3, 0, 'conv-tie', 'u-tie', ?, '', 'delivered', 0, 3000, 3000)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "rotated-outbox" }).to_string()],
+        )
+        .unwrap();
+
+        // 4) u-failed: only failed_terminal outbox + acked inbox -> must NOT backfill dirty failed_terminal target.
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(4, ?, 1, 'conv-failed', 'u-failed', 'ext-4', '', '{}', ?, 'completed', 'completed', 1, 4000)",
+            rusqlite::params![ch.to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(13, ?, 1, 4, 4, 0, 'conv-failed', 'u-failed', ?, '', 'failed_terminal', 1, 4000, 4000)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "dirty-failed" }).to_string()],
+        )
+        .unwrap();
+
+        // 5) u-denied: denied pairing with historical delivered outbox -> must stay NULL.
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(5, ?, 1, 'conv-denied', 'u-denied', 'ext-5', '', '{}', ?, 'completed', 'completed', 1, 5000)",
+            rusqlite::params![ch.to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(14, ?, 1, 5, 5, 0, 'conv-denied', 'u-denied', ?, '', 'delivered', 0, 5000, 5000)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "denied-old" }).to_string()],
+        )
+        .unwrap();
+    }
+
+    // Upgrade in-place from v10 -> v11.
+    let upgraded = ConfigurationStore::for_root(owner).await.unwrap();
+    assert_eq!(
+        upgraded
+            .channel_proactive_targets(dep, ch, 1, "bot-upgrade".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 3,
+            min_cursor: None,
+        })
+    );
+    assert_eq!(
+        upgraded
+            .channel_proactive_anchor(dep, ch, 1, "bot-upgrade".into(), 10)
+            .await
+            .unwrap(),
+        Some(10)
+    );
+    assert!(
+        upgraded
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                1,
+                "bot-upgrade".into(),
+                11,
+                "post-upgrade proactive".into(),
+            )
+            .await
+            .unwrap()
+    );
+
+    let OutboxPullResult::Ready { items, .. } = upgraded
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after v10->v11 upgrade");
+    };
+    // 1 pre-existing pending inbound outbox item (id=10) + 3 backfilled proactive targets.
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].id, 10);
+    assert_eq!(items[0].inbox_sequence, 1);
+    assert_eq!(items[0].text, "still queued");
+
+    let proactive_by_sender: std::collections::BTreeMap<&str, &serde_json::Value> = items[1..]
+        .iter()
+        .map(|item| {
+            assert_eq!(item.inbox_sequence, 0);
+            assert!(item.id > 14);
+            (item.sender_id.as_str(), &item.reply_target)
+        })
+        .collect();
+    assert_eq!(proactive_by_sender.len(), 3);
+    assert_eq!(
+        proactive_by_sender["u-pending"],
+        &json!({ "tok": "pending-outbox" })
+    );
+    assert_eq!(
+        proactive_by_sender["u-newer"],
+        &json!({ "tok": "newer-inbox" })
+    );
+    assert_eq!(
+        proactive_by_sender["u-tie"],
+        &json!({ "tok": "rotated-outbox" })
+    );
+    assert!(!proactive_by_sender.contains_key("u-failed"));
+    assert!(!proactive_by_sender.contains_key("u-empty"));
+    assert!(!proactive_by_sender.contains_key("u-denied"));
+    upgraded.close().await.unwrap();
+
+    // Part B: Empty channel_outbox with high sqlite_sequence (42) must preserve id monotonicity.
+    let dir_empty = tempfile::tempdir().unwrap();
+    let owner_empty = support::root(dir_empty.path());
+    let init_empty = ConfigurationStore::for_root(owner_empty.clone())
+        .await
+        .unwrap();
+    init_empty.close().await.unwrap();
+
+    let db_empty = dir_empty.path().join("root/configuration-rust.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_empty).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             DROP TABLE channel_outbox;
+             DROP TABLE channel_inbox;
+             DROP TABLE channel_pairings;
+             DROP TABLE channel_accounts;
+             DELETE FROM _sqlx_migrations WHERE version = 11;",
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATION_0010_SQL).unwrap();
+
+        conn.execute(
+            "INSERT INTO channel_accounts(
+                 id, deployment, installation, provider_package, revision, generation,
+                 channel_kind, enabled, config, deleted, status, status_detail, updated_at
+             ) VALUES(?, ?, ?, ?, 1, 1, 'loopback.mock', 1, '{}', 0, 'connected', NULL, 100)",
+            rusqlite::params![
+                ch.to_string(),
+                dep.to_string(),
+                serde_json::to_string(&inst).unwrap(),
+                PROVIDER_A,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_pairings(
+                 account_id, conversation_id, sender_id, decision, generation, reply_delivered, updated_at
+             ) VALUES(?, 'conv-seq', 'u-seq', 'approved', 1, 0, 100)",
+            rusqlite::params![ch.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(1, ?, 1, 'conv-seq', 'u-seq', 'ext-seq', 'hi', ?, ?, 'completed', 'completed', 0, 100)",
+            rusqlite::params![
+                ch.to_string(),
+                json!({ "tok": "seq-tok" }).to_string(),
+                Uuid::new_v4().to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(42, ?, 1, 1, 1, 0, 'conv-seq', 'u-seq', ?, '', 'delivered', 0, 100, 100)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "seq-tok" }).to_string()],
+        )
+        .unwrap();
+        // Empty the table while sqlite_sequence remains at 42.
+        conn.execute("DELETE FROM channel_outbox", []).unwrap();
+    }
+
+    let upgraded_empty = ConfigurationStore::for_root(owner_empty).await.unwrap();
+    assert_eq!(
+        upgraded_empty
+            .channel_proactive_anchor(dep, ch, 1, "bot-seq".into(), 0)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert!(
+        upgraded_empty
+            .channel_proactive_enqueue(dep, ch, 1, "bot-seq".into(), 1, "monotonic id".into())
+            .await
+            .unwrap()
+    );
+    let OutboxPullResult::Ready { items, .. } = upgraded_empty
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after empty-table upgrade");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].id, 43,
+        "AUTOINCREMENT sequence must continue after 42 even when channel_outbox was empty at migration"
+    );
+    upgraded_empty.close().await.unwrap();
 }

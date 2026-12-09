@@ -297,10 +297,7 @@ impl Owner {
                 },
             };
             let inbound = self.dispatch_pending_once(&account, &stop).await;
-            let proactive = match &inbound {
-                Ok(_) => self.dispatch_proactive_once(&account).await,
-                Err(_) => Ok(DispatchOutcome::Idle),
-            };
+            let proactive = self.dispatch_proactive_once(&account).await;
             drop(producer);
             let mut progressed = false;
             match inbound {
@@ -732,23 +729,6 @@ impl Owner {
                     .await;
             }
         };
-        if pending.turn_id.as_deref() != Some(turn_id.as_str()) {
-            if !self
-                .configuration
-                .channel_inbox_bind_turn(
-                    deployment,
-                    account.id,
-                    account.generation,
-                    pending.sequence,
-                    turn_id.clone(),
-                )
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(DispatchOutcome::Idle);
-            }
-            pending.turn_id = Some(turn_id.clone());
-        }
         let outbox = self
             .bot_outbox(&BotOutboxRead {
                 session_id: Some(session.clone()),
@@ -904,50 +884,24 @@ impl Owner {
         if outbox.messages.is_empty() {
             return Ok(DispatchOutcome::Idle);
         }
-        let candidate_turns: Vec<String> = outbox
-            .messages
-            .iter()
-            .filter_map(|chunk| chunk.turn_id.clone())
-            .collect();
-        // Must be queried after reading bot_outbox so any message still Pending here
-        // could not have already started a Run and written to outbox.messages.
-        let inbound_state = self
-            .configuration
-            .channel_installation_inbound_state(
-                deployment,
-                self.data_source.namespace.clone(),
-                bot_session.clone(),
-                candidate_turns,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        if inbound_state.has_unsubmitted {
-            // Another inbound message on this Bot installation is mid-submission; defer until
-            // its agent_message_id is recorded so its turn cannot be routed proactively.
-            return Ok(DispatchOutcome::Waiting);
-        }
-        let mut inbound_turns = inbound_state.known_inbound_turns;
-        for (session, message_id) in inbound_state.unresolved_dispatched {
-            if let TurnState::Running { turn_id, .. } =
-                self.channel_turn_state(&session, &message_id).await?
-            {
-                inbound_turns.insert(turn_id);
-            }
-        }
         for chunk in &outbox.messages {
-            let is_inbound_turn = chunk
-                .turn_id
-                .as_deref()
-                .is_some_and(|turn| inbound_turns.contains(turn));
-            if is_inbound_turn || chunk.text.is_empty() {
+            // Only pure background proactive wakes (recorded immutably on the SendUser call)
+            // are routed here; interactive Desktop and inbound channel replies are never fanned out.
+            let proactive = !chunk.text.is_empty()
+                && self
+                    .bot
+                    .is_proactive_call(&bot_session, &chunk.message_id)
+                    .await?;
+            if proactive {
                 if !self
                     .configuration
-                    .channel_proactive_advance(
+                    .channel_proactive_enqueue(
                         deployment,
                         account.id,
                         account.generation,
                         bot_session.clone(),
                         chunk.sequence,
+                        chunk.text.clone(),
                     )
                     .await
                     .map_err(|error| error.to_string())?
@@ -956,13 +910,12 @@ impl Owner {
                 }
             } else if !self
                 .configuration
-                .channel_proactive_enqueue(
+                .channel_proactive_advance(
                     deployment,
                     account.id,
                     account.generation,
                     bot_session.clone(),
                     chunk.sequence,
-                    chunk.text.clone(),
                 )
                 .await
                 .map_err(|error| error.to_string())?
@@ -987,7 +940,7 @@ mod tests {
         ConfigurationStore,
         channels::{
             Admission, CredentialAction, FenceResult, Incoming, OutboxAckOutcome, OutboxAckResult,
-            OutboxPullResult, Pair, PairingDecision, Save, Updated,
+            OutboxPullResult, Pair, PairingDecision, Remove, Save, Updated,
         },
         oauth::enrollment::{LoginCompletion, LoginPreparation},
     };
@@ -1860,61 +1813,298 @@ mod tests {
         (host, services)
     }
 
+    #[test]
+    fn proactive_message_origin_allowlist_covers_all_variants() {
+        use super::super::bot::is_proactive_message_origin;
+        use maka_agent_facts::{
+            durable::{ExecutionIdentity, RunId},
+            message::MessageOrigin,
+            room::RoomAuthor,
+        };
+
+        assert!(!is_proactive_message_origin(None));
+        assert!(!is_proactive_message_origin(Some(&MessageOrigin::Room {
+            root_id: None,
+            session_id: "room-1".into(),
+            message_id: "m-1".into(),
+            author: RoomAuthor::Human,
+            reply_to: None,
+            mentions: vec![],
+            hop_count: None,
+        })));
+        assert!(!is_proactive_message_origin(Some(
+            &MessageOrigin::Session {
+                execution: ExecutionIdentity {
+                    session_id: "s-peer".into(),
+                    turn_id: "t-peer".into(),
+                    run_id: RunId::new(),
+                },
+                hop_count: None,
+            }
+        )));
+        assert!(!is_proactive_message_origin(Some(
+            &MessageOrigin::CrossRoot {
+                root_id: "remote-root".into(),
+                session_id: Some("s-remote".into()),
+                hop_count: 1,
+            }
+        )));
+
+        assert!(is_proactive_message_origin(Some(
+            &MessageOrigin::BotWorker {
+                session_id: "w-1".into(),
+            }
+        )));
+        assert!(is_proactive_message_origin(Some(
+            &MessageOrigin::SessionCompletion {
+                session_id: "w-2".into(),
+                message_id: "m-2".into(),
+            }
+        )));
+        assert!(is_proactive_message_origin(Some(
+            &MessageOrigin::Automation {
+                automation_id: "auto-1".into(),
+                title: "Daily".into(),
+            }
+        )));
+        assert!(is_proactive_message_origin(Some(&MessageOrigin::Goal {
+            goal_id: "goal-1".into(),
+            objective: "Ship".into(),
+        })));
+        assert!(is_proactive_message_origin(Some(
+            &MessageOrigin::DiscoveryReport {
+                session_id: "disc-1".into(),
+            }
+        )));
+    }
+
     #[tokio::test]
     async fn real_owner_channel_bridge_routes_proactive_send_user_with_rotation_fencing_and_restart()
      {
         let model_calls = Arc::new(AtomicUsize::new(0));
         let calls_for_mock = model_calls.clone();
+        let inflight_started = Arc::new(tokio::sync::Notify::new());
+        let inflight_release = Arc::new(tokio::sync::Notify::new());
+        let inflight_count = Arc::new(AtomicUsize::new(0));
+        let started_for_mock = inflight_started.clone();
+        let release_for_mock = inflight_release.clone();
+        let count_for_mock = inflight_count.clone();
+        let worker_backend: Arc<std::sync::OnceLock<Value>> = Arc::new(std::sync::OnceLock::new());
+        let backend_for_mock = worker_backend.clone();
+
+        fn extract_created_session(value: &Value) -> Option<(String, String)> {
+            match value {
+                Value::Object(map) => {
+                    if let Some(Value::Object(session)) = map.get("session")
+                        && let Some(Value::String(id)) = session.get("id")
+                    {
+                        let title = session
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        return Some((id.clone(), title));
+                    }
+                    map.values().find_map(extract_created_session)
+                }
+                Value::Array(items) => items.iter().find_map(extract_created_session),
+                _ => None,
+            }
+        }
+
         let mock = MockAiBuilder::new()
             .control(ControlPlaneConfig {
                 models: vec![ModelEntry::simple("channel-proactive-fixture")],
                 ..Default::default()
             })
-            .handler_fn(move |request, _ctx| {
-                let n = calls_for_mock.fetch_add(1, Ordering::SeqCst);
-                let has_tool_result = request
-                    .messages
-                    .last()
-                    .is_some_and(|msg| msg.role == NormalizedRole::Tool);
-                if has_tool_result {
-                    return TurnPlan::new()
-                        .push_tool_call(format!("sleep-{n}"), "sleep", json!({}))
-                        .with_usage(Usage::new(32, 8))
-                        .finish(FinishReason::ToolCalls);
-                }
-                let user_text = request
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|msg| msg.role == NormalizedRole::User)
-                    .map(|msg| msg.text.as_str())
-                    .unwrap_or("");
-                let (msg_id, reply) = if user_text.contains("historical desktop") {
-                    ("hist-1", "old desktop history before pairing")
-                } else if user_text.contains("inbound approved") {
-                    ("in-approved", "inbound reply once")
-                } else if user_text.contains("inbound denied-soon") {
-                    ("in-denied", "reply before deny")
-                } else if user_text.contains("inbound disabled-soon") {
-                    ("in-disabled", "reply on second account")
-                } else if user_text.contains("proactive worker 1") {
-                    ("pro-1", "proactive update alpha")
-                } else if user_text.contains("proactive worker 2") {
-                    ("pro-2", "proactive after restart")
-                } else {
-                    ("fallback", "unexpected prompt")
-                };
-                TurnPlan::new()
-                    .push_tool_call(
-                        format!("send-{n}"),
-                        "SendUser",
-                        json!({
-                            "messageId": format!("{msg_id}-{n}"),
-                            "messages": [{ "text": reply }]
-                        }),
+            .handler_async(move |request, _ctx| {
+                let calls_for_mock = calls_for_mock.clone();
+                let started_for_mock = started_for_mock.clone();
+                let release_for_mock = release_for_mock.clone();
+                let count_for_mock = count_for_mock.clone();
+                let backend_for_mock = backend_for_mock.clone();
+                async move {
+                    let n = calls_for_mock.fetch_add(1, Ordering::SeqCst);
+                    let user_text = request
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|msg| msg.role == NormalizedRole::User)
+                        .map(|msg| msg.text.as_str())
+                        .unwrap_or("");
+
+                    let last_msg = request.messages.last();
+                    if let Some(tool_msg) = last_msg.filter(|m| m.role == NormalizedRole::Tool) {
+                        if tool_msg
+                            .tool_call_id
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with("tsearch-"))
+                        {
+                            let title = if user_text.contains("spawn worker alpha") {
+                                "worker-alpha"
+                            } else {
+                                "worker-beta"
+                            };
+                            return Some(
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("screate-{n}"),
+                                        "SessionCreate",
+                                        json!({ "title": title }),
+                                    )
+                                    .with_usage(Usage::new(40, 16))
+                                    .finish(FinishReason::ToolCalls),
+                            );
+                        }
+                        if tool_msg
+                            .tool_call_id
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with("screate-"))
+                            && let Ok(parsed) = serde_json::from_str::<Value>(&tool_msg.text)
+                            && let Some((worker_id, title)) = extract_created_session(&parsed)
+                        {
+                            let mut send_args = if title.contains("alpha") {
+                                json!({
+                                    "sessionId": worker_id,
+                                    "message": "compute alpha worker task",
+                                    "onComplete": "none"
+                                })
+                            } else {
+                                json!({
+                                    "sessionId": worker_id,
+                                    "message": "compute beta worker task",
+                                    "onComplete": "notify_caller"
+                                })
+                            };
+                            if let Some(backend) = backend_for_mock.get() {
+                                send_args["backend"] = backend.clone();
+                            }
+                            return Some(
+                                TurnPlan::new()
+                                    .push_tool_call(format!("ssend-{n}"), "SessionSend", send_args)
+                                    .with_usage(Usage::new(40, 16))
+                                    .finish(FinishReason::ToolCalls),
+                            );
+                        }
+                        return Some(
+                            TurnPlan::new()
+                                .push_tool_call(format!("sleep-{n}"), "sleep", json!({}))
+                                .with_usage(Usage::new(32, 8))
+                                .finish(FinishReason::ToolCalls),
+                        );
+                    }
+
+                    // Ordinary child worker turns finish with plain assistant text.
+                    if user_text.contains("compute alpha worker task") {
+                        return Some(
+                            TurnPlan::text("alpha computed")
+                                .with_usage(Usage::new(32, 12))
+                                .finish(FinishReason::Stop),
+                        );
+                    }
+                    if user_text.contains("compute beta worker task") {
+                        return Some(
+                            TurnPlan::text("beta computed")
+                                .with_usage(Usage::new(32, 12))
+                                .finish(FinishReason::Stop),
+                        );
+                    }
+
+                    // Bot spawning background workers (no SendUser in the spawning turn).
+                    if user_text.contains("spawn worker alpha")
+                        || user_text.contains("spawn worker beta")
+                    {
+                        if request
+                            .tools
+                            .iter()
+                            .any(|tool| tool.name == "SessionCreate")
+                        {
+                            let title = if user_text.contains("spawn worker alpha") {
+                                "worker-alpha"
+                            } else {
+                                "worker-beta"
+                            };
+                            return Some(
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("screate-{n}"),
+                                        "SessionCreate",
+                                        json!({ "title": title }),
+                                    )
+                                    .with_usage(Usage::new(40, 16))
+                                    .finish(FinishReason::ToolCalls),
+                            );
+                        }
+                        return Some(
+                            TurnPlan::new()
+                                .push_tool_call(
+                                    format!("tsearch-{n}"),
+                                    "tool_search",
+                                    json!({ "query": "SessionCreate SessionSend", "limit": 2 }),
+                                )
+                                .with_usage(Usage::new(40, 16))
+                                .finish(FinishReason::ToolCalls),
+                        );
+                    }
+
+                    // P0-1 barrier: pause in-flight inbound turns until test denies/removes them.
+                    if user_text.contains("inbound denied-inflight")
+                        || user_text.contains("inbound removed-inflight")
+                    {
+                        count_for_mock.fetch_add(1, Ordering::SeqCst);
+                        started_for_mock.notify_waiters();
+                        release_for_mock.notified().await;
+                        let tag = if user_text.contains("denied-inflight") {
+                            "denied-inflight"
+                        } else {
+                            "removed-inflight"
+                        };
+                        return Some(
+                            TurnPlan::new()
+                                .push_tool_call(
+                                    format!("send-{n}"),
+                                    "SendUser",
+                                    json!({
+                                        "messageId": format!("{tag}-{n}"),
+                                        "messages": [{ "text": format!("private reply for {tag}") }]
+                                    }),
+                                )
+                                .with_usage(Usage::new(64, 24))
+                                .finish(FinishReason::ToolCalls),
+                        );
+                    }
+
+                    let (msg_id, reply) = if user_text.contains("\"kind\":\"bot_worker\"") {
+                        ("wake-alpha", "proactive worker alpha done")
+                    } else if user_text.contains("\"kind\":\"session_completion\"") {
+                        ("wake-beta", "proactive worker beta after restart")
+                    } else if user_text.contains("historical desktop") {
+                        ("hist-1", "old desktop history before pairing")
+                    } else if user_text.contains("desktop private")
+                        || user_text.contains("desktop after restart")
+                    {
+                        ("desk-priv", "desktop private reply must stay off im")
+                    } else if user_text.contains("inbound approved") {
+                        ("in-approved", "inbound reply once")
+                    } else if user_text.contains("inbound disabled-soon") {
+                        ("in-disabled", "reply on disabled account")
+                    } else {
+                        ("fallback", "unexpected prompt")
+                    };
+                    Some(
+                        TurnPlan::new()
+                            .push_tool_call(
+                                format!("send-{n}"),
+                                "SendUser",
+                                json!({
+                                    "messageId": format!("{msg_id}-{n}"),
+                                    "messages": [{ "text": reply }]
+                                }),
+                            )
+                            .with_usage(Usage::new(64, 24))
+                            .finish(FinishReason::ToolCalls),
                     )
-                    .with_usage(Usage::new(64, 24))
-                    .finish(FinishReason::ToolCalls)
+                }
             })
             .start()
             .await
@@ -2103,7 +2293,26 @@ mod tests {
                                         "access": "read_only",
                                         "requestPermissions": false
                                     },
-                                    "tools": []
+                                    "tools": [
+                                        {
+                                            "target": { "kind": "export", "name": crate::EXPORT },
+                                            "method": "sessionCreate",
+                                            "name": "SessionCreate",
+                                            "description": "Create worker session",
+                                            "result": "json",
+                                            "confirmation": "preapproved",
+                                            "nestable": true
+                                        },
+                                        {
+                                            "target": { "kind": "export", "name": crate::EXPORT },
+                                            "method": "sessionSend",
+                                            "name": "SessionSend",
+                                            "description": "Send message to worker session",
+                                            "result": "json",
+                                            "confirmation": "preapproved",
+                                            "nestable": true
+                                        }
+                                    ]
                                 }
                             }
                         },
@@ -2161,6 +2370,7 @@ mod tests {
             None,
         ))
         .expect("serialize backend preference");
+        let _ = worker_backend.set(default_backend.clone());
         let hist_msg = parse_send_result(
             gateway_mutate(
                 &services1,
@@ -2184,7 +2394,7 @@ mod tests {
         .await;
         assert_eq!(pre_outbox["through"].as_u64(), Some(1));
 
-        // Phase 2: Configure two channel accounts on this Bot installation.
+        // Phase 2: Configure three channel accounts bound to the same Bot installation.
         let ch_enabled = Uuid::new_v4();
         let Updated::Applied {
             revision: mut ch1_rev,
@@ -2234,7 +2444,6 @@ mod tests {
             };
             ch1_rev = revision;
         }
-        // Unpaired sender attempts inbound -> PairingRequired.
         assert_eq!(
             config
                 .channel_admit(
@@ -2300,8 +2509,53 @@ mod tests {
             panic!("expected approved user-disabled");
         };
 
-        // Phase 3: Inbound turns on both accounts (also tests cross-account inbound turn isolation
-        // and proves historical desktop msg 1 is NOT flooded).
+        let ch_removed = Uuid::new_v4();
+        let Updated::Applied {
+            revision: ch3_rev1,
+            generation: ch3_gen,
+        } = config
+            .save_channel(
+                deployment,
+                Save {
+                    id: ch_removed,
+                    expected_revision: 0,
+                    installation_id: InstanceId(vec![agent_key]),
+                    provider_package: TEST_PROVIDER.into(),
+                    channel_kind: "boundary.test".into(),
+                    enabled: true,
+                    config: json!({}),
+                    credential: CredentialAction::Keep,
+                    reset_generation: false,
+                    reset_pairings: false,
+                },
+                None,
+            )
+            .await
+            .expect("save ch_removed")
+        else {
+            panic!("expected applied save ch_removed");
+        };
+        let Updated::Applied {
+            revision: ch3_rev2, ..
+        } = config
+            .pair_channel(
+                deployment,
+                Pair {
+                    id: ch_removed,
+                    expected_revision: ch3_rev1,
+                    conversation_id: "conv-removed".into(),
+                    sender_id: "user-removed".into(),
+                    decision: PairingDecision::Approved,
+                },
+            )
+            .await
+            .expect("approve user-removed")
+        else {
+            panic!("expected approved user-removed");
+        };
+
+        // Phase 3: Inbound turns on ch_enabled & ch_disabled (verifies no history flood,
+        // single delivery, cross-account isolation, and next_reply_target rotation).
         let Admission::Accepted {
             sequence: seq_approved,
             ..
@@ -2325,28 +2579,6 @@ mod tests {
             panic!("expected accepted approved");
         };
         let Admission::Accepted {
-            sequence: seq_denied,
-            ..
-        } = config
-            .channel_admit(
-                deployment,
-                TEST_PROVIDER.into(),
-                ch_enabled,
-                ch1_gen,
-                Incoming {
-                    conversation_id: "conv-denied".into(),
-                    sender_id: "user-denied".into(),
-                    external_message_id: "in-2".into(),
-                    text: "inbound denied-soon".into(),
-                    reply_target: json!({ "chat": "conv-denied", "token": "tok-denied" }),
-                },
-            )
-            .await
-            .expect("admit denied-soon")
-        else {
-            panic!("expected accepted denied-soon");
-        };
-        let Admission::Accepted {
             sequence: seq_disabled,
             ..
         } = config
@@ -2358,7 +2590,7 @@ mod tests {
                 Incoming {
                     conversation_id: "conv-disabled".into(),
                     sender_id: "user-disabled".into(),
-                    external_message_id: "in-3".into(),
+                    external_message_id: "in-2".into(),
                     text: "inbound disabled-soon".into(),
                     reply_target: json!({ "chat": "conv-disabled", "token": "tok-disabled" }),
                 },
@@ -2380,13 +2612,10 @@ mod tests {
                 else {
                     panic!("expected ready ch_enabled");
                 };
-                if items.len() >= 2
+                if !items.is_empty()
                     && feedback
                         .iter()
                         .any(|f| f.sequence == seq_approved && f.stage == FeedbackStage::Completed)
-                    && feedback
-                        .iter()
-                        .any(|f| f.sequence == seq_denied && f.stage == FeedbackStage::Completed)
                 {
                     break items;
                 }
@@ -2397,7 +2626,7 @@ mod tests {
             }
         })
         .await
-        .expect("timed out waiting for ch_enabled inbound turns");
+        .expect("timed out waiting for ch_enabled inbound turn");
 
         let ch2_inbound_items = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -2425,9 +2654,7 @@ mod tests {
         .await
         .expect("timed out waiting for ch_disabled inbound turn");
 
-        // Each inbound reply was delivered exactly once to its own originator, with zero history
-        // flood and zero cross-account or proactive duplication.
-        assert_eq!(ch1_inbound_items.len(), 2);
+        assert_eq!(ch1_inbound_items.len(), 1);
         assert_eq!(ch1_inbound_items[0].inbox_sequence, seq_approved);
         assert_eq!(ch1_inbound_items[0].sender_id, "user-approved");
         assert_eq!(ch1_inbound_items[0].text, "inbound reply once");
@@ -2435,15 +2662,10 @@ mod tests {
             ch1_inbound_items[0].reply_target,
             json!({ "chat": "conv-approved", "token": "tok-1" })
         );
-        assert_eq!(ch1_inbound_items[1].inbox_sequence, seq_denied);
-        assert_eq!(ch1_inbound_items[1].sender_id, "user-denied");
-        assert_eq!(ch1_inbound_items[1].text, "reply before deny");
         assert_eq!(ch2_inbound_items.len(), 1);
         assert_eq!(ch2_inbound_items[0].inbox_sequence, seq_disabled);
-        assert_eq!(ch2_inbound_items[0].text, "reply on second account");
 
-        // Ack user-approved with rotated next_reply_target, then ack feedback (which wipes
-        // channel_inbox.reply_target to '{}').
+        // Ack user-approved with rotated next_reply_target and ack feedback (wiping channel_inbox.reply_target).
         assert!(matches!(
             config
                 .channel_outbox_ack(
@@ -2460,22 +2682,6 @@ mod tests {
                 .expect("ack approved inbound"),
             OutboxAckResult::Updated { status, .. } if status == "delivered"
         ));
-        assert!(matches!(
-            config
-                .channel_outbox_ack(
-                    deployment,
-                    TEST_PROVIDER.into(),
-                    ch_enabled,
-                    ch1_gen,
-                    ch1_inbound_items[1].id,
-                    OutboxAckOutcome::Delivered,
-                    None,
-                    None,
-                )
-                .await
-                .expect("ack denied-soon inbound"),
-            OutboxAckResult::Updated { status, .. } if status == "delivered"
-        ));
         assert_eq!(
             config
                 .channel_feedback_ack(
@@ -2483,7 +2689,7 @@ mod tests {
                     TEST_PROVIDER.into(),
                     ch_enabled,
                     ch1_gen,
-                    seq_denied
+                    seq_approved,
                 )
                 .await
                 .expect("ack ch_enabled feedback"),
@@ -2505,24 +2711,7 @@ mod tests {
                 .expect("ack ch_disabled inbound"),
             OutboxAckResult::Updated { status, .. } if status == "delivered"
         ));
-
-        // Phase 4: Deny user-denied and disable ch_disabled before proactive SendUser.
-        assert!(matches!(
-            config
-                .pair_channel(
-                    deployment,
-                    Pair {
-                        id: ch_enabled,
-                        expected_revision: ch1_rev,
-                        conversation_id: "conv-denied".into(),
-                        sender_id: "user-denied".into(),
-                        decision: PairingDecision::Denied,
-                    },
-                )
-                .await
-                .expect("deny user-denied"),
-            Updated::Applied { .. }
-        ));
+        // Disable ch_disabled before any proactive wakes occur.
         assert!(matches!(
             config
                 .save_channel(
@@ -2546,31 +2735,206 @@ mod tests {
             Updated::Applied { .. }
         ));
 
-        // Phase 5: New non-inbound turn writes proactive SendUser -> routed ONLY to user-approved
-        // using rotated tok-rot-1.
-        let pro1_msg = parse_send_result(
+        // Phase 4 (P1-1): Desktop UI interactive conversation (origin: None) MUST NOT broadcast to IM.
+        let desk_msg = parse_send_result(
             gateway_mutate(
                 &services1,
                 "send",
                 json!({
                     "sessionId": bot_session,
-                    "message": "proactive worker 1 finished",
+                    "message": "desktop private conversation",
                     "delivery": "queue",
                     "backend": default_backend,
                 }),
             )
             .await,
         )
-        .expect("send proactive 1");
-        wait_bot_run_completed(&services1, &bot_session, &pro1_msg).await;
+        .expect("send desktop private");
+        wait_bot_run_completed(&services1, &bot_session, &desk_msg).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let OutboxPullResult::Ready {
+            items: after_desktop,
+            ..
+        } = config
+            .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch_enabled, ch1_gen, 20)
+            .await
+            .expect("pull after desktop")
+        else {
+            panic!("expected ready after desktop");
+        };
+        assert!(
+            after_desktop.is_empty(),
+            "Desktop UI interactive SendUser must never broadcast to paired IM channels: {after_desktop:?}"
+        );
 
-        let pro1_items = tokio::time::timeout(Duration::from_secs(20), async {
+        // Phase 5 (P0-1): Deny user-denied AND remove sibling account ch_removed while their
+        // inbound Bot turns are in-flight; their private SendUser replies must NEVER leak to user-approved.
+        assert!(matches!(
+            config
+                .channel_admit(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    ch_enabled,
+                    ch1_gen,
+                    Incoming {
+                        conversation_id: "conv-denied".into(),
+                        sender_id: "user-denied".into(),
+                        external_message_id: "in-deny-inflight".into(),
+                        text: "inbound denied-inflight".into(),
+                        reply_target: json!({ "chat": "conv-denied", "token": "tok-deny" }),
+                    },
+                )
+                .await
+                .expect("admit denied-inflight"),
+            Admission::Accepted { .. }
+        ));
+        // Wait for the denied-inflight turn to reach the model, then immediately Deny user-denied.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while inflight_count.load(Ordering::SeqCst) < 1 {
+                inflight_started.notified().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for denied-inflight model call");
+        assert!(matches!(
+            config
+                .pair_channel(
+                    deployment,
+                    Pair {
+                        id: ch_enabled,
+                        expected_revision: ch1_rev,
+                        conversation_id: "conv-denied".into(),
+                        sender_id: "user-denied".into(),
+                        decision: PairingDecision::Denied,
+                    },
+                )
+                .await
+                .expect("deny user-denied in-flight"),
+            Updated::Applied { .. }
+        ));
+        inflight_release.notify_waiters();
+
+        // Wait until the denied turn's SendUser is recorded in bot_outbox.
+        let through_before_removed = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let outbox = gateway_query(
+                    &services1,
+                    "botOutbox",
+                    json!({ "sessionId": bot_session, "after": 0, "limit": 0 }),
+                )
+                .await;
+                let through = outbox["through"].as_u64().unwrap_or(0);
+                if through >= 5 {
+                    break through;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for denied turn SendUser in bot_outbox");
+
+        // Now trigger inbound on sibling account ch_removed, remove ch_removed (wiping its
+        // channel_inbox rows) while its turn is in-flight, and let it write SendUser.
+        assert!(matches!(
+            config
+                .channel_admit(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    ch_removed,
+                    ch3_gen,
+                    Incoming {
+                        conversation_id: "conv-removed".into(),
+                        sender_id: "user-removed".into(),
+                        external_message_id: "in-remove-inflight".into(),
+                        text: "inbound removed-inflight".into(),
+                        reply_target: json!({ "chat": "conv-removed", "token": "tok-rem" }),
+                    },
+                )
+                .await
+                .expect("admit removed-inflight"),
+            Admission::Accepted { .. }
+        ));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while inflight_count.load(Ordering::SeqCst) < 2 {
+                inflight_started.notified().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for removed-inflight model call");
+        assert!(matches!(
+            config
+                .remove_channel(
+                    deployment,
+                    Remove {
+                        id: ch_removed,
+                        expected_revision: ch3_rev2,
+                    },
+                )
+                .await
+                .expect("remove ch_removed in-flight"),
+            Updated::Applied { .. }
+        ));
+        inflight_release.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let outbox = gateway_query(
+                    &services1,
+                    "botOutbox",
+                    json!({ "sessionId": bot_session, "after": 0, "limit": 0 }),
+                )
+                .await;
+                if outbox["through"].as_u64().unwrap_or(0) > through_before_removed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for removed account turn SendUser in bot_outbox");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let OutboxPullResult::Ready {
+            items: after_revocations,
+            ..
+        } = config
+            .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch_enabled, ch1_gen, 20)
+            .await
+            .expect("pull after deny/remove")
+        else {
+            panic!("expected ready after deny/remove");
+        };
+        assert!(
+            after_revocations.is_empty(),
+            "In-flight denied/removed inbound replies must never leak to other pairings: {after_revocations:?}"
+        );
+
+        // Phase 6: Real background worker wake (SessionCreate -> SessionSend(onComplete: none) -> sleep
+        // -> worker finishes -> bot/wake.rs MessageOrigin::BotWorker -> SendUser) MUST route ONLY to
+        // user-approved with rotated tok-rot-1.
+        let spawn_alpha = parse_send_result(
+            gateway_mutate(
+                &services1,
+                "send",
+                json!({
+                    "sessionId": bot_session,
+                    "message": "spawn worker alpha",
+                    "delivery": "queue",
+                    "backend": default_backend,
+                }),
+            )
+            .await,
+        )
+        .expect("send spawn worker alpha");
+        wait_bot_run_completed(&services1, &bot_session, &spawn_alpha).await;
+
+        let pro1_items = tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 watch.borrow_and_update();
                 let OutboxPullResult::Ready { items, .. } = config
                     .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch_enabled, ch1_gen, 20)
                     .await
-                    .expect("pull proactive 1")
+                    .expect("pull proactive worker alpha")
                 else {
                     panic!("expected ready pull proactive 1");
                 };
@@ -2584,13 +2948,13 @@ mod tests {
             }
         })
         .await
-        .expect("timed out waiting for proactive 1 delivery");
+        .expect("timed out waiting for real BotWorker proactive delivery");
 
         assert_eq!(pro1_items.len(), 1);
         assert_eq!(pro1_items[0].inbox_sequence, 0);
         assert_eq!(pro1_items[0].conversation_id, "conv-approved");
         assert_eq!(pro1_items[0].sender_id, "user-approved");
-        assert_eq!(pro1_items[0].text, "proactive update alpha");
+        assert_eq!(pro1_items[0].text, "proactive worker alpha done");
         assert_eq!(
             pro1_items[0].reply_target,
             json!({ "chat": "conv-approved", "token": "tok-rot-1" })
@@ -2614,7 +2978,6 @@ mod tests {
             OutboxAckResult::Updated { status, .. } if status == "delivered"
         ));
 
-        // Verify disabled account received zero pending proactive rows in SQLite.
         {
             let conn = rusqlite::Connection::open(root_dir.join("configuration-rust.sqlite"))
                 .expect("open config sqlite");
@@ -2628,7 +2991,7 @@ mod tests {
             assert_eq!(disabled_proactive, 0);
         }
 
-        // Phase 6: Simulate Host restart — retire host1 cleanly and open host2 on the same stores.
+        // Phase 7: Simulate Host restart — retire host1 cleanly and open host2 on the same stores.
         tokio::time::timeout(Duration::from_secs(5), async {
             while !host1
                 .retire(false, true, false)
@@ -2644,7 +3007,22 @@ mod tests {
         let (host2, services2) =
             open_proactive_test_host(store.clone(), deployment, host_config).await;
 
-        // Wait briefly for host2's bridge startup pass and verify zero duplicate re-delivery.
+        // Verify zero duplicate re-delivery after restart AND Desktop interactive still stays off IM.
+        let desk_after = parse_send_result(
+            gateway_mutate(
+                &services2,
+                "send",
+                json!({
+                    "sessionId": bot_session,
+                    "message": "desktop after restart",
+                    "delivery": "queue",
+                    "backend": default_backend,
+                }),
+            )
+            .await,
+        )
+        .expect("send desktop after restart");
+        wait_bot_run_completed(&services2, &bot_session, &desk_after).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
         let OutboxPullResult::Ready {
             items: after_restart_idle,
@@ -2658,33 +3036,33 @@ mod tests {
         };
         assert!(
             after_restart_idle.is_empty(),
-            "host restart must not re-deliver already routed proactive messages: {after_restart_idle:?}"
+            "Host restart + Desktop turn must not produce IM deliveries: {after_restart_idle:?}"
         );
 
-        // New proactive SendUser after restart must route immediately with tok-rot-2.
-        let pro2_msg = parse_send_result(
+        // New real SessionCompletion wake after restart routes immediately with tok-rot-2.
+        let spawn_beta = parse_send_result(
             gateway_mutate(
                 &services2,
                 "send",
                 json!({
                     "sessionId": bot_session,
-                    "message": "proactive worker 2 finished",
+                    "message": "spawn worker beta",
                     "delivery": "queue",
                     "backend": default_backend,
                 }),
             )
             .await,
         )
-        .expect("send proactive 2");
-        wait_bot_run_completed(&services2, &bot_session, &pro2_msg).await;
+        .expect("send spawn worker beta");
+        wait_bot_run_completed(&services2, &bot_session, &spawn_beta).await;
 
-        let pro2_items = tokio::time::timeout(Duration::from_secs(20), async {
+        let pro2_items = tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 watch.borrow_and_update();
                 let OutboxPullResult::Ready { items, .. } = config
                     .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch_enabled, ch1_gen, 20)
                     .await
-                    .expect("pull proactive 2")
+                    .expect("pull proactive worker beta")
                 else {
                     panic!("expected ready pull proactive 2");
                 };
@@ -2698,12 +3076,12 @@ mod tests {
             }
         })
         .await
-        .expect("timed out waiting for proactive 2 delivery after restart");
+        .expect("timed out waiting for real SessionCompletion proactive delivery after restart");
 
         assert_eq!(pro2_items.len(), 1);
         assert_eq!(pro2_items[0].inbox_sequence, 0);
         assert_eq!(pro2_items[0].sender_id, "user-approved");
-        assert_eq!(pro2_items[0].text, "proactive after restart");
+        assert_eq!(pro2_items[0].text, "proactive worker beta after restart");
         assert_eq!(
             pro2_items[0].reply_target,
             json!({ "chat": "conv-approved", "token": "tok-rot-2" })

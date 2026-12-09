@@ -23,7 +23,6 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -286,7 +285,6 @@ pub struct PendingInbox {
     pub operation_id: Uuid,
     pub session_id: Option<String>,
     pub submitted: Option<(String, String)>,
-    pub turn_id: Option<String>,
     pub outbox_cursor: u64,
     pub feedback_stage: FeedbackStage,
 }
@@ -295,13 +293,6 @@ pub struct PendingInbox {
 pub struct ProactiveTargets {
     pub unanchored: usize,
     pub min_cursor: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InstallationInboundState {
-    pub has_unsubmitted: bool,
-    pub unresolved_dispatched: Vec<(String, String)>,
-    pub known_inbound_turns: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1402,7 +1393,7 @@ impl ConfigurationStore {
             }
             let mut stmt = tx.prepare_cached(
                 "SELECT sequence, conversation_id, sender_id, text, reply_target, operation_id,
-                        session_id, agent_message_id, turn_id, outbox_cursor, feedback_stage
+                        session_id, agent_message_id, outbox_cursor, feedback_stage
                  FROM channel_inbox WHERE account_id = ? AND status IN ('queued', 'dispatched') ORDER BY sequence ASC LIMIT 1",
             )?;
             let mut rows = stmt.query([id.to_string()])?;
@@ -1422,9 +1413,8 @@ impl ConfigurationStore {
                 operation_id: Uuid::parse_str(&r.get::<_, String>(5)?).map_err(|_| invalid())?,
                 submitted: session_id.clone().zip(agent_message_id),
                 session_id,
-                turn_id: r.get(8)?,
-                outbox_cursor: crate::database::unsigned(r.get::<_, i64>(9)?)?,
-                feedback_stage: FeedbackStage::parse(&r.get::<_, String>(10)?)?,
+                outbox_cursor: crate::database::unsigned(r.get::<_, i64>(8)?)?,
+                feedback_stage: FeedbackStage::parse(&r.get::<_, String>(9)?)?,
             }))
         })
         .await
@@ -1495,32 +1485,6 @@ impl ConfigurationStore {
                 )?;
             }
             Ok(changed == 1)
-        })
-        .await
-    }
-
-    pub async fn channel_inbox_bind_turn(
-        &self,
-        deployment: Uuid,
-        id: Uuid,
-        generation: u64,
-        sequence: i64,
-        turn_id: String,
-    ) -> Result<bool> {
-        if !identifier(&turn_id) {
-            return Err(invalid());
-        }
-        let now = now_millis();
-        self.transaction(TransactionMode::Immediate, move |tx| {
-            if !is_active(tx, deployment, id, generation)? {
-                return Ok(false);
-            }
-            Ok(tx.execute(
-                "UPDATE channel_inbox SET turn_id = ?, updated_at = ?
-                 WHERE sequence = ? AND account_id = ? AND status IN ('queued', 'dispatched')
-                   AND (turn_id IS NULL OR turn_id <> ?)",
-                params![&turn_id, now, sequence, id.to_string(), &turn_id],
-            )? == 1)
         })
         .await
     }
@@ -1987,92 +1951,6 @@ impl ConfigurationStore {
                 |r| r.get(0),
             )?;
             min_cursor.map(crate::database::unsigned).transpose()
-        })
-        .await
-    }
-
-    pub async fn channel_installation_inbound_state(
-        &self,
-        deployment: Uuid,
-        installation_id: InstanceId,
-        bot_session_id: String,
-        candidate_turn_ids: Vec<String>,
-    ) -> Result<InstallationInboundState> {
-        if !identifier(&bot_session_id) || installation_id.validate().is_err() {
-            return Err(invalid());
-        }
-        let installation = serde_json::to_string(&installation_id)?;
-        let unique_turns: BTreeSet<String> = candidate_turn_ids
-            .into_iter()
-            .filter(|turn| identifier(turn))
-            .collect();
-        self.transaction(TransactionMode::Deferred, move |tx| {
-            let dep_str = deployment.to_string();
-            // Repeating status IN ('queued', 'dispatched') preserves channel_inbox_active index eligibility.
-            let has_unsubmitted: bool = tx.query_row(
-                "SELECT EXISTS(
-                     SELECT 1
-                     FROM channel_accounts a
-                     JOIN channel_inbox i ON i.account_id = a.id
-                     WHERE a.deployment = ?
-                       AND a.installation = ?
-                       AND a.deleted = 0
-                       AND a.enabled = 1
-                       AND i.status IN ('queued', 'dispatched')
-                       AND i.status = 'queued'
-                       AND i.session_id IS NOT NULL
-                 )",
-                params![&dep_str, &installation],
-                |r| r.get(0),
-            )?;
-            let mut unresolved_stmt = tx.prepare_cached(
-                "SELECT i.session_id, i.agent_message_id
-                 FROM channel_accounts a
-                 JOIN channel_inbox i ON i.account_id = a.id
-                 WHERE a.deployment = ?
-                   AND a.installation = ?
-                   AND a.deleted = 0
-                   AND i.status IN ('queued', 'dispatched')
-                   AND i.status = 'dispatched'
-                   AND i.session_id = ?
-                   AND i.agent_message_id IS NOT NULL
-                   AND i.turn_id IS NULL",
-            )?;
-            let mut unresolved_rows =
-                unresolved_stmt.query(params![&dep_str, &installation, &bot_session_id])?;
-            let mut unresolved_dispatched = Vec::new();
-            while let Some(row) = unresolved_rows.next()? {
-                unresolved_dispatched.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
-            }
-            let mut known_inbound_turns = BTreeSet::new();
-            if !unique_turns.is_empty() {
-                let mut turn_stmt = tx.prepare_cached(
-                    "SELECT EXISTS(
-                         SELECT 1
-                         FROM channel_inbox i
-                         JOIN channel_accounts a ON a.id = i.account_id
-                         WHERE i.session_id = ?
-                           AND i.turn_id = ?
-                           AND a.deployment = ?
-                           AND a.installation = ?
-                           AND a.deleted = 0
-                     )",
-                )?;
-                for turn in unique_turns {
-                    let exists: bool = turn_stmt.query_row(
-                        params![&bot_session_id, &turn, &dep_str, &installation],
-                        |r| r.get(0),
-                    )?;
-                    if exists {
-                        known_inbound_turns.insert(turn);
-                    }
-                }
-            }
-            Ok(InstallationInboundState {
-                has_unsubmitted,
-                unresolved_dispatched,
-                known_inbound_turns,
-            })
         })
         .await
     }

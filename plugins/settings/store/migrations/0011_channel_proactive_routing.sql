@@ -27,31 +27,28 @@ ALTER TABLE channel_pairings
         CHECK(proactive_outbox_cursor IS NULL OR proactive_outbox_cursor >= 0);
 
 UPDATE channel_pairings
-SET reply_target = COALESCE(
-    (SELECT o.reply_target
-     FROM channel_outbox o
-     WHERE o.account_id = channel_pairings.account_id
-       AND o.conversation_id = channel_pairings.conversation_id
-       AND o.sender_id = channel_pairings.sender_id
-     ORDER BY o.updated_at DESC, o.id DESC
-     LIMIT 1),
-    (SELECT i.reply_target
-     FROM channel_inbox i
-     WHERE i.account_id = channel_pairings.account_id
-       AND i.conversation_id = channel_pairings.conversation_id
-       AND i.sender_id = channel_pairings.sender_id
-       AND i.status IN ('queued', 'dispatched', 'completed')
-       AND i.feedback_acked = 0
-     ORDER BY i.sequence DESC
-     LIMIT 1)
+SET reply_target = (
+    SELECT candidate.reply_target
+    FROM (
+        SELECT o.reply_target, o.updated_at, 1 AS source_rank, o.id AS tie_break
+        FROM channel_outbox o
+        WHERE o.account_id = channel_pairings.account_id
+          AND o.conversation_id = channel_pairings.conversation_id
+          AND o.sender_id = channel_pairings.sender_id
+          AND o.status IN ('pending', 'delivered')
+        UNION ALL
+        SELECT i.reply_target, i.updated_at, 0 AS source_rank, i.sequence AS tie_break
+        FROM channel_inbox i
+        WHERE i.account_id = channel_pairings.account_id
+          AND i.conversation_id = channel_pairings.conversation_id
+          AND i.sender_id = channel_pairings.sender_id
+          AND i.status IN ('queued', 'dispatched', 'completed')
+          AND i.feedback_acked = 0
+    ) AS candidate
+    ORDER BY candidate.updated_at DESC, candidate.source_rank DESC, candidate.tie_break DESC
+    LIMIT 1
 )
 WHERE decision = 'approved';
-
-ALTER TABLE channel_inbox
-    ADD COLUMN turn_id TEXT CHECK(turn_id IS NULL OR length(turn_id) > 0);
-CREATE INDEX channel_inbox_turn
-    ON channel_inbox(session_id, turn_id)
-    WHERE turn_id IS NOT NULL;
 
 ALTER TABLE channel_outbox RENAME TO channel_outbox_previous;
 
@@ -90,6 +87,20 @@ SELECT
     chunk_index, conversation_id, sender_id, reply_target, text, status,
     attempts, next_attempt_at, last_error, updated_at
 FROM channel_outbox_previous;
+
+-- Preserve AUTOINCREMENT monotonicity even when channel_outbox_previous is empty.
+UPDATE sqlite_sequence
+SET seq = MAX(
+    seq,
+    COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'channel_outbox_previous'), 0)
+)
+WHERE name = 'channel_outbox';
+
+INSERT INTO sqlite_sequence(name, seq)
+SELECT 'channel_outbox', seq
+FROM sqlite_sequence
+WHERE name = 'channel_outbox_previous'
+  AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'channel_outbox');
 
 DROP TABLE channel_outbox_previous;
 
