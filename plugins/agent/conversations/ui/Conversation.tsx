@@ -553,7 +553,7 @@ type ChatVisit =
   | { phase: 'away' }
   | { phase: 'capturing' }
   | { phase: 'settling'; raw: ChatReadPosition }
-  | { phase: 'revealing'; boundary: ChatBoundary; shown: ReadonlySet<string> }
+  | { phase: 'revealing'; boundary: ChatBoundary; anchor: string }
   | { phase: 'reading'; boundary: ChatBoundary | null };
 
 export function Conversation(props: ConversationProps) {
@@ -2152,6 +2152,11 @@ export function Conversation(props: ConversationProps) {
       (visit.phase === 'settling' && visit.raw.kind !== 'reply')
     );
   };
+  // The user scrolling takes over from the jump to the New line.
+  const stopRevealing = () => {
+    const visit = chatVisit();
+    if (visit.phase === 'revealing') chatVisit.set({ phase: 'reading', boundary: visit.boundary });
+  };
   const endReadVisit = () => {
     chatVisits++;
     chatVisit.set({ phase: 'away' });
@@ -2276,8 +2281,10 @@ export function Conversation(props: ConversationProps) {
   effect(() => {
     const visit = chatVisit();
     const shown = visibleRows();
+    // A queued report from the initial scroll to the end can arrive after showAnchor; only the
+    // anchor on screen shows the jump has landed.
     if (visit.phase === 'revealing') {
-      if (shown !== visit.shown)
+      if (shown.has(visit.anchor) || reading() !== 'chat')
         untracked(() => chatVisit.set({ phase: 'reading', boundary: visit.boundary }));
       return;
     }
@@ -2309,7 +2316,7 @@ export function Conversation(props: ConversationProps) {
         if (at >= 0 && at < first) first = at;
       }
       if (boundary && index >= 0 && index < first && showAnchor(anchor, false))
-        chatVisit.set({ phase: 'revealing', boundary, shown });
+        chatVisit.set({ phase: 'revealing', boundary, anchor });
     });
   });
   const readBoundary = (raw: ChatReadPosition): ChatBoundary | null => {
@@ -7102,6 +7109,7 @@ export function Conversation(props: ConversationProps) {
               onLoadMoreAtStart={prefetchOlder}
               onScrollDragStart={({ offset }) => {
                 cancelPendingRestore();
+                stopRevealing();
                 turnToc.cancelPendingJump();
                 cancelNavigation();
                 historyScrollInput = 'dragging';
@@ -7116,6 +7124,7 @@ export function Conversation(props: ConversationProps) {
               }}
               onScrollIntent={(event) => {
                 cancelPendingRestore();
+                stopRevealing();
                 turnToc.cancelPendingJump();
                 if (event.intent === 'start') void navigateStart().catch(report);
                 else {

@@ -1240,6 +1240,14 @@ export function RoomTimeline(props: {
   let boundaryReady: Promise<void> | null = null;
   let pendingBoundary: { ticket: number; boundary: RoomBoundary | null } | null = null;
   const holdTail = () => visit().phase === 'capturing' || visit().phase === 'placing';
+  // While the visit or a jump decides where the room opens, scroll reports describe a position
+  // nobody chose: they must not move atEnd or become a saved reading position.
+  const positionUnsettled = () => holdTail() || pendingScrollId !== null;
+  // Layout skipped the scroll to the end while the visit held it; catch up when it reads.
+  const readHere = (readSeq: number | null) => {
+    visit.set({ phase: 'reading', readSeq });
+    if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
+  };
   const firstUnreadId = () => {
     const current = visit();
     if (current.phase !== 'placing' && current.phase !== 'reading') return null;
@@ -1263,6 +1271,7 @@ export function RoomTimeline(props: {
   const persistRoomScrollPosition = () => {
     cancelRoomScrollSave();
     if (!ready() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
+    if (positionUnsettled()) return;
     if (atEnd() && after() === null) {
       clearSessionReadingPosition(props.sessionId);
       return;
@@ -1278,6 +1287,7 @@ export function RoomTimeline(props: {
   };
   const scheduleRoomScrollSave = () => {
     if (!ready() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
+    if (positionUnsettled()) return;
     if (atEnd() && after() === null) {
       cancelRoomScrollSave();
       clearSessionReadingPosition(props.sessionId);
@@ -1413,7 +1423,7 @@ export function RoomTimeline(props: {
     const current = visit();
     if (current.phase !== 'placing' || !scroll) return;
     if (!map().has(current.target)) {
-      visit.set({ phase: 'reading', readSeq: current.readSeq });
+      readHere(current.readSeq);
       return;
     }
     const rowY = rowOffsets.get(current.target);
@@ -1454,8 +1464,8 @@ export function RoomTimeline(props: {
       startLoaded: before() === null,
       mayPlace: pendingRestore === null && !degradedToTail && atEnd() && after() === null,
     });
-    if (plan.kind === 'none') visit.set({ phase: 'reading', readSeq: null });
-    else if (plan.kind === 'line') visit.set({ phase: 'reading', readSeq: plan.readSeq });
+    if (plan.kind === 'none') readHere(null);
+    else if (plan.kind === 'line') readHere(plan.readSeq);
     else if (plan.kind === 'place') {
       visit.set({ phase: 'placing', readSeq: plan.readSeq, target: plan.target });
       tryPlace();
@@ -1477,10 +1487,10 @@ export function RoomTimeline(props: {
           publish(page, 'replace');
           visit.set({ phase: 'reading', readSeq: found.readSeq });
         } else {
-          visit.set({ phase: 'reading', readSeq: null });
+          readHere(null);
         }
       } catch {
-        if (alive && pending.ticket === tickets) visit.set({ phase: 'reading', readSeq: null });
+        if (alive && pending.ticket === tickets) readHere(null);
       }
     }
   };
@@ -1509,8 +1519,7 @@ export function RoomTimeline(props: {
     void captured
       .then(() => runTimeline(settleVisitLocked))
       .catch(() => {
-        if (alive && ticket === tickets && visit().phase === 'capturing')
-          visit.set({ phase: 'reading', readSeq: null });
+        if (alive && ticket === tickets && visit().phase === 'capturing') readHere(null);
       });
   };
 
@@ -2053,7 +2062,7 @@ export function RoomTimeline(props: {
           onScroll={(event) => {
             scrollY = event.offset.y;
             viewportHeight = event.size.height;
-            if (pendingRestore === null) {
+            if (pendingRestore === null && !positionUnsettled()) {
               atEnd.set(
                 event.offset.y >=
                   event.contentSize.height - event.size.height - ROOM_AT_END_THRESHOLD,
