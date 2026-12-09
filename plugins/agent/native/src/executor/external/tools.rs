@@ -477,4 +477,29 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn discovery_catalog_with_read_still_selects_file_delivery() {
+        let deferred_read_catalog = catalog(&["Read", "Edit", "Shell"]).with_discovery();
+        let mut deferred_read_tools = tools_with(Some(deferred_read_catalog));
+        if let Some(bound) = deferred_read_tools.tools.as_mut() {
+            bound.definitions.clear();
+        }
+        assert!(deferred_read_tools.definitions().is_empty());
+        assert!(deferred_read_tools.has_tool("Read"));
+        assert_eq!(
+            history::HistoryDelivery::for_tools(&deferred_read_tools),
+            history::HistoryDelivery::File
+        );
+
+        let deferred_bot_catalog = catalog(&["SessionRead", "Recall"]).with_discovery();
+        let deferred_bot_tools = tools_with(Some(deferred_bot_catalog));
+        assert!(!deferred_bot_tools.has_tool("Read"));
+        assert_eq!(
+            history::HistoryDelivery::for_tools(&deferred_bot_tools),
+            history::HistoryDelivery::Inline {
+                max_bytes: history::DEFAULT_INLINE_HISTORY_MAX_BYTES,
+            }
+        );
+    }
 }

@@ -31,7 +31,7 @@ use tokio::io::AsyncWrite;
 
 pub(super) const DEFAULT_INLINE_HISTORY_MAX_BYTES: usize = 64 * 1024;
 const READ_TOOL_NAME: &str = "Read";
-const INLINE_TRUNCATION_NOTICE: &str = "[Earlier conversation context was truncated to fit the inline budget; use SessionRead or Recall if you need older messages.]";
+const INLINE_TRUNCATION_NOTICE: &str = "[Earlier conversation context was truncated to fit the inline budget; use SessionRead or Recall when available if you need older messages.]";
 
 /// The Agent owner supplies canonical history and the actual queue consumer.
 /// A runtime ID, transcript or restored Request cannot recreate this capability.
@@ -180,7 +180,7 @@ impl TailBuffer {
             return;
         }
         self.total_written = self.total_written.saturating_add(chunk.len() as u64);
-        if self.keep_bytes == 0 {
+        if self.max_bytes == 0 {
             return;
         }
         if chunk.len() >= self.keep_bytes {
@@ -617,6 +617,55 @@ mod tests {
         );
         assert!(retained.len() <= max_bytes);
         assert!(retained.ends_with(sentinel));
+    }
+
+    #[test]
+    fn tail_buffer_bounds_peak_memory_for_single_oversized_chunk() {
+        let max_bytes = 4 * 1024;
+        let sentinel = b"\nFINAL_LARGE_CHUNK_SENTINEL\n";
+        let mut chunk = vec![b'x'; 1024 * 1024];
+        chunk.extend_from_slice(sentinel);
+
+        let mut buf = TailBuffer::new(max_bytes);
+        buf.push(&chunk);
+        let peak = buf.peak_len;
+        let (retained, truncated) = buf.finish().expect("non-empty");
+        assert!(truncated);
+        assert!(
+            peak <= (max_bytes + 1) * 2,
+            "peak buffer {peak} exceeded 2 * (max_bytes + 1)"
+        );
+        assert!(retained.len() <= max_bytes);
+        assert!(retained.ends_with("FINAL_LARGE_CHUNK_SENTINEL\n"));
+    }
+
+    #[test]
+    fn tail_buffer_splits_between_crlf_bytes_cleanly() {
+        let input = "older line\r\nkept line\r\n";
+        let max_bytes = "\nkept line\r\n".len();
+        let mut buf = TailBuffer::new(max_bytes);
+        buf.push(input.as_bytes());
+        let (retained, truncated) = buf.finish().expect("non-empty");
+        assert!(truncated);
+        assert_eq!(retained, "kept line\r\n");
+    }
+
+    #[test]
+    fn tail_buffer_handles_invalid_utf8_without_panicking() {
+        let mut untruncated = TailBuffer::new(64);
+        untruncated.push(b"prefix \xff\xfe suffix\n");
+        let (retained, truncated) = untruncated.finish().expect("non-empty");
+        assert!(!truncated);
+        assert!(retained.starts_with("prefix "));
+        assert!(retained.contains('\u{FFFD}'));
+        assert!(retained.ends_with(" suffix\n"));
+
+        let mut truncated_buf = TailBuffer::new(20);
+        truncated_buf.push(b"older \xff\xfe line\n\x80\x81bad \xff\nlatest \xc3\x28 ok\n");
+        let (retained, truncated) = truncated_buf.finish().expect("non-empty");
+        assert!(truncated);
+        assert!(retained.contains('\u{FFFD}'));
+        assert!(retained.ends_with("latest \u{FFFD}( ok\n"));
     }
 
     #[test]
