@@ -19,6 +19,7 @@
 
 import {
   activityMessage,
+  historyRowKey,
   historyTurnKey,
   compareHistoryOrder,
   stableRowId,
@@ -101,6 +102,16 @@ export type TurnPresentation = {
   worked: boolean;
 };
 export type ToolRowTiming = { startedAt?: number; finishedAt?: number };
+
+export function isSettledToolResultRow(
+  row: Pick<ProcessRow, 'role' | 'tool' | 'position'>,
+): boolean {
+  if (row.role !== 'tool_result' || !row.tool?.result) return false;
+  if (row.position && row.tool.result.position) {
+    return historyRowKey(row.position) === historyRowKey(row.tool.result.position);
+  }
+  return true;
+}
 
 export type ProcessProjection = {
   entries: ProcessEntry[];
@@ -417,14 +428,17 @@ export function projectProcessGroups(input: {
     // A paired result refreshes the original call's seat, not a second row.
     if (!rowsById.has(rowId) || !row.tool?.call || row.tool.result) rowsById.set(rowId, row);
     if (row.tool && row.timestamp != null) {
-      const existing = toolTiming.get(rowId) ?? {};
-      if (row.role === 'tool_result') {
+      if (isSettledToolResultRow(row)) {
+        const existing = toolTiming.get(rowId) ?? {};
         if (existing.finishedAt == null || row.timestamp > existing.finishedAt)
           existing.finishedAt = row.timestamp;
-      } else if (existing.startedAt == null || row.timestamp < existing.startedAt) {
-        existing.startedAt = row.timestamp;
+        toolTiming.set(rowId, existing);
+      } else if (row.role !== 'tool_result') {
+        const existing = toolTiming.get(rowId) ?? {};
+        if (existing.startedAt == null || row.timestamp < existing.startedAt)
+          existing.startedAt = row.timestamp;
+        toolTiming.set(rowId, existing);
       }
-      toolTiming.set(rowId, existing);
     }
     if (row.tool && (row.position === undefined || row.position.kind === 'live'))
       canonicalTools.add(row.tool.toolUseId);

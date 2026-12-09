@@ -626,8 +626,7 @@ export function TrajectoryOverview(props: {
         const range = drag();
         drag.set(null);
         if (range && range.end > range.start) {
-          const anchored = trajectorySelectionFromRange(props.timeline(), range);
-          if (anchored) props.select(anchored);
+          props.select(trajectorySelectionFromRange(props.timeline(), range));
         }
       } else {
         drag.set(null);

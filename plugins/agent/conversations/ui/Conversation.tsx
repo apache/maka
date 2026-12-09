@@ -1581,25 +1581,34 @@ export function Conversation(props: ConversationProps) {
     }
     return { query, keys };
   });
-  const trajectorySearchKeys = computed<ReadonlySet<string> | null>(
+  const trajectoryLiveSearchKeys = computed<ReadonlySet<string>>(
     () => {
       const base = trajectoryDurableSearch();
-      if (!base) return null;
+      if (!base) return new Set();
       const durable = historyRows().byId;
       const liveById = liveRows().byId;
-      if (liveById.size === 0) return base.keys;
+      if (liveById.size === 0) return new Set();
       const byKey = trajectoryByKey();
-      let merged: Set<string> | null = null;
+      const matched = new Set<string>();
       for (const [rowId, row] of liveById) {
         if (durable.has(rowId)) continue;
         const entryKey = trajectoryRecordKey(rowId);
         if (!byKey.has(entryKey)) continue;
         if (trajectoryRecordMatches(row, base.query, trajectoryLabel(row, plugins))) {
-          if (!merged) merged = new Set(base.keys);
-          merged.add(entryKey);
+          matched.add(entryKey);
         }
       }
-      return merged ?? base.keys;
+      return matched;
+    },
+    { equals: sameKeySet },
+  );
+  const trajectorySearchKeys = computed<ReadonlySet<string> | null>(
+    () => {
+      const base = trajectoryDurableSearch();
+      if (!base) return null;
+      const liveKeys = trajectoryLiveSearchKeys();
+      if (liveKeys.size === 0) return base.keys;
+      return new Set([...base.keys, ...liveKeys]);
     },
     { equals: sameKeySet },
   );
@@ -5611,9 +5620,22 @@ export function Conversation(props: ConversationProps) {
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
   const floatingInspector = () => inspectorOpen() && !inspectorSideBySide();
+  const trajectoryRangeEscape = () =>
+    reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
     if (focused() && props.visible() && !hasOpenModalSurface() && floatingInspector()) {
       return keymap.bind('escape', () => inspectorOpen.set(false), { when: 'always' });
+    }
+  });
+  effect(() => {
+    if (
+      focused() &&
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      !floatingInspector() &&
+      trajectoryRangeEscape()
+    ) {
+      return keymap.bind('escape', () => selectTrajectoryRange(null), { when: 'always' });
     }
   });
   effect(() => {
@@ -5623,6 +5645,7 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
+      !trajectoryRangeEscape() &&
       runId() !== null
     ) {
       return keymap.bind('escape', stop, { when: 'always' });

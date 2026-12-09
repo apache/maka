@@ -406,6 +406,81 @@ test('paired tool_call and tool_result place tool span on [start, end] rather th
     finishedAt: 10_000,
     durationMs: undefined,
   });
+
+  const progressCallPos = { kind: 'live', sequence: 20, fact: 'f3', itemIndex: 0 };
+  const progressPos = { kind: 'live', sequence: 21, fact: 'f4', itemIndex: 0 };
+  const inProgress = projectProcessGroups({
+    rows: [
+      {
+        role: 'tool_call',
+        field: 'body',
+        text: 'build',
+        turnId: 't2',
+        position: progressCallPos,
+        order: { path: [2], itemIndex: 0 },
+        timestamp: 1_000,
+        tool: {
+          toolUseId: 'tu-prog',
+          call: {
+            ancestorToolUseIds: [],
+            name: 'Shell',
+            origin: 'code_mode',
+            position: progressCallPos,
+            title: null,
+            pending: false,
+            dispatched: true,
+          },
+          result: null,
+        },
+      },
+      {
+        role: 'tool_result',
+        field: 'body',
+        text: 'compiling…',
+        turnId: 't2',
+        position: progressPos,
+        order: { path: [2], itemIndex: 1 },
+        timestamp: 6_000,
+        tool: {
+          toolUseId: 'tu-prog',
+          call: {
+            ancestorToolUseIds: [],
+            name: 'Shell',
+            origin: 'code_mode',
+            position: progressCallPos,
+            title: null,
+            pending: false,
+            dispatched: true,
+          },
+          result: null,
+        },
+      },
+    ],
+    toolActivity: [],
+    activeTurnId: 't2',
+  });
+  const progId = [...inProgress.rowsById.keys()][0];
+  const progTiming = resolveToolTiming(
+    inProgress.rowsById.get(progId),
+    inProgress.toolTiming.get(progId),
+  );
+  assert.deepEqual(progTiming, {
+    startedAt: 1_000,
+    finishedAt: undefined,
+    durationMs: undefined,
+  });
+
+  const standaloneProgress = resolveToolTiming({
+    role: 'tool_result',
+    position: progressPos,
+    timestamp: 6_000,
+    tool: { result: null },
+  });
+  assert.deepEqual(standaloneProgress, {
+    startedAt: undefined,
+    finishedAt: undefined,
+    durationMs: undefined,
+  });
 });
 
 test('duration brush keeps exact brushed bounds without expanding to enclosing request and survives history prepend', () => {
@@ -527,6 +602,16 @@ test('duration brush keeps exact brushed bounds without expanding to enclosing r
   assert.equal(keysAfter.has(trajectoryRecordKey('r-late')), true);
   assert.equal(keysAfter.has(trajectoryRecordKey('r-early')), false);
   assert.equal(keysAfter.has(trajectoryRecordKey('r-old')), false);
+
+  const emptyBand = trajectorySelectionFromRange(dur, {
+    start: 1_000_002_000,
+    end: 1_000_003_000,
+  });
+  assert.deepEqual(emptyBand, {
+    kind: 'time',
+    startMs: 1_000_002_000,
+    endMs: 1_000_003_000,
+  });
 });
 
 test('anchored selection and zoom stay locked on the same records when older history is prepended', () => {

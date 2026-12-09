@@ -25,6 +25,7 @@ export type { AgentHistoryRequest };
 import { compareHistoryOrder, historyTurnKey } from './history.ts';
 import {
   displayOrder,
+  isSettledToolResultRow,
   type ProcessProjection,
   type ProcessRow,
   type ToolRowTiming,
@@ -112,13 +113,13 @@ export function toolRecordedDurationMs(row: Pick<ProcessRow, 'tool'>): number | 
 }
 
 export function resolveToolTiming(
-  row: Pick<ProcessRow, 'role' | 'timestamp' | 'tool'>,
+  row: Pick<ProcessRow, 'role' | 'timestamp' | 'tool' | 'position'>,
   paired?: ToolRowTiming,
 ): { startedAt?: number; finishedAt?: number; durationMs?: number } {
   const recordedMs = toolRecordedDurationMs(row);
-  const isResultRow = row.role === 'tool_result';
-  const finishedAt = paired?.finishedAt ?? (isResultRow ? row.timestamp : undefined);
-  let startedAt = paired?.startedAt ?? (!isResultRow ? row.timestamp : undefined);
+  const isSettledResult = isSettledToolResultRow(row);
+  const finishedAt = paired?.finishedAt ?? (isSettledResult ? row.timestamp : undefined);
+  let startedAt = paired?.startedAt ?? (row.role !== 'tool_result' ? row.timestamp : undefined);
   if (startedAt == null && finishedAt != null && recordedMs != null) {
     startedAt = finishedAt - recordedMs;
   }
@@ -360,7 +361,7 @@ function laneForKind(kind: TrajectoryRecordKind | 'request'): TrajectoryTimeline
   return 0;
 }
 
-type TimelineRowInfo = Pick<ProcessRow, 'role' | 'field' | 'tool' | 'timestamp'>;
+type TimelineRowInfo = Pick<ProcessRow, 'role' | 'field' | 'tool' | 'timestamp' | 'position'>;
 
 export function trajectoryTimeline(
   entries: readonly TrajectoryEntry[],
@@ -627,8 +628,7 @@ export function trajectorySelectionFromRange(
   range: TrajectoryRange,
 ): TrajectorySelection | null {
   if (timeline.mode === 'duration') {
-    const hasMatch = timeline.spans.some((span) => trajectoryOverlaps(range, span.start, span.end));
-    if (!hasMatch) return null;
+    if (timeline.domain === null || range.end <= range.start) return null;
     const startMs = compressedToRaw(Math.min(range.start, range.end), timeline.timeGaps);
     const endMs = compressedToRaw(Math.max(range.start, range.end), timeline.timeGaps);
     return { kind: 'time', startMs, endMs };
