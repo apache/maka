@@ -69,7 +69,6 @@ import {
   type QuickOpenSessionOptions,
   type QuickPanelOptions,
   type QuickPreview,
-  type QuickTextEditor,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { matchOf } from '../../../../plugins/shared/quick-search';
 import { Icon } from './Icon';
@@ -88,7 +87,6 @@ import {
   quickInputStyle,
 } from './QuickBar';
 import { tr } from './locale';
-import { SettingsEditor } from './SettingsField';
 import { SettingsButton } from './SettingsPage';
 import { toolStoragePath, type ToolEntry } from './QuickCommands';
 import { entryMatch } from './quick-commands';
@@ -176,15 +174,18 @@ type UsageStore = {
   failure(): ReturnType<typeof errorText> | null;
 };
 
-function createUsageStore(): UsageStore {
+function createUsageStore(prepare?: () => Promise<void>): UsageStore {
   const usage = signal<Usage>({});
   const loaded = signal(false);
   const failure = signal<ReturnType<typeof errorText> | null>(null);
   const report = (reason: unknown) =>
     failure.set(errorText(reason, 'Could not load or save launcher history.'));
   let saving: Promise<void> = Promise.resolve();
-  let recorded = false;
-  Storage.getItem(USAGE_KEY)
+  let initialized = false;
+  const pendingRecords: Array<{ key: string; at: number; context?: UsageContext }> = [];
+  const initPromise = Promise.resolve(prepare ? prepare() : undefined)
+    .catch(() => undefined)
+    .then(() => Storage.getItem(USAGE_KEY))
     .then(async (stored) => {
       const parsed = parseUsage(stored);
       let libraryKinds: ReturnType<typeof parseLibraryToolKinds> | null = null;
@@ -196,26 +197,42 @@ function createUsageStore(): UsageStore {
         }
       }
       const { value, migrated } = migrateUsage(parsed, libraryKinds);
+      let merged = value;
+      for (const entry of pendingRecords) {
+        merged = recordUse(merged, entry.key, entry.at, entry.context);
+      }
+      const hadPending = pendingRecords.length > 0;
+      pendingRecords.length = 0;
+      initialized = true;
       batch(() => {
-        if (!recorded) usage.set(value);
+        usage.set(merged);
         loaded.set(true);
       });
-      if (migrated && !recorded) {
-        const serialized = JSON.stringify(value);
+      if (migrated || hadPending) {
+        const serialized = JSON.stringify(merged);
         saving = saving
           .then(() => Storage.setItem(USAGE_KEY, serialized))
           .then(() => failure.set(null), report);
       }
     })
-    .catch(report);
+    .catch((reason) => {
+      initialized = true;
+      pendingRecords.length = 0;
+      report(reason);
+    });
+  saving = initPromise;
   return {
     current: usage,
     loaded,
     failure,
     record(key, context) {
-      recorded = true;
-      const next = recordUse(usage(), key, Date.now(), context);
+      const at = Date.now();
+      const next = recordUse(usage(), key, at, context);
       usage.set(next);
+      if (!initialized) {
+        pendingRecords.push({ key, at, context });
+        return;
+      }
       const value = JSON.stringify(next);
       saving = saving
         .then(() => Storage.setItem(USAGE_KEY, value))
@@ -1534,66 +1551,6 @@ export function Launcher(props: {
   );
 }
 
-/** A popup from the app's one engine; it never activates Maka over the app in use. */
-function QuickEditor(props: { editor: QuickTextEditor; back(): void }) {
-  cleanup(keymap.bind('escape', props.back, { when: 'always' }));
-  return (
-    <View style={[frameStyle(), { height: 380 }]}>
-      <View
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 8,
-          height: 52,
-          paddingLeft: 12,
-          paddingRight: 16,
-          borderBottomWidth: lineWidth(),
-          borderBottomColor: C.lineSoft,
-        }}
-      >
-        <Button
-          accessibilityLabel={tr('Back')}
-          tooltip={textTooltip(() => tr('Back'))}
-          onPress={props.back}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: radius(PILL),
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <Icon name="back" color={C.muted} size={16} />
-        </Button>
-        <Text
-          style={[
-            {
-              ...titleTextStyle,
-              flex: 1,
-              minWidth: 0,
-              color: C.text,
-            },
-            { numberOfLines: 1, textOverflow: 'ellipsis' },
-          ]}
-        >
-          {props.editor.title}
-        </Text>
-      </View>
-      <View style={{ flex: 1, minHeight: 0, padding: 16, gap: 12 }}>
-        <SettingsEditor
-          autoFocus
-          label={tr('Content')}
-          value={props.editor.value()}
-          change={(value) => props.editor.change(value)}
-        />
-        <If when={Boolean(props.editor.error())}>
-          <InlineCallout tone="danger" message={props.editor.error() ?? ''} />
-        </If>
-      </View>
-    </View>
-  );
-}
-
 function QuickToolPanel(props: {
   runtime: QuickTools['runtime'];
   tool: UiContributionRef;
@@ -1636,6 +1593,8 @@ export function QuickLauncher(
   props: Navigation & {
     openSystemPermissions(): void;
     openMainSession(id: string): Promise<boolean>;
+    openMainStageUri(uri: string): Promise<boolean>;
+    prepareUsage?: () => Promise<void>;
     currentSession(): string | null;
     opened: Signal<boolean>;
     conversing(): boolean;
@@ -1649,7 +1608,7 @@ export function QuickLauncher(
   const { quick } = props;
   const { commands, handles } = quick;
   const failure = signal<ReturnType<typeof errorText> | null>(null);
-  const usage = createUsageStore();
+  const usage = createUsageStore(props.prepareUsage);
   const launcherOverlay = signal(false);
   const frontmostApp = signal<string | null>(null);
   const openAt = signal(Date.now());
@@ -1734,9 +1693,7 @@ export function QuickLauncher(
       untracked(() => leave());
     }
   });
-  type Panel =
-    | { editor: QuickTextEditor }
-    | { tool: UiContributionRef; viewId: string; params?: unknown };
+  type Panel = { tool: UiContributionRef; viewId: string; params?: unknown };
   const panel = signal<Panel | null>(null);
   const back = () => panel.set(null);
   // Drop open tool panels or settings pages if their tool is disabled or reloaded away.
@@ -1746,10 +1703,7 @@ export function QuickLauncher(
       hasActiveTool,
       hasPanel: hasPanelContribution,
       hasSettings: (target) => quick.configurable(target),
-      panel: () => {
-        const current = panel();
-        return current !== null && 'tool' in current ? current : null;
-      },
+      panel,
       clearPanel: back,
       page,
       clearPage: () => page.set(null),
@@ -1888,8 +1842,17 @@ export function QuickLauncher(
       creating = false;
     }
   };
+  const openToolStageUri = async (target: UiContributionRef, uri: string): Promise<boolean> => {
+    const trimmed = uri.trim();
+    if (creating || !trimmed || !quick.enabled() || !hasActiveTool(target)) return false;
+    creating = true;
+    try {
+      return await props.openMainStageUri(trimmed);
+    } finally {
+      creating = false;
+    }
+  };
   function renderPanel(current: Panel) {
-    if ('editor' in current) return <QuickEditor editor={current.editor} back={back} />;
     return (
       <QuickToolPanel
         runtime={quick.runtime}
@@ -1937,6 +1900,7 @@ export function QuickLauncher(
       openSettings: () => openToolSettings(tool),
       openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
       openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
+      openStageUri: (uri) => openToolStageUri(tool, uri),
       currentSession: props.currentSession,
       visible: props.opened,
       activeEntry: () => {
@@ -1946,7 +1910,6 @@ export function QuickLauncher(
           : null;
       },
       openSystemPermissions: props.openSystemPermissions,
-      editText: (editor) => panel.set({ editor }),
       enter: (id, text) => enterToolEntry(tool, id, text),
       close: () => {
         void props.close();
@@ -2058,7 +2021,7 @@ export function QuickLauncher(
           scope() === null &&
           panel() === null
         }
-        // Like Raycast and QuickEditor, quickPanelView dismisses on blur; QuickSettings stays open.
+        // Like Raycast, quickPanelView dismisses on blur; QuickSettings stays open.
         closeOnBlur={!props.conversing() && page() === null}
         onFocusChange={({ focused }) => {
           panelBlurred.set(!focused);

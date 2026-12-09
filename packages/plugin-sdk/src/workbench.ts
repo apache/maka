@@ -669,6 +669,10 @@ export interface UiRuntime<Element = unknown> {
   settingsSearch?(page: UiContributionRef): readonly SettingsSearchItem[];
   renderer(presentation: string | null | undefined): UiContributionRef | undefined;
   view<Input>(target: UiTarget, contract: UiViewContract<Input>): UiContributionRef;
+  viewState?<Input>(
+    target: UiTarget,
+    contract: UiViewContract<Input>,
+  ): 'loading' | 'active' | 'unavailable';
   renderView<Input>(
     target: UiTarget,
     contract: UiViewContract<Input>,
@@ -687,6 +691,7 @@ export interface UiRuntime<Element = unknown> {
   render(contribution: UiContributionRef, props: UiContributionProps<Element>): Element;
   openStage(target: UiTarget, options?: StageOpenOptions): void;
   openStageUri(uri: string, sessionId?: string | null): boolean;
+  hasStageHandler(): boolean;
   commandEnabled(contribution: UiContributionRef, context: UiCommandContext): boolean;
   invoke(
     contribution: UiContributionRef,
@@ -694,7 +699,7 @@ export interface UiRuntime<Element = unknown> {
     current?: () => boolean,
   ): Promise<boolean>;
   handleStages(
-    handler: (contribution: UiContributionRef, options?: StageOpenOptions) => void,
+    handler: (contribution: UiContributionRef, options?: StageOpenOptions) => boolean | void,
   ): () => void;
   locale(): string;
   setLocale(locale: string): void;

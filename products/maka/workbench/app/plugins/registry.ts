@@ -24,6 +24,7 @@ import {
   host as shell,
   importModule,
   signal,
+  untracked,
   type JSX,
   type Signal,
 } from 'nsh';
@@ -158,9 +159,11 @@ export function createPlugins(application = nativeHost, local = application === 
   let watchGeneration = 0;
   let subscription: UiSubscription | undefined;
   let desired: Catalog | null = null;
-  let stageHandler:
-    | ((contribution: UiContributionRef, options?: StageOpenOptions) => void)
-    | undefined;
+  type StageHandler = (
+    contribution: UiContributionRef,
+    options?: StageOpenOptions,
+  ) => boolean | void;
+  const stageHandlers = signal<readonly StageHandler[]>([]);
   const statusHandles = new Map<string, { api: UiStatusItems; dispose(): void }>();
   const leaseHandles = new Map<
     string,
@@ -706,10 +709,12 @@ export function createPlugins(application = nativeHost, local = application === 
       .catch((reason) => fail(entry, reason));
     return promise;
   };
-  const openStage = (contribution: Contribution, options?: StageOpenOptions) => {
-    if (reloading() || !current(contribution) || contribution.declaration.kind !== 'stage') return;
-    if (!stageHandler) throw new Error('The selected root UI does not handle stage tabs.');
-    stageHandler(contribution, options);
+  const openStage = (contribution: Contribution, options?: StageOpenOptions): boolean => {
+    if (reloading() || !current(contribution) || contribution.declaration.kind !== 'stage')
+      return false;
+    const activeHandler = untracked(stageHandlers).at(-1);
+    if (!activeHandler) throw new Error('The selected root UI does not handle stage tabs.');
+    return activeHandler(contribution, options) !== false;
   };
   const contextFor = (entry: PluginEntry): Context => {
     const state = entry.state();
@@ -957,6 +962,21 @@ export function createPlugins(application = nativeHost, local = application === 
     settings,
     renderer: (presentation) => (presentation == null ? undefined : renderers().get(presentation)),
     view,
+    viewState(target, contract) {
+      if (!ready() || reloading()) return 'loading';
+      const contribution = byTarget().get(targetKey(target));
+      if (
+        !contribution ||
+        contribution.declaration.kind !== 'view' ||
+        contribution.declaration.contract !== contract.id
+      ) {
+        return 'unavailable';
+      }
+      const kind = contribution.entry.state().kind;
+      if (kind === 'active') return 'active';
+      if (kind === 'failed') return 'unavailable';
+      return 'loading';
+    },
     renderView(target, contract, input, options) {
       return renderEmbeddedView(manager, target, contract.id, input, options);
     },
@@ -1008,11 +1028,12 @@ export function createPlugins(application = nativeHost, local = application === 
       openStage(contribution, options);
     },
     openStageUri(uri, sessionId) {
+      if (untracked(stageHandlers).length === 0) return false;
       const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
       if (!match) return false;
       const contribution = stageByScheme().get(match[1].toLowerCase());
       if (!contribution) return false;
-      openStage(contribution, {
+      return openStage(contribution, {
         tabKey:
           contribution.declaration.kind === 'stage' && contribution.declaration.singleton
             ? contribution.id
@@ -1020,12 +1041,14 @@ export function createPlugins(application = nativeHost, local = application === 
         params: { uri },
         sessionId,
       });
-      return true;
+    },
+    hasStageHandler() {
+      return stageHandlers().length > 0;
     },
     handleStages(handler) {
-      stageHandler = handler;
+      stageHandlers.set([...untracked(stageHandlers).filter((h) => h !== handler), handler]);
       return () => {
-        if (stageHandler === handler) stageHandler = undefined;
+        stageHandlers.set(untracked(stageHandlers).filter((h) => h !== handler));
       };
     },
     locale: currentLocale,

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-export type LibraryKind = 'snippet' | 'note' | 'link';
+export type LibraryKind = 'snippet' | 'link';
 export type LibraryItem = { id: string; kind: LibraryKind; name: string; value: string };
 export type LibraryDraft = {
   searchEngine?: boolean;
@@ -37,7 +37,9 @@ export function parseLibrary(stored: string | null): LibraryItem[] {
   if (stored === null) return [];
   const value: unknown = JSON.parse(stored);
   if (!Array.isArray(value)) throw new Error('The saved quick library is damaged.');
-  return value as LibraryItem[];
+  return (value as Array<{ kind?: unknown }>).filter(
+    (entry): entry is LibraryItem => entry?.kind === 'link' || entry?.kind === 'snippet',
+  );
 }
 
 export type DraftProblem =
@@ -77,12 +79,12 @@ export function draftProblem(draft: LibraryDraft): DraftProblem | null {
   return draft.value.length > MAX_CONTENT ? 'The content is too long' : null;
 }
 
-export function librarySearchTerms(item: LibraryItem, scoped: boolean): string[] {
+export function librarySearchTerms(item: LibraryItem): string[] {
   if (item.kind === 'link') {
     const address = item.value.replace(/^https?:\/\/(?:www\.)?/i, '');
     return [item.name, address, item.value];
   }
-  return item.kind === 'note' && scoped ? [item.name, item.value] : [item.name];
+  return [item.name];
 }
 
 export const isTemplate = (item: LibraryItem) => item.value.includes(PLACEHOLDER);

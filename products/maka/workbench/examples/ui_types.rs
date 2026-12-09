@@ -81,6 +81,7 @@ const SOURCES: &[&str] = &[
     "plugins/application/file-search/ui.tsx",
     "plugins/application/quick-library/ui.tsx",
     "plugins/application/quick-chat/ui/index.tsx",
+    "plugins/application/quick-notes/ui/index.tsx",
     "plugins/application/quick-qa/ui/index.tsx",
     "plugins/application/notes/ui/index.tsx",
     "plugins/application/screenshot/ui.tsx",

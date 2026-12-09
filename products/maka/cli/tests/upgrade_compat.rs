@@ -2782,6 +2782,18 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             notes["notes"].is_array(),
             "upgraded Host must publish the built-in notes endpoint: {notes}"
         );
+        let notes_search = call(
+            &client,
+            "notes",
+            "search",
+            json!({ "query": "upgrade", "limit": 5 }),
+            Attachments::new(),
+        )
+        .await;
+        assert!(
+            notes_search["notes"].is_array(),
+            "upgraded Host must expose notes.search to UI clients: {notes_search}"
+        );
 
         verify_queued_after_upgrade(&queued_before);
         for (db, ids) in &v78_external_before {
