@@ -112,13 +112,14 @@ import {
   controlHoverStyle,
   controlStyle,
   ink,
-  PILL,
   quietActiveStyle,
   quietFocusStyle,
   radius,
   raisedControlStyle,
   SidebarToggle,
   fontSizes,
+  menuDetailTextStyle,
+  controlDisabledStyle,
   fontWeights,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
@@ -1712,6 +1713,7 @@ function App(
       settingsOpened.set(false);
       return Promise.resolve(true);
     }
+    if (!alive || blocked()) return Promise.resolve(false);
     const generation = ++navigationGeneration;
     const previous = lastAgent();
     return switchSelection(
@@ -1736,8 +1738,9 @@ function App(
       style={{
         flexDirection: 'row',
         backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
-        padding: 3,
-        borderRadius: radius(PILL),
+        padding: 2,
+        gap: 2,
+        borderRadius: radius(8),
       }}
     >
       <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
@@ -1746,23 +1749,26 @@ function App(
             role="tab"
             accessibilityLabel={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
             selected={workspaceMode() === mode()}
+            disabled={blocked()}
             onPress={() => void switchWorkspace(mode())}
             style={{
               flex: 1,
-              height: 30,
+              height: 28,
               alignItems: 'center',
               justifyContent: 'center',
               ...(workspaceMode() === mode()
                 ? raisedControlStyle()
                 : { backgroundColor: 'transparent' }),
-              borderRadius: radius(PILL),
+              borderRadius: radius(6),
             }}
             surface={workspaceMode() === mode() ? 'bare' : 'quiet'}
             focusStyle={quietFocusStyle()}
+            disabledStyle={controlDisabledStyle}
           >
             <Text
               style={{
-                fontSize: fontSizes.small,
+                ...menuDetailTextStyle,
+                fontWeight: fontWeights.medium,
                 color: workspaceMode() === mode() ? C.text : C.secondary,
               }}
             >
@@ -2145,6 +2151,7 @@ function App(
                       {
                         shell,
                         openRooms: () => void switchWorkspace('rooms'),
+                        modeSwitch,
                         openComputers,
                       },
                       { loading: () => <SidebarListSkeleton /> },
