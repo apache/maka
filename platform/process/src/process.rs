@@ -56,6 +56,7 @@ pub(crate) async fn run(
         stdout,
         stderr,
     } = crate::pipe::spawn_prepared(plan).await?;
+    let started = std::time::Instant::now();
     if let Some(observer) = &observer {
         let _ = observer.try_send(PipeEvent::Started);
     }
@@ -99,10 +100,11 @@ pub(crate) async fn run(
         ),
     );
     let outcome = outcome?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if matches!(&outcome, Outcome::Exited(status) if status.success()) {
         input.map_err(failed)?;
     }
-    Ok(Captured::new(outcome, stdout, stderr))
+    Ok(Captured::new(outcome, stdout, stderr, duration_ms))
 }
 
 async fn settle(

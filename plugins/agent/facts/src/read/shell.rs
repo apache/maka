@@ -34,6 +34,7 @@ struct Foreground {
     kind: ReadKind,
     status: ShellStatus,
     exit_code: Option<i64>,
+    duration_ms: Option<u64>,
     failure_message: Option<String>,
     output: ShellOutput,
 }
@@ -49,6 +50,8 @@ pub struct ReadMetadata {
     revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stdout_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +91,7 @@ fn read_page_with_page_budget(
         mode: Some(snapshot.mode),
         revision: Some(snapshot.revision),
         exit_code: snapshot.exit_code,
+        duration_ms: None,
         stdout_truncated: None,
         stderr_truncated: None,
         truncated: None,
@@ -129,6 +133,7 @@ pub(crate) fn read_archived_shell(
         mode: None,
         revision: None,
         exit_code: snapshot.exit_code,
+        duration_ms: snapshot.duration_ms,
         stdout_truncated: None,
         stderr_truncated: None,
         truncated: None,
