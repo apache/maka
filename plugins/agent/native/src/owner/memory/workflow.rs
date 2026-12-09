@@ -106,7 +106,16 @@ impl ExtractionAuthority {
                 automatic: self.automatic.clone(),
             })
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|error| {
+                if matches!(error.underlying(), StoreError::InvalidTransition(_)) {
+                    return error.to_string();
+                }
+                extraction::source_read_error(
+                    &self.guard.history.cut.session,
+                    self.automatic.is_some(),
+                    error,
+                )
+            })
     }
 }
 
@@ -313,7 +322,7 @@ impl Owner {
             Some(&call.cancellation),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| extraction::source_read_error(&cut.session, automatic.is_some(), error))?;
         let (route, instruction) = match command {
             Some(command) => (
                 std::sync::OnceLock::from(command.model),

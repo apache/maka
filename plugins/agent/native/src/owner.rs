@@ -574,6 +574,13 @@ impl Owner {
                     "agent_configuration_unavailable"
                 })?,
         );
+        let durable = if persistence.store().checkpoint_execution().is_none() {
+            durable.with_checkpoint_memory_policy(Arc::new(memory::CheckpointPolicy(
+                configuration.clone(),
+            )))
+        } else {
+            durable
+        };
         let recall = Arc::new(recall::Recall {
             authority: Default::default(),
             store: persistence.store().clone(),
