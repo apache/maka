@@ -20,6 +20,7 @@
 //! View-independent Maka calls. The launcher retains this scope until `close` succeeds.
 mod fleet;
 mod journal;
+mod wsl;
 pub use fleet::{
     BuiltinAttachState, FleetClient, FleetServerStatus, PendingRootMutation, RootConnectionState,
     RootInfo, RootKind, RootMutation, RootScope, RootSubscription, ScopedDirectorySnapshot,
@@ -56,6 +57,10 @@ use std::{
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+pub use wsl::{
+    BoxFuture, CloseFuture, WslConnectOptions, WslConnection, WslDistroEntry, WslEnvironment,
+    WslEnvironmentState, WslProgress, WslProvider,
+};
 
 pub type Result<T> = std::result::Result<T, String>;
 

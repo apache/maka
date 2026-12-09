@@ -4276,5 +4276,16 @@
   "Generate image": "Générer une image",
   "Aspect ratio": "Format d’image",
   "Saved to": "Enregistré dans",
-  "Revised prompt": "Prompt révisé"
+  "Revised prompt": "Prompt révisé",
+  "Message or run a task…": "Envoyer un message ou lancer une tâche…",
+  "Reason not your worker": "Permission refusée pour la session cible",
+  "Switch environment": "Changer d'environnement",
+  "WSL 1 (unsupported)": "WSL 1 (non pris en charge)",
+  "Checking WSL…": "Vérification de WSL…",
+  "Downloading Maka runtime…": "Téléchargement de l'exécutable Maka…",
+  "Installing Maka runtime…": "Installation de l'exécutable Maka…",
+  "Initializing WSL environment…": "Initialisation de l'environnement WSL…",
+  "Starting WSL Host…": "Démarrage de l'hôte WSL…",
+  "Back to Windows": "Retour à Windows",
+  "Could not connect to WSL.": "Impossible de se connecter à WSL."
 }

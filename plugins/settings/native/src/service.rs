@@ -356,6 +356,24 @@ impl Handler for Settings {
                     )
                     .await
                 }
+                "watchAssistantPreferences" => {
+                    let snapshot = public_catalog
+                        .snapshot
+                        .read()
+                        .await
+                        .as_ref()
+                        .map_err(|_| "settings_store_unavailable")?
+                        .clone();
+                    super::preferences::watch(
+                        &store,
+                        &snapshot,
+                        configured_locale,
+                        native_language,
+                        input,
+                        context,
+                    )
+                    .await
+                }
                 "updateAssistantPreferences" => {
                     context.operation().ok_or("settings_mutation_required")?;
                     super::preferences::update(&store, input).await

@@ -4276,5 +4276,16 @@
   "Generate image": "画像を生成",
   "Aspect ratio": "アスペクト比",
   "Saved to": "保存先",
-  "Revised prompt": "修正後のプロンプト"
+  "Revised prompt": "修正後のプロンプト",
+  "Message or run a task…": "メッセージを送信、またはタスクを実行…",
+  "Reason not your worker": "対象セッションへの権限が拒否されました",
+  "Switch environment": "環境を切り替え",
+  "WSL 1 (unsupported)": "WSL 1（非対応）",
+  "Checking WSL…": "WSL を確認しています…",
+  "Downloading Maka runtime…": "Maka ランタイムをダウンロードしています…",
+  "Installing Maka runtime…": "Maka ランタイムをインストールしています…",
+  "Initializing WSL environment…": "WSL 環境を初期化しています…",
+  "Starting WSL Host…": "WSL ホストを起動しています…",
+  "Back to Windows": "Windows に戻る",
+  "Could not connect to WSL.": "WSL に接続できませんでした。"
 }

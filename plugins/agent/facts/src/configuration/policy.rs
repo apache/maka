@@ -22,11 +22,13 @@ mod codec;
 pub mod network_test;
 pub mod network_update;
 mod predictions;
+mod preferences;
 mod settings;
 use crate::execution::SandboxMode;
 use crate::language::LanguagePreference;
 pub use codec::{decode_canonical_snapshot, normalize_mutation};
 pub use predictions::{MessagePredictionSettings, default_prediction_prompt};
+pub use preferences::*;
 use serde::{Deserialize, Serialize};
 pub use settings::*;
 

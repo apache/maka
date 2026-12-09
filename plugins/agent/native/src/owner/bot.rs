@@ -64,6 +64,7 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "SessionRespond",
     "SessionStop",
     "SessionManage",
+    settings_tools::GET,
 ];
 const PAGE: usize = 100;
 const RECORD_KEY: &str = "bot";

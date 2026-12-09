@@ -91748,6 +91748,334 @@ export const contracts: {
           },
           resources: {},
         },
+        watchAssistantPreferences: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsPreferencesRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsAssistantPreferences',
+            type: 'object',
+            properties: {
+              predictions: {
+                $ref: '#/$defs/MessagePredictionSettings',
+              },
+              defaultPredictionPrompt: {
+                type: 'string',
+              },
+              language: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/LanguagePreference',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              resolvedLanguage: {
+                $ref: '#/$defs/Language',
+              },
+              compactionPrompt: {
+                type: 'string',
+              },
+              defaultCompactionPrompt: {
+                type: 'string',
+              },
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              displayName: {
+                type: 'string',
+              },
+              avatar: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ProfileAvatar',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              workspaceInstructions: {
+                type: 'boolean',
+              },
+              memory: {
+                $ref: '#/$defs/MemoryPolicy',
+              },
+              defaultSandboxMode: {
+                $ref: '#/$defs/Mode',
+              },
+              shell: {
+                $ref: '#/$defs/ShellPolicy',
+              },
+              decisions: {
+                $ref: '#/$defs/DecisionPolicy',
+              },
+              promptTemplates: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/PromptTemplate',
+                },
+              },
+              imageGeneration: {
+                $ref: '#/$defs/ImageGenerationPolicy',
+              },
+              imageGenerationChoices: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsImageGenerationChoice',
+                },
+              },
+              imageGenerationResolved: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsImageGenerationChoice',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'predictions',
+              'defaultPredictionPrompt',
+              'language',
+              'resolvedLanguage',
+              'compactionPrompt',
+              'defaultCompactionPrompt',
+              'revision',
+              'displayName',
+              'avatar',
+              'workspaceInstructions',
+              'memory',
+              'defaultSandboxMode',
+              'shell',
+              'decisions',
+              'promptTemplates',
+              'imageGeneration',
+              'imageGenerationChoices',
+              'imageGenerationResolved',
+            ],
+            $defs: {
+              MessagePredictionSettings: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  ordinarySessionsOnly: {
+                    type: 'boolean',
+                  },
+                  liveSamplePercent: {
+                    type: 'number',
+                    format: 'double',
+                    minimum: 0,
+                    maximum: 100,
+                  },
+                  catchUpSamplePercent: {
+                    type: 'number',
+                    format: 'double',
+                    minimum: 0,
+                    maximum: 100,
+                  },
+                  prompt: {
+                    description: 'None or blank selects the localized built-in instructions.',
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'enabled',
+                  'ordinarySessionsOnly',
+                  'liveSamplePercent',
+                  'catchUpSamplePercent',
+                  'prompt',
+                ],
+              },
+              LanguagePreference: {
+                description: 'Language preference: "auto" or a canonical BCP 47 locale tag.',
+                type: 'string',
+                minLength: 2,
+                maxLength: 35,
+              },
+              Language: {
+                description:
+                  'Resolved canonical BCP 47 language tag (for example en, zh-CN, zh-TW, zh-HK, ja, ko, es, fr, de, pt-BR, ru, it).',
+                type: 'string',
+                minLength: 2,
+                maxLength: 35,
+              },
+              ProfileAvatar: {
+                type: 'string',
+                enum: ['blue', 'green', 'rose', 'amber'],
+              },
+              MemoryPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  agentReadEnabled: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['enabled', 'agentReadEnabled'],
+              },
+              Mode: {
+                description:
+                  'User-facing isolation preset, independent of whether approval may be requested.',
+                type: 'string',
+                enum: ['read-only', 'workspace-write', 'danger-full-access'],
+              },
+              ShellPolicy: {
+                type: 'object',
+                properties: {
+                  preference: {
+                    $ref: '#/$defs/ShellPreference',
+                  },
+                  executable: {
+                    type: 'string',
+                  },
+                  titles: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['preference', 'executable', 'titles'],
+              },
+              ShellPreference: {
+                type: 'string',
+                enum: ['auto', 'git_bash'],
+              },
+              DecisionPolicy: {
+                type: 'object',
+                properties: {
+                  recommendTools: {
+                    type: 'boolean',
+                  },
+                  recommendSkills: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['recommendTools', 'recommendSkills'],
+              },
+              PromptTemplate: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  pinAction: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/PromptTemplatePinAction',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'name', 'title', 'content', 'updatedAt'],
+              },
+              PromptTemplatePinAction: {
+                type: 'string',
+                enum: ['send', 'insert'],
+              },
+              ImageGenerationPolicy: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'auto',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'disabled',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'target',
+                      },
+                      connectionId: {
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'connectionId', 'modelId'],
+                  },
+                ],
+              },
+              SettingsImageGenerationChoice: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  connectionName: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'connectionName', 'modelId', 'label'],
+              },
+            },
+          },
+          resources: {},
+        },
       },
     },
   },

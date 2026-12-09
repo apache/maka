@@ -208,10 +208,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     #[cfg(windows)]
     wait_for_restarting_pid()?;
-    #[cfg(windows)]
-    if let Some(distro) = std::env::var_os("MAKA_DESKTOP_WSL_DISTRO") {
-        return wsl_stdio::Target::from_env(distro)?.run();
-    }
+
     if [ROOT, ENDPOINT, EPOCH, LAUNCHER]
         .iter()
         .all(|name| std::env::var_os(name).is_none())

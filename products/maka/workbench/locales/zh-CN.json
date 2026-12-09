@@ -4276,5 +4276,16 @@
   "Generate image": "生成图像",
   "Aspect ratio": "宽高比",
   "Saved to": "已保存到",
-  "Revised prompt": "修订后的提示词"
+  "Revised prompt": "修订后的提示词",
+  "Message or run a task…": "发送消息，或开始一项任务…",
+  "Reason not your worker": "无权唤醒目标会话",
+  "Switch environment": "切换环境",
+  "WSL 1 (unsupported)": "WSL 1（不支持）",
+  "Checking WSL…": "正在检查 WSL…",
+  "Downloading Maka runtime…": "正在下载 Maka 运行时…",
+  "Installing Maka runtime…": "正在安装 Maka 运行时…",
+  "Initializing WSL environment…": "正在初始化 WSL 环境…",
+  "Starting WSL Host…": "正在启动 WSL Host…",
+  "Back to Windows": "返回 Windows",
+  "Could not connect to WSL.": "无法连接到 WSL。"
 }

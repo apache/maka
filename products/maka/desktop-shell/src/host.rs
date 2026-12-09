@@ -82,25 +82,6 @@ impl Connection {
         ))
     }
 
-    #[cfg(windows)]
-    pub async fn admit_wsl(
-        host: HostClient,
-        root: &str,
-        directory: PathBuf,
-        runtime: Handle,
-    ) -> Result<Self, String> {
-        let (client, directory) =
-            maka_workbench::host::admit_in(host, root, directory, "desktop").await?;
-        let media_roots = maka_workbench::note_asset_cache_dir().into_iter().collect();
-        Ok(Self::mount(
-            client,
-            directory,
-            runtime,
-            HostFilesystem::Remote,
-            media_roots,
-        ))
-    }
-
     fn mount(
         client: maka_app_client::Client,
         directory: PathBuf,

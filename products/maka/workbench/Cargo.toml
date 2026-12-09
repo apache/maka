@@ -36,6 +36,7 @@ usvg = { version = "0.50", default-features = false, features = ["text", "system
 maka-agent-api.workspace = true
 maka-agent-facts.workspace = true
 maka-app-client.workspace = true
+maka-wsl-bridge.workspace = true
 maka-capabilities.workspace = true
 maka-event-log.workspace = true
 maka-host-runtime.workspace = true

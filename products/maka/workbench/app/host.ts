@@ -289,6 +289,9 @@ export function createHost(application: UiHost) {
     get localFolderPicker() {
       return nativeHost.localFolderPicker;
     },
+    get wslDistro() {
+      return nativeHost.wslDistro ?? null;
+    },
     desktopPermissionSettings: () =>
       nativeHost.desktopPermissionSettings() as Promise<
         import('./permissionSettingsState').DesktopStatus

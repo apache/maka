@@ -38,6 +38,7 @@ import {
   decodeQrCodeResponse,
   decodeQrStatusResponse,
   normalizeIlinkBaseUrl,
+  parseIlinkJson,
   parseReplyTarget,
   parseVaultCredential,
   randomWechatUin,
@@ -239,7 +240,7 @@ async function fetchJson(http: HttpClient, request: HttpFetchRequest): Promise<u
     });
   }
   try {
-    return JSON.parse(response.body);
+    return parseIlinkJson(response.body);
   } catch {
     throw new IlinkProtocolError('protocol', 'iLink returned invalid JSON', { retryable: true });
   }

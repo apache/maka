@@ -4276,5 +4276,16 @@
   "Generate image": "Сгенерировать изображение",
   "Aspect ratio": "Соотношение сторон",
   "Saved to": "Сохранено в",
-  "Revised prompt": "Уточнённый запрос"
+  "Revised prompt": "Уточнённый запрос",
+  "Message or run a task…": "Напишите сообщение или запустите задачу…",
+  "Reason not your worker": "Нет доступа к целевой сессии",
+  "Switch environment": "Переключить окружение",
+  "WSL 1 (unsupported)": "WSL 1 (не поддерживается)",
+  "Checking WSL…": "Проверка WSL…",
+  "Downloading Maka runtime…": "Загрузка среды выполнения Maka…",
+  "Installing Maka runtime…": "Установка среды выполнения Maka…",
+  "Initializing WSL environment…": "Инициализация окружения WSL…",
+  "Starting WSL Host…": "Запуск хоста WSL…",
+  "Back to Windows": "Вернуться в Windows",
+  "Could not connect to WSL.": "Не удалось подключиться к WSL."
 }

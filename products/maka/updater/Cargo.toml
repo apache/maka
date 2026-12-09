@@ -23,13 +23,18 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+flate2 = "1.1.11"
 futures-util.workspace = true
 maka-event-log.workspace = true
 maka-host-runtime.workspace = true
+maka-network.workspace = true
+maka-wsl-bridge.workspace = true
 nsh-updater.workspace = true
 reqwest.workspace = true
 semver.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+tar = { version = "0.4.46", default-features = false }
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
@@ -45,8 +50,5 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 windows-sys = { version = "0.61.2", features = ["Win32_Security"] }
 
 [dev-dependencies]
-flate2 = "1"
-serde_json.workspace = true
 sha2.workspace = true
-tar = "0.4"
 tempfile.workspace = true

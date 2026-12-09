@@ -17,20 +17,43 @@
  * under the License.
  */
 
-use crate::{direct2d, host::Connection};
-use maka_host_runtime::application::host::{Channel, Client, OpenChannel};
-use maka_wsl_bridge::{HELPER, Ready};
-use std::{ffi::OsString, fmt, io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+//! Windows-side `WslProvider` implementation backed by `maka-wsl-bridge`
+//! stdio yamux tunneling and `maka-updater::wsl` on-demand runtime provisioning.
+
+use maka_app_client::{
+    BoxFuture, WslConnectOptions, WslConnection, WslDistroEntry, WslProgress, WslProvider,
+};
+use maka_host_runtime::application::host::{Channel, Client as HostClient, OpenChannel};
+use maka_wsl_bridge::{
+    HELPER, Ready,
+    bootstrap::{DefaultTargetSettings, StaticBootstrapSettings, StaticConnectionSettings},
+};
+use std::{fmt, io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
-    runtime::{Handle, Runtime},
+    process::Child,
     sync::oneshot,
     task::JoinHandle,
     time::{Instant, timeout, timeout_at},
 };
+use uuid::Uuid;
 
 const STDERR_LIMIT: usize = 2048;
+
+/// Appends `entry` (e.g. `MAKA_CUA_WINDOWS_EXECUTABLE/p`) to the inherited Windows
+/// `WSLENV` list so `wsl.exe` translates and forwards the path using the distro's
+/// actual `automount.root` configuration.
+fn append_wslenv(entry: &str) -> String {
+    let var_name = entry.split('/').next().unwrap_or(entry);
+    let existing = std::env::var("WSLENV").unwrap_or_default();
+    let mut parts: Vec<&str> = existing
+        .split(':')
+        .filter(|item| !item.is_empty() && item.split('/').next() != Some(var_name))
+        .collect();
+    parts.push(entry);
+    parts.join(":")
+}
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy)]
 enum ConnectPhase {
@@ -58,7 +81,7 @@ impl ConnectPhase {
     async fn before<T, E: fmt::Display>(
         self,
         deadline: Instant,
-        step: impl Future<Output = Result<T, E>>,
+        step: impl std::future::Future<Output = Result<T, E>>,
     ) -> Result<T, String> {
         timeout_at(deadline, step)
             .await
@@ -86,203 +109,307 @@ async fn stderr_tail(mut stderr: impl AsyncRead + Unpin) -> io::Result<String> {
         .collect())
 }
 
-pub(crate) struct Target {
-    distro: OsString,
-    executable: OsString,
-    root: OsString,
-    directory: PathBuf,
+pub(crate) struct DesktopWslProvider {
+    local_root: PathBuf,
+    windows_launcher: PathBuf,
+    client_dir: PathBuf,
+    override_distro: Option<String>,
+    override_maka: Option<String>,
+    override_root: Option<String>,
 }
 
-pub(crate) struct Session {
-    pub(crate) connection: Connection,
-    pub(crate) bridge: Bridge,
-    pub(crate) disconnected: oneshot::Receiver<()>,
-    pub(crate) root: String,
-}
-
-struct Bootstrap {
-    bridge: Bridge,
-    opener: maka_wsl_bridge::Opener,
-    stream: maka_wsl_bridge::Stream,
-    ready: Ready,
-    deadline: Instant,
-}
-
-impl Target {
-    pub(crate) fn instance_namespace(&self) -> String {
-        format!("wsl:{}", self.distro.to_string_lossy().to_lowercase())
+impl DesktopWslProvider {
+    pub(crate) fn new(local_root: PathBuf, windows_launcher: PathBuf) -> Self {
+        let client_dir = local_root.join("clients").join("wsl");
+        let override_distro = std::env::var("MAKA_DESKTOP_WSL_DISTRO")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let override_maka = std::env::var("MAKA_DESKTOP_WSL_MAKA")
+            .ok()
+            .filter(|v| v.starts_with('/'));
+        let override_root = std::env::var("MAKA_DESKTOP_WSL_ROOT")
+            .ok()
+            .filter(|v| v.starts_with('/'));
+        Self {
+            local_root,
+            windows_launcher,
+            client_dir,
+            override_distro,
+            override_maka,
+            override_root,
+        }
     }
 
-    pub(crate) fn from_env(distro: OsString) -> Result<Self, String> {
-        let get = |key: &str| {
-            std::env::var_os(key)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| format!("{key} is required for WSL Desktop"))
+    async fn load_bootstrap_snapshot(
+        &self,
+    ) -> Result<(StaticBootstrapSettings, Option<maka_network::Policy>), String> {
+        let root = self.local_root.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            maka_config::bootstrap_export::read_static_bootstrap_readonly(&root)
+        })
+        .await
+        .map_err(|err| format!("read Windows Host configuration task failed: {err}"))?
+        .map_err(|err| format!("read Windows Host configuration failed: {err}"))?;
+
+        let policy = match snapshot.network {
+            Some(net) => Some(
+                maka_network::Policy::from_host_settings(&net.proxy, net.password.as_deref())
+                    .await
+                    .map_err(|err| format!("build Windows Host network proxy policy: {err}"))?,
+            ),
+            None => None,
         };
-        let directory = PathBuf::from(get("MAKA_DESKTOP_WSL_CLIENT_DIR")?);
-        if distro.is_empty() || !directory.is_absolute() {
-            return Err("WSL Desktop needs a distribution and an absolute client directory".into());
-        }
-        Ok(Self {
-            distro,
-            executable: get("MAKA_DESKTOP_WSL_MAKA")?,
-            root: get("MAKA_DESKTOP_WSL_ROOT")?,
-            directory,
+        let settings = convert_static_export(snapshot.settings);
+        Ok((settings, policy))
+    }
+}
+
+fn convert_static_export(
+    export: maka_config::bootstrap_export::StaticBootstrapExport,
+) -> StaticBootstrapSettings {
+    StaticBootstrapSettings {
+        network_proxy: export
+            .network_proxy
+            .and_then(|v| serde_json::to_value(v).ok()),
+        proxy_password: export.proxy_password,
+        connections: export.connections.map(|list| {
+            list.into_iter()
+                .map(|c| StaticConnectionSettings {
+                    slug: c.slug,
+                    name: c.name,
+                    provider: c.provider,
+                    configuration: c.configuration,
+                    api_key: c.api_key,
+                    request_headers: c.request_headers,
+                    enabled: c.enabled,
+                    enabled_model_ids: c.enabled_model_ids,
+                    model_overrides: c.model_overrides.and_then(|m| serde_json::to_value(m).ok()),
+                    request_body_overlay: c.request_body_overlay,
+                })
+                .collect()
+        }),
+        default_target: export.default_target.map(|t| DefaultTargetSettings {
+            slug: t.slug,
+            model_id: t.model_id,
+        }),
+        chat_defaults: export
+            .chat_defaults
+            .and_then(|v| serde_json::to_value(v).ok()),
+    }
+}
+
+impl WslProvider for DesktopWslProvider {
+    fn discover(&self) -> BoxFuture<'_, maka_app_client::Result<Vec<WslDistroEntry>>> {
+        Box::pin(async move {
+            let distros = maka_wsl_bridge::distro::discover_distros().await?;
+            Ok(distros
+                .into_iter()
+                .map(|d| WslDistroEntry {
+                    name: d.name,
+                    wsl_version: d.wsl_version,
+                    is_default: d.is_default,
+                })
+                .collect())
         })
     }
 
-    pub(crate) fn run(self) -> Result<(), String> {
-        let runtime = Runtime::new().map_err(|error| error.to_string())?;
-        let bootstrap = runtime.block_on(self.bootstrap(None))?;
-        let guard =
-            match direct2d::claim(&self.instance_namespace(), bootstrap.ready.root.as_bytes()) {
-                Ok(Some(guard)) => guard,
-                result => {
-                    drop(bootstrap.stream);
-                    runtime.block_on(bootstrap.bridge.close());
-                    return result.map(|_| ());
-                }
-            };
-        let first = runtime.block_on(self.admit(bootstrap))?;
-        direct2d::run_wsl(first, self, runtime, guard.property())
-    }
+    fn connect(
+        &self,
+        distro: String,
+        options: WslConnectOptions,
+        on_progress: Arc<dyn Fn(WslProgress) + Send + Sync>,
+    ) -> BoxFuture<'_, maka_app_client::Result<WslConnection>> {
+        Box::pin(async move {
+            on_progress(WslProgress::Probing);
+            let (static_settings, network_policy) = self.load_bootstrap_snapshot().await?;
 
-    pub(crate) async fn connect(&self, expected: &str) -> Result<Session, String> {
-        self.admit(self.bootstrap(Some(expected)).await?).await
-    }
-
-    async fn bootstrap(&self, expected: Option<&str>) -> Result<Bootstrap, String> {
-        let mut child = Command::new("wsl.exe")
-            .arg("--distribution")
-            .arg(&self.distro)
-            .arg("--exec")
-            .arg(&self.executable)
-            .arg(HELPER)
-            .arg(&self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| format!("start WSL stdio helper: {error}"))?;
-        let pipes = tokio::io::join(
-            child.stdout.take().expect("piped WSL stdout"),
-            child.stdin.take().expect("piped WSL stdin"),
-        );
-        let (opener, drive) = maka_wsl_bridge::client(pipes);
-        let driver = tokio::spawn(async move {
-            if let Err(error) = drive.await {
-                eprintln!("WSL stdio bridge: {error}");
-            }
-        });
-        let bridge = Bridge {
-            stderr: Some(tokio::spawn(stderr_tail(
-                child.stderr.take().expect("piped WSL stderr"),
-            ))),
-            child,
-            driver: Some(driver),
-            monitor: None,
-        };
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let result = async {
-            let (bootstrap, ready) = ConnectPhase::Bootstrap
-                .before(deadline, async {
-                    let mut bootstrap = opener.open().await?;
-                    let ready = Ready::receive(&mut bootstrap).await?;
-                    Ok::<_, io::Error>((bootstrap, ready))
-                })
-                .await?;
-            if ready.root.len() != 64
-                || !ready.root.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || ready.epoch.is_nil()
-                || expected.is_some_and(|root| root != ready.root)
-            {
-                return Err(ConnectPhase::RootIdentity.failure("changed or invalid"));
-            }
-            Ok((bootstrap, ready))
-        }
-        .await;
-        match result {
-            Ok((stream, ready)) => Ok(Bootstrap {
-                bridge,
-                opener,
-                stream,
-                ready,
-                deadline,
-            }),
-            Err(error) => Err(bridge.failure(error).await),
-        }
-    }
-
-    async fn admit(&self, bootstrap: Bootstrap) -> Result<Session, String> {
-        let Bootstrap {
-            mut bridge,
-            opener,
-            stream: mut bootstrap,
-            ready,
-            deadline,
-        } = bootstrap;
-        let admit = async {
-            let open: OpenChannel = Arc::new(move || {
-                let opener = opener.clone();
-                Box::pin(async move {
-                    opener
-                        .open()
-                        .await
-                        .map(|stream| Box::new(stream) as Channel)
-                })
+            // Scope CLI launch overrides strictly to the distro they were launched for.
+            let is_launch_target = self.override_distro.as_deref() == Some(distro.as_str());
+            let override_maka = is_launch_target
+                .then(|| self.override_maka.clone())
+                .flatten();
+            let override_root = options.override_root.or_else(|| {
+                is_launch_target
+                    .then(|| self.override_root.clone())
+                    .flatten()
             });
-            let host = ConnectPhase::Anchor
-                .before(deadline, Client::connect_on(open, Some(ready.epoch), None))
-                .await?;
-            let connection = ConnectPhase::Workbench
-                .before(
-                    deadline,
-                    Connection::admit_wsl(
-                        host,
-                        &ready.root,
-                        self.directory.join(&ready.root),
-                        Handle::current(),
-                    ),
+
+            let info = maka_updater::BuildInfo::current();
+            let cache_dir = self.client_dir.join("downloads");
+            let progress_cb = Arc::clone(&on_progress);
+            let provisioned = maka_updater::wsl::provision_wsl_runtime(
+                &distro,
+                &info,
+                network_policy.as_ref(),
+                &cache_dir,
+                override_maka.as_deref(),
+                override_root.as_deref(),
+                move |event| match event {
+                    maka_updater::wsl::WslProvisionEvent::Downloading(p) => {
+                        progress_cb(WslProgress::Downloading {
+                            received: p.received,
+                            total: p.total,
+                        });
+                    }
+                    maka_updater::wsl::WslProvisionEvent::Installing => {
+                        progress_cb(WslProgress::Installing);
+                    }
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let executable = provisioned.executable;
+            let wsl_root = override_root.unwrap_or(provisioned.default_root);
+
+            if !provisioned.root_initialized {
+                if !options.allow_bootstrap {
+                    return Err(format!(
+                        "WSL State Root '{wsl_root}' in '{distro}' is not initialized; re-activate explicitly"
+                    ));
+                }
+                on_progress(WslProgress::Bootstrapping);
+                maka_updater::wsl::bootstrap_wsl_root(
+                    &distro,
+                    &executable,
+                    &wsl_root,
+                    &static_settings,
                 )
-                .await?;
-            ConnectPhase::Handoff
-                .before(deadline, async {
-                    bootstrap.write_u8(1).await?;
-                    bootstrap.shutdown().await
-                })
-                .await?;
-            if ConnectPhase::HandoffAck
-                .before(deadline, bootstrap.read_u8())
-                .await?
-                != 1
-            {
-                return Err(ConnectPhase::HandoffAck.failure("expected acknowledgement byte 1"));
+                .await
+                .map_err(|e| e.to_string())?;
             }
-            Ok::<_, String>((connection, ready.root, bootstrap))
-        };
-        match admit.await {
-            Ok((connection, root, mut lifetime)) => {
-                let (done, disconnected) = oneshot::channel();
-                bridge.monitor = Some(tokio::spawn(async move {
-                    // EOF on this stream means the specific Host anchor was lost.
-                    let _ = lifetime.read_u8().await;
-                    let _ = done.send(());
-                }));
-                Ok(Session {
-                    connection,
-                    bridge,
-                    disconnected,
-                    root,
-                })
+
+            on_progress(WslProgress::Connecting);
+            let launch = maka_wsl_bridge::distro::WslLaunchEnv::resolve().await?;
+            // Pin CWD to native Linux $HOME so Explorer/Start Menu Windows CWDs
+            // (e.g. C:\Windows\System32) do not break Linux Host startup under DrvFs.
+            let mut cmd = launch.tokio_command();
+            cmd.arg("--distribution")
+                .arg(&distro)
+                .arg("--cd")
+                .arg("~")
+                .arg("--exec")
+                .arg(&executable)
+                .arg(HELPER)
+                .arg(&wsl_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .kill_on_drop(true);
+            // Let WSL's /p WSLENV translation convert the Windows launcher path using the
+            // distro's actual /etc/wsl.conf automount.root instead of assuming /mnt/<drive>.
+            cmd.env("MAKA_CUA_WINDOWS_EXECUTABLE", &self.windows_launcher);
+            cmd.env("WSLENV", append_wslenv("MAKA_CUA_WINDOWS_EXECUTABLE/p"));
+            let mut child = cmd
+                .spawn()
+                .map_err(|error| format!("start WSL stdio helper: {error}"))?;
+            let pipes = tokio::io::join(
+                child.stdout.take().expect("piped WSL stdout"),
+                child.stdin.take().expect("piped WSL stdin"),
+            );
+            let (opener, drive) = maka_wsl_bridge::client(pipes);
+            let driver = tokio::spawn(async move {
+                if let Err(error) = drive.await {
+                    eprintln!("WSL stdio bridge: {error}");
+                }
+            });
+            let mut bridge = Bridge {
+                stderr: Some(tokio::spawn(stderr_tail(
+                    child.stderr.take().expect("piped WSL stderr"),
+                ))),
+                child,
+                driver: Some(driver),
+                monitor: None,
+            };
+
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let admitted = async {
+                let (mut bootstrap, ready) = ConnectPhase::Bootstrap
+                    .before(deadline, async {
+                        let mut stream = opener.open().await?;
+                        let ready = Ready::receive(&mut stream).await?;
+                        Ok::<_, io::Error>((stream, ready))
+                    })
+                    .await?;
+                if ready.root.len() != 64
+                    || !ready.root.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    || ready.epoch.is_nil()
+                {
+                    return Err(ConnectPhase::RootIdentity.failure("changed or invalid"));
+                }
+                let root_id: maka_app_client::RootId = ready
+                    .root
+                    .parse()
+                    .map_err(|e| ConnectPhase::RootIdentity.failure(e))?;
+                let open: OpenChannel = Arc::new(move || {
+                    let opener = opener.clone();
+                    Box::pin(async move {
+                        opener
+                            .open()
+                            .await
+                            .map(|stream| Box::new(stream) as Channel)
+                    })
+                });
+                let host = ConnectPhase::Anchor
+                    .before(
+                        deadline,
+                        HostClient::connect_on(open, Some(ready.epoch), None),
+                    )
+                    .await?;
+                let endpoints: Vec<String> = host.catalogue().epochs().into_keys().collect();
+                let (client, _dir) = ConnectPhase::Workbench
+                    .before(
+                        deadline,
+                        maka_workbench::host::admit_in(
+                            host,
+                            &ready.root,
+                            self.client_dir.join(&ready.root),
+                            "desktop",
+                        ),
+                    )
+                    .await?;
+                ConnectPhase::Handoff
+                    .before(deadline, async {
+                        bootstrap.write_u8(1).await?;
+                        bootstrap.shutdown().await
+                    })
+                    .await?;
+                if ConnectPhase::HandoffAck
+                    .before(deadline, bootstrap.read_u8())
+                    .await?
+                    != 1
+                {
+                    return Err(ConnectPhase::HandoffAck.failure("expected acknowledgement byte 1"));
+                }
+                Ok::<_, String>((root_id, client, endpoints, bootstrap))
             }
-            Err(error) => Err(bridge.failure(error).await),
-        }
+            .await;
+
+            match admitted {
+                Ok((root_id, client, endpoints, mut lifetime)) => {
+                    let (done, disconnected) = oneshot::channel();
+                    bridge.monitor = Some(tokio::spawn(async move {
+                        let _ = lifetime.read_u8().await;
+                        let _ = done.send(());
+                    }));
+                    let close: maka_app_client::CloseFuture =
+                        Box::new(move || Box::pin(async move { bridge.close().await }));
+                    Ok(WslConnection {
+                        root_id,
+                        client,
+                        admission: Uuid::new_v4().to_string(),
+                        endpoints,
+                        disconnected,
+                        close,
+                    })
+                }
+                Err(error) => Err(bridge.failure(error).await),
+            }
+        })
     }
 }
 
-pub(crate) struct Bridge {
+struct Bridge {
     child: Child,
     stderr: Option<JoinHandle<io::Result<String>>>,
     driver: Option<JoinHandle<()>>,
@@ -304,7 +431,7 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
-    pub(crate) async fn close(self) {
+    async fn close(self) {
         if let Some(stderr) = self.finish().await {
             eprintln!("{stderr}");
         }

@@ -4091,6 +4091,40 @@ export type SettingsUsageOutput_OperationCleanup =
  * Breakdown selected for a bounded summary page.
  */
 export type SettingsUsageSummaryOutput_UsageGroup = 'byProvider' | 'byModel' | 'byTool';
+/**
+ * Language preference: "auto" or a canonical BCP 47 locale tag.
+ */
+export type SettingsWatchAssistantPreferencesOutput_LanguagePreference = string;
+/**
+ * Resolved canonical BCP 47 language tag (for example en, zh-CN, zh-TW, zh-HK, ja, ko, es, fr, de, pt-BR, ru, it).
+ */
+export type SettingsWatchAssistantPreferencesOutput_Language = string;
+export type SettingsWatchAssistantPreferencesOutput_ProfileAvatar =
+  | 'blue'
+  | 'green'
+  | 'rose'
+  | 'amber';
+/**
+ * User-facing isolation preset, independent of whether approval may be requested.
+ */
+export type SettingsWatchAssistantPreferencesOutput_Mode =
+  | 'read-only'
+  | 'workspace-write'
+  | 'danger-full-access';
+export type SettingsWatchAssistantPreferencesOutput_ShellPreference = 'auto' | 'git_bash';
+export type SettingsWatchAssistantPreferencesOutput_PromptTemplatePinAction = 'send' | 'insert';
+export type SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy =
+  | {
+      mode: 'auto';
+    }
+  | {
+      mode: 'disabled';
+    }
+  | {
+      mode: 'target';
+      connectionId: string;
+      modelId: string;
+    };
 export type ChannelRuntimeChannelInboundSubmitOutput_ChannelFeedbackStage =
   | 'accepted'
   | 'typing'
@@ -7131,6 +7165,30 @@ export interface ServiceMethods {
         through: SettingsUsageSummaryOutput_UsageFence;
         summary: SettingsUsageSummaryOutput_SettingsUsageTotals;
         nextCursor: SettingsUsageSummaryOutput_UsageGroupCursor | null;
+      };
+    };
+    watchAssistantPreferences: {
+      mode: 'subscription';
+      input: {};
+      output: {
+        predictions: SettingsWatchAssistantPreferencesOutput_MessagePredictionSettings;
+        defaultPredictionPrompt: string;
+        language: SettingsWatchAssistantPreferencesOutput_LanguagePreference | null;
+        resolvedLanguage: SettingsWatchAssistantPreferencesOutput_Language;
+        compactionPrompt: string;
+        defaultCompactionPrompt: string;
+        revision: number;
+        displayName: string;
+        avatar: SettingsWatchAssistantPreferencesOutput_ProfileAvatar | null;
+        workspaceInstructions: boolean;
+        memory: SettingsWatchAssistantPreferencesOutput_MemoryPolicy;
+        defaultSandboxMode: SettingsWatchAssistantPreferencesOutput_Mode;
+        shell: SettingsWatchAssistantPreferencesOutput_ShellPolicy;
+        decisions: SettingsWatchAssistantPreferencesOutput_DecisionPolicy;
+        promptTemplates: SettingsWatchAssistantPreferencesOutput_PromptTemplate[];
+        imageGeneration: SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy;
+        imageGenerationChoices: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice[];
+        imageGenerationResolved: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
       };
     };
   };
@@ -10846,6 +10904,43 @@ export interface SettingsUsageSummaryOutput_UsageToolSummary {
 export interface SettingsUsageSummaryOutput_UsageGroupCursor {
   group: SettingsUsageSummaryOutput_UsageGroup;
   key: string | null;
+}
+export interface SettingsWatchAssistantPreferencesOutput_MessagePredictionSettings {
+  enabled: boolean;
+  ordinarySessionsOnly: boolean;
+  liveSamplePercent: number;
+  catchUpSamplePercent: number;
+  /**
+   * None or blank selects the localized built-in instructions.
+   */
+  prompt: string | null;
+}
+export interface SettingsWatchAssistantPreferencesOutput_MemoryPolicy {
+  enabled: boolean;
+  agentReadEnabled: boolean;
+}
+export interface SettingsWatchAssistantPreferencesOutput_ShellPolicy {
+  preference: SettingsWatchAssistantPreferencesOutput_ShellPreference;
+  executable: string;
+  titles: boolean;
+}
+export interface SettingsWatchAssistantPreferencesOutput_DecisionPolicy {
+  recommendTools: boolean;
+  recommendSkills: boolean;
+}
+export interface SettingsWatchAssistantPreferencesOutput_PromptTemplate {
+  id: string;
+  name: string;
+  title: string;
+  content: string;
+  updatedAt: number;
+  pinAction?: SettingsWatchAssistantPreferencesOutput_PromptTemplatePinAction | null;
+}
+export interface SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice {
+  connectionId: string;
+  connectionName: string;
+  modelId: string;
+  label: string;
 }
 export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   id: number;

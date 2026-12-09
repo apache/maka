@@ -394,7 +394,7 @@ export function createPersonalNotesStore(host: Host) {
     if (!VIDEO_ASSET_EXT_RE.test(out.uri)) {
       assetDataUriCache.set(out.uri, `data:${out.mimeType};base64,${dataBase64}`);
     }
-    if (host.localFolderPicker && out.playbackUrl) {
+    if (host.localFolderPicker && !host.wslDistro && out.playbackUrl) {
       assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
     }
     return out;
@@ -443,7 +443,7 @@ export function createPersonalNotesStore(host: Host) {
         }),
       );
       if (!out?.uri) throw new Error('Unable to finish note asset upload.');
-      if (host.localFolderPicker && out.playbackUrl) {
+      if (host.localFolderPicker && !host.wslDistro && out.playbackUrl) {
         assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
       }
       return out;
@@ -459,7 +459,7 @@ export function createPersonalNotesStore(host: Host) {
     const attempt = await host.mutation('notes', 'importAsset', { path });
     const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
     if (!out?.uri) throw new Error('Unable to import dropped media asset into Host.');
-    if (host.localFolderPicker && out.playbackUrl) {
+    if (host.localFolderPicker && !host.wslDistro && out.playbackUrl) {
       assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
     }
     return out;
@@ -471,7 +471,7 @@ export function createPersonalNotesStore(host: Host) {
    * - Remote Desktop Host: streams raw binary chunks out-of-band from the client machine.
    */
   const importLocalAsset = async (path: string): Promise<NotesStoreAssetOutput> => {
-    if (host.localFolderPicker) {
+    if (host.localFolderPicker && !host.wslDistro) {
       return importAsset(path);
     }
     if (host.uploadLocalNoteAsset) {
@@ -525,7 +525,7 @@ export function createPersonalNotesStore(host: Host) {
     if (cached) return cached;
     const id = uri.slice('note-asset://'.length);
     try {
-      if (host.localFolderPicker) {
+      if (host.localFolderPicker && !host.wslDistro) {
         const res = await host.query('notes', 'resolveAsset', { id });
         const url = res?.asset?.playbackUrl;
         if (url) {
