@@ -167,7 +167,6 @@ fn submit(
         command,
         contents: vec![original, input],
         followup: None,
-        work_fence: None,
     }
     .execute_with_current_revision(db)
     .unwrap();
