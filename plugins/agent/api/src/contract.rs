@@ -1068,9 +1068,6 @@ pub enum SendResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completion: Option<CompletionRegistration>,
     },
-    /// The caller may not send to this conversation: the Bot sends only to the
-    /// workers it created. Nothing was admitted.
-    NotYourWorker { session_id: String },
 }
 #[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

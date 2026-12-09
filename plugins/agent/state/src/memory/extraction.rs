@@ -49,9 +49,7 @@ fn eligible_input(
     let queued = &entry.request.spec;
     let bound = basis == Some(spec.permission_basis)
         && spec.permission_basis == queued.permission_basis
-        && spec.workspace == queued.workspace
-        && spec.allowed_tools.is_none()
-        && queued.allowed_tools.is_none();
+        && spec.workspace == queued.workspace;
     matches!(queued.memory_admission, Enabled | Disabled) && (original || steering && bound)
 }
 
@@ -129,8 +127,6 @@ impl AutomaticSource {
             && queued.automatic_memory_epoch == Some(self.epoch)
             && admitted.permission_basis == self.permission_basis
             && queued.permission_basis == self.permission_basis
-            && admitted.allowed_tools.is_none()
-            && queued.allowed_tools.is_none()
             && admitted.workspace == queued.workspace
     }
 }

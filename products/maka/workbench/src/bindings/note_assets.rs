@@ -37,12 +37,12 @@ fn extract_mutation_value(reply: Value) -> Result<Value, String> {
     let receipt = reply
         .get("receipt")
         .and_then(Value::as_object)
-        .ok_or_else(|| "Missing settings mutation receipt".to_owned())?;
+        .ok_or_else(|| "Missing note mutation receipt".to_owned())?;
     match receipt.get("kind").and_then(Value::as_str) {
         Some("unavailable") => Err(receipt
             .get("diagnostic")
             .and_then(Value::as_str)
-            .unwrap_or("Settings mutation unavailable")
+            .unwrap_or("Note mutation unavailable")
             .to_owned()),
         Some("recorded") => {
             let outcome = receipt
@@ -50,7 +50,7 @@ fn extract_mutation_value(reply: Value) -> Result<Value, String> {
                 .and_then(Value::as_object)
                 .ok_or_else(|| "Missing mutation outcome".to_owned())?;
             if outcome.get("kind").and_then(Value::as_str) != Some("returned") {
-                return Err("Settings mutation did not return a result".into());
+                return Err("Note mutation did not return a result".into());
             }
             let result = outcome
                 .get("result")
@@ -66,7 +66,7 @@ fn extract_mutation_value(reply: Value) -> Result<Value, String> {
                 _ => Err("Invalid mutation result kind".into()),
             }
         }
-        _ => Err("Invalid settings receipt kind".into()),
+        _ => Err("Invalid note mutation receipt kind".into()),
     }
 }
 
@@ -82,7 +82,15 @@ async fn notes_mutation(
         &client.describe(NOTES_ENDPOINT).await?.contract,
     )?;
     let mutation = client
-        .settings_mutation(Uuid::new_v4(), NOTES_ENDPOINT, method, input, attachments)
+        .mutation(
+            Uuid::new_v4(),
+            NOTES_ENDPOINT,
+            method,
+            input,
+            attachments,
+            None,
+            Value::Null,
+        )
         .await?;
     mutation.prepare().await?;
     let reply = mutation.confirm().await?;

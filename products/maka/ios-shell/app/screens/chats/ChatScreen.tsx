@@ -109,7 +109,7 @@ import {
   showToast,
 } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
-import { isBotSession, watchSideQuestions, type ScopedSession } from '../../state/sessions';
+import { watchSideQuestions, type ScopedSession } from '../../state/sessions';
 import {
   createSideDraft,
   sideDraftAnchor,
@@ -951,12 +951,7 @@ export function ChatScreen(
     });
   const canAskSide = computed(
     () =>
-      !sideDraft &&
-      generation() != null &&
-      session().kind === 'agent' &&
-      !ctrl.isRoom() &&
-      !side() &&
-      !isBotSession(rootId, sessionId),
+      !sideDraft && generation() != null && session().kind === 'agent' && !ctrl.isRoom() && !side(),
   );
   const rowAnchor = (row: HistoryRow): SideAnchor | undefined => {
     const body = row.first;

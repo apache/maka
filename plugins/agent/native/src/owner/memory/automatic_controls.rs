@@ -173,7 +173,6 @@ impl Owner {
                 || session.configuration.incognito
                 || session.configuration.parent_session_id.is_some()
                 || session.configuration.tools.is_some()
-                || self.bot.is(&input.session_id)
                 || maka_agent_state::room::RoomStore::new(writer.clone(), self.run_owner())
                     .exists(&input.session_id)
                     .await
@@ -229,7 +228,6 @@ impl Owner {
                 spec.memory_admission,
                 MemoryAdmission::Enabled | MemoryAdmission::Disabled
             )
-            || self.bot.is(&spec.session_id)
         {
             return Err("agent_memory_ordinary_session_required".into());
         }

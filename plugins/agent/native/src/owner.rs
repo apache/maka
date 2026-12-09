@@ -1343,15 +1343,13 @@ impl Owner {
             Some(explicit)
         } else if let Some(rb) = role_backend {
             Some(rb)
-        } else if let Some(caller) = scope.identity.agent()
-            && !self.bot.is(&caller.session_id)
-        {
+        } else if let Some(caller) = scope.identity.agent() {
             self.return_route(caller)
                 .await
                 .ok()
                 .map(|route| route.backend.preference())
         } else {
-            self.use_bot_model(scope, None).await?
+            None
         };
         if let Some(backend) = &backend
             && !self.backend_available(backend).await?

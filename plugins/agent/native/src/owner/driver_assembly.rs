@@ -160,10 +160,17 @@ impl Owner {
                 .into());
             }
         };
+        if self.settings.bot {
+            self.bot.load().await.map_err(|error| RestorationError {
+                stage: Some(AuthorityStage::ToolBindings),
+                cause: RunError::InvalidInput(error.to_string()),
+            })?;
+        }
+        let is_bot = self.settings.bot && self.bot.is(&view.spec.session_id);
         let read_only_discovery = self.scheduler.investigation_profile(&view.spec.session_id)
             == Some(DiscoveryWorkerTools::ReadOnly);
         let external_bridge = matches!(&view.spec.backend, BackendSpec::Executor { selection, .. } if selection.executor == "external");
-        let host_tools = !read_only_discovery && (model.is_some() || external_bridge);
+        let host_tools = !read_only_discovery && !is_bot && (model.is_some() || external_bridge);
         let catalog = if !host_tools {
             self.mcp_projects.base()
         } else {

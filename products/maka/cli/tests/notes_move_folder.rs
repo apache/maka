@@ -66,7 +66,15 @@ async fn next_watch_item(watch: &mut Subscription, label: &str) -> Result<Value>
 async fn run_notes_mutation(client: &Client, method: &str, input: Value) -> Result<Value> {
     let attempt = phase(
         &format!("open notes.{method}"),
-        client.settings_mutation(Uuid::new_v4(), "notes", method, input, Attachments::new()),
+        client.mutation(
+            Uuid::new_v4(),
+            "notes",
+            method,
+            input,
+            Attachments::new(),
+            None,
+            Value::Null,
+        ),
     )
     .await?;
     phase(&format!("prepare notes.{method}"), attempt.prepare()).await?;
@@ -74,7 +82,7 @@ async fn run_notes_mutation(client: &Client, method: &str, input: Value) -> Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn notes_move_folder_routes_through_product_settings_mutation_and_watch() {
+async fn notes_move_folder_routes_through_product_mutation_and_watch() {
     let sandbox = Sandbox::new()
         .await
         .expect("owned empty Unix HOME/Root/workspace");
@@ -91,18 +99,20 @@ async fn notes_move_folder_routes_through_product_settings_mutation_and_watch() 
                 "receipts".into(),
             )?;
 
-            run_notes_mutation(
-                &client,
-                "create",
-                json!({ "id": "a/specs/one", "title": "One", "content": "# One\n" }),
-            )
-            .await?;
-            run_notes_mutation(
-                &client,
-                "create",
-                json!({ "id": "a/specs/two", "title": "Two", "content": "# Two\n" }),
-            )
-            .await?;
+            // Concurrent notes mutations (e.g. autosave + asset upload) must not contend
+            // on the single-slot Settings journal lock.
+            tokio::try_join!(
+                run_notes_mutation(
+                    &client,
+                    "create",
+                    json!({ "id": "a/specs/one", "title": "One", "content": "# One\n" }),
+                ),
+                run_notes_mutation(
+                    &client,
+                    "create",
+                    json!({ "id": "a/specs/two", "title": "Two", "content": "# Two\n" }),
+                ),
+            )?;
 
             let mut watch = phase(
                 "subscribe notes.watch",

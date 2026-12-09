@@ -44,6 +44,13 @@ import type {
   StageActiveContext,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { buildStageContextPayload } from './stage/resources';
+import { hasOpenModalSurface } from './ModalDialog';
+import {
+  promptHistoryDirections,
+  stepPromptHistory,
+  touchPromptHistoryCursor,
+  type PromptHistoryCursor,
+} from './promptHistory';
 import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import {
   useHost,
@@ -143,6 +150,7 @@ export function RoomComposer(props: {
   activeStageContext?(sessionId: string): StageActiveContext | null;
   members(): readonly AgentRoomMember[];
   waitingMembers?(): readonly AgentRoomMember[];
+  promptHistory?(): readonly string[];
   streamError?(): string;
   retryStream?(): void;
   name(id: string): string;
@@ -178,6 +186,7 @@ export function RoomComposer(props: {
   const searching = signal(false);
   const selection = signal({ start: 0, end: 0 });
   const dismissedAt = signal<number | null>(null);
+  const historyCursor = signal<PromptHistoryCursor | null>(null);
   const editor = signal<ComposerEditor | null>(null);
   const searchField = signal<InputRef | null>(null);
   const searchFocused = signal(false);
@@ -836,6 +845,55 @@ export function RoomComposer(props: {
   };
 
   effect(() => {
+    const cursor = historyCursor();
+    if (cursor !== null && text() !== cursor.text) {
+      historyCursor.set(null);
+    }
+  });
+
+  const stepHistory = (direction: -1 | 1) => {
+    const node = editor();
+    if (
+      !node ||
+      !ready() ||
+      busy() ||
+      pending() !== null ||
+      pickerOpen() ||
+      hasOpenModalSurface() ||
+      node.composing()
+    )
+      return;
+    const entries = props.promptHistory?.() ?? [];
+    const next = stepPromptHistory(entries, historyCursor(), text(), direction);
+    if (!next) return;
+    const caret = next.text.length;
+    const trailingMention = roomMentionAt(next.text, { start: caret, end: caret });
+    batch(() => {
+      choosing.set(false);
+      query.set('');
+      dismissedAt.set(trailingMention ? trailingMention.start : null);
+      text.set(next.text);
+      selection.set({ start: caret, end: caret });
+      historyCursor.set(next.cursor);
+    });
+    changed();
+  };
+
+  effect(() => {
+    const node = editor();
+    if (!node || !ready() || busy() || pending() !== null || pickerOpen() || hasOpenModalSurface())
+      return;
+    const entries = props.promptHistory?.() ?? [];
+    const dirs = promptHistoryDirections(entries, historyCursor(), text(), selection());
+    const cleanups: (() => void)[] = [];
+    if (dirs.up) cleanups.push(node.bindKey('up', () => stepHistory(-1), { repeat: true }));
+    if (dirs.down) cleanups.push(node.bindKey('down', () => stepHistory(1), { repeat: true }));
+    return () => {
+      for (const stop of cleanups) stop();
+    };
+  });
+
+  effect(() => {
     const node = editor();
     if (!node || !pickerOpen()) return;
     const cleanups = [
@@ -932,7 +990,7 @@ export function RoomComposer(props: {
       receipt.outcome.kind === 'returned' && receipt.outcome.result.kind === 'success'
         ? (receipt.outcome.result.value as { kind?: string } | null)
         : null;
-    return value?.kind === 'rejected' || value?.kind === 'not_your_worker';
+    return value?.kind === 'rejected';
   };
   const pendingPreview = () => {
     const draft = pending()?.correlation.draft;
@@ -1421,7 +1479,10 @@ export function RoomComposer(props: {
               text.set(value);
               changed();
             }}
-            onSelectionChange={(value) => selection.set(value)}
+            onSelectionChange={(value) => {
+              selection.set(value);
+              historyCursor.set(touchPromptHistoryCursor(historyCursor(), text(), value));
+            }}
             onOpenSessionReference={({ sessionId }) => props.openAgent(sessionId)}
             onSubmit={() => {
               const candidate = pickerOpen() ? visibleChoices()[choice()] : undefined;

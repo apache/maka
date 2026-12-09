@@ -96,7 +96,7 @@ const CONTROL_KIND: &str = "agent-control";
 const SETTINGS_KIND: &str = "settings";
 const TERMINAL_KIND: &str = "terminal";
 const TERMINAL_METHODS: [&str; 4] = ["start", "stop", "control", "release"];
-const SETTINGS_ENDPOINTS: [&str; 8] = [
+const SETTINGS_ENDPOINTS: [&str; 7] = [
     "settings",
     "agent",
     "skills",
@@ -104,7 +104,6 @@ const SETTINGS_ENDPOINTS: [&str; 8] = [
     "management",
     "authentication",
     "web",
-    "notes",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,25 +163,6 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
         || (endpoint == "authentication" && method == "loginCredential")
         || (endpoint == "web" && matches!(method, "save" | "saveKey" | "deleteKey" | "checkKey"))
         || (endpoint == "decisions_api" && matches!(method, "save" | "credential"))
-        || (endpoint == "notes"
-            && matches!(
-                method,
-                "create"
-                    | "edit"
-                    | "patch"
-                    | "moveNote"
-                    | "moveFolder"
-                    | "createFolder"
-                    | "deleteFolder"
-                    | "delete"
-                    | "storeAsset"
-                    | "importAsset"
-                    | "beginAssetUpload"
-                    | "appendAssetChunk"
-                    | "finishAssetUpload"
-                    | "abortAssetUpload"
-                    | "deleteAssets"
-            ))
 }
 fn settings_owner(operation: &Operation, owner: &ServiceOwner) -> bool {
     operation.draft.is_none()
@@ -842,18 +822,6 @@ impl Client {
                     return Err("settings mutation does not accept resources".into());
                 }
                 _ => return Err("decisions_api credential action is invalid".into()),
-            }
-        } else if endpoint == "notes" && method == "appendAssetChunk" {
-            if !resources.is_empty()
-                && (resources.len() != 1
-                    || !resources.get("chunk").is_some_and(|chunk| {
-                        chunk.encoding() == ResourceEncoding::Bytes && chunk.bytes() > 0
-                    }))
-            {
-                return Err(
-                    "notes appendAssetChunk requires a single nonempty binary chunk resource"
-                        .into(),
-                );
             }
         } else if !resources.is_empty() {
             return Err("settings mutation does not accept resources".into());

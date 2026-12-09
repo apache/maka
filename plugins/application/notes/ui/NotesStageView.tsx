@@ -392,14 +392,16 @@ export function NotesStageView(props: {
             : undefined,
         );
       },
-      insertFrameImage: async ({ time, dataBase64 }, insertAfterPos) => {
+      insertFrameImage: async ({ time, dataBase64, bytes }, getInsertAfterPos) => {
         const targetDoc = docSession.current;
         const ts = formatTimestamp(time);
         const safeTs = ts.replace(/:/g, '-');
         const filename = `video-frame-${safeTs}.png`;
         try {
-          const stored = await store.storeAsset('image/png', dataBase64, filename);
+          const stored = await store.storeAssetBytes('image/png', bytes, filename);
           if (!docSession.isCurrent(targetDoc)) return;
+          const insertAfterPos = getInsertAfterPos ? getInsertAfterPos() : undefined;
+          if (getInsertAfterPos && insertAfterPos === undefined) return;
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
           runtimeUrlToAssetUri.set(displayUri, stored.uri);
           const imageBlock = {

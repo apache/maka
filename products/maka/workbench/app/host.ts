@@ -346,6 +346,9 @@ export function createHost(application: UiHost) {
     },
     beginControl: (method: string, input: unknown) =>
       nativeHost.beginControl(method, input) as Promise<OriginalMutation>,
+    async mutation(endpoint: string, method: string, input: unknown) {
+      return attempt(await nativeHost.mutation(endpoint, method, input));
+    },
     async settingsMutation(
       endpoint: string,
       method: string,

@@ -547,7 +547,206 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 86,
+        description: "rewrite retired not_your_worker send receipts and room delivery reasons",
+        sql: include_str!("../migrations/0086_remove_not_your_worker.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(migrate_remove_not_your_worker),
+    },
 ];
+
+fn migrate_remove_not_your_worker(
+    c: &rusqlite::Connection,
+) -> Result<(), maka_event_log::StoreError> {
+    let mut select = c.prepare(
+        "SELECT owner, session, message, body_json FROM agent_room_messages
+         WHERE instr(body_json, 'agent_not_your_worker') > 0",
+    )?;
+    let rows: Vec<(String, String, String, String)> = select
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    drop(select);
+    let mut update = c.prepare(
+        "UPDATE agent_room_messages SET body_json = ?1
+         WHERE owner = ?2 AND session = ?3 AND message = ?4",
+    )?;
+    for (owner, session, message, raw) in rows {
+        let mut body: serde_json::Value = serde_json::from_str(&raw)?;
+        let mut changed = false;
+        if let Some(deliveries) = body
+            .get_mut("deliveries")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for delivery in deliveries {
+                if delivery.get("kind").and_then(serde_json::Value::as_str) == Some("rejected")
+                    && delivery.get("reason").and_then(serde_json::Value::as_str)
+                        == Some("agent_not_your_worker")
+                    && let Some(map) = delivery.as_object_mut()
+                {
+                    map.insert(
+                        "reason".into(),
+                        serde_json::Value::String("agent_session_unavailable".into()),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            update.execute(rusqlite::params![
+                serde_json::to_string(&body)?,
+                owner,
+                session,
+                message
+            ])?;
+        }
+    }
+    drop(update);
+
+    let has_ops: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='application_operations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_ops {
+        use rusqlite::OptionalExtension;
+        use std::collections::HashMap;
+
+        #[derive(serde::Deserialize)]
+        struct OpContractHeader {
+            name: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct OpRequestHeader {
+            method: Option<String>,
+            contract: Option<OpContractHeader>,
+        }
+
+        let has_req_enc: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('application_operations') WHERE name = 'request_encoding')",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_content_enc = maka_event_log::content::has_encoding_column(c)?;
+        let op_sql = if has_req_enc {
+            "SELECT deployment, namespace, operation, request_json, request_encoding, outcome_content_id
+             FROM application_operations
+             WHERE outcome_content_id IS NOT NULL
+               AND json_extract(outcome_json, '$.kind') = 'returned'"
+        } else {
+            "SELECT deployment, namespace, operation, request_json, 0, outcome_content_id
+             FROM application_operations
+             WHERE outcome_content_id IS NOT NULL
+               AND json_extract(outcome_json, '$.kind') = 'returned'"
+        };
+        let content_sql = if has_content_enc {
+            "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id = ?1"
+        } else {
+            "SELECT payload FROM contents WHERE id = ?1"
+        };
+
+        let mut outcome_cache: HashMap<i64, Option<(String, Vec<u8>)>> = HashMap::new();
+        let mut ops_to_update: Vec<(String, String, String, i64)> = Vec::new();
+        {
+            let mut op_select = c.prepare(op_sql)?;
+            let mut content_select = c.prepare(content_sql)?;
+            let mut rows = op_select.query([])?;
+            while let Some(row) = rows.next()? {
+                let req_enc: i64 = row.get(4)?;
+                let request_json =
+                    maka_event_log::content::decode_inline_text(row.get_ref(3)?, req_enc)?;
+                let Ok(header) = serde_json::from_str::<OpRequestHeader>(&request_json) else {
+                    continue;
+                };
+                let is_agent_send =
+                    matches!(header.method.as_deref(), Some("send" | "sessionSend"))
+                        && header
+                            .contract
+                            .as_ref()
+                            .and_then(|contract| contract.name.as_deref())
+                            == Some("maka.agent.Agent");
+                if !is_agent_send {
+                    continue;
+                }
+                let outcome_content_id: i64 = row.get(5)?;
+                let needs_rewrite = match outcome_cache.get(&outcome_content_id) {
+                    Some(entry) => entry.is_some(),
+                    None => {
+                        let replacement = content_select
+                            .query_row([outcome_content_id], |r| r.get::<_, Vec<u8>>(0))
+                            .optional()?
+                            .and_then(|outcome_bytes| {
+                                let mut outcome =
+                                    serde_json::from_slice::<serde_json::Value>(&outcome_bytes)
+                                        .ok()?;
+                                let is_not_your_worker =
+                                    outcome.get("kind").and_then(serde_json::Value::as_str)
+                                        == Some("success")
+                                        && outcome
+                                            .pointer("/value/kind")
+                                            .and_then(serde_json::Value::as_str)
+                                            == Some("not_your_worker");
+                                if !is_not_your_worker {
+                                    return None;
+                                }
+                                let session_id = outcome
+                                    .pointer("/value/sessionId")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                outcome["value"] = serde_json::json!({
+                                    "kind": "rejected",
+                                    "sessionId": session_id,
+                                    "reason": "turn_stopped",
+                                    "skills": null,
+                                });
+                                let new_bytes = serde_json::to_vec(&outcome).ok()?;
+                                let digest = {
+                                    use sha2::Digest;
+                                    format!(
+                                        "sha256:{}",
+                                        hex::encode(sha2::Sha256::digest(&new_bytes))
+                                    )
+                                };
+                                Some((digest, new_bytes))
+                            });
+                        let matched = replacement.is_some();
+                        outcome_cache.insert(outcome_content_id, replacement);
+                        matched
+                    }
+                };
+                if needs_rewrite {
+                    ops_to_update.push((row.get(0)?, row.get(1)?, row.get(2)?, outcome_content_id));
+                }
+            }
+        }
+
+        if !ops_to_update.is_empty() {
+            let mut rewritten_ids: HashMap<i64, i64> = HashMap::new();
+            for (old_id, replacement) in outcome_cache {
+                if let Some((digest, new_bytes)) = replacement {
+                    let new_id = maka_event_log::content::put(c, &digest, &new_bytes)?;
+                    rewritten_ids.insert(old_id, new_id);
+                }
+            }
+            let mut op_update = c.prepare(
+                "UPDATE application_operations SET outcome_content_id = ?1
+                 WHERE deployment = ?2 AND namespace = ?3 AND operation = ?4",
+            )?;
+            for (deployment, namespace, operation, old_content_id) in ops_to_update {
+                op_update.execute(rusqlite::params![
+                    rewritten_ids[&old_content_id],
+                    deployment,
+                    namespace,
+                    operation
+                ])?;
+            }
+        }
+    }
+    Ok(())
+}
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {
     let mut changed = false;

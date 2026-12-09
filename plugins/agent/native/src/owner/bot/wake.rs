@@ -165,39 +165,6 @@ impl Owner {
             .map_err(|error| error.to_string())
     }
 
-    /// Native workers inherit the Bot's admitted model; an explicitly selected
-    /// executor remains a different backend and goes through ordinary admission.
-    /// Source-specific thinking levels stay only when they already name that model.
-    pub(crate) async fn use_bot_model(
-        &self,
-        scope: &maka_capabilities::call::Scope,
-        backend: Option<crate::contract::BackendPreference>,
-    ) -> Result<Option<crate::contract::BackendPreference>, String> {
-        if matches!(
-            backend,
-            Some(crate::contract::BackendPreference::Executor { .. })
-        ) {
-            return Ok(backend);
-        }
-        let Some(source) = scope.identity.agent() else {
-            return Ok(backend);
-        };
-        if !self.bot.is(&source.session_id) {
-            return Ok(backend);
-        }
-        let route = self.return_route(source).await?;
-        let NotificationBackend::Model { model, .. } = route.backend else {
-            return Ok(backend.or_else(|| Some(route.backend.preference())));
-        };
-        if matches!(&backend, Some(crate::contract::BackendPreference::Model {
-            connection_id, model_id, ..
-        }) if *connection_id == model.connection_id && *model_id == model.model_id)
-        {
-            return Ok(backend);
-        }
-        Ok(Some(crate::contract::BackendPreference::model(model, None)))
-    }
-
     pub(in crate::owner) fn start_bot_wake(self: &Arc<Self>) {
         if !self.settings.bot {
             return;

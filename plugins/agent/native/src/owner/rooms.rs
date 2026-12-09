@@ -981,11 +981,6 @@ impl Owner {
                         .into(),
                     })
                 }
-                Ok((PreparedSend::Returned(SendResult::NotYourWorker { .. }), _, _)) => deliveries
-                    .push(RoomDelivery::Rejected {
-                        session_id: target.clone(),
-                        reason: "agent_not_your_worker".into(),
-                    }),
                 Ok(_) => return Err("agent_room_delivery_invalid".into()),
                 Err(reason) => deliveries.push(RoomDelivery::Rejected {
                     session_id: target.clone(),

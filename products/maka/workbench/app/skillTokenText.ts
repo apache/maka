@@ -22,7 +22,7 @@ import { messageBytes } from './history.ts';
 const sessionLinkPrefix = 'maka://session/';
 
 // Keep the whitespace boundary identical to the host's skill invocation grammar.
-export const COMPOSER_TOKEN_PATTERN = String.raw`(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?P<token>/skill:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*|\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\((?:${sessionLinkPrefix}|maka://root/[a-f0-9]{64}/session/)[A-Za-z0-9_-]+\))`;
+export const COMPOSER_TOKEN_PATTERN = String.raw`(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?<skill>/skill:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*)|(?<session>\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\((?:${sessionLinkPrefix}|maka://root/[a-f0-9]{64}/session/)[A-Za-z0-9_-]+\))`;
 
 export function sessionIdFromLink(target: string): string | undefined {
   if (!target.startsWith(sessionLinkPrefix)) return;
@@ -42,12 +42,13 @@ export function skillTextGroups(fragments: readonly { offset: number; text: stri
   return groups;
 }
 
-/** A loaded suffix cannot establish the boundary before its first character. */
+/** A loaded suffix cannot establish a leading whitespace boundary for /skill: at offset > 0. */
 export function hasComposerToken(group: { text: string; offset: number }): boolean {
-  const pattern = new RegExp(COMPOSER_TOKEN_PATTERN.replaceAll('(?P<', '(?<'), 'gu');
+  const pattern = new RegExp(COMPOSER_TOKEN_PATTERN, 'gu');
   for (const found of group.text.matchAll(pattern)) {
-    const token = found.groups!.token;
-    const start = found.index + found[0].length - token.length;
+    if (found.groups!.session) return true;
+    const skill = found.groups!.skill!;
+    const start = found.index + found[0].length - skill.length;
     if (start > 0 || group.offset === 0) return true;
   }
   return false;

@@ -337,6 +337,10 @@
       "plugins/agent/state/migrations/0083_session_groups.sql": {
         "version": 83,
         "sha384": "d5ea7b3f2923911504da2c3d95531814cdfb9c00667bb37e7e4468dda5a51774565f21ba2c3b1b734d13c2e366a98a10"
+      },
+      "plugins/agent/state/migrations/0086_remove_not_your_worker.sql": {
+        "version": 86,
+        "sha384": "58346e9ee3475a5c2164573f33c81826c95850670f8fd7c3b77455a5da2fa8f3667fd2fd832cb8108fd2bd6a69055849"
       }
     },
     "checkpoint-repository": {

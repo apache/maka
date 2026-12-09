@@ -4399,10 +4399,6 @@ export type AgentSendResult =
       messageId: string;
       revision: number;
       completion?: AgentCompletionRegistration | null;
-    }
-  | {
-      kind: 'not_your_worker';
-      sessionId: string;
     };
 export type RoomDelivery =
   | {
