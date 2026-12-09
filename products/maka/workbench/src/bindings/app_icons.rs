@@ -52,13 +52,11 @@ pub struct Source {
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-pub async fn run<T: Send + 'static>(
-    this: Instance<ApplicationHost>,
+async fn run_with_owner<T: Send + 'static>(
+    owner: std::sync::Arc<super::Owner>,
     data_dir: Option<PathBuf>,
     operation: impl FnOnce(PathBuf) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, String> {
-    let owner = this.with(|host| host.owner.clone());
-    drop(this);
     execute(owner, async move {
         tokio::task::spawn_blocking(move || {
             let dir = data_dir
@@ -71,6 +69,16 @@ pub async fn run<T: Send + 'static>(
         .map_err(|e| e.to_string())
     })
     .await
+}
+
+pub async fn run<T: Send + 'static>(
+    this: Instance<ApplicationHost>,
+    data_dir: Option<PathBuf>,
+    operation: impl FnOnce(PathBuf) -> Result<T, Error> + Send + 'static,
+) -> Result<T, String> {
+    let owner = this.with(|host| host.owner.clone());
+    drop(this);
+    run_with_owner(owner, data_dir, operation).await
 }
 
 fn valid_stem(id: &str) -> bool {
@@ -339,7 +347,7 @@ mod windows_shortcuts {
                 CoUninitialize, IPersistFile, STGM_READ, STGM_READWRITE,
             },
             UI::Shell::{
-                IShellLinkW, PropertiesSystem::IPropertyStore, SHCNE_UPDATEITEM, SHCNF_FLUSH,
+                IShellLinkW, PropertiesSystem::IPropertyStore, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT,
                 SHCNF_PATHW, SHChangeNotify, SLGP_RAWPATH, ShellLink,
             },
         },
@@ -372,12 +380,24 @@ mod windows_shortcuts {
         }
     }
 
+    pub(super) fn strip_verbatim_prefix(path: &Path) -> String {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            if rest
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+            {
+                return format!(r"\\{}", &rest[4..]);
+            }
+            return rest.to_owned();
+        }
+        text.into_owned()
+    }
+
     fn normalize_windows_path(path: &Path) -> String {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let text = canonical.to_string_lossy();
-        text.strip_prefix(r"\\?\")
-            .unwrap_or(&text)
-            .to_ascii_lowercase()
+        strip_verbatim_prefix(&canonical).to_ascii_lowercase()
     }
 
     fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -420,20 +440,17 @@ mod windows_shortcuts {
         paths
     }
 
-    fn write_taskbar_ico(dir: &Path, png: &[u8]) -> Result<PathBuf, Error> {
-        let ico = wrap_png_as_ico(png)?;
-        fs::create_dir_all(dir)?;
-        // Content-addressed filename busts Explorer's per-path icon cache on icon switch.
-        let target = dir.join(format!("{ICON_FILE_PREFIX}{:016x}.ico", fnv1a_64(&ico)));
+    fn ensure_taskbar_ico(dir: &Path, target: &Path, ico: &[u8]) -> Result<(), Error> {
         if target.is_file() {
-            return Ok(target);
+            return Ok(());
         }
+        fs::create_dir_all(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        temp.write_all(&ico)?;
+        temp.write_all(ico)?;
         temp.as_file().sync_all()?;
-        match temp.persist_noclobber(&target) {
-            Ok(_) => Ok(target),
-            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(target),
+        match temp.persist_noclobber(target) {
+            Ok(_) => Ok(()),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             Err(err) => Err(err.error.into()),
         }
     }
@@ -481,6 +498,18 @@ mod windows_shortcuts {
         Ok(normalize_windows_path(Path::new(&target)) == expected_exe)
     }
 
+    fn read_icon_location(link: &IShellLinkW) -> Result<(String, i32), Error> {
+        let mut buf = [0u16; 1024];
+        let mut index = 0i32;
+        // SAFETY: buf is writable and index is a valid out pointer.
+        unsafe { link.GetIconLocation(&mut buf, &mut index)? };
+        Ok((wide_to_string(&buf), index))
+    }
+
+    fn icon_matches_desired(current_icon: &str, current_index: i32, desired_icon: &str) -> bool {
+        current_index == 0 && current_icon.eq_ignore_ascii_case(desired_icon)
+    }
+
     fn update_shortcut_icon(
         lnk_path: &Path,
         desired_icon: &str,
@@ -496,12 +525,8 @@ mod windows_shortcuts {
         if !shortcut_matches(&link, expected_exe)? {
             return Ok(false);
         }
-        let mut cur_buf = [0u16; 1024];
-        let mut cur_index = 0i32;
-        // SAFETY: cur_buf is writable and cur_index is a valid out pointer.
-        unsafe { link.GetIconLocation(&mut cur_buf, &mut cur_index)? };
-        let cur_icon = wide_to_string(&cur_buf);
-        if cur_icon.eq_ignore_ascii_case(desired_icon) && cur_index == 0 {
+        let (cur_icon, cur_index) = read_icon_location(&link)?;
+        if icon_matches_desired(&cur_icon, cur_index, desired_icon) {
             return Ok(true);
         }
         let icon_wide = HSTRING::from(desired_icon);
@@ -511,7 +536,7 @@ mod windows_shortcuts {
             persist.Save(PCWSTR(lnk_wide.as_ptr()), true)?;
             SHChangeNotify(
                 SHCNE_UPDATEITEM,
-                SHCNF_PATHW | SHCNF_FLUSH,
+                SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
                 Some(lnk_wide.as_ptr().cast()),
                 None,
             );
@@ -531,9 +556,25 @@ mod windows_shortcuts {
         let _com = ComGuard::init()?;
         let expected_exe = normalize_windows_path(current_exe);
 
-        // First verify at least one shortcut actually belongs to this running binary
-        // before creating any .ico file on disk.
-        let mut matched = Vec::new();
+        // Compute the content-addressed target path in memory before scanning shortcuts so
+        // the read-only pass can skip already-matching shortcuts without opening STGM_READWRITE
+        // or writing an .ico file when no shortcut matches this binary.
+        let desired_ico = match png {
+            Some(bytes) => {
+                let ico = wrap_png_as_ico(bytes)?;
+                // Content-addressed filename busts Explorer's per-path icon cache on icon switch.
+                let path = dir.join(format!("{ICON_FILE_PREFIX}{:016x}.ico", fnv1a_64(&ico)));
+                Some((ico, path))
+            }
+            None => None,
+        };
+        let desired_icon = desired_ico
+            .as_ref()
+            .map(|(_, path)| strip_verbatim_prefix(path))
+            .unwrap_or_default();
+
+        let mut matched_any = false;
+        let mut to_update = Vec::new();
         for path in shortcuts {
             if !path.is_file() {
                 continue;
@@ -545,34 +586,36 @@ mod windows_shortcuts {
             let lnk_wide = HSTRING::from(path.as_os_str());
             let loaded = unsafe { persist.Load(PCWSTR(lnk_wide.as_ptr()), STGM_READ) };
             if loaded.is_ok() && shortcut_matches(&link, &expected_exe).unwrap_or(false) {
-                matched.push(path.clone());
+                matched_any = true;
+                let already_matches = read_icon_location(&link).is_ok_and(|(cur_icon, cur_idx)| {
+                    icon_matches_desired(&cur_icon, cur_idx, &desired_icon)
+                });
+                if !already_matches {
+                    to_update.push(path.clone());
+                }
             }
         }
-        if matched.is_empty() {
+        if !matched_any {
             return Ok(());
         }
 
-        let ico_path = match png {
-            Some(bytes) => Some(write_taskbar_ico(dir, bytes)?),
-            None => None,
-        };
-        let desired = ico_path
-            .as_deref()
-            .map(|p| {
-                let s = p.to_string_lossy();
-                s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
-            })
-            .unwrap_or_default();
+        if let Some((ico, ico_path)) = desired_ico.as_ref() {
+            ensure_taskbar_ico(dir, ico_path, ico)?;
+        }
 
-        for path in &matched {
-            if let Err(error) = update_shortcut_icon(path, &desired, &expected_exe) {
+        let mut all_updated = true;
+        for path in &to_update {
+            if let Err(error) = update_shortcut_icon(path, &desired_icon, &expected_exe) {
+                all_updated = false;
                 eprintln!(
                     "maka-workbench: skipping Windows shortcut icon update for {}: {error}",
                     path.display()
                 );
             }
         }
-        cleanup_stale_icos(dir, ico_path.as_deref());
+        if all_updated {
+            cleanup_stale_icos(dir, desired_ico.as_ref().map(|(_, path)| path.as_path()));
+        }
         Ok(())
     }
 
@@ -590,12 +633,14 @@ pub async fn apply(
 ) -> Result<(), String> {
     #[cfg(any(target_os = "macos", windows))]
     {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
         #[cfg(windows)]
         let shortcut_dir = data_dir.as_ref().map(|dir| dir.join("app-icons"));
         let png = match resolve_built_in(TARGET, BUILT_INS, &id) {
             Some(png) => png,
             None => {
-                run(this, data_dir, move |dir| {
+                run_with_owner(owner.clone(), data_dir, move |dir| {
                     resolve_applied_png(TARGET, BUILT_INS, &dir, &id)
                 })
                 .await?
@@ -607,6 +652,7 @@ pub async fn apply(
             use objc2_app_kit::{NSApplication, NSImage};
             use objc2_foundation::NSData;
 
+            let _ = owner;
             let png = png.ok_or("Could not resolve Dock icon")?;
             run_on_main_thread(move || {
                 let main = MainThreadMarker::new().ok_or("Dock icon requires the main thread")?;
@@ -623,7 +669,7 @@ pub async fn apply(
         }
         #[cfg(windows)]
         {
-            let shortcut_png = png.as_deref().map(ToOwned::to_owned);
+            let shortcut_png = png.clone();
             run_on_main_thread(move || {
                 nsh_platform_windows::set_application_icon(png.as_deref())
                     .map_err(|err| err.to_string())
@@ -631,16 +677,20 @@ pub async fn apply(
             .await
             .map_err(|err| err.to_string())??;
             if let Some(dir) = shortcut_dir {
-                let _ = tokio::task::spawn_blocking(move || {
-                    // Windows 11 Taskbar resolves icons from matching AppUserModelID shortcuts
-                    // rather than WM_SETICON; sync matching per-user shortcuts on a worker thread.
-                    if let Err(error) =
-                        windows_shortcuts::sync_applied_icon(&dir, shortcut_png.as_deref())
-                    {
-                        eprintln!(
-                            "maka-workbench: failed to sync Windows app icon shortcuts: {error}"
-                        );
-                    }
+                let _ = execute(owner, async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        // Windows 11 Taskbar resolves icons from matching AppUserModelID shortcuts
+                        // rather than WM_SETICON; sync matching per-user shortcuts on a worker thread.
+                        if let Err(error) =
+                            windows_shortcuts::sync_applied_icon(&dir, shortcut_png.as_deref())
+                        {
+                            eprintln!(
+                                "maka-workbench: failed to sync Windows app icon shortcuts: {error}"
+                            );
+                        }
+                    })
+                    .await;
+                    Ok(())
                 })
                 .await;
             }
@@ -941,9 +991,11 @@ mod tests {
             fs::write(&other_exe, b"")?;
 
             let matching = tmp.path().join("Maka.lnk");
+            let matching_desktop = tmp.path().join("MakaDesktop.lnk");
             let foreign_aumid = tmp.path().join("Other.lnk");
             let foreign_exe = tmp.path().join("DevMaka.lnk");
             create_shortcut(&matching, &exe, "org.apache.maka.desktop")?;
+            create_shortcut(&matching_desktop, &exe, "org.apache.maka.desktop")?;
             create_shortcut(&foreign_aumid, &exe, "com.example.other")?;
             create_shortcut(&foreign_exe, &other_exe, "org.apache.maka.desktop")?;
 
@@ -958,23 +1010,49 @@ mod tests {
                 .map(|(_, art, _)| *art)
                 .unwrap();
 
-            let all = vec![matching.clone(), foreign_aumid.clone(), foreign_exe.clone()];
+            let all = vec![
+                matching.clone(),
+                matching_desktop.clone(),
+                foreign_aumid.clone(),
+                foreign_exe.clone(),
+            ];
             windows_shortcuts::sync_shortcuts(&dir, Some(ink), &all, &exe)?;
 
             let (icon1, idx1, aumid1) = read_shortcut(&matching)?;
             assert_eq!(idx1, 0);
             assert_eq!(aumid1, "org.apache.maka.desktop");
             assert!(Path::new(&icon1).is_file(), "expected ICO file at {icon1}");
+            assert_eq!(read_shortcut(&matching_desktop)?.0, icon1);
             assert_eq!(read_shortcut(&foreign_aumid)?.0, "");
             assert_eq!(read_shortcut(&foreign_exe)?.0, "");
 
-            // Switching icons creates a fresh content-addressed ICO and cleans up the previous one.
+            // Re-applying the same icon stays purely read-only even if a shortcut is read-only.
+            let mut ro_perms = fs::metadata(&matching)?.permissions();
+            ro_perms.set_readonly(true);
+            fs::set_permissions(&matching, ro_perms)?;
+            windows_shortcuts::sync_shortcuts(&dir, Some(ink), &all, &exe)?;
+            assert!(Path::new(&icon1).is_file());
+
+            // When one matched shortcut fails to update (read-only), keep the previous ICO on disk
+            // so the un-updated shortcut does not end up pointing to a missing file.
             windows_shortcuts::sync_shortcuts(&dir, Some(gold), &all, &exe)?;
-            let (icon2, idx2, aumid2) = read_shortcut(&matching)?;
+            let (icon2, idx2, aumid2) = read_shortcut(&matching_desktop)?;
             assert_eq!(idx2, 0);
             assert_eq!(aumid2, "org.apache.maka.desktop");
             assert_ne!(icon1, icon2);
             assert!(Path::new(&icon2).is_file());
+            assert_eq!(read_shortcut(&matching)?.0, icon1);
+            assert!(
+                Path::new(&icon1).is_file(),
+                "stale ICO must be preserved when any shortcut fails to save"
+            );
+
+            // Once all shortcuts are writable and succeed, stale ICOs are cleaned up.
+            let mut rw_perms = fs::metadata(&matching)?.permissions();
+            rw_perms.set_readonly(false);
+            fs::set_permissions(&matching, rw_perms)?;
+            windows_shortcuts::sync_shortcuts(&dir, Some(gold), &all, &exe)?;
+            assert_eq!(read_shortcut(&matching)?.0, icon2);
             assert!(!Path::new(&icon1).exists());
 
             // Reverting to default (None) restores the executable's embedded icon and cleans up ICOs.
@@ -983,6 +1061,7 @@ mod tests {
             assert_eq!(icon3, "");
             assert_eq!(idx3, 0);
             assert_eq!(aumid3, "org.apache.maka.desktop");
+            assert_eq!(read_shortcut(&matching_desktop)?.0, "");
             assert!(!Path::new(&icon2).exists());
             Ok(())
         })();
@@ -990,5 +1069,30 @@ mod tests {
             unsafe { CoUninitialize() };
         }
         result
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn strips_verbatim_and_unc_prefixes_cleanly() {
+        assert_eq!(
+            windows_shortcuts::strip_verbatim_prefix(Path::new(r"\\?\C:\Users\demo\maka.exe")),
+            r"C:\Users\demo\maka.exe"
+        );
+        assert_eq!(
+            windows_shortcuts::strip_verbatim_prefix(Path::new(
+                r"\\?\UNC\fileserver\share\maka\app-icons\taskbar-1.ico"
+            )),
+            r"\\fileserver\share\maka\app-icons\taskbar-1.ico"
+        );
+        assert_eq!(
+            windows_shortcuts::strip_verbatim_prefix(Path::new(
+                r"\\?\unc\fileserver\share\maka.exe"
+            )),
+            r"\\fileserver\share\maka.exe"
+        );
+        assert_eq!(
+            windows_shortcuts::strip_verbatim_prefix(Path::new(r"C:\Users\demo\maka.exe")),
+            r"C:\Users\demo\maka.exe"
+        );
     }
 }
