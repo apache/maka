@@ -24,6 +24,7 @@ import {
   computeRoomRestoreScrollY,
   createSessionScrollPositionStore,
   isMissingHistoryAnchorError,
+  isTransientHistoryReadError,
   parseSessionReadingPosition,
   resolveConversationRestoreTarget,
 } from '../app/sessionScrollPositionCore.ts';
@@ -311,8 +312,52 @@ test('resolveConversationRestoreTarget respects allowTurnFallback and fragmentOf
   );
 });
 
-test('isMissingHistoryAnchorError distinguishes permanent anchor errors from transient disconnects', () => {
+test('failed storage writes keep in-memory position for the dirty session without blocking other sessions', async () => {
+  const m1 = { kind: 'room', messageId: 'm1', offset: 12, nearTail: false };
+  const m2 = { kind: 'room', messageId: 'm2', offset: 48, nearTail: false };
+  const otherDisk = { kind: 'room', messageId: 'o2', offset: 90, nearTail: false };
+  const backing = createMemoryStorage({
+    'scroll.room-a': JSON.stringify(m1),
+    'scroll.room-b': JSON.stringify(otherDisk),
+  });
+  let rejectWrites = true;
+  const flakyStorage = {
+    getItem: (key) => backing.getItem(key),
+    setItem: async (key, value) => {
+      if (rejectWrites && key === 'scroll.room-a') {
+        throw new Error('storage quota exceeded');
+      }
+      return backing.setItem(key, value);
+    },
+    removeItem: (key) => backing.removeItem(key),
+  };
+
+  const store = createSessionScrollPositionStore(flakyStorage, { keyPrefix: 'scroll.' });
+  assert.deepEqual(await store.loadRoom('room-a'), m1);
+
+  store.set('room-a', m2);
+  await store.whenIdle();
+
+  // Disk still holds m1, but this window must keep m2 instead of regressing to m1.
+  assert.deepEqual(store.peekRoom('room-a'), m2);
+  assert.deepEqual(await store.loadRoom('room-a'), m2);
+  // Unaffected sessions still read fresh values from storage.
+  assert.deepEqual(await store.loadRoom('room-b'), otherDisk);
+
+  // Once persistence succeeds again, normal cross-tab freshness resumes for room-a.
+  rejectWrites = false;
+  store.clear('room-a');
+  await store.whenIdle();
+  assert.equal(await store.loadRoom('room-a'), null);
+  await backing.setItem('scroll.room-a', JSON.stringify(m1));
+  assert.deepEqual(await store.loadRoom('room-a'), m1);
+});
+
+test('isMissingHistoryAnchorError and isTransientHistoryReadError separate anchor loss from transport disconnects', () => {
   assert.equal(isMissingHistoryAnchorError(new Error('agent_history_source_missing')), true);
+  assert.equal(isMissingHistoryAnchorError(new Error('agent_history_live_source_missing')), true);
+  assert.equal(isMissingHistoryAnchorError(new Error('agent_history_field_invalid')), true);
+  assert.equal(isMissingHistoryAnchorError(new Error('agent_history_display_field_missing')), true);
   assert.equal(isMissingHistoryAnchorError(new Error('agent_cursor_invalid')), true);
   assert.equal(isMissingHistoryAnchorError(new Error('invalid history read')), true);
   assert.equal(
@@ -329,6 +374,15 @@ test('isMissingHistoryAnchorError distinguishes permanent anchor errors from tra
   );
   assert.equal(isMissingHistoryAnchorError(new Error('client subscription cancelled')), false);
   assert.equal(isMissingHistoryAnchorError(new Error('Live updates ended.')), false);
+
+  const hostOffline = Object.assign(new Error('Connection to computer closed.'), {
+    name: 'HostOfflineError',
+  });
+  assert.equal(isTransientHistoryReadError(hostOffline), true);
+  assert.equal(isTransientHistoryReadError(new Error('agent_history_cancelled')), true);
+  assert.equal(isTransientHistoryReadError(new Error("Root 'root-1' is disconnected")), true);
+  assert.equal(isTransientHistoryReadError(new Error('agent_history_source_missing')), false);
+  assert.equal(isTransientHistoryReadError(new Error('invalid history read')), false);
 });
 
 test('room reading position round-trips scrollY across rows and above the first message', () => {

@@ -340,6 +340,7 @@ import {
 import {
   clearSessionReadingPosition,
   isMissingHistoryAnchorError,
+  isTransientHistoryReadError,
   loadConversationReadingPosition,
   resolveConversationRestoreTarget,
   saveSessionReadingPosition,
@@ -2121,10 +2122,10 @@ export function Conversation(props: ConversationProps) {
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = undefined;
   };
-  const resumeHistoryFollowing = (animated = false) => {
+  const resumeHistoryFollowing = (animated = false, clearBookmark = true) => {
     cancelPendingRestore();
     cancelScrollSave();
-    if (!props.compact) clearSessionReadingPosition(sessionId);
+    if (clearBookmark && !props.compact) clearSessionReadingPosition(sessionId);
     historyFollowPaused.set(false);
     innerReader.set(null);
     // Replace the list's reading anchor when manual scrolling reaches the end.
@@ -3282,8 +3283,8 @@ export function Conversation(props: ConversationProps) {
     }
     clearSessionReadingPosition(sessionId);
     cancelPendingRestore();
+    historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
     if (!atHistoryTail()) {
-      historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
       const tailOpened = await resetHistory(
         { kind: 'tail' },
         latestKnown || fallbackThrough || null,
@@ -3292,6 +3293,7 @@ export function Conversation(props: ConversationProps) {
       ).catch(() => false);
       if (!tailOpened || !alive || navigation() !== null || historyDestination.explicit) return;
     }
+    initialScrollDone = true;
     resumeHistoryFollowing(false);
   };
 
@@ -3389,11 +3391,13 @@ export function Conversation(props: ConversationProps) {
           try {
             opened = await resetHistory(savedDestination.position, observed.through);
           } catch (reason) {
+            const missingAnchor = isMissingHistoryAnchorError(reason);
             if (
               openingRow &&
               alive &&
               !historyDestination.explicit &&
-              (isMissingHistoryAnchorError(reason) || !isObservationCancelled(reason))
+              (missingAnchor ||
+                (!isObservationCancelled(reason) && !isTransientHistoryReadError(reason)))
             ) {
               historyDestination = { position: { kind: 'tail' }, explicit: false, failed: false };
               try {
@@ -3405,8 +3409,7 @@ export function Conversation(props: ConversationProps) {
                 throw reason;
               }
               if (opened && alive && !historyDestination.explicit) {
-                clearSessionReadingPosition(sessionId);
-                cancelPendingRestore();
+                resumeHistoryFollowing(false, missingAnchor);
               }
             } else {
               throw reason;

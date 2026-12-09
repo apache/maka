@@ -278,10 +278,27 @@ export function isMissingHistoryAnchorError(reason: unknown): boolean {
   const message = errorTextOf(reason);
   return (
     message.includes('agent_history_source_missing') ||
+    message.includes('agent_history_live_source_missing') ||
+    message.includes('agent_history_field_invalid') ||
+    message.includes('agent_history_display_field_missing') ||
     message.includes('agent_cursor_invalid') ||
     message.includes('invalid history read') ||
     message.includes('invalid event transition:') ||
     message.includes('Room message is outside the history cut')
+  );
+}
+
+export function isTransientHistoryReadError(reason: unknown): boolean {
+  if (
+    typeof reason === 'object' &&
+    reason !== null &&
+    (reason as { name?: unknown }).name === 'HostOfflineError'
+  ) {
+    return true;
+  }
+  const message = errorTextOf(reason);
+  return (
+    message.includes('agent_history_cancelled') || /Root '[^']+' is disconnected/.test(message)
   );
 }
 
@@ -297,6 +314,7 @@ export function createSessionScrollPositionStore(
   const inflightLoads = new Map<string, Promise<SessionReadingPosition | null>>();
   const queuedWrites = new Map<string, PendingWrite>();
   const activeWrites = new Map<string, Promise<void>>();
+  const dirtySessions = new Set<string>();
 
   const storageKey = (sessionId: string) => keyPrefix + sessionId;
   const bumpGeneration = (sessionId: string) => {
@@ -324,7 +342,9 @@ export function createSessionScrollPositionStore(
             } else {
               await storage.removeItem(storageKey(sessionId));
             }
+            dirtySessions.delete(sessionId);
           } catch {
+            dirtySessions.add(sessionId);
             continue;
           }
         }
@@ -337,7 +357,12 @@ export function createSessionScrollPositionStore(
 
   const load = async (sessionId: string): Promise<SessionReadingPosition | null> => {
     if (!sessionId) return null;
-    if (!storage || activeWrites.has(sessionId) || queuedWrites.has(sessionId)) {
+    if (
+      !storage ||
+      activeWrites.has(sessionId) ||
+      queuedWrites.has(sessionId) ||
+      dirtySessions.has(sessionId)
+    ) {
       return cache.get(sessionId) ?? null;
     }
     const existing = inflightLoads.get(sessionId);

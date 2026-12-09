@@ -53,6 +53,7 @@ import {
   clearSessionReadingPosition,
   computeRoomRestoreScrollY,
   isMissingHistoryAnchorError,
+  isTransientHistoryReadError,
   loadRoomReadingPosition,
   peekRoomReadingPosition,
   saveSessionReadingPosition,
@@ -1566,20 +1567,32 @@ export function RoomTimeline(props: {
         const readAroundOrFallbackTail = async (
           messageId: string,
           existingTail?: AgentRoomHistoryPage,
-        ): Promise<{ page: AgentRoomHistoryPage; matched: boolean }> => {
+        ): Promise<{
+          page: AgentRoomHistoryPage;
+          matched: boolean;
+          definitiveMissing: boolean;
+        }> => {
           try {
             const around = await read({ kind: 'around_message', messageId });
             if (around.items.some((message) => message.id === messageId)) {
-              return { page: around, matched: true };
+              return { page: around, matched: true, definitiveMissing: false };
             }
-            return { page: existingTail ?? (await read({ kind: 'tail' })), matched: false };
+            return {
+              page: existingTail ?? (await read({ kind: 'tail' })),
+              matched: false,
+              definitiveMissing: true,
+            };
           } catch (reason) {
             if (isMissingHistoryAnchorError(reason)) {
-              return { page: existingTail ?? (await read({ kind: 'tail' })), matched: false };
+              return {
+                page: existingTail ?? (await read({ kind: 'tail' })),
+                matched: false,
+                definitiveMissing: true,
+              };
             }
-            if (!isObservationCancelled(reason)) {
+            if (!isObservationCancelled(reason) && !isTransientHistoryReadError(reason)) {
               const tailPage = await read({ kind: 'tail' });
-              return { page: tailPage, matched: false };
+              return { page: tailPage, matched: false, definitiveMissing: false };
             }
             throw reason;
           }
@@ -1591,14 +1604,14 @@ export function RoomTimeline(props: {
             if (tailPage.items.some((message) => message.id === saved.messageId)) return tailPage;
             const resolved = await readAroundOrFallbackTail(saved.messageId, tailPage);
             if (resolved.matched) return resolved.page;
-            clearSessionReadingPosition(props.sessionId);
+            if (resolved.definitiveMissing) clearSessionReadingPosition(props.sessionId);
             cancelRoomRestore();
             atEnd.set(true);
             return resolved.page;
           }
           const resolved = await readAroundOrFallbackTail(saved.messageId);
           if (resolved.matched) return resolved.page;
-          clearSessionReadingPosition(props.sessionId);
+          if (resolved.definitiveMissing) clearSessionReadingPosition(props.sessionId);
           cancelRoomRestore();
           atEnd.set(true);
           return resolved.page;

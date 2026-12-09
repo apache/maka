@@ -29,6 +29,7 @@ export {
   captureRoomReadingPosition,
   computeRoomRestoreScrollY,
   isMissingHistoryAnchorError,
+  isTransientHistoryReadError,
   resolveConversationRestoreTarget,
   type ConversationReadingMode,
   type ConversationReadingPosition,
