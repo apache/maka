@@ -1137,36 +1137,15 @@ impl Call {
             let _ = root_resources
                 .pipes
                 .set(journal.observation().resources.clone());
-            let history_path = material_root.join(maka_agent_authority::executor::HISTORY_FILE);
-            let mut options = tokio::fs::OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            options.mode(0o600);
-            let mut history = options.open(&history_path).await.map_err(|e| {
-                Error::Provider(format!("Canonical history file creation failed: {e}"))
-            })?;
-            inputs
-                .write_history(request.task_id, journal.last_delivered_run(), &mut history)
+            history::HistoryDelivery::for_tools(&host_tools)
+                .apply(
+                    inputs.as_ref(),
+                    request.task_id,
+                    journal.last_delivered_run(),
+                    &material_root,
+                    &mut materials.message,
+                )
                 .await?;
-            tokio::io::AsyncWriteExt::flush(&mut history).await.map_err(|e| {
-                Error::Provider(format!("Canonical history file flush failed: {e}"))
-            })?;
-            if history
-                .metadata()
-                .await
-                .map_err(|error| Error::Provider(error.to_string()))?
-                .len()
-                != 0
-            {
-                let history_path = history_path.to_str().ok_or_else(|| {
-                    Error::Invalid("Private canonical history path must be UTF-8".into())
-                })?;
-                materials.message = format!(
-                    "Read the prior conversation context from this file before answering: {}\n\n--- Current user message ---\n{}",
-                    serde_json::to_string(history_path).expect("history path is JSON"),
-                    materials.message
-                );
-            }
             if cancellation.is_cancelled() || binding.observation_retired().is_cancelled() {
                 return Err(PrelaunchError::Other(Error::ObservationRetired));
             }

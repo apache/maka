@@ -18,10 +18,18 @@
  */
 
 use super::*;
+use crate::service::history::ReadableContextTail;
 use maka_agent_facts::{
     durable::{ExternalTaskId, RunId},
     input::MessageInput,
 };
+use std::path::Path;
+
+// Matches `external/attachments.rs` (`MAX_INLINE_EXTERNAL_TEXT_BYTES`, 64 KiB) so inlined
+// history observes the same CLI/JSON-RPC prompt frame bound as inlined text attachments.
+pub(super) const INLINE_HISTORY_MAX_BYTES: usize = 64 * 1024;
+const READ_TOOL_NAME: &str = "Read";
+const INLINE_TRUNCATION_NOTICE: &str = "[Earlier conversation context was truncated to fit the inline budget; use SessionRead or Recall when available if you need older messages.]";
 
 /// The Agent owner supplies canonical history and the actual queue consumer.
 /// A runtime ID, transcript or restored Request cannot recreate this capability.
@@ -38,6 +46,12 @@ pub(crate) trait Inputs: Send + Sync {
         last_delivered: Option<RunId>,
         writer: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     ) -> BoxFuture<'a, Result<(), Error>>;
+    fn read_history_tail<'a>(
+        &'a self,
+        task: ExternalTaskId,
+        last_delivered: Option<RunId>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<ReadableContextTail, Error>>;
     /// Observation only: dropping this future must not consume a queue entry.
     fn steering_ready(&self, task: ExternalTaskId) -> BoxFuture<'_, Result<(), Error>>;
     /// Atomically consume the ordered original queue prefix, close superseded
@@ -46,4 +60,231 @@ pub(crate) trait Inputs: Send + Sync {
         &self,
         task: ExternalTaskId,
     ) -> BoxFuture<'_, Result<Option<MessageInput>, Error>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistoryDelivery {
+    File,
+    Inline,
+}
+
+impl HistoryDelivery {
+    pub fn for_tools(tools: &tools::Tools) -> Self {
+        if tools.has_tool(READ_TOOL_NAME) {
+            Self::File
+        } else {
+            Self::Inline
+        }
+    }
+
+    pub async fn apply(
+        self,
+        inputs: &dyn Inputs,
+        task: ExternalTaskId,
+        last_delivered: Option<RunId>,
+        material_root: &Path,
+        message: &mut String,
+    ) -> Result<(), Error> {
+        match self {
+            Self::File => {
+                let history_path = material_root.join(maka_agent_authority::executor::HISTORY_FILE);
+                let mut options = tokio::fs::OpenOptions::new();
+                options.create_new(true).write(true);
+                #[cfg(unix)]
+                options.mode(0o600);
+                let mut history = options.open(&history_path).await.map_err(|e| {
+                    Error::Provider(format!("Canonical history file creation failed: {e}"))
+                })?;
+                inputs
+                    .write_history(task, last_delivered, &mut history)
+                    .await?;
+                tokio::io::AsyncWriteExt::flush(&mut history)
+                    .await
+                    .map_err(|e| {
+                        Error::Provider(format!("Canonical history file flush failed: {e}"))
+                    })?;
+                if history
+                    .metadata()
+                    .await
+                    .map_err(|error| Error::Provider(error.to_string()))?
+                    .len()
+                    != 0
+                {
+                    let history_path = history_path.to_str().ok_or_else(|| {
+                        Error::Invalid("Private canonical history path must be UTF-8".into())
+                    })?;
+                    *message = format!(
+                        "Read the prior conversation context from this file before answering: {}\n\n--- Current user message ---\n{}",
+                        serde_json::to_string(history_path).expect("history path is JSON"),
+                        message
+                    );
+                }
+            }
+            Self::Inline => {
+                let tail = inputs
+                    .read_history_tail(task, last_delivered, INLINE_HISTORY_MAX_BYTES)
+                    .await?;
+                if let Some(inlined) = format_inline_history(&tail, message) {
+                    *message = inlined;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn format_inline_history(tail: &ReadableContextTail, message: &str) -> Option<String> {
+    let body = tail.text.trim_matches(['\r', '\n']);
+    if !tail.truncated && body.is_empty() {
+        return None;
+    }
+    let mut rendered = String::from("--- Prior conversation context ---\n");
+    if tail.truncated {
+        rendered.push_str(INLINE_TRUNCATION_NOTICE);
+        if !body.is_empty() {
+            rendered.push('\n');
+            rendered.push_str(body);
+        }
+    } else {
+        rendered.push_str(body);
+    }
+    rendered.push_str("\n\n--- Current user message ---\n");
+    rendered.push_str(message);
+    Some(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    struct StubInputs {
+        file_text: String,
+        tail: ReadableContextTail,
+    }
+
+    impl Inputs for StubInputs {
+        fn artifacts(
+            &self,
+        ) -> (
+            maka_agent_state::artifacts::ArtifactStore,
+            maka_agent_state::artifacts::SessionScope,
+        ) {
+            unreachable!("artifacts unused in history delivery tests")
+        }
+
+        fn write_history<'a>(
+            &'a self,
+            _task: ExternalTaskId,
+            _last_delivered: Option<RunId>,
+            writer: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        ) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async move {
+                if !self.file_text.is_empty() {
+                    writer
+                        .write_all(self.file_text.as_bytes())
+                        .await
+                        .map_err(|error| Error::Provider(error.to_string()))?;
+                }
+                Ok(())
+            })
+        }
+
+        fn read_history_tail<'a>(
+            &'a self,
+            _task: ExternalTaskId,
+            _last_delivered: Option<RunId>,
+            _max_bytes: usize,
+        ) -> BoxFuture<'a, Result<ReadableContextTail, Error>> {
+            Box::pin(async move {
+                Ok(ReadableContextTail {
+                    text: self.tail.text.clone(),
+                    truncated: self.tail.truncated,
+                })
+            })
+        }
+
+        fn steering_ready(&self, _task: ExternalTaskId) -> BoxFuture<'_, Result<(), Error>> {
+            unreachable!("steering unused in history delivery tests")
+        }
+
+        fn take_steering(
+            &self,
+            _task: ExternalTaskId,
+        ) -> BoxFuture<'_, Result<Option<MessageInput>, Error>> {
+            unreachable!("steering unused in history delivery tests")
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_delivery_skips_history_file_and_formats_empty_and_truncated_tails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history_path = dir
+            .path()
+            .join(maka_agent_authority::executor::HISTORY_FILE);
+
+        let empty = StubInputs {
+            file_text: String::new(),
+            tail: ReadableContextTail {
+                text: String::new(),
+                truncated: false,
+            },
+        };
+        let mut msg = String::from("hello");
+        HistoryDelivery::Inline
+            .apply(&empty, ExternalTaskId::new(), None, dir.path(), &mut msg)
+            .await
+            .expect("empty inline delivery");
+        assert_eq!(msg, "hello");
+        assert!(!history_path.exists());
+
+        let truncated = StubInputs {
+            file_text: String::new(),
+            tail: ReadableContextTail {
+                text: "\n[assistant]\nBody: latest reply\n".into(),
+                truncated: true,
+            },
+        };
+        let mut msg = String::from("follow-up");
+        HistoryDelivery::Inline
+            .apply(
+                &truncated,
+                ExternalTaskId::new(),
+                None,
+                dir.path(),
+                &mut msg,
+            )
+            .await
+            .expect("truncated inline delivery");
+        assert!(!history_path.exists());
+        assert!(msg.contains(INLINE_TRUNCATION_NOTICE));
+        assert!(msg.contains("[assistant]\nBody: latest reply"));
+        assert!(msg.ends_with("\n\n--- Current user message ---\nfollow-up"));
+    }
+
+    #[tokio::test]
+    async fn file_delivery_writes_canonical_history_when_non_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inputs = StubInputs {
+            file_text: "\n[user]\nBody: prior turn\n".into(),
+            tail: ReadableContextTail {
+                text: String::new(),
+                truncated: false,
+            },
+        };
+        let mut msg = String::from("next");
+        HistoryDelivery::File
+            .apply(&inputs, ExternalTaskId::new(), None, dir.path(), &mut msg)
+            .await
+            .expect("file delivery");
+        let history_path = dir
+            .path()
+            .join(maka_agent_authority::executor::HISTORY_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&history_path).expect("canonical history file"),
+            "\n[user]\nBody: prior turn\n"
+        );
+        assert!(msg.starts_with("Read the prior conversation context from this file"));
+        assert!(msg.ends_with("\n\n--- Current user message ---\nnext"));
+    }
 }
