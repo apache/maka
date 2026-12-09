@@ -262,21 +262,14 @@ fn bind_images(
     let session_scope = ArtifactReadScope::from(session.clone());
     let mut seen = BTreeSet::new();
     for image in images {
-        let (material, relative_path, already_in_run) = match verify_image(
-            c,
-            run,
-            spec,
-            &run_scope,
-            &session,
-            &session_scope,
-            image,
-        ) {
-            Ok(verified) => verified,
-            Err(StoreError::InvalidTransition(_)) if on_invalid == InvalidImagePolicy::Skip => {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
+        let (material, relative_path, already_in_run) =
+            match verify_image(c, run, spec, &run_scope, &session, &session_scope, image) {
+                Ok(verified) => verified,
+                Err(StoreError::InvalidTransition(_)) if on_invalid == InvalidImagePolicy::Skip => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
         if already_in_run && !rebind_in_run {
             continue;
         }
@@ -348,6 +341,11 @@ fn verify_image(
     };
     if material.record.artifact.mime_type.as_deref() != Some(image.mime_type.as_str()) {
         return Err(invalid("Cell image MIME differs from original artifact"));
+    }
+    if material.record.artifact.kind != maka_agent_facts::artifact::ArtifactKind::Image
+        || maka_agent_facts::tool_output::normalize_image_mime(&image.mime_type).is_none()
+    {
+        return Err(invalid("Cell image requires a supported image artifact"));
     }
     Ok((material, relative_path.clone(), already_in_run))
 }

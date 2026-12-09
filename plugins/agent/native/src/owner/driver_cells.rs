@@ -2860,6 +2860,35 @@ mod tests {
         );
         artifacts.upload(upload).await.expect("commit upload");
 
+        let pdf_bytes = b"%PDF-1.4\n%fake-pdf".to_vec();
+        let pdf_logical_id = "upload-pdf-1";
+        let pdf_upload_id = maka_agent_facts::artifact::upload_artifact_id(session, pdf_logical_id);
+        let pdf_artifact = Artifact {
+            id: pdf_upload_id.clone(),
+            session_id: session.into(),
+            turn_id: format!("upload_{pdf_logical_id}"),
+            created_at: 1_796_804_700_001,
+            name: "spec.pdf".into(),
+            kind: ArtifactKind::Pdf,
+            size_bytes: pdf_bytes.len() as u64,
+            mime_type: Some("application/pdf".into()),
+            source: ArtifactSource::UserUpload,
+            summary: Some(maka_agent_facts::artifact::content_digest(&pdf_bytes)),
+        };
+        artifacts
+            .upload(Upload::new(
+                SessionScope {
+                    owner: owner.clone(),
+                    session: session.into(),
+                },
+                "upload-op-pdf".into(),
+                pdf_logical_id.into(),
+                pdf_artifact,
+                pdf_bytes,
+            ))
+            .await
+            .expect("commit pdf upload");
+
         // Admit Run 1 and terminate it.
         let run1_spec = test_run_spec(session, &owner, "turn-1", &placeholder_ref, &input_ref);
         let run1_admission = Admission::new(
@@ -2931,13 +2960,22 @@ mod tests {
                 relative_path: upload_id,
             },
         };
+        let pdf_as_img = ImageOutput {
+            detail: None,
+            mime_type: "application/pdf".into(),
+            reference: StorageRef::SessionFile {
+                session_id: session.into(),
+                relative_path: pdf_upload_id,
+            },
+        };
 
         let verify_result = tokio::task::spawn_blocking(move || {
             let ok = authorizer.verify(&uploaded_img);
             let bad_mime = authorizer.verify(&tampered_mime);
             let bad_forged = authorizer.verify(&forged_img);
             let bad_foreign = authorizer.verify(&foreign_img);
-            (ok, bad_mime, bad_forged, bad_foreign)
+            let bad_pdf = authorizer.verify(&pdf_as_img);
+            (ok, bad_mime, bad_forged, bad_foreign, bad_pdf)
         })
         .await
         .expect("blocking verify");
@@ -2954,6 +2992,10 @@ mod tests {
         assert!(matches!(
             verify_result.3,
             Err(ImageAuthorizationError::Rejected(msg)) if msg.contains("session copy")
+        ));
+        assert!(matches!(
+            verify_result.4,
+            Err(ImageAuthorizationError::Rejected(msg)) if msg.contains("supported image artifact")
         ));
 
         // Start a real cell on Run 2, attempt to publish a Completed event with a forged image
