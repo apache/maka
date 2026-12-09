@@ -467,3 +467,318 @@ async fn bot_reports_a_worker_on_its_current_route() {
     }
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_controls_existing_sessions_tools_and_prompt() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let other_id = Arc::new(Mutex::new(String::new()));
+    let other_models = Arc::new(Mutex::new(Vec::<String>::new()));
+    let bot_system_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let tool_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let mock_other_id = other_id.clone();
+    let mock_other_models = other_models.clone();
+    let mock_bot_prompts = bot_system_prompts.clone();
+    let mock_tool_outputs = tool_outputs.clone();
+    let mock_nonce = nonce.clone();
+
+    let server =
+        MockAiBuilder::new()
+            .control(ControlPlaneConfig {
+                models: vec![
+                    ModelEntry::simple("gpt-4.1"),
+                    ModelEntry::simple("gpt-4.1-mini"),
+                ],
+                ..Default::default()
+            })
+            .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+                let text = message_text(request);
+                let tool_results: Vec<&str> = request
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == NormalizedRole::Tool)
+                    .map(|m| m.text.as_str())
+                    .collect();
+
+                if text.contains(&format!("existing-other-{mock_nonce}")) {
+                    mock_other_models
+                        .lock()
+                        .unwrap()
+                        .push(request.model.clone());
+                    return TurnPlan::new()
+                        .with_response_id("other-done")
+                        .push_text("other-done")
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::Stop);
+                }
+
+                if text.contains(&format!("coord-{mock_nonce}")) {
+                    if let Some(sys) = request.messages.iter().find(|m| {
+                        matches!(m.role, NormalizedRole::System | NormalizedRole::Developer)
+                    }) {
+                        mock_bot_prompts.lock().unwrap().push(sys.text.clone());
+                    }
+                    let target = mock_other_id.lock().unwrap().clone();
+                    match tool_results.len() {
+                        0 => {
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-0")
+                                .push_tool_call(
+                                    "c_search",
+                                    "tool_search",
+                                    json!({
+                                        "query": "SessionManage NoteSearch SessionSend",
+                                        "limit": 10,
+                                    }),
+                                )
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        1 => {
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-1")
+                                .push_tool_call(
+                                    "c_manage",
+                                    "SessionManage",
+                                    json!({
+                                        "sessionId": target,
+                                        "action": { "kind": "update", "title": "Renamed by Bot" },
+                                    }),
+                                )
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        2 => {
+                            mock_tool_outputs
+                                .lock()
+                                .unwrap()
+                                .push(tool_results[1].to_owned());
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-2")
+                                .push_tool_call("c_note", "NoteSearch", json!({}))
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        3 => {
+                            mock_tool_outputs
+                                .lock()
+                                .unwrap()
+                                .push(tool_results[2].to_owned());
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-3")
+                                .push_tool_call(
+                                    "c_send",
+                                    "SessionSend",
+                                    json!({
+                                        "sessionId": target,
+                                        "message": format!("existing-other-{mock_nonce}"),
+                                        "delivery": "queue",
+                                        "onComplete": "none",
+                                    }),
+                                )
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        4 => {
+                            mock_tool_outputs
+                                .lock()
+                                .unwrap()
+                                .push(tool_results[3].to_owned());
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-4")
+                                .push_tool_call("c_web", "WebSearch", json!({ "query": "blocked" }))
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        5 => {
+                            mock_tool_outputs
+                                .lock()
+                                .unwrap()
+                                .push(tool_results[4].to_owned());
+                            return TurnPlan::new()
+                                .with_response_id("bot-step-5")
+                                .push_tool_call("c_sleep", "sleep", json!({}))
+                                .with_usage(Usage::new(10, 5))
+                                .finish(FinishReason::ToolCalls);
+                        }
+                        _ => {}
+                    }
+                }
+
+                TurnPlan::new()
+                    .with_response_id("fallback")
+                    .push_text("ok")
+                    .with_usage(Usage::new(5, 2))
+                    .finish(FinishReason::Stop)
+            })
+            .start()
+            .await
+            .unwrap();
+
+    let base = server.base_url();
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &base).await;
+
+    let opened = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({"title": "Coordinator Bot"}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(opened["kind"], "opened", "{opened}");
+    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+
+    // Bot supports session-level system prompt read/write.
+    let bot_meta = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({"sessionId": bot}),
+        Attachments::new(),
+    )
+    .await;
+    let prompt_saved = call(
+        &client,
+        "agent",
+        "setSystemPrompt",
+        json!({
+            "sessionId": bot,
+            "expectedRevision": bot_meta["session"]["revision"],
+            "prompt": format!("BOT_CUSTOM_PROMPT_{nonce}"),
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(prompt_saved["kind"], "committed", "{prompt_saved}");
+    let prompt_read = call(
+        &client,
+        "agent",
+        "systemPrompt",
+        json!({"sessionId": bot}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        prompt_read["prompt"].as_str(),
+        Some(format!("BOT_CUSTOM_PROMPT_{nonce}").as_str())
+    );
+
+    // Bot is eligible for automatic memory controls.
+    let auto_mem = call(
+        &client,
+        "agent",
+        "setAutomaticMemory",
+        json!({ "sessionId": bot, "enabled": true }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(auto_mem["enabled"], true, "{auto_mem}");
+
+    // Independent user-created session using gpt-4.1-mini (different from Bot's gpt-4.1).
+    let created_other = call(
+        &client,
+        "agent",
+        "create",
+        json!({
+            "title": "Independent Session",
+            "labels": [],
+            "workspace": { "kind": "directory", "path": sandbox.home.to_string_lossy() },
+            "backend": {
+                "kind": "model",
+                "connectionId": connection,
+                "modelId": "gpt-4.1-mini",
+                "thinkingLevel": null,
+            },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(created_other["kind"], "created", "{created_other}");
+    let other = created_other["session"]["id"].as_str().unwrap().to_owned();
+    *other_id.lock().unwrap() = other.clone();
+
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("coord-{nonce}"),
+            "delivery": "queue",
+            "backend": {
+                "kind": "model",
+                "connectionId": connection,
+                "modelId": "gpt-4.1",
+                "thinkingLevel": null,
+            },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    // Wait for the independent session to finish the message Bot sent to it.
+    for _ in 0..200 {
+        if !other_models.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        bot_system_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains(&format!("BOT_CUSTOM_PROMPT_{nonce}"))),
+        "Bot custom system prompt must be delivered alongside Bot instructions"
+    );
+
+    let other_after = call(
+        &client,
+        "agent",
+        "sessionRead",
+        json!({"sessionId": other}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        other_after["session"]["title"], "Renamed by Bot",
+        "Bot must be able to manage non-child sessions via SessionManage"
+    );
+
+    assert_eq!(
+        other_models.lock().unwrap().as_slice(),
+        ["gpt-4.1-mini"],
+        "Bot SessionSend must preserve target session's configured model instead of overwriting with Bot's model"
+    );
+
+    let outputs = tool_outputs.lock().unwrap();
+    assert!(
+        outputs.len() >= 4,
+        "expected 4 recorded tool results before sleep, got {}",
+        outputs.len()
+    );
+    assert!(
+        !outputs[1].contains("unavailable") && !outputs[1].contains("not found"),
+        "NoteSearch must be admitted for Bot, got: {}",
+        outputs[1]
+    );
+    assert!(
+        outputs[3].to_lowercase().contains("unavailable")
+            || outputs[3].to_lowercase().contains("not found")
+            || outputs[3].to_lowercase().contains("unknown")
+            || outputs[3].to_lowercase().contains("denied"),
+        "WebSearch must remain excluded from Bot coordinator tools, got: {}",
+        outputs[3]
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}

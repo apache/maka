@@ -254,18 +254,6 @@ impl Owner {
         scope: &Scope,
     ) -> Result<NativeMutation<SendResult>, String> {
         validate_id(&input.session_id)?;
-        if self.settings.bot {
-            self.bot.load().await.map_err(|e| e.to_string())?;
-        }
-        if scope
-            .identity
-            .agent()
-            .is_some_and(|caller| self.bot.is(&caller.session_id))
-        {
-            return Ok(NativeMutation::Returned(SendResult::NotYourWorker {
-                session_id: input.session_id,
-            }));
-        }
         let mut manifests = Vec::new();
         let mut stream_attachments = Attachments::new();
         if !input.attachments.is_empty() {

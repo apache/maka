@@ -229,7 +229,6 @@ impl Owner {
             || config.incognito
             || config.parent_session_id.is_some()
             || config.tools.is_some()
-            || self.bot.is(&input.session_id)
             || maka_agent_state::room::RoomStore::new(writer.clone(), self.run_owner())
                 .exists(&input.session_id)
                 .await

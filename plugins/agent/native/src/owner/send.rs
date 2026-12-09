@@ -296,14 +296,17 @@ impl Owner {
         }
         workspace::validate(&session.configuration.workspace, &self.managed_worktrees).await?;
         let mut selection = selection.or_else(|| session.configuration.backend.clone());
-        if session
-            .configuration
-            .applied_role
-            .as_ref()
-            .and_then(|r| r.backend.as_ref())
-            .is_none()
+        if selection.is_none() {
+            selection = self.remembered_backend(id).await?;
+        }
+        if selection.is_none()
+            && let Some(caller) = parent.identity.agent()
         {
-            selection = self.use_bot_model(parent, selection).await?;
+            selection = self
+                .return_route(caller)
+                .await
+                .ok()
+                .map(|route| route.backend.preference());
         }
         let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
         let (model, executor) = match selection {
@@ -359,9 +362,10 @@ impl Owner {
         let mcp_floor = self
             .capture_sandbox(&mcp_configuration, parent.sandbox_floor())
             .await?;
+        let is_bot = self.settings.bot && self.bot.is(id);
         let read_only_discovery =
             self.scheduler.investigation_profile(id) == Some(DiscoveryWorkerTools::ReadOnly);
-        let selected_catalog = if read_only_discovery || (external && !host_bridge) {
+        let selected_catalog = if read_only_discovery || is_bot || (external && !host_bridge) {
             self.mcp_projects.base()
         } else {
             match self
@@ -375,7 +379,7 @@ impl Owner {
                 }
             }
         };
-        let selected_catalog = if read_only_discovery {
+        let selected_catalog = if read_only_discovery || is_bot {
             selected_catalog
         } else {
             self.mcp_projects.with_client(id, selected_catalog)?
@@ -387,7 +391,6 @@ impl Owner {
         let advertise_roles = allowed_tools
             .as_deref()
             .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
-        let is_bot = self.settings.bot && self.bot.is(id);
         let behavior = self.bot_behavior(
             id,
             self.capture_behavior(
@@ -396,9 +399,7 @@ impl Owner {
                 &snapshot,
                 language,
                 session.configuration.applied_role.as_ref(),
-                (!is_bot)
-                    .then_some(session.configuration.system_prompt.as_deref())
-                    .flatten(),
+                session.configuration.system_prompt.as_deref(),
                 advertise_roles,
             )
             .await?,
@@ -413,8 +414,7 @@ impl Owner {
                 maka_capabilities::call::Identity::Native
                     | maka_capabilities::call::Identity::Remote { .. }
             );
-        let memory_admission =
-            self.memory_admission(id, &session.configuration, user_run, &snapshot);
+        let memory_admission = self.memory_admission(&session.configuration, user_run, &snapshot);
         let pinned = if matches!(pins, PinCapture::NewRun | PinCapture::Continuation)
             && memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled
         {
@@ -590,11 +590,6 @@ impl Owner {
         parent: &maka_capabilities::call::Scope,
     ) -> Result<PreparedSend, String> {
         self.require_execution(&input.session_id).await?;
-        if !self.may_control(parent, &input.session_id).await? {
-            return Ok(PreparedSend::Returned(SendResult::NotYourWorker {
-                session_id: input.session_id,
-            }));
-        }
         let completion_request = self
             .completion_request(parent, &input.session_id, input.on_complete)
             .await?;

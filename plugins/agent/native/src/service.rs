@@ -327,12 +327,6 @@ impl Handler for Agent {
             "stop" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 let input: Stop = decode(input)?;
-                if !owner
-                    .may_control(context.scope(), &input.session_id)
-                    .await?
-                {
-                    return Ok(HandlerValue::Json(encode(Stopped { requested: false })?));
-                }
                 owner
                     .prepare_stop_run(&input.session_id, input.run_id, operation, context.scope())
                     .await?

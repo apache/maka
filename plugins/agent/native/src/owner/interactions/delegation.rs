@@ -73,11 +73,17 @@ impl Owner {
         let Some(session) = session.filter(|session| !session.archived) else {
             return Ok(Some(InteractionRejection::Unavailable));
         };
+        if self.settings.bot {
+            self.bot.load().await.map_err(|error| error.to_string())?;
+        }
         match &scope.identity {
             Identity::Remote { .. } => Ok(None),
             Identity::Agent { execution, .. }
                 if session.configuration.parent_session_id.as_deref()
-                    == Some(execution.session_id.as_str()) =>
+                    == Some(execution.session_id.as_str())
+                    || (self.settings.bot
+                        && self.bot.is(&execution.session_id)
+                        && target != execution.session_id) =>
             {
                 self.access_for_scope(scope).await?;
                 Ok(None)

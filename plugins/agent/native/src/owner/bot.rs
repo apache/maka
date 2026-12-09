@@ -37,7 +37,9 @@ use std::sync::{OnceLock, RwLock, Weak};
 pub(super) const SEND_USER: &str = "SendUser";
 /// Ends the Turn and waits for events; it has no duration.
 pub(super) const SLEEP: &str = "sleep";
-/// Coordination tools admitted for the Bot, within its configured Session ceiling.
+/// Fast, non-blocking coordination and personal-assistant tools admitted for the Bot
+/// within its configured Session ceiling. Heavy execution tools stay out so Bot turns
+/// stay responsive and delegate hands-on work to worker conversations.
 pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "ScheduledTask",
     "DiscoveryMemory",
@@ -47,23 +49,24 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "Recall",
     "RecallMaterial",
     "RecallMore",
+    "RememberConversation",
+    "RequestMemoryExtraction",
+    "NoteSearch",
+    "NoteRead",
+    "NotePatch",
     "todo_read",
     "todo_write",
     "Skill",
     "SkillSearch",
     "ModelList",
     "AgentRole",
-    // Reading the user's conversations is open to the Bot. Tools that change or
-    // message a conversation are deliberately absent until their confirmation
-    // tiers and ownership checks exist.
     "SessionList",
     "SessionRead",
-    // Delegation: the Bot may create workers and send to, respond to, or stop only
-    // conversations it created itself (checked against `parentSessionId`).
     "SessionCreate",
     "SessionSend",
     "SessionRespond",
     "SessionStop",
+    "SessionManage",
 ];
 const PAGE: usize = 100;
 const RECORD_KEY: &str = "bot";
@@ -909,40 +912,6 @@ impl Owner {
     pub fn bot_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.bot.changed.subscribe()
     }
-    async fn bot_worker(
-        &self,
-        source: &maka_agent_facts::durable::ExecutionIdentity,
-        session: &str,
-    ) -> Result<bool, String> {
-        if !self.bot.is(&source.session_id) || !self.owns(session) {
-            return Ok(false);
-        }
-        let stored = self
-            .store
-            .get_session::<StoredSessionConfiguration>(session)
-            .await
-            .map_err(|_| "agent_store_unavailable")?;
-        Ok(stored.is_some_and(|stored| {
-            stored.configuration.parent_session_id.as_deref() == Some(source.session_id.as_str())
-        }))
-    }
-    /// Controls that act on a conversation (send, stop) are limited, for the Bot,
-    /// to the workers it created. Other callers are unaffected.
-    pub(crate) async fn may_control(
-        &self,
-        scope: &maka_capabilities::call::Scope,
-        session: &str,
-    ) -> Result<bool, String> {
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| error.to_string())?;
-        }
-        match scope.identity.agent() {
-            Some(source) if self.bot.is(&source.session_id) => {
-                self.bot_worker(source, session).await
-            }
-            _ => Ok(true),
-        }
-    }
     pub async fn mark_bot_read(&self, input: BotMarkRead) -> Result<BotOutbox, String> {
         if !self.owns(&input.session_id) || !self.bot.is_or_was(&input.session_id).await? {
             return Err("bot_session_unavailable".into());
@@ -1070,6 +1039,14 @@ const ABILITIES: &[Ability] = &[
         render: |language, _| maka_agent_facts::i18n::bot::ability_recall(language).to_owned(),
     },
     Ability {
+        tools: &["RememberConversation", "RequestMemoryExtraction"],
+        render: |language, members| maka_agent_facts::i18n::bot::ability_memory(language, members),
+    },
+    Ability {
+        tools: &["NoteSearch", "NoteRead", "NotePatch"],
+        render: |language, members| maka_agent_facts::i18n::bot::ability_notes(language, members),
+    },
+    Ability {
         tools: &["todo_read", "todo_write"],
         render: |language, members| {
             maka_agent_facts::i18n::bot::ability_checklist(language, members)
@@ -1099,6 +1076,7 @@ const ABILITIES: &[Ability] = &[
             "SessionSend",
             "SessionRespond",
             "SessionStop",
+            "SessionManage",
         ],
         render: |language, members| {
             maka_agent_facts::i18n::bot::ability_session_control(language, members)

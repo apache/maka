@@ -1554,16 +1554,6 @@ impl Owner {
         operation: &RecoveryRef,
         scope: &Scope,
     ) -> Result<NativeMutation<SessionStopOutput>, String> {
-        if !self
-            .may_control(scope, &input.session_id)
-            .await
-            .map_err(humanize_agent_error)?
-        {
-            return Ok(NativeMutation::Returned(SessionStopOutput {
-                requested: false,
-                run_id: None,
-            }));
-        }
         let target_run = match input.run_id {
             Some(run) => Some(run),
             None => {
@@ -1607,14 +1597,6 @@ impl Owner {
                 pinned,
                 expected_revision,
             } => {
-                if scope.identity.agent().is_some()
-                    && !self
-                        .may_control(scope, &session_id)
-                        .await
-                        .map_err(humanize_agent_error)?
-                {
-                    return Err(humanize_agent_error("agent_not_your_worker".into()));
-                }
                 let current = self
                     .scoped_session(scope, &session_id)
                     .await
@@ -1651,14 +1633,6 @@ impl Owner {
                 prompt,
                 expected_revision,
             } => {
-                if scope.identity.agent().is_some()
-                    && !self
-                        .may_control(scope, &session_id)
-                        .await
-                        .map_err(humanize_agent_error)?
-                {
-                    return Err(humanize_agent_error("agent_not_your_worker".into()));
-                }
                 let rev = match expected_revision {
                     Some(r) => r,
                     None => {
@@ -1693,14 +1667,6 @@ impl Owner {
             SessionManageAction::Archive { expected_revision }
             | SessionManageAction::Restore { expected_revision }
             | SessionManageAction::Remove { expected_revision } => {
-                if scope.identity.agent().is_some()
-                    && !self
-                        .may_control(scope, &session_id)
-                        .await
-                        .map_err(humanize_agent_error)?
-                {
-                    return Err(humanize_agent_error("agent_not_your_worker".into()));
-                }
                 let action = match input.action {
                     SessionManageAction::Archive { .. } => SessionAction::Archive,
                     SessionManageAction::Restore { .. } => SessionAction::Restore,

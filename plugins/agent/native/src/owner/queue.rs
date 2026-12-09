@@ -512,8 +512,7 @@ impl Owner {
                 let eligible = matches!(queued.spec.backend, BackendSpec::Model { .. })
                     && queued.spec.workspace == current.configuration.workspace.path
                     && queued.spec.permission_basis == current.configuration.permission_basis();
-                let kind =
-                    self.memory_admission(session, &current.configuration, eligible, &policy);
+                let kind = self.memory_admission(&current.configuration, eligible, &policy);
                 queued.spec.memory_admission = kind;
                 queued.spec.memory_projection = None;
                 if kind == MemoryAdmission::Enabled {

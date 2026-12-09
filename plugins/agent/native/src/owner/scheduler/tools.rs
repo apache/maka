@@ -376,9 +376,13 @@ impl Owner {
             }
             return Ok(receipt["result"].clone());
         }
+        if self.settings.bot {
+            self.bot.load().await.map_err(reason)?;
+        }
+        let is_bot = self.settings.bot && self.bot.is(&context.execution.session_id);
         let mut catalog = self.scheduler.load().await?;
         if let Input::List { after } = &input {
-            let mut tasks = catalog.plans.values().filter(|saved| after.as_ref().is_none_or(|after| saved.plan.task.id > *after) && matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id))
+            let mut tasks = catalog.plans.values().filter(|saved| after.as_ref().is_none_or(|after| saved.plan.task.id > *after) && (is_bot || matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)))
                 .take(21).map(Saved::summary).collect::<Vec<_>>();
             let more = tasks.len() > 20;
             tasks.truncate(20);
@@ -550,7 +554,8 @@ impl Owner {
                 if saved.plan.edit_revision != revision {
                     return Err("scheduler_revision_changed".into());
                 }
-                if !matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)
+                if !is_bot
+                    && !matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)
                 {
                     return Err("scheduler_task_outside_conversation".into());
                 }
