@@ -17,10 +17,13 @@
  * under the License.
  */
 
-export interface MessageExportSelectionState {
-  readonly active: boolean;
-  readonly selectedIds: ReadonlySet<string>;
-}
+export type MessageExportSelectionState =
+  | { readonly kind: 'idle' }
+  | {
+      readonly kind: 'selecting';
+      readonly epoch: number;
+      readonly selectedIds: ReadonlySet<string>;
+    };
 
 export interface ExportableHistoryRowLike {
   field: string;
@@ -76,36 +79,47 @@ export function isRoomMessageExportable(
 }
 
 export function createInitialMessageExportSelection(): MessageExportSelectionState {
-  return { active: false, selectedIds: new Set() };
+  return { kind: 'idle' };
 }
 
-export function enterMessageExportSelection(initialId?: string): MessageExportSelectionState {
+export function enterMessageExportSelection(
+  initialId?: string,
+  epoch = 1,
+): MessageExportSelectionState {
   const selectedIds = new Set<string>();
   const normalized = initialId?.trim();
   if (normalized) selectedIds.add(normalized);
-  return { active: true, selectedIds };
+  return { kind: 'selecting', epoch, selectedIds };
 }
 
 export function exitMessageExportSelection(): MessageExportSelectionState {
-  return { active: false, selectedIds: new Set() };
+  return { kind: 'idle' };
+}
+
+export function exitMessageExportSelectionIfEpoch(
+  state: MessageExportSelectionState,
+  expectedEpoch: number,
+): MessageExportSelectionState {
+  if (state.kind !== 'selecting' || state.epoch !== expectedEpoch) return state;
+  return { kind: 'idle' };
 }
 
 export function toggleMessageExportSelection(
   state: MessageExportSelectionState,
   id: string,
 ): MessageExportSelectionState {
-  if (!state.active || !id) return state;
+  if (state.kind !== 'selecting' || !id) return state;
   const next = new Set(state.selectedIds);
   if (next.has(id)) next.delete(id);
   else next.add(id);
-  return { active: true, selectedIds: next };
+  return { kind: 'selecting', epoch: state.epoch, selectedIds: next };
 }
 
 export function clearMessageExportSelection(
   state: MessageExportSelectionState,
 ): MessageExportSelectionState {
-  if (!state.active || state.selectedIds.size === 0) return state;
-  return { active: true, selectedIds: new Set() };
+  if (state.kind !== 'selecting' || state.selectedIds.size === 0) return state;
+  return { kind: 'selecting', epoch: state.epoch, selectedIds: new Set() };
 }
 
 export function selectOrderedExportables<T>(

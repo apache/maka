@@ -475,17 +475,18 @@ export function RoomMessageRow(props: {
 
       <View
         style={{
+          alignSelf: 'stretch',
           flexDirection: 'row',
           alignItems: 'flex-start',
           gap: isSelecting() ? 8 : 0,
-          width: '100%',
-          borderRadius: isSelected() ? radius(12) : 0,
+          borderRadius: radius(12),
           backgroundColor: isSelected() ? C.accent + '12' : undefined,
         }}
       >
         <If when={isSelecting()}>
           <MessageSelectCheckbox
             selected={isSelected}
+            disabled={props.multiSelect!.busy()}
             onToggle={() => props.multiSelect!.toggle(props.message().id)}
             style={{ marginTop: props.isContinuation() ? 2 : 6, marginLeft: 4 }}
           />

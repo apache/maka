@@ -111,7 +111,11 @@ import {
   type RoomComposerPromptAction,
 } from './RoomComposer';
 import { RoomMessageRow } from './RoomMessageRow';
-import { createMessageExporter, isMessageExportSupported } from './MessageExportMenu';
+import {
+  createMessageExporter,
+  isMessageExportSupported,
+  type MessageExportFormat,
+} from './MessageExportMenu';
 import { exportMessageFromRoomMessage } from './messageExport';
 import {
   countSelectedExportables,
@@ -1307,42 +1311,43 @@ export function RoomTimeline(props: {
   const viewing = () => props.visible() && props.foreground();
   const todayKey = signal(roomDayKey(Date.now()));
 
-  const exportSelection = createMessageMultiSelect();
-  const selectedExportCount = computed(() =>
-    countSelectedExportables(
+  let isBatchExportBusy = () => false;
+  const exportSelection = createMessageMultiSelect({ busy: () => isBatchExportBusy() });
+  const selectedExportCount = computed(() => {
+    if (!exportSelection.active()) return 0;
+    return countSelectedExportables(
       messages(),
       exportSelection.selectedIds(),
       (message) => message.id,
       (message) => isRoomMessageExportable(message),
-    ),
-  );
-  // Hosted on the stable RoomWorkspace owner so exiting selection mode or closing
+    );
+  });
+  // Hosted on the stable RoomTimeline owner so exiting selection mode or closing
   // menus never aborts an in-flight batch export.
-  const batchExporter = createMessageExporter(
-    () => {
-      const chosen = selectOrderedExportables(
-        messages(),
-        exportSelection.selectedIds(),
-        (message) => message.id,
-        (message) => isRoomMessageExportable(message),
-      );
-      if (chosen.length === 0) return null;
-      const roomTitle = props.title?.();
-      return chosen.map((message) =>
-        exportMessageFromRoomMessage(message, {
-          resolveSessionName: props.name,
-          humanLabel: tr('You'),
-          roomTitle,
-        }),
-      );
-    },
-    props.title,
-    {
-      onComplete(outcome) {
-        if (outcome === 'completed') exportSelection.exit();
-      },
-    },
-  );
+  const batchExporter = createMessageExporter(() => {
+    const chosen = selectOrderedExportables(
+      messages(),
+      exportSelection.selectedIds(),
+      (message) => message.id,
+      (message) => isRoomMessageExportable(message),
+    );
+    if (chosen.length === 0) return null;
+    const roomTitle = props.title?.();
+    return chosen.map((message) =>
+      exportMessageFromRoomMessage(message, {
+        resolveSessionName: props.name,
+        humanLabel: tr('You'),
+        roomTitle,
+      }),
+    );
+  }, props.title);
+  isBatchExportBusy = batchExporter.busy;
+  const runBatchExport = async (format: MessageExportFormat) => {
+    const epoch = exportSelection.epoch();
+    if (epoch === null) return;
+    const outcome = await batchExporter.run(format);
+    if (outcome === 'completed') exportSelection.exit(epoch);
+  };
   effect(() => {
     if (!props.visible()) exportSelection.exit();
   });
@@ -1355,7 +1360,8 @@ export function RoomTimeline(props: {
       !viewer() &&
       editingMessageId() === null &&
       isMessageExportSupported() &&
-      exportSelection.active()
+      exportSelection.active() &&
+      !batchExporter.busy()
     ) {
       return keymap.bind('escape', () => exportSelection.exit(), { when: 'always' });
     }
@@ -2412,9 +2418,9 @@ export function RoomTimeline(props: {
         active={exportSelection.active}
         selectedCount={selectedExportCount}
         busy={batchExporter.busy}
-        onExport={(format) => void batchExporter.run(format)}
-        onClear={exportSelection.clear}
-        onCancel={exportSelection.exit}
+        onExport={(format) => void runBatchExport(format)}
+        onClear={() => exportSelection.clear()}
+        onCancel={() => exportSelection.exit()}
       />
 
       <RoomComposer

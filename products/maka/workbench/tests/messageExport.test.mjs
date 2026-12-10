@@ -43,6 +43,7 @@ import {
   createInitialMessageExportSelection,
   enterMessageExportSelection,
   exitMessageExportSelection,
+  exitMessageExportSelectionIfEpoch,
   historySelectionId,
   isBotMessageExportable,
   isHistoryRowExportable,
@@ -371,35 +372,51 @@ test('markdownToPlainText and buildSuggestedExportTitle preserve inline code ide
   );
 });
 
-test('messageExportSelectionCore manages lifecycle transitions and rejects invalid inputs', () => {
+test('messageExportSelectionCore manages lifecycle transitions, discriminated union states, and epoch guards', () => {
   const initial = createInitialMessageExportSelection();
-  assert.equal(initial.active, false);
-  assert.equal(initial.selectedIds.size, 0);
+  assert.deepEqual(initial, { kind: 'idle' });
 
   assert.equal(toggleMessageExportSelection(initial, 'row:m1'), initial);
+  assert.equal(exitMessageExportSelectionIfEpoch(initial, 1), initial);
 
-  const entered = enterMessageExportSelection('row:m2');
-  assert.equal(entered.active, true);
+  const entered = enterMessageExportSelection('row:m2', 1);
+  assert.equal(entered.kind, 'selecting');
+  assert.equal(entered.epoch, 1);
   assert.deepEqual([...entered.selectedIds], ['row:m2']);
 
-  const enteredEmpty = enterMessageExportSelection('   ');
-  assert.equal(enteredEmpty.active, true);
+  const enteredEmpty = enterMessageExportSelection('   ', 2);
+  assert.equal(enteredEmpty.kind, 'selecting');
+  assert.equal(enteredEmpty.epoch, 2);
   assert.equal(enteredEmpty.selectedIds.size, 0);
 
   const added = toggleMessageExportSelection(entered, 'row:m1');
+  assert.equal(added.kind, 'selecting');
+  assert.equal(added.epoch, 1);
   assert.deepEqual([...added.selectedIds], ['row:m2', 'row:m1']);
 
   const removed = toggleMessageExportSelection(added, 'row:m2');
+  assert.equal(removed.kind, 'selecting');
   assert.deepEqual([...removed.selectedIds], ['row:m1']);
 
   const cleared = clearMessageExportSelection(removed);
-  assert.equal(cleared.active, true);
+  assert.equal(cleared.kind, 'selecting');
+  assert.equal(cleared.epoch, 1);
   assert.equal(cleared.selectedIds.size, 0);
   assert.equal(clearMessageExportSelection(cleared), cleared);
 
+  // Matching epoch exits cleanly.
+  const exitedByEpoch = exitMessageExportSelectionIfEpoch(removed, 1);
+  assert.deepEqual(exitedByEpoch, { kind: 'idle' });
+
+  // Stale epoch from a prior export must not exit a newly entered selection session.
+  const reentered = enterMessageExportSelection('row:m9', 2);
+  const guarded = exitMessageExportSelectionIfEpoch(reentered, 1);
+  assert.equal(guarded, reentered);
+  assert.equal(guarded.kind, 'selecting');
+  assert.deepEqual([...guarded.selectedIds], ['row:m9']);
+
   const exited = exitMessageExportSelection();
-  assert.equal(exited.active, false);
-  assert.equal(exited.selectedIds.size, 0);
+  assert.deepEqual(exited, { kind: 'idle' });
 });
 
 test('exportability predicates exclude blank, tool, streaming, sending, and deleted messages', () => {
@@ -490,6 +507,7 @@ test('selectOrderedExportables preserves chronological order regardless of selec
   state = toggleMessageExportSelection(state, historySelectionId('2'));
   state = toggleMessageExportSelection(state, historySelectionId('1'));
 
+  assert.equal(state.kind, 'selecting');
   const ordered = selectOrderedExportables(
     timeline,
     state.selectedIds,

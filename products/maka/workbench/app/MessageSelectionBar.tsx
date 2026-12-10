@@ -27,6 +27,7 @@ import {
   createInitialMessageExportSelection,
   enterMessageExportSelection,
   exitMessageExportSelection,
+  exitMessageExportSelectionIfEpoch,
   toggleMessageExportSelection,
   type MessageExportSelectionState,
 } from './messageExportSelectionCore';
@@ -35,6 +36,7 @@ import {
   Button,
   C,
   captionTextStyle,
+  controlDisabledStyle,
   fontWeights,
   interactiveTransition,
   lineWidth,
@@ -43,37 +45,63 @@ import {
   textTooltip,
 } from './ui';
 
+const EMPTY_SELECTED_IDS: ReadonlySet<string> = new Set();
+
 export interface MessageMultiSelectHandle {
   active(): boolean;
+  busy(): boolean;
+  epoch(): number | null;
   selectedIds(): ReadonlySet<string>;
   isSelected(id: string): boolean;
   enter(initialId?: string): void;
   toggle(id: string): void;
   clear(): void;
-  exit(): void;
+  exit(expectedEpoch?: number): void;
 }
 
-export function createMessageMultiSelect(): MessageMultiSelectHandle {
+export function createMessageMultiSelect(options?: {
+  busy?: () => boolean;
+}): MessageMultiSelectHandle {
   const state = signal<MessageExportSelectionState>(createInitialMessageExportSelection());
+  let nextEpoch = 0;
+  const isBusy = () => Boolean(options?.busy?.());
 
   return {
-    active: () => isMessageExportSupported() && state().active,
-    selectedIds: () => state().selectedIds,
-    isSelected: (id: string) =>
-      isMessageExportSupported() && state().active && state().selectedIds.has(id),
+    active: () => isMessageExportSupported() && state().kind === 'selecting',
+    busy: isBusy,
+    epoch: () => {
+      const current = state();
+      return current.kind === 'selecting' ? current.epoch : null;
+    },
+    selectedIds: () => {
+      const current = state();
+      return current.kind === 'selecting' ? current.selectedIds : EMPTY_SELECTED_IDS;
+    },
+    isSelected: (id: string) => {
+      if (!isMessageExportSupported()) return false;
+      const current = state();
+      return current.kind === 'selecting' && current.selectedIds.has(id);
+    },
     enter(initialId?: string) {
       if (!isMessageExportSupported()) return;
-      state.set(enterMessageExportSelection(initialId));
+      nextEpoch += 1;
+      state.set(enterMessageExportSelection(initialId, nextEpoch));
     },
     toggle(id: string) {
-      if (!isMessageExportSupported()) return;
+      if (!isMessageExportSupported() || isBusy()) return;
       state.set(toggleMessageExportSelection(state(), id));
     },
     clear() {
+      if (isBusy()) return;
       state.set(clearMessageExportSelection(state()));
     },
-    exit() {
-      if (!state().active && state().selectedIds.size === 0) return;
+    exit(expectedEpoch?: number) {
+      const current = state();
+      if (current.kind === 'idle') return;
+      if (expectedEpoch !== undefined) {
+        state.set(exitMessageExportSelectionIfEpoch(current, expectedEpoch));
+        return;
+      }
       state.set(exitMessageExportSelection());
     },
   };
@@ -81,6 +109,7 @@ export function createMessageMultiSelect(): MessageMultiSelectHandle {
 
 export function MessageSelectCheckbox(props: {
   selected(): boolean;
+  disabled?: boolean;
   onToggle(): void;
   style?: ViewStyle;
 }) {
@@ -90,9 +119,11 @@ export function MessageSelectCheckbox(props: {
       surface="bare"
       accessibilityLabel={label()}
       tooltip={textTooltip(label)}
+      disabled={props.disabled}
       selected={props.selected()}
       onPress={props.onToggle}
       focusVisibleStyle={quietFocusStyle()}
+      disabledStyle={controlDisabledStyle}
       style={{
         ...interactiveTransition(),
         width: 28,
@@ -183,10 +214,15 @@ export function MessageSelectionBar(props: {
                 label={tr('Clear selection')}
                 tone="quiet"
                 disabled={props.busy()}
-                onPress={props.onClear}
+                onPress={() => props.onClear()}
               />
             </If>
-            <ActionButton label={tr('Cancel')} tone="quiet" onPress={props.onCancel} />
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
+              disabled={props.busy()}
+              onPress={() => props.onCancel()}
+            />
           </View>
           <View
             style={{

@@ -376,19 +376,20 @@ export function BotReply(props: {
           return (
             <View
               style={{
+                alignSelf: 'stretch',
                 flexDirection: 'row',
                 alignItems: 'flex-start',
                 gap: isSelecting() ? 8 : 0,
-                width: '100%',
-                borderRadius: isSelected() ? radius(12) : 0,
+                borderRadius: radius(12),
                 backgroundColor: isSelected() ? C.accent + '12' : undefined,
-                paddingHorizontal: isSelected() ? 6 : 0,
-                marginHorizontal: isSelected() ? -6 : 0,
+                paddingHorizontal: isSelecting() ? 6 : 0,
+                marginHorizontal: isSelecting() ? -6 : 0,
               }}
             >
               <If when={isSelecting()}>
                 <MessageSelectCheckbox
                   selected={isSelected}
+                  disabled={props.multiSelect!.busy()}
                   onToggle={() => props.multiSelect!.toggle(selectionId())}
                   style={{ marginTop: 2 }}
                 />

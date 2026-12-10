@@ -480,4 +480,103 @@ mod tests {
             "Cancel button must exit multi-select mode"
         );
     }
+
+    #[test]
+    fn multi_select_covers_button_entry_clear_zero_state_batch_images_and_session_switch() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:export-state:idle|toast:none").unwrap();
+
+        // Enter multi-select via the message action bar Export button menu (not context menu).
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+
+        // Clear selection transitions cleanly to 0-selected state and disables all 4 export actions.
+        app.press("role:button[Clear selection]").unwrap();
+        app.wait_for("text:No messages selected").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Clear selection]")
+                .unwrap(),
+            "Clear selection must hide when 0 messages are selected"
+        );
+        for action in [
+            "role:button[Export as Markdown]",
+            "role:button[Export as plain text]",
+            "role:button[Copy as image]",
+            "role:button[Save as image]",
+        ] {
+            assert!(
+                app.press(action).is_err(),
+                "{action} must be disabled when 0 messages are selected"
+            );
+        }
+        assert!(
+            app.screen()
+                .matches("text:export-state:idle|toast:none")
+                .unwrap(),
+            "disabled export buttons must not trigger export"
+        );
+
+        // Select assistantRow (nth=0) and BotReply (nth=3 of remaining 4) and run batch Copy image.
+        app.press("role:button[Select message] >> nth=0").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Select message] >> nth=3").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.press("role:button[Copy as image]").unwrap();
+        app.wait_for(
+            "text:export-state:batch:image:copy:assistant,bot:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
+        )
+        .unwrap();
+        assert!(
+            !app.screen().matches("role:button[Copy as image]").unwrap(),
+            "successful batch Copy image must exit multi-select mode"
+        );
+
+        // Enter via Export button again and run batch Save image with truncated warning toast.
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Select message] >> nth=3").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.press("role:button[Save as image]").unwrap();
+        app.wait_for(
+            "text:export-state:batch:image:save:assistant,bot:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
+        )
+        .unwrap();
+        assert!(
+            !app.screen().matches("role:button[Save as image]").unwrap(),
+            "successful batch Save image must exit multi-select mode"
+        );
+
+        // Switching sessions automatically exits and clears multi-select mode.
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Switch session]").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "switching sessions must exit multi-select mode"
+        );
+        assert!(
+            !app.screen().matches("role:button[Select message]").unwrap(),
+            "switching sessions must unmount checkboxes"
+        );
+
+        // Switching reading view (e.g. chat -> trajectory) also exits multi-select mode.
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Switch view]").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "switching view mode must exit multi-select mode"
+        );
+    }
 }

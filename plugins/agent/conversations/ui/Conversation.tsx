@@ -266,6 +266,7 @@ import {
   createMessageExporter,
   isMessageExportSupported,
   resolveHistoryRowExportMessage,
+  type MessageExportFormat,
 } from '../../../../products/maka/workbench/app/MessageExportMenu';
 import {
   exportMessageFromBotMessage,
@@ -5642,12 +5643,13 @@ export function Conversation(props: ConversationProps) {
   };
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
-  const exportSelection = createMessageMultiSelect();
+  let isBatchExportBusy = () => false;
+  const exportSelection = createMessageMultiSelect({ busy: () => isBatchExportBusy() });
   type OrderedExportableItem =
     | { kind: 'row'; id: string; rowId: string; row: Row }
     | { kind: 'bot'; id: string; message: BotTranscriptMessage };
   const orderedExportableItems = computed<OrderedExportableItem[]>(() => {
-    if (reading() !== 'chat') return [];
+    if (!exportSelection.active() || reading() !== 'chat') return [];
     const items: OrderedExportableItem[] = [];
     for (const entries of displaySections()) {
       for (const entry of entries) {
@@ -5722,18 +5724,20 @@ export function Conversation(props: ConversationProps) {
       return resolved;
     },
     () => title() ?? undefined,
-    {
-      onComplete(outcome) {
-        if (outcome === 'completed') exportSelection.exit();
-      },
-    },
   );
+  isBatchExportBusy = batchExporter.busy;
+  const runBatchExport = async (format: MessageExportFormat) => {
+    const epoch = exportSelection.epoch();
+    if (epoch === null) return;
+    const outcome = await batchExporter.run(format);
+    if (outcome === 'completed') exportSelection.exit(epoch);
+  };
   effect(() => {
     if (!props.visible() || reading() !== 'chat') exportSelection.exit();
   });
 
   const floatingInspector = () => inspectorOpen() && !inspectorSideBySide();
-  const exportSelectionEscape = () => isMessageExportSupported() && exportSelection.active();
+  const exportSelectionActive = () => isMessageExportSupported() && exportSelection.active();
   const trajectoryRangeEscape = () =>
     reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
@@ -5746,7 +5750,8 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
-      exportSelectionEscape()
+      exportSelectionActive() &&
+      !batchExporter.busy()
     ) {
       return keymap.bind('escape', () => exportSelection.exit(), { when: 'always' });
     }
@@ -5757,7 +5762,7 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
-      !exportSelectionEscape() &&
+      !exportSelectionActive() &&
       trajectoryRangeEscape()
     ) {
       return keymap.bind('escape', () => selectTrajectoryRange(null), { when: 'always' });
@@ -5770,7 +5775,7 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
-      !exportSelectionEscape() &&
+      !exportSelectionActive() &&
       !trajectoryRangeEscape() &&
       runId() !== null
     ) {
@@ -7148,9 +7153,9 @@ export function Conversation(props: ConversationProps) {
           active={exportSelection.active}
           selectedCount={selectedExportCount}
           busy={batchExporter.busy}
-          onExport={(format) => void batchExporter.run(format)}
-          onClear={exportSelection.clear}
-          onCancel={exportSelection.exit}
+          onExport={(format) => void runBatchExport(format)}
+          onClear={() => exportSelection.clear()}
+          onCancel={() => exportSelection.exit()}
         />
       </View>
     );
@@ -7661,9 +7666,9 @@ export function Conversation(props: ConversationProps) {
             active={exportSelection.active}
             selectedCount={selectedExportCount}
             busy={batchExporter.busy}
-            onExport={(format) => void batchExporter.run(format)}
-            onClear={exportSelection.clear}
-            onCancel={exportSelection.exit}
+            onExport={(format) => void runBatchExport(format)}
+            onClear={() => exportSelection.clear()}
+            onCancel={() => exportSelection.exit()}
           />
         </View>
         <Each

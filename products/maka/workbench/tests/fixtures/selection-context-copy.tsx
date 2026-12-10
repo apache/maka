@@ -29,7 +29,9 @@ import {
   createMessageExporter,
   isMessageExportSupported,
   resolveHistoryRowExportMessage,
+  type MessageExportFormat,
 } from '../../app/MessageExportMenu';
+import { Button } from '../../app/ui';
 import {
   exportMessageFromBotMessage,
   exportMessageFromRoomMessage,
@@ -132,6 +134,26 @@ mount(() => {
     },
     exportMessageImage: async (mode: 'save' | 'copy', _title: string, html: string) => {
       await waitTick();
+      const articleCount = (html.match(/<article class="msg /g) ?? []).length;
+      if (articleCount > 1) {
+        const markers: [string, string][] = [
+          ['Alpha beta gamma', 'assistant'],
+          ['User first second', 'user'],
+          ['Room one two three', 'room_human'],
+          ['mercury venus earth', 'room_agent'],
+          ['Bot apple banana', 'bot'],
+        ];
+        const ordered = markers
+          .map(([needle, tag]) => ({ idx: html.indexOf(needle), tag }))
+          .filter((entry) => entry.idx >= 0)
+          .sort((a, b) => a.idx - b.idx)
+          .map((entry) => entry.tag);
+        const truncated = html.includes('Bot apple banana');
+        exportState.set(`batch:image:${mode}:${ordered.join(',')}:truncated=${truncated}`);
+        return mode === 'copy'
+          ? { copied: true, mode: 'png', truncated }
+          : { saved: true, path: '/tmp/out.png', mode: 'png', truncated };
+      }
       const target = html.includes('Alpha beta gamma')
         ? 'assistant'
         : html.includes('Room one two three')
@@ -221,7 +243,19 @@ mount(() => {
     },
   ];
 
-  const multiSelect = createMessageMultiSelect();
+  let isBatchExportBusy = () => false;
+  const multiSelect = createMessageMultiSelect({ busy: () => isBatchExportBusy() });
+  const activeSession = signal('s1');
+  const readingMode = signal<'chat' | 'trajectory'>('chat');
+  let lastSession = activeSession();
+  effect(() => {
+    const currentSession = activeSession();
+    const mode = readingMode();
+    if (currentSession !== lastSession || mode !== 'chat') {
+      lastSession = currentSession;
+      multiSelect.exit();
+    }
+  });
   type FixtureEntry =
     | { kind: 'row'; id: string; row: ReturnType<typeof assistantRow> | ReturnType<typeof userRow> }
     | { kind: 'room'; id: string; message: AgentRoomMessage }
@@ -241,15 +275,17 @@ mount(() => {
         ? isRoomMessageExportable(entry.message)
         : isBotMessageExportable(entry.message);
   const selectedCount = computed(() =>
-    countSelectedExportables(
-      orderedEntries(),
-      multiSelect.selectedIds(),
-      (entry) => entry.id,
-      isEntryExportable,
-    ),
+    multiSelect.active()
+      ? countSelectedExportables(
+          orderedEntries(),
+          multiSelect.selectedIds(),
+          (entry) => entry.id,
+          isEntryExportable,
+        )
+      : 0,
   );
   effect(() => {
-    if (isMessageExportSupported() && multiSelect.active()) {
+    if (isMessageExportSupported() && multiSelect.active() && !isBatchExportBusy()) {
       return keymap.bind('escape', () => multiSelect.exit(), { when: 'always' });
     }
   });
@@ -322,16 +358,32 @@ mount(() => {
         return resolved;
       },
       () => 'Fixture Thread',
-      {
-        onComplete(outcome) {
-          if (outcome === 'completed') multiSelect.exit();
-        },
-      },
     );
+    isBatchExportBusy = batchExporter.busy;
+    const runBatchExport = async (format: MessageExportFormat) => {
+      const epoch = multiSelect.epoch();
+      if (epoch === null) return;
+      const outcome = await batchExporter.run(format);
+      if (outcome === 'completed') multiSelect.exit(epoch);
+    };
 
     return (
       <View style={{ padding: 16, gap: 16, width: 700 }}>
         <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Button
+            accessibilityLabel="Switch session"
+            onPress={() => activeSession.set(activeSession() === 's1' ? 's2' : 's1')}
+          >
+            <Text>Switch session</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Switch view"
+            onPress={() => readingMode.set(readingMode() === 'chat' ? 'trajectory' : 'chat')}
+          >
+            <Text>Switch view</Text>
+          </Button>
+        </View>
         <MessageRow
           item={assistantRow}
           ownerKey={() => 'a1'}
@@ -387,9 +439,9 @@ mount(() => {
           active={multiSelect.active}
           selectedCount={selectedCount}
           busy={batchExporter.busy}
-          onExport={(format) => void batchExporter.run(format)}
-          onClear={multiSelect.clear}
-          onCancel={multiSelect.exit}
+          onExport={(format) => void runBatchExport(format)}
+          onClear={() => multiSelect.clear()}
+          onCancel={() => multiSelect.exit()}
         />
       </View>
     );

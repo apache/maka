@@ -239,7 +239,6 @@ export function createMessageExporter(
   conversationTitle?: () => string | undefined,
   options?: {
     selectMultiple?: MessageExportSelectMultiple;
-    onComplete?: (outcome: MessageExportOutcome) => void;
   },
 ) {
   const host = useHost();
@@ -411,10 +410,7 @@ export function createMessageExporter(
       }
       return outcome;
     } finally {
-      if (alive) {
-        busy.set(false);
-        options?.onComplete?.(outcome);
-      }
+      if (alive) busy.set(false);
     }
   };
 
