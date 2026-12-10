@@ -85,6 +85,7 @@ import {
   setDeployedDesktopCapabilities,
 } from '../desktopLeaseHost';
 import { sameValue } from '../../../../../plugins/shared/value';
+import { collectStartupPluginIdentities } from './bootTargets';
 import { renderContribution, renderEmbeddedView } from './RuntimeView';
 
 // The Host validates JSON maps; their present values cannot be undefined.
@@ -139,7 +140,12 @@ const contributionKey = (instance: UiInstance['instance'], id: string) =>
   JSON.stringify([instance, id]);
 const MAX_STALE_UI_REVISIONS = 32;
 
-export function createPlugins(application = nativeHost, local = application === nativeHost) {
+export function createPlugins(
+  application = nativeHost,
+  local = application === nativeHost,
+  options?: { preloadStartup?: boolean },
+) {
+  const preloadStartup = Boolean(options?.preloadStartup);
   const entries = signal<PluginEntry[]>([]);
   const catalog = signal<Catalog | null>(null);
   const ready = signal(false);
@@ -396,6 +402,15 @@ export function createPlugins(application = nativeHost, local = application === 
         ),
       ),
   );
+  const startupEntries = computed<PluginEntry[]>(() => {
+    const identities = collectStartupPluginIdentities(catalog());
+    if (identities.length === 0) return [];
+    const byId = new Map(entries().map((entry) => [entry.identity, entry]));
+    return identities.flatMap((identity) => {
+      const entry = byId.get(identity);
+      return entry ? [entry] : [];
+    });
+  });
   const rootContribution = computed(() => {
     const selected = catalog()?.ui;
     return selected
@@ -489,6 +504,11 @@ export function createPlugins(application = nativeHost, local = application === 
       ready.set(true);
       updateError.set(null);
     });
+    if (preloadStartup) {
+      for (const entry of untracked(startupEntries)) {
+        if (entry.state().kind === 'idle') void load(entry).catch(() => undefined);
+      }
+    }
   };
   const needsReload = (value: Catalog) => {
     const previous = catalog();
@@ -632,6 +652,8 @@ export function createPlugins(application = nativeHost, local = application === 
             throw interruption ?? new UiError('The interface update could not be completed.');
           interruption = null;
         }
+        const initialPublish = catalog() === null;
+        if (initialPublish) publish(first);
         const stream = (await application.subscribe('management', 'watch', {
           source: first.source,
         })) as UiSubscription<Catalog['source']>;
@@ -640,7 +662,7 @@ export function createPlugins(application = nativeHost, local = application === 
           return;
         }
         subscription = stream;
-        publish(first);
+        if (!initialPublish) publish(first);
         try {
           for (;;) {
             const source = await stream.next();
@@ -1063,6 +1085,7 @@ export function createPlugins(application = nativeHost, local = application === 
   const manager = {
     runtime,
     entries,
+    startupEntries,
     rootContribution,
     resolveContribution,
     resolveView: view,

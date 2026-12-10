@@ -66,6 +66,8 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "SessionManage",
     settings_tools::GET,
     settings_tools::UPDATE,
+    super::quick_tools_tools::GET,
+    super::quick_tools_tools::UPDATE,
 ];
 const PAGE: usize = 100;
 const RECORD_KEY: &str = "bot";
@@ -1244,7 +1246,12 @@ const ABILITIES: &[Ability] = &[
         render: |language, members| maka_agent_facts::i18n::bot::ability_skills(language, members),
     },
     Ability {
-        tools: &[settings_tools::GET, settings_tools::UPDATE],
+        tools: &[
+            settings_tools::GET,
+            settings_tools::UPDATE,
+            super::quick_tools_tools::GET,
+            super::quick_tools_tools::UPDATE,
+        ],
         render: |language, members| {
             maka_agent_facts::i18n::bot::ability_settings(language, members)
         },

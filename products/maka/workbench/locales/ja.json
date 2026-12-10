@@ -4371,5 +4371,22 @@
   "Copy image": "画像をコピー",
   "Save image": "画像を保存",
   "messageExport.selectedCount": "{count, plural, =0 {メッセージ未選択} other {# 件のメッセージを選択中}}",
-  "messageExport.cardMessageCount": "{count, plural, other {# 件のメッセージ}}"
+  "messageExport.cardMessageCount": "{count, plural, other {# 件のメッセージ}}",
+  "Black": "ブラック",
+  "Blue": "ブルー",
+  "Clipboard history limit": "クリップボード履歴の保持件数",
+  "Command alias · {command}": "コマンド別名 · {command}",
+  "Command shortcut · {command}": "コマンドショートカット · {command}",
+  "Green": "グリーン",
+  "Quick launcher shortcut": "クイックランチャーのショートカット",
+  "Red": "レッド",
+  "Review quick tools changes": "クイックツール設定の変更を確認",
+  "Screenshot line width": "スクリーンショットの線の太さ",
+  "Screenshot mark color": "スクリーンショットのマーク色",
+  "Sync quick questions": "クイック質問を同期",
+  "White": "ホワイト",
+  "Yellow": "イエロー",
+  "Waiting for the desktop app to reconnect…": "デスクトップアプリの再接続を待っています…",
+  "This request targets another desktop device.": "このリクエストは別のデスクトップデバイスを対象としています。",
+  "This request targets a connected Maka desktop device.": "このリクエストは接続中の Maka デスクトップデバイスを対象としています。"
 }

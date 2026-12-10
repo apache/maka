@@ -237,7 +237,7 @@ impl ToolPreparer for SettingsTools {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum SettingsMutationPolicy {
+pub(in crate::owner) enum SettingsMutationPolicy {
     Denied(String),
     RequireApproval,
     AllowDirect,
@@ -505,6 +505,21 @@ async fn resolve_run_lineage(
     }
 }
 
+pub(in crate::owner) async fn prepare_mutation_policy_for(
+    owner: &Owner,
+    access: &RunAccess,
+    context: &ToolCallContext,
+    subject: &str,
+) -> Result<SettingsMutationPolicy, String> {
+    let policy = prepare_mutation_policy(owner, access, context).await?;
+    Ok(match policy {
+        SettingsMutationPolicy::Denied(message) if subject != "Application settings" => {
+            SettingsMutationPolicy::Denied(message.replace("Application settings", subject))
+        }
+        other => other,
+    })
+}
+
 async fn prepare_mutation_policy(
     owner: &Owner,
     access: &RunAccess,
@@ -578,6 +593,23 @@ async fn prepare_mutation_policy(
     Ok(classify_turn_messages(&provenances, policy))
 }
 
+pub(in crate::owner) async fn verify_execution_policy_for(
+    owner: &Owner,
+    access: &RunAccess,
+    require_approval: bool,
+    approved: bool,
+    subject: &str,
+) -> Result<(), ToolError> {
+    verify_execution_policy(owner, access, require_approval, approved)
+        .await
+        .map_err(|error| match error {
+            ToolError::Failed(message) if subject != "Application settings" => {
+                ToolError::Failed(message.replace("Application settings", subject))
+            }
+            other => other,
+        })
+}
+
 async fn verify_execution_policy(
     owner: &Owner,
     access: &RunAccess,
@@ -608,10 +640,16 @@ async fn verify_execution_policy(
     }
 }
 
-async fn request_write_approval(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Approval wiring needs access, policy, context, tool, service, method, binding, input, and cancellation"
+)]
+pub(in crate::owner) async fn request_service_write_approval(
     access: &Arc<RunAccess>,
     policy: &SettingsMutationPolicy,
     context: &ToolCallContext,
+    tool_name: &str,
+    service: &str,
     method: &str,
     binding: &str,
     confirmation_input: &Value,
@@ -641,10 +679,10 @@ async fn request_write_approval(
         access
             .establish_service(
                 context,
-                UPDATE,
+                tool_name,
                 method,
                 binding,
-                "settings",
+                service,
                 confirmation_input,
                 cancellation,
             )
@@ -654,10 +692,10 @@ async fn request_write_approval(
         access
             .confirm_service(
                 context,
-                UPDATE,
+                tool_name,
                 method,
                 binding,
-                "settings",
+                service,
                 confirmation_input,
                 cancellation,
             )
@@ -815,10 +853,12 @@ async fn prepare_update(
     let cas_revision = request.expected_revision.unwrap_or(snapshot.revision);
     let method = approval_method(&changes);
     let binding = format!("settings:update:{cas_revision}");
-    let approval = request_write_approval(
+    let approval = request_service_write_approval(
         &access,
         &policy,
         &context,
+        UPDATE,
+        "settings",
         &method,
         &binding,
         &confirmation_input,
@@ -848,46 +888,24 @@ async fn prepare_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::settings_test_support::AGENT_KEY;
     use maka_agent_facts::{
-        configuration::{CatalogMutationResult, policy::ChatDefaults},
+        configuration::policy::ChatDefaults,
         durable::{ContentRef, RunId},
         execution::SandboxMode,
         language::LanguagePreference,
         message::MessageOrigin,
-        provider::Credential,
         room::RoomAuthor,
     };
-    use maka_capabilities::call::Identity;
     use maka_config::channels::{
         Admission, CredentialAction, FeedbackStage, Incoming, OutboxPullResult, Pair,
         PairingDecision, Remove, Save, Updated,
     };
-    use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
-    use maka_event_log::{
-        ROOT_MIGRATIONS, RootStore,
-        root::{RootNamespaces, RootOwner},
-    };
-    use maka_host_runtime::application::{
-        Attachments, NativeActivation, NativeRegistry, NativeRequest, NativeServices,
-        host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
-    };
-    use maka_mock_ai::{
-        ControlPlaneConfig, FinishReason, MockAiBuilder, MockAiServer, ModelEntry,
-        NormalizedRequest, NormalizedRole, TurnPlan, Usage,
-    };
-    use maka_packages::Package;
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+    use maka_mock_ai::{NormalizedRequest, NormalizedRole, TurnPlan};
     use maka_plugin_core::composition::InstanceId;
-    use maka_plugin_core::{
-        contract::{Availability, Cardinality, Export, Import},
-        operation::{OperationOutcome, OperationResult, Receipt},
-        package::{Declaration, EntryDeclaration, Implementation},
-    };
     use maka_sandbox::Sandbox;
-    use std::collections::BTreeMap;
-    use std::future::Future;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use tokio::sync::{Mutex as AsyncMutex, oneshot};
     use uuid::Uuid;
 
     fn sample_ref() -> ContentRef {
@@ -1186,644 +1204,11 @@ mod tests {
         );
     }
 
-    type Policy = maka_agent_facts::configuration::policy::RuntimePolicySnapshot;
+    use crate::owner::settings_test_support::*;
 
-    const MODEL: &str = "settings-fixture";
-    const AGENT_KEY: Uuid = Uuid::from_u128(0xB071);
-    const GATEWAY_KEY: Uuid = Uuid::from_u128(0x6A71);
-
-    fn returned_result(
-        reply: &maka_plugin_core::operation::OperationReply,
-    ) -> Result<Value, String> {
-        match &reply.receipt {
-            Receipt::Recorded {
-                outcome:
-                    OperationOutcome::Returned {
-                        result: OperationResult::Success { value },
-                    },
-                ..
-            } => Ok(value.clone()),
-            Receipt::Recorded {
-                outcome:
-                    OperationOutcome::Returned {
-                        result: OperationResult::Failure { diagnostic },
-                    },
-                ..
-            } => Err(diagnostic.clone()),
-            other => panic!("unexpected operation receipt: {other:?}"),
-        }
-    }
-
-    fn tool_call(id: String, name: &str, input: Value) -> Option<TurnPlan> {
-        Some(
-            TurnPlan::new()
-                .push_tool_call(id, name, input)
-                .with_usage(Usage::new(25, 8))
-                .finish(FinishReason::ToolCalls),
-        )
-    }
-
-    fn reply(text: &str) -> Option<TurnPlan> {
-        Some(
-            TurnPlan::new()
-                .push_text(text)
-                .with_usage(Usage::new(20, 8))
-                .finish(FinishReason::Stop),
-        )
-    }
-
-    fn last_user(request: &NormalizedRequest) -> &str {
-        request
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == NormalizedRole::User)
-            .map_or("", |message| message.text.as_str())
-    }
-
-    fn last_tool(request: &NormalizedRequest) -> Option<&str> {
-        request
-            .messages
-            .last()
-            .filter(|message| message.role == NormalizedRole::Tool)
-            .map(|message| message.text.as_str())
-    }
-
-    fn tools_after_last_user(request: &NormalizedRequest) -> usize {
-        request
-            .messages
-            .iter()
-            .rev()
-            .take_while(|message| message.role != NormalizedRole::User)
-            .filter(|message| message.role == NormalizedRole::Tool)
-            .count()
-    }
-
-    #[derive(Default)]
-    struct Script {
-        calls: AtomicUsize,
-        outputs: AsyncMutex<Vec<String>>,
-        started: AsyncMutex<Option<oneshot::Sender<()>>>,
-        release: AsyncMutex<Option<oneshot::Receiver<()>>>,
-        target: AsyncMutex<Option<String>>,
-    }
-
-    impl Script {
-        fn new() -> (Arc<Self>, oneshot::Receiver<()>, oneshot::Sender<()>) {
-            let (started_tx, started_rx) = oneshot::channel();
-            let (release_tx, release_rx) = oneshot::channel();
-            let script = Self {
-                started: AsyncMutex::new(Some(started_tx)),
-                release: AsyncMutex::new(Some(release_rx)),
-                ..Default::default()
-            };
-            (Arc::new(script), started_rx, release_tx)
-        }
-
-        async fn pause(&self) {
-            if let Some(started) = self.started.lock().await.take() {
-                let _ = started.send(());
-            }
-            if let Some(release) = self.release.lock().await.take() {
-                let _ = release.await;
-            }
-        }
-
-        async fn count(&self, needle: &str) -> usize {
-            self.outputs
-                .lock()
-                .await
-                .iter()
-                .filter(|output| output.contains(needle))
-                .count()
-        }
-
-        async fn wait_for(&self, needle: &str) {
-            while self.count(needle).await == 0 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        }
-    }
-
-    async fn mock_ai<F, Fut>(script: Arc<Script>, plan: F) -> MockAiServer
-    where
-        F: Fn(Arc<Script>, NormalizedRequest, usize) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Option<TurnPlan>> + Send + 'static,
-    {
-        MockAiBuilder::new()
-            .control(ControlPlaneConfig {
-                models: vec![ModelEntry::simple(MODEL)],
-                ..Default::default()
-            })
-            .handler_async(move |request, _| {
-                let n = script.calls.fetch_add(1, Ordering::SeqCst);
-                let output = last_tool(&request).map(str::to_owned);
-                let script = script.clone();
-                let planned = plan(script.clone(), request, n);
-                async move {
-                    if let Some(output) = output {
-                        script.outputs.lock().await.push(output);
-                    }
-                    planned.await
-                }
-            })
-            .start()
+    async fn create_settings_session(fx: &Boundary, title: &str) -> String {
+        fx.create_session_with_tools(title, &[GET, UPDATE, "SessionCreate", "SessionSend"])
             .await
-            .expect("start mock ai")
-    }
-
-    fn package(id: &str, entry: EntryDeclaration) -> Package {
-        let manifest = json!({
-            "schemaVersion": 1,
-            "id": id,
-            "displayName": id,
-            "description": "test",
-            "application": Declaration {
-                host: Some(entry),
-                hosts: BTreeMap::new(),
-                ui: None,
-                composition: None,
-            },
-        });
-        Package::new(BTreeMap::from([(
-            "maka.extension.json".into(),
-            serde_json::to_vec(&manifest).expect("manifest json"),
-        )]))
-        .expect("test package")
-    }
-
-    fn service_tool(name: &str, method: &str) -> Value {
-        serde_json::to_value(maka_agent_api::contract::ServiceTool {
-            nestable: false,
-            input: Default::default(),
-            presentation: None,
-            title: None,
-            result: maka_agent_api::contract::ToolResult::Json,
-            confirmation: maka_agent_api::contract::ToolConfirmation::Preapproved,
-            name: name.into(),
-            description: name.into(),
-            target: maka_plugin_core::contract::ServiceTarget::Export {
-                name: crate::EXPORT.into(),
-            },
-            method: method.into(),
-        })
-        .expect("service tool")
-    }
-
-    struct Boundary {
-        services: NativeServices,
-        _host: Arc<Host>,
-        config: Arc<ConfigurationStore>,
-        connection_id: String,
-        deployment: Uuid,
-        ws_path: String,
-        _mock: MockAiServer,
-        _temp: tempfile::TempDir,
-    }
-
-    impl Boundary {
-        async fn open(mock: MockAiServer, bot: bool) -> Self {
-            let temp = tempfile::tempdir().expect("tempdir");
-            let ws_dir = temp.path().join("workspace");
-            std::fs::create_dir_all(&ws_dir).expect("workspace dir");
-            let root = Arc::new(
-                RootOwner::create(
-                    &temp.path().join("root"),
-                    &RootNamespaces {
-                        ownership: temp.path().join("ownership"),
-                        control: temp.path().join("control"),
-                    },
-                )
-                .expect("create root"),
-            );
-            let config = Arc::new(
-                ConfigurationStore::for_root(root.clone())
-                    .await
-                    .expect("open config"),
-            );
-
-            let provider = json!({
-                "packageId": "maka.providers",
-                "entryId": "maka.providers",
-                "scope": "profile",
-                "name": "openai-compatible"
-            });
-            let base = mock.base_url();
-            let CatalogMutationResult::Committed {
-                connection: Some(connection),
-                ..
-            } = config
-                .create_connection(
-                    serde_json::from_value(json!({
-                        "expectedCatalogRevision": 0,
-                        "connection": {
-                            "slug": "settings-boundary-fixture",
-                            "name": "Settings Boundary Fixture",
-                            "provider": provider,
-                            "configuration": { "baseUrl": base },
-                            "enabled": true,
-                            "enabledModelIds": [MODEL],
-                            "modelOverrides": {
-                                MODEL: { "contextWindow": 128000, "codeMode": false }
-                            }
-                        }
-                    }))
-                    .expect("connection input"),
-                )
-                .await
-                .expect("create connection")
-            else {
-                panic!("expected committed connection");
-            };
-            let LoginPreparation::Ready(login) = config
-                .prepare_oauth_login(
-                    serde_json::from_value(json!({
-                        "expectedCredential": null,
-                        "attemptId": Uuid::new_v4(),
-                        "target": {
-                            "kind": "existing",
-                            "expected": {
-                                "connectionId": connection.connection_id,
-                                "revision": connection.revision,
-                                "provider": provider,
-                                "slug": "settings-boundary-fixture",
-                                "configuration": { "baseUrl": base }
-                            },
-                            "configuration": { "baseUrl": base }
-                        },
-                        "authentication": {
-                            "method": "api-key",
-                            "input": { "apiKey": "settings-test-key" }
-                        }
-                    }))
-                    .expect("login input"),
-                )
-                .await
-                .expect("prepare credential")
-            else {
-                panic!("expected ready login");
-            };
-            assert!(login.claim().await.expect("claim login"));
-            assert!(matches!(
-                login
-                    .complete(
-                        Credential {
-                            secret: "settings-test-key".into(),
-                            refresh_at: None,
-                        },
-                        1,
-                    )
-                    .await
-                    .expect("complete login"),
-                LoginCompletion::Committed(_)
-            ));
-            let catalog_revision = config.catalog().await.expect("catalog").revision;
-            assert!(matches!(
-                config
-                    .set_default_target(
-                        serde_json::from_value(json!({
-                            "expectedCatalogRevision": catalog_revision,
-                            "target": {
-                                "connectionId": connection.connection_id,
-                                "modelId": MODEL
-                            }
-                        }))
-                        .expect("default target"),
-                    )
-                    .await
-                    .expect("set default target"),
-                CatalogMutationResult::Committed { .. }
-            ));
-
-            let mut migrations = ROOT_MIGRATIONS.to_vec();
-            migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
-            let store = Arc::new(
-                RootStore::open(root, &migrations)
-                    .await
-                    .expect("open root store"),
-            );
-            let data = store.data_writer().expect("data writer");
-            let state = maka_agent_state::Store::new(
-                data.clone(),
-                maka_agent_state::DriverDomain::new(data).expect("driver domain"),
-            )
-            .expect("agent state");
-
-            let (tx, rx) = oneshot::channel::<NativeServices>();
-            let tx = Arc::new(AsyncMutex::new(Some(tx)));
-            let mut native = NativeRegistry::default();
-            crate::provide(
-                &mut native,
-                Arc::new(maka_providers::catalog::Catalog::new(
-                    maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
-                )),
-                state,
-                std::env::current_exe().expect("current exe"),
-            )
-            .expect("provide agent");
-            native
-                .insert(
-                    "test.gateway".into(),
-                    Arc::new(move |ctx, _| {
-                        let tx = tx.clone();
-                        Box::pin(async move {
-                            if let Some(sender) = tx.lock().await.take() {
-                                let _ = sender.send(ctx.services());
-                            }
-                            NativeActivation {
-                                exports: Ok(BTreeMap::new()),
-                                owner: Arc::new(()),
-                            }
-                        })
-                    }),
-                )
-                .expect("insert gateway");
-
-            let agent_pkg = package(
-                "test.agent",
-                EntryDeclaration {
-                    implementation: Implementation::Native {
-                        implementation: crate::IMPLEMENTATION.into(),
-                    },
-                    configuration: crate::configuration_schema().into(),
-                    imports: BTreeMap::new(),
-                    exports: BTreeMap::from([(
-                        crate::EXPORT.into(),
-                        Export {
-                            contract: crate::contract(),
-                            availability: Availability::Required,
-                        },
-                    )]),
-                },
-            );
-            let gateway_pkg = package(
-                "test.gateway",
-                EntryDeclaration {
-                    implementation: Implementation::Native {
-                        implementation: "test.gateway".into(),
-                    },
-                    configuration: json!({"type": "object"}).into(),
-                    imports: BTreeMap::from([(
-                        "agent".into(),
-                        Import {
-                            contract: crate::contract(),
-                            cardinality: Cardinality::One,
-                        },
-                    )]),
-                    exports: BTreeMap::new(),
-                },
-            );
-            let mut values = json!({
-                "permissions": {
-                    "access": "danger_full_access",
-                    "requestPermissions": true
-                },
-                "tools": [
-                    service_tool("SessionCreate", "sessionCreate"),
-                    service_tool("SessionSend", "sessionSend")
-                ]
-            });
-            if bot {
-                values["bot"] = json!(true);
-            }
-            let deployment = Uuid::new_v4();
-            let source = store
-                .commit_application(
-                    deployment,
-                    0,
-                    serde_json::from_value(json!({
-                        "instances": {
-                            "agent": {
-                                "key": AGENT_KEY,
-                                "package": { "source": "pinned", "package": agent_pkg.application_ref() },
-                                "usePackage": "host",
-                                "configuration": { "values": values }
-                            },
-                            "gateway": {
-                                "key": GATEWAY_KEY,
-                                "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
-                                "usePackage": "host",
-                                "bindings": {
-                                    "agent": [{ "kind": "instance", "path": ["agent"], "export": crate::EXPORT }]
-                                }
-                            }
-                        }
-                    }))
-                    .expect("application spec"),
-                    vec![],
-                    vec![agent_pkg, gateway_pkg],
-                )
-                .await
-                .expect("commit application");
-            let configuration = HostConfiguration::PublicHost {
-                endpoints: serde_json::from_value(json!({
-                    "agent": {
-                        "consumer": [GATEWAY_KEY],
-                        "import": "agent",
-                        "grant": {
-                            "methods": [
-                                "create", "sessionCreate", "openBot", "send", "work", "observe",
-                                "queue", "pendingInteractions", "interaction", "respond",
-                                "execution", "continueRun"
-                            ],
-                            "recovery": false
-                        }
-                    }
-                }))
-                .expect("endpoints"),
-                product_methods: Default::default(),
-            };
-            store
-                .select_committed_application_launch(
-                    source,
-                    serde_json::to_value(&configuration).expect("host config json"),
-                )
-                .await
-                .expect("select launch");
-            let host = Host::open_with_options(
-                store,
-                deployment,
-                native,
-                None,
-                configuration,
-                Options {
-                    lifecycle_mode: LifecycleMode::Ephemeral,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("open host");
-            Self {
-                services: rx.await.expect("gateway services"),
-                _host: host,
-                config,
-                connection_id: connection.connection_id,
-                deployment,
-                ws_path: ws_dir.to_string_lossy().into_owned(),
-                _mock: mock,
-                _temp: temp,
-            }
-        }
-
-        fn request(&self) -> NativeRequest {
-            self.services
-                .request(
-                    Identity::Remote {
-                        request_id: Uuid::new_v4(),
-                    },
-                    CancellationToken::new(),
-                )
-                .expect("user request")
-        }
-
-        async fn query(&self, method: &str, input: Value) -> Value {
-            self.request()
-                .call("agent", 0, method.into(), input, Attachments::new())
-                .expect("call")
-                .await
-                .expect("query response")
-        }
-
-        async fn mutate(&self, method: &str, input: Value) -> Value {
-            let reply = self
-                .request()
-                .mutate(
-                    "agent",
-                    0,
-                    method.into(),
-                    input,
-                    Uuid::new_v4(),
-                    json!({}),
-                    Attachments::new(),
-                )
-                .expect("mutate")
-                .await
-                .expect("mutate response");
-            returned_result(&reply).expect("mutate result")
-        }
-
-        async fn policy(&self) -> Policy {
-            self.config.runtime_policy().await.expect("runtime policy")
-        }
-
-        async fn create_session(&self, title: &str) -> String {
-            let created = self
-                .mutate(
-                    "create",
-                    json!({
-                        "title": title,
-                        "automaticTitle": false,
-                        "labels": [],
-                        "tools": [GET, UPDATE, "SessionCreate", "SessionSend"],
-                        "workspace": { "kind": "directory", "path": self.ws_path },
-                        "backend": self.backend()
-                    }),
-                )
-                .await;
-            assert_eq!(created["kind"], "created", "{created}");
-            created["session"]["id"]
-                .as_str()
-                .expect("session id")
-                .to_owned()
-        }
-
-        fn backend(&self) -> Value {
-            json!({
-                "kind": "model",
-                "connectionId": self.connection_id,
-                "modelId": MODEL,
-                "thinkingLevel": null
-            })
-        }
-
-        async fn send(&self, session: &str, message: Value) -> Value {
-            let mut input = json!({ "sessionId": session });
-            match message {
-                Value::String(_) => input["message"] = message,
-                Value::Object(fields) => input.as_object_mut().expect("send input").extend(fields),
-                other => panic!("unsupported send message: {other}"),
-            }
-            let sent = self.mutate("send", input).await;
-            assert_eq!(sent["kind"], "queued", "{sent}");
-            sent
-        }
-
-        async fn approval(&self, session: &str) -> (String, String) {
-            loop {
-                let pending = self
-                    .query("pendingInteractions", json!({ "sessionId": session }))
-                    .await;
-                if let Some(entry) = pending["entries"].as_array().and_then(|e| e.first()) {
-                    assert_eq!(entry["kind"], "service_approval", "{entry}");
-                    let request_id = entry["requestId"].as_str().expect("request id").to_owned();
-                    let detail = self
-                        .query(
-                            "interaction",
-                            json!({ "sessionId": session, "requestId": request_id }),
-                        )
-                        .await;
-                    assert_eq!(detail["request"]["toolName"], UPDATE, "{detail}");
-                    assert_eq!(detail["request"]["service"], "settings", "{detail}");
-                    let method = detail["request"]["method"].as_str().expect("method");
-                    return (request_id, method.to_owned());
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-
-        async fn respond(&self, session: &str, request_id: &str, decision: &str) {
-            let recorded = self
-                .mutate(
-                    "respond",
-                    json!({
-                        "sessionId": session,
-                        "requestId": request_id,
-                        "answer": { "kind": "service_approval", "decision": decision }
-                    }),
-                )
-                .await;
-            assert_eq!(recorded["kind"], "recorded", "{recorded}");
-        }
-
-        async fn decide(&self, session: &str, decision: &str) -> String {
-            let (request_id, method) = self.approval(session).await;
-            self.respond(session, &request_id, decision).await;
-            method
-        }
-
-        async fn wait_done(&self, session: &str, sent: &Value) {
-            let target = json!({ "kind": "message", "messageId": sent["messageId"] });
-            loop {
-                let work = self
-                    .query("work", json!({ "sessionId": session, "target": target }))
-                    .await;
-                if work["kind"] == "delivered" {
-                    let state = work["execution"]["state"]["kind"].as_str().unwrap_or("");
-                    if state == "completed" {
-                        return;
-                    }
-                    assert!(
-                        matches!(state, "admitted" | "running" | "waiting"),
-                        "unexpected run state: {work}"
-                    );
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-
-        async fn wait_idle(&self, session: &str) {
-            loop {
-                let observed = self.query("observe", json!({ "sessionId": session })).await;
-                let queue = self.query("queue", json!({ "sessionId": session })).await;
-                let queued = queue["entries"]
-                    .as_array()
-                    .is_some_and(|entries| !entries.is_empty());
-                if observed["run"].is_null() && !queued {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        }
     }
 
     async fn ordinary_plan(
@@ -1913,7 +1298,7 @@ mod tests {
             let (script, started, release) = Script::new();
             let fx = Boundary::open(mock_ai(script.clone(), ordinary_plan).await, false).await;
 
-            let session_ww = fx.create_session("Settings Approval").await;
+            let session_ww = create_settings_session(&fx, "Settings Approval").await;
             let approve = fx.send(&session_ww, json!("approve-flow")).await;
             let method = fx.decide(&session_ww, "allow").await;
             assert!(method.contains(r#"language: "auto" -> "ja""#), "{method}");
@@ -1944,7 +1329,7 @@ mod tests {
                     .expect("set chat defaults"),
                 RuntimePolicyMutationResult::Committed { revision: 2 }
             ));
-            let session_full = fx.create_session("Settings Full Access").await;
+            let session_full = create_settings_session(&fx, "Settings Full Access").await;
             let direct = fx.send(&session_full, json!("full-access-flow")).await;
             fx.wait_done(&session_full, &direct).await;
             let policy = fx.policy().await;

@@ -4371,5 +4371,22 @@
   "Copy image": "Copy image",
   "Save image": "Save image",
   "messageExport.selectedCount": "{count, plural, =0 {No messages selected} one {# message selected} other {# messages selected}}",
-  "messageExport.cardMessageCount": "{count, plural, one {# message} other {# messages}}"
+  "messageExport.cardMessageCount": "{count, plural, one {# message} other {# messages}}",
+  "Black": "Black",
+  "Blue": "Blue",
+  "Clipboard history limit": "Clipboard history limit",
+  "Command alias · {command}": "Command alias · {command}",
+  "Command shortcut · {command}": "Command shortcut · {command}",
+  "Green": "Green",
+  "Quick launcher shortcut": "Quick launcher shortcut",
+  "Red": "Red",
+  "Review quick tools changes": "Review quick tools changes",
+  "Screenshot line width": "Screenshot line width",
+  "Screenshot mark color": "Screenshot mark color",
+  "Sync quick questions": "Sync quick questions",
+  "White": "White",
+  "Yellow": "Yellow",
+  "Waiting for the desktop app to reconnect…": "Waiting for the desktop app to reconnect…",
+  "This request targets another desktop device.": "This request targets another desktop device.",
+  "This request targets a connected Maka desktop device.": "This request targets a connected Maka desktop device."
 }
