@@ -48,9 +48,20 @@ pub enum Removal {
     Removed,
     InUse,
     Preserved,
+    VolumeOffline,
+}
+
+pub enum Reopen {
+    Open(File),
+    Deleted,
+    VolumeOffline,
 }
 
 impl Target {
+    pub fn volume(&self) -> Uuid {
+        self.volume
+    }
+
     pub fn capture(path: &Path) -> io::Result<(Self, File)> {
         Self::capture_shared(
             path,
@@ -100,19 +111,8 @@ impl Target {
                 "ACL target changed or contains an unresolved alias",
             ));
         }
-        let path = final_name(&file, VOLUME_NAME_GUID)?;
-        let volume = path
-            .strip_prefix(r"\\?\Volume{")
-            .and_then(|rest| rest.split_once(r"}\"))
-            .and_then(|(id, _)| id.parse().ok())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "ACL recovery requires a local volume identity",
-                )
-            })?;
         let target = Self {
-            volume,
+            volume: volume_from_handle(&file)?,
             serial: info.VolumeSerialNumber,
             file: info.FileId.Identifier,
         };
@@ -133,6 +133,30 @@ impl Target {
         Ok((target, file))
     }
 
+    /// Capture the durable identity of an already held handle without reopening by path.
+    pub fn capture_handle(file: &File) -> io::Result<Self> {
+        reject_reparse(file)?;
+        let info = identity(file)?;
+        let target = Self {
+            volume: volume_from_handle(file)?,
+            serial: info.VolumeSerialNumber,
+            file: info.FileId.Identifier,
+        };
+        if target
+            .reopen_shared(
+                FILE_READ_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            )?
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "filesystem cannot recover this object's persistent identity",
+            ));
+        }
+        Ok(target)
+    }
+
     /// None means the object has been deleted, not that its volume is offline.
     /// Missing/inaccessible volumes remain errors so the journal stays intact.
     pub fn reopen(&self) -> io::Result<Option<File>> {
@@ -142,24 +166,36 @@ impl Target {
         )
     }
 
+    pub fn reopen_read_if_online(&self) -> io::Result<Reopen> {
+        self.reopen_if_online(
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+    }
+
     /// Remove only the original empty synthetic object. Exclusive write/delete
     /// sharing prevents a concurrent writer from adding data after inspection.
     /// Never recursively deletes, follows a replacement pathname, or removes an
     /// object another execution still pins.
     pub fn remove_empty(&self) -> io::Result<Removal> {
-        let pinned = match self.reopen_shared(
+        let pinned = match self.reopen_if_online(
             FILE_READ_ATTRIBUTES | READ_CONTROL,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         ) {
-            Ok(Some(file)) => file,
-            Ok(None) => return Ok(Removal::Removed),
+            Ok(Reopen::Open(file)) => file,
+            Ok(Reopen::Deleted) => return Ok(Removal::Removed),
+            Ok(Reopen::VolumeOffline) => return Ok(Removal::VolumeOffline),
             Err(error) if error.raw_os_error() == Some(32) => return Ok(Removal::InUse),
             Err(error) => return Err(error),
         };
         // Windows rejects disposition changes on an open-by-ID handle. Resolve
         // its current name, then pin that name for deletion and compare IDs.
         // A rename/replacement during this transition is never adopted.
-        let name = final_name(&pinned, VOLUME_NAME_GUID)?;
+        let name = match final_name(&pinned, VOLUME_NAME_GUID) {
+            Ok(name) => name,
+            Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
+            Err(error) => return Err(error),
+        };
         let file = match OpenOptions::new()
             .access_mode(DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL)
             .share_mode(FILE_SHARE_READ)
@@ -167,6 +203,7 @@ impl Target {
             .open(name)
         {
             Ok(file) => file,
+            Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
             Err(error)
                 if error.raw_os_error() == Some(32) || error.kind() == io::ErrorKind::NotFound =>
             {
@@ -174,15 +211,34 @@ impl Target {
             }
             Err(error) => return Err(error),
         };
-        reject_reparse(&file)?;
-        let current = identity(&file)?;
+        if let Err(error) = reject_reparse(&file) {
+            return if is_device_offline(&error) {
+                Ok(Removal::VolumeOffline)
+            } else {
+                Err(error)
+            };
+        }
+        let current = match identity(&file) {
+            Ok(info) => info,
+            Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
+            Err(error) => return Err(error),
+        };
         if current.VolumeSerialNumber != self.serial || current.FileId.Identifier != self.file {
             return Ok(Removal::InUse);
         }
-        let metadata = file.metadata()?;
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
+            Err(error) => return Err(error),
+        };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return if is_device_offline(&error) {
+                Ok(Removal::VolumeOffline)
+            } else {
+                Err(error)
+            };
         }
         if metadata.is_file() && (metadata.len() != 0 || info.nNumberOfLinks != 1) {
             return Ok(Removal::Preserved);
@@ -198,6 +254,9 @@ impl Target {
         } == 0
         {
             let error = io::Error::last_os_error();
+            if is_device_offline(&error) {
+                return Ok(Removal::VolumeOffline);
+            }
             return match error.raw_os_error() {
                 Some(32) => Ok(Removal::InUse),
                 Some(145) => Ok(Removal::Preserved),
@@ -214,7 +273,33 @@ impl Target {
             Path::new(&format!(r"\\?\Volume{{{}}}\", self.volume)),
             FILE_READ_ATTRIBUTES,
         )?;
-        if identity(&volume)?.VolumeSerialNumber != self.serial {
+        self.reopen_from_volume(&volume, access, share)
+    }
+
+    fn reopen_if_online(&self, access: u32, share: FILE_SHARE_MODE) -> io::Result<Reopen> {
+        let volume = match open(
+            Path::new(&format!(r"\\?\Volume{{{}}}\", self.volume)),
+            FILE_READ_ATTRIBUTES,
+        ) {
+            Ok(volume) => volume,
+            Err(error) if is_volume_root_offline(&error) => return Ok(Reopen::VolumeOffline),
+            Err(error) => return Err(error),
+        };
+        match self.reopen_from_volume(&volume, access, share) {
+            Ok(Some(file)) => Ok(Reopen::Open(file)),
+            Ok(None) => Ok(Reopen::Deleted),
+            Err(error) if is_device_offline(&error) => Ok(Reopen::VolumeOffline),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn reopen_from_volume(
+        &self,
+        volume: &File,
+        access: u32,
+        share: FILE_SHARE_MODE,
+    ) -> io::Result<Option<File>> {
+        if identity(volume)?.VolumeSerialNumber != self.serial {
             return Err(io::Error::other("ACL recovery volume identity changed"));
         }
         let descriptor = FILE_ID_DESCRIPTOR {
@@ -256,6 +341,30 @@ impl Target {
         }
         Ok(Some(file))
     }
+}
+
+fn volume_from_handle(file: &File) -> io::Result<Uuid> {
+    let path = final_name(file, VOLUME_NAME_GUID)?;
+    path.strip_prefix(r"\\?\Volume{")
+        .and_then(|rest| rest.split_once(r"}\"))
+        .and_then(|(id, _)| id.parse().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "ACL recovery requires a local volume identity",
+            )
+        })
+}
+
+pub fn is_device_offline(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(20 | 21 | 55 | 1005 | 1006 | 1110 | 1112 | 1167 | 1617)
+    )
+}
+
+fn is_volume_root_offline(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(2 | 3 | 15)) || is_device_offline(error)
 }
 
 fn open(path: &Path, access: u32) -> io::Result<File> {
@@ -324,5 +433,44 @@ mod tests {
                 "deleted identity must not be recovered"
             );
         }
+    }
+
+    #[test]
+    fn capture_handle_matches_capture_and_offline_volume_keeps_reopen_strict() {
+        let directory = tempfile::tempdir().unwrap();
+        let resolved = directory.path().canonicalize().unwrap();
+        let root = crate::path::policy_path_from_resolved(&resolved).unwrap();
+        for is_directory in [false, true] {
+            let path = root.join(if is_directory { "dir" } else { "file" });
+            if is_directory {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, []).unwrap();
+            }
+            let (captured, pinned) = Target::capture(&path).unwrap();
+            drop(pinned);
+            let handle = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .unwrap();
+            assert_eq!(Target::capture_handle(&handle).unwrap(), captured);
+        }
+
+        let offline = Target {
+            volume: Uuid::new_v4(),
+            serial: 0,
+            file: [1; 16],
+        };
+        assert!(matches!(
+            offline.remove_empty().unwrap(),
+            Removal::VolumeOffline
+        ));
+        assert!(matches!(
+            offline.reopen_read_if_online().unwrap(),
+            Reopen::VolumeOffline
+        ));
+        assert!(offline.reopen().is_err());
     }
 }
