@@ -4757,3 +4757,139 @@ async fn builtin_server_rejects_unspecified_hosts_and_bundles_multi_channel_invi
     .await
     .expect("builtin_server_rejects_unspecified_hosts_and_bundles_multi_channel_invite timed out");
 }
+
+#[tokio::test]
+async fn legacy_wildcard_relay_url_in_membership_heals_on_restart() {
+    use maka_remote_pairing::DeviceIdentity;
+    use maka_remote_transport::{
+        TlsTrust,
+        maka_server::{InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig},
+    };
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let server_dir = tempfile::tempdir().unwrap();
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: server_dir.path().to_path_buf(),
+            relay_http: Some("127.0.0.1:0".parse().unwrap()),
+            relay_https: None,
+            quic: None,
+            api_http: Some("127.0.0.1:0".parse().unwrap()),
+            api_https: None,
+            advertise_host: None,
+            extra_advertise_hosts: Vec::new(),
+            credentials: None,
+            publish_pin: false,
+            relay_auth_token: None,
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: Vec::new(),
+            web_limits: Default::default(),
+            web_ui: None,
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+        let server_url = ready.server_url.clone();
+        let expected_relay = ready.relay_urls[0].url.clone();
+
+        let host_inv = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Host,
+                label: Some("LegacyHost".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let dev_inv = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Device,
+                label: Some("Observer".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let dev_id = DeviceIdentity::generate().unwrap();
+        let api_client = MakaServerClient::new(&server_url, TlsTrust::System).unwrap();
+        let dev_token = api_client
+            .join_device(&dev_inv.token, &dev_id, "Observer".into())
+            .await
+            .unwrap()
+            .device_token;
+
+        // Join a real Host, stop it, then inject a legacy 0.0.0.0 relay URL into maka-server.json
+        // matching pre-PR #7809 persisted state.
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready_host, client) = start_host(&sandbox).await;
+        let socket = Path::new(ready_host["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+        Client::join_server(
+            socket,
+            epoch,
+            maka_host_runtime::application::host::remote_access::JoinServer {
+                server_url: server_url.clone(),
+                server_urls: Vec::new(),
+                invite: host_inv.token,
+                name: Some("LegacyHost".into()),
+                trust: maka_host_runtime::application::host::remote_access::ServerTrust::System,
+                no_mirror: true,
+                no_config_sync: true,
+                allow_insecure_http: false,
+                companion_device: None,
+            },
+        )
+        .await
+        .unwrap();
+        drop(client);
+        stop(host_child).await;
+
+        let membership_path = sandbox.root.join("maka-server.json");
+        let mut persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&membership_path).unwrap()).unwrap();
+        persisted["relayUrls"] = serde_json::json!([
+            { "url": "http://0.0.0.0:3340/", "quicPort": null, "certSha256": null }
+        ]);
+        std::fs::write(
+            &membership_path,
+            serde_json::to_vec_pretty(&persisted).unwrap(),
+        )
+        .unwrap();
+
+        // Restart the Host: Membership::load must strip 0.0.0.0 so the first heartbeat succeeds
+        // and repopulates the server's canonical relay URL.
+        let (host_child2, _ready2, client2) = start_host(&sandbox).await;
+        let mut healed = false;
+        for _ in 0..40 {
+            let disk_healed = std::fs::read(&membership_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|doc| doc["relayUrls"][0]["url"] == expected_relay);
+            let dir = api_client.directory(&dev_token).await.unwrap();
+            let dir_healed = dir
+                .hosts
+                .iter()
+                .any(|h| h.online && h.relay_urls.iter().any(|r| r.url == expected_relay));
+            if disk_healed && dir_healed {
+                healed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            healed,
+            "Host with legacy 0.0.0.0 relay URL must self-heal on disk and in directory after restart"
+        );
+
+        drop(client2);
+        stop(host_child2).await;
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("legacy_wildcard_relay_url_in_membership_heals_on_restart timed out");
+}
