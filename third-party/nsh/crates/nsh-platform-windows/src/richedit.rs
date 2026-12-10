@@ -47,7 +47,8 @@ use windows::{
             Controls::RichEdit::{
                 CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS,
                 EM_SETSCROLLPOS, ITextServices2, PARAFORMAT, PARAFORMAT2, TXTBACK_TRANSPARENT,
-                TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_RICHTEXT, TXTVIEW_ACTIVE,
+                TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT,
+                TXTVIEW_ACTIVE,
             },
             Input::Ime::{HIMC, ImmGetContext, ImmReleaseContext},
             WindowsAndMessaging::{
@@ -136,6 +137,12 @@ pub(crate) struct Props {
     pub(crate) password: u16,
     /// The selection's background and text, instead of the system's.
     pub(crate) highlight: Option<(COLORREF, COLORREF)>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LineMetrics {
+    pub(crate) height: i32,
+    pub(crate) ascent: i32,
 }
 
 impl Default for Props {
@@ -821,6 +828,46 @@ impl Editor {
     /// The caret the services placed.
     pub(crate) fn caret(&self) -> Caret {
         self.host().caret.get()
+    }
+
+    pub(crate) fn line_metrics(
+        &self,
+        mut width: i32,
+        mut height: i32,
+    ) -> windows::core::Result<LineMetrics> {
+        let hwnd = self.host().hwnd;
+        let mut ascent = 0;
+        // SAFETY: the window DC is released after the call; the live services
+        // receive a valid HIMETRIC extent and writable pixel outputs.
+        unsafe {
+            let dc = GetDC(Some(hwnd));
+            if dc.is_invalid() {
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "GetDC failed for the RichEdit line measurement",
+                ));
+            }
+            let dpi = f64::from(vertical_dpi(dc));
+            let himetric = |px: i32| (px as f64 * 2540.0 / dpi).round() as i32;
+            let extent = SIZE {
+                cx: himetric(width),
+                cy: himetric(height),
+            };
+            let result = self.services.TxGetNaturalSize2(
+                1,
+                dc,
+                HDC::default(),
+                std::ptr::null_mut(),
+                TXTNS_FITTOCONTENT.0 as u32,
+                &extent,
+                &mut width,
+                &mut height,
+                &mut ascent,
+            );
+            ReleaseDC(Some(hwnd), dc);
+            result?;
+        }
+        Ok(LineMetrics { height, ascent })
     }
 
     /// Shifts the cached caret with a moved client rectangle.
@@ -1976,10 +2023,19 @@ pub(crate) fn dpi(hwnd: HWND) -> f32 {
     // SAFETY: a DC of the window, released after the query.
     unsafe {
         let dc = GetDC(Some(hwnd));
-        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
+        if dc.is_invalid() {
+            return 96.0;
+        }
+        let dpi = vertical_dpi(dc);
         ReleaseDC(Some(hwnd), dc);
-        if dpi > 0 { dpi as f32 } else { 96.0 }
+        dpi
     }
+}
+
+fn vertical_dpi(dc: HDC) -> f32 {
+    // SAFETY: callers hold the DC until this query returns.
+    let dpi = unsafe { GetDeviceCaps(Some(dc), LOGPIXELSY) };
+    if dpi > 0 { dpi as f32 } else { 96.0 }
 }
 
 #[cfg(test)]
