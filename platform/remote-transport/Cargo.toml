@@ -27,7 +27,7 @@ default = []
 host = ["dep:maka-host-runtime", "dep:tokio-util", "dep:tracing"]
 relay-server = [
     "iroh-relay/server", "dep:axum", "dep:flate2", "dep:futures-util", "dep:hyper", "dep:hyper-util",
-    "dep:maka-event-log", "dep:rcgen", "dep:reqwest", "dep:rusqlite",
+    "dep:maka-event-log", "dep:netdev", "dep:rcgen", "dep:reqwest", "dep:rusqlite",
     "dep:serde", "dep:serde_json", "dep:subtle", "dep:tempfile", "dep:tokio-util", "dep:tracing", "dep:uuid",
 ]
 
@@ -38,6 +38,7 @@ axum = { version = "=0.8.9", default-features = false, features = ["json"], opti
 hyper = { version = "1.13.0", features = ["server", "http1"], optional = true }
 hyper-util = { version = "0.1.21", features = ["service", "tokio"], optional = true }
 maka-event-log = { workspace = true, optional = true }
+netdev = { version = "0.47.0", optional = true }
 reqwest = { workspace = true, features = ["json"], optional = true }
 rusqlite = { workspace = true, features = ["fallible_uint"], optional = true }
 serde = { workspace = true, optional = true }

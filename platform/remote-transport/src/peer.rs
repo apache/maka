@@ -95,8 +95,18 @@ impl Relay {
             (Some(pin), None) => TlsTrust::LeafSha256(pin),
             (Some(_), Some(_)) => return Err("choose either a relay leaf pin or a relay CA".into()),
         };
-        if url.scheme() != "https" && (trust != TlsTrust::System || auth_token.is_some()) {
-            return Err("relay TLS trust and Bearer authentication require https://".into());
+        let loopback_http = url.scheme() == "http"
+            && match url.host() {
+                Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+        if url.scheme() != "https" && trust != TlsTrust::System {
+            return Err("relay TLS trust requires https://".into());
+        }
+        if url.scheme() != "https" && auth_token.is_some() && !loopback_http {
+            return Err("relay Bearer authentication requires https://".into());
         }
         let mut config = RelayConfig::new(
             RelayUrl::from(url),

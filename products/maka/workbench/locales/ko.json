@@ -4350,5 +4350,11 @@
   "Could not export message.": "메시지를 내보낼 수 없습니다.",
   "Rendering image…": "이미지를 생성하는 중…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 복사했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요.",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 {path}에 저장했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요."
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 {path}에 저장했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요.",
+  "Reachable addresses": "연결 가능한 주소",
+  "Additional addresses (optional)": "추가 주소(선택)",
+  "Extra VPN IPs or domains bundled into invitations and certificates.": "초대 링크 및 인증서에 포함할 추가 VPN IP 또는 도메인입니다.",
+  "LAN": "LAN",
+  "VPN": "VPN",
+  "Public": "공인"
 }

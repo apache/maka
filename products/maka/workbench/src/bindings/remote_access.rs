@@ -55,6 +55,8 @@ pub(super) enum Action {
 #[serde(rename_all = "camelCase")]
 struct JoinMakaServerInput {
     server_url: String,
+    #[serde(default)]
+    server_urls: Vec<String>,
     invite_token: String,
     #[serde(default)]
     cert_sha256: Option<String>,
@@ -145,6 +147,7 @@ pub(super) async fn sync_builtin_fleet(owner: &Arc<Owner>) -> Result<(), String>
             invite.instance_id,
             ServerEnrollment {
                 server_url: connect_url,
+                server_urls: Vec::new(),
                 invite_token: invite.token,
                 cert_sha256,
                 device_name: default_host_name(),
@@ -228,6 +231,7 @@ pub(super) async fn join_maka_server(
                 .client()
                 .local_owner_control(Request::JoinServer(JoinServer {
                     server_url: parsed.server_url.clone(),
+                    server_urls: parsed.server_urls.clone(),
                     invite: parsed.invite_token.clone(),
                     name: Some(display_name),
                     trust,
@@ -247,6 +251,7 @@ pub(super) async fn join_maka_server(
                     .fleet
                     .adopt_server_membership(
                         joined.server_url.clone(),
+                        joined.server_urls.clone(),
                         parsed.cert_sha256.clone(),
                         device_token,
                         parsed.allow_insecure_http,
@@ -264,6 +269,7 @@ pub(super) async fn join_maka_server(
                 .fleet
                 .enroll_server(ServerEnrollment {
                     server_url: parsed.server_url,
+                    server_urls: parsed.server_urls,
                     invite_token: parsed.invite_token,
                     cert_sha256: parsed.cert_sha256,
                     device_name: display_name,

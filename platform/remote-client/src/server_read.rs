@@ -104,11 +104,12 @@ impl MakaServerReadClient {
         {
             return Err(ServerReadError::InvalidOrigin);
         }
-        let is_loopback = host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
+        let parsed_ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+        if parsed_ip.is_some_and(|ip| ip.is_unspecified()) {
+            return Err(ServerReadError::InvalidOrigin);
+        }
+        let is_loopback =
+            host.eq_ignore_ascii_case("localhost") || parsed_ip.is_some_and(|ip| ip.is_loopback());
         match origin.scheme() {
             "https" => {}
             "http" if is_loopback || allow_insecure_http => {
@@ -308,14 +309,9 @@ impl MakaServerReadClient {
         Ok(Self::json::<Revoked>(req).await?.revoked)
     }
 
-    async fn relays(&self) -> Result<Vec<RelayEndpoint>, ServerReadError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Health {
-            relay_urls: Vec<RelayEndpoint>,
-        }
+    async fn health(&self) -> Result<HealthInfo, ServerReadError> {
         let url = self.origin.join("/api/v1/health").expect("static API path");
-        Ok(Self::json::<Health>(self.http.get(url)).await?.relay_urls)
+        Self::json::<HealthInfo>(self.http.get(url)).await
     }
 
     async fn json<T: DeserializeOwned + Send + 'static>(
@@ -334,12 +330,24 @@ fn http_error(error: reqwest::Error) -> ServerReadError {
     ServerReadError::Http(error.without_url())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthInfo {
+    #[serde(default)]
+    ok: bool,
+    relay_urls: Vec<RelayEndpoint>,
+    #[serde(default)]
+    server_urls: Vec<String>,
+}
+
 /// Credentials live in the private application support directory, outside
 /// both the operation journal and the UI restoration snapshot.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Membership {
     server_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    server_urls: Vec<String>,
     device_token: String,
     cert_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -350,6 +358,8 @@ struct Membership {
 #[serde(rename_all = "camelCase")]
 pub struct ServerEnrollment {
     pub server_url: String,
+    #[serde(default)]
+    pub server_urls: Vec<String>,
     pub invite_token: String,
     pub cert_sha256: Option<String>,
     pub device_name: String,
@@ -357,9 +367,17 @@ pub struct ServerEnrollment {
     pub allow_insecure_http: bool,
 }
 
+struct ActiveServerState {
+    client: MakaServerReadClient,
+    candidate_urls: Vec<String>,
+    cert_sha256: Option<String>,
+    allow_insecure_http: bool,
+    persist_path: Option<std::path::PathBuf>,
+}
+
 #[derive(Clone)]
 pub struct ServerConnection {
-    client: MakaServerReadClient,
+    state: std::sync::Arc<std::sync::RwLock<ActiveServerState>>,
     token: std::sync::Arc<str>,
 }
 
@@ -394,28 +412,51 @@ pub struct ServerDirectory {
 }
 
 impl ServerConnection {
-    pub fn server_url(&self) -> &str {
-        self.client.origin.as_str()
+    pub fn server_url(&self) -> String {
+        self.state.read().unwrap().client.origin.to_string()
+    }
+
+    pub fn candidate_urls(&self) -> Vec<String> {
+        self.state.read().unwrap().candidate_urls.clone()
+    }
+
+    fn active_client(&self) -> MakaServerReadClient {
+        self.state.read().unwrap().client.clone()
     }
 
     pub async fn load(path: &Path) -> Result<Option<Self>, ServerReadError> {
-        let path = path.to_owned();
-        let membership = tokio::task::spawn_blocking(move || match std::fs::File::open(path) {
-            Ok(file) => Ok(Some(serde_json::from_reader::<_, Membership>(
-                io::BufReader::new(file),
-            )?)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(ServerReadError::Storage(error)),
-        })
-        .await??;
+        let persist_path = path.to_owned();
+        let read_path = persist_path.clone();
+        let membership =
+            tokio::task::spawn_blocking(move || match std::fs::File::open(read_path) {
+                Ok(file) => Ok(Some(serde_json::from_reader::<_, Membership>(
+                    io::BufReader::new(file),
+                )?)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(ServerReadError::Storage(error)),
+            })
+            .await??;
         membership
             .map(|membership| {
+                let active = client(
+                    &membership.server_url,
+                    membership.cert_sha256.as_deref(),
+                    membership.allow_insecure_http,
+                )?;
+                let candidate_urls = collect_valid_urls(
+                    active.origin.as_str(),
+                    &membership.server_urls,
+                    membership.cert_sha256.as_deref(),
+                    membership.allow_insecure_http,
+                );
                 Ok(Self {
-                    client: client(
-                        &membership.server_url,
-                        membership.cert_sha256.as_deref(),
-                        membership.allow_insecure_http,
-                    )?,
+                    state: std::sync::Arc::new(std::sync::RwLock::new(ActiveServerState {
+                        client: active,
+                        candidate_urls,
+                        cert_sha256: membership.cert_sha256,
+                        allow_insecure_http: membership.allow_insecure_http,
+                        persist_path: Some(persist_path),
+                    })),
                     token: membership.device_token.into(),
                 })
             })
@@ -427,17 +468,41 @@ impl ServerConnection {
         identity: &DeviceIdentity,
         input: ServerEnrollment,
     ) -> Result<Self, ServerReadError> {
-        let client = client(
-            &input.server_url,
-            input.cert_sha256.as_deref(),
-            input.allow_insecure_http,
-        )?;
+        let raw_candidates = merge_raw_candidates(&input.server_url, &input.server_urls);
+        let (client, server_urls) = if raw_candidates.len() > 1 {
+            let (winner, health) = probe_fastest_client(
+                &raw_candidates,
+                input.cert_sha256.as_deref(),
+                input.allow_insecure_http,
+            )
+            .await?;
+            let merged = merge_raw_candidates(
+                winner.origin.as_str(),
+                &[health.server_urls, raw_candidates].concat(),
+            );
+            let urls = collect_valid_urls(
+                winner.origin.as_str(),
+                &merged,
+                input.cert_sha256.as_deref(),
+                input.allow_insecure_http,
+            );
+            (winner, urls)
+        } else {
+            let c = client(
+                &input.server_url,
+                input.cert_sha256.as_deref(),
+                input.allow_insecure_http,
+            )?;
+            let urls = vec![c.origin.to_string()];
+            (c, urls)
+        };
         let token = client
             .enroll(identity, &input.invite_token, &input.device_name)
             .await?;
         Self::persist_membership(
             path,
             client,
+            server_urls,
             token,
             input.cert_sha256,
             input.allow_insecure_http,
@@ -459,8 +524,15 @@ impl ServerConnection {
         let token = client
             .enroll(identity, &input.invite_token, &input.device_name)
             .await?;
+        let candidate_urls = vec![client.origin.to_string()];
         Ok(Self {
-            client,
+            state: std::sync::Arc::new(std::sync::RwLock::new(ActiveServerState {
+                client,
+                candidate_urls,
+                cert_sha256: input.cert_sha256,
+                allow_insecure_http: input.allow_insecure_http,
+                persist_path: None,
+            })),
             token: token.into(),
         })
     }
@@ -469,42 +541,171 @@ impl ServerConnection {
     pub async fn save_membership(
         path: &Path,
         server_url: &str,
+        server_urls: Vec<String>,
         cert_sha256: Option<String>,
         device_token: String,
         allow_insecure_http: bool,
     ) -> Result<Self, ServerReadError> {
         let client = client(server_url, cert_sha256.as_deref(), allow_insecure_http)?;
-        Self::persist_membership(path, client, device_token, cert_sha256, allow_insecure_http).await
+        let urls = collect_valid_urls(
+            client.origin.as_str(),
+            &server_urls,
+            cert_sha256.as_deref(),
+            allow_insecure_http,
+        );
+        Self::persist_membership(
+            path,
+            client,
+            urls,
+            device_token,
+            cert_sha256,
+            allow_insecure_http,
+        )
+        .await
     }
 
     async fn persist_membership(
         path: &Path,
         client: MakaServerReadClient,
+        server_urls: Vec<String>,
         token: String,
         cert_sha256: Option<String>,
         allow_insecure_http: bool,
     ) -> Result<Self, ServerReadError> {
         let membership = Membership {
             server_url: client.origin.to_string(),
+            server_urls: server_urls.clone(),
             device_token: token.clone(),
-            cert_sha256,
+            cert_sha256: cert_sha256.clone(),
             allow_insecure_http,
         };
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let parent = path.parent().expect("membership path has a parent");
-            std::fs::create_dir_all(parent)?;
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            serde_json::to_writer(&mut file, &membership)?;
-            file.as_file().sync_all()?;
-            file.persist(&path).map_err(|error| error.error)?;
-            Ok::<_, ServerReadError>(())
-        })
-        .await??;
+        write_membership_atomic(path.to_owned(), membership).await?;
         Ok(Self {
-            client,
+            state: std::sync::Arc::new(std::sync::RwLock::new(ActiveServerState {
+                client,
+                candidate_urls: server_urls,
+                cert_sha256,
+                allow_insecure_http,
+                persist_path: Some(path.to_owned()),
+            })),
             token: token.into(),
         })
+    }
+
+    async fn maybe_persist_current(&self) {
+        let snapshot = {
+            let guard = self.state.read().unwrap();
+            guard.persist_path.clone().map(|path| {
+                (
+                    path,
+                    Membership {
+                        server_url: guard.client.origin.to_string(),
+                        server_urls: guard.candidate_urls.clone(),
+                        device_token: self.token.to_string(),
+                        cert_sha256: guard.cert_sha256.clone(),
+                        allow_insecure_http: guard.allow_insecure_http,
+                    },
+                )
+            })
+        };
+        if let Some((path, membership)) = snapshot {
+            let _ = write_membership_atomic(path, membership).await;
+        }
+    }
+
+    async fn update_server_urls_from_health(&self, reported: &[String]) {
+        if reported.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut guard = self.state.write().unwrap();
+            if guard.persist_path.is_none() {
+                // Ephemeral loopback built-in server attachment stays pinned to loopback.
+                return;
+            }
+            let active = guard.client.origin.to_string();
+            let merged = collect_valid_urls(
+                &active,
+                reported,
+                guard.cert_sha256.as_deref(),
+                guard.allow_insecure_http,
+            );
+            if merged != guard.candidate_urls {
+                guard.candidate_urls = merged;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.maybe_persist_current().await;
+        }
+    }
+
+    /// Re-race all known server endpoints and switch to the fastest reachable one.
+    /// Returns `true` if a working endpoint was selected (possibly different from previous).
+    pub async fn reprobe_fastest(&self) -> bool {
+        let (candidates, cert_sha256, allow_insecure_http, is_ephemeral) = {
+            let guard = self.state.read().unwrap();
+            (
+                guard.candidate_urls.clone(),
+                guard.cert_sha256.clone(),
+                guard.allow_insecure_http,
+                guard.persist_path.is_none(),
+            )
+        };
+        if is_ephemeral || candidates.len() <= 1 {
+            return false;
+        }
+        let Ok((winner, health)) =
+            probe_fastest_client(&candidates, cert_sha256.as_deref(), allow_insecure_http).await
+        else {
+            return false;
+        };
+        let changed = {
+            let mut guard = self.state.write().unwrap();
+            let prev_url = guard.client.origin.to_string();
+            let winner_url = winner.origin.to_string();
+            let mut changed = prev_url != winner_url;
+            guard.client = winner;
+            if !health.server_urls.is_empty() {
+                let merged = collect_valid_urls(
+                    &winner_url,
+                    &health.server_urls,
+                    guard.cert_sha256.as_deref(),
+                    guard.allow_insecure_http,
+                );
+                if merged != guard.candidate_urls {
+                    guard.candidate_urls = merged;
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.maybe_persist_current().await;
+        }
+        true
+    }
+
+    async fn run_with_failover<T, F, Fut>(&self, op: F) -> Result<T, ServerReadError>
+    where
+        F: Fn(MakaServerReadClient) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ServerReadError>>,
+    {
+        let current = self.active_client();
+        match op(current).await {
+            Ok(value) => Ok(value),
+            Err(err @ ServerReadError::Http(_)) => {
+                if self.reprobe_fastest().await {
+                    let next = self.active_client();
+                    op(next).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn remove(path: &Path) -> Result<(), ServerReadError> {
@@ -519,7 +720,12 @@ impl ServerConnection {
     }
 
     pub async fn snapshot(&self) -> Result<ServerDirectorySnapshot, ServerReadError> {
-        self.client.directory(&self.token).await
+        let token = self.token.clone();
+        self.run_with_failover(move |c| {
+            let token = token.clone();
+            async move { c.directory(&token).await }
+        })
+        .await
     }
 
     pub async fn revoke_host(
@@ -527,18 +733,37 @@ impl ServerConnection {
         root_id: &str,
         purge_mirror: bool,
     ) -> Result<bool, ServerReadError> {
-        self.client
-            .revoke_host(&self.token, root_id, purge_mirror)
-            .await
+        let token = self.token.clone();
+        let root_id = root_id.to_owned();
+        self.run_with_failover(move |c| {
+            let token = token.clone();
+            let root_id = root_id.clone();
+            async move { c.revoke_host(&token, &root_id, purge_mirror).await }
+        })
+        .await
     }
 
     pub async fn revoke_device(&self, peer_id: &str) -> Result<bool, ServerReadError> {
-        self.client.revoke_device(&self.token, peer_id).await
+        let token = self.token.clone();
+        let peer_id = peer_id.to_owned();
+        self.run_with_failover(move |c| {
+            let token = token.clone();
+            let peer_id = peer_id.clone();
+            async move { c.revoke_device(&token, &peer_id).await }
+        })
+        .await
     }
 
     pub async fn directory(&self) -> Result<ServerDirectory, ServerReadError> {
-        let (snapshot, relays) =
-            tokio::try_join!(self.client.directory(&self.token), self.client.relays(),)?;
+        let token = self.token.clone();
+        let (snapshot, health) = self
+            .run_with_failover(move |c| {
+                let token = token.clone();
+                async move { tokio::try_join!(c.directory(&token), c.health()) }
+            })
+            .await?;
+        self.update_server_urls_from_health(&health.server_urls)
+            .await;
         let revoked = snapshot
             .revoked_hosts
             .into_iter()
@@ -557,7 +782,7 @@ impl ServerConnection {
         Ok(ServerDirectory {
             hosts,
             revoked,
-            relays,
+            relays: health.relay_urls,
             relay_token: snapshot.relay_auth_token,
         })
     }
@@ -565,46 +790,12 @@ impl ServerConnection {
     /// Return a discriminated status across the native/JS boundary so clients
     /// can restart an expired page without parsing error messages.
     pub async fn mirror(&self, request: MirrorRequest) -> Result<Value, ServerReadError> {
-        let result = match request {
-            MirrorRequest::Projects => self.client.mirror_projects(&self.token).await,
-            MirrorRequest::Sessions {
-                root_id,
-                repo_identity,
-                cursor,
-            } => {
-                let root = root_id
-                    .map(TryInto::try_into)
-                    .transpose()
-                    .map_err(|_| ServerReadError::InvalidSessionId)?;
-                self.client
-                    .mirror_sessions(
-                        &self.token,
-                        MirrorReadFilter {
-                            root_id: root.as_ref(),
-                            repo_identity: repo_identity.as_deref(),
-                            cursor: cursor.as_ref(),
-                            limit: Some(100),
-                        },
-                    )
-                    .await
+        let client = self.active_client();
+        let result = match mirror_once(&client, &self.token, &request).await {
+            Err(ServerReadError::Http(_)) if self.reprobe_fastest().await => {
+                mirror_once(&self.active_client(), &self.token, &request).await
             }
-            MirrorRequest::Transcript {
-                root_id,
-                session_id,
-                cursor,
-            } => {
-                let root = root_id
-                    .try_into()
-                    .map_err(|_| ServerReadError::InvalidSessionId)?;
-                self.client
-                    .mirror_transcript(&self.token, &root, &session_id, cursor.as_ref(), Some(100))
-                    .await
-            }
-            MirrorRequest::Search { query } => {
-                self.client
-                    .mirror_search(&self.token, &query, Some(50))
-                    .await
-            }
+            other => other,
         };
         match result {
             Ok(value) => Ok(serde_json::json!({"kind":"ready","value":value})),
@@ -663,6 +854,158 @@ impl ServerDirectory {
                 RemoteClientError::Io(io::Error::new(io::ErrorKind::TimedOut, error))
             })?
     }
+}
+
+async fn mirror_once(
+    c: &MakaServerReadClient,
+    token: &str,
+    req: &MirrorRequest,
+) -> Result<Value, ServerReadError> {
+    match req {
+        MirrorRequest::Projects => c.mirror_projects(token).await,
+        MirrorRequest::Sessions {
+            root_id,
+            repo_identity,
+            cursor,
+        } => {
+            let root = root_id
+                .clone()
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(|_| ServerReadError::InvalidSessionId)?;
+            c.mirror_sessions(
+                token,
+                MirrorReadFilter {
+                    root_id: root.as_ref(),
+                    repo_identity: repo_identity.as_deref(),
+                    cursor: cursor.as_ref(),
+                    limit: Some(100),
+                },
+            )
+            .await
+        }
+        MirrorRequest::Transcript {
+            root_id,
+            session_id,
+            cursor,
+        } => {
+            let root = root_id
+                .clone()
+                .try_into()
+                .map_err(|_| ServerReadError::InvalidSessionId)?;
+            c.mirror_transcript(token, &root, session_id, cursor.as_ref(), Some(100))
+                .await
+        }
+        MirrorRequest::Search { query } => c.mirror_search(token, query, Some(50)).await,
+    }
+}
+
+async fn write_membership_atomic(
+    path: std::path::PathBuf,
+    membership: Membership,
+) -> Result<(), ServerReadError> {
+    tokio::task::spawn_blocking(move || {
+        let parent = path.parent().expect("membership path has a parent");
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut file, &membership)?;
+        file.as_file().sync_all()?;
+        file.persist(&path).map_err(|error| error.error)?;
+        Ok::<_, ServerReadError>(())
+    })
+    .await?
+}
+
+fn merge_raw_candidates(primary: &str, extras: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in std::iter::once(primary).chain(extras.iter().map(String::as_str)) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+fn collect_valid_urls(
+    primary: &str,
+    extras: &[String],
+    pin: Option<&str>,
+    allow_insecure_http: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in std::iter::once(primary).chain(extras.iter().map(String::as_str)) {
+        if let Ok(c) = client(raw.trim(), pin, allow_insecure_http) {
+            let canonical = c.origin.to_string();
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+    }
+    out
+}
+
+async fn probe_fastest_client(
+    candidates: &[String],
+    pin: Option<&str>,
+    allow_insecure_http: bool,
+) -> Result<(MakaServerReadClient, HealthInfo), ServerReadError> {
+    use futures_util::future::select_ok;
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+    let mut clients = Vec::new();
+    let mut first_err = None;
+    let mut seen = Vec::new();
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match client(trimmed, pin, allow_insecure_http) {
+            Ok(c) => {
+                let canonical = c.origin.to_string();
+                if !seen.contains(&canonical) {
+                    seen.push(canonical);
+                    clients.push(c);
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if clients.is_empty() {
+        return Err(first_err.unwrap_or(ServerReadError::InvalidOrigin));
+    }
+    if clients.len() == 1 {
+        let c = clients.pop().unwrap();
+        let health = tokio::time::timeout(PROBE_TIMEOUT, c.health())
+            .await
+            .map_err(|_| ServerReadError::Status(StatusCode::GATEWAY_TIMEOUT))??;
+        if !health.ok {
+            return Err(ServerReadError::Status(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        return Ok((c, health));
+    }
+    let probes = clients
+        .into_iter()
+        .map(|c| {
+            Box::pin(async move {
+                let health = tokio::time::timeout(PROBE_TIMEOUT, c.health())
+                    .await
+                    .map_err(|_| ServerReadError::Status(StatusCode::GATEWAY_TIMEOUT))??;
+                if !health.ok {
+                    return Err(ServerReadError::Status(StatusCode::SERVICE_UNAVAILABLE));
+                }
+                Ok::<_, ServerReadError>((c, health))
+            })
+        })
+        .collect::<Vec<_>>();
+    let (winner, _rest) = select_ok(probes).await?;
+    Ok(winner)
 }
 
 fn client(

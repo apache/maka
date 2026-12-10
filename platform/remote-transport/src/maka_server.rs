@@ -23,7 +23,10 @@ mod directory;
 mod mirror;
 mod wire;
 
-pub use client::{ApiError, MakaServerClient, device_join_request};
+pub use client::{
+    ApiError, MakaServerClient, dedupe_server_urls, device_join_request,
+    race_reachable_server_client,
+};
 pub use wire::*;
 
 use crate::{
@@ -40,7 +43,7 @@ use hyper_util::{
 use maka_remote_pairing::{DeviceIdentity, RelayEndpoint};
 use serde::Serialize;
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
     sync::{Arc, Weak},
@@ -63,8 +66,11 @@ pub struct MakaServerConfig {
     pub quic: Option<SocketAddr>,
     pub api_http: Option<SocketAddr>,
     pub api_https: Option<SocketAddr>,
-    /// The public DNS name or IP (without a port) for HTTPS API and relay routes.
+    /// The primary public DNS name or IP (without a port) for API and relay routes.
     pub advertise_host: Option<String>,
+    /// Additional reachable DNS names or IPs (LAN, VPN, custom domains) advertised alongside
+    /// `advertise_host` in health, heartbeat, and invitation responses.
+    pub extra_advertise_hosts: Vec<String>,
     pub credentials: Option<RelayTls>,
     /// Publish a leaf pin for self-signed TLS on both the API and relay.
     pub publish_pin: bool,
@@ -135,6 +141,8 @@ pub struct ServerReady {
     pub quic_addr: Option<SocketAddr>,
     pub cert_sha256: Option<String>,
     pub server_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
     pub relay_urls: Vec<RelayEndpoint>,
     /// The generated admin credential, delivered once for a new state directory.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,6 +258,19 @@ impl MakaServer {
         let api_url = url_at(api_addr, api_advertise, api_https_addr.is_some())?;
         let server_url =
             client::origin_with_policy(api_url.as_str(), options.allow_insecure_http)?.to_string();
+        let mut server_urls = vec![server_url.clone()];
+        if api_https_addr.is_some() || options.allow_insecure_http {
+            for extra in &options.extra_advertise_hosts {
+                let host = crate::network::validate_advertised_host(extra)?;
+                let extra_url = url_at(api_addr, Some(&host), api_https_addr.is_some())?;
+                let normalized =
+                    client::origin_with_policy(extra_url.as_str(), options.allow_insecure_http)?
+                        .to_string();
+                if !server_urls.contains(&normalized) {
+                    server_urls.push(normalized);
+                }
+            }
+        }
         let web = if options.web_ui.is_some() || !options.web_origins.is_empty() {
             Some(Arc::new(api::web::Gateway::new(
                 options.web_origins,
@@ -315,6 +336,55 @@ impl MakaServer {
                 return Err(error);
             }
         };
+        let relay_primary_addr = relay
+            .https_addr()
+            .or(relay.http_addr())
+            .expect("bound relay listener");
+        let co_located_relay = Some(api::CoLocatedRelay {
+            https: relay.https_addr().is_some(),
+            port: relay_primary_addr.port(),
+            quic_port: relay.quic_addr().map(|addr| addr.port()),
+            cert_sha256: pin.filter(|_| relay.https_addr().is_some()).cloned(),
+        });
+        let local_relay_url = if let Some(addr) = relay.http_addr() {
+            let local_ip = if addr.ip().is_unspecified() {
+                if addr.ip().is_ipv6() {
+                    IpAddr::V6(Ipv6Addr::LOCALHOST)
+                } else {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                }
+            } else {
+                addr.ip()
+            };
+            if local_ip.is_loopback() {
+                let local_addr = SocketAddr::new(local_ip, addr.port());
+                Some(RelayEndpoint {
+                    url: format!("http://{local_addr}/"),
+                    quic_port: None,
+                    cert_sha256: None,
+                })
+            } else {
+                None
+            }
+        } else if let Some(addr) = relay.https_addr().filter(|addr| addr.ip().is_loopback()) {
+            let advertise_is_loopback_or_none = options.advertise_host.is_none()
+                || options
+                    .advertise_host
+                    .as_deref()
+                    .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+                    .is_some_and(|ip| ip.is_loopback());
+            if advertise_is_loopback_or_none {
+                Some(RelayEndpoint {
+                    url: format!("https://{addr}/"),
+                    quic_port: relay.quic_addr().map(|a| a.port()),
+                    cert_sha256: pin.cloned(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let ready = ServerReady {
             api_http_addr,
             api_https_addr,
@@ -323,6 +393,7 @@ impl MakaServer {
             quic_addr: relay.quic_addr(),
             cert_sha256: cert_sha256.clone(),
             server_url: server_url.clone(),
+            server_urls: server_urls.clone(),
             relay_urls: relay_urls.clone(),
             admin_token,
             web_url: options.web_ui.map(|_| server_url.clone()),
@@ -409,14 +480,24 @@ impl MakaServer {
             web,
             public: Arc::new(api::Public {
                 server_url,
+                server_urls,
                 cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
                 relay_urls,
+                local_relay_url,
+                co_located_relay,
                 relay_auth_token: options.relay_auth_token,
             }),
         });
         if let Some(listener) = http {
             let allow_web_http = options.web_ui.is_some() || options.allow_insecure_http;
-            let router = api::router((*api).clone(), allow_web_http, options.web_ui);
+            let scope = if api_http_addr.is_some_and(|addr| addr.ip().is_loopback())
+                && api_https_addr.is_some()
+            {
+                api::ListenerScope::LoopbackOnly
+            } else {
+                api::ListenerScope::External
+            };
+            let router = api::router((*api).clone(), allow_web_http, options.web_ui, scope);
             tasks.spawn(serve(
                 listener,
                 None,
@@ -427,7 +508,12 @@ impl MakaServer {
             ));
         }
         if let Some(listener) = https {
-            let router = api::router((*api).clone(), true, options.web_ui);
+            let router = api::router(
+                (*api).clone(),
+                true,
+                options.web_ui,
+                api::ListenerScope::External,
+            );
             tasks.spawn(serve(
                 listener,
                 api_tls,
@@ -529,7 +615,14 @@ fn url_at(address: SocketAddr, advertise_host: Option<&str>, https: bool) -> Res
             url.set_host(Some(host))?;
         }
     }
-    if url.host().is_none() || (advertise_host.is_none() && address.ip().is_unspecified()) {
+    let unspecified = matches!(
+        url.host(),
+        Some(url::Host::Ipv4(ip)) if ip.is_unspecified()
+    ) || matches!(
+        url.host(),
+        Some(url::Host::Ipv6(ip)) if ip.is_unspecified()
+    );
+    if url.host().is_none() || unspecified {
         return Err("a wildcard listener requires a public hostname or IP".into());
     }
     Ok(url)

@@ -165,6 +165,12 @@ impl RelayEndpoint {
         let (url, _) = endpoint_url(&self.url).ok_or(Field("relay.url"))?;
         match (url.scheme(), url.host()) {
             ("https", Some(url::Host::Ipv6(_))) => return Err(PairingError::HttpsRelayIpv6),
+            ("https" | "http", Some(url::Host::Ipv4(ip))) if ip.is_unspecified() => {
+                return Err(Field("relay.url"));
+            }
+            ("http", Some(url::Host::Ipv6(ip))) if ip.is_unspecified() => {
+                return Err(Field("relay.url"));
+            }
             ("https" | "http", Some(url::Host::Domain(host))) => {
                 rustls_pki_types::DnsName::try_from(host).map_err(|_| Field("relay.url"))?;
             }

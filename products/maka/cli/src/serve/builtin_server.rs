@@ -24,9 +24,9 @@ use maka_event_log::root::RootOwner;
 use maka_host_runtime::{
     HostError,
     application::host::remote_access::{
-        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerInvite,
-        BuiltinServerInviteRequest, BuiltinServerInviteRole, BuiltinServerState,
-        BuiltinServerStatus, ServerTrust,
+        BuiltinServerAddress, BuiltinServerAddressKind, BuiltinServerBindMode, BuiltinServerConfig,
+        BuiltinServerInvite, BuiltinServerInviteRequest, BuiltinServerInviteRole,
+        BuiltinServerState, BuiltinServerStatus, ServerTrust,
     },
 };
 use maka_remote_pairing::DeviceIdentity;
@@ -35,11 +35,12 @@ use maka_remote_transport::{
         InviteRequest, InviteRole, MakaServer, MakaServerConfig, MakaServerInviter,
         WebGatewayLimits,
     },
+    network::{ServerAddressKind, classify_ipv4, detect_reachable_ipv4s, validate_advertised_host},
     server::{RelayTls, StagedTlsCommit},
 };
 use std::{
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -127,6 +128,11 @@ impl BuiltinRunning {
         {
             let mut pairs = link.query_pairs_mut();
             pairs.append_pair("url", &invite.server_url);
+            for alt in &invite.server_urls {
+                if alt != &invite.server_url {
+                    pairs.append_pair("alt", alt);
+                }
+            }
             pairs.append_pair("invite", &invite.token);
             if let Some(pin) = invite.cert_sha256.as_deref() {
                 pairs.append_pair("pin", pin);
@@ -164,6 +170,7 @@ impl BuiltinRunning {
         Ok(BuiltinServerInvite {
             instance_id: self.instance_id.clone(),
             server_url: invite.server_url,
+            server_urls: invite.server_urls,
             local_api_url: self.local_api_url.clone(),
             local_web_url: self.local_web_url.clone(),
             allow_insecure_http: self.allow_insecure_http,
@@ -211,7 +218,24 @@ fn shell_quote(value: &str) -> String {
 pub(super) async fn load_config(root: &Path) -> Result<BuiltinServerConfig, HostError> {
     let path = root.join(CONFIG_FILE);
     match tokio::fs::read(&path).await {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => {
+            let mut config: BuiltinServerConfig = serde_json::from_slice(&bytes)?;
+            // Upgrade forward: clear any legacy saved wildcard advertise_host (0.0.0.0 / ::)
+            // so existing installs auto-heal onto detected reachable addresses instead of failing.
+            if let Some(host) = config.advertise_host.as_deref()
+                && host
+                    .trim()
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_unspecified())
+            {
+                log::warn!(
+                    "Clearing unroutable wildcard advertise_host '{host}' from saved built-in server config"
+                );
+                config.advertise_host = None;
+            }
+            Ok(config)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BuiltinServerConfig::default()),
         Err(error) => Err(error.into()),
     }
@@ -299,13 +323,25 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
     let bind_ip = effective_bind_ip(config)?;
 
     clean_opt(&mut config.advertise_host);
-    if let Some(host) = &config.advertise_host
-        && (host.contains("://") || host.contains('/') || host.chars().any(char::is_whitespace))
-    {
-        return Err(
-            "Advertise host must be a bare hostname or IP address without a scheme or port".into(),
-        );
+    if let Some(host) = config.advertise_host.as_deref() {
+        let validated = validate_advertised_host(host)?;
+        config.advertise_host = Some(validated);
     }
+    let mut clean_extra_hosts = Vec::with_capacity(config.extra_hosts.len());
+    for raw in &config.extra_hosts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let validated = validate_advertised_host(trimmed)?;
+        if !clean_extra_hosts
+            .iter()
+            .any(|existing| existing == &validated)
+        {
+            clean_extra_hosts.push(validated);
+        }
+    }
+    config.extra_hosts = clean_extra_hosts;
 
     clean_opt(&mut config.tls_cert_path);
     clean_opt(&mut config.tls_key_path);
@@ -458,19 +494,82 @@ pub(super) async fn start(
         prepare_state_dir_and_admin_token(&raw_state_dir, is_custom_state_dir).await?;
     let bind_ip = effective_bind_ip(&config).map_err(HostError::from)?;
     let https = uses_https(&config, bind_ip);
+    let detected = if bind_ip.is_unspecified() {
+        tokio::task::spawn_blocking(detect_reachable_ipv4s)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // Build unified ordered reachable hosts: explicit user hosts first (preserving configured
+    // primary), then OS-detected LAN/VPN/public IPv4 addresses, deduplicated.
+    let mut host_entries: Vec<(String, BuiltinServerAddressKind)> = Vec::new();
+    let mut push_host = |raw: &str, default_kind: BuiltinServerAddressKind| {
+        let Ok(host) = validate_advertised_host(raw) else {
+            return;
+        };
+        if https && host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
+            return;
+        }
+        if !host_entries.iter().any(|(existing, _)| existing == &host) {
+            let kind = match host.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => match classify_ipv4(ip, None) {
+                    ServerAddressKind::Lan => BuiltinServerAddressKind::Lan,
+                    ServerAddressKind::Vpn => BuiltinServerAddressKind::Vpn,
+                    ServerAddressKind::Public => BuiltinServerAddressKind::Public,
+                    ServerAddressKind::Custom => BuiltinServerAddressKind::Custom,
+                },
+                _ => default_kind,
+            };
+            host_entries.push((host, kind));
+        }
+    };
+    if let Some(primary) = config.advertise_host.as_deref() {
+        push_host(primary, BuiltinServerAddressKind::Custom);
+    }
+    if !bind_ip.is_loopback() {
+        for extra in &config.extra_hosts {
+            push_host(extra, BuiltinServerAddressKind::Custom);
+        }
+        if bind_ip.is_unspecified() {
+            for addr in &detected {
+                let kind = match addr.kind {
+                    ServerAddressKind::Lan => BuiltinServerAddressKind::Lan,
+                    ServerAddressKind::Vpn => BuiltinServerAddressKind::Vpn,
+                    ServerAddressKind::Public => BuiltinServerAddressKind::Public,
+                    ServerAddressKind::Custom => BuiltinServerAddressKind::Custom,
+                };
+                if !host_entries
+                    .iter()
+                    .any(|(existing, _)| existing == &addr.host)
+                {
+                    host_entries.push((addr.host.clone(), kind));
+                }
+            }
+            if host_entries.is_empty() {
+                host_entries.push((
+                    Ipv4Addr::LOCALHOST.to_string(),
+                    BuiltinServerAddressKind::Lan,
+                ));
+            }
+        } else {
+            push_host(&bind_ip.to_string(), BuiltinServerAddressKind::Lan);
+        }
+    }
     let advertise_host = if bind_ip.is_loopback() {
         config.advertise_host.clone()
-    } else if bind_ip.is_unspecified() {
-        config
-            .advertise_host
-            .clone()
-            .or_else(detect_lan_ipv4)
-            .or_else(|| Some(Ipv4Addr::LOCALHOST.to_string()))
     } else {
-        config
-            .advertise_host
-            .clone()
-            .or_else(|| Some(bind_ip.to_string()))
+        host_entries.first().map(|(h, _)| h.clone())
+    };
+    let mut extra_advertise_hosts: Vec<String> = if bind_ip.is_loopback() {
+        Vec::new()
+    } else {
+        host_entries
+            .iter()
+            .skip(1)
+            .map(|(h, _)| h.clone())
+            .collect()
     };
 
     let (
@@ -497,33 +596,48 @@ pub(super) async fn start(
                 (tls, None, false)
             }
             _ => {
-                let mut sans = vec!["127.0.0.1".to_owned(), "localhost".to_owned()];
+                let mut required_sans = vec!["127.0.0.1".to_owned(), "localhost".to_owned()];
+                let push_unique = |list: &mut Vec<String>, value: &str| {
+                    if !list.iter().any(|existing| existing == value) {
+                        list.push(value.to_owned());
+                    }
+                };
                 if bind_ip.is_ipv6() {
-                    sans.push("::1".to_owned());
+                    push_unique(&mut required_sans, "::1");
                 }
                 if !bind_ip.is_unspecified() {
-                    let ip_str = bind_ip.to_string();
-                    if !sans.iter().any(|existing| existing == &ip_str) {
-                        sans.push(ip_str);
-                    }
+                    push_unique(&mut required_sans, &bind_ip.to_string());
                 }
-                if let Some(host) = &advertise_host
-                    && !sans.iter().any(|existing| existing == host)
-                {
-                    sans.push(host.clone());
+                if let Some(host) = config.advertise_host.as_deref() {
+                    push_unique(&mut required_sans, host);
+                }
+                for extra in &config.extra_hosts {
+                    push_unique(&mut required_sans, extra);
                 }
                 for extra in &config.tls_sans {
-                    if !sans.iter().any(|existing| existing == extra) {
-                        sans.push(extra.clone());
-                    }
+                    push_unique(&mut required_sans, extra);
                 }
-                let (tls, staged) =
-                    RelayTls::stage_self_signed_or_rotate(state_dir.clone(), sans).await?;
+                let mut desired_sans = required_sans.clone();
+                for (host, _) in &host_entries {
+                    push_unique(&mut desired_sans, host);
+                }
+                let (tls, active_sans, staged) = RelayTls::stage_self_signed_covering(
+                    state_dir.clone(),
+                    required_sans,
+                    desired_sans,
+                )
+                .await?;
+                // Only advertise secondary HTTPS addresses actually covered by the active
+                // certificate's SANs so clients never receive an HTTPS candidate that fails SAN check.
+                extra_advertise_hosts.retain(|host| active_sans.iter().any(|san| san == host));
                 (tls, staged, true)
             }
         };
         (
-            None,
+            // Mount a loopback-only HTTP relay listener alongside external HTTPS on the same
+            // RelayServer instance so the local Desktop and local Host never hairpin through
+            // external VPN/NAT interfaces or fail custom-PEM SAN checks.
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             Some(SocketAddr::from((bind_ip, config.relay_port))),
             config
                 .quic_port
@@ -569,6 +683,7 @@ pub(super) async fn start(
         api_http,
         api_https,
         advertise_host: advertise_host.clone(),
+        extra_advertise_hosts,
         credentials,
         publish_pin,
         relay_auth_token: config.relay_auth_token.clone(),
@@ -582,60 +697,39 @@ pub(super) async fn start(
     })
     .await?;
 
-    // Pin the exact local leaf certificate when connecting the local Host over HTTPS so
-    // custom CA certificates (whose SANs may only list a public domain) still enroll cleanly.
-    let trust = if ready.api_https_addr.is_some() {
-        let mut pin = [0u8; 32];
-        hex::decode_to_slice(
-            ready
-                .cert_sha256
-                .as_deref()
-                .ok_or("missing HTTPS TLS fingerprint")?,
-            &mut pin,
-        )?;
-        ServerTrust::LeafSha256(pin)
-    } else {
-        ServerTrust::System
-    };
-
-    // Connect the local Host over loopback (or the bound specific IP) so sync survives LAN IP
-    // changes. When custom PEM is paired with a DNS advertise_host, keep the logical hostname in
-    // the URL and bind it to the local socket via local_override so SNI, SAN, and leaf-pin checks
-    // all pass against the real local listener.
-    let local_connect_ip = if bind_ip.is_unspecified() {
-        if bind_ip.is_ipv6() {
-            IpAddr::V6(Ipv6Addr::LOCALHOST)
-        } else {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        }
-    } else {
-        bind_ip
-    };
-    let (local_api_url, local_override) = if let Some(addr) = ready.api_https_addr {
-        let local_addr = SocketAddr::new(local_connect_ip, addr.port());
-        if config.tls_cert_path.is_some()
-            && let Some(host) = advertise_host.as_deref()
-        {
-            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-                // Custom PEM with an IP SAN (e.g. LAN IPv4 on 0.0.0.0): connect to the advertised
-                // IP directly so TLS SAN + leaf-pin checks validate against the certificate's IP SAN.
-                (
-                    format!("https://{}", SocketAddr::new(ip, addr.port())),
-                    None,
-                )
+    // Connect the local Host over the server's loopback HTTP API listener (always bound on
+    // 127.0.0.1:0 in HTTPS mode, or the local bind address in HTTP mode) so local sync survives
+    // LAN/VPN IP changes, custom PEM SANs, and userspace VPN hairpin blackholes, and receives
+    // the server's loopback relay route on every heartbeat.
+    let local_loopback_api_url = ready.api_http_addr.map(|addr| {
+        let connect_ip = if addr.ip().is_unspecified() {
+            if addr.ip().is_ipv6() {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
             } else {
-                // Custom PEM with a DNS SAN: keep the hostname in the URL and bind it to the local
-                // listener via local_override so SNI, SAN, and leaf-pin checks all pass locally.
-                (format!("https://{host}:{}", addr.port()), Some(local_addr))
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
             }
         } else {
-            (format!("https://{local_addr}"), None)
-        }
-    } else if let Some(addr) = ready.api_http_addr {
-        let local_addr = SocketAddr::new(local_connect_ip, addr.port());
-        (format!("http://{local_addr}"), None)
+            addr.ip()
+        };
+        format!("http://{}/", SocketAddr::new(connect_ip, addr.port()))
+    });
+    let (local_api_url, local_override, trust) = if let Some(url) = local_loopback_api_url.clone() {
+        (url, None, ServerTrust::System)
     } else {
-        (ready.server_url.clone(), None)
+        let trust = if ready.api_https_addr.is_some() {
+            let mut pin = [0u8; 32];
+            hex::decode_to_slice(
+                ready
+                    .cert_sha256
+                    .as_deref()
+                    .ok_or("missing HTTPS TLS fingerprint")?,
+                &mut pin,
+            )?;
+            ServerTrust::LeafSha256(pin)
+        } else {
+            ServerTrust::System
+        };
+        (ready.server_url.clone(), None, trust)
     };
 
     let membership = match enroll_builtin_local(
@@ -674,22 +768,28 @@ pub(super) async fn start(
         .into());
     }
 
-    let local_loopback_api_url = ready.api_http_addr.map(|addr| {
-        let connect_ip = if addr.ip().is_unspecified() {
-            if addr.ip().is_ipv6() {
-                IpAddr::V6(Ipv6Addr::LOCALHOST)
-            } else {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            }
-        } else {
-            addr.ip()
-        };
-        format!("http://{}/", SocketAddr::new(connect_ip, addr.port()))
-    });
     let local_web_url = config
         .web_enabled
         .then(|| local_loopback_api_url.clone())
         .flatten();
+    let reachable_addresses: Vec<BuiltinServerAddress> = ready
+        .server_urls
+        .iter()
+        .filter_map(|url| {
+            let parsed = reqwest::Url::parse(url).ok()?;
+            let host = parsed.host_str()?.trim_matches(['[', ']']).to_owned();
+            let kind = host_entries
+                .iter()
+                .find(|(h, _)| h == &host)
+                .map(|(_, kind)| *kind)
+                .unwrap_or(BuiltinServerAddressKind::Lan);
+            Some(BuiltinServerAddress {
+                host,
+                url: url.clone(),
+                kind,
+            })
+        })
+        .collect();
     let has_relay_auth_token = config.relay_auth_token.is_some();
     let instance_id = uuid::Uuid::new_v4().to_string();
     let status = BuiltinServerStatus {
@@ -700,6 +800,7 @@ pub(super) async fn start(
         local_web_url: local_web_url.clone(),
         local_api_url: local_loopback_api_url.clone(),
         server_url: Some(ready.server_url.clone()),
+        reachable_addresses,
         cert_sha256: ready.cert_sha256.clone(),
         admin_token: Some(admin_token),
         error: None,
@@ -855,14 +956,4 @@ where
     file.persist(dir.join(filename)).map_err(|err| err.error)?;
     dir_sync(dir)?;
     Ok(())
-}
-
-/// Best-effort local LAN IPv4 discovery (UDP route lookup, sends zero packets).
-fn detect_lan_ipv4() -> Option<String> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(1, 1, 1, 1), 80)).ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip.to_string()),
-        _ => None,
-    }
 }

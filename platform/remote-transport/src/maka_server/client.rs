@@ -50,7 +50,15 @@ pub(super) fn origin(input: &str) -> Result<Url> {
 
 pub(super) fn origin_with_policy(input: &str, allow_insecure_http: bool) -> Result<Url> {
     let url = Url::parse(input)?;
+    let unspecified_host = matches!(
+        url.host(),
+        Some(url::Host::Ipv4(ip)) if ip.is_unspecified()
+    ) || matches!(
+        url.host(),
+        Some(url::Host::Ipv6(ip)) if ip.is_unspecified()
+    );
     if url.host().is_none()
+        || unspecified_host
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -673,6 +681,97 @@ impl MakaServerClient {
         }
         Ok(self.http.get(url).bearer_auth(token))
     }
+}
+
+/// Deduplicate and normalize candidate Maka Server API origin URLs, keeping only valid
+/// origins permitted by `allow_insecure_http`.
+pub fn dedupe_server_urls(
+    primary: &str,
+    extras: &[String],
+    allow_insecure_http: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in std::iter::once(primary).chain(extras.iter().map(String::as_str)) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(url) = origin_with_policy(trimmed, allow_insecure_http) {
+            let canonical = url.to_string();
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+    }
+    out
+}
+
+/// Concurrently probe candidate Maka Server API origins (Happy Eyeballs) and return the
+/// first client that passes TLS verification and responds with `ok: true` on `/api/v1/health`.
+pub async fn race_reachable_server_client(
+    candidates: &[String],
+    trust: &TlsTrust,
+    allow_insecure_http: bool,
+) -> Result<(MakaServerClient, Health)> {
+    use futures_util::future::select_ok;
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+    let mut valid_clients = Vec::new();
+    let mut first_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+    let mut seen = Vec::new();
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match MakaServerClient::new_with_insecure_http(trimmed, trust.clone(), allow_insecure_http)
+        {
+            Ok(client) => {
+                let canonical = client.server_url().to_owned();
+                if !seen.contains(&canonical) {
+                    seen.push(canonical);
+                    valid_clients.push(client);
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if valid_clients.is_empty() {
+        return Err(first_err.unwrap_or_else(|| "no valid Maka Server URLs to connect to".into()));
+    }
+    if valid_clients.len() == 1 {
+        let client = valid_clients.pop().unwrap();
+        let health = timeout(PROBE_TIMEOUT, client.health())
+            .await
+            .map_err(|_| "Maka Server health probe timed out")??;
+        if !health.ok {
+            return Err("Maka Server health check reported not ok".into());
+        }
+        return Ok((client, health));
+    }
+    let probes = valid_clients
+        .into_iter()
+        .map(|client| {
+            Box::pin(async move {
+                let health = timeout(PROBE_TIMEOUT, client.health()).await.map_err(
+                    |_| -> Box<dyn std::error::Error + Send + Sync> {
+                        "Maka Server health probe timed out".into()
+                    },
+                )??;
+                if !health.ok {
+                    return Err("Maka Server health check reported not ok".into());
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((client, health))
+            })
+        })
+        .collect::<Vec<_>>();
+    let (winner, _rest) = select_ok(probes).await?;
+    Ok(winner)
 }
 
 pub fn device_join_request(

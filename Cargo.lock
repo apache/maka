@@ -7088,6 +7088,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -8220,6 +8221,7 @@ dependencies = [
  "maka-host-runtime",
  "maka-packages",
  "maka-remote-pairing",
+ "netdev",
  "rcgen",
  "reqwest",
  "rusqlite",

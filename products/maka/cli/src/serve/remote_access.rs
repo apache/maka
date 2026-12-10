@@ -1178,6 +1178,7 @@ async fn sync_directory(
     const HEARTBEAT: Duration = Duration::from_secs(5);
     const BACKOFF_LIMIT: Duration = Duration::from_secs(30);
 
+    let mut client = client.clone();
     let mut request = HeartbeatRequest {
         relay_urls: membership.relay_urls.clone(),
         capabilities: vec!["native-peer".into()],
@@ -1271,6 +1272,9 @@ async fn sync_directory(
                 web_enabled.send_replace(web);
             }
 
+            let _ = membership
+                .refresh_server_urls(host.root_owner().clone(), update.server_urls)
+                .await?;
             let changed = membership
                 .refresh_relays(
                     host.root_owner().clone(),
@@ -1331,8 +1335,24 @@ async fn sync_directory(
             Err(error) => {
                 // A running transport continues to admit the last synchronized grants.
                 request.since_revision = None;
-                log::warn!("Maka Server heartbeat or directory sync failed: {error}");
-                delay = (delay * 2).min(BACKOFF_LIMIT);
+                let is_api_error = error.downcast_ref::<ApiError>().is_some();
+                if !is_api_error
+                    && !membership.ephemeral
+                    && membership.server_urls.len() > 1
+                    && let Ok(Some(next_client)) = membership
+                        .roam_to_reachable(host.root_owner().clone())
+                        .await
+                {
+                    log::info!(
+                        "Maka Server switched to reachable endpoint {}",
+                        next_client.server_url()
+                    );
+                    client = next_client;
+                    delay = HEARTBEAT;
+                } else {
+                    log::warn!("Maka Server heartbeat or directory sync failed: {error}");
+                    delay = (delay * 2).min(BACKOFF_LIMIT);
+                }
             }
         }
         let mut remaining = delay;
@@ -1367,6 +1387,14 @@ async fn sync_directory(
             log::info!(
                 "Host resumed from sleep; refreshing PeerEndpoint routes and directory heartbeat"
             );
+            if !membership.ephemeral
+                && membership.server_urls.len() > 1
+                && let Ok(Some(next_client)) = membership
+                    .roam_to_reachable(host.root_owner().clone())
+                    .await
+            {
+                client = next_client;
+            }
             router.network_change().await;
             delay = HEARTBEAT;
         }

@@ -4350,5 +4350,11 @@
   "Could not export message.": "メッセージをエクスポートできませんでした。",
   "Rendering image…": "画像を生成しています…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "画像をコピーしましたが、メッセージが長すぎるため内容が切り詰められました。全文は Markdown でのエクスポートをおすすめします。",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "{path} に画像を保存しましたが、メッセージが長すぎるため内容が切り詰められました。全文は Markdown でのエクスポートをおすすめします。"
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "{path} に画像を保存しましたが、メッセージが長すぎるため内容が切り詰められました。全文は Markdown でのエクスポートをおすすめします。",
+  "Reachable addresses": "接続可能アドレス",
+  "Additional addresses (optional)": "追加アドレス（任意）",
+  "Extra VPN IPs or domains bundled into invitations and certificates.": "招待リンクと証明書に含める追加の VPN IP やドメイン。",
+  "LAN": "LAN",
+  "VPN": "VPN",
+  "Public": "公開"
 }

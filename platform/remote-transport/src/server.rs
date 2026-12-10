@@ -276,6 +276,98 @@ impl RelayTls {
         Self::prepare_self_signed(state_dir, sans, true).await
     }
 
+    /// Reuse an existing persisted self-signed certificate whenever it already covers every
+    /// entry in `required_sans` (preserving the published TLS leaf pin across upgrades and
+    /// transient interface changes). When creating a new certificate or rotating for a missing
+    /// required SAN, generate a certificate covering all `desired_sans`.
+    pub async fn stage_self_signed_covering(
+        state_dir: std::path::PathBuf,
+        required_sans: Vec<String>,
+        desired_sans: Vec<String>,
+    ) -> Result<(Self, Vec<String>, Option<StagedTlsCommit>)> {
+        use std::{fs, io};
+        tokio::task::spawn_blocking(move || {
+            let state_dir = maka_event_log::root::prepare_directory(&state_dir)?;
+            let path = state_dir.join("server-tls.json");
+            let mut previous_bytes = None;
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => match Self::load_stored_covering(&path, metadata, &required_sans) {
+                    Ok((creds, stored_sans)) => return Ok((creds, stored_sans, None)),
+                    Err(LoadStoredError::SanMismatch(old_bytes)) => {
+                        tracing::info!(
+                            "staging rotated built-in Maka Server self-signed TLS certificate for updated SANs"
+                        );
+                        previous_bytes = Some(old_bytes);
+                    }
+                    Err(error) => return Err(error.into()),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let credentials = Self::self_signed(desired_sans.clone())?;
+            let stored = StoredSelfSigned {
+                sans: desired_sans.clone(),
+                cert_der: hex::encode(credentials.certificate_der()),
+                key_der: hex::encode(credentials.key.secret_der()),
+            };
+            let payload = serde_json::to_vec(&stored)?;
+            Ok((
+                credentials,
+                desired_sans.clone(),
+                Some(StagedTlsCommit {
+                    state_dir,
+                    path,
+                    sans: desired_sans,
+                    payload,
+                    previous_bytes,
+                }),
+            ))
+        })
+        .await?
+    }
+
+    fn load_stored_covering(
+        path: &std::path::Path,
+        metadata: std::fs::Metadata,
+        required_sans: &[String],
+    ) -> std::result::Result<(Self, Vec<String>), LoadStoredError> {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        if !metadata.is_file() {
+            return Err(LoadStoredError::Fatal(
+                "server-tls.json must be a regular file".into(),
+            ));
+        }
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(LoadStoredError::Fatal(
+                "server-tls.json contains a private key and must be accessible only to the owner"
+                    .into(),
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        let stored: StoredSelfSigned =
+            serde_json::from_slice(&bytes).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        if !required_sans
+            .iter()
+            .all(|req| stored.sans.iter().any(|existing| existing == req))
+        {
+            return Err(LoadStoredError::SanMismatch(bytes));
+        }
+        let cert_der =
+            hex::decode(stored.cert_der).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        let key_der = hex::decode(stored.key_der).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        let key = PrivateKeyDer::try_from(key_der)
+            .map_err(|e| LoadStoredError::Fatal(e.to_string().into()))?;
+        Ok((
+            Self {
+                chain: vec![CertificateDer::from(cert_der)],
+                key,
+            },
+            stored.sans,
+        ))
+    }
+
     fn load_stored(
         path: &std::path::Path,
         metadata: std::fs::Metadata,

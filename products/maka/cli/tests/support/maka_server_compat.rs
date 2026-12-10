@@ -95,6 +95,7 @@ async fn start(
         api_http: None,
         api_https: Some(api),
         advertise_host: None,
+        extra_advertise_hosts: Vec::new(),
         credentials: Some(credentials),
         publish_pin: true,
         relay_auth_token: None,

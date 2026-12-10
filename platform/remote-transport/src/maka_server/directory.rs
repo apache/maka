@@ -677,6 +677,7 @@ pub(super) fn heartbeat(
         revoked_peers,
         revoked_hosts,
         relay_urls,
+        server_urls: Vec::new(),
         relay_auth_token,
     })
 }

@@ -624,13 +624,50 @@ function BuiltinServerSection({ owner }: Props) {
               />
             </If>
             <If when={form()!.bindMode !== 'localOnly'}>
+              <If
+                when={live()!.state === 'running' && (live()!.reachableAddresses?.length ?? 0) > 0}
+              >
+                <SettingsRow
+                  label={tr('Reachable addresses')}
+                  detail={
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        marginTop: 2,
+                      }}
+                    >
+                      <Each of={live()!.reachableAddresses ?? []} key={(a) => a.url}>
+                        {(addr) => (
+                          <Text
+                            style={{
+                              ...captionTextStyle,
+                              color: C.secondary,
+                              backgroundColor: C.field,
+                              borderRadius: 6,
+                              paddingHorizontal: 8,
+                              paddingVertical: 2,
+                              userSelect: 'text',
+                            }}
+                          >
+                            {`${addr.kind === 'lan' ? tr('LAN') : addr.kind === 'vpn' ? tr('VPN') : addr.kind === 'public' ? tr('Public') : tr('Custom')} · ${addr.host}`}
+                          </Text>
+                        )}
+                      </Each>
+                    </View>
+                  }
+                />
+              </If>
               <SettingsInput
-                label={tr('Advertise hostname or IP (optional)')}
-                description={tr('Public hostname or IP shared in invite links and relay routes.')}
-                placeholder="mac.tailnet.ts.net"
-                value={form()!.advertiseHost}
+                label={tr('Additional addresses (optional)')}
+                description={tr(
+                  'Extra VPN IPs or domains bundled into invitations and certificates.',
+                )}
+                placeholder="100.64.0.10, maka.example.com"
+                value={form()!.extraHosts}
                 disabled={disabled()}
-                change={(advertiseHost) => owner.setBuiltinAdvertiseHost(advertiseHost)}
+                change={(extraHosts) => owner.setBuiltinExtraHosts(extraHosts)}
               />
             </If>
 
@@ -965,18 +1002,7 @@ function BuiltinServerSection({ owner }: Props) {
                   }
                   change={(quicPort) => owner.editBuiltin({ quicPort })}
                 />
-                <If when={form()!.tlsMode === 'auto'}>
-                  <SettingsInput
-                    label={tr('Extra TLS SANs')}
-                    description={tr(
-                      'Comma-separated extra DNS names or IP addresses embedded in the self-signed certificate.',
-                    )}
-                    placeholder="mac.local, 100.64.0.10"
-                    value={form()!.tlsSans}
-                    disabled={disabled()}
-                    change={(tlsSans) => owner.editBuiltin({ tlsSans })}
-                  />
-                </If>
+
                 <SettingsSelect
                   label={tr('Relay auth token')}
                   description={tr('Optional Bearer token required by HTTPS relay clients.')}
