@@ -7,9 +7,9 @@ aes-gcm@0.11.1		X										X
 aes-kw@0.3.1		X										X							
 aes@0.8.3		X										X							
 aes@0.9.3		X										X							
-agent-client-protocol-derive@5.6.1		X																	
-agent-client-protocol-schema@1.22.0		X																	
-agent-client-protocol@5.6.1		X																	
+agent-client-protocol-derive@5.7.0		X																	
+agent-client-protocol-schema@1.23.1		X																	
+agent-client-protocol@5.7.0		X																	
 ahash@0.8.12		X										X							
 aho-corasick@1.1.5												X						X	
 alacritty_terminal@0.26.0		X																	
