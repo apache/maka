@@ -93,12 +93,21 @@ impl ProtocolSession {
     pub async fn closed(&self, outcome: Outcome) -> Result<(), Error> {
         self.observation.closed(outcome).await
     }
+    pub fn run_id(&self) -> RunId {
+        self.run
+    }
     pub async fn bind_task(&mut self, task: NativeTask) -> Result<(), Error> {
+        self.bind_task_record(task).await?;
+        self.confirm_delivery().await
+    }
+    pub async fn bind_task_record(&mut self, task: NativeTask) -> Result<(), Error> {
         self.observation
             .binding
             .bound(NativeBinding {
                 adapter_version: match task {
-                    NativeTask::AntigravityAcp { .. } => SESSION_TITLE_VERSION,
+                    NativeTask::AntigravityAcp { .. } | NativeTask::CustomAcp { .. } => {
+                        SESSION_TITLE_VERSION
+                    }
                     NativeTask::Codex { .. } => CONTEXT_VERSION,
                     _ => PRESENTATION_VERSION,
                 },
@@ -107,7 +116,9 @@ impl ProtocolSession {
                 snapshot: self.snapshot.clone(),
                 task,
             })
-            .await?;
+            .await
+    }
+    pub async fn confirm_delivery(&mut self) -> Result<(), Error> {
         self.session.last_delivered_run = Some(self.run);
         self.revision = Some(self.save(&self.session).await?);
         Ok(())
@@ -144,6 +155,10 @@ impl ProtocolSession {
         }
         self.session.native_session = Some(id);
         Ok(())
+    }
+    pub fn replace_session(&mut self, id: String) {
+        self.session.native_session = Some(id);
+        self.session.instructions_digest = None;
     }
     async fn save(&self, session: &Session) -> Result<u64, Error> {
         let receipt = self

@@ -38,6 +38,7 @@ maka-goal.workspace = true
 maka-agent-facts.workspace = true
 maka-operation-id.workspace = true
 maka-agent-ports.workspace = true
+agent-client-protocol.workspace = true
 maka-external-agent.workspace = true
 maka-tool-catalog.workspace = true
 maka-capabilities.workspace = true

@@ -329,7 +329,8 @@ export const configurations = {
         required: ['import'],
       },
       AgentExternalConfiguration: {
-        description: "Explicit opt-in to the three CLIs' native full-access tools and permissions.",
+        description:
+          "Explicit opt-in to native CLI and custom external ACP agents' full-access permissions.",
         type: 'object',
         properties: {
           runtimes: {
@@ -343,6 +344,22 @@ export const configurations = {
           commands: {
             $ref: '#/$defs/AgentNativeCommands',
             default: {},
+          },
+          acpAgents: {
+            type: 'object',
+            additionalProperties: {
+              $ref: '#/$defs/AgentCustomAcpAgent',
+            },
+            default: {},
+            propertyNames: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 64,
+              pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]*$',
+              not: {
+                enum: ['antigravity', 'codex', 'claude'],
+              },
+            },
           },
         },
         additionalProperties: false,
@@ -427,6 +444,50 @@ export const configurations = {
         },
         additionalProperties: false,
         required: ['executable'],
+      },
+      AgentCustomAcpAgent: {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+            minLength: 1,
+            pattern:
+              '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
+          },
+          enabled: {
+            type: 'boolean',
+            default: true,
+          },
+          executable: {
+            type: 'string',
+            minLength: 1,
+            pattern:
+              '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
+          },
+          args: {
+            type: 'array',
+            items: {
+              type: 'string',
+              pattern: '^[^\\u0000]*$',
+            },
+            default: [],
+          },
+          env: {
+            type: 'object',
+            additionalProperties: {
+              type: 'string',
+              pattern: '^[^\\u0000]*$',
+            },
+            default: {},
+            propertyNames: {
+              type: 'string',
+              pattern:
+                '^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$',
+            },
+          },
+        },
+        additionalProperties: false,
+        required: ['name', 'executable'],
       },
       AgentWorkspacePermissions: {
         type: 'object',

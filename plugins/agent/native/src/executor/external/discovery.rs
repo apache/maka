@@ -21,9 +21,9 @@ use super::*;
 use runtime::Pipe;
 
 pub(super) async fn usage_limits(
-    commands: &BTreeMap<NativeRuntime, NativeCommand>,
+    commands: &BTreeMap<ExternalRuntime, NativeCommand>,
     cwd: &str,
-    runtime: NativeRuntime,
+    runtime: ExternalRuntime,
     cancellation: CancellationToken,
 ) -> Result<Value, Error> {
     if cancellation.is_cancelled() {
@@ -31,20 +31,24 @@ pub(super) async fn usage_limits(
     }
     let command = commands
         .get(&runtime)
-        .ok_or_else(|| Error::Invalid("Native runtime unavailable".into()))?;
-    let config = runtime::resolve(command, cwd).await.require()?;
+        .ok_or_else(|| Error::Invalid("External runtime unavailable".into()))?;
     match runtime {
-        NativeRuntime::Antigravity => agy::usage_limits(&config, cwd, cancellation).await,
-        _ => Err(Error::Invalid(
+        ExternalRuntime::Native(NativeRuntime::Antigravity) => {
+            let config = runtime::resolve(command, cwd).await.require()?;
+            agy::usage_limits(&config, cwd, cancellation).await
+        }
+        ExternalRuntime::Acp(_) => custom_acp::usage_limits(command, cwd, cancellation).await,
+        ExternalRuntime::Native(_) => Err(Error::Invalid(
             "Usage limits require a supported runtime".into(),
         )),
     }
 }
 
 pub(super) async fn discover_runtime(
-    commands: &BTreeMap<NativeRuntime, NativeCommand>,
+    commands: &BTreeMap<ExternalRuntime, NativeCommand>,
+    display_name: &str,
     cwd: &str,
-    runtime: NativeRuntime,
+    runtime: ExternalRuntime,
     cancellation: CancellationToken,
 ) -> Result<Value, Error> {
     if cancellation.is_cancelled() {
@@ -52,7 +56,13 @@ pub(super) async fn discover_runtime(
     }
     let config = commands
         .get(&runtime)
-        .ok_or_else(|| Error::Invalid("Native runtime unavailable".into()))?;
+        .ok_or_else(|| Error::Invalid("External runtime unavailable".into()))?;
+    let native_runtime = match &runtime {
+        ExternalRuntime::Acp(id) => {
+            return custom_acp::discover(id, display_name, config, cwd, cancellation).await;
+        }
+        ExternalRuntime::Native(native) => *native,
+    };
     let discovered = match runtime::resolve(config, cwd).await {
         runtime::Resolution::Missing => {
             serde_json::json!({"installation":{"kind":"not_found"},"authentication":{"kind":"unknown"},"models":{"kind":"unavailable"}})
@@ -60,11 +70,11 @@ pub(super) async fn discover_runtime(
         runtime::Resolution::UnsupportedBatch => {
             serde_json::json!({"installation":{"kind":"unsupported","detail":runtime::BATCH_SHIM_UNSUPPORTED},"authentication":{"kind":"unknown"},"models":{"kind":"unavailable"}})
         }
-        runtime::Resolution::Native(_) if runtime == NativeRuntime::Claude => {
+        runtime::Resolution::Native(_) if native_runtime == NativeRuntime::Claude => {
             serde_json::json!({"installation":{"kind":"available"},"authentication":{"kind":"unsupported"},"models":{"kind":"unsupported","detail":"Claude interactive CLI does not expose model discovery"}})
         }
         runtime::Resolution::Native(config) => {
-            let discovery = if runtime == NativeRuntime::Antigravity {
+            let discovery = if native_runtime == NativeRuntime::Antigravity {
                 agy::models(&config, cwd, cancellation.clone()).await
             } else {
                 async {

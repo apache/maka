@@ -42,12 +42,21 @@ pub struct ExternalAgents {
     pub state: ExternalAgentsState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentExternalRuntimeKind")]
+pub enum RuntimeKind {
+    Native,
+    Acp,
+}
+
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentExternalRuntimeOption")]
 pub struct RuntimeOption {
-    pub id: NativeRuntime,
+    pub id: String,
     pub name: String,
+    pub kind: RuntimeKind,
     pub enabled: bool,
     pub usage_limits: bool,
 }
@@ -55,23 +64,36 @@ pub struct RuntimeOption {
 pub fn runtime_options(
     configuration: Option<&crate::executor::ExternalConfiguration>,
 ) -> Vec<RuntimeOption> {
-    crate::executor::NativeRuntime::ALL
+    let mut options: Vec<RuntimeOption> = NativeRuntime::ALL
         .into_iter()
         .map(|runtime| RuntimeOption {
-            id: runtime,
+            id: runtime.as_str().into(),
             name: runtime.name().into(),
+            kind: RuntimeKind::Native,
             enabled: configuration
                 .is_some_and(|configuration| configuration.runtimes.enabled(runtime)),
             usage_limits: runtime.reports_usage_limits(),
         })
-        .collect()
+        .collect();
+    if let Some(configuration) = configuration {
+        for (id, agent) in &configuration.acp_agents {
+            options.push(RuntimeOption {
+                id: id.clone(),
+                name: agent.name.clone(),
+                kind: RuntimeKind::Acp,
+                enabled: agent.enabled,
+                usage_limits: false,
+            });
+        }
+    }
+    options
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "AgentExternalUsageLimitsRead")]
 pub struct ExternalUsageLimitsRead {
-    pub runtime: NativeRuntime,
+    pub runtime: String,
     #[serde(default)]
     pub refresh: bool,
 }
@@ -112,6 +134,10 @@ pub enum ExternalAgentsState {
 pub struct RuntimeRecord {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default)]
+    pub usage_limits: bool,
     pub installation: Installation,
     pub authentication: Authentication,
     pub models: Models,

@@ -29,7 +29,7 @@ pub(crate) enum Read {
 pub(super) struct Catalog {
     cwd: Option<String>,
     generation: u64,
-    sources: BTreeMap<NativeRuntime, Source>,
+    sources: BTreeMap<ExternalRuntime, Source>,
     failure: Option<Error>,
 }
 
@@ -75,9 +75,9 @@ impl Catalog {
     pub(super) fn prepare(
         &mut self,
         cwd: &str,
-        runtimes: impl Iterator<Item = NativeRuntime>,
+        runtimes: impl Iterator<Item = ExternalRuntime>,
         refresh: bool,
-    ) -> (u64, Vec<NativeRuntime>) {
+    ) -> (u64, Vec<ExternalRuntime>) {
         if self.cwd.as_deref() != Some(cwd) {
             self.cwd = Some(cwd.into());
             self.generation += 1;
@@ -86,13 +86,16 @@ impl Catalog {
         let mut work = Vec::new();
         if refresh {
             for runtime in runtimes {
-                let source = self.sources.entry(runtime).or_insert_with(|| Source {
-                    checked: Instant::now() - Duration::from_secs(30),
-                    refreshing: false,
-                    last_failed: false,
-                    value: None,
-                    latest: None,
-                });
+                let source = self
+                    .sources
+                    .entry(runtime.clone())
+                    .or_insert_with(|| Source {
+                        checked: Instant::now() - Duration::from_secs(30),
+                        refreshing: false,
+                        last_failed: false,
+                        value: None,
+                        latest: None,
+                    });
                 if !source.refreshing && source.checked.elapsed() >= Duration::from_secs(30) {
                     source.refreshing = true;
                     work.push(runtime);
@@ -105,7 +108,7 @@ impl Catalog {
     pub(super) fn publish(
         &mut self,
         generation: u64,
-        runtime: NativeRuntime,
+        runtime: ExternalRuntime,
         result: Result<Value, Error>,
     ) {
         if generation != self.generation {
@@ -138,12 +141,12 @@ impl Catalog {
         }
     }
 
-    pub(super) fn snapshot(&self, selected: Option<NativeRuntime>) -> (Vec<Value>, bool, bool) {
+    pub(super) fn snapshot(&self, selected: Option<&ExternalRuntime>) -> (Vec<Value>, bool, bool) {
         let mut values = Vec::new();
         let mut refreshing = false;
         let mut last_failed = false;
         for (runtime, source) in &self.sources {
-            if selected.is_some_and(|selected| selected != *runtime) {
+            if selected.is_some_and(|selected| selected != runtime) {
                 continue;
             }
             values.extend(source.value.clone());
@@ -155,24 +158,28 @@ impl Catalog {
 
     pub(super) fn status_records(
         &self,
-        runtimes: impl Iterator<Item = NativeRuntime>,
+        runtimes: impl Iterator<Item = (ExternalRuntime, String)>,
     ) -> Vec<Value> {
         runtimes
-            .map(|runtime| {
+            .map(|(runtime, display_name)| {
                 let latest = self
                     .sources
                     .get(&runtime)
                     .and_then(|source| source.latest.as_ref());
-                project_status_record(runtime, latest)
+                project_status_record(&runtime, &display_name, latest)
             })
             .collect()
     }
 }
 
-fn project_status_record(runtime: NativeRuntime, latest: Option<&Result<Value, String>>) -> Value {
+fn project_status_record(
+    runtime: &ExternalRuntime,
+    display_name: &str,
+    latest: Option<&Result<Value, String>>,
+) -> Value {
     match latest {
         Some(Ok(discovered)) => {
-            let models = if runtime == NativeRuntime::Claude
+            let models = if *runtime == ExternalRuntime::Native(NativeRuntime::Claude)
                 && discovered
                     .pointer("/installation/kind")
                     .and_then(Value::as_str)
@@ -190,27 +197,40 @@ fn project_status_record(runtime: NativeRuntime, latest: Option<&Result<Value, S
             } else {
                 discovered["models"].clone()
             };
-            serde_json::json!({
+            let usage_limits = discovered
+                .get("usageLimits")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(
+                    || matches!(runtime, ExternalRuntime::Native(n) if n.reports_usage_limits()),
+                );
+            let mut record = serde_json::json!({
                 "id": runtime.as_str(),
-                "name": runtime.name(),
+                "name": display_name,
+                "usageLimits": usage_limits,
                 "installation": discovered["installation"],
                 "authentication": discovered["authentication"],
                 "models": models
-            })
+            });
+            if let Some(protocol) = discovered.get("protocolVersion").and_then(Value::as_str) {
+                record["protocolVersion"] = serde_json::json!(protocol);
+            }
+            record
         }
         Some(Err(detail)) => serde_json::json!({
             "id": runtime.as_str(),
-            "name": runtime.name(),
+            "name": display_name,
+            "usageLimits": false,
             "installation": {"kind": "error", "detail": detail},
             "authentication": {"kind": "unknown"},
             "models": {"kind": "error", "detail": detail}
         }),
         None => serde_json::json!({
             "id": runtime.as_str(),
-            "name": runtime.name(),
-            "installation": {"kind": "error", "detail": "Native runtime discovery did not complete"},
+            "name": display_name,
+            "usageLimits": false,
+            "installation": {"kind": "error", "detail": "External runtime discovery did not complete"},
             "authentication": {"kind": "unknown"},
-            "models": {"kind": "error", "detail": "Native runtime discovery did not complete"}
+            "models": {"kind": "error", "detail": "External runtime discovery did not complete"}
         }),
     }
 }

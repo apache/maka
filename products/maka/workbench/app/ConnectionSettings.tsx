@@ -30,7 +30,12 @@ import {
 import { settingsModelKey, type ModelSettingsOwner } from './settings';
 import { ConnectionAdvanced, ConnectionForm } from './ConnectionForm';
 import { DecisionModelEditor, DecisionModelSection } from './DecisionModelSettings';
-import { ExternalAgentConfirmation, ExternalAgentSection } from './ExternalAgentSettings';
+import {
+  CustomAcpAgentEditor,
+  ExternalAgentConfirmation,
+  ExternalAgentRemoval,
+  ExternalAgentSection,
+} from './ExternalAgentSettings';
 import { CatalogProviderRow, ProviderPicker } from './ProviderPicker';
 import { ConnectionModel } from './ConnectionModel';
 import { SettingsSkeleton } from './Loading';
@@ -60,12 +65,17 @@ export function ConnectionSettings(props: {
 }) {
   const owner = props.owner;
   const editingDecision = () => !!props.decisionModel?.editing();
+  const editingAcp = () => !!props.externalAgents?.editor();
+  const subEditor = () => editingDecision() || editingAcp();
   return (
     <>
       <If when={editingDecision()}>
         <DecisionModelEditor owner={props.decisionModel!} />
       </If>
-      <If when={!editingDecision() && owner.page() === 'connections'}>
+      <If when={!editingDecision() && editingAcp()}>
+        <CustomAcpAgentEditor owner={props.externalAgents!} />
+      </If>
+      <If when={!subEditor() && owner.page() === 'connections'}>
         <ConnectionList
           owner={owner}
           externalAgents={props.externalAgents}
@@ -73,20 +83,23 @@ export function ConnectionSettings(props: {
           imageGeneration={props.imageGeneration}
         />
       </If>
-      <If when={!editingDecision() && owner.page() === 'providers'}>
+      <If when={!subEditor() && owner.page() === 'providers'}>
         <ProviderPicker owner={owner} externalAgents={props.externalAgents} />
       </If>
-      <If when={!editingDecision() && owner.page() === 'connection' && owner.editor()}>
+      <If when={!subEditor() && owner.page() === 'connection' && owner.editor()}>
         <ConnectionForm settings={owner} externalAgents={props.externalAgents} />
       </If>
-      <If when={!editingDecision() && owner.page() === 'advanced' && owner.editor()}>
+      <If when={!subEditor() && owner.page() === 'advanced' && owner.editor()}>
         <ConnectionAdvanced settings={owner} />
       </If>
-      <If when={!editingDecision() && owner.page() === 'model' && owner.editor() && owner.model()}>
+      <If when={!subEditor() && owner.page() === 'model' && owner.editor() && owner.model()}>
         <ConnectionModel settings={owner} />
       </If>
       <If when={props.externalAgents?.confirmation() && !owner.discardTarget()}>
         <ExternalAgentConfirmation owner={props.externalAgents!} />
+      </If>
+      <If when={props.externalAgents?.removeTarget() && !owner.discardTarget()}>
+        <ExternalAgentRemoval owner={props.externalAgents!} />
       </If>
       <If when={owner.signInConfirmation() && !owner.discardTarget()}>
         <SignInRiskConfirmation owner={owner} />
@@ -148,7 +161,7 @@ function ConnectionList(props: {
     !owner.connections().length &&
     !owner.connectionQuery().trim() &&
     !props.externalAgents?.loading() &&
-    !props.externalAgents?.runtimes().some((r) => r.enabled);
+    !props.externalAgents?.runtimes().some((r) => r.enabled || r.kind === 'acp');
   const popular = computed(() =>
     popularCatalogEntries(
       owner.providers(),

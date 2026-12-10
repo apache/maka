@@ -39,7 +39,7 @@ impl Owner {
             && control.execution.run_id == view.run
             && let Some(executor) = &control.basis.executor
         {
-            return Ok(self.executors.active_delivery(executor));
+            return Ok(self.executors.active_delivery(executor, view.run));
         }
         let executor: crate::executor::Accepted = self
             .run_content(view.run, descriptor)
@@ -48,7 +48,7 @@ impl Owner {
         if &executor.selection != selection {
             return Err("agent_executor_descriptor_changed".into());
         }
-        Ok(self.executors.active_delivery(&executor))
+        Ok(self.executors.active_delivery(&executor, view.run))
     }
 
     #[expect(

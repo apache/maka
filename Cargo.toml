@@ -150,7 +150,7 @@ maka-agent-api = { path = "plugins/agent/api" }
 maka-transport = { path = "platform/transport" }
 cua-driver-sdk = { git = "https://github.com/maka-agent/cua", rev = "360b11d03a14404e039d84aa9a606eae1e4c36dd" }
 cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "360b11d03a14404e039d84aa9a606eae1e4c36dd" }
-agent-client-protocol = { version = "5.6.1", default-features = false, features = ["unstable_protocol_v2"] }
+agent-client-protocol = { version = "5.7.0", default-features = false, features = ["unstable_protocol_v2", "unstable_quota", "unstable_session_options", "unstable_end_turn_token_usage"] }
 apply-patch = { path = "plugins/workspace/workspace-files/patch" }
 cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"

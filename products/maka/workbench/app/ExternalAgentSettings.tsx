@@ -19,19 +19,25 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
-import { computed, inputAction } from 'nsh';
+import { computed, inputAction, View } from 'nsh';
 import type { AgentExternalRuntime } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
+import { InlineCallout } from './Feedback';
 import { InlineSkeletonLine, SettingsSkeleton } from './Loading';
 import { tr } from './locale';
 import { UsageLimits } from './UsageLimits';
 import {
+  SettingsBody,
   SettingsButton,
   SettingsConfirm,
   SettingsConsentCheck,
+  SettingsFormFooter,
+  SettingsInput,
   SettingsProblem,
+  SettingsRow,
   SettingsSection,
   SettingsSwitch,
+  SettingsTextArea,
 } from './SettingsPage';
 
 /** What an enabled agent needs before it can be used, or null when it is ready. */
@@ -41,13 +47,23 @@ function attention(value: AgentExternalRuntime) {
   if (value.installation.kind === 'error') return tr('Could not check installation');
   if (value.authentication.kind === 'unauthenticated') return tr('Sign in required');
   if (value.models.kind === 'ready') return null;
+  if (
+    value.models.kind === 'unsupported' &&
+    value.installation.kind === 'available' &&
+    (value.authentication.kind === 'authenticated' || value.authentication.kind === 'unsupported')
+  )
+    return null;
   if (value.authentication.kind === 'error' || value.authentication.kind === 'unknown')
     return tr('Could not verify sign-in');
   if (value.models.kind === 'unauthenticated') return tr('Sign in required');
   return tr('Models unavailable');
 }
 
-function runtimeDescription(owner: ExternalAgentSettingsOwner, id: string, enabled: boolean) {
+function runtimeDescription(
+  owner: ExternalAgentSettingsOwner,
+  id: string,
+  enabled: boolean,
+) {
   if (!enabled) return tr('Disabled');
   const status = owner.status(id);
   if (!status) {
@@ -64,7 +80,7 @@ function runtimeDescription(owner: ExternalAgentSettingsOwner, id: string, enabl
       status.authentication.detail ||
       tr('Sign in using the agent’s native login. Maka does not manage these credentials.')
     );
-  const version = status.installation.version;
+  const version = status.installation.version || status.protocolVersion;
   if (status.models.kind === 'ready')
     return [version, tr('{count} models available', { count: status.models.count })]
       .filter(Boolean)
@@ -76,8 +92,8 @@ function runtimeDescription(owner: ExternalAgentSettingsOwner, id: string, enabl
       status.models.detail ||
       tr('Sign in using the agent’s native login. Maka does not manage these credentials.')
     );
-  if (status.models.kind === 'unsupported' || status.models.kind === 'error')
-    return status.models.detail;
+  if (status.models.kind === 'unsupported') return version || status.models.detail;
+  if (status.models.kind === 'error') return status.models.detail;
   return version || undefined;
 }
 
@@ -93,72 +109,120 @@ export function ExternalAgentSection(props: {
   };
   const filtered = () => {
     if (props.runtimeId) return owner.runtimes().filter((item) => item.id === props.runtimeId);
-    const enabled = owner.runtimes().filter((item) => item.enabled);
+    const visible = owner.runtimes().filter((item) => item.enabled || item.kind === 'acp');
     const query = props.query.trim().toLowerCase();
     return query
-      ? enabled.filter(
+      ? visible.filter(
           (item) =>
-            item.name.toLowerCase().includes(query) || item.id.toLowerCase().includes(query),
+            item.name.toLowerCase().includes(query) ||
+            item.id.toLowerCase().includes(query) ||
+            (item.kind === 'acp' && 'acp'.includes(query)),
         )
-      : enabled;
+      : visible;
   };
   const showRefresh = computed(
     () => !props.runtimeId && owner.runtimes().some((runtime) => runtime.enabled),
   );
+  const showSection = computed(
+    () =>
+      filtered().length > 0 ||
+      (!props.runtimeId && !props.query.trim() && owner.basis() !== null),
+  );
   return (
     <>
-      <If when={filtered().length > 0}>
+      <If when={showSection()}>
         <SettingsAnchor
           id={props.runtimeId ? `external-agent-${props.runtimeId}` : 'external-agents'}
         >
           <SettingsSection
             title={props.runtimeId ? undefined : tr('External agents')}
             trailing={
-              showRefresh() ? (
-                <SettingsButton
-                  label={tr('Refresh')}
-                  tone="quiet"
-                  disabled={owner.disabled() || owner.checking()}
-                  onPress={inputAction(owner.reload, owner.action())}
-                />
+              !props.runtimeId ? (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <If when={showRefresh()}>
+                    <SettingsButton
+                      label={tr('Refresh')}
+                      tone="quiet"
+                      disabled={owner.disabled() || owner.checking()}
+                      onPress={inputAction(owner.reload, owner.action())}
+                    />
+                  </If>
+                  <SettingsButton
+                    label={tr('Add ACP agent')}
+                    tone="quiet"
+                    disabled={owner.disabled()}
+                    onPress={inputAction(owner.openAddAcp, owner.action())}
+                  />
+                </View>
               ) : undefined
             }
           >
             <Each of={filtered()} key={(runtime) => runtime.id}>
-              {(runtime) => (
-                <SettingsSwitch
-                  label={runtime().name}
-                  tone={runtime().enabled ? undefined : 'muted'}
-                  leading={<BrandIcon agent id={runtime().id} muted={!runtime().enabled} />}
-                  description={runtimeDescription(owner, runtime().id, runtime().enabled)}
-                  status={
-                    runtime().enabled && owner.status(runtime().id)
-                      ? (attention(owner.status(runtime().id)!) ?? undefined)
-                      : undefined
-                  }
-                  detail={
-                    <If when={runtime().enabled && owner.checking() && !owner.status(runtime().id)}>
-                      <InlineSkeletonLine width={148} label={tr('Checking external agents…')} />
-                    </If>
-                  }
-                  below={
-                    <If when={runtime().enabled && runtime().usageLimits}>
-                      <UsageLimits target={() => ({ kind: 'external', runtime: runtime().id })} />
-                    </If>
-                  }
-                  checked={runtime().enabled}
-                  disabled={owner.disabled()}
-                  onPress={
-                    runtime().enabled
-                      ? inputAction(owner.disable, { ...owner.action(), runtime: runtime().id })
-                      : inputAction(owner.requestEnable, {
-                          ...owner.action(),
-                          runtime: runtime().id,
-                        })
-                  }
-                />
-              )}
+              {(runtime) => {
+                const supportsUsage = () =>
+                  runtime().enabled &&
+                  (runtime().usageLimits || !!owner.status(runtime().id)?.usageLimits);
+                return (
+                  <SettingsSwitch
+                    label={runtime().name}
+                    tone={runtime().enabled ? undefined : 'muted'}
+                    leading={<BrandIcon agent id={runtime().id} muted={!runtime().enabled} />}
+                    description={runtimeDescription(owner, runtime().id, runtime().enabled)}
+                    status={
+                      runtime().enabled && owner.status(runtime().id)
+                        ? (attention(owner.status(runtime().id)!) ?? undefined)
+                        : undefined
+                    }
+                    detail={
+                      <If
+                        when={
+                          runtime().enabled && owner.checking() && !owner.status(runtime().id)
+                        }
+                      >
+                        <InlineSkeletonLine width={148} label={tr('Checking external agents…')} />
+                      </If>
+                    }
+                    trailing={
+                      <If when={runtime().kind === 'acp'}>
+                        <SettingsButton
+                          label={tr('Edit')}
+                          tone="quiet"
+                          disabled={owner.disabled()}
+                          onPress={inputAction(owner.openEditAcp, {
+                            ...owner.action(),
+                            runtime: runtime().id,
+                          })}
+                        />
+                      </If>
+                    }
+                    below={
+                      <If when={supportsUsage()}>
+                        <UsageLimits
+                          target={() => ({
+                            kind: 'external',
+                            runtime: runtime().id,
+                            sourceName: runtime().name,
+                          })}
+                        />
+                      </If>
+                    }
+                    checked={runtime().enabled}
+                    disabled={owner.disabled()}
+                    onPress={
+                      runtime().enabled
+                        ? inputAction(owner.disable, { ...owner.action(), runtime: runtime().id })
+                        : inputAction(owner.requestEnable, {
+                            ...owner.action(),
+                            runtime: runtime().id,
+                          })
+                    }
+                  />
+                );
+              }}
             </Each>
+            <If when={!props.runtimeId && filtered().length === 0}>
+              <SettingsRow label={tr('No external ACP agents configured.')} tone="muted" />
+            </If>
           </SettingsSection>
         </SettingsAnchor>
       </If>
@@ -180,6 +244,114 @@ export function ExternalAgentSection(props: {
         />
       </If>
     </>
+  );
+}
+
+export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner }) {
+  const owner = props.owner;
+  const draft = () => owner.editor()!;
+  const needsConsent = () => draft().enabled && !draft().wasEnabled;
+  const canSave = () =>
+    !owner.writeBlocked() &&
+    draft().name.trim().length > 0 &&
+    draft().executable.trim().length > 0 &&
+    (!needsConsent() || draft().acknowledged);
+  return (
+    <SettingsBody
+      footerShown
+      footer={
+        <SettingsFormFooter
+          section={draft().mode === 'add' ? tr('Add ACP agent') : tr('Edit ACP agent')}
+          discard={owner.closeEditor}
+          saveLabel={draft().mode === 'add' ? tr('Add ACP agent') : tr('Save')}
+          save={inputAction(owner.saveAcp, owner.action())}
+          canSave={canSave()}
+          busy={owner.writeBlocked()}
+        />
+      }
+    >
+      <If when={!!draft().error}>
+        <InlineCallout tone="danger" message={draft().error!} />
+      </If>
+      <SettingsSection title={tr('Agent command')}>
+        <SettingsInput
+          label={tr('Name')}
+          value={draft().name}
+          placeholder={tr('ACP agent')}
+          autoFocus
+          disabled={owner.writeBlocked()}
+          change={(name) => owner.updateEditor({ name })}
+        />
+        <SettingsInput
+          label={tr('Executable')}
+          value={draft().executable}
+          placeholder="/path/to/agent"
+          disabled={owner.writeBlocked()}
+          change={(executable) => owner.updateEditor({ executable })}
+        />
+        <SettingsInput
+          label={tr('Arguments')}
+          value={draft().argsText}
+          placeholder="--acp"
+          disabled={owner.writeBlocked()}
+          change={(argsText) => owner.updateEditor({ argsText })}
+        />
+        <SettingsSwitch
+          label={tr('Enabled')}
+          checked={draft().enabled}
+          disabled={owner.writeBlocked()}
+          onPress={() => owner.updateEditor({ enabled: !draft().enabled })}
+        />
+      </SettingsSection>
+      <SettingsSection title={tr('Environment variables')}>
+        <SettingsTextArea
+          label={tr('Environment variables')}
+          value={draft().envText}
+          placeholder="KEY=VALUE"
+          lines={4}
+          monospace
+          disabled={owner.writeBlocked()}
+          change={(envText) => owner.updateEditor({ envText })}
+        />
+      </SettingsSection>
+      <If when={needsConsent()}>
+        <SettingsSection title={tr('Permissions')}>
+          <SettingsRow
+            label={tr('Native full-access mode')}
+            description={tr(
+              'This agent runs in its native full-access mode. It can read and write files, run commands and access the network outside the Maka sandbox.',
+            )}
+            tone="muted"
+          />
+          <SettingsConsentCheck
+            label={tr('I understand and accept these permissions')}
+            accessibilityLabel={tr('I understand and accept the external agent permissions')}
+            checked={draft().acknowledged}
+            disabled={owner.writeBlocked()}
+            onChange={() => owner.updateEditor({ acknowledged: !draft().acknowledged })}
+          />
+        </SettingsSection>
+      </If>
+      <If when={draft().mode === 'edit'}>
+        <SettingsSection>
+          <SettingsRow
+            label={tr('Remove ACP agent')}
+            description={tr('Delete this custom ACP agent configuration.')}
+            trailing={
+              <SettingsButton
+                label={tr('Remove')}
+                tone="danger"
+                disabled={owner.writeBlocked()}
+                onPress={inputAction(owner.requestRemoveAcp, {
+                  ...owner.action(),
+                  runtime: draft().id,
+                })}
+              />
+            }
+          />
+        </SettingsSection>
+      </If>
+    </SettingsBody>
   );
 }
 
@@ -212,5 +384,22 @@ export function ExternalAgentConfirmation(props: { owner: ExternalAgentSettingsO
         })}
       />
     </SettingsConfirm>
+  );
+}
+
+export function ExternalAgentRemoval(props: { owner: ExternalAgentSettingsOwner }) {
+  const owner = props.owner;
+  const target = () => owner.removeTarget()!;
+  return (
+    <SettingsConfirm
+      title={tr('Remove {name}?', { name: target().name })}
+      titleIcon={<BrandIcon agent id={target().id} />}
+      body={tr('Existing conversations will stay in history, but you will no longer be able to send new messages with this ACP agent.')}
+      confirm={tr('Remove')}
+      destructive
+      disabled={owner.writeBlocked()}
+      onConfirm={inputAction(owner.confirmRemoveAcp, owner.action())}
+      onCancel={inputAction(owner.cancelRemoveAcp, owner.action())}
+    />
   );
 }

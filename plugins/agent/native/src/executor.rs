@@ -172,7 +172,7 @@ impl Executors {
             }
         }
         if let Some(configuration) =
-            external.filter(|configuration| configuration.enabled_runtimes().next().is_some())
+            external.filter(|configuration| configuration.has_enabled_runtime())
         {
             let owner = external::External::capture(context, configuration)?;
             let backend = Backend {
@@ -194,16 +194,26 @@ impl Executors {
         }
         Ok(Self(result))
     }
-    pub fn active_delivery(&self, accepted: &Accepted) -> ActiveDelivery {
+    pub fn active_delivery(
+        &self,
+        accepted: &Accepted,
+        run_id: maka_agent_facts::durable::RunId,
+    ) -> ActiveDelivery {
         let Ok(backend) = self.restore(accepted) else {
             return ActiveDelivery::Queue;
         };
-        if !matches!(backend.implementation, Implementation::External(_)) {
+        let Implementation::External(owner) = &backend.implementation else {
             return ActiveDelivery::Queue;
-        }
+        };
         match accepted.selection.settings.runtime.as_deref() {
             Some("codex" | "claude") => ActiveDelivery::Steer,
             Some("antigravity") => ActiveDelivery::InterruptResume,
+            Some(other) if owner.has_acp_runtime(other) => {
+                match owner.active_acp_protocol(run_id) {
+                    Some(2) => ActiveDelivery::Steer,
+                    _ => ActiveDelivery::InterruptResume,
+                }
+            }
             _ => ActiveDelivery::Queue,
         }
     }
@@ -267,8 +277,8 @@ impl Executors {
             return Ok((Vec::new(), false, false));
         };
         let selected = match runtime {
-            Some(runtime) => match runtime.parse::<maka_agent_api::executor::NativeRuntime>() {
-                Ok(native) if owner.has_runtime(native) => Some(native),
+            Some(runtime) => match maka_agent_api::executor::ExternalRuntime::parse(runtime) {
+                Ok(parsed) if owner.has_runtime(&parsed) => Some(parsed),
                 _ => return Ok((Vec::new(), false, false)),
             },
             None => None,

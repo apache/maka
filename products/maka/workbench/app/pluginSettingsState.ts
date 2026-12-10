@@ -98,9 +98,11 @@ export const settingCaption = (value: SettingValue | null | undefined) =>
     ? value.text
     : value?.kind === 'boolean'
       ? String(value.value)
-      : value?.kind === 'null'
-        ? 'null'
-        : tr('Not set');
+      : value?.kind === 'json'
+        ? JSON.stringify(value.value)
+        : value?.kind === 'null'
+          ? 'null'
+          : tr('Not set');
 const initialValue = (field: SettingField): SettingValue =>
   field.value ??
   (field.kind === 'boolean'

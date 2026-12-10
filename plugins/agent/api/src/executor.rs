@@ -39,7 +39,7 @@ pub struct ServiceExecutor {
     pub setup: Option<setup::Binding>,
 }
 pub use maka_agent_facts::executor::Selection;
-/// Explicit opt-in to the three CLIs' native full-access tools and permissions.
+/// Explicit opt-in to native CLI and custom external ACP agents' full-access permissions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentExternalConfiguration")]
@@ -48,12 +48,30 @@ pub struct ExternalConfiguration {
     pub runtimes: NativeRuntimeSwitches,
     #[serde(default)]
     pub commands: NativeCommands,
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+        "not": { "enum": ["antigravity", "codex", "claude"] }
+    }))]
+    pub acp_agents: BTreeMap<String, CustomAcpAgent>,
 }
 impl ExternalConfiguration {
     pub fn enabled_runtimes(&self) -> impl Iterator<Item = NativeRuntime> + '_ {
         NativeRuntime::ALL
             .into_iter()
             .filter(|runtime| self.runtimes.enabled(*runtime))
+    }
+    pub fn enabled_acp_agents(&self) -> impl Iterator<Item = (&str, &CustomAcpAgent)> + '_ {
+        self.acp_agents
+            .iter()
+            .filter(|(_, agent)| agent.enabled)
+            .map(|(id, agent)| (id.as_str(), agent))
+    }
+    pub fn has_enabled_runtime(&self) -> bool {
+        self.enabled_runtimes().next().is_some() || self.enabled_acp_agents().next().is_some()
     }
     pub fn command(&self, runtime: NativeRuntime) -> Option<&NativeCommand> {
         match runtime {
@@ -62,10 +80,144 @@ impl ExternalConfiguration {
             NativeRuntime::Claude => self.commands.claude.as_ref(),
         }
     }
+    pub fn acp_agent(&self, id: &str) -> Option<&CustomAcpAgent> {
+        self.acp_agents.get(id)
+    }
+    pub fn runtime_enabled(&self, runtime: &ExternalRuntime) -> bool {
+        match runtime {
+            ExternalRuntime::Native(native) => self.runtimes.enabled(*native),
+            ExternalRuntime::Acp(id) => self.acp_agents.get(id).is_some_and(|agent| agent.enabled),
+        }
+    }
+}
+
+fn default_custom_acp_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentCustomAcpAgent")]
+pub struct CustomAcpAgent {
+    #[schemars(
+        length(min = 1),
+        regex(
+            pattern = r"^[^\u0000-\u001f\u007f-\u009f]*[^\s\u0000-\u001f\u007f-\u009f][^\u0000-\u001f\u007f-\u009f]*$"
+        )
+    )]
+    pub name: String,
+    #[serde(default = "default_custom_acp_enabled")]
+    pub enabled: bool,
+    #[schemars(
+        length(min = 1),
+        regex(
+            pattern = r"^[^\u0000-\u001f\u007f-\u009f]*[^\s\u0000-\u001f\u007f-\u009f][^\u0000-\u001f\u007f-\u009f]*$"
+        )
+    )]
+    pub executable: String,
+    #[serde(default)]
+    #[schemars(extend("items" = { "type": "string", "pattern": "^[^\\u0000]*$" }))]
+    pub args: Vec<String>,
+    #[serde(default)]
+    #[schemars(extend(
+        "propertyNames" = {
+            "type": "string",
+            "pattern": "^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$"
+        },
+        "additionalProperties" = {
+            "type": "string",
+            "pattern": "^[^\\u0000]*$"
+        }
+    ))]
+    pub env: BTreeMap<String, String>,
+}
+impl CustomAcpAgent {
+    pub fn as_command(&self) -> NativeCommand {
+        NativeCommand {
+            executable: self.executable.clone(),
+            args: self.args.clone(),
+            env: self.env.clone(),
+        }
+    }
+    pub fn validate(&self, id: &str) -> Result<(), String> {
+        validate_custom_acp_id(id)?;
+        if self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
+            return Err(format!(
+                "Custom ACP agent '{id}' requires a valid display name"
+            ));
+        }
+        if self.executable.trim().is_empty() || self.executable.chars().any(char::is_control) {
+            return Err(format!(
+                "Custom ACP agent '{id}' requires a valid executable"
+            ));
+        }
+        if self.args.iter().any(|arg| arg.contains('\0')) {
+            return Err(format!(
+                "Custom ACP agent '{id}' contains an invalid argument"
+            ));
+        }
+        for (key, value) in &self.env {
+            if key.trim().is_empty()
+                || key.contains('=')
+                || key.chars().any(char::is_control)
+                || value.contains('\0')
+            {
+                return Err(format!(
+                    "Custom ACP agent '{id}' contains an invalid environment variable"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_custom_acp_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 64 {
+        return Err("Custom ACP agent id must be 1 to 64 characters".into());
+    }
+    if id.parse::<NativeRuntime>().is_ok() {
+        return Err(format!(
+            "Custom ACP agent id '{id}' is reserved for a built-in runtime"
+        ));
+    }
+    if !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+    {
+        return Err(format!("Invalid custom ACP agent id '{id}'"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExternalRuntime {
+    Native(NativeRuntime),
+    Acp(String),
+}
+impl Serialize for ExternalRuntime {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+impl ExternalRuntime {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Native(native) => native.as_str(),
+            Self::Acp(id) => id.as_str(),
+        }
+    }
+    pub fn parse(value: &str) -> Result<Self, String> {
+        if let Ok(native) = value.parse::<NativeRuntime>() {
+            return Ok(Self::Native(native));
+        }
+        validate_custom_acp_id(value)?;
+        Ok(Self::Acp(value.to_owned()))
+    }
 }
 
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentNativeRuntime")]
@@ -273,4 +425,69 @@ pub struct AttachmentMetadata {
     pub mime_type: String,
     pub bytes: u64,
     pub digest: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn custom_acp_schema_rejects_invalid_keys_and_values_before_activation() {
+        let schema = serde_json::to_value(schemars::schema_for!(ExternalConfiguration)).unwrap();
+        let validator = jsonschema::validator_for(&schema).expect("compile external schema");
+
+        assert!(validator.is_valid(&json!({
+            "acpAgents": {
+                "my-agent_1": {
+                    "name": "My Agent",
+                    "enabled": true,
+                    "executable": "C:\\Program Files\\Agent\\agent.exe",
+                    "args": ["--acp"],
+                    "env": { "API_KEY": "line1\nline2 " }
+                }
+            }
+        })));
+
+        for bad in [
+            json!({"acpAgents": {"codex": {"name": "X", "executable": "x"}}}),
+            json!({"acpAgents": {"claude": {"name": "X", "executable": "x"}}}),
+            json!({"acpAgents": {"antigravity": {"name": "X", "executable": "x"}}}),
+            json!({"acpAgents": {"-bad": {"name": "X", "executable": "x"}}}),
+            json!({"acpAgents": {"ok": {"name": "   ", "executable": "x"}}}),
+            json!({"acpAgents": {"ok": {"name": "X", "executable": "a\nb"}}}),
+            json!({"acpAgents": {"ok": {"name": "X", "executable": "x", "args": ["a\u{0000}b"]}}}),
+            json!({"acpAgents": {"ok": {"name": "X", "executable": "x", "env": {"A=B": "1"}}}}),
+            json!({"acpAgents": {"ok": {"name": "X", "executable": "x", "env": {"A": "1\u{0000}2"}}}}),
+            json!({"acpAgents": {"ok": {"name": "Bad\u{0081}Name", "executable": "x"}}}),
+            json!({"acpAgents": {"ok": {"name": "X", "executable": "x\u{0085}"}}}),
+            json!({"acpAgents": {"ok": {"name": "X", "executable": "x", "env": {"A\u{0090}B": "1"}}}}),
+        ] {
+            assert!(!validator.is_valid(&bad), "schema should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn external_runtime_map_serialization_matches_legacy_native_runtime_order() {
+        let cmd = |exe: &str| NativeCommand {
+            executable: exe.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        let legacy: BTreeMap<NativeRuntime, NativeCommand> = BTreeMap::from([
+            (NativeRuntime::Codex, cmd("codex")),
+            (NativeRuntime::Claude, cmd("claude")),
+        ]);
+        let current: BTreeMap<ExternalRuntime, NativeCommand> = BTreeMap::from([
+            (ExternalRuntime::Native(NativeRuntime::Codex), cmd("codex")),
+            (
+                ExternalRuntime::Native(NativeRuntime::Claude),
+                cmd("claude"),
+            ),
+        ]);
+        assert_eq!(
+            serde_json::to_vec(&legacy).unwrap(),
+            serde_json::to_vec(&current).unwrap()
+        );
+    }
 }

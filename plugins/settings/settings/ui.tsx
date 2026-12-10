@@ -274,7 +274,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       ]),
     back() {
       if (decisionModel.editing()) return decisionModel.back();
-      if (externalAgents.confirmation()) return externalAgents.back();
+      if (externalAgents.confirmation() || externalAgents.removeTarget() || externalAgents.editor())
+        return externalAgents.back();
       return connections.back();
     },
     refresh() {
@@ -677,6 +678,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               ),
               title: () => {
                 if (decisionModel.editing()) return tr('Decision model');
+                const acpEditor = externalAgents.editor();
+                if (acpEditor)
+                  return acpEditor.mode === 'add' ? tr('Add ACP agent') : tr('Edit ACP agent');
                 const editor = connections.editor();
                 const model = connections.model();
                 switch (connections.page()) {
@@ -701,20 +705,26 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 }
               },
               action: () =>
-                !decisionModel.editing() && connections.page() === 'connections'
+                !decisionModel.editing() &&
+                !externalAgents.editor() &&
+                connections.page() === 'connections'
                   ? {
                       label: tr('Add connection'),
                       run: connections.newConnection,
                       disabled: connections.loading() || connections.openingProvider() !== null,
                     }
                   : null,
-              nested: () => decisionModel.editing() || connections.page() !== 'connections',
+              nested: () =>
+                decisionModel.editing() ||
+                !!externalAgents.editor() ||
+                connections.page() !== 'connections',
               navigation: modelsOwner.navigation,
               back: modelsOwner.back,
               revealTarget: (id) => (id === 'external-agents' && openExt.set(true), id),
               returnToRoot: () => {
                 openExt.set(false);
                 decisionModel.close();
+                externalAgents.closeEditor();
                 connections.reset();
               },
               leave: (next) => {
