@@ -399,6 +399,11 @@ export interface SettingsRoute {
   readonly id: string;
 }
 
+export interface SettingsViewHandle {
+  leave(next: () => void): void;
+  busy(): boolean;
+}
+
 export interface SettingsViewInput {
   readonly page?: string;
   opened(): boolean;
@@ -407,6 +412,12 @@ export interface SettingsViewInput {
   close(): void;
   /** Close Settings if needed and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri?(uri: string): boolean;
+  /** True when the host renders its own top bar above Settings, so inline title bars are omitted. */
+  topChrome?(): boolean;
+  /** False when configuring a remote/WSL computer rather than the local desktop host. */
+  isLocalTarget?(): boolean;
+  /** Register Settings leave/busy guards so the host can confirm unsaved edits before switching computers. */
+  attach?(handle: SettingsViewHandle): () => void;
   readonly model?: ModelSelection;
 }
 

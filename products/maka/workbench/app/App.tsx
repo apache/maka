@@ -60,6 +60,7 @@ import {
   type ConversationCompact,
   type SideQuestionRequest,
   type SettingsPageInput,
+  type SettingsViewHandle,
   type ConversationShell,
   type ConversationSessionHandle,
   type ConversationPreviewHandle,
@@ -415,6 +416,7 @@ function App(
   const settingsRootId = signal<string | null>(saved?.settings?.rootId ?? null);
   const settingsActivatingWsl = signal<string | null>(null);
   let settingsWslGen = 0;
+  const settingsHandle = signal<SettingsViewHandle | null>(null);
   const settingsScopedUi = signal<{ rootId: string; runtime: typeof runtime } | null>(null);
   const attachSettingsScopedUi = (id: string, active: typeof runtime) => {
     const scoped = { rootId: id, runtime: active };
@@ -426,6 +428,15 @@ function App(
   const settingsModel = signal<ModelSelection | undefined>(saved?.settings?.model);
   const settingsPage = signal<string | undefined>(saved?.settings?.page);
   const settingsNavigation = signal(0);
+  const resetSettingsClosedState = () => {
+    settingsWslGen++;
+    batch(() => {
+      settingsOpened.set(false);
+      settingsActivatingWsl.set(null);
+      settingsRootId.set(null);
+      settingsHandle.set(null);
+    });
+  };
   const activeSettingsRootId = computed<string | null>(() => {
     if (settingsPage() === 'system-permissions' && platform.os !== 'web') return localRootId;
     const explicit = settingsRootId();
@@ -457,16 +468,19 @@ function App(
     const id = activeSettingsRootId();
     if (!id) return null;
     if (platform.os !== 'web' && id === localRootId) {
-      return { key: 'local', runtime, scope: 'local' };
+      return runtime.ready() ? { key: 'local', runtime, scope: 'local' } : null;
     }
+    if (!settingsOpened()) return null;
     const target = roots().find((r) => r.rootId === id);
     if (!target?.connected) return null;
     const admission = target.admission ?? target.rootId;
     if (scopedUi()?.rootId === id) {
-      return { key: `${id}:${admission}`, runtime: scopedUi()!.runtime, scope: 'current' };
+      const rt = scopedUi()!.runtime;
+      return rt.ready() ? { key: `${id}:${admission}`, runtime: rt, scope: 'current' } : null;
     }
     if (settingsScopedUi()?.rootId === id) {
-      return { key: `${id}:${admission}`, runtime: settingsScopedUi()!.runtime, scope: 'other' };
+      const rt = settingsScopedUi()!.runtime;
+      return rt.ready() ? { key: `${id}:${admission}`, runtime: rt, scope: 'other' } : null;
     }
     return null;
   });
@@ -1351,7 +1365,7 @@ function App(
       else if (changesRoot) lastAgent.set(null);
       const nextRoot = roots().find((root) => root.rootId === next.rootId);
       batch(() => {
-        settingsOpened.set(false);
+        resetSettingsClosedState();
         activatingWsl.set(null);
         wslError.set(null);
         setSelection(next);
@@ -1649,7 +1663,7 @@ function App(
       (options?.scope === 'local' && !isLocal()) || workspaceMode() !== 'conversations';
     if (settingsOpened()) {
       navigationGeneration++;
-      settingsOpened.set(false);
+      resetSettingsClosedState();
     }
     if (needsSwitch) mainWindow?.focus();
     if (options?.scope === 'local' && !isLocal()) {
@@ -1791,16 +1805,11 @@ function App(
   const closeSettings = () => {
     if (!alive || blocked()) return;
     navigationGeneration++;
-    settingsWslGen++;
-    batch(() => {
-      settingsOpened.set(false);
-      settingsActivatingWsl.set(null);
-      settingsRootId.set(null);
-    });
+    resetSettingsClosedState();
     void discover();
   };
-  const switchSettingsComputer = (nextRootId: string) => {
-    if (!alive || blocked()) return;
+  const applySettingsComputer = (nextRootId: string) => {
+    if (!alive || blocked() || !settingsOpened()) return;
     settingsWslGen++;
     batch(() => {
       settingsActivatingWsl.set(null);
@@ -1812,25 +1821,49 @@ function App(
       settingsNavigation.set(settingsNavigation() + 1);
     });
   };
-  const activateWslForSettings = (distro: string) => {
+  const switchSettingsComputer = (nextRootId: string) => {
     if (!alive || blocked()) return;
+    const guard = settingsHandle();
+    if (guard?.busy()) return;
+    if (guard) guard.leave(() => applySettingsComputer(nextRootId));
+    else applySettingsComputer(nextRootId);
+  };
+  const startWslForSettings = (distro: string) => {
+    if (!alive || blocked() || !settingsOpened()) return;
     const gen = ++settingsWslGen;
     settingsActivatingWsl.set(distro);
+    const syncWsl = () =>
+      void listWslEnvironments()
+        .then((latest) => {
+          if (alive) wslEnvs.set(latest);
+        })
+        .catch(() => {});
     void activateWsl(distro)
       .then((confirmed) => {
-        if (!alive || settingsWslGen !== gen || !settingsOpened()) return;
+        if (!alive) return;
         replaceDistroRoot(distro, confirmed);
         void refreshRoots().catch(reportRoots);
-        switchSettingsComputer(confirmed.rootId);
+        syncWsl();
+        if (settingsWslGen !== gen || !settingsOpened()) return;
+        applySettingsComputer(confirmed.rootId);
       })
       .catch((reason) => {
-        if (!alive || settingsWslGen !== gen) return;
+        if (!alive) return;
+        syncWsl();
+        if (settingsWslGen !== gen || !settingsOpened()) return;
         settingsActivatingWsl.set(null);
         toast.show({
           tone: 'danger',
           message: renderText(errorText(reason, 'Could not connect to WSL.')),
         });
       });
+  };
+  const activateWslForSettings = (distro: string) => {
+    if (!alive || blocked()) return;
+    const guard = settingsHandle();
+    if (guard?.busy()) return;
+    if (guard) guard.leave(() => startWslForSettings(distro));
+    else startWslForSettings(distro);
   };
   const showSettingsComputerSwitcher = () =>
     hasMultiComputer() ||
@@ -1870,7 +1903,7 @@ function App(
     dismissRoute() {
       if (!settingsOpened() || blocked()) return false;
       navigationGeneration++;
-      settingsOpened.set(false);
+      resetSettingsClosedState();
       void discover();
       return true;
     },
@@ -1916,7 +1949,7 @@ function App(
     options?: { preserveStageOpen?: boolean },
   ) => {
     if (mode === workspaceMode()) {
-      settingsOpened.set(false);
+      resetSettingsClosedState();
       return Promise.resolve(true);
     }
     if (!alive || blocked()) return Promise.resolve(false);
@@ -2617,91 +2650,93 @@ function App(
           <View style={{ flex: 1, minHeight: 0 }}>
             <If
               when={settingsOwner() !== null}
-              else={(() => {
-                const activating = settingsActivatingWsl();
-                const target = activeSettingsRoot();
-                const loading = activating !== null || Boolean(target?.connected);
-                const status = activating
-                  ? tr('Connecting…')
-                  : target?.state === 'reconnecting'
-                    ? tr('Reconnecting…')
-                    : target?.connecting
-                      ? tr('Connecting…')
-                      : tr('Offline');
-                return (
+              else={
+                <View
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+                  }}
+                >
                   <View
                     style={{
-                      flex: 1,
-                      minHeight: 0,
-                      backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      paddingHorizontal: 12,
+                      paddingTop:
+                        topChromeBar || (!topChromeBar && showSettingsComputerSwitcher()) ? 8 : 12,
                     }}
                   >
-                    <View
+                    <Button
+                      surface="subtle"
+                      accessibilityLabel={tr('Back to app')}
+                      onPress={closeSettings}
                       style={{
+                        ...controlStyle(),
                         flexDirection: 'row',
                         alignItems: 'center',
-                        paddingHorizontal: 12,
-                        paddingTop:
-                          topChromeBar || (!topChromeBar && showSettingsComputerSwitcher())
-                            ? 8
-                            : 12,
+                        gap: 8,
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        borderRadius: radius(8),
                       }}
+                      focusStyle={quietFocusStyle()}
                     >
-                      <Button
-                        surface="subtle"
-                        accessibilityLabel={tr('Back to app')}
-                        onPress={closeSettings}
+                      <Icon name="back" color={C.secondary} />
+                      <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                        {tr('Back to app')}
+                      </Text>
+                    </Button>
+                  </View>
+                  <If
+                    when={
+                      settingsActivatingWsl() !== null ||
+                      (platform.os !== 'web' && activeSettingsRootId() === localRootId) ||
+                      Boolean(activeSettingsRoot()?.connected)
+                    }
+                    else={
+                      <View
                         style={{
-                          ...controlStyle(),
-                          flexDirection: 'row',
+                          flex: 1,
                           alignItems: 'center',
-                          gap: 8,
-                          paddingHorizontal: 8,
-                          paddingVertical: 6,
-                          borderRadius: radius(8),
+                          justifyContent: 'center',
+                          gap: 6,
+                          padding: 24,
                         }}
-                        focusStyle={quietFocusStyle()}
                       >
-                        <Icon name="back" color={C.secondary} />
-                        <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
-                          {tr('Back to app')}
-                        </Text>
-                      </Button>
-                    </View>
-                    <If
-                      when={loading}
-                      else={
-                        <View
+                        <Text
                           style={{
-                            flex: 1,
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            gap: 6,
-                            padding: 24,
+                            fontSize: fontSizes.body,
+                            fontWeight: fontWeights.medium,
+                            color: C.text,
                           }}
                         >
-                          <Text
-                            style={{
-                              fontSize: fontSizes.body,
-                              fontWeight: fontWeights.medium,
-                              color: C.text,
-                            }}
-                          >
-                            {target
+                          {(() => {
+                            const target = activeSettingsRoot();
+                            return target
                               ? target.kind === 'local'
                                 ? tr('This computer')
                                 : target.name
-                              : tr('Settings')}
-                          </Text>
-                          <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{status}</Text>
-                        </View>
-                      }
-                    >
-                      <SettingsSkeleton />
-                    </If>
-                  </View>
-                );
-              })()}
+                              : tr('Settings');
+                          })()}
+                        </Text>
+                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                          {(() => {
+                            const target = activeSettingsRoot();
+                            return target?.state === 'reconnecting'
+                              ? tr('Reconnecting…')
+                              : target?.connecting
+                                ? tr('Connecting…')
+                                : tr('Offline');
+                          })()}
+                        </Text>
+                      </View>
+                    }
+                  >
+                    <SettingsSkeleton />
+                  </If>
+                </View>
+              }
             >
               <Each of={settingsOwner() ? [settingsOwner()!] : []} key={(item) => item.key}>
                 {(item) => {
@@ -2714,17 +2749,27 @@ function App(
                       opened: settingsOpened,
                       navigation: settingsNavigation,
                       close: closeSettings,
-                      openStageUri: (uri) => {
-                        if (ownerScope === 'other' || !uri.trim() || !alive || blocked()) {
-                          return false;
-                        }
-                        const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri.trim());
-                        if (!match || !ownerRuntime.stageForScheme(match[1].toLowerCase())) {
-                          return false;
-                        }
-                        void openMainStageUri(uri, { scope: ownerScope });
-                        return true;
+                      topChrome: () => !topChromeBar && showSettingsComputerSwitcher(),
+                      isLocalTarget: () => ownerScope === 'local',
+                      attach: (handle) => {
+                        settingsHandle.set(handle);
+                        return () => {
+                          if (settingsHandle() === handle) settingsHandle.set(null);
+                        };
                       },
+                      ...(ownerScope === 'other'
+                        ? {}
+                        : {
+                            openStageUri: (uri: string) => {
+                              if (!uri.trim() || !alive || blocked()) return false;
+                              const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri.trim());
+                              if (!match || !ownerRuntime.stageForScheme(match[1].toLowerCase())) {
+                                return false;
+                              }
+                              void openMainStageUri(uri, { scope: ownerScope });
+                              return true;
+                            },
+                          }),
                       get model() {
                         return settingsModel();
                       },

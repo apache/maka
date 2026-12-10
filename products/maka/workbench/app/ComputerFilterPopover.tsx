@@ -360,7 +360,15 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
                 onPress={() => {
                   const r = root();
                   open.set(false);
-                  if (!r.connected && r.mirrored && !connecting()) {
+                  if (
+                    !r.connected &&
+                    r.kind === 'wsl' &&
+                    r.wslDistro &&
+                    !connecting() &&
+                    !reconnecting()
+                  ) {
+                    props.fleet.activateWsl(r.wslDistro);
+                  } else if (!r.connected && r.mirrored && !connecting()) {
                     props.fleet.setComputerFilter(r.rootId);
                     props.fleet.openOfflineMirror(r);
                   } else {
@@ -767,7 +775,17 @@ export function SettingsComputerSwitcher(props: {
           const isSelected = () =>
             props.activatingDistro() === null && props.activeRootId() === root().rootId;
           const reconnecting = () => !root().connected && root().state === 'reconnecting';
-          const connecting = () => !root().connected && root().connecting;
+          const connecting = () =>
+            (!root().connected && root().connecting) ||
+            (root().kind === 'wsl' &&
+              root().wslDistro !== undefined &&
+              props.activatingDistro() === root().wslDistro);
+          const canActivateOfflineWsl = () =>
+            !root().connected &&
+            root().kind === 'wsl' &&
+            Boolean(root().wslDistro) &&
+            !reconnecting() &&
+            !connecting();
           const statusLabel = () => {
             const r = root();
             if (r.connected) return null;
@@ -781,10 +799,15 @@ export function SettingsComputerSwitcher(props: {
             <Button
               accessibilityLabel={displayName()}
               selected={isSelected()}
-              disabled={!root().connected}
+              disabled={!root().connected && !canActivateOfflineWsl()}
               onPress={() => {
+                const r = root();
                 open.set(false);
-                if (!isSelected()) props.onSelectRoot(root().rootId);
+                if (!r.connected && r.kind === 'wsl' && r.wslDistro) {
+                  props.onActivateWsl(r.wslDistro);
+                  return;
+                }
+                if (!isSelected()) props.onSelectRoot(r.rootId);
               }}
               style={{
                 height: 32,
@@ -826,7 +849,7 @@ export function SettingsComputerSwitcher(props: {
                     minWidth: 0,
                     fontSize: fontSizes.body,
                     fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
-                    color: root().connected ? C.text : C.muted,
+                    color: root().connected || canActivateOfflineWsl() ? C.text : C.muted,
                   },
                   { numberOfLines: 1 },
                 ]}
