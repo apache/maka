@@ -20,32 +20,47 @@
 use super::store;
 use maka_event_log::root::{
     FileLease,
-    windows::{
-        create_private_directory, create_private_file, file_identity, open_nofollow,
-        validate_private,
-    },
+    windows::{PrivateSecurity, file_identity, validate_private},
 };
 use maka_sandbox::{
     account_home,
     filesystem::{Access, Compiled, Rule, Scope},
     windows::{
-        acl::{Removal, Target},
+        acl::{Removal, Reopen, Target},
         ensure_drained,
     },
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     io,
-    mem::{offset_of, size_of},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    mem::{offset_of, size_of, size_of_val},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::MetadataExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
     path::{Path, PathBuf},
+    ptr,
 };
 use uuid::Uuid;
-use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_READ, FileRenameInfo,
-    GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle, VOLUME_NAME_GUID,
+use windows_sys::{
+    Wdk::{Foundation::OBJECT_ATTRIBUTES, Storage::FileSystem as nt},
+    Win32::{
+        Foundation::{
+            GENERIC_READ, GENERIC_WRITE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+            STATUS_NO_MORE_FILES, UNICODE_STRING,
+        },
+        Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+            FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_LIST_DIRECTORY,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx,
+            READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
 };
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +69,8 @@ struct Pending {
     source: PathBuf,
     destination: PathBuf,
     directory: bool,
+    #[serde(default)]
+    staging_parent: Option<Target>,
 }
 
 /// Shared across installations belonging to this OS account. Each consumer
@@ -134,10 +151,9 @@ impl Guards {
         let mut pins = Vec::new();
         let mut targets = Vec::new();
         let result = (|| {
-            let (target, pin) = Target::pin_read(&root)?;
-            let registry_volume = preflight(&pin, &rules)?;
-            targets.push(target);
-            pins.push(pin);
+            let (registry_target, registry_pin) = Target::pin_read(&root)?;
+            preflight(&rules)?;
+            targets.push(registry_target.clone());
             if native {
                 // Native deny paths do not pin their writable ancestors. The
                 // registry namespace must stay stable for every native tree,
@@ -147,7 +163,8 @@ impl Guards {
             for rule in rules {
                 materialize(
                     &root,
-                    registry_volume,
+                    &registry_target,
+                    &registry_pin,
                     &rule.path,
                     rule.scope == Scope::Subtree,
                     native,
@@ -165,6 +182,7 @@ impl Guards {
                     pin_writable_ancestors(policy, &rule.path, &mut targets, &mut pins)?;
                 }
             }
+            pins.push(registry_pin);
             store::publish(&root, &format!("{name}.json"), &targets)
         })();
         if let Err(error) = result {
@@ -208,7 +226,8 @@ impl Guards {
 
 fn materialize(
     root: &Path,
-    registry_volume: Uuid,
+    registry_target: &Target,
+    registry_pin: &File,
     path: &Path,
     directory: bool,
     native: bool,
@@ -221,8 +240,8 @@ fn materialize(
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("guard has no parent"))?;
-    materialize(root, registry_volume, parent, true, native)?;
-    let (_identity, parent_handle) = if native {
+    materialize(root, registry_target, registry_pin, parent, true, native)?;
+    let (parent_target, parent_handle) = if native {
         Target::pin_read(parent)?
     } else {
         Target::pin(parent)?
@@ -230,87 +249,272 @@ fn materialize(
     // Keep same-volume staging inside the PSEC-denied registry; cross-volume
     // targets stage as a sibling in the pinned parent so no-replace rename stays
     // atomic on one local volume without requiring volume-root write rights.
-    let staging_dir = if volume_identity(&parent_handle)? == registry_volume {
-        root
-    } else {
-        parent
-    };
-    stage_and_publish(root, staging_dir, path, directory)
+    let (staging_dir, staging_parent, staging_parent_target) =
+        if parent_target.volume() == registry_target.volume() {
+            (root, registry_pin, registry_target)
+        } else {
+            (parent, &parent_handle, &parent_target)
+        };
+    stage_and_publish(
+        root,
+        staging_dir,
+        staging_parent,
+        staging_parent_target,
+        &parent_handle,
+        path,
+        directory,
+    )
 }
 
 fn stage_and_publish(
     root: &Path,
     staging_dir: &Path,
+    staging_parent: &File,
+    staging_parent_target: &Target,
+    dest_parent: &File,
     path: &Path,
     directory: bool,
 ) -> io::Result<()> {
+    let dest_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guard has no file name"))?;
     let id = Uuid::new_v4();
     let name = format!("guard-{id}");
+    let staging_name = format!(".maka-guard-{id}");
     let pending = Pending {
-        source: staging_dir.join(format!(".maka-guard-{id}")),
+        source: staging_dir.join(&staging_name),
         destination: path.to_owned(),
         directory,
+        staging_parent: Some(staging_parent_target.clone()),
     };
-    // Native peers share the Host's OS account, so their PSEC policy denies the
-    // entire registry. Account-backed peers are excluded by the private DACL.
-    // After publication recovery follows only the durable object identity.
+    // PrivateSecurity DACLs exclude account-backed peers and foreign OS
+    // accounts, while same-volume staging also sits inside the PSEC-denied
+    // registry. Cross-volume sibling staging lives outside that registry where
+    // native MXC peers share the OS account, so publication holds the creation
+    // handle and re-verifies unmodified state right before rename; after
+    // publication recovery follows only the durable object identity.
     store::publish(root, &format!("{name}.pending.json"), &pending)?;
-    if directory {
-        create_private_directory(&pending.source)?;
-    } else {
-        create_private_file(&pending.source)?.sync_all()?;
-    }
-    let rename_handle = open_for_publish(&pending.source, directory)?;
-    let (target, captured) = Target::capture(&pending.source)?;
-    verify_same_object(&rename_handle, &captured)?;
-    drop(captured);
-    verify_unmodified_staging(&rename_handle, &pending.source, directory)?;
-    store::publish(root, &format!("{name}.json"), &target)?;
-    match rename_handle_no_replace(&rename_handle, path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            drop(rename_handle);
-            match target.remove_empty()? {
-                Removal::Removed | Removal::Preserved => remove_record(root, &name)?,
-                Removal::InUse => {}
-            }
-            Ok(())
+    let mut handle = Some(create_staging_entry(
+        staging_parent,
+        OsStr::new(&staging_name),
+        directory,
+    )?);
+    let outcome = (|| -> io::Result<()> {
+        let file = handle.as_mut().expect("staging handle");
+        if !directory {
+            file.sync_all()?;
         }
+        let target = Target::capture_handle(file)?;
+        store::publish(root, &format!("{name}.json"), &target)?;
+        verify_unmodified_staging(file, directory)?;
+        match rename_noreplace(file, dest_parent, dest_name) {
+            Ok(()) => {
+                handle = None;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let file = handle.take().expect("staging handle");
+                cleanup_unpublished_staging(root, &name, file, directory)
+            }
+            Err(error) => Err(error),
+        }
+    })();
+    if outcome.is_err()
+        && let Some(file) = handle.take()
+    {
+        let _ = cleanup_unpublished_staging(root, &name, file, directory);
+    }
+    outcome
+}
+
+fn cleanup_unpublished_staging(
+    root: &Path,
+    name: &str,
+    handle: File,
+    directory: bool,
+) -> io::Result<()> {
+    verify_unmodified_staging(&handle, directory)?;
+    match mark_deleted(&handle) {
+        Ok(()) => {
+            drop(handle);
+            remove_record(root, name)
+        }
+        Err(error) if error.raw_os_error() == Some(145) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "guard staging directory was populated before cleanup",
+        )),
         Err(error) => Err(error),
     }
 }
 
-fn open_for_publish(path: &Path, directory: bool) -> io::Result<File> {
-    let file = fs::OpenOptions::new()
-        .access_mode(DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    validate_private(&file)?;
-    if file.metadata()?.is_dir() != directory {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "guard staging object type changed before publication",
-        ));
-    }
-    Ok(file)
-}
-
-fn verify_same_object(first: &File, second: &File) -> io::Result<()> {
-    let a = file_identity(first)?;
-    let b = file_identity(second)?;
-    if a.volume != b.volume || a.index != b.index {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "guard staging object changed before publication",
+fn nt_status(value: i32) -> io::Result<()> {
+    if value < 0 {
+        // SAFETY: pure mapping from the NT status returned by the native syscall.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(value) } as i32,
         ));
     }
     Ok(())
 }
 
-fn verify_unmodified_staging(handle: &File, path: &Path, directory: bool) -> io::Result<()> {
+fn single_component(name: &OsStr) -> io::Result<Vec<u16>> {
+    let wide: Vec<u16> = name.encode_wide().collect();
+    if Path::new(name).file_name() != Some(name)
+        || wide.is_empty()
+        || wide.iter().any(|c| matches!(*c, 0 | 58 | 47 | 92))
+        || wide.len() > (u16::MAX / 2) as usize
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected one Windows file name",
+        ));
+    }
+    Ok(wide)
+}
+
+fn open_at(
+    parent: &File,
+    name: &OsStr,
+    access: u32,
+    disposition: u32,
+    options: u32,
+    security: Option<&PrivateSecurity>,
+    share: u32,
+) -> io::Result<File> {
+    let mut wide = single_component(name)?;
+    let bytes = size_of_val(&wide[..]) as u16;
+    let name = UNICODE_STRING {
+        Buffer: wide.as_mut_ptr(),
+        Length: bytes,
+        MaximumLength: bytes,
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: security
+            .map_or(ptr::null(), |s| s.attributes().lpSecurityDescriptor.cast()),
+        ..Default::default()
+    };
+    let mut handle = ptr::null_mut();
+    // SAFETY: `parent`, `security`, `wide`, and out parameters outlive the synchronous call.
+    nt_status(unsafe {
+        nt::NtCreateFile(
+            &mut handle,
+            access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut IO_STATUS_BLOCK::default(),
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            share,
+            disposition,
+            options | nt::FILE_OPEN_REPARSE_POINT | nt::FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    })?;
+    // SAFETY: successful NtCreateFile transferred ownership of one file handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+fn create_staging_entry(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+    let security = PrivateSecurity::current_account()?;
+    let (access, options) = if directory {
+        (
+            FILE_LIST_DIRECTORY | DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            nt::FILE_DIRECTORY_FILE,
+        )
+    } else {
+        (
+            GENERIC_READ
+                | GENERIC_WRITE
+                | DELETE
+                | READ_CONTROL
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE,
+            nt::FILE_NON_DIRECTORY_FILE,
+        )
+    };
+    let file = open_at(
+        parent,
+        name,
+        access,
+        nt::FILE_CREATE,
+        options,
+        Some(&security),
+        0,
+    )?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reparse point in guard staging",
+        ));
+    }
+    validate_private(&file)?;
+    Ok(file)
+}
+
+fn directory_is_empty(directory: &File) -> io::Result<bool> {
+    let mut restart = true;
+    let mut buffer = [0u64; 2048];
+    loop {
+        let mut block = IO_STATUS_BLOCK::default();
+        // SAFETY: synchronous directory handle and aligned stack buffer outlive query.
+        let code = unsafe {
+            nt::NtQueryDirectoryFile(
+                directory.as_raw_handle(),
+                ptr::null_mut(),
+                None,
+                ptr::null(),
+                &mut block,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(&buffer) as u32,
+                nt::FileNamesInformation,
+                false,
+                ptr::null(),
+                restart,
+            )
+        };
+        restart = false;
+        if code == STATUS_NO_MORE_FILES {
+            return Ok(true);
+        }
+        nt_status(code)?;
+        let mut offset = 0;
+        loop {
+            // SAFETY: FileNamesInformation links valid records with relative NextEntryOffset.
+            let record = unsafe {
+                buffer
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(offset)
+                    .cast::<nt::FILE_NAMES_INFORMATION>()
+            };
+            let (next, name) = unsafe {
+                let count = (*record).FileNameLength as usize / 2;
+                (
+                    (*record).NextEntryOffset,
+                    std::slice::from_raw_parts(
+                        ptr::addr_of!((*record).FileName).cast::<u16>(),
+                        count,
+                    ),
+                )
+            };
+            if name != [46] && name != [46, 46] {
+                return Ok(false);
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next as usize;
+        }
+    }
+}
+
+fn verify_unmodified_staging(handle: &File, directory: bool) -> io::Result<()> {
     if directory {
-        if fs::read_dir(path)?.next().is_some() {
+        if !directory_is_empty(handle)? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "guard staging directory was populated before publication",
@@ -328,58 +532,70 @@ fn verify_unmodified_staging(handle: &File, path: &Path, directory: bool) -> io:
     Ok(())
 }
 
-/// Atomically publish the held staging handle to `target` without clobbering an
-/// existing entry, avoiding any path-reopen TOCTOU gap after `Target::capture`.
-fn rename_handle_no_replace(handle: &File, target: &Path) -> io::Result<()> {
-    let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
-    if wide.is_empty() || wide.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid Windows guard target path",
-        ));
-    }
-    let name_bytes = wide
-        .len()
-        .checked_mul(size_of::<u16>())
-        .and_then(|bytes| u32::try_from(bytes).ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guard target path too long"))?;
-    let header_size = offset_of!(FILE_RENAME_INFO, FileName);
-    let total_bytes = wide
-        .len()
-        .checked_add(1)
-        .and_then(|units| units.checked_mul(size_of::<u16>()))
-        .and_then(|bytes| header_size.checked_add(bytes))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guard target path too long"))?;
-    let info_size = u32::try_from(total_bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "guard target path too long"))?;
-    let mut buffer = vec![0u64; total_bytes.div_ceil(size_of::<u64>())];
-    // SAFETY: `buffer` is 8-byte aligned (>= align_of::<FILE_RENAME_INFO>())
-    // and holds the fixed header plus the NUL-terminated UTF-16 target path.
+/// Atomically publish the held staging handle relative to `dest_parent` without
+/// clobbering an existing entry or re-resolving full paths.
+fn rename_noreplace(file: &File, dest_parent: &File, dest_name: &OsStr) -> io::Result<()> {
+    let name = single_component(dest_name)?;
+    let bytes = size_of_val(&name[..]);
+    let length = (offset_of!(nt::FILE_RENAME_INFORMATION, FileName) + bytes)
+        .max(size_of::<nt::FILE_RENAME_INFORMATION>());
+    let mut storage = vec![0usize; length.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
+    // SAFETY: zeroed pointer-aligned storage leaves ReplaceIfExists false and
+    // fits the UTF-16 destination component relative to `dest_parent`.
     unsafe {
-        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        (*info).Anonymous = FILE_RENAME_INFO_0 {
-            ReplaceIfExists: false,
-        };
-        (*info).RootDirectory = std::ptr::null_mut();
-        (*info).FileNameLength = name_bytes;
-        let dst = buffer
-            .as_mut_ptr()
-            .cast::<u8>()
-            .add(header_size)
-            .cast::<u16>();
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-        *dst.add(wide.len()) = 0;
-        if SetFileInformationByHandle(
-            handle.as_raw_handle(),
-            FileRenameInfo,
-            buffer.as_ptr().cast(),
-            info_size,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        (*info).RootDirectory = dest_parent.as_raw_handle();
+        (*info).FileNameLength = bytes as u32;
+        ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            ptr::addr_of_mut!((*info).FileName).cast(),
+            name.len(),
+        );
+        nt_status(nt::NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut IO_STATUS_BLOCK::default(),
+            info.cast(),
+            length as u32,
+            nt::FileRenameInformation,
+        ))
     }
-    Ok(())
+}
+
+fn mark_deleted(file: &File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    // SAFETY: `file` holds DELETE access and matches FILE_DISPOSITION_INFO_EX layout.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            ptr::from_ref(&disposition).cast(),
+            size_of_val(&disposition) as u32,
+        )
+    } != 0
+    {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if !matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
+        return Err(error);
+    }
+    let fallback = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: fallback layout matches FileDispositionInfo for non-POSIX volumes.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            ptr::from_ref(&fallback).cast(),
+            size_of_val(&fallback) as u32,
+        )
+    } != 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 fn pin_writable_ancestors(
@@ -403,8 +619,7 @@ fn pin_writable_ancestors(
 /// Publishing a placeholder requires a local volume supporting persistent file
 /// IDs for crash recovery. Check every missing boundary's existing parent before
 /// creating any staging objects, rather than relying on drive letters.
-fn preflight(registry: &File, rules: &[&Rule]) -> io::Result<Uuid> {
-    let registry_volume = volume_identity(registry)?;
+fn preflight(rules: &[&Rule]) -> io::Result<()> {
     for rule in rules {
         match rule.path.symlink_metadata() {
             Ok(_) => continue,
@@ -420,8 +635,7 @@ fn preflight(registry: &File, rules: &[&Rule]) -> io::Result<Uuid> {
                             "guard parent is not a directory",
                         ));
                     }
-                    let (_, file) = Target::pin_read(parent)?;
-                    let _ = volume_identity(&file)?;
+                    let _ = Target::pin_read(parent)?;
                     break;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -429,50 +643,7 @@ fn preflight(registry: &File, rules: &[&Rule]) -> io::Result<Uuid> {
             }
         }
     }
-    Ok(registry_volume)
-}
-
-fn volume_identity(file: &File) -> io::Result<Uuid> {
-    // SAFETY: the first call only queries the required UTF-16 buffer length.
-    let capacity = unsafe {
-        GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            std::ptr::null_mut(),
-            0,
-            VOLUME_NAME_GUID,
-        )
-    };
-    if capacity == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut buffer = vec![0u16; capacity as usize];
-    // SAFETY: valid held file and an output buffer with the reported capacity.
-    let length = unsafe {
-        GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            buffer.as_mut_ptr(),
-            capacity,
-            VOLUME_NAME_GUID,
-        )
-    };
-    if length == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if length >= capacity {
-        return Err(io::Error::other(
-            "guard volume namespace changed during preparation",
-        ));
-    }
-    let name = String::from_utf16(&buffer[..length as usize]).map_err(io::Error::other)?;
-    name.strip_prefix(r"\\?\Volume{")
-        .and_then(|name| name.split_once(r"}\"))
-        .and_then(|(id, _)| id.parse().ok())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "guard publication requires a local volume identity",
-            )
-        })
+    Ok(())
 }
 
 fn active_targets(root: &Path) -> io::Result<Vec<Target>> {
@@ -520,6 +691,7 @@ fn active_targets(root: &Path) -> io::Result<Vec<Target>> {
 
 fn collect(root: &Path) -> io::Result<()> {
     let active = active_targets(root)?;
+    let (registry_target, registry_handle) = Target::pin_read(root)?;
     let mut entries = Vec::new();
     for entry in fs::read_dir(root)? {
         let filename = entry?.file_name();
@@ -556,30 +728,102 @@ fn collect(root: &Path) -> io::Result<()> {
         }
         if let Some(target) = target {
             match target.remove_empty()? {
-                Removal::InUse => continue,
+                Removal::InUse | Removal::VolumeOffline => continue,
                 Removal::Removed | Removal::Preserved => remove_record(root, &name)?,
             }
         } else {
-            // Publication cannot precede the durable identity record. The only
-            // possible orphan is the private staging name from this intent.
-            match open_nofollow(&pending.source, false) {
-                Ok(file) => {
-                    validate_private(&file)?;
-                    drop(file);
-                    let (target, file) = Target::capture(&pending.source)?;
-                    drop(file);
-                    match target.remove_empty()? {
-                        Removal::InUse => continue,
-                        Removal::Removed | Removal::Preserved => {}
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            match collect_pending_staging(root, &registry_target, &registry_handle, &pending)? {
+                Removal::InUse | Removal::VolumeOffline => continue,
+                Removal::Removed | Removal::Preserved => remove_record(root, &name)?,
             }
-            remove_record(root, &name)?;
         }
     }
     Ok(())
+}
+
+fn is_device_offline(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(20 | 21 | 55 | 1005 | 1110 | 1112 | 1167 | 1617)
+    )
+}
+
+fn collect_pending_staging(
+    root: &Path,
+    registry_target: &Target,
+    registry_handle: &File,
+    pending: &Pending,
+) -> io::Result<Removal> {
+    let (in_registry, owned_parent) = match &pending.staging_parent {
+        Some(parent_target) if parent_target == registry_target => (true, None),
+        Some(parent_target) => match parent_target.reopen_read_if_online() {
+            Ok(Reopen::Open(handle)) => (false, Some(handle)),
+            Ok(Reopen::Deleted) => return Ok(Removal::Removed),
+            Ok(Reopen::VolumeOffline) => return Ok(Removal::VolumeOffline),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(Removal::InUse);
+            }
+            Err(error) => return Err(error),
+        },
+        None => {
+            if pending.source.parent() == Some(root) {
+                (true, None)
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pending guard missing staging parent identity",
+                ));
+            }
+        }
+    };
+    let parent_handle = owned_parent.as_ref().unwrap_or(registry_handle);
+    let staging_name = pending.source.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid pending guard source")
+    })?;
+    let file = match open_at(
+        parent_handle,
+        staging_name,
+        DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        nt::FILE_OPEN,
+        0,
+        None,
+        FILE_SHARE_READ,
+    ) {
+        Ok(file) => file,
+        Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Removal::Removed),
+        Err(error) if error.raw_os_error() == Some(32) => return Ok(Removal::InUse),
+        Err(error) if !in_registry && error.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(Removal::Preserved);
+        }
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || file.metadata()?.is_dir() != pending.directory
+        || validate_private(&file).is_err()
+    {
+        return if in_registry {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pending guard staging entry is no longer private",
+            ))
+        } else {
+            Ok(Removal::Preserved)
+        };
+    }
+    if !pending.directory && (file.metadata()?.len() != 0 || file_identity(&file)?.links != 1) {
+        return Ok(Removal::Preserved);
+    }
+    match mark_deleted(&file) {
+        Ok(()) => {
+            drop(file);
+            Ok(Removal::Removed)
+        }
+        Err(error) if is_device_offline(&error) => Ok(Removal::VolumeOffline),
+        Err(error) if error.raw_os_error() == Some(32) => Ok(Removal::InUse),
+        Err(error) if error.raw_os_error() == Some(145) => Ok(Removal::Preserved),
+        Err(error) => Err(error),
+    }
 }
 
 fn remove_record(root: &Path, name: &str) -> io::Result<()> {
@@ -719,19 +963,63 @@ mod tests {
         let workspace =
             Path::new(maka_fs_tools::workspace::project::host_path(&workspace_canonical).unwrap());
         maka_event_log::root::private_directory(&registry).unwrap();
+        let (workspace_target, workspace_handle) = Target::pin_read(workspace).unwrap();
 
         let dir_target = workspace.join(".maka");
         let file_target = workspace.join("sentinel.lock");
-        stage_and_publish(&registry, workspace, &dir_target, true).unwrap();
-        stage_and_publish(&registry, workspace, &file_target, false).unwrap();
+        stage_and_publish(
+            &registry,
+            workspace,
+            &workspace_handle,
+            &workspace_target,
+            &workspace_handle,
+            &dir_target,
+            true,
+        )
+        .unwrap();
+        stage_and_publish(
+            &registry,
+            workspace,
+            &workspace_handle,
+            &workspace_target,
+            &workspace_handle,
+            &file_target,
+            false,
+        )
+        .unwrap();
         assert!(dir_target.is_dir());
         assert!(file_target.is_file());
 
-        // Racing against an existing user file must not clobber it or leak staging entries.
-        let existing = workspace.join("existing.txt");
-        fs::write(&existing, "user-data").unwrap();
-        stage_and_publish(&registry, workspace, &existing, false).unwrap();
-        assert_eq!(fs::read_to_string(&existing).unwrap(), "user-data");
+        // Racing against an existing file or directory must not clobber it or leak staging entries.
+        let existing_file = workspace.join("existing.txt");
+        fs::write(&existing_file, "user-data").unwrap();
+        let existing_dir = workspace.join("existing-dir");
+        fs::create_dir(&existing_dir).unwrap();
+        let nested_user = existing_dir.join("keep.txt");
+        fs::write(&nested_user, "nested-user-data").unwrap();
+
+        for (target_path, is_dir) in [
+            (&existing_file, false),
+            (&existing_file, true),
+            (&existing_dir, true),
+            (&existing_dir, false),
+        ] {
+            stage_and_publish(
+                &registry,
+                workspace,
+                &workspace_handle,
+                &workspace_target,
+                &workspace_handle,
+                target_path,
+                is_dir,
+            )
+            .unwrap();
+        }
+        assert_eq!(fs::read_to_string(&existing_file).unwrap(), "user-data");
+        assert_eq!(
+            fs::read_to_string(&nested_user).unwrap(),
+            "nested-user-data"
+        );
         assert!(fs::read_dir(workspace).unwrap().all(|entry| {
             !entry
                 .unwrap()
@@ -743,6 +1031,282 @@ mod tests {
         collect(&registry).unwrap();
         assert!(!dir_target.exists());
         assert!(!file_target.exists());
-        assert_eq!(fs::read_to_string(&existing).unwrap(), "user-data");
+        assert_eq!(fs::read_to_string(&existing_file).unwrap(), "user-data");
+        assert_eq!(
+            fs::read_to_string(&nested_user).unwrap(),
+            "nested-user-data"
+        );
+        assert!(fs::read_dir(&registry).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("guard-")
+        }));
+    }
+
+    #[test]
+    fn pre_publication_crash_recovery_removes_empty_and_preserves_modified_staging() {
+        let registry_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let gone_dir = tempfile::tempdir().unwrap();
+        let registry_canonical = registry_dir.path().canonicalize().unwrap();
+        let workspace_canonical = workspace_dir.path().canonicalize().unwrap();
+        let registry =
+            Path::new(maka_fs_tools::workspace::project::host_path(&registry_canonical).unwrap())
+                .join("guards");
+        let workspace =
+            Path::new(maka_fs_tools::workspace::project::host_path(&workspace_canonical).unwrap());
+        let gone_canonical = gone_dir.path().canonicalize().unwrap();
+        let gone_workspace =
+            Path::new(maka_fs_tools::workspace::project::host_path(&gone_canonical).unwrap())
+                .to_owned();
+        maka_event_log::root::private_directory(&registry).unwrap();
+        let (workspace_target, workspace_handle) = Target::pin_read(workspace).unwrap();
+        let (gone_target, gone_handle) = Target::pin_read(&gone_workspace).unwrap();
+        drop(gone_handle);
+
+        let record_pending =
+            |id: Uuid, source: PathBuf, destination: PathBuf, directory: bool, parent: Target| {
+                let pending = Pending {
+                    source,
+                    destination,
+                    directory,
+                    staging_parent: Some(parent),
+                };
+                store::publish(&registry, &format!("guard-{id}.pending.json"), &pending).unwrap();
+            };
+
+        let empty_file_id = Uuid::new_v4();
+        let empty_file_src = workspace.join(format!(".maka-guard-{empty_file_id}"));
+        create_staging_entry(
+            &workspace_handle,
+            OsStr::new(&format!(".maka-guard-{empty_file_id}")),
+            false,
+        )
+        .unwrap();
+        record_pending(
+            empty_file_id,
+            empty_file_src.clone(),
+            workspace.join("unused-file"),
+            false,
+            workspace_target.clone(),
+        );
+
+        let empty_dir_id = Uuid::new_v4();
+        let empty_dir_src = workspace.join(format!(".maka-guard-{empty_dir_id}"));
+        create_staging_entry(
+            &workspace_handle,
+            OsStr::new(&format!(".maka-guard-{empty_dir_id}")),
+            true,
+        )
+        .unwrap();
+        record_pending(
+            empty_dir_id,
+            empty_dir_src.clone(),
+            workspace.join("unused-dir"),
+            true,
+            workspace_target.clone(),
+        );
+
+        let dirty_file_id = Uuid::new_v4();
+        let dirty_file_src = workspace.join(format!(".maka-guard-{dirty_file_id}"));
+        {
+            use std::io::Write;
+            let mut file = create_staging_entry(
+                &workspace_handle,
+                OsStr::new(&format!(".maka-guard-{dirty_file_id}")),
+                false,
+            )
+            .unwrap();
+            file.write_all(b"modified").unwrap();
+        }
+        record_pending(
+            dirty_file_id,
+            dirty_file_src.clone(),
+            workspace.join("dirty-file"),
+            false,
+            workspace_target.clone(),
+        );
+
+        let dirty_dir_id = Uuid::new_v4();
+        let dirty_dir_src = workspace.join(format!(".maka-guard-{dirty_dir_id}"));
+        create_staging_entry(
+            &workspace_handle,
+            OsStr::new(&format!(".maka-guard-{dirty_dir_id}")),
+            true,
+        )
+        .unwrap();
+        fs::write(dirty_dir_src.join("child.txt"), "keep").unwrap();
+        record_pending(
+            dirty_dir_id,
+            dirty_dir_src.clone(),
+            workspace.join("dirty-dir"),
+            true,
+            workspace_target,
+        );
+
+        let gone_id = Uuid::new_v4();
+        record_pending(
+            gone_id,
+            gone_workspace.join(format!(".maka-guard-{gone_id}")),
+            gone_workspace.join("gone"),
+            false,
+            gone_target,
+        );
+        drop(gone_dir);
+
+        collect(&registry).unwrap();
+        assert!(!empty_file_src.exists());
+        assert!(!empty_dir_src.exists());
+        assert_eq!(fs::read_to_string(&dirty_file_src).unwrap(), "modified");
+        assert_eq!(
+            fs::read_to_string(dirty_dir_src.join("child.txt")).unwrap(),
+            "keep"
+        );
+        assert!(fs::read_dir(&registry).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("guard-")
+        }));
+    }
+
+    #[test]
+    fn offline_volume_records_are_retained_without_blocking_online_collection() {
+        let registry_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let registry_canonical = registry_dir.path().canonicalize().unwrap();
+        let workspace_canonical = workspace_dir.path().canonicalize().unwrap();
+        let registry =
+            Path::new(maka_fs_tools::workspace::project::host_path(&registry_canonical).unwrap())
+                .join("guards");
+        let workspace =
+            Path::new(maka_fs_tools::workspace::project::host_path(&workspace_canonical).unwrap());
+        maka_event_log::root::private_directory(&registry).unwrap();
+        let (workspace_target, workspace_handle) = Target::pin_read(workspace).unwrap();
+
+        let online_target = workspace.join("online-guard");
+        stage_and_publish(
+            &registry,
+            workspace,
+            &workspace_handle,
+            &workspace_target,
+            &workspace_handle,
+            &online_target,
+            false,
+        )
+        .unwrap();
+        assert!(online_target.is_file());
+
+        let file_id = [2u8; 16];
+        let offline_target: Target = serde_json::from_value(serde_json::json!({
+            "volume": Uuid::new_v4(),
+            "serial": 1,
+            "file": file_id,
+        }))
+        .unwrap();
+
+        let offline_post_id = Uuid::new_v4();
+        store::publish(
+            &registry,
+            &format!("guard-{offline_post_id}.pending.json"),
+            &Pending {
+                source: PathBuf::from(r"Z:\repo\.maka-guard-post"),
+                destination: PathBuf::from(r"Z:\repo\.maka"),
+                directory: true,
+                staging_parent: Some(offline_target.clone()),
+            },
+        )
+        .unwrap();
+        store::publish(
+            &registry,
+            &format!("guard-{offline_post_id}.json"),
+            &offline_target,
+        )
+        .unwrap();
+
+        let offline_pre_id = Uuid::new_v4();
+        store::publish(
+            &registry,
+            &format!("guard-{offline_pre_id}.pending.json"),
+            &Pending {
+                source: PathBuf::from(r"Z:\repo\.maka-guard-pre"),
+                destination: PathBuf::from(r"Z:\repo\sentinel.lock"),
+                directory: false,
+                staging_parent: Some(offline_target),
+            },
+        )
+        .unwrap();
+
+        collect(&registry).unwrap();
+        assert!(!online_target.exists());
+        assert!(
+            registry
+                .join(format!("guard-{offline_post_id}.pending.json"))
+                .is_file()
+        );
+        assert!(
+            registry
+                .join(format!("guard-{offline_post_id}.json"))
+                .is_file()
+        );
+        assert!(
+            registry
+                .join(format!("guard-{offline_pre_id}.pending.json"))
+                .is_file()
+        );
+        let remaining_guards: Vec<_> = fs::read_dir(&registry)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("guard-"))
+            .collect();
+        assert_eq!(remaining_guards.len(), 3);
+    }
+
+    #[test]
+    fn directory_is_empty_and_cleanup_refuse_populated_staging_directory() {
+        let registry_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let registry_canonical = registry_dir.path().canonicalize().unwrap();
+        let workspace_canonical = workspace_dir.path().canonicalize().unwrap();
+        let registry =
+            Path::new(maka_fs_tools::workspace::project::host_path(&registry_canonical).unwrap())
+                .join("guards");
+        let workspace =
+            Path::new(maka_fs_tools::workspace::project::host_path(&workspace_canonical).unwrap());
+        maka_event_log::root::private_directory(&registry).unwrap();
+        let (workspace_target, workspace_handle) = Target::pin_read(workspace).unwrap();
+
+        let id = Uuid::new_v4();
+        let name = format!("guard-{id}");
+        let staging_name = format!(".maka-guard-{id}");
+        let staging_path = workspace.join(&staging_name);
+        store::publish(
+            &registry,
+            &format!("{name}.pending.json"),
+            &Pending {
+                source: staging_path.clone(),
+                destination: workspace.join("target-dir"),
+                directory: true,
+                staging_parent: Some(workspace_target),
+            },
+        )
+        .unwrap();
+
+        let handle =
+            create_staging_entry(&workspace_handle, OsStr::new(&staging_name), true).unwrap();
+        let child = staging_path.join("populated.txt");
+        fs::write(&child, "peer-write").unwrap();
+
+        let verify_error = verify_unmodified_staging(&handle, true).unwrap_err();
+        assert_eq!(verify_error.kind(), io::ErrorKind::PermissionDenied);
+
+        let cleanup_error =
+            cleanup_unpublished_staging(&registry, &name, handle, true).unwrap_err();
+        assert_eq!(cleanup_error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&child).unwrap(), "peer-write");
+        assert!(registry.join(format!("{name}.pending.json")).is_file());
     }
 }

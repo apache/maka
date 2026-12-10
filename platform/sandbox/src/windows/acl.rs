@@ -23,7 +23,7 @@
 
 mod coordinator;
 mod target;
-pub use target::{Removal, Target};
+pub use target::{Removal, Reopen, Target};
 
 use super::{LocalMemory, checked};
 use crate::filesystem::Scope;
