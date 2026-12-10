@@ -663,3 +663,450 @@ test('coordinator testConnection supports both direct draft credentials and Vaul
     await coordinator.cleanup();
   }
 });
+
+function createFakeTimers(initialNow = 100_000) {
+  let now = initialNow;
+  let nextId = 1;
+  const scheduled = new Map();
+
+  const timers = {
+    now: () => now,
+    random: () => 0.5,
+    setTimeout(fn, ms) {
+      const id = nextId++;
+      scheduled.set(id, { at: now + Math.max(0, ms), fn });
+      return id;
+    },
+    clearTimeout(id) {
+      scheduled.delete(id);
+    },
+  };
+
+  async function flushMicrotasks() {
+    for (let i = 0; i < 40; i++) {
+      await Promise.resolve();
+    }
+  }
+
+  async function advance(ms) {
+    const target = now + ms;
+    while (true) {
+      let nextEntry = null;
+      for (const [id, item] of scheduled.entries()) {
+        if (item.at <= target && (!nextEntry || item.at < nextEntry.at)) {
+          nextEntry = { id, ...item };
+        }
+      }
+      if (!nextEntry) break;
+      scheduled.delete(nextEntry.id);
+      now = nextEntry.at;
+      nextEntry.fn();
+      await flushMicrotasks();
+    }
+    now = target;
+    await flushMicrotasks();
+  }
+
+  return { timers, advance, flushMicrotasks };
+}
+
+test('worker closes half-open WebSocket with pong_timeout and reconnects, and stays alive when pong arrives', async () => {
+  const wsHub = createMockWsHub();
+  const { timers, advance, flushMicrotasks } = createFakeTimers(100_000);
+  const statuses = [];
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount()];
+    },
+    async readCredential() {
+      return {
+        kind: 'found',
+        secret: protocol.serializeFeishuCredential('sec_pong_test'),
+        generation: 1,
+      };
+    },
+    async reportStatus(_id, _gen, status, detail) {
+      statuses.push({ status, detail: detail ?? null });
+      return { kind: 'applied' };
+    },
+    async submitInbound() {
+      return { outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox() {
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: 0, tenant_access_token: 't-pong', expire: 7200 }),
+        };
+      }
+      if (req.url.endsWith('/open-apis/bot/v3/info')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: 0, bot: { app_name: 'PongBot', open_id: 'ou_bot' } }),
+        };
+      }
+      if (req.url.endsWith('/callback/ws/endpoint')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            code: 0,
+            data: {
+              URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=42',
+              ClientConfig: { PingInterval: 10 },
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected ${req.url}`);
+    },
+  };
+
+  const coordinator = new workerMod.FeishuRuntimeCoordinator(
+    runtime,
+    http,
+    wsHub.client,
+    {
+      minPingIntervalMs: 5_000,
+      backoffBaseMs: 1_000,
+      backoffMaxMs: 2_000,
+      outboxIdlePollMs: 60_000,
+    },
+    timers,
+  );
+
+  try {
+    await coordinator.reconcileNow();
+    await flushMicrotasks();
+    assert.equal(wsHub.connects.length, 1);
+
+    // First ping sent at +10s
+    await advance(10_000);
+    const pingsOnSocket1 = wsHub.sentFrames.filter(
+      (f) =>
+        f.socketId === 1 &&
+        f.frame?.method === pbbp2.FRAME_METHOD_CONTROL &&
+        pbbp2.getHeaderValue(f.frame.headers, 'type') === 'ping',
+    );
+    assert.equal(pingsOnSocket1.length, 1);
+
+    // No pong arrives before next ping interval (+10s) -> closes socket 1 with 1011 pong_timeout
+    await advance(10_000);
+    assert.ok(
+      wsHub.closes.some((c) => c.socketId === 1 && c.code === 1011 && c.reason === 'pong_timeout'),
+    );
+    assert.ok(statuses.some((s) => s.status === 'reconnecting' && s.detail === 'pong_timeout'));
+
+    // Backoff elapses -> reconnects on socket 2
+    await advance(2_000);
+    assert.equal(wsHub.connects.length, 2);
+
+    // On socket 2, ping #1 arrives at +10s and server answers with empty-payload pong
+    await advance(10_000);
+    wsHub.pushFrame(2, {
+      seqId: 1n,
+      logId: 0n,
+      service: 42,
+      method: pbbp2.FRAME_METHOD_CONTROL,
+      headers: [{ key: 'type', value: 'pong' }],
+    });
+    await flushMicrotasks();
+
+    // Advancing another 10s sends ping #2 instead of timing out socket 2
+    await advance(10_000);
+    const pingsOnSocket2 = wsHub.sentFrames.filter(
+      (f) =>
+        f.socketId === 2 &&
+        f.frame?.method === pbbp2.FRAME_METHOD_CONTROL &&
+        pbbp2.getHeaderValue(f.frame.headers, 'type') === 'ping',
+    );
+    assert.equal(pingsOnSocket2.length, 2);
+    assert.equal(
+      wsHub.closes.some((c) => c.socketId === 2),
+      false,
+    );
+  } finally {
+    await coordinator.cleanup();
+  }
+});
+
+test('worker preserves logIdNew in 200 ACK and does not head-of-line block paired messages on slow pairing reply', async () => {
+  const wsHub = createMockWsHub();
+  const submitted = [];
+  let releasePairingReply = null;
+  let pairingReplyStarted = false;
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount()];
+    },
+    async readCredential() {
+      return {
+        kind: 'found',
+        secret: protocol.serializeFeishuCredential('sec_ack_pair'),
+        generation: 1,
+      };
+    },
+    async reportStatus() {
+      return { kind: 'applied' };
+    },
+    async submitInbound(input) {
+      submitted.push(input);
+      if (input.senderId === 'ou_stranger') {
+        return { outcome: 'pairing_required' };
+      }
+      return { outcome: 'accepted', sequence: submitted.length, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox() {
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: 0, tenant_access_token: 't-pair', expire: 7200 }),
+        };
+      }
+      if (req.url.endsWith('/open-apis/bot/v3/info')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: 0, bot: { app_name: 'AckBot', open_id: 'ou_bot' } }),
+        };
+      }
+      if (req.url.endsWith('/callback/ws/endpoint')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            code: 0,
+            data: {
+              URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=7',
+              ClientConfig: { PingInterval: 120 },
+            },
+          }),
+        };
+      }
+      if (req.url.includes('/open-apis/im/v1/messages/om_stranger/reply')) {
+        pairingReplyStarted = true;
+        await new Promise((resolve) => {
+          releasePairingReply = resolve;
+        });
+        return { status: 500, ok: false, headers: {}, body: 'transient failure' };
+      }
+      throw new Error(`unexpected ${req.url}`);
+    },
+  };
+
+  const coordinator = new workerMod.FeishuRuntimeCoordinator(runtime, http, wsHub.client, {
+    outboxIdlePollMs: 500,
+  });
+
+  try {
+    await coordinator.reconcileNow();
+    await waitFor(() => wsHub.connects.length === 1);
+
+    // Push unpaired event carrying logIdNew and payloadEncoding, followed by a paired event
+    const strangerFrame = {
+      ...makeInboundEventFrame(201n, 'om_stranger', 'evt_stranger', 'hello', {
+        senderId: 'ou_stranger',
+      }),
+      logIdNew: 'log-trace-201',
+      payloadEncoding: 'gzip',
+    };
+    wsHub.pushFrame(1, strangerFrame);
+    wsHub.pushFrame(
+      1,
+      makeInboundEventFrame(202n, 'om_alice', 'evt_alice', 'urgent question', {
+        senderId: 'ou_alice',
+      }),
+    );
+
+    // Verify 200 ACK preserves logIdNew and omits payloadEncoding
+    await waitFor(() =>
+      wsHub.sentFrames.some(
+        (f) => f.binary && f.frame?.method === pbbp2.FRAME_METHOD_DATA && f.frame.seqId === 201n,
+      ),
+    );
+    const ack201 = wsHub.sentFrames.find(
+      (f) => f.binary && f.frame?.method === pbbp2.FRAME_METHOD_DATA && f.frame.seqId === 201n,
+    );
+    assert.equal(ack201.frame.logIdNew, 'log-trace-201');
+    assert.equal(ack201.frame.payloadEncoding, undefined);
+
+    // Paired message from ou_alice MUST be submitted while ou_stranger's pairing reply is still hung!
+    await waitFor(() => submitted.some((s) => s.senderId === 'ou_alice'));
+    assert.equal(pairingReplyStarted, true);
+    assert.deepEqual(
+      submitted.map((s) => s.senderId),
+      ['ou_stranger', 'ou_alice'],
+    );
+
+    // Releasing the failing pairing reply causes no crash
+    releasePairingReply?.();
+    await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    releasePairingReply?.();
+    await coordinator.cleanup();
+  }
+});
+
+test('cold-start botInfo failure recovers on first group @Bot message without delaying p2p', async () => {
+  const wsHub = createMockWsHub();
+  const { timers, advance, flushMicrotasks } = createFakeTimers(200_000);
+  const submitted = [];
+  let botInfoCalls = 0;
+
+  const account = makeAccount({
+    config: {
+      label: 'Group Bot',
+      appId: 'cli_test_app',
+      domain: 'feishu',
+      chatScope: 'p2p_and_group_mentions',
+    },
+  });
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [account];
+    },
+    async readCredential() {
+      return {
+        kind: 'found',
+        secret: protocol.serializeFeishuCredential('sec_group_recover'),
+        generation: 1,
+      };
+    },
+    async reportStatus() {
+      return { kind: 'applied' };
+    },
+    async submitInbound(input) {
+      submitted.push(input);
+      return { outcome: 'accepted', sequence: submitted.length, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox() {
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: 0, tenant_access_token: 't-grp', expire: 7200 }),
+        };
+      }
+      if (req.url.endsWith('/open-apis/bot/v3/info')) {
+        botInfoCalls += 1;
+        if (botInfoCalls === 1) {
+          return { status: 503, ok: false, headers: {}, body: 'temporary outage' };
+        }
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: 0, bot: { app_name: 'GroupBot', open_id: 'ou_bot' } }),
+        };
+      }
+      if (req.url.endsWith('/callback/ws/endpoint')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            code: 0,
+            data: {
+              URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=9',
+              ClientConfig: { PingInterval: 120 },
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected ${req.url}`);
+    },
+  };
+
+  const coordinator = new workerMod.FeishuRuntimeCoordinator(
+    runtime,
+    http,
+    wsHub.client,
+    {
+      botInfoRetryCooldownMs: 30_000,
+      outboxIdlePollMs: 60_000,
+    },
+    timers,
+  );
+
+  try {
+    await coordinator.reconcileNow();
+    await flushMicrotasks();
+    assert.equal(wsHub.connects.length, 1);
+    assert.equal(botInfoCalls, 1);
+
+    // Advance past 30s cooldown so botInfo retry is eligible
+    await advance(31_000);
+
+    // P2P message arrives first: accepted immediately WITHOUT calling bot/v3/info
+    wsHub.pushFrame(1, makeInboundEventFrame(301n, 'om_p2p', 'evt_p2p', 'dm hi'));
+    await flushMicrotasks();
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].text, 'dm hi');
+    assert.equal(botInfoCalls, 1);
+
+    // First group @Bot message arrives: awaits bot/v3/info recovery and is NOT dropped
+    wsHub.pushFrame(
+      1,
+      makeInboundEventFrame(302n, 'om_grp', 'evt_grp', '@_user_1 summarize sprint', {
+        chatId: 'oc_group_1',
+        chatType: 'group',
+        mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'GroupBot' }],
+      }),
+    );
+    await flushMicrotasks();
+    assert.equal(botInfoCalls, 2);
+    assert.equal(submitted.length, 2);
+    assert.equal(submitted[1].text, 'summarize sprint');
+  } finally {
+    await coordinator.cleanup();
+  }
+});

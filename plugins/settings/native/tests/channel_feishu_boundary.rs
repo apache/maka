@@ -1264,7 +1264,11 @@ async fn feishu_host_js_boundary_atomic_secret_ws_ack_pairing_and_outbox() {
         drop(client);
         stub_stop.cancel();
         host_stop.cancel();
-        let _ = server.await;
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("host shutdown timed out")
+            .expect("host serve task panicked")
+            .expect("host serve returned error");
     })
     .await
     .expect("feishu boundary test timed out");

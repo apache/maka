@@ -274,7 +274,7 @@ export function FeishuSettings(props: {
                         ? t('account.testingButton')
                         : t('account.testButton')
                     }
-                    disabled={store.busy()}
+                    disabled={!store.canTestForm()}
                     onPress={() => void store.testFormConnection()}
                   />
                   <SettingsButton

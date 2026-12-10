@@ -206,10 +206,14 @@ test('saveForm uses atomic host.settingsMutation channelSave with secret attachm
     );
     assert.equal(store.isDirty(), false);
 
-    // Edit account and change domain -> testFormConnection without re-entering secret is blocked!
+    // Edit enabled+configured account with blank secret -> canTestForm() is true
     store.startEdit(accounts[0]);
+    assert.equal(store.canTestForm(), true);
+
+    // Edit account and change domain -> canTestForm() becomes false and testFormConnection is blocked!
     store.domainDraft.set('custom');
     store.baseUrlDraft.set('https://custom.example.com');
+    assert.equal(store.canTestForm(), false);
     await store.testFormConnection();
     assert.equal(store.errorKey(), 'error.appSecretRequired');
     assert.equal(feishuQueries.filter((q) => q.method === 'testConnection').length, 0);
@@ -238,8 +242,33 @@ test('saveForm uses atomic host.settingsMutation channelSave with secret attachm
       Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
     }
 
-    // Disabled account ignores row-level testAccountConnection
+    // Disabled or credential-less account with blank secret disables form Test connection
     accounts[0] = { ...accounts[0], enabled: false };
+    await store.load(true);
+    store.startEdit(accounts[0]);
+    assert.equal(
+      store.canTestForm(),
+      false,
+      'disabled account with blank secret must disable form test',
+    );
+    store.appSecretDraft.set('explicit_override_secret');
+    assert.equal(
+      store.canTestForm(),
+      true,
+      'disabled account becomes testable once secret is typed',
+    );
+
+    accounts[0] = { ...accounts[0], enabled: true, credentialConfigured: false };
+    await store.load(true);
+    store.startEdit(accounts[0]);
+    assert.equal(
+      store.canTestForm(),
+      false,
+      'unconfigured account with blank secret must disable form test',
+    );
+
+    // Disabled account ignores row-level testAccountConnection
+    accounts[0] = { ...accounts[0], enabled: false, credentialConfigured: true };
     await store.testAccountConnection(accounts[0]);
     assert.equal(feishuQueries.filter((q) => q.method === 'testConnection').length, 1);
   } finally {

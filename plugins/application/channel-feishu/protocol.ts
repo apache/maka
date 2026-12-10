@@ -34,8 +34,8 @@ export const PAIRING_GUIDANCE_TEXT =
   'Your account is not paired with Maka yet. Please approve this sender in Maka Settings → Channels → Feishu / Lark, then send your message again.';
 
 const TOKEN_INVALID_CODES = new Set([99991661, 99991663, 99991664, 99991668, 99991671]);
-const RETRYABLE_API_CODES = new Set([1, 99991400, 99991403, 1000040350]);
-const AUTH_API_CODES = new Set([10003, 10014, 20004, 1000040343, 1000040345, 1000040346]);
+const RETRYABLE_API_CODES = new Set([1, 99991400, 99991403, 1000040343]);
+const AUTH_API_CODES = new Set([10003, 10014, 20004, 1000040345, 1000040346]);
 const FALLBACK_REPLY_CODES = new Set([230001, 230002, 230011]);
 
 const textEncoder = new TextEncoder();
@@ -444,10 +444,17 @@ async function feishuJsonRequest(
         },
       );
     }
+    if (RETRYABLE_API_CODES.has(code)) {
+      throw new FeishuProtocolError(
+        'api_error',
+        redactDiagnostic(`${opts.context}: code=${code}${msg ? ` (${msg})` : ''}`),
+        { code, retryable: true },
+      );
+    }
     throw new FeishuProtocolError(
       isAuth || AUTH_API_CODES.has(code) ? 'auth_error' : 'api_error',
       redactDiagnostic(`${opts.context}: code=${code}${msg ? ` (${msg})` : ''}`),
-      { code, retryable: RETRYABLE_API_CODES.has(code) },
+      { code, retryable: false },
     );
   }
   return parsed;
@@ -728,7 +735,17 @@ function stripBotMentions(
   return res.replace(/[ \t]{2,}/g, ' ').trim();
 }
 
-function extractPostBlock(block: Record<string, unknown>, botOpenId?: string | null): string {
+function extractPostBlock(
+  block: Record<string, unknown>,
+  mentions?: readonly FeishuMention[],
+  botOpenId?: string | null,
+): string {
+  const botMentionKeys = new Set<string>();
+  if (botOpenId && mentions?.length) {
+    for (const m of mentions) {
+      if (m.key && m.id?.open_id === botOpenId) botMentionKeys.add(m.key);
+    }
+  }
   const lines: string[] = [];
   if (typeof block.title === 'string' && block.title.trim()) lines.push(block.title.trim());
   for (const para of Array.isArray(block.content) ? block.content : []) {
@@ -751,8 +768,17 @@ function extractPostBlock(block: Record<string, unknown>, botOpenId?: string | n
         if (s) parts.push(s);
       } else if (n.tag === 'at') {
         const uid = typeof n.user_id === 'string' ? n.user_id : '';
-        if (botOpenId && uid === botOpenId) continue;
-        const uname = typeof n.user_name === 'string' ? n.user_name : uid;
+        const oid = typeof n.open_id === 'string' ? n.open_id : '';
+        if (
+          botOpenId &&
+          (uid === botOpenId ||
+            oid === botOpenId ||
+            botMentionKeys.has(uid) ||
+            botMentionKeys.has(oid))
+        ) {
+          continue;
+        }
+        const uname = typeof n.user_name === 'string' ? n.user_name : uid || oid;
         if (uname) parts.push(`@${uname}`);
       }
     }
@@ -788,7 +814,7 @@ export function extractMessageText(
         ? [parsed]
         : Object.values(parsed).filter((v): v is Record<string, unknown> => isRecord(v));
     for (const block of blocks) {
-      const text = extractPostBlock(block, botOpenId);
+      const text = extractPostBlock(block, mentions, botOpenId);
       if (text) return stripBotMentions(text, mentions, botOpenId);
     }
   }

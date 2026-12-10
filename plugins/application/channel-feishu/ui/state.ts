@@ -397,6 +397,29 @@ export function createFeishuSettingsStore(
     return applied;
   };
 
+  const canTestForm = (): boolean => {
+    if (busy() || !appIdDraft().trim()) return false;
+    const domain = domainDraft();
+    let normalizedBaseUrl: string | undefined;
+    if (domain === 'custom') {
+      if (!baseUrlDraft().trim()) return false;
+      try {
+        normalizedBaseUrl = normalizeCustomBaseUrl(baseUrlDraft());
+      } catch {
+        return false;
+      }
+    }
+    if (appSecretDraft().trim()) return true;
+    const existing = currentEditing();
+    if (!existing || !existing.enabled || !existing.credentialConfigured) return false;
+    const saved = readAccountConfig(existing);
+    return (
+      appIdDraft().trim() === saved.appId &&
+      domain === saved.domain &&
+      (domain !== 'custom' || (normalizedBaseUrl ?? '') === saved.baseUrl)
+    );
+  };
+
   const testFormConnection = async (): Promise<void> => {
     if (busy() || disposed) return;
     if (!feishu) {
@@ -567,6 +590,7 @@ export function createFeishuSettingsStore(
     resetForm,
     startEdit,
     load,
+    canTestForm,
     saveForm,
     testFormConnection,
     testAccountConnection,

@@ -269,6 +269,110 @@ test('FrameReassembler enforces maxMessageBytes and maxTotalBytes with exact buf
   assert.equal(r.totalBufferedBytes(), 0);
 });
 
+test('group post rich-text strips @bot placeholder keys and open_id while preserving other mentions', () => {
+  const mentions = [
+    { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Maka' },
+    { key: '@_user_2', id: { open_id: 'ou_bob' }, name: 'Bob' },
+  ];
+  const encodePostEvent = (content) =>
+    new TextEncoder().encode(
+      JSON.stringify({
+        schema: '2.0',
+        header: { event_id: 'evt_post_1', event_type: 'im.message.receive_v1' },
+        event: {
+          sender: { sender_id: { open_id: 'ou_alice' }, sender_type: 'user' },
+          message: {
+            message_id: 'om_post_1',
+            chat_id: 'oc_group_1',
+            chat_type: 'group',
+            message_type: 'post',
+            content: JSON.stringify(content),
+            mentions,
+          },
+        },
+      }),
+    );
+
+  // Placeholder key @_user_1 in user_id and direct open_id match are stripped; Bob stays
+  const withPlaceholderAndOpenId = protocol.parseFeishuInboundEvent(
+    encodePostEvent({
+      zh_cn: {
+        content: [
+          [
+            { tag: 'at', user_id: '@_user_1', user_name: 'Maka' },
+            { tag: 'text', text: ' ' },
+            { tag: 'at', open_id: 'ou_bot', user_name: 'Maka' },
+            { tag: 'text', text: ' ' },
+            { tag: 'at', user_id: '@_user_2', user_name: 'Bob' },
+            { tag: 'text', text: ' please review' },
+          ],
+        ],
+      },
+    }),
+    'p2p_and_group_mentions',
+    'ou_bot',
+  );
+  assert.ok(withPlaceholderAndOpenId);
+  assert.equal(withPlaceholderAndOpenId.text, '@Bob please review');
+
+  // Mention-only post rich text (only @Bot + whitespace) is filtered out as empty
+  const botOnlyPost = protocol.parseFeishuInboundEvent(
+    encodePostEvent({
+      content: [
+        [
+          { tag: 'at', user_id: '@_user_1', user_name: 'Maka' },
+          { tag: 'text', text: '   ' },
+        ],
+      ],
+    }),
+    'p2p_and_group_mentions',
+    'ou_bot',
+  );
+  assert.equal(botOnlyPost, null);
+});
+
+test('fetchWsEndpoint classifies Feishu WS protocol codes per official SDK semantics', async () => {
+  const cases = [
+    { status: 200, body: { code: 1, msg: 'SystemBusy' }, kind: 'api_error', retryable: true },
+    {
+      status: 200,
+      body: { code: 1000040343, msg: 'InternalError' },
+      kind: 'api_error',
+      retryable: true,
+    },
+    {
+      status: 200,
+      body: { code: 1000040350, msg: 'ExceedConnLimit' },
+      kind: 'auth_error',
+      retryable: false,
+    },
+    { status: 200, body: { code: 403, msg: 'Forbidden' }, kind: 'auth_error', retryable: false },
+    { status: 200, body: { code: 514, msg: 'AuthFailed' }, kind: 'auth_error', retryable: false },
+    { status: 403, body: { code: 403, msg: 'Forbidden' }, kind: 'auth_error', retryable: false },
+  ];
+
+  for (const c of cases) {
+    const http = {
+      async fetch() {
+        return {
+          status: c.status,
+          ok: c.status >= 200 && c.status < 300,
+          headers: {},
+          body: JSON.stringify(c.body),
+        };
+      },
+    };
+    await assert.rejects(
+      () => protocol.fetchWsEndpoint(http, 'https://open.feishu.cn', 'cli_a', 'sec_a'),
+      (err) =>
+        err instanceof protocol.FeishuProtocolError &&
+        err.kind === c.kind &&
+        err.retryable === c.retryable,
+      `expected code=${c.body.code} status=${c.status} to be ${c.kind} retryable=${c.retryable}`,
+    );
+  }
+});
+
 test('redactDiagnostic strips control characters, scrubs secrets/tokens, and caps UTF-8 bytes', () => {
   const msg = protocol.redactDiagnostic(
     'err\r\n\t\u0000\u001b\u007f Bearer demo-tok-123 t-sample-token-placeholder myDemoKey',

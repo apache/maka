@@ -224,6 +224,20 @@ const MAX_TRACKED_ENTRIES = 512;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
 
+function isGroupMessageEvent(payload: Uint8Array): boolean {
+  try {
+    const raw: unknown = JSON.parse(textDecoder.decode(payload));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    const obj = raw as Record<string, unknown>;
+    const header = obj.header as Record<string, unknown> | undefined;
+    const event = obj.event as Record<string, unknown> | undefined;
+    const message = event?.message as Record<string, unknown> | undefined;
+    return header?.event_type === 'im.message.receive_v1' && message?.chat_type === 'group';
+  } catch {
+    return false;
+  }
+}
+
 export function computeBackoffMs(
   attempt: number,
   rng: () => number = Math.random,
@@ -496,6 +510,8 @@ export class FeishuAccountWorker {
       let connectionActive = true;
       const connPingSleeps = new SleepRegistry(this.timers);
       let pingPromise: Promise<void> | null = null;
+      let closePromise: Promise<void> | null = null;
+      let disconnectDetail: string | null = null;
 
       try {
         const endpoint = await fetchWsEndpoint(
@@ -530,6 +546,7 @@ export class FeishuAccountWorker {
         const currentSocketId = socketId;
         const serviceId = endpoint.serviceId;
         let lastPingAt = this.timers.now();
+        let awaitingPong = false;
 
         pingPromise = (async () => {
           while (!this.stopped && connectionActive) {
@@ -544,6 +561,14 @@ export class FeishuAccountWorker {
               if (this.stopped || !connectionActive) return;
               if (this.timers.now() - lastPingAt < intervalMs()) continue;
             }
+            if (awaitingPong) {
+              if (!this.stopped && connectionActive) {
+                connectionActive = false;
+                disconnectDetail = 'pong_timeout';
+                closePromise = this.ws.close(currentSocketId, 1011, 'pong_timeout').catch(() => {});
+              }
+              return;
+            }
             const pingFrame: Pbbp2Frame = {
               seqId: ++this.seqCounter,
               logId: 0n,
@@ -552,12 +577,14 @@ export class FeishuAccountWorker {
               headers: [{ key: 'type', value: 'ping' }],
             };
             try {
+              awaitingPong = true;
               await this.ws.send(currentSocketId, bytesToBase64(encodeFrame(pingFrame)), true);
               lastPingAt = this.timers.now();
             } catch {
               if (!this.stopped && connectionActive) {
                 connectionActive = false;
-                void this.ws.close(currentSocketId, 1011, 'ping_failed').catch(() => {});
+                disconnectDetail = 'ping_failed';
+                closePromise = this.ws.close(currentSocketId, 1011, 'ping_failed').catch(() => {});
               }
               return;
             }
@@ -577,19 +604,18 @@ export class FeishuAccountWorker {
           }
 
           if (frame.method === FRAME_METHOD_CONTROL) {
-            if (
-              getHeaderValue(frame.headers, 'type') === 'pong' &&
-              frame.payload &&
-              frame.payload.byteLength > 0
-            ) {
-              try {
-                clientConfig = parseClientConfig(
-                  JSON.parse(textDecoder.decode(frame.payload)),
-                  clientConfig,
-                );
-                connPingSleeps.wakeAll();
-              } catch {
-                // Ignore malformed pong payload.
+            if (getHeaderValue(frame.headers, 'type') === 'pong') {
+              awaitingPong = false;
+              if (frame.payload && frame.payload.byteLength > 0) {
+                try {
+                  clientConfig = parseClientConfig(
+                    JSON.parse(textDecoder.decode(frame.payload)),
+                    clientConfig,
+                  );
+                  connPingSleeps.wakeAll();
+                } catch {
+                  // Ignore malformed pong payload.
+                }
               }
             }
             continue;
@@ -611,7 +637,11 @@ export class FeishuAccountWorker {
         connPingSleeps.close();
         if (socketId !== null) {
           if (this.activeSocketId === socketId) this.activeSocketId = null;
-          await this.ws.close(socketId, 1000, 'reconnecting').catch(() => {});
+          if (closePromise) {
+            await closePromise;
+          } else {
+            await this.ws.close(socketId, 1000, 'reconnecting').catch(() => {});
+          }
         }
         if (pingPromise) await pingPromise.catch(() => {});
         this.reassembler.clear();
@@ -620,7 +650,7 @@ export class FeishuAccountWorker {
       if (this.stopped) return;
       if (consecutiveFailures === 0) {
         consecutiveFailures = 1;
-        if (!(await this.safeReportStatus('reconnecting', null))) return;
+        if (!(await this.safeReportStatus('reconnecting', disconnectDetail))) return;
       }
       await this.inboundSleeps.sleep(
         computeBackoffMs(consecutiveFailures - 1, this.timers.random, {
@@ -656,6 +686,7 @@ export class FeishuAccountWorker {
         String(Math.max(0, this.timers.now() - receivedAt)),
       ),
       payload: textEncoder.encode(JSON.stringify({ code: 200 })),
+      ...(frame.logIdNew ? { logIdNew: frame.logIdNew } : {}),
     };
     await this.ws.send(socketId, bytesToBase64(encodeFrame(ackFrame)), true);
 
@@ -691,8 +722,13 @@ export class FeishuAccountWorker {
 
   private async processInboundPayload(payload: Uint8Array): Promise<void> {
     if (this.stopped || !this.config) return;
-    if (!this.botOpenId && this.config.chatScope === 'p2p_and_group_mentions') {
-      void this.refreshBotInfoBestEffort(false);
+    if (
+      !this.botOpenId &&
+      this.config.chatScope === 'p2p_and_group_mentions' &&
+      isGroupMessageEvent(payload)
+    ) {
+      await this.refreshBotInfoBestEffort(false);
+      if (this.stopped || !this.config) return;
     }
 
     const inbound = parseFeishuInboundEvent(payload, this.config.chatScope, this.botOpenId);
@@ -727,18 +763,27 @@ export class FeishuAccountWorker {
       const last = this.pairingNoticeAt.get(noticeKey);
       if (last !== undefined && now - last < this.options.pairingNoticeCooldownMs) return;
       setBounded(this.pairingNoticeAt, noticeKey, now);
-      await sendFeishuTextMessage(
-        this.http,
-        this.config.baseUrl,
-        this.tokenManager,
-        inbound.replyTarget,
-        PAIRING_GUIDANCE_TEXT,
-        {
-          replyToMessageId: inbound.messageId,
-          uuid: `pair-${inbound.messageId.slice(0, 40)}`,
-          timeoutMs: this.options.httpTimeoutMs,
-        },
-      );
+      const baseUrl = this.config.baseUrl;
+      const tokenManager = this.tokenManager;
+      void (async () => {
+        if (this.stopped) return;
+        try {
+          await sendFeishuTextMessage(
+            this.http,
+            baseUrl,
+            tokenManager,
+            inbound.replyTarget,
+            PAIRING_GUIDANCE_TEXT,
+            {
+              replyToMessageId: inbound.messageId,
+              uuid: `pair-${inbound.messageId.slice(0, 40)}`,
+              timeoutMs: this.options.httpTimeoutMs,
+            },
+          );
+        } catch {
+          // Best-effort pairing notice; never block or fail inbound drain.
+        }
+      })();
     }
   }
 
