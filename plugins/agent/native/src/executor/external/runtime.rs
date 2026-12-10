@@ -437,7 +437,7 @@ async fn foreground_codex(
     reason = "one invocation owns the protocol, durable identity and Host bridge"
 )]
 pub(super) async fn execute(
-    runtime: NativeRuntime,
+    runtime: ExternalRuntime,
     external: &External,
     cwd: &str,
     request: Value,
@@ -476,7 +476,7 @@ pub(super) async fn execute(
     reason = "one private native execution retains its invocation capabilities"
 )]
 async fn execute_observed(
-    runtime: NativeRuntime,
+    runtime: ExternalRuntime,
     external: &External,
     cwd: &str,
     request: Value,
@@ -495,7 +495,23 @@ async fn execute_observed(
     let retained = bridge.clone();
     let running = &mut *journal;
     let result = match runtime {
-        NativeRuntime::Claude => {
+        ExternalRuntime::Acp(ref id) => {
+            custom_acp::execute(
+                id,
+                external,
+                config,
+                cwd,
+                &request,
+                running,
+                output,
+                bridge,
+                cancellation.clone(),
+                steering,
+                owner,
+            )
+            .await
+        }
+        ExternalRuntime::Native(NativeRuntime::Claude) => {
             claude::execute(
                 config,
                 cwd,
@@ -509,7 +525,7 @@ async fn execute_observed(
             )
             .await
         }
-        NativeRuntime::Antigravity => {
+        ExternalRuntime::Native(NativeRuntime::Antigravity) => {
             agy_acp::execute(
                 config,
                 cwd,
@@ -522,7 +538,7 @@ async fn execute_observed(
             )
             .await
         }
-        NativeRuntime::Codex => match foreground_codex(config, cwd).await {
+        ExternalRuntime::Native(NativeRuntime::Codex) => match foreground_codex(config, cwd).await {
             Err(error) => {
                 let error = if cancellation.is_cancelled() {
                     Error::Cancelled

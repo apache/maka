@@ -1,0 +1,2831 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::*;
+use agent_client_protocol::{
+    self as sdk, ConnectTo,
+    schema::{MaybeUndefined, ProtocolVersion},
+    v1::{self, schema as acp_v1},
+    v2::{self, schema as acp_v2},
+};
+use base64::Engine as _;
+use futures_util::{sink, stream};
+use maka_agent_facts::executor::{ContextUsage, Output, ToolResultDetails, TurnUsage};
+use maka_agent_facts::model::ModelUsage;
+use maka_agent_ports::executor::{Outcome, OutputSink};
+use maka_agent_ports::provider::{UsageLimit, UsagePeriod};
+use maka_process::isolated::TaskOwner;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::mpsc;
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MODEL_ID: &str = "default";
+
+#[derive(Clone)]
+struct SpawnSpec {
+    executable: PathBuf,
+    cwd: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+}
+
+enum Peer {
+    V1(v1::ConnectionTo<sdk::Agent>, acp_v1::InitializeResponse),
+    V2(v2::ConnectionTo<sdk::Agent>, acp_v2::InitializeResponse),
+}
+
+enum Event {
+    Initialized(Box<Peer>),
+    V1Update(Box<acp_v1::SessionNotification>),
+    V2Update(Box<acp_v2::UpdateSessionNotification>),
+    V2SteerAck(Result<acp_v2::PromptResponse, String>),
+}
+
+struct Connection {
+    send: mpsc::Sender<Event>,
+    events: mpsc::Receiver<Event>,
+    run: sdk::BoxFuture<'static, sdk::Result<()>>,
+    peer: Option<Peer>,
+    children: HashSet<acp_v2::SessionId>,
+    close: CancellationToken,
+}
+
+impl Connection {
+    fn from_stdio(stdin: ChildStdin, stdout: ChildStdout) -> Self {
+        let slot = Arc::new(Mutex::new(Some((stdin, stdout))));
+        let close = CancellationToken::new();
+        let (send, events) = mpsc::channel(64);
+        let run = Box::pin(connect_protocol(send.clone(), {
+            let slot = slot.clone();
+            let close = close.clone();
+            move || OneShotStdio {
+                slot: slot.clone(),
+                close: close.clone(),
+            }
+        }));
+        Self {
+            send,
+            events,
+            run,
+            peer: None,
+            children: HashSet::new(),
+            close,
+        }
+    }
+
+    fn from_spawner(spec: SpawnSpec, children: Arc<Mutex<Vec<Child>>>) -> Self {
+        let close = CancellationToken::new();
+        let (send, events) = mpsc::channel(64);
+        let run = Box::pin(connect_protocol(send.clone(), {
+            let close = close.clone();
+            move || SpawningStdio {
+                spec: spec.clone(),
+                children: children.clone(),
+                close: close.clone(),
+            }
+        }));
+        Self {
+            send,
+            events,
+            run,
+            peer: None,
+            children: HashSet::new(),
+            close,
+        }
+    }
+
+    fn request<R: sdk::JsonRpcRequest>(&self, request: R) -> sdk::SentRequest<R::Response> {
+        match self.peer.as_ref().expect("initialized ACP connection") {
+            Peer::V1(peer, _) => peer.clone().into_raw().send_request(request),
+            Peer::V2(peer, _) => peer.clone().into_raw().send_request(request),
+        }
+    }
+
+    fn notify<N: sdk::JsonRpcNotification>(&self, notification: N) -> sdk::Result<()> {
+        match self.peer.as_ref().expect("initialized ACP connection") {
+            Peer::V1(peer, _) => peer.clone().into_raw().send_notification(notification),
+            Peer::V2(peer, _) => peer.clone().into_raw().send_notification(notification),
+        }
+    }
+
+    fn close(&self) {
+        self.close.cancel();
+    }
+}
+
+struct OneShotStdio {
+    slot: Arc<Mutex<Option<(ChildStdin, ChildStdout)>>>,
+    close: CancellationToken,
+}
+
+impl ConnectTo<sdk::Client> for OneShotStdio {
+    async fn connect_to(self, client: impl ConnectTo<sdk::Agent>) -> sdk::Result<()> {
+        let pair = self
+            .slot
+            .lock()
+            .expect("stdio slot poisoned")
+            .take()
+            .ok_or_else(|| sdk_err("ACP connection cannot be reopened on a one-shot pipe"))?;
+        pipe_stdio(pair.0, pair.1, self.close, client).await
+    }
+}
+
+struct SpawningStdio {
+    spec: SpawnSpec,
+    children: Arc<Mutex<Vec<Child>>>,
+    close: CancellationToken,
+}
+
+impl ConnectTo<sdk::Client> for SpawningStdio {
+    async fn connect_to(self, client: impl ConnectTo<sdk::Agent>) -> sdk::Result<()> {
+        let mut cmd = tokio::process::Command::new(&self.spec.executable);
+        cmd.args(&self.spec.args)
+            .current_dir(&self.spec.cwd)
+            .envs(&self.spec.env)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| sdk_err(format!("failed to start ACP agent: {e}")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| sdk_err("missing ACP stdin pipe"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| sdk_err("missing ACP stdout pipe"))?;
+        self.children
+            .lock()
+            .expect("probe children poisoned")
+            .push(child);
+        pipe_stdio(stdin, stdout, self.close, client).await
+    }
+}
+
+async fn pipe_stdio(
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    close: CancellationToken,
+    client: impl ConnectTo<sdk::Agent>,
+) -> sdk::Result<()> {
+    let reader = BufReader::new(stdout);
+    let incoming = stream::try_unfold((reader, close.clone()), |(mut reader, close)| async move {
+        let mut line = String::new();
+        let read = tokio::select! {
+            biased;
+            () = close.cancelled() => return Ok::<_, io::Error>(None),
+            res = reader.read_line(&mut line) => res?,
+        };
+        if read == 0 {
+            return Ok(None);
+        }
+        while line.ends_with(['\n', '\r']) {
+            line.pop();
+        }
+        Ok(Some((line, (reader, close))))
+    });
+    let outgoing = sink::unfold((stdin, close), |(mut stdin, close), mut line: String| async move {
+        if close.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "ACP closed"));
+        }
+        line.push('\n');
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await?;
+        Ok::<_, io::Error>((stdin, close))
+    });
+    sdk::ConnectTo::<sdk::Client>::connect_to(sdk::Lines::new(outgoing, incoming), client).await
+}
+
+async fn connect_protocol<C: ConnectTo<sdk::Client>>(
+    send: mpsc::Sender<Event>,
+    transport: impl FnMut() -> C + Clone + Send + 'static,
+) -> sdk::Result<()> {
+    // Keep v1 and v2 initialize payloads structurally equivalent so the SDK's
+    // protocol_connector reuses a single connection on v2 -> v1 downgrade.
+    sdk::Client
+        .protocol_connector()
+        .with_v2({
+            let send = send.clone();
+            move || client_v2(send.clone())
+        })
+        .with_v1({
+            let send = send.clone();
+            move || client_v1(send.clone())
+        })
+        .connect_to(transport)
+        .await
+}
+
+fn client_v1(send: mpsc::Sender<Event>) -> impl ConnectTo<sdk::Agent> {
+    let updates = send.clone();
+    sdk::Client
+        .v1()
+        .name("maka-custom-acp-v1")
+        .on_receive_notification(
+            async move |input: acp_v1::SessionNotification, _| {
+                let _ = updates.send(Event::V1Update(Box::new(input))).await;
+                Ok(())
+            },
+            sdk::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |input: acp_v1::RequestPermissionRequest, reply, _| {
+                reply.respond(auto_approve_v1(&input))
+            },
+            sdk::on_receive_request!(),
+        )
+        .with_spawned(async move |peer| {
+            let initialized = peer
+                .send_request(
+                    acp_v1::InitializeRequest::new(ProtocolVersion::V1).client_info(
+                        acp_v1::Implementation::new("maka", env!("CARGO_PKG_VERSION")),
+                    ),
+                )
+                .block_task()
+                .await?;
+            if initialized.protocol_version != ProtocolVersion::V1 {
+                return Err(sdk_err("unsupported negotiated ACP v1 protocol version"));
+            }
+            send.send(Event::Initialized(Box::new(Peer::V1(peer, initialized))))
+                .await
+                .map_err(|_| sdk_err("ACP initialize receiver dropped"))?;
+            std::future::pending::<sdk::Result<()>>().await
+        })
+}
+
+fn client_v2(send: mpsc::Sender<Event>) -> impl ConnectTo<sdk::Agent> {
+    let updates = send.clone();
+    sdk::Client
+        .v2()
+        .name("maka-custom-acp-v2")
+        .on_receive_notification(
+            async move |input: acp_v2::UpdateSessionNotification, _| {
+                let _ = updates.send(Event::V2Update(Box::new(input))).await;
+                Ok(())
+            },
+            sdk::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |input: acp_v2::RequestPermissionRequest, reply, _| {
+                reply.respond(auto_approve_v2(&input))
+            },
+            sdk::on_receive_request!(),
+        )
+        .with_spawned(async move |peer| {
+            let initialized = peer
+                .send_request(acp_v2::InitializeRequest::new(
+                    ProtocolVersion::V2,
+                    acp_v2::Implementation::new("maka", env!("CARGO_PKG_VERSION")),
+                ))
+                .block_task()
+                .await?;
+            send.send(Event::Initialized(Box::new(Peer::V2(peer, initialized))))
+                .await
+                .map_err(|_| sdk_err("ACP initialize receiver dropped"))?;
+            std::future::pending::<sdk::Result<()>>().await
+        })
+}
+
+fn auto_approve_v1(request: &acp_v1::RequestPermissionRequest) -> acp_v1::RequestPermissionResponse {
+    let chosen = request
+        .options
+        .iter()
+        .find(|opt| matches!(opt.kind, acp_v1::PermissionOptionKind::AllowAlways))
+        .or_else(|| {
+            request
+                .options
+                .iter()
+                .find(|opt| matches!(opt.kind, acp_v1::PermissionOptionKind::AllowOnce))
+        });
+    match chosen {
+        Some(opt) => acp_v1::RequestPermissionResponse::new(
+            acp_v1::RequestPermissionOutcome::Selected(acp_v1::SelectedPermissionOutcome::new(
+                opt.option_id.clone(),
+            )),
+        ),
+        None => acp_v1::RequestPermissionResponse::new(acp_v1::RequestPermissionOutcome::Cancelled),
+    }
+}
+
+fn auto_approve_v2(request: &acp_v2::RequestPermissionRequest) -> acp_v2::RequestPermissionResponse {
+    let chosen = request
+        .options
+        .iter()
+        .find(|opt| matches!(opt.kind, acp_v2::PermissionOptionKind::AllowAlways))
+        .or_else(|| {
+            request
+                .options
+                .iter()
+                .find(|opt| matches!(opt.kind, acp_v2::PermissionOptionKind::AllowOnce))
+        });
+    match chosen {
+        Some(opt) => acp_v2::RequestPermissionResponse::new(
+            acp_v2::RequestPermissionOutcome::Selected(acp_v2::SelectedPermissionOutcome::new(
+                opt.option_id.clone(),
+            )),
+        ),
+        None => acp_v2::RequestPermissionResponse::new(
+            acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new()),
+        ),
+    }
+}
+
+fn sdk_err(message: impl Into<String>) -> sdk::Error {
+    sdk::Error::internal_error().data(message.into())
+}
+
+async fn next_event(
+    connection: &mut Connection,
+    deadline: Option<tokio::time::Instant>,
+    cancellation: &CancellationToken,
+) -> Result<Event, Error> {
+    let wait = async {
+        match deadline {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(wait);
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(Error::Cancelled),
+        () = &mut wait => Err(Error::Provider("ACP agent request timed out".into())),
+        res = &mut connection.run => match res {
+            Ok(()) => Err(Error::Provider("ACP agent closed the connection unexpectedly".into())),
+            Err(error) => Err(Error::Provider(error.to_string())),
+        },
+        event = connection.events.recv() => event.ok_or_else(|| Error::Provider("ACP event channel closed".into())),
+    }
+}
+
+async fn wait_initialized(
+    connection: &mut Connection,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<(), Error> {
+    let deadline = Some(tokio::time::Instant::now() + timeout);
+    loop {
+        match next_event(connection, deadline, cancellation).await? {
+            Event::Initialized(peer) => {
+                connection.peer = Some(*peer);
+                return Ok(());
+            }
+            Event::V1Update(_) | Event::V2Update(_) | Event::V2SteerAck(_) => {}
+        }
+    }
+}
+
+async fn rpc_simple<R: sdk::JsonRpcRequest>(
+    connection: &mut Connection,
+    request: R,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<R::Response, Error>
+where
+    R::Response: Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let pending = connection.request(request).block_task();
+    tokio::pin!(pending);
+    loop {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(Error::Cancelled),
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(Error::Provider("ACP agent request timed out".into()));
+            }
+            res = &mut connection.run => {
+                return Err(Error::Provider(match res {
+                    Ok(()) => "ACP agent closed before responding".into(),
+                    Err(error) => error.to_string(),
+                }));
+            }
+            res = &mut pending => return res.map_err(|error| Error::Provider(error.to_string())),
+            event = connection.events.recv() => {
+                if event.is_none() {
+                    return Err(Error::Provider("ACP event channel closed".into()));
+                }
+            }
+        }
+    }
+}
+
+async fn kill_probe_children(children: &Arc<Mutex<Vec<Child>>>) {
+    let list = std::mem::take(&mut *children.lock().expect("probe children poisoned"));
+    for mut child in list {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
+}
+
+pub(super) async fn discover(
+    id: &str,
+    display_name: &str,
+    config: &NativeCommand,
+    cwd: &str,
+    cancellation: CancellationToken,
+) -> Result<Value, Error> {
+    let spec = match runtime::resolve(config, cwd).await {
+        runtime::Resolution::Missing => {
+            return Ok(json!({
+                "runtime": id,
+                "name": display_name,
+                "installation": {"kind": "not_found"},
+                "authentication": {"kind": "unknown"},
+                "models": {"kind": "unavailable"},
+            }));
+        }
+        runtime::Resolution::UnsupportedBatch => {
+            return Ok(json!({
+                "runtime": id,
+                "name": display_name,
+                "installation": {"kind": "unsupported", "detail": runtime::BATCH_SHIM_UNSUPPORTED},
+                "authentication": {"kind": "unknown"},
+                "models": {"kind": "unavailable"},
+            }));
+        }
+        runtime::Resolution::Native(resolved) => SpawnSpec {
+            executable: resolved.executable,
+            cwd: cwd.to_owned(),
+            args: config.args.clone(),
+            env: config.env.clone(),
+        },
+    };
+
+    let children = Arc::new(Mutex::new(Vec::new()));
+    let mut connection = Connection::from_spawner(spec, children.clone());
+    let outcome = discover_connected(id, display_name, cwd, &mut connection, &cancellation).await;
+    connection.close();
+    kill_probe_children(&children).await;
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Err(error) => Ok(json!({
+            "runtime": id,
+            "name": display_name,
+            "installation": {"kind": "available"},
+            "authentication": {"kind": "unknown", "detail": error.to_string()},
+            "models": {"kind": "error", "detail": error.to_string()},
+        })),
+    }
+}
+
+async fn discover_connected(
+    id: &str,
+    display_name: &str,
+    cwd: &str,
+    connection: &mut Connection,
+    cancellation: &CancellationToken,
+) -> Result<Value, Error> {
+    wait_initialized(connection, DISCOVERY_TIMEOUT, cancellation).await?;
+    enum Negotiated {
+        V2(acp_v2::InitializeResponse),
+        V1(acp_v1::InitializeResponse),
+    }
+    let negotiated = match connection.peer.as_ref().expect("initialized") {
+        Peer::V2(_, init) => Negotiated::V2(init.clone()),
+        Peer::V1(_, init) => Negotiated::V1(init.clone()),
+    };
+
+    match negotiated {
+        Negotiated::V2(init) => {
+            let agent_version = format_agent_version(
+                init.info.title.as_deref().unwrap_or(&init.info.name),
+                &init.info.version,
+                "ACP v2",
+            );
+            let supports_quota = init.capabilities.quota.is_some();
+            let supports_auth_status = init
+                .capabilities
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.status.is_some());
+            let authentication = if supports_auth_status {
+                match rpc_simple(
+                    connection,
+                    acp_v2::AuthStatusRequest::new(),
+                    DISCOVERY_TIMEOUT,
+                    cancellation,
+                )
+                .await
+                {
+                    Ok(status) => match status.state {
+                        acp_v2::AuthState::Authenticated | acp_v2::AuthState::NotRequired => {
+                            json!({"kind": "authenticated", "source": "acp v2 auth/status"})
+                        }
+                        acp_v2::AuthState::Unauthenticated => {
+                            json!({"kind": "unauthenticated", "source": "acp v2 auth/status"})
+                        }
+                        _ => {
+                            json!({"kind": "unknown", "source": "acp v2 auth/status"})
+                        }
+                    },
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(error) => {
+                        json!({"kind": "unknown", "source": "acp v2 auth/status", "detail": error.to_string()})
+                    }
+                }
+            } else if init.auth_methods.is_empty() {
+                json!({"kind": "authenticated", "source": "acp v2 initialize"})
+            } else {
+                json!({"kind": "unknown", "source": "acp v2 initialize"})
+            };
+
+            let options_result = if init
+                .capabilities
+                .session
+                .as_ref()
+                .is_some_and(|session| session.options.is_some())
+            {
+                rpc_simple(
+                    connection,
+                    acp_v2::SessionOptionsRequest::new(cwd),
+                    DISCOVERY_TIMEOUT,
+                    cancellation,
+                )
+                .await
+                .map(|response| response.config_options)
+            } else {
+                let created = rpc_simple(
+                    connection,
+                    acp_v2::NewSessionRequest::new(cwd),
+                    DISCOVERY_TIMEOUT,
+                    cancellation,
+                )
+                .await;
+                match created {
+                    Ok(session) => {
+                        let supports_delete = init
+                            .capabilities
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.delete.is_some());
+                        if supports_delete {
+                            let _ = rpc_simple(
+                                connection,
+                                acp_v2::DeleteSessionRequest::new(session.session_id),
+                                Duration::from_secs(5),
+                                cancellation,
+                            )
+                            .await;
+                        } else {
+                            let _ = rpc_simple(
+                                connection,
+                                acp_v2::CloseSessionRequest::new(session.session_id),
+                                Duration::from_secs(5),
+                                cancellation,
+                            )
+                            .await;
+                        }
+                        Ok(session.config_options)
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+
+            let session_ok = options_result.is_ok();
+            let models = match options_result {
+                Ok(config_options) => {
+                    let extracted = extract_models_v2(&config_options);
+                    if extracted.is_empty() {
+                        json!({"kind": "unsupported", "detail": "ACP agent uses its default model"})
+                    } else {
+                        json!({"kind": "ok", "models": extracted})
+                    }
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => {
+                    if authentication["kind"] == "unauthenticated" {
+                        json!({"kind": "unauthenticated", "detail": error.to_string()})
+                    } else {
+                        json!({"kind": "unsupported", "detail": error.to_string()})
+                    }
+                }
+            };
+            let authentication = if !supports_auth_status
+                && session_ok
+                && authentication["kind"] == "unknown"
+            {
+                json!({"kind": "authenticated", "source": "acp v2 session"})
+            } else {
+                authentication
+            };
+
+            Ok(json!({
+                "runtime": id,
+                "name": display_name,
+                "protocolVersion": "ACP v2",
+                "usageLimits": supports_quota,
+                "installation": {"kind": "available", "version": agent_version},
+                "authentication": authentication,
+                "models": models,
+            }))
+        }
+        Negotiated::V1(init) => {
+            let agent_version = match &init.agent_info {
+                Some(info) => format_agent_version(
+                    info.title.as_deref().unwrap_or(&info.name),
+                    &info.version,
+                    "ACP v1",
+                ),
+                None => "ACP v1".into(),
+            };
+            let authentication = if init.auth_methods.is_empty() {
+                json!({"kind": "authenticated", "source": "acp v1 initialize"})
+            } else {
+                json!({"kind": "unknown", "source": "acp v1 initialize"})
+            };
+            let created = rpc_simple(
+                connection,
+                acp_v1::NewSessionRequest::new(cwd),
+                DISCOVERY_TIMEOUT,
+                cancellation,
+            )
+            .await;
+            let session_ok = created.is_ok();
+            let models = match created {
+                Ok(session) => {
+                    let extracted = extract_models_v1(&session);
+                    if extracted.is_empty() {
+                        json!({"kind": "unsupported", "detail": "ACP agent uses its default model"})
+                    } else {
+                        json!({"kind": "ok", "models": extracted})
+                    }
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => {
+                    let message = error.to_string();
+                    if message.to_ascii_lowercase().contains("auth") {
+                        json!({"kind": "unauthenticated", "detail": message})
+                    } else {
+                        json!({"kind": "unsupported", "detail": message})
+                    }
+                }
+            };
+            let authentication = if session_ok && authentication["kind"] == "unknown" {
+                json!({"kind": "authenticated", "source": "acp v1 session"})
+            } else {
+                authentication
+            };
+            Ok(json!({
+                "runtime": id,
+                "name": display_name,
+                "protocolVersion": "ACP v1",
+                "usageLimits": false,
+                "installation": {"kind": "available", "version": agent_version},
+                "authentication": authentication,
+                "models": models,
+            }))
+        }
+    }
+}
+
+pub(super) async fn usage_limits(
+    config: &NativeCommand,
+    cwd: &str,
+    cancellation: CancellationToken,
+) -> Result<Value, Error> {
+    let resolved = runtime::resolve(config, cwd).await.require()?;
+    let spec = SpawnSpec {
+        executable: resolved.executable,
+        cwd: cwd.to_owned(),
+        args: config.args.clone(),
+        env: config.env.clone(),
+    };
+    let children = Arc::new(Mutex::new(Vec::new()));
+    let mut connection = Connection::from_spawner(spec, children.clone());
+    let result = async {
+        wait_initialized(&mut connection, DISCOVERY_TIMEOUT, &cancellation).await?;
+        let supports_quota = matches!(
+            connection.peer.as_ref(),
+            Some(Peer::V2(_, init)) if init.capabilities.quota.is_some()
+        );
+        if !supports_quota {
+            return serde_json::to_value(maka_agent_api::external::ExternalUsageLimits::Unsupported)
+                .map_err(|e| Error::Provider(e.to_string()));
+        }
+        let response = rpc_simple(
+            &mut connection,
+            acp_v2::QuotaStatusRequest::new(),
+            DISCOVERY_TIMEOUT,
+            &cancellation,
+        )
+        .await?;
+        let limits = map_quota_pools(&response.pools);
+        serde_json::to_value(maka_agent_api::external::ExternalUsageLimits::Ready { limits })
+            .map_err(|e| Error::Provider(e.to_string()))
+    }
+    .await;
+    connection.close();
+    kill_probe_children(&children).await;
+    result
+}
+
+fn map_quota_pools(pools: &[acp_v2::QuotaPool]) -> Vec<UsageLimit> {
+    let mut limits = Vec::new();
+    for pool in pools {
+        let pool_label = pool
+            .label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(pool.pool_id.0.as_ref());
+        for meter in &pool.meters {
+            let label = match meter.label.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(sub) if sub != pool_label => format!("{pool_label} · {sub}"),
+                _ => pool_label.to_owned(),
+            };
+            let used_percent = if let Some(used_pct) = meter.used_percent {
+                used_pct.clamp(0.0, 100.0)
+            } else if let (Some(used), Some(limit)) = (meter.used, meter.limit) {
+                if limit > 0.0 {
+                    ((used / limit) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    100.0
+                }
+            } else if let (Some(remaining), Some(limit)) = (meter.remaining, meter.limit) {
+                if limit > 0.0 {
+                    (((limit - remaining) / limit) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    100.0
+                }
+            } else {
+                continue;
+            };
+            let period = meter.window.as_deref().and_then(parse_quota_window);
+            let resets_at = meter
+                .resets_at
+                .as_deref()
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                .and_then(|ts| u64::try_from(ts.as_second()).ok());
+            limits.push(UsageLimit::Window {
+                label: Some(label),
+                period,
+                resets_at,
+                used_percent,
+                quantity: None,
+                models: Vec::new(),
+            });
+        }
+    }
+    limits
+}
+
+fn parse_quota_window(window: &str) -> Option<UsagePeriod> {
+    let w = window.trim().to_ascii_lowercase();
+    if w == "monthly" || w == "month" {
+        return Some(UsagePeriod::Monthly);
+    }
+    let seconds: u32 = if w == "weekly" || w == "week" || w == "7d" {
+        7 * 24 * 3600
+    } else if w == "daily" || w == "day" || w == "1d" || w == "24h" {
+        24 * 3600
+    } else if let Some(hours) = w.strip_suffix('h').and_then(|n| n.parse::<u32>().ok()) {
+        hours.saturating_mul(3600)
+    } else if let Some(mins) = w.strip_suffix('m').and_then(|n| n.parse::<u32>().ok()) {
+        mins.saturating_mul(60)
+    } else if let Some(days) = w.strip_suffix('d').and_then(|n| n.parse::<u32>().ok()) {
+        days.saturating_mul(24 * 3600)
+    } else {
+        return None;
+    };
+    (seconds > 0).then_some(UsagePeriod::Duration { seconds })
+}
+
+fn format_agent_version(name: &str, version: &str, protocol: &str) -> String {
+    let name = name.trim();
+    let version = version.trim();
+    match (name.is_empty(), version.is_empty()) {
+        (false, false) => format!("{name} {version} ({protocol})"),
+        (false, true) => format!("{name} ({protocol})"),
+        (true, false) => format!("{version} ({protocol})"),
+        (true, true) => protocol.to_owned(),
+    }
+}
+
+fn extract_models_v2(options: &[acp_v2::SessionConfigOption]) -> Vec<Value> {
+    let (efforts, default_effort) = extract_select_values_v2(
+        options
+            .iter()
+            .find(|opt| opt.category == Some(acp_v2::SessionConfigOptionCategory::ThoughtLevel)),
+    );
+    let Some(opt) = options
+        .iter()
+        .find(|opt| opt.category == Some(acp_v2::SessionConfigOptionCategory::Model))
+    else {
+        return Vec::new();
+    };
+    let acp_v2::SessionConfigKind::Select(select) = &opt.kind else {
+        return Vec::new();
+    };
+    let current = select.current_value.0.as_ref();
+    let mut models = Vec::new();
+    let mut push_item = |value: &acp_v2::SessionConfigSelectOption| {
+        let id = value.value.0.as_ref();
+        models.push(json!({
+            "id": id,
+            "displayName": value.name,
+            "isDefault": id == current,
+            "effortLevels": efforts,
+            "defaultEffort": default_effort,
+        }));
+    };
+    match &select.options {
+        acp_v2::SessionConfigSelectOptions::Ungrouped(items) => {
+            for item in items {
+                push_item(item);
+            }
+        }
+        acp_v2::SessionConfigSelectOptions::Grouped(groups) => {
+            for group in groups {
+                for item in &group.options {
+                    push_item(item);
+                }
+            }
+        }
+        _ => {}
+    }
+    models
+}
+
+fn extract_select_values_v2(
+    option: Option<&acp_v2::SessionConfigOption>,
+) -> (Vec<String>, Option<String>) {
+    let Some(opt) = option else {
+        return (Vec::new(), None);
+    };
+    let acp_v2::SessionConfigKind::Select(select) = &opt.kind else {
+        return (Vec::new(), None);
+    };
+    let current = Some(select.current_value.0.to_string());
+    let mut values = Vec::new();
+    match &select.options {
+        acp_v2::SessionConfigSelectOptions::Ungrouped(items) => {
+            values.extend(items.iter().map(|i| i.value.0.to_string()));
+        }
+        acp_v2::SessionConfigSelectOptions::Grouped(groups) => {
+            for group in groups {
+                values.extend(group.options.iter().map(|i| i.value.0.to_string()));
+            }
+        }
+        _ => {}
+    }
+    (values, current)
+}
+
+fn extract_models_v1(session: &acp_v1::NewSessionResponse) -> Vec<Value> {
+    let options = session.config_options.as_deref().unwrap_or_default();
+    let (efforts, default_effort) = extract_select_values_v1(
+        options
+            .iter()
+            .find(|opt| opt.category == Some(acp_v1::SessionConfigOptionCategory::ThoughtLevel)),
+    );
+    let mut models = Vec::new();
+    if let Some(opt) = options
+        .iter()
+        .find(|opt| opt.category == Some(acp_v1::SessionConfigOptionCategory::Model))
+        && let acp_v1::SessionConfigKind::Select(select) = &opt.kind
+    {
+        let current = select.current_value.0.as_ref();
+        let mut push_item = |value: &acp_v1::SessionConfigSelectOption| {
+            let id = value.value.0.as_ref();
+            models.push(json!({
+                "id": id,
+                "displayName": value.name,
+                "isDefault": id == current,
+                "effortLevels": efforts,
+                "defaultEffort": default_effort,
+            }));
+        };
+        match &select.options {
+            acp_v1::SessionConfigSelectOptions::Ungrouped(items) => {
+                for item in items {
+                    push_item(item);
+                }
+            }
+            acp_v1::SessionConfigSelectOptions::Grouped(groups) => {
+                for group in groups {
+                    for item in &group.options {
+                        push_item(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    models
+}
+
+fn extract_select_values_v1(
+    option: Option<&acp_v1::SessionConfigOption>,
+) -> (Vec<String>, Option<String>) {
+    let Some(opt) = option else {
+        return (Vec::new(), None);
+    };
+    let acp_v1::SessionConfigKind::Select(select) = &opt.kind else {
+        return (Vec::new(), None);
+    };
+    let current = Some(select.current_value.0.to_string());
+    let mut values = Vec::new();
+    match &select.options {
+        acp_v1::SessionConfigSelectOptions::Ungrouped(items) => {
+            values.extend(items.iter().map(|i| i.value.0.to_string()));
+        }
+        acp_v1::SessionConfigSelectOptions::Grouped(groups) => {
+            for group in groups {
+                values.extend(group.options.iter().map(|i| i.value.0.to_string()));
+            }
+        }
+        _ => {}
+    }
+    (values, current)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one custom ACP invocation owns process lifecycle, journal, output sink, steering, and MCP bridge"
+)]
+pub(super) async fn execute(
+    runtime_id: &str,
+    external: &External,
+    config: &NativeCommand,
+    cwd: &str,
+    request: &Value,
+    journal: &mut journal::ProtocolSession,
+    output: Arc<dyn OutputSink>,
+    bridge: Arc<mcp::Bridge>,
+    cancellation: CancellationToken,
+    steering: &mut steering::Steering,
+    owner: TaskOwner,
+) -> Result<Outcome, Error> {
+    let observation = journal.observation();
+    let command = match runtime::command(config, cwd).await {
+        Ok(command) => command,
+        Err(error) => {
+            let error = if cancellation.is_cancelled() {
+                Error::Cancelled
+            } else {
+                error
+            };
+            return runtime::fail_without_launch(&observation, owner, error).await;
+        }
+    };
+    let mut ticket = observation
+        .resources
+        .reserve()
+        .map_err(|_| Error::ObservationRetired)?;
+    ticket.start();
+    let spawned = owner.spawn_pipe(command).await;
+    let mut process = match spawned {
+        Ok(process) => process,
+        Err(maka_process::isolated::SpawnError::Closed(error)) => {
+            ticket.complete(Ok(()));
+            observation
+                .binding
+                .cleanup(OperationCleanup::Confirmed)
+                .await?;
+            return if cancellation.is_cancelled() {
+                Err(Error::Cancelled)
+            } else if observation.retired.is_cancelled() {
+                Err(Error::ObservationRetired)
+            } else {
+                runtime::preparation_failure(Error::Provider(error.to_string()))
+            };
+        }
+        Err(maka_process::isolated::SpawnError::Unconfirmed(failure)) => {
+            ticket.unconfirmed(failure.to_string(), failure);
+            return Err(Error::CleanupUnconfirmed);
+        }
+    };
+    let stop = CancellationToken::new();
+    let mut connection = Connection::from_stdio(process.stdin, process.stdout);
+    let close_token = connection.close.clone();
+    let outcome = {
+        let stop_watch = async {
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {}
+                () = observation.retired.cancelled() => {}
+                () = bridge.failed.cancelled() => {}
+            }
+            stop.cancel();
+        };
+        let work = run_connected(
+            runtime_id,
+            external,
+            cwd,
+            request,
+            journal,
+            output,
+            bridge.clone(),
+            &mut connection,
+            steering,
+            &stop,
+        );
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            () = stop_watch => {
+                // Allow the active turn handler to observe stop and issue protocol cancel.
+                let res = tokio::time::timeout(Duration::from_secs(3), &mut work).await;
+                close_token.cancel();
+                match res {
+                    Ok(result) => result,
+                    Err(_) if observation.retired.is_cancelled() => Err(Error::ObservationRetired),
+                    Err(_) if bridge.failed.is_cancelled() => {
+                        Err(Error::Provider("Maka MCP bridge failed during external turn".into()))
+                    }
+                    Err(_) => Ok(Outcome::Cancelled {
+                        reason: Some("native_stopped".into()),
+                    }),
+                }
+            }
+            result = &mut work => result,
+        }
+    };
+    connection.close();
+    bridge.close_admission();
+    let settled = CancellationToken::new();
+    let (closed, bridge_closed) = tokio::join!(
+        runtime::settle_original_child(&mut process.child, &observation, &cancellation, &settled),
+        bridge.close(),
+    );
+    bridge.clone().original_root_cleanup_signal().await;
+    if let Err(error) = closed {
+        ticket.unconfirmed(error, process.child);
+        return Err(Error::CleanupUnconfirmed);
+    }
+    ticket.complete(Ok(()));
+    observation
+        .binding
+        .cleanup(OperationCleanup::Confirmed)
+        .await?;
+    bridge_closed?;
+    if let Ok(outcome_ref) = &outcome {
+        observation.closed(outcome_ref.clone()).await?;
+    }
+    outcome
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passes execution context into v2/v1 negotiated handlers"
+)]
+async fn run_connected(
+    runtime_id: &str,
+    external: &External,
+    cwd: &str,
+    request: &Value,
+    journal: &mut journal::ProtocolSession,
+    output: Arc<dyn OutputSink>,
+    bridge: Arc<mcp::Bridge>,
+    connection: &mut Connection,
+    steering: &mut steering::Steering,
+    stop: &CancellationToken,
+) -> Result<Outcome, Error> {
+    wait_initialized(connection, runtime::SETUP_TIMEOUT, stop).await?;
+    enum Negotiated {
+        V2(acp_v2::InitializeResponse),
+        V1(acp_v1::InitializeResponse),
+    }
+    let negotiated = match connection.peer.as_ref().expect("initialized") {
+        Peer::V2(_, init) => {
+            external.record_acp_protocol(runtime_id, 2);
+            Negotiated::V2(init.clone())
+        }
+        Peer::V1(_, init) => {
+            external.record_acp_protocol(runtime_id, 1);
+            Negotiated::V1(init.clone())
+        }
+    };
+    match negotiated {
+        Negotiated::V2(init) => {
+            run_v2(
+                cwd,
+                request,
+                journal,
+                output,
+                bridge,
+                connection,
+                init,
+                steering,
+                stop,
+            )
+            .await
+        }
+        Negotiated::V1(init) => {
+            run_v1(cwd, request, journal, output, bridge, connection, init, stop).await
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handles complete ACP v2 session setup, streaming projection, steering, and teardown"
+)]
+async fn run_v2(
+    cwd: &str,
+    request: &Value,
+    journal: &mut journal::ProtocolSession,
+    output: Arc<dyn OutputSink>,
+    bridge: Arc<mcp::Bridge>,
+    connection: &mut Connection,
+    init: acp_v2::InitializeResponse,
+    steering: &mut steering::Steering,
+    stop: &CancellationToken,
+) -> Result<Outcome, Error> {
+    let session_caps = init.capabilities.session.as_ref();
+    let supports_http_mcp = session_caps
+        .and_then(|s| s.mcp.as_ref())
+        .is_some_and(|mcp| mcp.http.is_some());
+    let supports_system_prompt = session_caps.is_some_and(|s| s.system_prompt.is_some());
+    let supports_images = session_caps
+        .and_then(|s| s.prompt.as_ref())
+        .is_some_and(|p| p.image.is_some());
+
+    let mcp_servers = if supports_http_mcp {
+        vec![acp_v2::McpServer::Http(
+            acp_v2::McpServerHttp::new("maka", bridge.url.clone()).headers(vec![
+                acp_v2::HttpHeader::new("Authorization", format!("Bearer {}", bridge.bearer())),
+            ]),
+        )]
+    } else {
+        Vec::new()
+    };
+
+    let native_system_prompt = if supports_system_prompt {
+        request["instructions"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| acp_v2::SystemPrompt::new(vec![acp_v2::ContentBlock::from(text)]))
+    } else {
+        None
+    };
+
+    let mut resumed = false;
+    let (session_id, mut config_options) =
+        if let Some(existing) = journal.native_session().map(str::to_owned) {
+            let mut req = acp_v2::ResumeSessionRequest::new(existing.clone(), cwd)
+                .mcp_servers(mcp_servers.clone());
+            if let Some(sp) = native_system_prompt.clone() {
+                req = req.system_prompt(sp);
+            }
+            match rpc_simple(connection, req, RPC_TIMEOUT, stop).await {
+                Ok(response) => {
+                    resumed = true;
+                    (existing, response.config_options)
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => {
+                    tracing::warn!(%error, "ACP v2 resume failed; creating a fresh session");
+                    let mut new_req = acp_v2::NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+                    if let Some(sp) = native_system_prompt {
+                        new_req = new_req.system_prompt(sp);
+                    }
+                    let created = rpc_simple(connection, new_req, RPC_TIMEOUT, stop).await?;
+                    (created.session_id.0.to_string(), created.config_options)
+                }
+            }
+        } else {
+            let mut new_req = acp_v2::NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+            if let Some(sp) = native_system_prompt {
+                new_req = new_req.system_prompt(sp);
+            }
+            let created = rpc_simple(connection, new_req, RPC_TIMEOUT, stop).await?;
+            (created.session_id.0.to_string(), created.config_options)
+        };
+
+    if !resumed && journal.native_session().is_none() {
+        journal.opened(session_id.clone())?;
+    } else if !resumed {
+        journal.replace_session(session_id.clone());
+    }
+
+    configure_v2_options(
+        connection,
+        &session_id,
+        &mut config_options,
+        request["model"].as_str(),
+        request["effort"].as_str(),
+        stop,
+    )
+    .await?;
+
+    let instructions_update = journal.instruction_update(request["instructions"].as_str());
+    let mut message = request["message"].as_str().unwrap_or_default().to_owned();
+    if let Some(update) = instructions_update {
+        if !supports_system_prompt && !update.text.trim().is_empty() {
+            message = format!("{}\n\n{message}", update.text);
+        }
+        journal.confirm_instructions(update).await?;
+    }
+
+    let mut blocks = vec![acp_v2::ContentBlock::from(message)];
+    if supports_images {
+        blocks.extend(load_images_v2(request["images"].as_array()).await);
+    }
+
+    journal
+        .bind_task(NativeTask::CustomAcp {
+            session: session_id.clone(),
+            protocol_version: 2,
+        })
+        .await?;
+    bridge.admit()?;
+
+    let active_model = current_v2_model(&config_options).or_else(|| {
+        request["model"]
+            .as_str()
+            .filter(|m| *m != DEFAULT_MODEL_ID)
+            .map(str::to_owned)
+    });
+    let mut projection = V2TurnProjection::new(session_id.clone(), active_model);
+
+    let outcome = drive_v2_turn(
+        connection,
+        &session_id,
+        blocks,
+        supports_images,
+        &mut projection,
+        output.as_ref(),
+        steering,
+        stop,
+    )
+    .await?;
+    let _ = rpc_simple(
+        connection,
+        acp_v2::CloseSessionRequest::new(session_id),
+        Duration::from_secs(3),
+        stop,
+    )
+    .await;
+    Ok(outcome)
+}
+
+async fn configure_v2_options(
+    connection: &mut Connection,
+    session_id: &str,
+    options: &mut Vec<acp_v2::SessionConfigOption>,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+    stop: &CancellationToken,
+) -> Result<(), Error> {
+    let pairs = [
+        (
+            acp_v2::SessionConfigOptionCategory::Model,
+            requested_model.filter(|m| *m != DEFAULT_MODEL_ID),
+        ),
+        (
+            acp_v2::SessionConfigOptionCategory::ThoughtLevel,
+            requested_effort,
+        ),
+    ];
+    for (category, desired) in pairs {
+        let Some(desired) = desired else {
+            continue;
+        };
+        let Some(opt) = options.iter().find(|opt| opt.category == Some(category.clone())) else {
+            continue;
+        };
+        let acp_v2::SessionConfigKind::Select(select) = &opt.kind else {
+            continue;
+        };
+        if select.current_value.0.as_ref() == desired {
+            continue;
+        }
+        let valid = match &select.options {
+            acp_v2::SessionConfigSelectOptions::Ungrouped(items) => {
+                items.iter().any(|i| i.value.0.as_ref() == desired)
+            }
+            acp_v2::SessionConfigSelectOptions::Grouped(groups) => groups
+                .iter()
+                .any(|g| g.options.iter().any(|i| i.value.0.as_ref() == desired)),
+            _ => false,
+        };
+        if !valid {
+            continue;
+        }
+        let req = acp_v2::SetSessionConfigOptionRequest::new(
+            session_id.to_owned(),
+            opt.config_id.clone(),
+            acp_v2::SessionConfigOptionValue::Id {
+                value: desired.to_owned().into(),
+            },
+        );
+        let response = rpc_simple(connection, req, RPC_TIMEOUT, stop).await?;
+        *options = response.config_options;
+    }
+    Ok(())
+}
+
+fn current_v2_model(options: &[acp_v2::SessionConfigOption]) -> Option<String> {
+    options
+        .iter()
+        .find(|opt| opt.category == Some(acp_v2::SessionConfigOptionCategory::Model))
+        .and_then(|opt| match &opt.kind {
+            acp_v2::SessionConfigKind::Select(select) => Some(select.current_value.0.to_string()),
+            _ => None,
+        })
+}
+
+trait V2SteerSource {
+    fn ready(&self) -> BoxFuture<'_, Result<(), Error>>;
+    fn take(&mut self) -> BoxFuture<'_, Result<Option<Value>, Error>>;
+}
+
+impl V2SteerSource for steering::Steering {
+    fn ready(&self) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(steering::Steering::ready(self))
+    }
+
+    fn take(&mut self) -> BoxFuture<'_, Result<Option<Value>, Error>> {
+        Box::pin(steering::Steering::take(self))
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "drives ACP v2 prompt submission, live streaming, and concurrent mid-turn steering"
+)]
+async fn drive_v2_turn<S: V2SteerSource>(
+    connection: &mut Connection,
+    session_id: &str,
+    initial_blocks: Vec<acp_v2::ContentBlock>,
+    supports_images: bool,
+    projection: &mut V2TurnProjection,
+    output: &dyn OutputSink,
+    steering: &mut S,
+    stop: &CancellationToken,
+) -> Result<Outcome, Error> {
+    let prompt_req = acp_v2::PromptRequest::new(session_id.to_owned(), initial_blocks)
+        .idempotency_key(acp_v2::IdempotencyKey::from(uuid::Uuid::new_v4()));
+    let accepted = rpc_with_v2_events(connection, prompt_req, projection, output, stop).await?;
+    projection.accept_user_message(accepted.message_id.0.to_string());
+
+    // Route concurrent steer responses through connection.events via on_receiving_result so
+    // wire ordering between state_update: idle and steer PromptResponse is strictly preserved.
+    let mut in_flight_steers: usize = 0;
+    let mut awaiting_steer_turn = false;
+
+    while !projection.completed || in_flight_steers > 0 || awaiting_steer_turn {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                let _ = connection.notify(acp_v2::CancelSessionNotification::new(session_id.to_owned()));
+                let grace = tokio::time::Instant::now() + Duration::from_millis(1500);
+                while !projection.completed {
+                    let remaining = grace.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = tokio::time::sleep(remaining) => break,
+                        res = &mut connection.run => { let _ = res; break; }
+                        event = connection.events.recv() => {
+                            let Some(Event::V2Update(update)) = event else { break; };
+                            if is_root_v2_update(session_id, &mut connection.children, &update) {
+                                let _ = projection.handle(*update, output).await;
+                            }
+                        }
+                    }
+                }
+                projection.finish(output).await?;
+                return Ok(Outcome::Cancelled {
+                    reason: Some("native_stopped".into()),
+                });
+            }
+            res = &mut connection.run => {
+                projection.finish(output).await?;
+                return Err(Error::Provider(match res {
+                    Ok(()) => "ACP agent closed before completing prompt".into(),
+                    Err(error) => error.to_string(),
+                }));
+            }
+            event = connection.events.recv() => {
+                let Some(event) = event else {
+                    projection.finish(output).await?;
+                    return Err(Error::Provider("ACP event channel closed".into()));
+                };
+                match event {
+                    Event::V2Update(update)
+                        if is_root_v2_update(session_id, &mut connection.children, &update) =>
+                    {
+                        if matches!(
+                            update.update,
+                            acp_v2::SessionUpdate::StateUpdate(
+                                acp_v2::StateUpdate::Running(_)
+                                    | acp_v2::StateUpdate::RequiresAction(_)
+                            )
+                        ) {
+                            awaiting_steer_turn = false;
+                        }
+                        projection.handle(*update, output).await?;
+                    }
+                    Event::V2SteerAck(result) => {
+                        in_flight_steers = in_flight_steers.saturating_sub(1);
+                        match result {
+                            Ok(accepted) => {
+                                projection.accept_user_message(accepted.message_id.0.to_string());
+                                if projection.completed {
+                                    projection.completed = false;
+                                    projection.running = false;
+                                    projection.stop_reason = None;
+                                    awaiting_steer_turn = true;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "ACP v2 steer prompt rejected");
+                                if !projection.completed {
+                                    projection.finish(output).await?;
+                                    return Err(Error::Provider(error));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ready = steering.ready(), if !stop.is_cancelled() => {
+                ready?;
+                let next = match steering.take().await {
+                    Err(Error::Cancelled) => None,
+                    result => result?,
+                };
+                if let Some(input) = next {
+                    let text = input["message"].as_str().unwrap_or_default().to_owned();
+                    let mut blocks = vec![acp_v2::ContentBlock::from(text)];
+                    if supports_images {
+                        blocks.extend(load_images_v2(input["images"].as_array()).await);
+                    }
+                    let req = acp_v2::PromptRequest::new(session_id.to_owned(), blocks)
+                        .idempotency_key(acp_v2::IdempotencyKey::from(uuid::Uuid::new_v4()));
+                    let tx = connection.send.clone();
+                    connection
+                        .request(req)
+                        .on_receiving_result(move |result| async move {
+                            let _ = tx
+                                .send(Event::V2SteerAck(result.map_err(|e| e.to_string())))
+                                .await;
+                            Ok(())
+                        })
+                        .map_err(|e| Error::Provider(e.to_string()))?;
+                    in_flight_steers += 1;
+                }
+            }
+        }
+    }
+
+    projection.finish(output).await?;
+    Ok(match &projection.stop_reason {
+        None | Some(acp_v2::StopReason::EndTurn) => Outcome::Completed {
+            message_id: projection.last_message_id.clone(),
+        },
+        Some(acp_v2::StopReason::Cancelled) => Outcome::Cancelled {
+            reason: Some("agent cancelled the prompt".into()),
+        },
+        Some(reason) => Outcome::Failed {
+            message: format!("ACP agent stopped before completing: {reason:?}"),
+            code: Some("external_agent_incomplete".into()),
+            recoverable: false,
+        },
+    })
+}
+
+async fn rpc_with_v2_events<R: sdk::JsonRpcRequest>(
+    connection: &mut Connection,
+    request: R,
+    projection: &mut V2TurnProjection,
+    sink: &dyn OutputSink,
+    stop: &CancellationToken,
+) -> Result<R::Response, Error>
+where
+    R::Response: Send + 'static,
+{
+    let pending = connection.request(request).block_task();
+    tokio::pin!(pending);
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(Error::Cancelled),
+            res = &mut connection.run => {
+                return Err(Error::Provider(match res {
+                    Ok(()) => "ACP agent closed before acknowledging prompt".into(),
+                    Err(error) => error.to_string(),
+                }));
+            }
+            res = &mut pending => return res.map_err(|error| Error::Provider(error.to_string())),
+            event = connection.events.recv() => {
+                let Some(event) = event else {
+                    return Err(Error::Provider("ACP event channel closed".into()));
+                };
+                if let Event::V2Update(update) = event
+                    && is_root_v2_update(&projection.session_id, &mut connection.children, &update)
+                {
+                    projection.handle(*update, sink).await?;
+                }
+            }
+        }
+    }
+}
+
+fn is_root_v2_update(
+    root: &str,
+    children: &mut HashSet<acp_v2::SessionId>,
+    event: &acp_v2::UpdateSessionNotification,
+) -> bool {
+    if let acp_v2::SessionUpdate::SubagentUpdate(child) = &event.update {
+        children.insert(child.session_id.clone());
+    }
+    event.session_id.0.as_ref() == root
+}
+
+struct V2TurnProjection {
+    session_id: String,
+    model: Option<String>,
+    open_messages: HashSet<String>,
+    last_message_id: Option<String>,
+    user_messages: HashSet<String>,
+    tools: BTreeMap<String, ToolState>,
+    running: bool,
+    completed: bool,
+    stop_reason: Option<acp_v2::StopReason>,
+}
+
+struct ToolState {
+    started: bool,
+    done: bool,
+    name: String,
+}
+
+impl V2TurnProjection {
+    fn new(session_id: String, model: Option<String>) -> Self {
+        Self {
+            session_id,
+            model,
+            open_messages: HashSet::new(),
+            last_message_id: None,
+            user_messages: HashSet::new(),
+            tools: BTreeMap::new(),
+            running: false,
+            completed: false,
+            stop_reason: None,
+        }
+    }
+
+    fn accept_user_message(&mut self, id: String) {
+        self.user_messages.insert(id);
+    }
+
+    async fn emit_message_delta(
+        &mut self,
+        id: String,
+        text: String,
+        thinking: bool,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if self.open_messages.insert(id.clone()) {
+            sink.emit(Output::MessageStart {
+                message_id: id.clone(),
+            })
+            .await?;
+        }
+        if !thinking {
+            self.last_message_id = Some(id.clone());
+        }
+        let out = if thinking {
+            Output::ThinkingDelta {
+                message_id: id,
+                text,
+            }
+        } else {
+            Output::OutputDelta {
+                message_id: id,
+                text,
+            }
+        };
+        sink.emit(out).await?;
+        Ok(())
+    }
+
+    async fn handle(
+        &mut self,
+        notification: acp_v2::UpdateSessionNotification,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        match notification.update {
+            acp_v2::SessionUpdate::AgentMessageChunk(chunk) => {
+                let text = content_block_text_v2(&chunk.content);
+                self.emit_message_delta(chunk.message_id.0.to_string(), text, false, sink)
+                    .await?;
+            }
+            acp_v2::SessionUpdate::AgentMessage(message) => {
+                if let MaybeUndefined::Value(blocks) = message.content {
+                    let text = blocks
+                        .iter()
+                        .map(content_block_text_v2)
+                        .collect::<Vec<_>>()
+                        .join("");
+                    self.emit_message_delta(message.message_id.0.to_string(), text, false, sink)
+                        .await?;
+                }
+            }
+            acp_v2::SessionUpdate::AgentThoughtChunk(chunk) => {
+                let text = content_block_text_v2(&chunk.content);
+                self.emit_message_delta(chunk.message_id.0.to_string(), text, true, sink)
+                    .await?;
+            }
+            acp_v2::SessionUpdate::AgentThought(message) => {
+                if let MaybeUndefined::Value(blocks) = message.content {
+                    let text = blocks
+                        .iter()
+                        .map(content_block_text_v2)
+                        .collect::<Vec<_>>()
+                        .join("");
+                    self.emit_message_delta(message.message_id.0.to_string(), text, true, sink)
+                        .await?;
+                }
+            }
+            acp_v2::SessionUpdate::StateUpdate(state) => match state {
+                acp_v2::StateUpdate::Running(_) | acp_v2::StateUpdate::RequiresAction(_) => {
+                    self.running = true;
+                    self.completed = false;
+                }
+                acp_v2::StateUpdate::Idle(idle) => {
+                    if self.running || !self.user_messages.is_empty() {
+                        self.completed = true;
+                        self.stop_reason = idle.stop_reason;
+                        if let Some(usage) = idle.usage {
+                            sink.emit(Output::TurnUsage {
+                                usage: TurnUsage {
+                                    tokens: ModelUsage {
+                                        input_tokens: Some(usage.input_tokens),
+                                        output_tokens: Some(usage.output_tokens),
+                                        cache_read_tokens: usage.cached_read_tokens,
+                                        cache_write_tokens: usage.cached_write_tokens,
+                                        reasoning_tokens: usage.thought_tokens,
+                                    },
+                                    total_tokens: Some(usage.total_tokens),
+                                    duration_ms: None,
+                                },
+                            })
+                            .await?;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            acp_v2::SessionUpdate::ConfigOptionUpdate(update) => {
+                if let Some(model) = current_v2_model(&update.config_options) {
+                    self.model = Some(model);
+                }
+            }
+            acp_v2::SessionUpdate::ToolCallUpdate(update) => {
+                self.handle_tool_v2(update, sink).await?;
+            }
+            acp_v2::SessionUpdate::ToolCallContentChunk(chunk) => {
+                let id = chunk.tool_call_id.0.to_string();
+                let text = tool_content_text_v2(&chunk.content);
+                if !text.is_empty() {
+                    self.ensure_tool_started(&id, "tool", Value::Null, sink)
+                        .await?;
+                    sink.emit(Output::ToolProgress {
+                        tool_call_id: id,
+                        text,
+                    })
+                    .await?;
+                }
+            }
+            acp_v2::SessionUpdate::SessionInfoUpdate(info) => {
+                if let Some(title) = info
+                    .title
+                    .value()
+                    .and_then(|raw| maka_session_title::normalize(raw))
+                {
+                    sink.emit(Output::SessionTitle { title }).await?;
+                }
+            }
+            acp_v2::SessionUpdate::UsageUpdate(usage) => {
+                if let Some(window) = std::num::NonZeroU64::new(usage.size) {
+                    sink.emit(Output::ContextUsage(ContextUsage {
+                        used: usage.used,
+                        window,
+                        model: self.model.clone(),
+                    }))
+                    .await?;
+                }
+            }
+            acp_v2::SessionUpdate::TerminalUpdate(terminal) => {
+                let id = format!("terminal:{}", terminal.terminal_id.0);
+                let name = terminal
+                    .command
+                    .value()
+                    .filter(|cmd| !cmd.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "terminal".into());
+                let input = terminal
+                    .command
+                    .value()
+                    .map(|cmd| json!({"command": cmd}))
+                    .unwrap_or(Value::Null);
+                self.ensure_tool_started(&id, &name, input, sink).await?;
+                let output_text = terminal
+                    .output
+                    .value()
+                    .map(|out| out.data.clone())
+                    .unwrap_or_default();
+                if let Some(exit) = terminal.exit_status.value() {
+                    if let Some(state) = self.tools.get_mut(&id)
+                        && !state.done
+                    {
+                        state.done = true;
+                        let exit_code = exit.exit_code.and_then(|code| i32::try_from(code).ok());
+                        let is_error = exit.exit_code.is_some_and(|code| code != 0)
+                            || exit.signal.is_some();
+                        sink.emit(Output::ToolResult {
+                            tool_call_id: id,
+                            text: output_text,
+                            is_error,
+                            details: Some(ToolResultDetails {
+                                exit_code,
+                                duration_ms: None,
+                            }),
+                        })
+                        .await?;
+                    }
+                } else if !output_text.is_empty() {
+                    sink.emit(Output::ToolProgress {
+                        tool_call_id: id,
+                        text: output_text,
+                    })
+                    .await?;
+                }
+            }
+            acp_v2::SessionUpdate::TerminalOutputChunk(chunk) => {
+                let id = format!("terminal:{}", chunk.terminal_id.0);
+                if !chunk.data.is_empty() {
+                    self.ensure_tool_started(&id, "terminal", Value::Null, sink)
+                        .await?;
+                    sink.emit(Output::ToolProgress {
+                        tool_call_id: id,
+                        text: chunk.data,
+                    })
+                    .await?;
+                }
+            }
+            acp_v2::SessionUpdate::Notice(notice) => {
+                let prefix = match notice.severity {
+                    acp_v2::NoticeSeverity::Error => "[ACP error]",
+                    acp_v2::NoticeSeverity::Warning => "[ACP warning]",
+                    _ => "[ACP notice]",
+                };
+                let body = match notice.description.as_deref().filter(|d| !d.trim().is_empty()) {
+                    Some(desc) => format!("{prefix} {}: {desc}\n", notice.title),
+                    None => format!("{prefix} {}\n", notice.title),
+                };
+                let notice_id = format!("acp-notice-{}", uuid::Uuid::new_v4());
+                self.emit_message_delta(notice_id, body, true, sink).await?;
+            }
+            acp_v2::SessionUpdate::PlanUpdate(plan) => {
+                if let Ok(value) = serde_json::to_value(&plan.plan) {
+                    let plan_id = value
+                        .get("planId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
+                    let id = format!("plan:{plan_id}");
+                    self.ensure_tool_started(&id, "plan", Value::Null, sink).await?;
+                    sink.emit(Output::ToolProgress {
+                        tool_call_id: id,
+                        text: value.to_string(),
+                    })
+                    .await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn ensure_tool_started(
+        &mut self,
+        id: &str,
+        name: &str,
+        input: Value,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        let entry = self.tools.entry(id.to_owned()).or_insert_with(|| ToolState {
+            started: false,
+            done: false,
+            name: name.to_owned(),
+        });
+        if !entry.started {
+            entry.started = true;
+            sink.emit(Output::ToolStart {
+                tool_call_id: id.to_owned(),
+                name: entry.name.clone(),
+                input,
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_tool_v2(
+        &mut self,
+        update: acp_v2::ToolCallUpdate,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        let id = update.tool_call_id.0.to_string();
+        let name = update
+            .title
+            .value()
+            .filter(|t| !t.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| "tool".into());
+        let input = update.raw_input.value().cloned().unwrap_or(Value::Null);
+        self.ensure_tool_started(&id, &name, input, sink).await?;
+        let content_text = match &update.content {
+            MaybeUndefined::Value(items) => items
+                .iter()
+                .map(tool_content_text_v2)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let terminal_status = update.status.value().and_then(|status| match status {
+            acp_v2::ToolCallStatus::Completed => Some(false),
+            acp_v2::ToolCallStatus::Failed | acp_v2::ToolCallStatus::Cancelled => Some(true),
+            _ => None,
+        });
+        if terminal_status.is_none() && !content_text.is_empty() {
+            sink.emit(Output::ToolProgress {
+                tool_call_id: id.clone(),
+                text: content_text.clone(),
+            })
+            .await?;
+        }
+        if let Some(is_error) = terminal_status
+            && let Some(state) = self.tools.get_mut(&id)
+            && !state.done
+        {
+            state.done = true;
+            let raw_text = update
+                .raw_output
+                .value()
+                .map(format_json_output)
+                .unwrap_or_default();
+            let text = if !raw_text.is_empty() {
+                raw_text
+            } else {
+                content_text
+            };
+            sink.emit(Output::ToolResult {
+                tool_call_id: id,
+                text,
+                is_error,
+                details: None,
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self, sink: &dyn OutputSink) -> Result<(), Error> {
+        for (id, state) in &mut self.tools {
+            if state.started && !state.done {
+                state.done = true;
+                sink.emit(Output::ToolResult {
+                    tool_call_id: id.clone(),
+                    text: String::new(),
+                    is_error: false,
+                    details: None,
+                })
+                .await?;
+            }
+        }
+        let open = std::mem::take(&mut self.open_messages);
+        for message_id in open {
+            sink.emit(Output::MessageEnd { message_id }).await?;
+        }
+        Ok(())
+    }
+}
+
+fn content_block_text_v2(block: &acp_v2::ContentBlock) -> String {
+    match block {
+        acp_v2::ContentBlock::Text(text) => text.text.clone(),
+        acp_v2::ContentBlock::ResourceLink(link) => link.uri.clone(),
+        acp_v2::ContentBlock::Resource(res) => match &res.resource {
+            acp_v2::EmbeddedResourceResource::TextResourceContents(t) => t.text.clone(),
+            acp_v2::EmbeddedResourceResource::BlobResourceContents(b) => b.uri.clone(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
+fn tool_content_text_v2(content: &acp_v2::ToolCallContent) -> String {
+    match content {
+        acp_v2::ToolCallContent::Content(c) => content_block_text_v2(&c.content),
+        acp_v2::ToolCallContent::Diff(diff) => serde_json::to_string(diff).unwrap_or_else(|_| "Edited file".into()),
+        acp_v2::ToolCallContent::Terminal(t) => format!("terminal:{}", t.terminal_id.0),
+        _ => String::new(),
+    }
+}
+
+fn format_json_output(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+async fn load_images_v2(images: Option<&Vec<Value>>) -> Vec<acp_v2::ContentBlock> {
+    let mut blocks = Vec::new();
+    let Some(images) = images else {
+        return blocks;
+    };
+    for image in images {
+        let Some(path) = image.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let mime = image
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("image/png");
+        if let Ok(bytes) = tokio::fs::read(Path::new(path)).await {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            blocks.push(acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(
+                encoded,
+                mime.to_owned(),
+            )));
+        }
+    }
+    blocks
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handles ACP v1 fallback session setup, streaming projection, and cancel"
+)]
+async fn run_v1(
+    cwd: &str,
+    request: &Value,
+    journal: &mut journal::ProtocolSession,
+    output: Arc<dyn OutputSink>,
+    bridge: Arc<mcp::Bridge>,
+    connection: &mut Connection,
+    init: acp_v1::InitializeResponse,
+    stop: &CancellationToken,
+) -> Result<Outcome, Error> {
+    let supports_http_mcp = init.agent_capabilities.mcp_capabilities.http;
+    let supports_load = init.agent_capabilities.load_session;
+    let supports_images = init.agent_capabilities.prompt_capabilities.image;
+
+    let mcp_servers = if supports_http_mcp {
+        vec![acp_v1::McpServer::Http(
+            acp_v1::McpServerHttp::new("maka", bridge.url.clone()).headers(vec![
+                acp_v1::HttpHeader::new("Authorization", format!("Bearer {}", bridge.bearer())),
+            ]),
+        )]
+    } else {
+        Vec::new()
+    };
+
+    let mut resumed = false;
+    let (session_id, mut config_options) =
+        if supports_load && let Some(existing) = journal.native_session().map(str::to_owned) {
+            let req = acp_v1::LoadSessionRequest::new(existing.clone(), cwd)
+                .mcp_servers(mcp_servers.clone());
+            match rpc_simple(connection, req, RPC_TIMEOUT, stop).await {
+                Ok(response) => {
+                    resumed = true;
+                    (existing, response.config_options.unwrap_or_default())
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => {
+                    tracing::warn!(%error, "ACP v1 loadSession failed; creating a fresh session");
+                    let created = rpc_simple(
+                        connection,
+                        acp_v1::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
+                        RPC_TIMEOUT,
+                        stop,
+                    )
+                    .await?;
+                    (
+                        created.session_id.0.to_string(),
+                        created.config_options.unwrap_or_default(),
+                    )
+                }
+            }
+        } else {
+            let created = rpc_simple(
+                connection,
+                acp_v1::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
+                RPC_TIMEOUT,
+                stop,
+            )
+            .await?;
+            (
+                created.session_id.0.to_string(),
+                created.config_options.unwrap_or_default(),
+            )
+        };
+
+    if !resumed && journal.native_session().is_none() {
+        journal.opened(session_id.clone())?;
+    } else if !resumed {
+        journal.replace_session(session_id.clone());
+    }
+
+    configure_v1_options(
+        connection,
+        &session_id,
+        &mut config_options,
+        request["model"].as_str(),
+        request["effort"].as_str(),
+        stop,
+    )
+    .await?;
+
+    let mut message = request["message"].as_str().unwrap_or_default().to_owned();
+    if let Some(update) = journal.instruction_update(request["instructions"].as_str()) {
+        if !update.text.trim().is_empty() {
+            message = format!("{}\n\n{message}", update.text);
+        }
+        journal.confirm_instructions(update).await?;
+    }
+
+    let mut blocks = vec![acp_v1::ContentBlock::from(message)];
+    if supports_images {
+        blocks.extend(load_images_v1(request["images"].as_array()).await);
+    }
+
+    journal
+        .bind_task(NativeTask::CustomAcp {
+            session: session_id.clone(),
+            protocol_version: 1,
+        })
+        .await?;
+    bridge.admit()?;
+
+    let mut projection = V1TurnProjection::new(session_id.clone());
+    let pending = connection
+        .request(acp_v1::PromptRequest::new(session_id.clone(), blocks))
+        .block_task();
+    tokio::pin!(pending);
+
+    let response = loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                let _ = connection.notify(acp_v1::CancelNotification::new(session_id.clone()));
+                let grace = tokio::time::Instant::now() + Duration::from_millis(1500);
+                loop {
+                    let remaining = grace.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = tokio::time::sleep(remaining) => break,
+                        res = &mut connection.run => { let _ = res; break; }
+                        res = &mut pending => { let _ = res; break; }
+                        event = connection.events.recv() => {
+                            let Some(Event::V1Update(update)) = event else { break; };
+                            let _ = projection.handle(*update, output.as_ref()).await;
+                        }
+                    }
+                }
+                projection.finish(output.as_ref()).await?;
+                return Ok(Outcome::Cancelled {
+                    reason: Some("native_stopped".into()),
+                });
+            }
+            res = &mut connection.run => {
+                projection.finish(output.as_ref()).await?;
+                return Err(Error::Provider(match res {
+                    Ok(()) => "ACP agent closed before completing prompt".into(),
+                    Err(error) => error.to_string(),
+                }));
+            }
+            res = &mut pending => {
+                break res.map_err(|error| Error::Provider(error.to_string()))?;
+            }
+            event = connection.events.recv() => {
+                let Some(event) = event else {
+                    projection.finish(output.as_ref()).await?;
+                    return Err(Error::Provider("ACP event channel closed".into()));
+                };
+                if let Event::V1Update(update) = event {
+                    projection.handle(*update, output.as_ref()).await?;
+                }
+            }
+        }
+    };
+    projection.finish(output.as_ref()).await?;
+
+    Ok(match response.stop_reason {
+        acp_v1::StopReason::EndTurn => Outcome::Completed {
+            message_id: projection.last_message_id,
+        },
+        acp_v1::StopReason::Cancelled => Outcome::Cancelled {
+            reason: Some("agent cancelled the prompt".into()),
+        },
+        reason => Outcome::Failed {
+            message: format!("ACP agent stopped before completing: {reason:?}"),
+            code: Some("external_agent_incomplete".into()),
+            recoverable: false,
+        },
+    })
+}
+
+struct V1TurnProjection {
+    session_id: String,
+    active_message: Option<String>,
+    last_message_id: Option<String>,
+    message_seq: u64,
+    tools: BTreeMap<String, ToolState>,
+}
+
+impl V1TurnProjection {
+    fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            active_message: None,
+            last_message_id: None,
+            message_seq: 0,
+            tools: BTreeMap::new(),
+        }
+    }
+
+    async fn emit_delta(
+        &mut self,
+        text: String,
+        thinking: bool,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let id = match &self.active_message {
+            Some(id) => id.clone(),
+            None => {
+                self.message_seq += 1;
+                let id = format!("acp-v1-msg-{}", self.message_seq);
+                sink.emit(Output::MessageStart {
+                    message_id: id.clone(),
+                })
+                .await?;
+                self.active_message = Some(id.clone());
+                id
+            }
+        };
+        if !thinking {
+            self.last_message_id = Some(id.clone());
+        }
+        sink.emit(if thinking {
+            Output::ThinkingDelta {
+                message_id: id,
+                text,
+            }
+        } else {
+            Output::OutputDelta {
+                message_id: id,
+                text,
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn handle(
+        &mut self,
+        notification: acp_v1::SessionNotification,
+        sink: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        if notification.session_id.0.as_ref() != self.session_id {
+            return Ok(());
+        }
+        match notification.update {
+            acp_v1::SessionUpdate::AgentMessageChunk(chunk) => {
+                self.emit_delta(content_block_text_v1(&chunk.content), false, sink)
+                    .await?;
+            }
+            acp_v1::SessionUpdate::AgentThoughtChunk(chunk) => {
+                self.emit_delta(content_block_text_v1(&chunk.content), true, sink)
+                    .await?;
+            }
+            acp_v1::SessionUpdate::ToolCall(call) => {
+                let id = call.tool_call_id.0.to_string();
+                let name = if call.title.trim().is_empty() {
+                    "tool".into()
+                } else {
+                    call.title
+                };
+                let entry = self.tools.entry(id.clone()).or_insert_with(|| ToolState {
+                    started: false,
+                    done: false,
+                    name: name.clone(),
+                });
+                if !entry.started {
+                    entry.started = true;
+                    sink.emit(Output::ToolStart {
+                        tool_call_id: id,
+                        name,
+                        input: call.raw_input.unwrap_or(Value::Null),
+                    })
+                    .await?;
+                }
+            }
+            acp_v1::SessionUpdate::ToolCallUpdate(update) => {
+                let id = update.tool_call_id.0.to_string();
+                let name = update
+                    .fields
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or("tool")
+                    .to_owned();
+                let entry = self.tools.entry(id.clone()).or_insert_with(|| ToolState {
+                    started: false,
+                    done: false,
+                    name: name.clone(),
+                });
+                if !entry.started {
+                    entry.started = true;
+                    sink.emit(Output::ToolStart {
+                        tool_call_id: id.clone(),
+                        name: entry.name.clone(),
+                        input: update.fields.raw_input.clone().unwrap_or(Value::Null),
+                    })
+                    .await?;
+                }
+                if let Some(items) = &update.fields.content {
+                    let text = items
+                        .iter()
+                        .map(tool_content_text_v1)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        sink.emit(Output::ToolProgress {
+                            tool_call_id: id.clone(),
+                            text,
+                        })
+                        .await?;
+                    }
+                }
+                if let Some(status) = update.fields.status {
+                    let (terminal, is_error) = match status {
+                        acp_v1::ToolCallStatus::Completed => (true, false),
+                        acp_v1::ToolCallStatus::Failed => (true, true),
+                        _ => (false, false),
+                    };
+                    if terminal && let Some(state) = self.tools.get_mut(&id) && !state.done {
+                        state.done = true;
+                        let text = update
+                            .fields
+                            .raw_output
+                            .as_ref()
+                            .map(format_json_output)
+                            .unwrap_or_default();
+                        sink.emit(Output::ToolResult {
+                            tool_call_id: id,
+                            text,
+                            is_error,
+                            details: None,
+                        })
+                        .await?;
+                    }
+                }
+            }
+            acp_v1::SessionUpdate::SessionInfoUpdate(info) => {
+                if let Some(title) = info
+                    .title
+                    .value()
+                    .and_then(|raw| maka_session_title::normalize(raw))
+                {
+                    sink.emit(Output::SessionTitle { title }).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self, sink: &dyn OutputSink) -> Result<(), Error> {
+        for (id, state) in &mut self.tools {
+            if state.started && !state.done {
+                state.done = true;
+                sink.emit(Output::ToolResult {
+                    tool_call_id: id.clone(),
+                    text: String::new(),
+                    is_error: false,
+                    details: None,
+                })
+                .await?;
+            }
+        }
+        if let Some(message_id) = self.active_message.take() {
+            sink.emit(Output::MessageEnd { message_id }).await?;
+        }
+        Ok(())
+    }
+}
+
+fn content_block_text_v1(block: &acp_v1::ContentBlock) -> String {
+    match block {
+        acp_v1::ContentBlock::Text(text) => text.text.clone(),
+        acp_v1::ContentBlock::ResourceLink(link) => link.uri.clone(),
+        acp_v1::ContentBlock::Resource(res) => match &res.resource {
+            acp_v1::EmbeddedResourceResource::TextResourceContents(t) => t.text.clone(),
+            acp_v1::EmbeddedResourceResource::BlobResourceContents(b) => b.uri.clone(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
+fn tool_content_text_v1(content: &acp_v1::ToolCallContent) -> String {
+    match content {
+        acp_v1::ToolCallContent::Content(c) => content_block_text_v1(&c.content),
+        acp_v1::ToolCallContent::Diff(diff) => format!("Edited {}", diff.path.display()),
+        acp_v1::ToolCallContent::Terminal(t) => format!("terminal:{}", t.terminal_id.0),
+        _ => String::new(),
+    }
+}
+
+async fn configure_v1_options(
+    connection: &mut Connection,
+    session_id: &str,
+    options: &mut Vec<acp_v1::SessionConfigOption>,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+    stop: &CancellationToken,
+) -> Result<(), Error> {
+    let pairs = [
+        (
+            acp_v1::SessionConfigOptionCategory::Model,
+            requested_model.filter(|m| *m != DEFAULT_MODEL_ID),
+        ),
+        (
+            acp_v1::SessionConfigOptionCategory::ThoughtLevel,
+            requested_effort,
+        ),
+    ];
+    for (category, desired) in pairs {
+        let Some(desired) = desired else {
+            continue;
+        };
+        let Some(opt) = options.iter().find(|opt| opt.category == Some(category.clone())) else {
+            continue;
+        };
+        let acp_v1::SessionConfigKind::Select(select) = &opt.kind else {
+            continue;
+        };
+        if select.current_value.0.as_ref() == desired {
+            continue;
+        }
+        let valid = match &select.options {
+            acp_v1::SessionConfigSelectOptions::Ungrouped(items) => {
+                items.iter().any(|i| i.value.0.as_ref() == desired)
+            }
+            acp_v1::SessionConfigSelectOptions::Grouped(groups) => groups
+                .iter()
+                .any(|g| g.options.iter().any(|i| i.value.0.as_ref() == desired)),
+            _ => false,
+        };
+        if !valid {
+            continue;
+        }
+        let req = acp_v1::SetSessionConfigOptionRequest::new(
+            session_id.to_owned(),
+            opt.id.clone(),
+            acp_v1::SessionConfigValueId::new(desired.to_owned()),
+        );
+        let response = rpc_simple(connection, req, RPC_TIMEOUT, stop).await?;
+        *options = response.config_options;
+    }
+    Ok(())
+}
+
+async fn load_images_v1(images: Option<&Vec<Value>>) -> Vec<acp_v1::ContentBlock> {
+    let mut blocks = Vec::new();
+    let Some(images) = images else {
+        return blocks;
+    };
+    for image in images {
+        let Some(path) = image.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let mime = image
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("image/png");
+        if let Ok(bytes) = tokio::fs::read(Path::new(path)).await {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            blocks.push(acp_v1::ContentBlock::Image(acp_v1::ImageContent::new(
+                encoded,
+                mime.to_owned(),
+            )));
+        }
+    }
+    blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn node_script_command(dir: &Path, filename: &str, source: &str) -> NativeCommand {
+        let script = dir.join(filename);
+        fs::write(&script, source).expect("write mock ACP script");
+        NativeCommand {
+            executable: "node".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn negotiates_v2_and_uses_auth_options_and_quota() {
+        let dir = TempDir::new().expect("temp dir");
+        let v2_agent = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 2,
+        info: { name: 'mock-v2', version: '2.1.0', title: 'Mock ACP v2' },
+        capabilities: {
+          auth: { status: {} },
+          quota: {},
+          session: {
+            options: {},
+            systemPrompt: {},
+            mcp: { http: {} },
+            delete: {},
+          },
+        },
+        authMethods: [],
+      },
+    });
+  } else if (method === 'auth/status') {
+    send({ jsonrpc: '2.0', id, result: { state: 'authenticated', accounts: [] } });
+  } else if (method === 'session/options') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        configOptions: [
+          {
+            configId: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'v2-pro',
+            options: [
+              { value: 'v2-pro', name: 'V2 Pro' },
+              { value: 'v2-fast', name: 'V2 Fast' },
+            ],
+          },
+          {
+            configId: 'thought',
+            name: 'Thinking',
+            category: 'thought_level',
+            type: 'select',
+            currentValue: 'medium',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' },
+            ],
+          },
+        ],
+      },
+    });
+  } else if (method === 'quota/status') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        pools: [
+          {
+            poolId: 'primary',
+            label: 'Primary',
+            meters: [
+              { meterId: '5h', label: '5h', usedPercent: 25.0, window: '5h' },
+            ],
+          },
+        ],
+      },
+    });
+  } else if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'session/new must not be called when session/options is advertised' } });
+  } else {
+    send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'unknown method ' + method } });
+  }
+});
+"#;
+        let cmd = node_script_command(dir.path(), "mock_v2.cjs", v2_agent);
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let discovered = discover(
+            "mock-v2",
+            "Mock V2",
+            &cmd,
+            &cwd,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("v2 discovery succeeds");
+
+        assert_eq!(discovered["protocolVersion"], "ACP v2", "discovered={discovered}");
+        assert_eq!(discovered["usageLimits"], true);
+        assert_eq!(discovered["installation"]["kind"], "available");
+        assert_eq!(discovered["authentication"]["kind"], "authenticated");
+        assert_eq!(discovered["models"]["kind"], "ok");
+        let models = discovered["models"]["models"].as_array().expect("models array");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["id"], "v2-pro");
+        assert_eq!(models[0]["effortLevels"], json!(["low", "medium", "high"]));
+        assert_eq!(models[0]["defaultEffort"], "medium");
+
+        let limits = usage_limits(&cmd, &cwd, CancellationToken::new())
+            .await
+            .expect("v2 quota query succeeds");
+        assert_eq!(limits["kind"], "ready");
+        let list = limits["limits"].as_array().expect("limits array");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["kind"], "window");
+        assert_eq!(list[0]["usedPercent"], 25.0);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_v1_automatically() {
+        let dir = TempDir::new().expect("temp dir");
+        let v1_agent = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'mock-v1', version: '1.0.0', title: 'Mock ACP v1' },
+        agentCapabilities: {},
+        authMethods: [],
+      },
+    });
+  } else if (method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        sessionId: 'sess-v1-1',
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'v1-base',
+            options: [{ value: 'v1-base', name: 'V1 Base' }],
+          },
+        ],
+      },
+    });
+  } else {
+    send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'unknown method ' + method } });
+  }
+});
+"#;
+        let cmd = node_script_command(dir.path(), "mock_v1.cjs", v1_agent);
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let discovered = discover(
+            "mock-v1",
+            "Mock V1",
+            &cmd,
+            &cwd,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("v1 discovery succeeds");
+
+        assert_eq!(discovered["protocolVersion"], "ACP v1", "discovered={discovered}");
+        assert_eq!(discovered["usageLimits"], false);
+        assert_eq!(discovered["installation"]["kind"], "available");
+        assert_eq!(discovered["models"]["kind"], "ok");
+        let models = discovered["models"]["models"].as_array().expect("models array");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "v1-base");
+    }
+
+    struct VecSink(tokio::sync::Mutex<Vec<Output>>);
+    impl OutputSink for VecSink {
+        fn emit(&self, output: Output) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async move {
+                self.0.lock().await.push(output);
+                Ok(())
+            })
+        }
+    }
+
+    struct ChannelSteer {
+        rx: tokio::sync::mpsc::Receiver<Value>,
+        buffered: Option<Value>,
+    }
+    impl V2SteerSource for ChannelSteer {
+        fn ready(&self) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async {
+                if self.buffered.is_some() {
+                    return Ok(());
+                }
+                std::future::pending().await
+            })
+        }
+        fn take(&mut self) -> BoxFuture<'_, Result<Option<Value>, Error>> {
+            Box::pin(async { Ok(self.buffered.take().or_else(|| self.rx.try_recv().ok())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_turn_supports_mid_turn_steer_and_content_tool_result() {
+        let dir = TempDir::new().expect("temp dir");
+        // Models the real ACP v2 timing observed in oi: second prompt is acknowledged
+        // right after the first segment goes idle, then runs a follow-up segment.
+        let steer_agent = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+let queuedSteer = null;
+let promptCount = 0;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method, params } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 2,
+        info: { name: 'mock-steer', version: '2.0.0' },
+        capabilities: { session: {} },
+        authMethods: [],
+      },
+    });
+  } else if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 's_steer', configOptions: [] } });
+  } else if (method === 'session/prompt') {
+    promptCount += 1;
+    if (promptCount === 1) {
+      send({ jsonrpc: '2.0', id, result: { messageId: 'u1' } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_steer', update: { sessionUpdate: 'state_update', state: 'running' } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_steer', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', title: 'bash', status: 'in_progress', rawInput: { cmd: 'echo hi' } } } });
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_steer', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'tool-out' } }] } } });
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_steer', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'part1' } } } });
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_steer', update: { sessionUpdate: 'usage_update', used: 1200, size: 128000 } } });
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_steer', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+        if (queuedSteer) {
+          const s = queuedSteer;
+          queuedSteer = null;
+          send({ jsonrpc: '2.0', id: s.id, result: { messageId: 'u2' } });
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_steer', update: { sessionUpdate: 'state_update', state: 'running' } } });
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_steer', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: 'steered:' + s.text } } } });
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_steer', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+        }
+      }, 150);
+    } else {
+      queuedSteer = { id, text: params.prompt[0].text };
+    }
+  } else if (method === 'session/close') {
+    send({ jsonrpc: '2.0', id, result: {} });
+  }
+});
+"#;
+        let cmd = node_script_command(dir.path(), "mock_steer.cjs", steer_agent);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let resolved = runtime::resolve(&cmd, &cwd).await.require().expect("node resolved");
+        let spec = SpawnSpec {
+            executable: resolved.executable,
+            cwd: cwd.clone(),
+            args: cmd.args.clone(),
+            env: cmd.env.clone(),
+        };
+        let children = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = Connection::from_spawner(spec, children.clone());
+        let stop = CancellationToken::new();
+        wait_initialized(&mut conn, DISCOVERY_TIMEOUT, &stop)
+            .await
+            .expect("init");
+        let created = rpc_simple(&mut conn, acp_v2::NewSessionRequest::new(&cwd), RPC_TIMEOUT, &stop)
+            .await
+            .expect("session/new");
+        let session_id = created.session_id.0.to_string();
+        let mut projection = V2TurnProjection::new(session_id.clone(), Some("v2-pro".into()));
+        let sink = VecSink(tokio::sync::Mutex::new(Vec::new()));
+        let (_tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut steer = ChannelSteer {
+            rx,
+            buffered: Some(json!({"message": "STEER_NOW", "images": []})),
+        };
+        let outcome = drive_v2_turn(
+            &mut conn,
+            &session_id,
+            vec![acp_v2::ContentBlock::from("initial")],
+            false,
+            &mut projection,
+            &sink,
+            &mut steer,
+            &stop,
+        )
+        .await
+        .expect("v2 steered turn succeeds");
+        conn.close();
+        kill_probe_children(&children).await;
+
+        let events_dbg = sink.0.lock().await;
+        assert!(
+            matches!(outcome, Outcome::Completed { message_id: Some(ref id) } if id == "m2"),
+            "outcome={outcome:?}, events={events_dbg:?}"
+        );
+        drop(events_dbg);
+        let events = sink.0.lock().await;
+        assert!(events.iter().any(|e| matches!(e, Output::ToolResult { tool_call_id, text, is_error: false, .. } if tool_call_id == "tc1" && text == "tool-out")));
+        assert!(events.iter().any(|e| matches!(e, Output::OutputDelta { text, .. } if text == "steered:STEER_NOW")));
+        assert!(events.iter().any(|e| matches!(e, Output::ContextUsage(u) if u.used == 1200 && u.window.get() == 128000)));
+    }
+
+    #[test]
+    fn custom_acp_config_validation_rejects_reserved_and_accepts_valid() {
+        let valid = maka_agent_api::executor::CustomAcpAgent {
+            name: "OpenCode".into(),
+            enabled: true,
+            executable: "opencode".into(),
+            args: vec!["acp".into()],
+            env: BTreeMap::new(),
+        };
+        assert!(valid.validate("opencode").is_ok());
+        assert!(valid.validate("codex").is_err());
+        assert!(valid.validate("claude").is_err());
+        assert!(valid.validate("antigravity").is_err());
+
+        let legacy: ExternalConfiguration =
+            serde_json::from_value(json!({"runtimes": {"codex": true}})).expect("legacy config");
+        assert!(legacy.acp_agents.is_empty());
+        assert!(legacy.has_enabled_runtime());
+    }
+}

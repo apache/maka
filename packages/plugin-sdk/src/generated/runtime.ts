@@ -565,6 +565,10 @@ export type SettingValue =
       value: boolean;
     }
   | {
+      kind: 'json';
+      value: unknown;
+    }
+  | {
       kind: 'null';
     };
 export type BindingConsumer =
@@ -989,7 +993,7 @@ export type AgentGlobalInstructionsUpdated =
   | {
       kind: 'unavailable';
     };
-export type AgentNativeRuntime = 'antigravity' | 'codex' | 'claude';
+export type AgentExternalRuntimeKind = 'native' | 'acp';
 export type AgentExternalAgentsState =
   | {
       kind: 'disabled';
@@ -6292,11 +6296,14 @@ export interface ExecutorSetupBinding {
   member?: number;
 }
 /**
- * Explicit opt-in to the three CLIs' native full-access tools and permissions.
+ * Explicit opt-in to native CLI and custom external ACP agents' full-access permissions.
  */
 export interface AgentExternalConfiguration {
   runtimes?: AgentNativeRuntimeSwitches;
   commands?: AgentNativeCommands;
+  acpAgents?: {
+    [k: string]: AgentCustomAcpAgent | undefined;
+  };
 }
 export interface AgentNativeRuntimeSwitches {
   antigravity?: boolean;
@@ -6312,6 +6319,15 @@ export interface AgentNativeCommands {
  * Ordinary launch overrides. Authentication remains in the native CLI login store.
  */
 export interface AgentNativeCommand {
+  executable: string;
+  args?: string[];
+  env?: {
+    [k: string]: string | undefined;
+  };
+}
+export interface AgentCustomAcpAgent {
+  name: string;
+  enabled?: boolean;
   executable: string;
   args?: string[];
   env?: {
@@ -6615,14 +6631,18 @@ export interface AgentDataSource {
   namespace: InstanceId;
 }
 export interface AgentExternalRuntimeOption {
-  id: AgentNativeRuntime;
+  id: string;
   name: string;
+  kind: AgentExternalRuntimeKind;
   enabled: boolean;
   usageLimits: boolean;
+  acp?: AgentCustomAcpAgent | null;
 }
 export interface AgentExternalRuntime {
   id: string;
   name: string;
+  protocolVersion?: string | null;
+  usageLimits?: boolean;
   installation: AgentExternalInstallation;
   authentication: AgentExternalAuthentication;
   models: AgentExternalModels;

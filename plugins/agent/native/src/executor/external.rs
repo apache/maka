@@ -19,7 +19,7 @@
 
 use super::*;
 use catalog::Catalog;
-use maka_agent_api::executor::{ExternalConfiguration, NativeCommand, NativeRuntime};
+use maka_agent_api::executor::{ExternalConfiguration, ExternalRuntime, NativeCommand, NativeRuntime};
 use maka_agent_ports::executor::RootSettlementOwner;
 use maka_agent_ports::executor::{Outcome, Request};
 use std::{
@@ -34,6 +34,7 @@ mod attachments;
 pub(super) mod catalog;
 mod claude;
 mod codex;
+mod custom_acp;
 mod discovery;
 mod history;
 mod journal;
@@ -75,6 +76,10 @@ pub(crate) enum NativeTask {
     AntigravityAcp {
         session: String,
         prompt_id: u64,
+    },
+    CustomAcp {
+        session: String,
+        protocol_version: u8,
     },
 }
 
@@ -177,7 +182,9 @@ struct AgyUpdateState {
 }
 
 pub(crate) struct External {
-    commands: BTreeMap<NativeRuntime, NativeCommand>,
+    commands: BTreeMap<ExternalRuntime, NativeCommand>,
+    names: BTreeMap<ExternalRuntime, String>,
+    acp_protocols: std::sync::RwLock<BTreeMap<String, u8>>,
     queries: Arc<maka_plugin_core::work::resources::Resources>,
     catalog: tokio::sync::Mutex<Catalog>,
     catalog_changes: tokio::sync::watch::Sender<()>,
@@ -185,7 +192,7 @@ pub(crate) struct External {
     #[cfg(windows)]
     agy_update: std::sync::Mutex<AgyUpdateState>,
     stop: CancellationToken,
-    endpoints: tokio::sync::Mutex<BTreeMap<(String, NativeRuntime), Arc<mcp::Endpoint>>>,
+    endpoints: tokio::sync::Mutex<BTreeMap<(String, ExternalRuntime), Arc<mcp::Endpoint>>>,
     root: Arc<RootStore>,
     sessions: maka_host_runtime::storage::Storage,
     package: String,
@@ -201,6 +208,7 @@ impl External {
             .persistence()
             .ok_or("External agents require persistence")?;
         let mut commands = BTreeMap::new();
+        let mut names = BTreeMap::new();
         for runtime in configuration.enabled_runtimes() {
             let command =
                 configuration
@@ -212,8 +220,22 @@ impl External {
                         env: BTreeMap::new(),
                     });
             runtime::validate_command(runtime, &command)?;
-            commands.insert(runtime, command);
+            let key = ExternalRuntime::Native(runtime);
+            commands.insert(key.clone(), command);
+            names.insert(key, runtime.name().into());
         }
+        for (id, agent) in &configuration.acp_agents {
+            agent.validate(id)?;
+            if agent.enabled {
+                let key = ExternalRuntime::Acp(id.clone());
+                commands.insert(key.clone(), agent.as_command());
+                names.insert(key, agent.name.clone());
+            }
+        }
+        let basis_commands: BTreeMap<&str, (&str, &NativeCommand)> = commands
+            .iter()
+            .map(|(k, cmd)| (k.as_str(), (names[k].as_str(), cmd)))
+            .collect();
         let root = persistence
             .store()
             .owned_root()
@@ -226,7 +248,7 @@ impl External {
                 persistence.source().deployment,
                 context.activation().instance(),
                 context.package(),
-                &commands,
+                &basis_commands,
             ))
             .map_err(|e| e.to_string())?,
         ));
@@ -249,6 +271,8 @@ impl External {
         );
         Ok(Arc::new(Self {
             commands,
+            names,
+            acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
             sessions,
             queries: Arc::default(),
             catalog: tokio::sync::Mutex::new(Catalog::default()),
@@ -322,21 +346,26 @@ impl External {
             },
             diagnostic,
         };
-        let runtime = match &binding.task {
-            NativeTask::Codex { .. } => NativeRuntime::Codex,
-            NativeTask::AntigravityAcp { .. } => NativeRuntime::Antigravity,
+        let runtime_matches = match &binding.task {
+            NativeTask::Codex { .. } => {
+                request.settings.runtime.as_deref() == Some(NativeRuntime::Codex.as_str())
+            }
+            NativeTask::AntigravityAcp { .. } => {
+                request.settings.runtime.as_deref() == Some(NativeRuntime::Antigravity.as_str())
+            }
             NativeTask::Claude { .. }
             | NativeTask::ClaudePty { .. }
-            | NativeTask::ClaudeStream { .. } => NativeRuntime::Claude,
-        };
-        if !binding.supported()
-            || request
+            | NativeTask::ClaudeStream { .. } => {
+                request.settings.runtime.as_deref() == Some(NativeRuntime::Claude.as_str())
+            }
+            NativeTask::CustomAcp { .. } => request
                 .settings
                 .runtime
                 .as_deref()
-                .and_then(|runtime| runtime.parse::<NativeRuntime>().ok())
-                != Some(runtime)
-        {
+                .and_then(|id| ExternalRuntime::parse(id).ok())
+                .is_some_and(|rt| matches!(rt, ExternalRuntime::Acp(_))),
+        };
+        if !binding.supported() || !runtime_matches {
             return Ok(blocked(
                 "Original native binding protocol or runtime does not match this task".into(),
             ));
@@ -421,14 +450,40 @@ impl External {
         lifecycle.closed(outcome.clone()).await?;
         Ok(NativeTaskObservation::Known { outcome })
     }
-    pub(super) fn has_runtime(&self, runtime: NativeRuntime) -> bool {
-        self.commands.contains_key(&runtime)
+    pub(super) fn has_runtime(&self, runtime: &ExternalRuntime) -> bool {
+        self.commands.contains_key(runtime)
     }
-    pub(super) fn require_runtime(&self, runtime: Option<&str>) -> Result<NativeRuntime, Error> {
-        let runtime = runtime
-            .ok_or_else(|| Error::Invalid("External agent requires a runtime selection".into()))?
-            .parse::<NativeRuntime>()
-            .map_err(Error::Invalid)?;
+    pub(super) fn display_name(&self, runtime: &ExternalRuntime) -> String {
+        self.names
+            .get(runtime)
+            .cloned()
+            .unwrap_or_else(|| runtime.as_str().to_owned())
+    }
+    pub(super) fn record_acp_protocol(&self, id: &str, version: u8) {
+        self.acp_protocols
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_owned(), version);
+    }
+    pub(super) fn has_acp_runtime(&self, id: &str) -> bool {
+        self.commands
+            .contains_key(&ExternalRuntime::Acp(id.to_owned()))
+    }
+    pub(super) fn supports_acp_steer(&self, id: &str) -> bool {
+        self.acp_protocols
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .copied()
+            == Some(2)
+    }
+    pub(super) fn require_runtime(&self, runtime: Option<&str>) -> Result<ExternalRuntime, Error> {
+        let runtime = ExternalRuntime::parse(
+            runtime.ok_or_else(|| {
+                Error::Invalid("External agent requires a runtime selection".into())
+            })?,
+        )
+        .map_err(Error::Invalid)?;
         if !self.commands.contains_key(&runtime) {
             return Err(Error::Invalid(format!(
                 "External agent runtime is not enabled: {}",
@@ -463,8 +518,10 @@ impl External {
                 self.status(cwd, selected, refresh, cancellation).await
             }
             "usage_limits" => {
-                let Some(runtime) = selected.filter(|runtime| runtime.reports_usage_limits())
-                else {
+                let Some(runtime) = selected.filter(|runtime| match runtime {
+                    ExternalRuntime::Native(native) => native.reports_usage_limits(),
+                    ExternalRuntime::Acp(_) => true,
+                }) else {
                     return Err(Error::Invalid(
                         "Usage limits require a supported runtime".into(),
                     ));
@@ -485,7 +542,7 @@ impl External {
     async fn read_catalog<T>(
         self: &Arc<Self>,
         cwd: String,
-        selected: Option<NativeRuntime>,
+        selected: Option<ExternalRuntime>,
         read: catalog::Read,
         force_refresh: bool,
         cancellation: CancellationToken,
@@ -504,8 +561,8 @@ impl External {
             &cwd,
             self.commands
                 .keys()
-                .copied()
-                .filter(|runtime| selected.is_none_or(|selected| selected == *runtime)),
+                .cloned()
+                .filter(|runtime| selected.as_ref().is_none_or(|selected| selected == runtime)),
             read != catalog::Read::Snapshot,
         );
         for runtime in work {
@@ -515,10 +572,17 @@ impl External {
                 let result = owner
                     .discover(
                         cwd,
-                        DiscoverWork::Runtime(runtime),
+                        DiscoverWork::Runtime(runtime.clone()),
                         owner.stop.child_token(),
                     )
                     .await;
+                if let ExternalRuntime::Acp(id) = &runtime
+                    && let Ok(value) = &result
+                    && let Some(proto) = value.get("protocolVersion").and_then(Value::as_str)
+                {
+                    let version = if proto.contains("v2") { 2 } else { 1 };
+                    owner.record_acp_protocol(id, version);
+                }
                 owner
                     .catalog
                     .lock()
@@ -552,12 +616,13 @@ impl External {
     pub(super) async fn catalog(
         self: &Arc<Self>,
         cwd: String,
-        selected: Option<NativeRuntime>,
+        selected: Option<ExternalRuntime>,
         read: catalog::Read,
         cancellation: CancellationToken,
     ) -> Result<(Vec<Value>, bool, bool), Error> {
+        let selected_for_extract = selected.clone();
         self.read_catalog(cwd, selected, read, false, cancellation, |cache| {
-            let snapshot = cache.snapshot(selected);
+            let snapshot = cache.snapshot(selected_for_extract.as_ref());
             let refreshing = snapshot.1;
             (snapshot, refreshing)
         })
@@ -567,10 +632,11 @@ impl External {
     async fn status(
         self: &Arc<Self>,
         cwd: String,
-        selected: Option<NativeRuntime>,
+        selected: Option<ExternalRuntime>,
         refresh: bool,
         cancellation: CancellationToken,
     ) -> Result<Value, Error> {
+        let selected_for_extract = selected.clone();
         let records = self
             .read_catalog(
                 cwd,
@@ -579,15 +645,21 @@ impl External {
                 refresh,
                 cancellation,
                 |cache| {
-                    let (_, refreshing, _) = cache.snapshot(selected);
-                    let records =
-                        if refreshing {
-                            Vec::new()
-                        } else {
-                            cache.status_records(self.commands.keys().copied().filter(|runtime| {
-                                selected.is_none_or(|selected| selected == *runtime)
-                            }))
-                        };
+                    let (_, refreshing, _) = cache.snapshot(selected_for_extract.as_ref());
+                    let records = if refreshing {
+                        Vec::new()
+                    } else {
+                        cache.status_records(
+                            self.commands
+                                .keys()
+                                .filter(|runtime| {
+                                    selected_for_extract
+                                        .as_ref()
+                                        .is_none_or(|selected| selected == *runtime)
+                                })
+                                .map(|runtime| (runtime.clone(), self.display_name(runtime))),
+                        )
+                    };
                     (records, refreshing)
                 },
             )
@@ -598,7 +670,7 @@ impl External {
     async fn usage_limits(
         self: &Arc<Self>,
         cwd: String,
-        runtime: NativeRuntime,
+        runtime: ExternalRuntime,
         force_refresh: bool,
         cancellation: CancellationToken,
     ) -> Result<Value, Error> {
@@ -608,7 +680,7 @@ impl External {
             if cancellation.is_cancelled() || self.stop.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            match cache.prepare(&cwd, runtime, force_refresh, Instant::now()) {
+            match cache.prepare(&cwd, runtime.clone(), force_refresh, Instant::now()) {
                 UsagePlan::Cached(value) => return Ok(value),
                 UsagePlan::Wait(rx) => rx,
                 UsagePlan::Fetch { tx, rx } => {
@@ -618,7 +690,7 @@ impl External {
                         let result = owner
                             .discover(
                                 fetch_cwd.clone(),
-                                DiscoverWork::UsageLimits(runtime),
+                                DiscoverWork::UsageLimits(runtime.clone()),
                                 owner.stop.child_token(),
                             )
                             .await;
@@ -665,8 +737,15 @@ impl External {
             let work = async {
                 match work_kind {
                     DiscoverWork::Runtime(runtime) => {
-                        discovery::discover_runtime(&owner.commands, &cwd, runtime, cancel.clone())
-                            .await
+                        let name = owner.display_name(&runtime);
+                        discovery::discover_runtime(
+                            &owner.commands,
+                            &name,
+                            &cwd,
+                            runtime,
+                            cancel.clone(),
+                        )
+                        .await
                     }
                     DiscoverWork::UsageLimits(runtime) => {
                         discovery::usage_limits(&owner.commands, &cwd, runtime, cancel.clone())
@@ -700,7 +779,7 @@ impl External {
         &self,
         conversation: &str,
         session: &str,
-        runtime: NativeRuntime,
+        runtime: ExternalRuntime,
     ) -> Result<Arc<mcp::Endpoint>, Error> {
         let mut endpoints = self.endpoints.lock().await;
         if self.stop.is_cancelled() {
@@ -750,7 +829,7 @@ impl External {
     }
     async fn finish_endpoints(
         &self,
-        selected: Vec<((String, NativeRuntime), Arc<mcp::Endpoint>)>,
+        selected: Vec<((String, ExternalRuntime), Arc<mcp::Endpoint>)>,
     ) -> Result<(), String> {
         let mut failure = None;
         for (key, endpoint) in selected {
@@ -774,7 +853,10 @@ impl External {
         if self.stop.is_cancelled() {
             return;
         }
-        let Some(config) = self.commands.get(&NativeRuntime::Antigravity) else {
+        let Some(config) = self
+            .commands
+            .get(&ExternalRuntime::Native(NativeRuntime::Antigravity))
+        else {
             return;
         };
         {
@@ -1220,7 +1302,7 @@ impl Call {
         )
         .await;
         #[cfg(windows)]
-        if runtime == NativeRuntime::Antigravity
+        if runtime == ExternalRuntime::Native(NativeRuntime::Antigravity)
             && matches!(result, Ok(Outcome::Completed { .. }))
             && !cancellation.is_cancelled()
             && !binding.observation_retired().is_cancelled()
@@ -1232,8 +1314,8 @@ impl Call {
 }
 
 enum DiscoverWork {
-    Runtime(NativeRuntime),
-    UsageLimits(NativeRuntime),
+    Runtime(ExternalRuntime),
+    UsageLimits(ExternalRuntime),
 }
 
 const USAGE_LIMITS_TTL: Duration = Duration::from_secs(30);
@@ -1243,7 +1325,7 @@ type UsageOutcome = Option<Result<Value, Error>>;
 
 #[derive(Default)]
 struct UsageLimitsCache {
-    entries: BTreeMap<(String, NativeRuntime), UsageState>,
+    entries: BTreeMap<(String, ExternalRuntime), UsageState>,
 }
 
 enum UsageState {
@@ -1269,7 +1351,7 @@ impl UsageLimitsCache {
     fn prepare(
         &mut self,
         cwd: &str,
-        runtime: NativeRuntime,
+        runtime: ExternalRuntime,
         force_refresh: bool,
         now: Instant,
     ) -> UsagePlan {
@@ -1303,7 +1385,7 @@ impl UsageLimitsCache {
     fn complete(
         &mut self,
         cwd: &str,
-        runtime: NativeRuntime,
+        runtime: ExternalRuntime,
         tx: tokio::sync::watch::Sender<UsageOutcome>,
         result: Result<Value, Error>,
         now: Instant,

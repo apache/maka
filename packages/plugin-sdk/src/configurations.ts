@@ -329,7 +329,8 @@ export const configurations = {
         required: ['import'],
       },
       AgentExternalConfiguration: {
-        description: "Explicit opt-in to the three CLIs' native full-access tools and permissions.",
+        description:
+          "Explicit opt-in to native CLI and custom external ACP agents' full-access permissions.",
         type: 'object',
         properties: {
           runtimes: {
@@ -342,6 +343,13 @@ export const configurations = {
           },
           commands: {
             $ref: '#/$defs/AgentNativeCommands',
+            default: {},
+          },
+          acpAgents: {
+            type: 'object',
+            additionalProperties: {
+              $ref: '#/$defs/AgentCustomAcpAgent',
+            },
             default: {},
           },
         },
@@ -427,6 +435,39 @@ export const configurations = {
         },
         additionalProperties: false,
         required: ['executable'],
+      },
+      AgentCustomAcpAgent: {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+            minLength: 1,
+          },
+          enabled: {
+            type: 'boolean',
+            default: true,
+          },
+          executable: {
+            type: 'string',
+            minLength: 1,
+          },
+          args: {
+            type: 'array',
+            items: {
+              type: 'string',
+            },
+            default: [],
+          },
+          env: {
+            type: 'object',
+            additionalProperties: {
+              type: 'string',
+            },
+            default: {},
+          },
+        },
+        additionalProperties: false,
+        required: ['name', 'executable'],
       },
       AgentWorkspacePermissions: {
         type: 'object',

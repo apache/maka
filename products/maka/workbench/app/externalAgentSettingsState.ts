@@ -45,6 +45,143 @@ type Basis = { source: DeploymentRef; target: Target };
 type Binding = { kind: 'current' | 'refreshing' } | { kind: 'failed'; message: string };
 class BasisMismatchError extends UiError {}
 export type ExternalAgentAction = { view: number };
+
+export type CustomAcpEditorState = {
+  mode: 'add' | 'edit';
+  basis: Basis;
+  id: string;
+  name: string;
+  executable: string;
+  argsText: string;
+  envText: string;
+  enabled: boolean;
+  wasEnabled: boolean;
+  acknowledged: boolean;
+  error: string | null;
+};
+
+export type CustomAcpRemoveState = {
+  basis: Basis;
+  id: string;
+  name: string;
+};
+
+const RESERVED_RUNTIME_IDS = new Set(['antigravity', 'codex', 'claude']);
+
+export function parseCommandArgs(input: string): { args: string[]; error: string | null } {
+  const args: string[] = [];
+  let current = '';
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < input.length) {
+        current += input[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < input.length) {
+      current += input[i + 1]!;
+      i += 1;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        args.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (quote) {
+    return { args: [], error: tr('Unterminated quote in arguments.') };
+  }
+  if (inToken) args.push(current);
+  return { args, error: null };
+}
+
+export function formatCommandArgs(args: readonly string[]): string {
+  return args
+    .map((arg) =>
+      arg.length === 0 || /[\s"'\\]/.test(arg)
+        ? `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+        : arg,
+    )
+    .join(' ');
+}
+
+export function parseEnvLines(input: string): {
+  env: Record<string, string>;
+  error: string | null;
+} {
+  const env: Record<string, string> = {};
+  const lines = input.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) {
+      return {
+        env: {},
+        error: tr('Environment variables must use KEY=VALUE format (line {line}).', {
+          line: index + 1,
+        }),
+      };
+    }
+    const key = line.slice(0, eq).trim();
+    const value = line.slice(eq + 1);
+    if (!key || /[=\u0000-\u001f\u007f]/.test(key)) {
+      return {
+        env: {},
+        error: tr('Invalid environment variable name on line {line}.', { line: index + 1 }),
+      };
+    }
+    env[key] = value;
+  }
+  return { env, error: null };
+}
+
+export function formatEnvLines(env: Record<string, string | undefined> | undefined): string {
+  if (!env) return '';
+  return Object.keys(env)
+    .filter((key) => env[key] !== undefined)
+    .sort()
+    .map((key) => `${key}=${env[key]!}`)
+    .join('\n');
+}
+
+function deriveAcpId(name: string, executable: string, existingIds: ReadonlySet<string>): string {
+  const source = name.trim() || executable.trim();
+  const baseSlug = source
+    .toLowerCase()
+    .replace(/[^a-z0-9._:-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+$/, '')
+    .slice(0, 48);
+  const base = baseSlug || 'acp-agent';
+  if (!RESERVED_RUNTIME_IDS.has(base) && !existingIds.has(base)) return base;
+  for (let suffix = 2; suffix < 1000; suffix += 1) {
+    const candidate = `${base.slice(0, 56)}-${suffix}`;
+    if (!RESERVED_RUNTIME_IDS.has(candidate) && !existingIds.has(candidate)) return candidate;
+  }
+  return `acp-${Date.now()}`;
+}
+
 export function createExternalAgentSettings(
   host: Host,
   operations: SettingsOperations,
@@ -63,6 +200,8 @@ export function createExternalAgentSettings(
     name: string;
     acknowledged: boolean;
   } | null>(null);
+  const editor = signal<CustomAcpEditorState | null>(null);
+  const removeTarget = signal<CustomAcpRemoveState | null>(null);
   const binding = signal<Binding>({ kind: 'current' });
   const readFailure = signal<string | null>(null);
   const reading = signal(false);
@@ -116,6 +255,8 @@ export function createExternalAgentSettings(
     const observed = configuration();
     if (observed?.current) configuration.set({ basis: observed.basis, current: false });
     confirmation.set(null);
+    editor.set(null);
+    removeTarget.set(null);
     catalog.set(null);
   };
   const invalidate = () => {
@@ -232,22 +373,30 @@ export function createExternalAgentSettings(
               !alive ||
               !active() ||
               token !== refreshToken ||
-              binding().kind !== 'current'
+              !runtimes().some((item) => item.id === enabledToCheck && item.enabled)
             )
               return;
-            const runtimeStatus = statuses().find((item) => item.id === enabledToCheck);
-            if (runtimeStatus?.installation.kind === 'available') onEnabled?.(enabledToCheck);
+            const status = statuses().find((item) => item.id === enabledToCheck);
+            if (
+              !status ||
+              status.installation.kind !== 'available' ||
+              status.authentication.kind === 'unauthenticated' ||
+              status.models.kind === 'unauthenticated' ||
+              status.models.kind === 'error'
+            )
+              return;
+            onEnabled?.(enabledToCheck);
           });
         }
-        return true;
+        if (!refreshQueued) return true;
       }
       return false;
     };
-    const loop = runLoop().finally(() => {
-      if (refreshLoop === loop) refreshLoop = null;
+    const running = runLoop().finally(() => {
+      if (refreshLoop === running) refreshLoop = null;
     });
-    refreshLoop = loop;
-    return loop;
+    refreshLoop = running;
+    return running;
   };
   const failBasis = (error: BasisMismatchError) =>
     batch(() => {
@@ -256,11 +405,14 @@ export function createExternalAgentSettings(
     });
   const changed = () =>
     new BasisMismatchError('These settings changed elsewhere. Reload before saving again.');
-  const verify = async (original: Basis, request: ExternalAgentAction) => {
+  const verify = async (original: Basis, request: ExternalAgentAction): Promise<boolean> => {
     try {
-      const observed = await observeBasis();
+      const latest = await observeBasis();
       if (!current(request)) return false;
-      if (!sameValue(original, observed)) throw changed();
+      if (!sameValue(latest.source, original.source) || !sameValue(latest.target, original.target)) {
+        failBasis(changed());
+        return false;
+      }
       return true;
     } catch (error) {
       if (!current(request)) return false;
@@ -268,6 +420,29 @@ export function createExternalAgentSettings(
       failBasis(error);
       return false;
     }
+  };
+  const commitChanges = async (
+    original: Basis,
+    changes: SettingChange[],
+    enabledRuntime?: string,
+  ) => {
+    const result: ManagementResultForDeploymentRef = await operations.mutate(
+      'management',
+      'configureBatch',
+      {
+        expectedRevision: original.source.revision,
+        edits: [{ instance: original.target.instance.source.namespace, changes }],
+      },
+    );
+    if (result.status !== 'committed') {
+      if (result.status === 'conflict') {
+        failBasis(changed());
+        return;
+      }
+      if (result.diagnostic) throw new UiError('Error: {detail}', { detail: result.diagnostic });
+      throw new UiError('The Host rejected this service change. Reload and review it.');
+    }
+    void refreshDeployment(enabledRuntime);
   };
   const save = (request: ExternalAgentAction, runtime: string, enabled: boolean) => {
     if (!current(request) || disabled()) return;
@@ -278,38 +453,27 @@ export function createExternalAgentSettings(
       (enabled && (!confirmation()?.acknowledged || confirmation()?.runtime !== runtime))
     )
       return;
-    if (!original.target.runtimes.some((item) => item.id === runtime)) return;
+    const targetRuntime = original.target.runtimes.find((item) => item.id === runtime);
+    if (!targetRuntime) return;
     return operations.run(async () => {
       readFailure.set(null);
       if (!(await verify(original, request))) return;
       const { instance, configured } = original.target;
       const changes: SettingChange[] = [];
       if (!configured) changes.push({ path: instance.path as [string, ...string[]] });
+      const path =
+        targetRuntime.kind === 'acp'
+          ? (instance.path.concat('acpAgents', runtime, 'enabled') as [string, ...string[]])
+          : (instance.path.concat('runtimes', runtime) as [string, ...string[]]);
       changes.push({
-        path: instance.path.concat('runtimes', runtime) as [string, ...string[]],
+        path,
         value: { kind: 'boolean', value: enabled },
       });
       // Remove consent before dispatch. Unknown receipts remain in the existing journal,
       // never in a second retryable enable request.
       confirmation.set(null);
       view.set(view() + 1);
-      const result: ManagementResultForDeploymentRef = await operations.mutate(
-        'management',
-        'configureBatch',
-        {
-          expectedRevision: original.source.revision,
-          edits: [{ instance: instance.source.namespace, changes }],
-        },
-      );
-      if (result.status !== 'committed') {
-        if (result.status === 'conflict') {
-          failBasis(changed());
-          return;
-        }
-        if (result.diagnostic) throw new UiError('Error: {detail}', { detail: result.diagnostic });
-        throw new UiError('The Host rejected this service change. Reload and review it.');
-      }
-      void refreshDeployment(enabled ? runtime : undefined);
+      await commitChanges(original, changes, enabled ? runtime : undefined);
     });
   };
   const requestEnable = (request: ExternalAgentAction & { runtime: string }) => {
@@ -333,6 +497,147 @@ export function createExternalAgentSettings(
     view.set(view() + 1);
     confirmation.set(null);
   };
+  const openAddAcp = (request: ExternalAgentAction) => {
+    if (!current(request) || disabled() || !basis()) return;
+    view.set(view() + 1);
+    editor.set({
+      mode: 'add',
+      basis: basis()!,
+      id: '',
+      name: '',
+      executable: '',
+      argsText: '',
+      envText: '',
+      enabled: true,
+      wasEnabled: false,
+      acknowledged: false,
+      error: null,
+    });
+  };
+  const openEditAcp = (request: ExternalAgentAction & { runtime: string }) => {
+    if (!current(request) || disabled() || !basis()) return;
+    const item = runtimes().find((r) => r.id === request.runtime && r.kind === 'acp');
+    if (!item?.acp) return;
+    view.set(view() + 1);
+    editor.set({
+      mode: 'edit',
+      basis: basis()!,
+      id: item.id,
+      name: item.acp.name,
+      executable: item.acp.executable,
+      argsText: formatCommandArgs(item.acp.args ?? []),
+      envText: formatEnvLines(item.acp.env),
+      enabled: item.acp.enabled ?? true,
+      wasEnabled: item.acp.enabled ?? true,
+      acknowledged: item.acp.enabled ?? true,
+      error: null,
+    });
+  };
+  const updateEditor = (patch: Partial<Omit<CustomAcpEditorState, 'mode' | 'basis' | 'id' | 'wasEnabled'>>) => {
+    const currentEditor = editor();
+    if (!currentEditor || busy()) return;
+    editor.set({ ...currentEditor, ...patch, error: null });
+  };
+  const closeEditor = () => {
+    if (!editor() && !removeTarget()) return;
+    view.set(view() + 1);
+    editor.set(null);
+    removeTarget.set(null);
+  };
+  const saveAcp = (request: ExternalAgentAction) => {
+    const draft = editor();
+    if (!current(request) || !draft || busy()) return;
+    const name = draft.name.trim();
+    const executable = draft.executable.trim();
+    if (!name) {
+      editor.set({ ...draft, error: tr('Enter a display name for the ACP agent.') });
+      return;
+    }
+    if (!executable) {
+      editor.set({ ...draft, error: tr('Enter the executable command or path.') });
+      return;
+    }
+    const parsedArgs = parseCommandArgs(draft.argsText);
+    if (parsedArgs.error) {
+      editor.set({ ...draft, error: parsedArgs.error });
+      return;
+    }
+    const parsedEnv = parseEnvLines(draft.envText);
+    if (parsedEnv.error) {
+      editor.set({ ...draft, error: parsedEnv.error });
+      return;
+    }
+    const needsConsent = draft.enabled && !draft.wasEnabled;
+    if (needsConsent && !draft.acknowledged) {
+      editor.set({
+        ...draft,
+        error: tr('Confirm the external agent permissions before enabling.'),
+      });
+      return;
+    }
+    const original = draft.basis;
+    const existingIds = new Set(original.target.runtimes.map((item) => item.id));
+    const id =
+      draft.mode === 'edit' ? draft.id : deriveAcpId(name, executable, existingIds);
+    return operations.run(async () => {
+      readFailure.set(null);
+      if (!(await verify(original, request))) return;
+      const { instance } = original.target;
+      const changes: SettingChange[] = [
+        {
+          path: instance.path.concat('acpAgents', id) as [string, ...string[]],
+          value: {
+            kind: 'json',
+            value: {
+              name,
+              enabled: draft.enabled,
+              executable,
+              args: parsedArgs.args,
+              env: parsedEnv.env,
+            },
+          },
+        },
+      ];
+      editor.set(null);
+      view.set(view() + 1);
+      await commitChanges(original, changes, draft.enabled ? id : undefined);
+    });
+  };
+  const requestRemoveAcp = (request: ExternalAgentAction & { runtime: string }) => {
+    if (!current(request) || disabled() || !basis()) return;
+    const item = runtimes().find((r) => r.id === request.runtime && r.kind === 'acp');
+    if (!item) return;
+    view.set(view() + 1);
+    removeTarget.set({
+      basis: basis()!,
+      id: item.id,
+      name: item.name,
+    });
+  };
+  const cancelRemoveAcp = (request: ExternalAgentAction) => {
+    if (!current(request) || !removeTarget()) return;
+    view.set(view() + 1);
+    removeTarget.set(null);
+  };
+  const confirmRemoveAcp = (request: ExternalAgentAction) => {
+    const target = removeTarget();
+    if (!current(request) || !target || busy()) return;
+    return operations.run(async () => {
+      readFailure.set(null);
+      if (!(await verify(target.basis, request))) return;
+      const { instance } = target.basis.target;
+      const changes: SettingChange[] = [
+        {
+          path: instance.path.concat('acpAgents', target.id) as [string, ...string[]],
+          value: null,
+        },
+      ];
+      removeTarget.set(null);
+      editor.set(null);
+      view.set(view() + 1);
+      await commitChanges(target.basis, changes);
+    });
+  };
   const runtimes = (): AgentExternalAgents['runtimes'] => basis()?.target.runtimes ?? [];
   // The editor can still switch methods while the last configuration is not writable.
   const runtimeOptions = () => configuration()?.basis.target.runtimes ?? [];
@@ -347,8 +652,13 @@ export function createExternalAgentSettings(
       return;
     }
     for (const runtime of runtimes()) {
-      if (runtime.enabled && runtime.usageLimits && isExternalUsageRuntime(runtime.id)) {
-        invalidateUsageLimits(host, { kind: 'external', runtime: runtime.id });
+      const st = statuses().find((item) => item.id === runtime.id);
+      if (runtime.enabled && (runtime.usageLimits || st?.usageLimits) && isExternalUsageRuntime(runtime.id)) {
+        invalidateUsageLimits(host, {
+          kind: 'external',
+          runtime: runtime.id,
+          sourceName: runtime.name,
+        });
       }
     }
     void load(true);
@@ -358,6 +668,8 @@ export function createExternalAgentSettings(
     reading.set(false);
     checking.set(false);
     confirmation.set(null);
+    editor.set(null);
+    removeTarget.set(null);
     view.set(view() + 1);
   };
   const reset = () => {
@@ -374,6 +686,8 @@ export function createExternalAgentSettings(
     failure,
     status: (runtime: string) => statuses().find((item) => item.id === runtime),
     confirmation,
+    editor,
+    removeTarget,
     loading,
     checking,
     disabled,
@@ -384,10 +698,18 @@ export function createExternalAgentSettings(
     requestEnable,
     acknowledge,
     cancel,
+    openAddAcp,
+    openEditAcp,
+    updateEditor,
+    closeEditor,
+    saveAcp,
+    requestRemoveAcp,
+    cancelRemoveAcp,
+    confirmRemoveAcp,
     reload,
     refreshDeployment,
     refresh() {
-      if (!confirmation() && !busy()) void load(false);
+      if (!confirmation() && !editor() && !removeTarget() && !busy()) void load(false);
     },
     enable: (request: ExternalAgentAction) => save(request, confirmation()?.runtime ?? '', true),
     disable: (request: ExternalAgentAction & { runtime: string }) =>
@@ -397,10 +719,18 @@ export function createExternalAgentSettings(
     },
     deactivate,
     reset,
-    navigation: () => JSON.stringify(action()),
+    navigation: () => JSON.stringify([action(), editor()?.mode ?? null, !!removeTarget()]),
     back: () => {
+      if (removeTarget()) {
+        cancelRemoveAcp(action());
+        return false;
+      }
       if (confirmation()) {
         cancel(action());
+        return false;
+      }
+      if (editor()) {
+        closeEditor();
         return false;
       }
       return true;

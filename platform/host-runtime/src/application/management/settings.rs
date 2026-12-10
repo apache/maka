@@ -228,6 +228,7 @@ fn json(value: &SettingValue) -> Result<Value> {
             value
         }
         SettingValue::Boolean { value } => Value::Bool(*value),
+        SettingValue::Json { value } => value.clone(),
         SettingValue::Null => Value::Null,
     })
 }

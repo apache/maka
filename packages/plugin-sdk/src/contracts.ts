@@ -14579,10 +14579,13 @@ export const contracts: {
                 type: 'object',
                 properties: {
                   id: {
-                    $ref: '#/$defs/AgentNativeRuntime',
+                    type: 'string',
                   },
                   name: {
                     type: 'string',
+                  },
+                  kind: {
+                    $ref: '#/$defs/AgentExternalRuntimeKind',
                   },
                   enabled: {
                     type: 'boolean',
@@ -14590,13 +14593,56 @@ export const contracts: {
                   usageLimits: {
                     type: 'boolean',
                   },
+                  acp: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentCustomAcpAgent',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
-                required: ['id', 'name', 'enabled', 'usageLimits'],
+                required: ['id', 'name', 'kind', 'enabled', 'usageLimits'],
               },
-              AgentNativeRuntime: {
+              AgentExternalRuntimeKind: {
                 type: 'string',
-                enum: ['antigravity', 'codex', 'claude'],
+                enum: ['native', 'acp'],
+              },
+              AgentCustomAcpAgent: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  enabled: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                  executable: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  args: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                  env: {
+                    type: 'object',
+                    additionalProperties: {
+                      type: 'string',
+                    },
+                    default: {},
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'executable'],
               },
               AgentExternalAgentsState: {
                 oneOf: [
@@ -14674,6 +14720,13 @@ export const contracts: {
                   },
                   name: {
                     type: 'string',
+                  },
+                  protocolVersion: {
+                    type: ['string', 'null'],
+                  },
+                  usageLimits: {
+                    type: 'boolean',
+                    default: false,
                   },
                   installation: {
                     $ref: '#/$defs/AgentExternalInstallation',
@@ -14913,7 +14966,7 @@ export const contracts: {
             type: 'object',
             properties: {
               runtime: {
-                $ref: '#/$defs/AgentNativeRuntime',
+                type: 'string',
               },
               refresh: {
                 type: 'boolean',
@@ -14922,12 +14975,6 @@ export const contracts: {
             },
             additionalProperties: false,
             required: ['runtime'],
-            $defs: {
-              AgentNativeRuntime: {
-                type: 'string',
-                enum: ['antigravity', 'codex', 'claude'],
-              },
-            },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -92972,6 +93019,18 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'json',
+                      },
+                      value: true,
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'null',
                       },
                     },
@@ -93188,6 +93247,18 @@ export const contracts: {
                       value: {
                         type: 'boolean',
                       },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'json',
+                      },
+                      value: true,
                     },
                     additionalProperties: false,
                     required: ['kind', 'value'],
@@ -93510,6 +93581,18 @@ export const contracts: {
                       value: {
                         type: 'boolean',
                       },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'json',
+                      },
+                      value: true,
                     },
                     additionalProperties: false,
                     required: ['kind', 'value'],
@@ -94930,6 +95013,18 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'json',
+                      },
+                      value: true,
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'null',
                       },
                     },
@@ -95116,6 +95211,18 @@ export const contracts: {
                       value: {
                         type: 'boolean',
                       },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'json',
+                      },
+                      value: true,
                     },
                     additionalProperties: false,
                     required: ['kind', 'value'],
@@ -96241,6 +96348,18 @@ export const contracts: {
                       value: {
                         type: 'boolean',
                       },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'json',
+                      },
+                      value: true,
                     },
                     additionalProperties: false,
                     required: ['kind', 'value'],

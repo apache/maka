@@ -69,6 +69,7 @@ pub enum SettingValue {
     Text { text: String },
     Number { text: String },
     Boolean { value: bool },
+    Json { value: serde_json::Value },
     Null,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

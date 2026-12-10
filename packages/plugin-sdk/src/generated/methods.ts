@@ -4737,7 +4737,7 @@ export interface ServiceMethods {
     externalUsageLimits: {
       mode: 'query';
       input: {
-        runtime: Runtime.AgentNativeRuntime;
+        runtime: string;
         refresh?: boolean;
       };
       output:

@@ -98,7 +98,9 @@ impl ProtocolSession {
             .binding
             .bound(NativeBinding {
                 adapter_version: match task {
-                    NativeTask::AntigravityAcp { .. } => SESSION_TITLE_VERSION,
+                    NativeTask::AntigravityAcp { .. } | NativeTask::CustomAcp { .. } => {
+                        SESSION_TITLE_VERSION
+                    }
                     NativeTask::Codex { .. } => CONTEXT_VERSION,
                     _ => PRESENTATION_VERSION,
                 },
@@ -144,6 +146,10 @@ impl ProtocolSession {
         }
         self.session.native_session = Some(id);
         Ok(())
+    }
+    pub fn replace_session(&mut self, id: String) {
+        self.session.native_session = Some(id);
+        self.session.instructions_digest = None;
     }
     async fn save(&self, session: &Session) -> Result<u64, Error> {
         let receipt = self
