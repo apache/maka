@@ -190,7 +190,7 @@ export function applicationMenu(actions: MenuActions) {
     const quit = {
       label: tr('Quit Maka'),
       shortcut: 'mod+q',
-      onSelect: () => host.post('terminal.exit'),
+      onSelect: () => host.post('desktop.quit'),
     };
     const updateItem = (): MenuItem | false => {
       switch (updateMenuState()) {
