@@ -46,12 +46,48 @@ function makeCapturedFile(text: string): CapturedFile {
   } as unknown as CapturedFile;
 }
 
-function makeCsvModel(title: string, initialText: string, initialAnchor?: WorkspaceFileAnchor) {
+function makeSyntheticLargeCapturedFile(rowCount: number): { file: CapturedFile; bytes: number } {
+  const header = 'id,region,account,owner,category,amount,margin,status\n';
+  const lines: string[] = new Array(rowCount + 1);
+  lines[0] = header;
+  let bytes = header.length;
+  for (let r = 1; r <= rowCount; r++) {
+    const line = `${r},APAC,acct_${r},owner_${r % 50},enterprise,${(r * 13) % 9999},${(r % 40) + 10}%,active\n`;
+    lines[r] = line;
+    bytes += line.length;
+  }
+  const file = {
+    length: lines.length,
+    at(index: number) {
+      return {
+        offset: 0,
+        line: index + 1,
+        text: lines[index] ?? '',
+      };
+    },
+    originalText: () => lines.join(''),
+    metadata: () => ({ kind: 'text', version: '1', digest: 'sha256:large', bytes }),
+  } as unknown as CapturedFile;
+  return { file, bytes };
+}
+
+function makeCsvModel(
+  title: string,
+  initialText: string,
+  opts?: {
+    anchor?: WorkspaceFileAnchor;
+    rawSource?: boolean;
+    bytesOverride?: number;
+    captured?: CapturedFile;
+  },
+) {
   const version = signal(1);
+  const initialRows = opts?.captured ?? makeCapturedFile(initialText);
+  const initialBytes = opts?.bytesOverride ?? initialText.length;
   const state = signal<ReturnType<CurrentFileModel['state']>>({
     kind: 'text',
-    bytes: initialText.length,
-    rows: makeCapturedFile(initialText),
+    bytes: initialBytes,
+    rows: initialRows,
     digest: 'sha256:v1',
     version: '1',
   });
@@ -60,7 +96,8 @@ function makeCsvModel(title: string, initialText: string, initialAnchor?: Worksp
     path: { bytesBase64: 'c2FsZXMuY3N2' },
     parent: null,
     title,
-    anchor: initialAnchor,
+    anchor: opts?.anchor,
+    rawSource: opts?.rawSource,
   };
   const host = {
     localFolderPicker: false,
@@ -88,19 +125,32 @@ const wideHeader = Array.from({ length: 205 }, (_, i) => `C${i + 1}`).join(',');
 const wideRow = Array.from({ length: 205 }, (_, i) => String(i + 1)).join(',');
 
 mount(() => {
-  const scenario = signal<'csv' | 'anchored' | 'empty' | 'wide'>('csv');
+  const scenario = signal<'csv' | 'anchored' | 'raw' | 'empty' | 'wide' | 'oversize' | 'paged'>(
+    'csv',
+  );
   let reloadCount = 0;
 
   const csvFixture = makeCsvModel('sales.csv', 'Region,Revenue\nAPAC,1250\nEU,980\n');
   const anchoredFixture = makeCsvModel('anchored.csv', 'Region,Revenue\nAPAC,1250\nEU,980\n', {
-    line: 1,
+    anchor: { line: 1 },
+  });
+  const rawFixture = makeCsvModel('raw.csv', 'Region,Revenue\nAPAC,1250\nEU,980\n', {
+    rawSource: true,
   });
   const emptyFixture = makeCsvModel('empty.csv', '');
   const wideFixture = makeCsvModel('wide.csv', `${wideHeader}\n${wideRow}\n`);
+  const oversizeFixture = makeCsvModel('huge.csv', 'Region,Revenue\nBIG,9999\n', {
+    bytesOverride: 3 * 1024 * 1024,
+  });
+  const pagedData = makeSyntheticLargeCapturedFile(20_000);
+  const pagedFixture = makeCsvModel('paged.csv', '', {
+    captured: pagedData.file,
+    bytesOverride: pagedData.bytes,
+  });
 
   return (
     <View style={{ flex: 1, padding: 8, gap: 6 }}>
-      <View style={{ flexDirection: 'row', gap: 6 }}>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
         <View
           role="button"
           accessibilityLabel="Reload CSV"
@@ -122,6 +172,9 @@ mount(() => {
         >
           <Text>Open Anchored CSV</Text>
         </View>
+        <View role="button" accessibilityLabel="Open Raw CSV" onPress={() => scenario.set('raw')}>
+          <Text>Open Raw CSV</Text>
+        </View>
         <View
           role="button"
           accessibilityLabel="Open Empty CSV"
@@ -132,6 +185,20 @@ mount(() => {
         <View role="button" accessibilityLabel="Open Wide CSV" onPress={() => scenario.set('wide')}>
           <Text>Open Wide CSV</Text>
         </View>
+        <View
+          role="button"
+          accessibilityLabel="Open Oversize CSV"
+          onPress={() => scenario.set('oversize')}
+        >
+          <Text>Open Oversize CSV</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Open Paged CSV"
+          onPress={() => scenario.set('paged')}
+        >
+          <Text>Open Paged CSV</Text>
+        </View>
       </View>
 
       <If when={scenario() === 'csv'}>
@@ -140,11 +207,20 @@ mount(() => {
       <If when={scenario() === 'anchored'}>
         <CurrentFile model={anchoredFixture.model} openImageViewer={() => {}} />
       </If>
+      <If when={scenario() === 'raw'}>
+        <CurrentFile model={rawFixture.model} openImageViewer={() => {}} />
+      </If>
       <If when={scenario() === 'empty'}>
         <CurrentFile model={emptyFixture.model} openImageViewer={() => {}} />
       </If>
       <If when={scenario() === 'wide'}>
         <CurrentFile model={wideFixture.model} openImageViewer={() => {}} />
+      </If>
+      <If when={scenario() === 'oversize'}>
+        <CurrentFile model={oversizeFixture.model} openImageViewer={() => {}} />
+      </If>
+      <If when={scenario() === 'paged'}>
+        <CurrentFile model={pagedFixture.model} openImageViewer={() => {}} />
       </If>
     </View>
   );

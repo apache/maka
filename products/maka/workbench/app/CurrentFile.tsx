@@ -104,7 +104,7 @@ import {
   ViewSegmentGroup,
 } from './ui';
 import { CsvTableView } from './viewers/CsvTableView';
-import { defaultFileViewMode, type FileViewMode, matchBuiltinFileViewer } from './viewers/registry';
+import { isCsvFileName } from './viewers/csvParser';
 import {
   isWorkspacePath,
   type WorkspaceFileAnchor,
@@ -113,6 +113,8 @@ import {
 
 // Rich Markdown mounts every paragraph. Larger documents open in the virtualized source editor.
 const AUTO_FORMAT_MARKDOWN_BYTES = 2 * 1024 * 1024;
+// Large CSV/TSV files open in the virtualized source editor by default; users can still switch to Table.
+const AUTO_TABLE_CSV_BYTES = 2 * 1024 * 1024;
 
 type TextFile = Extract<FileView, { kind: 'text' }>;
 type FileBuffer = { view: TextFile; version: string; original: string; text: string };
@@ -861,14 +863,19 @@ function SourceEditorView(props: {
 }) {
   const model = props.model;
   const fileMenu = signal(false);
-  const builtinViewer = matchBuiltinFileViewer(model.target.title);
-  const viewMode = signal<FileViewMode>(
-    defaultFileViewMode(builtinViewer, Boolean(model.anchor())),
+  const tabular = isCsvFileName(model.target.title);
+  const tableView = signal(
+    tabular &&
+      !model.target.rawSource &&
+      !model.anchor() &&
+      props.view().bytes <= AUTO_TABLE_CSV_BYTES,
   );
-  const showingPreview = () => builtinViewer !== null && viewMode() === 'preview';
   const markdown = /\.(?:md|markdown|mdown|mkd)$/i.test(model.target.title);
   const formatted = signal(
-    markdown && !model.anchor() && props.view().bytes <= AUTO_FORMAT_MARKDOWN_BYTES,
+    markdown &&
+      !model.target.rawSource &&
+      !model.anchor() &&
+      props.view().bytes <= AUTO_FORMAT_MARKDOWN_BYTES,
   );
   const softWrap = signal(false);
   const finding = signal(false);
@@ -976,7 +983,7 @@ function SourceEditorView(props: {
   const consumePendingAnchor = () => {
     const anchor = pendingAnchor;
     if (!anchor || !editorRef) return;
-    if (formatted() || showingPreview()) return;
+    if (formatted() || tableView()) return;
     pendingAnchor = undefined;
     appliedAnchor = anchor;
     applyAnchor(anchor);
@@ -992,7 +999,7 @@ function SourceEditorView(props: {
     if (currentAnchor === appliedAnchor) return;
     pendingAnchor = currentAnchor;
     formatted.set(false);
-    viewMode.set('source');
+    tableView.set(false);
     setTimeout(() => consumePendingAnchor(), 0);
   });
 
@@ -1006,20 +1013,17 @@ function SourceEditorView(props: {
     draftNote.set({ startLine: span.startLine, endLine: span.endLine });
   };
 
-  const selectViewMode = (mode: FileViewMode) => {
-    if (mode === 'preview') {
+  const showTableView = (next: boolean) => {
+    if (next) {
       finding.set(false);
     }
-    viewMode.set(mode);
+    tableView.set(next);
   };
 
   const openFind = async () => {
-    const editorMounted = !formatted() && !showingPreview();
     formatted.set(false);
-    if (showingPreview()) {
-      viewMode.set('source');
-    }
-    const raw = editorMounted && editorRef ? await editorRef.selectedText() : '';
+    tableView.set(false);
+    const raw = editorRef ? await editorRef.selectedText() : '';
     const selected = raw.trim();
     if (selected && !selected.includes('\n')) findQuery.set(selected);
     finding.set(true);
@@ -1112,21 +1116,21 @@ function SourceEditorView(props: {
         style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
       >
         <ExternalPathLabel path={model.externalPath} />
-        <If when={builtinViewer !== null}>
+        <If when={tabular}>
           <ViewSegmentGroup>
             <ViewSegment
-              label={tr(builtinViewer!.labelKey)}
-              selected={showingPreview()}
-              onPress={() => selectViewMode('preview')}
+              label={tr('Table')}
+              selected={tableView()}
+              onPress={() => showTableView(true)}
             />
             <ViewSegment
               label={tr('fileViewer.source')}
-              selected={!showingPreview()}
-              onPress={() => selectViewMode('source')}
+              selected={!tableView()}
+              onPress={() => showTableView(false)}
             />
           </ViewSegmentGroup>
         </If>
-        <If when={builtinViewer !== null && !model.externalPath}>
+        <If when={tabular && !model.externalPath}>
           <View style={{ flex: 1, minWidth: 0 }} />
         </If>
         <If when={model.state().kind === 'text'}>
@@ -1165,7 +1169,7 @@ function SourceEditorView(props: {
           }
         >
           <View style={{ gap: 2 }}>
-            <If when={!formatted() && !showingPreview()}>
+            <If when={!formatted() && !tableView()}>
               <FileAction
                 iconInMenu={softWrap() ? 'check' : 'wrap'}
                 label={tr('Wrap lines')}
@@ -1441,15 +1445,15 @@ function SourceEditorView(props: {
           </If>
         )}
       </Each>
-      <If when={showingPreview() && builtinViewer?.id === 'csv'}>
+      <If when={tableView()}>
         <CsvTableView
           fileName={model.target.title}
           view={props.view}
           editedText={() => model.buffer()?.text ?? null}
-          onOpenSource={() => selectViewMode('source')}
+          onOpenSource={() => showTableView(false)}
         />
       </If>
-      <If when={!formatted() && !showingPreview()}>
+      <If when={!formatted() && !tableView()}>
         <ContextMenu
           offset={4}
           margin={8}
@@ -1469,6 +1473,9 @@ function SourceEditorView(props: {
                 ref={(node) => {
                   editorRef = node;
                   if (node) consumePendingAnchor();
+                  cleanup(() => {
+                    if (editorRef === node) editorRef = undefined;
+                  });
                 }}
                 readOnly={model.readOnly}
                 value={fullText().replace(/\r\n?/g, '\n')}

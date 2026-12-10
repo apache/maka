@@ -63,6 +63,7 @@ export type WorkspaceFileTarget = {
   parent: WorkspacePath | null;
   title: string;
   anchor?: WorkspaceFileAnchor;
+  rawSource?: boolean;
 };
 
 export type WorkspaceFilesModel = ReturnType<typeof createWorkspaceFiles>;

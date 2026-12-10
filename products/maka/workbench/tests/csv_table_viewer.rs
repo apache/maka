@@ -20,7 +20,7 @@
 use std::{path::Path, time::Duration};
 
 use nsh_core::{
-    Size,
+    Point, Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::px,
@@ -102,7 +102,7 @@ fn csv_opens_as_table_by_default_switches_to_source_and_preserves_mode_on_reload
     app.wait_for("text:2 rows × 2 columns · Comma").unwrap();
     app.wait_for("text:EMEA").unwrap();
 
-    // Pressing Find while in Table view safely switches to Source without reading a stale editorRef.
+    // Pressing Find while in Table view safely switches to Source without touching a stale editorRef.
     app.press("role:button[Find in file]").unwrap();
     app.wait_for_gone("text:2 rows × 2 columns · Comma", gone_timeout)
         .unwrap();
@@ -118,6 +118,19 @@ fn csv_opens_as_table_by_default_switches_to_source_and_preserves_mode_on_reload
     app.wait_for_gone("text:2 rows × 2 columns · Comma", gone_timeout)
         .unwrap();
 
+    // Opening a CSV with rawSource=true (e.g., from an external plugin's openRawFile) stays in Source view.
+    app.press("role:button[Open Raw CSV]").unwrap();
+    app.wait_for_gone("text:2 rows × 2 columns · Comma", gone_timeout)
+        .unwrap();
+
+    // Opening a > 2 MiB CSV defaults to Source view; users can still opt into Table on demand.
+    app.press("role:button[Open Oversize CSV]").unwrap();
+    app.wait_for_gone("text:1 rows × 2 columns · Comma", gone_timeout)
+        .unwrap();
+    app.press("role:tab[Table]").unwrap();
+    app.wait_for("text:1 rows × 2 columns · Comma").unwrap();
+    app.wait_for("text:BIG").unwrap();
+
     // Opening an empty CSV renders the empty table state cleanly.
     app.press("role:button[Open Empty CSV]").unwrap();
     app.wait_for("text:This table file is empty.").unwrap();
@@ -125,11 +138,30 @@ fn csv_opens_as_table_by_default_switches_to_source_and_preserves_mode_on_reload
 
     // Opening a CSV exceeding the column limit shows a truncation banner with one-click Source switch.
     app.press("role:button[Open Wide CSV]").unwrap();
-    app.wait_for("text:Showing the first 200 columns (5 more omitted). Switch to Source to view the full file.")
-        .unwrap();
+    app.wait_for(
+        "text:Showing the first 200 columns (5 more omitted). Switch to Source to view the full file.",
+    )
+    .unwrap();
     app.press("role:button[View source]").unwrap();
     app.wait_for_gone("text:1 rows × 200 columns · Comma", gone_timeout)
         .unwrap();
+}
+
+#[test]
+fn csv_large_table_uses_pagination_window_and_scrolls_smoothly_in_quickjs() {
+    let mut app = start_csv_viewer_app(Idiom::Desktop);
+
+    // Open 20,000-row CSV (~1.1 MiB) and verify windowed mount + scroll beyond the 320-row page window.
+    app.wait_for("role:button[Open Paged CSV]").unwrap();
+    app.press("role:button[Open Paged CSV]").unwrap();
+    app.wait_for("text:20,000 rows × 8 columns · Comma")
+        .unwrap();
+    app.wait_for("text:acct_1").unwrap();
+
+    // Scroll far down past the initial 320-row window and verify rows refill smoothly.
+    app.wheel("text:acct_1", Point::new(px(0.0), px(28.0 * 600.0)))
+        .unwrap();
+    app.wait_for(r"text:/acct_[5-9]\d\d/").unwrap();
 }
 
 #[test]

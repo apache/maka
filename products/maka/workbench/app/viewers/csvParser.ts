@@ -30,9 +30,7 @@ export type CsvTruncationInfo = {
 };
 
 export type CsvLineSource = {
-  /** Number of natural source lines (matches `CapturedFile.length`). */
   readonly length: number;
-  /** Read one natural source line (matches `CapturedFile.at(index)`). */
   at(index: number): { readonly text: string };
 };
 
@@ -55,9 +53,11 @@ export type ParsedCsv = {
   readonly truncated: CsvTruncationInfo | null;
 };
 
-export const DEFAULT_CSV_MAX_ROWS = 50_000;
+// Calibrated against QuickJS (no JIT): keeps even manual opt-in Table parsing sub-second while
+// CurrentFile defaults files > 2 MiB to the virtualized source editor.
+export const DEFAULT_CSV_MAX_ROWS = 20_000;
 export const DEFAULT_CSV_MAX_COLS = 200;
-export const DEFAULT_CSV_MAX_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_CSV_MAX_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_CSV_MAX_FIELD_CHARS = 16_384;
 
 const CANDIDATE_DELIMITERS: readonly CsvDelimiter[] = [',', '\t', ';'];
@@ -65,22 +65,24 @@ const DETECT_MAX_LINES = 24;
 const DETECT_MAX_RECORDS = 10;
 const DETECT_MAX_BYTES = 32 * 1024;
 
+const CODE_TAB = 9;
+const CODE_LF = 10;
+const CODE_CR = 13;
+const CODE_QUOTE = 34;
+
 type ParserState = 'field_start' | 'unquoted' | 'quoted' | 'after_quote';
 
 function defaultEmptyColumnTitle(index: number): string {
   return `Column ${index + 1}`;
 }
 
+export function isCsvFileName(fileName: string): boolean {
+  return /\.(?:csv|tsv)$/i.test(fileName.trim());
+}
+
 function isTsvFileName(fileName?: string): boolean {
   if (!fileName) return false;
   return /\.tsv$/i.test(fileName.trim());
-}
-
-function utf8CodeUnitBytes(code: number): number {
-  if (code <= 0x7f) return 1;
-  if (code <= 0x7ff) return 2;
-  if (code >= 0xd800 && code <= 0xdfff) return 2;
-  return 3;
 }
 
 function stripBom(line: string): string {
@@ -94,6 +96,7 @@ function isInsideField(state: ParserState): boolean {
 function truncateFieldText(value: string, maxFieldChars: number): string {
   if (maxFieldChars <= 1) return '…';
   let cut = Math.min(value.length, maxFieldChars - 1);
+  // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
   if (cut > 0) {
     const lastCode = value.charCodeAt(cut - 1);
     if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
@@ -119,12 +122,14 @@ function readSampleChunks(source: CsvLineSource): string[] {
 }
 
 function countSampleRecords(sampleChunks: readonly string[], delimiter: CsvDelimiter): number[] {
+  const delimiterCode = delimiter.charCodeAt(0);
   const counts: number[] = [];
   let state: ParserState = 'field_start';
   let pendingCr = false;
   let fieldCount = 0;
   let recordHasContent = false;
   let bytes = 0;
+  let byteLimitHit = false;
 
   const finishRecord = () => {
     if (fieldCount === 0 && !recordHasContent) return;
@@ -137,24 +142,26 @@ function countSampleRecords(sampleChunks: readonly string[], delimiter: CsvDelim
     const chunk = sampleChunks[c];
     for (let i = 0; i < chunk.length; i++) {
       const code = chunk.charCodeAt(i);
-      bytes += utf8CodeUnitBytes(code);
-      if (bytes > DETECT_MAX_BYTES) break outer;
-      const ch = chunk[i];
+      bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code >= 0xd800 && code <= 0xdfff ? 2 : 3;
+      if (bytes > DETECT_MAX_BYTES) {
+        byteLimitHit = true;
+        break outer;
+      }
 
       if (pendingCr) {
         pendingCr = false;
-        if (ch === '\n') continue;
+        if (code === CODE_LF) continue;
       }
 
       if (state === 'field_start') {
-        if (ch === '"') {
+        if (code === CODE_QUOTE) {
           state = 'quoted';
           recordHasContent = true;
-        } else if (ch === delimiter) {
+        } else if (code === delimiterCode) {
           fieldCount += 1;
           recordHasContent = true;
-        } else if (ch === '\r' || ch === '\n') {
-          if (ch === '\r') pendingCr = true;
+        } else if (code === CODE_CR || code === CODE_LF) {
+          if (code === CODE_CR) pendingCr = true;
           if (fieldCount > 0 || recordHasContent) {
             fieldCount += 1;
             finishRecord();
@@ -165,30 +172,30 @@ function countSampleRecords(sampleChunks: readonly string[], delimiter: CsvDelim
           recordHasContent = true;
         }
       } else if (state === 'unquoted') {
-        if (ch === delimiter) {
+        if (code === delimiterCode) {
           fieldCount += 1;
           state = 'field_start';
-        } else if (ch === '\r' || ch === '\n') {
-          if (ch === '\r') pendingCr = true;
+        } else if (code === CODE_CR || code === CODE_LF) {
+          if (code === CODE_CR) pendingCr = true;
           fieldCount += 1;
           finishRecord();
           state = 'field_start';
           if (counts.length >= DETECT_MAX_RECORDS) break outer;
         }
       } else if (state === 'quoted') {
-        if (ch === '"') {
+        if (code === CODE_QUOTE) {
           state = 'after_quote';
-        } else if (ch === '\r') {
+        } else if (code === CODE_CR) {
           pendingCr = true;
         }
       } else {
-        if (ch === '"') {
+        if (code === CODE_QUOTE) {
           state = 'quoted';
-        } else if (ch === delimiter) {
+        } else if (code === delimiterCode) {
           fieldCount += 1;
           state = 'field_start';
-        } else if (ch === '\r' || ch === '\n') {
-          if (ch === '\r') pendingCr = true;
+        } else if (code === CODE_CR || code === CODE_LF) {
+          if (code === CODE_CR) pendingCr = true;
           fieldCount += 1;
           finishRecord();
           state = 'field_start';
@@ -200,7 +207,9 @@ function countSampleRecords(sampleChunks: readonly string[], delimiter: CsvDelim
     }
   }
 
-  if (counts.length < DETECT_MAX_RECORDS) {
+  // Drop an incomplete tail record cut off by DETECT_MAX_BYTES unless no record finished yet,
+  // otherwise a wide first data row would poison multi-row consistency scoring.
+  if (counts.length < DETECT_MAX_RECORDS && (!byteLimitHit || counts.length === 0)) {
     if (state === 'unquoted' || state === 'quoted' || state === 'after_quote') {
       fieldCount += 1;
       finishRecord();
@@ -232,9 +241,9 @@ function detectDelimiterFromChunks(sampleChunks: readonly string[]): CsvDelimite
     }
     const ratio = matching / counts.length;
 
-    // For multi-line samples, require at least half of sampled records (and at least one
-    // data row) to agree with the header column count so a single-column CSV whose header
-    // happens to contain ';' or '\t' is not misclassified.
+    // Require multi-line samples to confirm the header column count on at least half of records
+    // and at least one data row, preventing single-column headers containing ';' or '\t' from
+    // being misclassified.
     if (counts.length >= 2 && (ratio < 0.5 || matching < 2)) continue;
 
     if (ratio > bestRatio || (ratio === bestRatio && first > bestFirstCount)) {
@@ -247,19 +256,12 @@ function detectDelimiterFromChunks(sampleChunks: readonly string[]): CsvDelimite
   return bestDelimiter;
 }
 
-/**
- * Detect the delimiter (`,`, `;`, or `\t`) from the leading lines of a line source.
- * `.tsv` files always use `\t`; single-column or ambiguous `.csv` files default to `,`.
- */
 export function detectCsvDelimiter(source: CsvLineSource, fileName?: string): CsvDelimiter {
   if (isTsvFileName(fileName)) return '\t';
   if (Math.max(0, source.length) === 0) return ',';
   return detectDelimiterFromChunks(readSampleChunks(source));
 }
 
-/**
- * Wrap a plain string as a lazy `CsvLineSource` without splitting the entire string into an array.
- */
 export function createStringLineSource(text: string): CsvLineSource {
   if (text.length === 0) {
     return {
@@ -269,7 +271,7 @@ export function createStringLineSource(text: string): CsvLineSource {
   }
   const starts: number[] = [0];
   for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10 && i + 1 < text.length) {
+    if (text.charCodeAt(i) === CODE_LF && i + 1 < text.length) {
       starts.push(i + 1);
     }
   }
@@ -284,11 +286,6 @@ export function createStringLineSource(text: string): CsvLineSource {
   };
 }
 
-/**
- * Stream-parse an RFC-4180 CSV/TSV directly from a `CsvLineSource` (such as `CapturedFile`),
- * enforcing row, column, byte, and per-field character budgets so huge or malformed files
- * never freeze the UI.
- */
 export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions): ParsedCsv {
   const maxRows = Math.max(0, Math.floor(options?.maxRows ?? DEFAULT_CSV_MAX_ROWS));
   const maxCols = Math.max(1, Math.floor(options?.maxCols ?? DEFAULT_CSV_MAX_COLS));
@@ -324,6 +321,7 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
     };
   }
 
+  const delimiterCode = delimiter === '\t' ? CODE_TAB : delimiter.charCodeAt(0);
   const stateBox: { header: string[] | null } = { header: null };
   const rows: string[][] = [];
   let currentRecord: string[] = [];
@@ -340,8 +338,7 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
   let bytesTruncated = false;
 
   const appendSlice = (chunk: string, start: number, end: number) => {
-    if (end <= start || currentRecordCols >= maxCols) return;
-    if (fieldTruncated) return;
+    if (end <= start || currentRecordCols >= maxCols || fieldTruncated) return;
     const remaining = maxFieldChars - field.length;
     if (remaining <= 0) {
       fieldTruncated = true;
@@ -433,7 +430,8 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
 
     for (let i = 0; i < chunk.length; i++) {
       const code = chunk.charCodeAt(i);
-      const charBytes = utf8CodeUnitBytes(code);
+      const charBytes =
+        code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code >= 0xd800 && code <= 0xdfff ? 2 : 3;
       if (bytesConsumed + charBytes > maxBytes) {
         if (segStart >= 0) appendSlice(chunk, segStart, i);
         bytesTruncated = true;
@@ -441,32 +439,30 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
       }
       bytesConsumed += charBytes;
 
-      const ch = chunk[i];
-
       if (pendingCr) {
         pendingCr = false;
-        if (ch === '\n') {
+        if (code === CODE_LF) {
           if (state === 'quoted') segStart = i + 1;
           continue;
         }
       }
 
       if (state === 'field_start') {
-        if (ch === '"') {
+        if (code === CODE_QUOTE) {
           if (currentRecordCols === 0 && !recordHasContent && !canStartAnotherRecord()) {
             break outer;
           }
           state = 'quoted';
           recordHasContent = true;
           segStart = i + 1;
-        } else if (ch === delimiter) {
+        } else if (code === delimiterCode) {
           if (currentRecordCols === 0 && !recordHasContent && !canStartAnotherRecord()) {
             break outer;
           }
           pushEmptyField();
           recordHasContent = true;
-        } else if (ch === '\r' || ch === '\n') {
-          if (ch === '\r') pendingCr = true;
+        } else if (code === CODE_CR || code === CODE_LF) {
+          if (code === CODE_CR) pendingCr = true;
           if (currentRecordCols > 0 || recordHasContent) {
             pushEmptyField();
             if (!commitRecord()) break outer;
@@ -480,61 +476,58 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
           segStart = i;
         }
       } else if (state === 'unquoted') {
-        if (ch === delimiter) {
+        if (code === delimiterCode) {
           if (segStart >= 0) appendSlice(chunk, segStart, i);
           segStart = -1;
           pushCurrentField();
           state = 'field_start';
-        } else if (ch === '\r' || ch === '\n') {
+        } else if (code === CODE_CR || code === CODE_LF) {
           if (segStart >= 0) appendSlice(chunk, segStart, i);
           segStart = -1;
-          if (ch === '\r') pendingCr = true;
+          if (code === CODE_CR) pendingCr = true;
           pushCurrentField();
           state = 'field_start';
           if (!commitRecord()) break outer;
         }
       } else if (state === 'quoted') {
-        if (ch === '"') {
+        if (code === CODE_QUOTE) {
           if (segStart >= 0) appendSlice(chunk, segStart, i);
           segStart = -1;
           state = 'after_quote';
-        } else if (ch === '\r') {
+        } else if (code === CODE_CR) {
           if (segStart >= 0) appendSlice(chunk, segStart, i);
           pendingCr = true;
           appendChar('\n');
           segStart = i + 1;
         }
       } else {
-        // state === 'after_quote'
-        if (ch === '"') {
+        if (code === CODE_QUOTE) {
           appendChar('"');
           state = 'quoted';
           segStart = i + 1;
-        } else if (ch === delimiter) {
+        } else if (code === delimiterCode) {
           pushCurrentField();
           state = 'field_start';
-        } else if (ch === '\r' || ch === '\n') {
-          if (ch === '\r') pendingCr = true;
+        } else if (code === CODE_CR || code === CODE_LF) {
+          if (code === CODE_CR) pendingCr = true;
           pushCurrentField();
           state = 'field_start';
           if (!commitRecord()) break outer;
         } else {
-          // Malformed trailing character after closing quote: recover without throwing.
+          // Malformed trailing character after closing quote: keep scanning as unquoted text.
           state = 'unquoted';
           segStart = i;
         }
       }
     }
 
-    if (segStart >= 0 && (state === 'unquoted' || state === 'quoted')) {
+    if (segStart >= 0 && isInsideField(state)) {
       appendSlice(chunk, segStart, chunk.length);
     }
   }
 
-  // Finalize any in-progress record at EOF.
-  // If truncated by byte budget after the header was already parsed, drop the partial tail record
-  // so the table never displays a half-cut row. If truncated inside the header itself, keep what
-  // was parsed so far so the user still sees the column names.
+  // Drop an incomplete tail record when byte budget stops mid-row, unless the cut happened inside
+  // the header itself so the user still sees the parsed column names.
   if (!rowTruncated && (!bytesTruncated || stateBox.header === null)) {
     if (state === 'unquoted' || state === 'quoted' || state === 'after_quote') {
       pushCurrentField();
@@ -619,9 +612,6 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
   };
 }
 
-/**
- * Convenience helper for parsing an in-memory CSV/TSV string.
- */
 export function parseCsvText(text: string, options?: ParseCsvOptions): ParsedCsv {
   return parseCsvLines(createStringLineSource(text), options);
 }

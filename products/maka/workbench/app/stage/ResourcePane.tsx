@@ -943,7 +943,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                       if (tabSessionId === null || !fileTarget || typeof fileTarget !== 'object')
                         return false;
                       resources.openFileRaw(
-                        fileTarget as WorkspaceFileTarget,
+                        { ...(fileTarget as WorkspaceFileTarget), rawSource: true },
                         undefined,
                         tabSessionId,
                       );

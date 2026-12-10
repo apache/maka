@@ -23,14 +23,10 @@ import {
   createStringLineSource,
   DEFAULT_CSV_MAX_FIELD_CHARS,
   detectCsvDelimiter,
+  isCsvFileName,
   parseCsvLines,
   parseCsvText,
 } from '../app/viewers/csvParser.ts';
-import {
-  defaultFileViewMode,
-  extractFileExtension,
-  matchBuiltinFileViewer,
-} from '../app/viewers/registry.ts';
 
 test('parses standard comma-separated CSV with LF, CRLF, and CR endings', () => {
   for (const eol of ['\n', '\r\n', '\r']) {
@@ -286,19 +282,26 @@ test('reuses sampled lines without double-materializing line 0 and caps oversize
   assert.ok(elapsedMs < 5000, `expected fast bounded parse, took ${elapsedMs}ms`);
 });
 
-test('matches built-in file viewers and selects default view mode respecting line anchors', () => {
-  assert.equal(extractFileExtension('report.csv'), '.csv');
-  assert.equal(extractFileExtension('path/to/DATA.TSV'), '.tsv');
-  assert.equal(extractFileExtension('README'), '');
-  assert.equal(extractFileExtension('.csv'), '');
+test('drops partial tail record when delimiter sampling hits 32 KiB byte cap', () => {
+  const cols = Array.from({ length: 20 }, (_, i) => `col${i + 1}`);
+  const header = cols.join(';');
+  const wideField = 'a'.repeat(33 * 1024);
+  const row1 = cols.map((_, i) => (i === 3 ? wideField : `v${i + 1}`)).join(';');
+  const row2 = cols.map((_, i) => `r2_${i + 1}`).join(';');
+  const csv = `${header}\n${row1}\n${row2}\n`;
 
-  const csvViewer = matchBuiltinFileViewer('metrics.csv');
-  assert.equal(csvViewer?.id, 'csv');
-  assert.equal(matchBuiltinFileViewer('metrics.TSV')?.id, 'csv');
-  assert.equal(matchBuiltinFileViewer('notes.md'), null);
-  assert.equal(matchBuiltinFileViewer('main.rs'), null);
+  const parsed = parseCsvText(csv, { fileName: 'wide-semi.csv' });
+  assert.equal(parsed.delimiter, ';');
+  assert.equal(parsed.columnCount, 20);
+  assert.equal(parsed.rowCount, 2);
+  assert.equal(parsed.headers[0], 'col1');
+  assert.equal(parsed.headers[19], 'col20');
+});
 
-  assert.equal(defaultFileViewMode(csvViewer, false), 'preview');
-  assert.equal(defaultFileViewMode(csvViewer, true), 'source');
-  assert.equal(defaultFileViewMode(null, false), 'source');
+test('matches .csv and .tsv file names case-insensitively', () => {
+  assert.equal(isCsvFileName('metrics.csv'), true);
+  assert.equal(isCsvFileName('path/to/DATA.TSV'), true);
+  assert.equal(isCsvFileName('notes.md'), false);
+  assert.equal(isCsvFileName('main.rs'), false);
+  assert.equal(isCsvFileName('README'), false);
 });

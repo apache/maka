@@ -17,8 +17,13 @@
  * under the License.
  */
 
-import { computed, platform, Text, View } from 'nsh';
-import { DataTable, type DataTableColumn, type DataTableStyles } from 'nsh/base';
+import { computed, platform, signal, Text, View } from 'nsh';
+import {
+  DataTable,
+  type DataTableColumn,
+  type DataTableRange,
+  type DataTableStyles,
+} from 'nsh/base';
 import { InlineCallout } from '../Feedback';
 import type { FileView } from '../host';
 import { Icon } from '../Icon';
@@ -37,7 +42,6 @@ import {
 } from '../ui';
 import {
   type CsvDelimiter,
-  type CsvLineSource,
   type CsvTruncationInfo,
   type ParsedCsv,
   parseCsvLines,
@@ -48,6 +52,28 @@ type TextFile = Extract<FileView, { kind: 'text' }>;
 
 const NUMERIC_SAMPLE_ROWS = 48;
 const NUMERIC_CELL_RE = /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$/;
+// Slice only rows near the viewport across the NSH FFI boundary so large tables do not copy
+// tens of thousands of rows into Rust cells on mount.
+const PAGE_WINDOW_ROWS = 320;
+const PAGE_REFILL_MARGIN = 80;
+
+function computeRowWindow(
+  totalRows: number,
+  visibleStart: number,
+  visibleEnd: number,
+): { start: number; end: number } {
+  if (totalRows <= 0) return { start: 0, end: 0 };
+  if (totalRows <= PAGE_WINDOW_ROWS) return { start: 0, end: totalRows };
+  const clampedStart = Math.max(0, Math.min(totalRows - 1, visibleStart));
+  const clampedEnd = Math.max(clampedStart, Math.min(totalRows, visibleEnd));
+  const span = clampedEnd - clampedStart;
+  const size = Math.max(PAGE_WINDOW_ROWS, span + PAGE_REFILL_MARGIN * 2);
+  const start = Math.max(
+    0,
+    Math.min(totalRows - size, Math.floor(clampedStart - (size - span) / 2)),
+  );
+  return { start, end: Math.min(totalRows, start + size) };
+}
 
 function isNumericColumn(rows: readonly (readonly string[])[], colIndex: number): boolean {
   let seen = 0;
@@ -221,11 +247,7 @@ function parseCapturedView(fileName: string, view: TextFile, edited: string | nu
   if (edited !== null) {
     return parseCsvText(edited, options);
   }
-  const source = view.rows as Partial<CsvLineSource> & { originalText?: () => string };
-  if (typeof source.at === 'function' && typeof source.length === 'number') {
-    return parseCsvLines(source as CsvLineSource, options);
-  }
-  return parseCsvText(view.rows.originalText(), options);
+  return parseCsvLines(view.rows, options);
 }
 
 export function CsvTableView(props: {
@@ -238,6 +260,30 @@ export function CsvTableView(props: {
   const parsed = computed(() =>
     parseCapturedView(props.fileName, props.view(), props.editedText?.() ?? null),
   );
+  const windowRange = signal<{ start: number; end: number }>({ start: 0, end: PAGE_WINDOW_ROWS });
+
+  const page = computed(() => {
+    const data = parsed();
+    const total = data.rowCount;
+    if (total === 0) return { start: 0, rows: [] as string[][] };
+    if (total <= PAGE_WINDOW_ROWS) return { start: 0, rows: data.rows };
+    const held = windowRange();
+    const span = Math.max(PAGE_WINDOW_ROWS, held.end - held.start);
+    const start = Math.max(0, Math.min(held.start, Math.max(0, total - span)));
+    const end = Math.min(total, start + span);
+    return { start, rows: data.rows.slice(start, end) };
+  });
+
+  const handleVisibleRowsChange = (range: DataTableRange) => {
+    const total = parsed().rowCount;
+    if (total <= PAGE_WINDOW_ROWS) return;
+    const held = windowRange();
+    const nearStart = held.start > 0 && range.start < held.start + PAGE_REFILL_MARGIN;
+    const nearEnd = held.end < total && range.end > held.end - PAGE_REFILL_MARGIN;
+    if (nearStart || nearEnd || range.start < held.start || range.end > held.end) {
+      windowRange.set(computeRowWindow(total, range.start, range.end));
+    }
+  };
 
   const columns = computed<DataTableColumn[]>(() => {
     const data = parsed();
@@ -337,7 +383,10 @@ export function CsvTableView(props: {
       >
         <DataTable
           columns={columns()}
-          data={parsed().rows}
+          data={page().rows}
+          dataStart={page().start}
+          rowCount={parsed().rowCount}
+          onVisibleRowsChange={({ range }) => handleVisibleRowsChange(range)}
           rowHeight={terminal ? undefined : 28}
           headerHeight={terminal ? undefined : 30}
           fontSize={fontSizes.secondary}
