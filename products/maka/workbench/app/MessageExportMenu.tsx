@@ -62,6 +62,7 @@ export type MessageExportFormat = 'markdown' | 'text' | 'copy_image' | 'save_ima
 export type MessageExportOutcome = 'completed' | 'cancelled' | 'failed';
 
 export interface MessageExportSelectMultiple {
+  active?: () => boolean;
   available(): boolean;
   enter(): void;
 }

@@ -205,7 +205,9 @@ export function FinalActions(props: {
       props.conversationTitle,
     );
   const canExport = () => {
-    if (!isMessageExportSupported() || target() === null) return false;
+    if (!isMessageExportSupported() || target() === null || exporter.selectMultiple?.active?.()) {
+      return false;
+    }
     const current = props.row();
     return (
       current.text.trim().length > 0 ||

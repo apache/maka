@@ -134,6 +134,7 @@ export function RoomMessageRow(props: {
     props.multiSelect
       ? {
           selectMultiple: {
+            active: () => props.multiSelect!.active(),
             available: () => isMessageExportSupported() && !props.multiSelect!.active(),
             enter: () => props.multiSelect!.enter(props.message().id),
           },

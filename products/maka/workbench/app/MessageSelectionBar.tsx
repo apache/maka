@@ -17,11 +17,16 @@
  * under the License.
  */
 
-import { signal, Text, View, type ViewStyle } from 'nsh';
+import { computed, effect, keymap, signal, Text, View, type ViewRef, type ViewStyle } from 'nsh';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
-import { isMessageExportSupported, type MessageExportFormat } from './MessageExportMenu';
+import type { ExportMessage } from './messageExport';
+import {
+  createMessageExporter,
+  isMessageExportSupported,
+  type MessageExportFormat,
+} from './MessageExportMenu';
 import {
   clearMessageExportSelection,
   createInitialMessageExportSelection,
@@ -61,6 +66,7 @@ export interface MessageMultiSelectHandle {
 
 export function createMessageMultiSelect(options?: {
   busy?: () => boolean;
+  onEnter?: () => void;
 }): MessageMultiSelectHandle {
   const state = signal<MessageExportSelectionState>(createInitialMessageExportSelection());
   let nextEpoch = 0;
@@ -86,6 +92,7 @@ export function createMessageMultiSelect(options?: {
       if (!isMessageExportSupported()) return;
       nextEpoch += 1;
       state.set(enterMessageExportSelection(initialId, nextEpoch));
+      options?.onEnter?.();
     },
     toggle(id: string) {
       if (!isMessageExportSupported() || isBusy()) return;
@@ -103,6 +110,123 @@ export function createMessageMultiSelect(options?: {
         return;
       }
       state.set(exitMessageExportSelection());
+    },
+  };
+}
+
+export interface MessageBatchExportControllerOptions {
+  focused(): boolean;
+  canSelect?(): boolean;
+  canHandleEscape?(): boolean;
+  resetKey?(): unknown;
+  countSelected(selectedIds: ReadonlySet<string>): number;
+  resolveMessages(
+    selectedIds: ReadonlySet<string>,
+    stillAlive: () => boolean,
+  ): Promise<ExportMessage[] | null> | ExportMessage[] | null;
+  conversationTitle?: () => string | undefined;
+}
+
+export interface MessageBatchExportController {
+  readonly selection: MessageMultiSelectHandle;
+  active(): boolean;
+  busy(): boolean;
+  selectedCount(): number;
+  run(format: MessageExportFormat): Promise<void>;
+  clear(): void;
+  exit(expectedEpoch?: number): void;
+  readonly cancelRef: (node: ViewRef) => void;
+}
+
+export function createMessageBatchExportController(
+  options: MessageBatchExportControllerOptions,
+): MessageBatchExportController {
+  let cancelButton: ViewRef | null = null;
+  const focusCancel = () => {
+    cancelButton?.focus();
+  };
+
+  // Hosted on the stable container owner so exiting selection mode or closing
+  // menus never aborts an in-flight batch export.
+  const exporter = createMessageExporter(
+    (stillAlive) => options.resolveMessages(selection.selectedIds(), stillAlive),
+    options.conversationTitle,
+  );
+  const selection = createMessageMultiSelect({
+    busy: exporter.busy,
+    onEnter: focusCancel,
+  });
+
+  const selectedCount = computed(() => {
+    if (!selection.active()) return 0;
+    const ids = selection.selectedIds();
+    if (ids.size === 0) return 0;
+    return options.countSelected(ids);
+  });
+
+  const run = async (format: MessageExportFormat): Promise<void> => {
+    const epoch = selection.epoch();
+    if (epoch === null) return;
+    const outcome = await exporter.run(format);
+    if (outcome === 'completed') {
+      selection.exit(epoch);
+    } else if (selection.epoch() === epoch) {
+      // Disabling bar buttons while busy drops focus off the pressed button; restore
+      // focus to Cancel when selection remains open after cancel/failure.
+      focusCancel();
+    }
+  };
+
+  const hasResetKey = options.resetKey !== undefined;
+  let initializedResetKey = false;
+  let previousResetKey: unknown;
+  effect(() => {
+    const allowed = options.canSelect ? options.canSelect() : true;
+    const nextKey = hasResetKey ? options.resetKey!() : undefined;
+    if (!allowed) {
+      if (hasResetKey) {
+        initializedResetKey = true;
+        previousResetKey = nextKey;
+      }
+      selection.exit();
+      return;
+    }
+    if (hasResetKey) {
+      if (initializedResetKey && !Object.is(previousResetKey, nextKey)) {
+        selection.exit();
+      }
+      initializedResetKey = true;
+      previousResetKey = nextKey;
+    }
+  });
+
+  effect(() => {
+    if (
+      isMessageExportSupported() &&
+      options.focused() &&
+      (options.canSelect ? options.canSelect() : true) &&
+      (options.canHandleEscape ? options.canHandleEscape() : true) &&
+      selection.active() &&
+      !exporter.busy()
+    ) {
+      return keymap.bind('escape', () => selection.exit(), { when: 'notEditing' });
+    }
+  });
+
+  return {
+    selection,
+    active: selection.active,
+    busy: exporter.busy,
+    selectedCount,
+    run,
+    clear: () => {
+      selection.clear();
+      // Clear selection unmounts itself once count drops to 0; keep focus on Cancel.
+      focusCancel();
+    },
+    exit: (expectedEpoch?: number) => selection.exit(expectedEpoch),
+    cancelRef: (node: ViewRef) => {
+      cancelButton = node;
     },
   };
 }
@@ -156,17 +280,12 @@ export function MessageSelectCheckbox(props: {
 }
 
 export function MessageSelectionBar(props: {
-  active(): boolean;
-  selectedCount(): number;
-  busy(): boolean;
-  onExport(format: MessageExportFormat): void;
-  onClear(): void;
-  onCancel(): void;
+  controller: MessageBatchExportController;
   style?: ViewStyle;
 }) {
-  const exportDisabled = () => props.selectedCount() === 0 || props.busy();
+  const exportDisabled = () => props.controller.selectedCount() === 0 || props.controller.busy();
   return (
-    <If when={isMessageExportSupported() && props.active()}>
+    <If when={isMessageExportSupported() && props.controller.active()}>
       <View
         style={{
           flexShrink: 0,
@@ -197,7 +316,7 @@ export function MessageSelectionBar(props: {
               minWidth: 0,
             }}
           >
-            <If when={props.busy()}>
+            <If when={props.controller.busy()}>
               <LoadingIndicator size={13} color={C.muted} label={tr('Exporting…')} />
             </If>
             <Text
@@ -207,21 +326,23 @@ export function MessageSelectionBar(props: {
                 color: C.text,
               }}
             >
-              {tr('messageExport.selectedCount', { count: props.selectedCount() })}
+              {tr('messageExport.selectedCount', { count: props.controller.selectedCount() })}
             </Text>
-            <If when={props.selectedCount() > 0}>
+            <If when={props.controller.selectedCount() > 0}>
               <ActionButton
                 label={tr('Clear selection')}
                 tone="quiet"
-                disabled={props.busy()}
-                onPress={() => props.onClear()}
+                disabled={props.controller.busy()}
+                onPress={() => props.controller.clear()}
               />
             </If>
             <ActionButton
+              ref={props.controller.cancelRef}
+              autoFocus
               label={tr('Cancel')}
               tone="quiet"
-              disabled={props.busy()}
-              onPress={() => props.onCancel()}
+              disabled={props.controller.busy()}
+              onPress={() => props.controller.exit()}
             />
           </View>
           <View
@@ -237,21 +358,21 @@ export function MessageSelectionBar(props: {
               accessibilityLabel={tr('Export as Markdown')}
               icon="markdown"
               disabled={exportDisabled()}
-              onPress={() => props.onExport('markdown')}
+              onPress={() => void props.controller.run('markdown')}
             />
             <ActionButton
               label={tr('Plain text')}
               accessibilityLabel={tr('Export as plain text')}
               icon="text"
               disabled={exportDisabled()}
-              onPress={() => props.onExport('text')}
+              onPress={() => void props.controller.run('text')}
             />
             <ActionButton
               label={tr('Copy image')}
               accessibilityLabel={tr('Copy as image')}
               icon="copy"
               disabled={exportDisabled()}
-              onPress={() => props.onExport('copy_image')}
+              onPress={() => void props.controller.run('copy_image')}
             />
             <ActionButton
               label={tr('Save image')}
@@ -259,7 +380,7 @@ export function MessageSelectionBar(props: {
               icon="download"
               tone="primary"
               disabled={exportDisabled()}
-              onPress={() => props.onExport('save_image')}
+              onPress={() => void props.controller.run('save_image')}
             />
           </View>
         </View>

@@ -48,6 +48,8 @@ import {
   isBotMessageExportable,
   isHistoryRowExportable,
   isRoomMessageExportable,
+  parseBotSelectionId,
+  parseHistorySelectionId,
   selectOrderedExportables,
   toggleMessageExportSelection,
 } from '../app/messageExportSelectionCore.ts';
@@ -527,6 +529,57 @@ test('selectOrderedExportables preserves chronological order regardless of selec
     ),
     3,
   );
+});
+
+test('selection ID parsers and countSelectedExportables handle early-exit, deduplication, and empty inputs', () => {
+  assert.equal(parseHistorySelectionId(historySelectionId('m42')), 'm42');
+  assert.equal(parseHistorySelectionId('row:'), null);
+  assert.equal(parseHistorySelectionId('bot:1'), null);
+
+  assert.equal(parseBotSelectionId(botSelectionId(7)), 7);
+  assert.equal(parseBotSelectionId('bot:'), null);
+  assert.equal(parseBotSelectionId('bot:abc'), null);
+  assert.equal(parseBotSelectionId('row:7'), null);
+
+  let inspected = 0;
+  const items = [
+    { id: 'a', ok: true },
+    { id: 'a', ok: true },
+    { id: 'b', ok: false },
+    { id: 'c', ok: true },
+    { id: 'd', ok: true },
+    { id: 'e', ok: true },
+  ];
+  const getId = (item) => {
+    inspected += 1;
+    return item.id;
+  };
+
+  assert.equal(
+    countSelectedExportables(items, new Set(), getId, (item) => item.ok),
+    0,
+  );
+  assert.equal(inspected, 0);
+
+  assert.equal(
+    countSelectedExportables(items, new Set(['a']), getId, (item) => item.ok),
+    1,
+  );
+  assert.equal(inspected, 1);
+
+  inspected = 0;
+  assert.equal(
+    countSelectedExportables(items, new Set(['a', 'c']), getId, (item) => item.ok),
+    2,
+  );
+  assert.equal(inspected, 4);
+
+  inspected = 0;
+  assert.equal(
+    countSelectedExportables(items, new Set(['a', 'b', 'c', 'd']), getId, (item) => item.ok),
+    3,
+  );
+  assert.equal(inspected, 6);
 });
 
 test('buildMessageExportHtml renders multi-message header count, role layering, and escapes count label', () => {

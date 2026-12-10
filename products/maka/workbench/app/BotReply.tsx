@@ -88,6 +88,7 @@ export function BotReply(props: {
           const segments = computed(() => splitSpecMarkdown(message().text));
           const hasText = () => isBotMessageExportable(message());
           const canExport = () => isMessageExportSupported() && hasText();
+          const showExportButton = () => canExport() && !props.multiSelect?.active();
           const selectionId = () => botSelectionId(message().sequence);
           const isSelecting = () => Boolean(props.multiSelect?.active() && canExport());
           const isSelected = () =>
@@ -98,6 +99,7 @@ export function BotReply(props: {
             props.multiSelect
               ? {
                   selectMultiple: {
+                    active: () => props.multiSelect!.active(),
                     available: () => isMessageExportSupported() && !props.multiSelect!.active(),
                     enter: () => props.multiSelect!.enter(selectionId()),
                   },
@@ -347,7 +349,7 @@ export function BotReply(props: {
                       }}
                     >
                       <LocalMessageCopy text={() => message().text} />
-                      <If when={canExport()}>
+                      <If when={showExportButton()}>
                         <MessageExportButton compact exporter={exporter} />
                       </If>
                     </View>
@@ -363,7 +365,7 @@ export function BotReply(props: {
                     metrics={() => props.metrics!(message().at)}
                     copy={<LocalMessageCopy text={() => message().text} />}
                     extra={
-                      <If when={canExport()}>
+                      <If when={showExportButton()}>
                         <MessageExportButton compact exporter={exporter} />
                       </If>
                     }

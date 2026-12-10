@@ -579,4 +579,83 @@ mod tests {
             "switching view mode must exit multi-select mode"
         );
     }
+
+    #[test]
+    fn multi_select_escape_respects_pane_focus_and_text_editing_and_hides_hover_export() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:sibling-escape:0").unwrap();
+        assert!(
+            app.screen().matches("role:button[Export]").unwrap(),
+            "single-message hover Export buttons must be present before entering multi-select"
+        );
+
+        // Start with focus in the sibling pane, then enter multi-select via the Export button menu.
+        // Entering multi-select must hide single-message Export buttons and move focus into the
+        // primary pane so an immediate Escape exits multi-select cleanly.
+        app.press("role:button[Focus sibling pane]").unwrap();
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Export]").unwrap(),
+            "single-message hover Export buttons must hide while multi-select is active"
+        );
+
+        // Moving focus to the sibling pane must prevent the primary pane from hijacking Escape.
+        app.press("role:button[Focus sibling pane]").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:sibling-escape:1").unwrap();
+        assert!(
+            app.screen().matches("text:1 message selected").unwrap(),
+            "Escape pressed in a focused sibling pane must not exit another pane's multi-select"
+        );
+
+        // Moving focus into a text input inside the primary pane must not hijack Escape either.
+        app.press("role:button[Focus primary draft]").unwrap();
+        app.press_key("escape").unwrap();
+        assert!(
+            app.screen().matches("text:1 message selected").unwrap(),
+            "Escape pressed while editing a text input must not exit multi-select"
+        );
+        assert!(
+            app.screen().matches("text:sibling-escape:1").unwrap(),
+            "sibling pane must not receive Escape when primary pane holds focus"
+        );
+
+        // Pressing Clear selection unmounts the Clear button; focus stays on Cancel so Escape
+        // still exits multi-select cleanly.
+        app.press("role:button[Clear selection]").unwrap();
+        app.wait_for("text:No messages selected").unwrap();
+        app.press_key("escape").unwrap();
+        assert!(
+            !app.screen().matches("text:No messages selected").unwrap(),
+            "Escape after Clear selection must exit multi-select"
+        );
+        assert!(
+            app.screen().matches("role:button[Export]").unwrap(),
+            "exiting multi-select must restore single-message hover Export buttons"
+        );
+
+        // Re-entering via ContextMenu from an unfocused pane also restores focus to the primary
+        // pane so pressing Escape immediately exits multi-select and restores hover Export buttons.
+        app.press("role:button[Focus sibling pane]").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+
+        app.press_key("escape").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "Escape immediately after entering via ContextMenu must exit multi-select"
+        );
+        assert!(
+            app.screen().matches("text:sibling-escape:1").unwrap(),
+            "focus must have moved off the sibling pane on enter()"
+        );
+    }
 }

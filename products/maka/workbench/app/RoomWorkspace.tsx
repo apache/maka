@@ -24,7 +24,6 @@ import {
   createAnimatedValue,
   Easing,
   effect,
-  keymap,
   reduceMotion,
   Scroll,
   signal,
@@ -111,18 +110,13 @@ import {
   type RoomComposerPromptAction,
 } from './RoomComposer';
 import { RoomMessageRow } from './RoomMessageRow';
-import {
-  createMessageExporter,
-  isMessageExportSupported,
-  type MessageExportFormat,
-} from './MessageExportMenu';
 import { exportMessageFromRoomMessage } from './messageExport';
 import {
   countSelectedExportables,
   isRoomMessageExportable,
   selectOrderedExportables,
 } from './messageExportSelectionCore';
-import { createMessageMultiSelect, MessageSelectionBar } from './MessageSelectionBar';
+import { createMessageBatchExportController, MessageSelectionBar } from './MessageSelectionBar';
 import { dayLabel } from './TimelineDividers';
 import { resolveRoomVisit, roomOpenTarget, type RoomVisitMessage } from './timelineMarksCore';
 import {
@@ -1311,60 +1305,41 @@ export function RoomTimeline(props: {
   const viewing = () => props.visible() && props.foreground();
   const todayKey = signal(roomDayKey(Date.now()));
 
-  let isBatchExportBusy = () => false;
-  const exportSelection = createMessageMultiSelect({ busy: () => isBatchExportBusy() });
-  const selectedExportCount = computed(() => {
-    if (!exportSelection.active()) return 0;
-    return countSelectedExportables(
-      messages(),
-      exportSelection.selectedIds(),
-      (message) => message.id,
-      (message) => isRoomMessageExportable(message),
-    );
-  });
-  // Hosted on the stable RoomTimeline owner so exiting selection mode or closing
-  // menus never aborts an in-flight batch export.
-  const batchExporter = createMessageExporter(() => {
-    const chosen = selectOrderedExportables(
-      messages(),
-      exportSelection.selectedIds(),
-      (message) => message.id,
-      (message) => isRoomMessageExportable(message),
-    );
-    if (chosen.length === 0) return null;
-    const roomTitle = props.title?.();
-    return chosen.map((message) =>
-      exportMessageFromRoomMessage(message, {
-        resolveSessionName: props.name,
-        humanLabel: tr('You'),
-        roomTitle,
-      }),
-    );
-  }, props.title);
-  isBatchExportBusy = batchExporter.busy;
-  const runBatchExport = async (format: MessageExportFormat) => {
-    const epoch = exportSelection.epoch();
-    if (epoch === null) return;
-    const outcome = await batchExporter.run(format);
-    if (outcome === 'completed') exportSelection.exit(epoch);
-  };
-  effect(() => {
-    if (!props.visible()) exportSelection.exit();
-  });
-  effect(() => {
-    if (
-      props.visible() &&
+  const focused = signal(false);
+  const batchExport = createMessageBatchExportController({
+    focused,
+    canSelect: props.visible,
+    canHandleEscape: () =>
       !hasOpenModalSurface() &&
       !membersOpen() &&
       !editingTopic() &&
       !viewer() &&
-      editingMessageId() === null &&
-      isMessageExportSupported() &&
-      exportSelection.active() &&
-      !batchExporter.busy()
-    ) {
-      return keymap.bind('escape', () => exportSelection.exit(), { when: 'always' });
-    }
+      editingMessageId() === null,
+    countSelected: (selectedIds) =>
+      countSelectedExportables(
+        messages(),
+        selectedIds,
+        (message) => message.id,
+        (message) => isRoomMessageExportable(message),
+      ),
+    resolveMessages: (selectedIds) => {
+      const chosen = selectOrderedExportables(
+        messages(),
+        selectedIds,
+        (message) => message.id,
+        (message) => isRoomMessageExportable(message),
+      );
+      if (chosen.length === 0) return null;
+      const roomTitle = props.title?.();
+      return chosen.map((message) =>
+        exportMessageFromRoomMessage(message, {
+          resolveSessionName: props.name,
+          humanLabel: tr('You'),
+          roomTitle,
+        }),
+      );
+    },
+    conversationTitle: props.title,
   });
 
   // The New line marks what was unread when this visit began. It is a snapshot: markRead moves
@@ -2144,6 +2119,8 @@ export function RoomTimeline(props: {
 
   return (
     <View
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{
         flex: 1,
         minHeight: 0,
@@ -2264,7 +2241,7 @@ export function RoomTimeline(props: {
                   <RoomMessageRow
                     sessionId={props.sessionId}
                     roomTitle={props.title}
-                    multiSelect={exportSelection}
+                    multiSelect={batchExport.selection}
                     through={throughSignal}
                     message={message}
                     isFirst={() => index() === 0}
@@ -2414,14 +2391,7 @@ export function RoomTimeline(props: {
         </If>
       </View>
 
-      <MessageSelectionBar
-        active={exportSelection.active}
-        selectedCount={selectedExportCount}
-        busy={batchExporter.busy}
-        onExport={(format) => void runBatchExport(format)}
-        onClear={() => exportSelection.clear()}
-        onCancel={() => exportSelection.exit()}
-      />
+      <MessageSelectionBar controller={batchExport} />
 
       <RoomComposer
         sessionId={props.sessionId}

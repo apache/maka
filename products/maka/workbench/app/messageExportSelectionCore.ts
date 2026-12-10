@@ -45,12 +45,29 @@ export interface ExportableRoomMessageLike {
   };
 }
 
+const HISTORY_SELECTION_PREFIX = 'row:';
+const BOT_SELECTION_PREFIX = 'bot:';
+
 export function historySelectionId(rowId: string): string {
-  return `row:${rowId}`;
+  return `${HISTORY_SELECTION_PREFIX}${rowId}`;
+}
+
+export function parseHistorySelectionId(id: string): string | null {
+  return id.startsWith(HISTORY_SELECTION_PREFIX) && id.length > HISTORY_SELECTION_PREFIX.length
+    ? id.slice(HISTORY_SELECTION_PREFIX.length)
+    : null;
 }
 
 export function botSelectionId(sequence: number): string {
-  return `bot:${sequence}`;
+  return `${BOT_SELECTION_PREFIX}${sequence}`;
+}
+
+export function parseBotSelectionId(id: string): number | null {
+  if (!id.startsWith(BOT_SELECTION_PREFIX) || id.length === BOT_SELECTION_PREFIX.length) {
+    return null;
+  }
+  const sequence = Number(id.slice(BOT_SELECTION_PREFIX.length));
+  return Number.isSafeInteger(sequence) ? sequence : null;
 }
 
 export function isHistoryRowExportable(
@@ -128,7 +145,8 @@ export function selectOrderedExportables<T>(
   getId: (item: T) => string,
   isExportable: (item: T) => boolean,
 ): T[] {
-  if (selectedIds.size === 0 || orderedItems.length === 0) return [];
+  const target = selectedIds.size;
+  if (target === 0 || orderedItems.length === 0) return [];
   const seen = new Set<string>();
   const out: T[] = [];
   for (const item of orderedItems) {
@@ -136,6 +154,7 @@ export function selectOrderedExportables<T>(
     if (!selectedIds.has(id) || seen.has(id) || !isExportable(item)) continue;
     seen.add(id);
     out.push(item);
+    if (out.length === target) break;
   }
   return out;
 }
@@ -146,5 +165,34 @@ export function countSelectedExportables<T>(
   getId: (item: T) => string,
   isExportable: (item: T) => boolean,
 ): number {
-  return selectOrderedExportables(orderedItems, selectedIds, getId, isExportable).length;
+  const target = selectedIds.size;
+  if (target === 0 || orderedItems.length === 0) return 0;
+  if (target === 1) {
+    for (const item of orderedItems) {
+      const id = getId(item);
+      if (selectedIds.has(id) && isExportable(item)) return 1;
+    }
+    return 0;
+  }
+  let seen: Set<string> | undefined;
+  let firstId: string | undefined;
+  let count = 0;
+  for (const item of orderedItems) {
+    const id = getId(item);
+    if (!selectedIds.has(id) || !isExportable(item)) continue;
+    if (count === 0) {
+      firstId = id;
+      count = 1;
+    } else if (seen) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      count += 1;
+    } else {
+      if (id === firstId) continue;
+      seen = new Set([firstId!, id]);
+      count = 2;
+    }
+    if (count === target) break;
+  }
+  return count;
 }

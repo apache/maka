@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, keymap, mount, signal, Text, View } from 'nsh';
+import {
+  cleanup,
+  effect,
+  keymap,
+  mount,
+  signal,
+  Text,
+  View,
+  type InputRef,
+  type ViewRef,
+} from 'nsh';
+import { Input } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
@@ -25,12 +36,7 @@ import { MessageRow } from '../../app/MessageRow';
 import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
-import {
-  createMessageExporter,
-  isMessageExportSupported,
-  resolveHistoryRowExportMessage,
-  type MessageExportFormat,
-} from '../../app/MessageExportMenu';
+import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
 import { Button } from '../../app/ui';
 import {
   exportMessageFromBotMessage,
@@ -46,7 +52,10 @@ import {
   isRoomMessageExportable,
   selectOrderedExportables,
 } from '../../app/messageExportSelectionCore';
-import { createMessageMultiSelect, MessageSelectionBar } from '../../app/MessageSelectionBar';
+import {
+  createMessageBatchExportController,
+  MessageSelectionBar,
+} from '../../app/MessageSelectionBar';
 import { toast } from '../../app/toastStore';
 
 const ASSISTANT_TEXT =
@@ -243,19 +252,14 @@ mount(() => {
     },
   ];
 
-  let isBatchExportBusy = () => false;
-  const multiSelect = createMessageMultiSelect({ busy: () => isBatchExportBusy() });
   const activeSession = signal('s1');
   const readingMode = signal<'chat' | 'trajectory'>('chat');
-  let lastSession = activeSession();
-  effect(() => {
-    const currentSession = activeSession();
-    const mode = readingMode();
-    if (currentSession !== lastSession || mode !== 'chat') {
-      lastSession = currentSession;
-      multiSelect.exit();
-    }
-  });
+  const primaryFocused = signal(false);
+  const siblingFocused = signal(false);
+  const siblingEscapes = signal(0);
+  const draft = signal('');
+  let primaryInput: InputRef | null = null;
+  let siblingButton: ViewRef | null = null;
   type FixtureEntry =
     | { kind: 'row'; id: string; row: ReturnType<typeof assistantRow> | ReturnType<typeof userRow> }
     | { kind: 'room'; id: string; message: AgentRoomMessage }
@@ -274,21 +278,6 @@ mount(() => {
       : entry.kind === 'room'
         ? isRoomMessageExportable(entry.message)
         : isBotMessageExportable(entry.message);
-  const selectedCount = computed(() =>
-    multiSelect.active()
-      ? countSelectedExportables(
-          orderedEntries(),
-          multiSelect.selectedIds(),
-          (entry) => entry.id,
-          isEntryExportable,
-        )
-      : 0,
-  );
-  effect(() => {
-    if (isMessageExportSupported() && multiSelect.active() && !isBatchExportBusy()) {
-      return keymap.bind('escape', () => multiSelect.exit(), { when: 'always' });
-    }
-  });
 
   const roomCallbacks = {
     sessionId: 'room1',
@@ -323,11 +312,21 @@ mount(() => {
   };
 
   function FixtureContent() {
-    const batchExporter = createMessageExporter(
-      async (stillAlive) => {
+    const batchExport = createMessageBatchExportController({
+      focused: primaryFocused,
+      canSelect: () => readingMode() === 'chat',
+      resetKey: activeSession,
+      countSelected: (selectedIds) =>
+        countSelectedExportables(
+          orderedEntries(),
+          selectedIds,
+          (entry) => entry.id,
+          isEntryExportable,
+        ),
+      resolveMessages: async (selectedIds, stillAlive) => {
         const chosen = selectOrderedExportables(
           orderedEntries(),
-          multiSelect.selectedIds(),
+          selectedIds,
           (entry) => entry.id,
           isEntryExportable,
         );
@@ -357,19 +356,21 @@ mount(() => {
         }
         return resolved;
       },
-      () => 'Fixture Thread',
-    );
-    isBatchExportBusy = batchExporter.busy;
-    const runBatchExport = async (format: MessageExportFormat) => {
-      const epoch = multiSelect.epoch();
-      if (epoch === null) return;
-      const outcome = await batchExporter.run(format);
-      if (outcome === 'completed') multiSelect.exit(epoch);
-    };
+      conversationTitle: () => 'Fixture Thread',
+    });
+
+    effect(() => {
+      if (siblingFocused()) {
+        return keymap.bind('escape', () => siblingEscapes.set(siblingEscapes() + 1), {
+          when: 'always',
+        });
+      }
+    });
 
     return (
       <View style={{ padding: 16, gap: 16, width: 700 }}>
         <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
+        <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Button
             accessibilityLabel="Switch session"
@@ -383,66 +384,105 @@ mount(() => {
           >
             <Text>Switch view</Text>
           </Button>
+          <View
+            onFocusIn={() => siblingFocused.set(true)}
+            onFocusOut={() => siblingFocused.set(false)}
+          >
+            <Button
+              ref={(node) => {
+                siblingButton = node;
+              }}
+              accessibilityLabel="Focus sibling pane"
+              onPress={() => siblingButton?.focus()}
+            >
+              <Text>Focus sibling pane</Text>
+            </Button>
+          </View>
         </View>
-        <MessageRow
-          item={assistantRow}
-          ownerKey={() => 'a1'}
-          sessionId="s1"
-          through={() => 10}
-          previewImage={() => {}}
-          openLink={async () => {}}
-          userScroll={() => {}}
-          toolMaxHeight={() => 400}
-          quoteMessage={() => true}
-          commentMessage={() => true}
-          multiSelect={multiSelect}
-          multiSelectId={() => historySelectionId('a1')}
-          finalActions={(row, ownerKey, menu, selection, exporter) => (
-            <FinalActions
-              row={row}
-              ownerKey={ownerKey}
-              sessionId="s1"
-              through={() => 10}
-              menu={menu}
-              selection={selection}
-              exporter={exporter}
-              quote={() => true}
-              comment={() => true}
+        <View
+          onFocusIn={() => primaryFocused.set(true)}
+          onFocusOut={() => primaryFocused.set(false)}
+          style={{ gap: 16 }}
+        >
+          <MessageRow
+            item={assistantRow}
+            ownerKey={() => 'a1'}
+            sessionId="s1"
+            through={() => 10}
+            previewImage={() => {}}
+            openLink={async () => {}}
+            userScroll={() => {}}
+            toolMaxHeight={() => 400}
+            quoteMessage={() => true}
+            commentMessage={() => true}
+            multiSelect={batchExport.selection}
+            multiSelectId={() => historySelectionId('a1')}
+            finalActions={(row, ownerKey, menu, selection, exporter) => (
+              <FinalActions
+                row={row}
+                ownerKey={ownerKey}
+                sessionId="s1"
+                through={() => 10}
+                menu={menu}
+                selection={selection}
+                exporter={exporter}
+                quote={() => true}
+                comment={() => true}
+              />
+            )}
+          />
+          <MessageRow
+            item={userRow}
+            ownerKey={() => 'u1'}
+            sessionId="s1"
+            through={() => 10}
+            previewImage={() => {}}
+            openLink={async () => {}}
+            userScroll={() => {}}
+            toolMaxHeight={() => 400}
+            quoteMessage={() => true}
+            commentMessage={() => true}
+            multiSelect={batchExport.selection}
+            multiSelectId={() => historySelectionId('u1')}
+          />
+          <RoomMessageRow
+            {...roomCallbacks}
+            message={roomHumanMsg}
+            multiSelect={batchExport.selection}
+          />
+          <RoomMessageRow
+            {...roomCallbacks}
+            message={roomAgentMsg}
+            multiSelect={batchExport.selection}
+          />
+          <RoomMessageRow
+            {...roomCallbacks}
+            message={roomDeletedMsg}
+            multiSelect={batchExport.selection}
+          />
+          <BotReply
+            messages={() => botMessages}
+            userScroll={() => {}}
+            openLink={async () => {}}
+            quote={() => {}}
+            multiSelect={batchExport.selection}
+          />
+          <MessageSelectionBar controller={batchExport} />
+          <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+            <Button accessibilityLabel="Focus primary draft" onPress={() => primaryInput?.focus()}>
+              <Text>Focus primary draft</Text>
+            </Button>
+            <Input
+              ref={(node) => {
+                primaryInput = node;
+              }}
+              accessibilityLabel="Primary draft"
+              value={draft()}
+              onChange={({ value }) => draft.set(value)}
+              style={{ flex: 1, minHeight: 28 }}
             />
-          )}
-        />
-        <MessageRow
-          item={userRow}
-          ownerKey={() => 'u1'}
-          sessionId="s1"
-          through={() => 10}
-          previewImage={() => {}}
-          openLink={async () => {}}
-          userScroll={() => {}}
-          toolMaxHeight={() => 400}
-          quoteMessage={() => true}
-          commentMessage={() => true}
-          multiSelect={multiSelect}
-          multiSelectId={() => historySelectionId('u1')}
-        />
-        <RoomMessageRow {...roomCallbacks} message={roomHumanMsg} multiSelect={multiSelect} />
-        <RoomMessageRow {...roomCallbacks} message={roomAgentMsg} multiSelect={multiSelect} />
-        <RoomMessageRow {...roomCallbacks} message={roomDeletedMsg} multiSelect={multiSelect} />
-        <BotReply
-          messages={() => botMessages}
-          userScroll={() => {}}
-          openLink={async () => {}}
-          quote={() => {}}
-          multiSelect={multiSelect}
-        />
-        <MessageSelectionBar
-          active={multiSelect.active}
-          selectedCount={selectedCount}
-          busy={batchExporter.busy}
-          onExport={(format) => void runBatchExport(format)}
-          onClear={() => multiSelect.clear()}
-          onCancel={() => multiSelect.exit()}
-        />
+          </View>
+        </View>
       </View>
     );
   }
