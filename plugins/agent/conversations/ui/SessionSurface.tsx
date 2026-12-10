@@ -3546,6 +3546,7 @@ export function createConversationUi(
         return false;
       const owner = handle();
       const origin = selected();
+      const originalOverlay = overlay();
       const visible = shell()?.visible();
       let shouldCloseAutomations = false;
       if (automationsOpen() && automationsLeaveGuard) {
@@ -3557,7 +3558,11 @@ export function createConversationUi(
         if (!(await owner.flushDraft())) return false;
       }
       const ok =
-        alive && handle() === owner && selected() === origin && shell()?.visible() === visible;
+        alive &&
+        handle() === owner &&
+        selected() === origin &&
+        overlay() === originalOverlay &&
+        shell()?.visible() === visible;
       if (ok && shouldCloseAutomations) closeAutomations();
       return ok;
     },
