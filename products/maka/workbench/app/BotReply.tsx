@@ -41,6 +41,8 @@ import {
   MessageExportSubmenu,
   resolveBotExportMessages,
 } from './MessageExportMenu';
+import { botSelectionId, isBotMessageExportable } from './messageExportSelectionCore';
+import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
 import { createMessageSelection } from './messageSelection';
 import {
   Button,
@@ -51,6 +53,7 @@ import {
   isTouchIdiom,
   menuRowHoverStyle,
   menuRowStyle,
+  radius,
   stateLayer,
 } from './ui';
 
@@ -68,6 +71,7 @@ export function BotReply(props: {
   /** The worker whose finished run this reply reports, when the Turn was started by one. */
   worker?: { title: () => string; exists: () => boolean; open(): void };
   conversationTitle?: () => string | undefined;
+  multiSelect?: MessageMultiSelectHandle;
 }) {
   const recordLabel = () => {
     const title = props.worker?.title().trim() ?? '';
@@ -82,13 +86,25 @@ export function BotReply(props: {
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
           const segments = computed(() => splitSpecMarkdown(message().text));
-          const hasText = () => message().text.trim().length > 0;
+          const hasText = () => isBotMessageExportable(message());
           const canExport = () => isMessageExportSupported() && hasText();
+          const selectionId = () => botSelectionId(message().sequence);
+          const isSelecting = () => Boolean(props.multiSelect?.active() && canExport());
+          const isSelected = () =>
+            Boolean(isSelecting() && props.multiSelect?.isSelected(selectionId()));
           const exporter = createMessageExporter(
             () => resolveBotExportMessages(message(), props.conversationTitle?.()),
             props.conversationTitle,
+            props.multiSelect
+              ? {
+                  selectMultiple: {
+                    available: () => isMessageExportSupported() && !props.multiSelect!.active(),
+                    enter: () => props.multiSelect!.enter(selectionId()),
+                  },
+                }
+              : undefined,
           );
-          return (
+          const itemBody = (
             <View class="group" style={{ width: '100%', gap: props.metrics ? 0 : 8 }}>
               <View style={{ gap: 16 }}>
                 <If when={!!message().discovery}>
@@ -354,6 +370,30 @@ export function BotReply(props: {
                   />
                 </View>
               </If>
+            </View>
+          );
+          if (!props.multiSelect) return itemBody;
+          return (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'flex-start',
+                gap: isSelecting() ? 8 : 0,
+                width: '100%',
+                borderRadius: isSelected() ? radius(12) : 0,
+                backgroundColor: isSelected() ? C.accent + '12' : undefined,
+                paddingHorizontal: isSelected() ? 6 : 0,
+                marginHorizontal: isSelected() ? -6 : 0,
+              }}
+            >
+              <If when={isSelecting()}>
+                <MessageSelectCheckbox
+                  selected={isSelected}
+                  onToggle={() => props.multiSelect!.toggle(selectionId())}
+                  style={{ marginTop: 2 }}
+                />
+              </If>
+              <View style={{ flex: 1, minWidth: 0 }}>{itemBody}</View>
             </View>
           );
         }}

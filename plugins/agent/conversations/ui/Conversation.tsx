@@ -158,6 +158,7 @@ import {
   replayStartCursor,
   groupStepsFollowCursor,
   senderSession,
+  isReplyWithActions,
   stableRowId,
   replaceHistoryMetadata,
 } from '../../../../products/maka/workbench/app/history';
@@ -261,6 +262,28 @@ import {
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
+import {
+  createMessageExporter,
+  isMessageExportSupported,
+  resolveHistoryRowExportMessage,
+} from '../../../../products/maka/workbench/app/MessageExportMenu';
+import {
+  exportMessageFromBotMessage,
+  type ExportMessage,
+} from '../../../../products/maka/workbench/app/messageExport';
+import {
+  botSelectionId,
+  countSelectedExportables,
+  historySelectionId,
+  isBotMessageExportable,
+  isHistoryRowExportable,
+  selectOrderedExportables,
+} from '../../../../products/maka/workbench/app/messageExportSelectionCore';
+import {
+  createMessageMultiSelect,
+  MessageSelectionBar,
+} from '../../../../products/maka/workbench/app/MessageSelectionBar';
+import type { BotTranscriptMessage } from '../../../../products/maka/workbench/app/botTranscript';
 import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { createTurnToc } from '../../../../products/maka/workbench/app/turnToc';
@@ -5619,7 +5642,98 @@ export function Conversation(props: ConversationProps) {
   };
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
+  const exportSelection = createMessageMultiSelect();
+  type OrderedExportableItem =
+    | { kind: 'row'; id: string; rowId: string; row: Row }
+    | { kind: 'bot'; id: string; message: BotTranscriptMessage };
+  const orderedExportableItems = computed<OrderedExportableItem[]>(() => {
+    if (reading() !== 'chat') return [];
+    const items: OrderedExportableItem[] = [];
+    for (const entries of displaySections()) {
+      for (const entry of entries) {
+        if (entry.kind === 'row') {
+          const row = currentRow(entry.rowId);
+          if (
+            row &&
+            isHistoryRowExportable(row, {
+              allowAssistant: isReplyWithActions(row) && Boolean(row.position),
+            })
+          ) {
+            items.push({
+              kind: 'row',
+              id: historySelectionId(entry.rowId),
+              rowId: entry.rowId,
+              row,
+            });
+          }
+        } else if (entry.kind === 'bot') {
+          for (const message of bot.forTurn(entry.turnId)) {
+            if (isBotMessageExportable(message)) {
+              items.push({ kind: 'bot', id: botSelectionId(message.sequence), message });
+            }
+          }
+        }
+      }
+    }
+    return items;
+  });
+  const selectedExportCount = computed(() =>
+    countSelectedExportables(
+      orderedExportableItems(),
+      exportSelection.selectedIds(),
+      (item) => item.id,
+      () => true,
+    ),
+  );
+  // Hosted on the stable Conversation owner so closing menus or exiting selection
+  // mode never aborts an in-flight batch export.
+  const batchExporter = createMessageExporter(
+    async (stillAlive) => {
+      const chosen = selectOrderedExportables(
+        orderedExportableItems(),
+        exportSelection.selectedIds(),
+        (item) => item.id,
+        () => true,
+      );
+      if (chosen.length === 0) return null;
+      const conversationTitle = title() ?? undefined;
+      const resolved: ExportMessage[] = [];
+      for (const item of chosen) {
+        if (!stillAlive()) return null;
+        if (item.kind === 'bot') {
+          resolved.push(
+            exportMessageFromBotMessage(item.message, {
+              botLabel: 'Maka',
+              conversationTitle,
+            }),
+          );
+        } else {
+          const message = await resolveHistoryRowExportMessage(host, item.row, {
+            sessionId,
+            ownerKey: item.rowId,
+            through: latestKnown,
+            conversationTitle,
+            current: stillAlive,
+          });
+          if (!message) return null;
+          resolved.push(message);
+        }
+      }
+      return resolved;
+    },
+    () => title() ?? undefined,
+    {
+      onComplete(outcome) {
+        if (outcome === 'completed') exportSelection.exit();
+      },
+    },
+  );
+  effect(() => {
+    if (!props.visible() || reading() !== 'chat') exportSelection.exit();
+  });
+
   const floatingInspector = () => inspectorOpen() && !inspectorSideBySide();
+  const exportSelectionEscape = () => isMessageExportSupported() && exportSelection.active();
   const trajectoryRangeEscape = () =>
     reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
@@ -5629,10 +5743,21 @@ export function Conversation(props: ConversationProps) {
   });
   effect(() => {
     if (
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      !floatingInspector() &&
+      exportSelectionEscape()
+    ) {
+      return keymap.bind('escape', () => exportSelection.exit(), { when: 'always' });
+    }
+  });
+  effect(() => {
+    if (
       focused() &&
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
+      !exportSelectionEscape() &&
       trajectoryRangeEscape()
     ) {
       return keymap.bind('escape', () => selectTrajectoryRange(null), { when: 'always' });
@@ -5645,6 +5770,7 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
+      !exportSelectionEscape() &&
       !trajectoryRangeEscape() &&
       runId() !== null
     ) {
@@ -6676,6 +6802,7 @@ export function Conversation(props: ConversationProps) {
             return (
               <BotReply
                 conversationTitle={() => title() ?? undefined}
+                multiSelect={exportSelection}
                 bindToc={tocRow?.bindTextView}
                 metrics={
                   props.compact
@@ -6751,6 +6878,8 @@ export function Conversation(props: ConversationProps) {
             <MessageRow
               item={row}
               conversationTitle={() => title() ?? undefined}
+              multiSelect={exportSelection}
+              multiSelectId={() => historySelectionId(initial.rowId)}
               compactChat={props.compact}
               beside={props.side}
               bindToc={bindToc}
@@ -7015,6 +7144,14 @@ export function Conversation(props: ConversationProps) {
         >
           {entryRow}
         </List>
+        <MessageSelectionBar
+          active={exportSelection.active}
+          selectedCount={selectedExportCount}
+          busy={batchExporter.busy}
+          onExport={(format) => void batchExporter.run(format)}
+          onClear={exportSelection.clear}
+          onCancel={exportSelection.exit}
+        />
       </View>
     );
   return (
@@ -7520,6 +7657,14 @@ export function Conversation(props: ConversationProps) {
               </View>
             )}
           </Each>
+          <MessageSelectionBar
+            active={exportSelection.active}
+            selectedCount={selectedExportCount}
+            busy={batchExporter.busy}
+            onExport={(format) => void batchExporter.run(format)}
+            onClear={exportSelection.clear}
+            onCancel={exportSelection.exit}
+          />
         </View>
         <Each
           of={selectedTrajectory() === null ? [] : [selectedTrajectory()!]}

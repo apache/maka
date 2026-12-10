@@ -88,6 +88,8 @@ import {
   resolveHistoryExportMessages,
   type MessageExporter,
 } from './MessageExportMenu';
+import { historySelectionId, isHistoryRowExportable } from './messageExportSelectionCore';
+import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
 import { MessageQuote } from './MessageQuote';
 import { SelectionToolbar } from './SelectionToolbar';
 import type { ImagePreview } from './ImageThumbnail';
@@ -231,6 +233,8 @@ export function MessageRow({
   messageEditor,
   failureActions,
   conversationTitle,
+  multiSelect,
+  multiSelectId,
 }: {
   item: () => Row;
   compactChat?: boolean;
@@ -285,6 +289,8 @@ export function MessageRow({
   /** An action beside a failure notice. */
   failureActions?(row: () => Row): JSX.Element;
   conversationTitle?: () => string | undefined;
+  multiSelect?: MessageMultiSelectHandle;
+  multiSelectId?: () => string;
 }) {
   const host = useHost();
   const rowKey = (row: Row) => ownerKey?.() ?? messageKey(row);
@@ -636,21 +642,14 @@ export function MessageRow({
             ? () => void writeClipboardText(passage).catch(reportClipboardError)
             : null;
         };
-        const canExport = () => {
-          if (!isMessageExportSupported()) return false;
-          const current = row();
-          if (current.field !== 'body') return false;
-          const hasContent =
-            current.text.trim().length > 0 ||
-            (current.attachments?.length ?? 0) > 0 ||
-            (current.totalBytes ?? 0) > 0;
-          if (!hasContent) return false;
-          if (current.role === 'user') return true;
-          if (current.role === 'assistant') {
-            return Boolean(localQuickReply || replyActions());
-          }
-          return false;
-        };
+        const canExport = () =>
+          isMessageExportSupported() &&
+          isHistoryRowExportable(row(), {
+            allowAssistant: Boolean(localQuickReply || replyActions()),
+          });
+        const selectionId = () => multiSelectId?.() ?? historySelectionId(rowKey(row()));
+        const isSelecting = () => Boolean(multiSelect?.active() && canExport());
+        const isSelected = () => Boolean(isSelecting() && multiSelect?.isSelected(selectionId()));
         const exporter = createMessageExporter(
           (current) =>
             resolveHistoryExportMessages(host, row(), {
@@ -661,6 +660,14 @@ export function MessageRow({
               current,
             }),
           conversationTitle,
+          multiSelect
+            ? {
+                selectMultiple: {
+                  available: () => isMessageExportSupported() && !multiSelect.active(),
+                  enter: () => multiSelect.enter(selectionId()),
+                },
+              }
+            : undefined,
         );
         const marks = () => (sideMarks && !user() ? sideMarks(row()) : []);
         // The side questions whose passage TextView underlined in the reply.
@@ -1195,8 +1202,31 @@ export function MessageRow({
             </If>
           </View>
         );
-        if (!menu) return message;
-        return withMenu(message);
+        const rowContent = !menu ? message : withMenu(message);
+        if (!multiSelect) return rowContent;
+        return (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'flex-start',
+              gap: isSelecting() ? 8 : 0,
+              width: '100%',
+              borderRadius: isSelected() ? radius(12) : 0,
+              backgroundColor: isSelected() ? C.accent + '12' : undefined,
+              paddingHorizontal: isSelected() ? 6 : 0,
+              marginHorizontal: isSelected() ? -6 : 0,
+            }}
+          >
+            <If when={isSelecting()}>
+              <MessageSelectCheckbox
+                selected={isSelected}
+                onToggle={() => multiSelect.toggle(selectionId())}
+                style={{ marginTop: user() && !compactChat ? 20 : 2 }}
+              />
+            </If>
+            <View style={{ flex: 1, minWidth: 0 }}>{rowContent}</View>
+          </View>
+        );
       }}
     </Each>
   );

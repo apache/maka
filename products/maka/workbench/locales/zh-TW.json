@@ -4348,5 +4348,14 @@
   "Could not export message.": "無法匯出訊息。",
   "Rendering image…": "正在產生圖片…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "已複製圖片，但訊息過長導致內容已截斷，完整內容建議匯出為 Markdown。",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "已儲存圖片至 {path}，但訊息過長導致內容已截斷，完整內容建議匯出為 Markdown。"
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "已儲存圖片至 {path}，但訊息過長導致內容已截斷，完整內容建議匯出為 Markdown。",
+  "Select messages": "選擇多則訊息",
+  "Select message": "選擇訊息",
+  "Deselect message": "取消選擇訊息",
+  "Markdown": "Markdown",
+  "Plain text": "純文字",
+  "Copy image": "複製圖片",
+  "Save image": "儲存圖片",
+  "messageExport.selectedCount": "{count, plural, =0 {未選擇訊息} other {已選擇 # 則訊息}}",
+  "messageExport.cardMessageCount": "{count, plural, other {# 則訊息}}"
 }

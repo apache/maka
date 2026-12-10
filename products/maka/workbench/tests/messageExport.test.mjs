@@ -36,6 +36,20 @@ import {
   markdownToPlainText,
   sanitizeDownloadFilename,
 } from '../app/messageExport.ts';
+import {
+  botSelectionId,
+  clearMessageExportSelection,
+  countSelectedExportables,
+  createInitialMessageExportSelection,
+  enterMessageExportSelection,
+  exitMessageExportSelection,
+  historySelectionId,
+  isBotMessageExportable,
+  isHistoryRowExportable,
+  isRoomMessageExportable,
+  selectOrderedExportables,
+  toggleMessageExportSelection,
+} from '../app/messageExportSelectionCore.ts';
 
 const SAMPLE_TS = Date.UTC(2026, 11, 10, 9, 30, 0);
 
@@ -355,4 +369,180 @@ test('markdownToPlainText and buildSuggestedExportTitle preserve inline code ide
     ]),
     'Fix __init__ and fn[0](x) in a ** b ** c',
   );
+});
+
+test('messageExportSelectionCore manages lifecycle transitions and rejects invalid inputs', () => {
+  const initial = createInitialMessageExportSelection();
+  assert.equal(initial.active, false);
+  assert.equal(initial.selectedIds.size, 0);
+
+  assert.equal(toggleMessageExportSelection(initial, 'row:m1'), initial);
+
+  const entered = enterMessageExportSelection('row:m2');
+  assert.equal(entered.active, true);
+  assert.deepEqual([...entered.selectedIds], ['row:m2']);
+
+  const enteredEmpty = enterMessageExportSelection('   ');
+  assert.equal(enteredEmpty.active, true);
+  assert.equal(enteredEmpty.selectedIds.size, 0);
+
+  const added = toggleMessageExportSelection(entered, 'row:m1');
+  assert.deepEqual([...added.selectedIds], ['row:m2', 'row:m1']);
+
+  const removed = toggleMessageExportSelection(added, 'row:m2');
+  assert.deepEqual([...removed.selectedIds], ['row:m1']);
+
+  const cleared = clearMessageExportSelection(removed);
+  assert.equal(cleared.active, true);
+  assert.equal(cleared.selectedIds.size, 0);
+  assert.equal(clearMessageExportSelection(cleared), cleared);
+
+  const exited = exitMessageExportSelection();
+  assert.equal(exited.active, false);
+  assert.equal(exited.selectedIds.size, 0);
+});
+
+test('exportability predicates exclude blank, tool, streaming, sending, and deleted messages', () => {
+  assert.equal(
+    isHistoryRowExportable(
+      { field: 'body', role: 'user', text: 'Hello' },
+      { allowAssistant: false },
+    ),
+    true,
+  );
+  assert.equal(
+    isHistoryRowExportable(
+      { field: 'body', role: 'user', text: '   ', attachments: [{ name: 'a.png' }] },
+      { allowAssistant: false },
+    ),
+    true,
+  );
+  assert.equal(
+    isHistoryRowExportable(
+      { field: 'body', role: 'user', text: '', totalBytes: 128 },
+      { allowAssistant: false },
+    ),
+    true,
+  );
+  assert.equal(
+    isHistoryRowExportable({ field: 'body', role: 'user', text: '   ' }, { allowAssistant: false }),
+    false,
+  );
+  assert.equal(
+    isHistoryRowExportable(
+      { field: 'body', role: 'assistant', text: 'Streaming...' },
+      { allowAssistant: false },
+    ),
+    false,
+  );
+  assert.equal(
+    isHistoryRowExportable(
+      { field: 'body', role: 'assistant', text: 'Final reply' },
+      { allowAssistant: true },
+    ),
+    true,
+  );
+  assert.equal(
+    isHistoryRowExportable(
+      { field: 'thinking', role: 'assistant', text: 'Hidden thoughts' },
+      { allowAssistant: true },
+    ),
+    false,
+  );
+  assert.equal(
+    isHistoryRowExportable(
+      { field: 'body', role: 'tool_result', text: 'Tool output' },
+      { allowAssistant: true },
+    ),
+    false,
+  );
+
+  assert.equal(isBotMessageExportable({ text: 'Done' }), true);
+  assert.equal(isBotMessageExportable({ text: ' \n\t ' }), false);
+
+  assert.equal(isRoomMessageExportable({ content: { text: 'Hi' } }), true);
+  assert.equal(
+    isRoomMessageExportable({ content: { text: '', attachments: [{ name: 'doc.pdf' }] } }),
+    true,
+  );
+  assert.equal(isRoomMessageExportable({ content: { text: '   ', attachments: [] } }), false);
+  assert.equal(
+    isRoomMessageExportable({ deletedAt: 1700000000, content: { text: 'Gone' } }),
+    false,
+  );
+  assert.equal(isRoomMessageExportable({ content: { text: 'Sending' } }, { sending: true }), false);
+});
+
+test('selectOrderedExportables preserves chronological order regardless of selection click order and decouples from viewport', () => {
+  const timeline = [
+    { id: historySelectionId('1'), text: 'First user', exportable: true },
+    { id: historySelectionId('2'), text: 'Tool step', exportable: false },
+    { id: botSelectionId(1), text: 'First bot', exportable: true },
+    { id: historySelectionId('3'), text: 'Second user', exportable: true },
+    { id: botSelectionId(2), text: 'Deleted or empty', exportable: false },
+    { id: historySelectionId('4'), text: 'Second assistant', exportable: true },
+  ];
+
+  assert.notEqual(historySelectionId('1'), botSelectionId(1));
+
+  let state = enterMessageExportSelection(historySelectionId('4'));
+  state = toggleMessageExportSelection(state, botSelectionId(1));
+  state = toggleMessageExportSelection(state, historySelectionId('2'));
+  state = toggleMessageExportSelection(state, historySelectionId('1'));
+
+  const ordered = selectOrderedExportables(
+    timeline,
+    state.selectedIds,
+    (item) => item.id,
+    (item) => item.exportable,
+  );
+  assert.deepEqual(
+    ordered.map((item) => item.text),
+    ['First user', 'First bot', 'Second assistant'],
+  );
+  assert.equal(
+    countSelectedExportables(
+      timeline,
+      state.selectedIds,
+      (item) => item.id,
+      (item) => item.exportable,
+    ),
+    3,
+  );
+});
+
+test('buildMessageExportHtml renders multi-message header count, role layering, and escapes count label', () => {
+  const messages = [
+    { role: 'user', author: 'You', timestamp: SAMPLE_TS, markdown: 'Question one' },
+    { role: 'bot', author: 'Maka', timestamp: SAMPLE_TS + 1000, markdown: 'Bot summary' },
+    {
+      role: 'assistant',
+      author: 'Reviewer',
+      timestamp: SAMPLE_TS + 2000,
+      markdown: 'Detailed answer',
+    },
+  ];
+
+  const html = buildMessageExportHtml(messages, {
+    theme: 'dark',
+    conversationTitle: 'Release Sync',
+    messageCountLabel: '3 messages <b>ok</b>',
+    timeZone: 'UTC',
+  });
+
+  assert.ok(html.includes('class="card card-multi"'));
+  assert.ok(html.includes('class="card-head"'));
+  assert.ok(html.includes('class="msg-count-pill">3 messages &lt;b&gt;ok&lt;/b&gt;</span>'));
+  assert.ok(html.includes('<article class="msg role-user">'));
+  assert.ok(html.includes('<article class="msg role-bot">'));
+  assert.ok(html.includes('<article class="msg role-assistant">'));
+  assert.equal((html.match(/<article class="msg /g) ?? []).length, 3);
+
+  const singleHtml = buildMessageExportHtml([messages[0]], {
+    theme: 'light',
+    conversationTitle: 'Single Card',
+  });
+  assert.ok(singleHtml.includes('<main class="card">'));
+  assert.ok(!singleHtml.includes('class="card card-multi"'));
+  assert.ok(!singleHtml.includes('<span class="msg-count-pill">'));
 });

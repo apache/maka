@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, mount, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, keymap, mount, signal, Text, View } from 'nsh';
 import type { AgentRoomMessage } from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
@@ -25,6 +25,26 @@ import { MessageRow } from '../../app/MessageRow';
 import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
+import {
+  createMessageExporter,
+  isMessageExportSupported,
+  resolveHistoryRowExportMessage,
+} from '../../app/MessageExportMenu';
+import {
+  exportMessageFromBotMessage,
+  exportMessageFromRoomMessage,
+  type ExportMessage,
+} from '../../app/messageExport';
+import {
+  botSelectionId,
+  countSelectedExportables,
+  historySelectionId,
+  isBotMessageExportable,
+  isHistoryRowExportable,
+  isRoomMessageExportable,
+  selectOrderedExportables,
+} from '../../app/messageExportSelectionCore';
+import { createMessageMultiSelect, MessageSelectionBar } from '../../app/MessageSelectionBar';
 import { toast } from '../../app/toastStore';
 
 const ASSISTANT_TEXT =
@@ -80,6 +100,26 @@ mount(() => {
     subscribe: () => () => {},
     exportMessageText: async (format: 'md' | 'txt', _title: string, content: string) => {
       await waitTick();
+      const markers: [string, string][] = [
+        ['Alpha beta gamma', 'assistant'],
+        ['User first second', 'user'],
+        ['Room one two three', 'room_human'],
+        ['Agent', 'room_agent'],
+        ['Bot apple banana', 'bot'],
+      ];
+      const ordered = markers
+        .map(([needle, tag]) => ({ idx: content.indexOf(needle), tag }))
+        .filter((entry) => entry.idx >= 0)
+        .sort((a, b) => a.idx - b.idx)
+        .map((entry) => entry.tag);
+      if (format === 'txt' && ordered.length === 1 && ordered[0] === 'room_agent') {
+        exportState.set('batch:cancelled');
+        return { saved: false, mode: format };
+      }
+      if (ordered.length > 1) {
+        exportState.set(`batch:${format}:${ordered.join(',')}`);
+        return { saved: true, path: `/tmp/out.${format}`, mode: format };
+      }
       const firstBodyLine = content.includes('Alpha beta gamma')
         ? 'assistant'
         : content.includes('Room one two three')
@@ -157,6 +197,63 @@ mount(() => {
     pinned: false,
   });
 
+  const roomDeletedMsg = (): AgentRoomMessage => ({
+    id: 'r3',
+    sequence: 3,
+    at: 3000,
+    deletedAt: 3100,
+    author: { kind: 'human' },
+    content: { text: 'Deleted room message', attachments: [] },
+    mentions: [],
+    deliveries: [],
+    reactions: [],
+    pinned: false,
+  });
+
+  const botMessages = [
+    {
+      sequence: 1,
+      messageId: 'b1',
+      index: 0,
+      at: 1000,
+      turnId: 't1',
+      text: BOT_TEXT,
+    },
+  ];
+
+  const multiSelect = createMessageMultiSelect();
+  type FixtureEntry =
+    | { kind: 'row'; id: string; row: ReturnType<typeof assistantRow> | ReturnType<typeof userRow> }
+    | { kind: 'room'; id: string; message: AgentRoomMessage }
+    | { kind: 'bot'; id: string; message: (typeof botMessages)[number] };
+  const orderedEntries = (): FixtureEntry[] => [
+    { kind: 'row', id: historySelectionId('a1'), row: assistantRow() },
+    { kind: 'row', id: historySelectionId('u1'), row: userRow() },
+    { kind: 'room', id: 'r1', message: roomHumanMsg() },
+    { kind: 'room', id: 'r2', message: roomAgentMsg() },
+    { kind: 'room', id: 'r3', message: roomDeletedMsg() },
+    { kind: 'bot', id: botSelectionId(1), message: botMessages[0]! },
+  ];
+  const isEntryExportable = (entry: FixtureEntry) =>
+    entry.kind === 'row'
+      ? isHistoryRowExportable(entry.row, { allowAssistant: true })
+      : entry.kind === 'room'
+        ? isRoomMessageExportable(entry.message)
+        : isBotMessageExportable(entry.message);
+  const selectedCount = computed(() =>
+    countSelectedExportables(
+      orderedEntries(),
+      multiSelect.selectedIds(),
+      (entry) => entry.id,
+      isEntryExportable,
+    ),
+  );
+  effect(() => {
+    if (isMessageExportSupported() && multiSelect.active()) {
+      return keymap.bind('escape', () => multiSelect.exit(), { when: 'always' });
+    }
+  });
+
   const roomCallbacks = {
     sessionId: 'room1',
     through: () => 10,
@@ -189,12 +286,55 @@ mount(() => {
     onUserScroll: () => {},
   };
 
-  return (
-    <HostProvider value={host}>
-      <View style={{ padding: 16, gap: 20, width: 700 }}>
+  function FixtureContent() {
+    const batchExporter = createMessageExporter(
+      async (stillAlive) => {
+        const chosen = selectOrderedExportables(
+          orderedEntries(),
+          multiSelect.selectedIds(),
+          (entry) => entry.id,
+          isEntryExportable,
+        );
+        if (chosen.length === 0) return null;
+        const resolved: ExportMessage[] = [];
+        for (const entry of chosen) {
+          if (!stillAlive()) return null;
+          if (entry.kind === 'row') {
+            const msg = await resolveHistoryRowExportMessage(host, entry.row, {
+              sessionId: 's1',
+              ownerKey: entry.row.key,
+              through: 10,
+              current: stillAlive,
+            });
+            if (!msg) return null;
+            resolved.push(msg);
+          } else if (entry.kind === 'room') {
+            resolved.push(
+              exportMessageFromRoomMessage(entry.message, {
+                resolveSessionName: () => 'Agent',
+                humanLabel: 'You',
+              }),
+            );
+          } else {
+            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Maka' }));
+          }
+        }
+        return resolved;
+      },
+      () => 'Fixture Thread',
+      {
+        onComplete(outcome) {
+          if (outcome === 'completed') multiSelect.exit();
+        },
+      },
+    );
+
+    return (
+      <View style={{ padding: 16, gap: 16, width: 700 }}>
         <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
         <MessageRow
           item={assistantRow}
+          ownerKey={() => 'a1'}
           sessionId="s1"
           through={() => 10}
           previewImage={() => {}}
@@ -203,6 +343,8 @@ mount(() => {
           toolMaxHeight={() => 400}
           quoteMessage={() => true}
           commentMessage={() => true}
+          multiSelect={multiSelect}
+          multiSelectId={() => historySelectionId('a1')}
           finalActions={(row, ownerKey, menu, selection, exporter) => (
             <FinalActions
               row={row}
@@ -219,6 +361,7 @@ mount(() => {
         />
         <MessageRow
           item={userRow}
+          ownerKey={() => 'u1'}
           sessionId="s1"
           through={() => 10}
           previewImage={() => {}}
@@ -227,25 +370,34 @@ mount(() => {
           toolMaxHeight={() => 400}
           quoteMessage={() => true}
           commentMessage={() => true}
+          multiSelect={multiSelect}
+          multiSelectId={() => historySelectionId('u1')}
         />
-        <RoomMessageRow {...roomCallbacks} message={roomHumanMsg} />
-        <RoomMessageRow {...roomCallbacks} message={roomAgentMsg} />
+        <RoomMessageRow {...roomCallbacks} message={roomHumanMsg} multiSelect={multiSelect} />
+        <RoomMessageRow {...roomCallbacks} message={roomAgentMsg} multiSelect={multiSelect} />
+        <RoomMessageRow {...roomCallbacks} message={roomDeletedMsg} multiSelect={multiSelect} />
         <BotReply
-          messages={() => [
-            {
-              sequence: 1,
-              messageId: 'b1',
-              index: 0,
-              at: 1000,
-              turnId: 't1',
-              text: BOT_TEXT,
-            },
-          ]}
+          messages={() => botMessages}
           userScroll={() => {}}
           openLink={async () => {}}
           quote={() => {}}
+          multiSelect={multiSelect}
+        />
+        <MessageSelectionBar
+          active={multiSelect.active}
+          selectedCount={selectedCount}
+          busy={batchExporter.busy}
+          onExport={(format) => void batchExporter.run(format)}
+          onClear={multiSelect.clear}
+          onCancel={multiSelect.exit}
         />
       </View>
+    );
+  }
+
+  return (
+    <HostProvider value={host}>
+      <FixtureContent />
     </HostProvider>
   );
 });

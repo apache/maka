@@ -4348,5 +4348,14 @@
   "Could not export message.": "No se pudo exportar el mensaje.",
   "Rendering image…": "Generando imagen…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "Imagen copiada, pero el contenido se truncó porque el mensaje es demasiado largo. Expórtalo como Markdown para obtener el contenido completo.",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Imagen guardada en {path}, pero el contenido se truncó porque el mensaje es demasiado largo. Expórtalo como Markdown para obtener el contenido completo."
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Imagen guardada en {path}, pero el contenido se truncó porque el mensaje es demasiado largo. Expórtalo como Markdown para obtener el contenido completo.",
+  "Select messages": "Seleccionar mensajes",
+  "Select message": "Seleccionar mensaje",
+  "Deselect message": "Deseleccionar mensaje",
+  "Markdown": "Markdown",
+  "Plain text": "Texto plano",
+  "Copy image": "Copiar imagen",
+  "Save image": "Guardar imagen",
+  "messageExport.selectedCount": "{count, plural, =0 {Ningún mensaje seleccionado} one {# mensaje seleccionado} other {# mensajes seleccionados}}",
+  "messageExport.cardMessageCount": "{count, plural, one {# mensaje} other {# mensajes}}"
 }

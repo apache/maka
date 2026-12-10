@@ -4348,5 +4348,14 @@
   "Could not export message.": "Не удалось экспортировать сообщение.",
   "Rendering image…": "Создание изображения…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "Изображение скопировано, но содержимое обрезано, так как сообщение слишком длинное. Для полного текста экспортируйте его в Markdown.",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Изображение сохранено в {path}, но содержимое обрезано, так как сообщение слишком длинное. Для полного текста экспортируйте его в Markdown."
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Изображение сохранено в {path}, но содержимое обрезано, так как сообщение слишком длинное. Для полного текста экспортируйте его в Markdown.",
+  "Select messages": "Выбрать сообщения",
+  "Select message": "Выбрать сообщение",
+  "Deselect message": "Снять выбор с сообщения",
+  "Markdown": "Markdown",
+  "Plain text": "Обычный текст",
+  "Copy image": "Копировать изображение",
+  "Save image": "Сохранить изображение",
+  "messageExport.selectedCount": "{count, plural, =0 {Сообщения не выбраны} one {Выбрано # сообщение} few {Выбрано # сообщения} many {Выбрано # сообщений} other {Выбрано # сообщений}}",
+  "messageExport.cardMessageCount": "{count, plural, one {# сообщение} few {# сообщения} many {# сообщений} other {# сообщений}}"
 }

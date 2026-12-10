@@ -378,5 +378,106 @@ mod tests {
             !app.screen().matches("role:menuitem[Export]").unwrap(),
             "terminal Bot context menu must not expose Export"
         );
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Select messages]")
+                .unwrap(),
+            "terminal UI must not expose Select messages"
+        );
+        assert!(
+            !app.screen().matches("role:button[Select message]").unwrap(),
+            "terminal UI must not expose message selection checkboxes"
+        );
+    }
+
+    #[test]
+    fn multi_select_batch_export_orders_chronologically_handles_cancel_and_escape() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/User first second/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        // Enter multi-select from the 2nd message (userRow), then check the 1st (assistantRow).
+        app.right_click("text:/User first second/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+
+        app.wait_for("text:1 message selected").unwrap();
+        app.wait_for("role:button[Export as Markdown]").unwrap();
+
+        // Fixture has 5 exportable rows (1 pre-selected + 4 unselected) and 1 deleted room row
+        // which must not render a checkbox.
+        assert!(
+            app.screen()
+                .matches("role:button[Select message] >> nth=3")
+                .unwrap(),
+            "all 4 remaining exportable messages must show checkboxes"
+        );
+        assert!(
+            !app.screen()
+                .matches("role:button[Select message] >> nth=4")
+                .unwrap(),
+            "deleted room message must not render a selection checkbox"
+        );
+
+        // Check the first unselected message (assistantRow) to verify reverse-order clicks
+        // still export strictly chronologically (assistant before user).
+        app.press("role:button[Select message] >> nth=0").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.press("role:button[Export as Markdown]").unwrap();
+
+        app.wait_for(
+            "text:export-state:batch:md:assistant,user|toast:info:Exported Markdown to /tmp/out.md",
+        )
+        .unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Export as Markdown]")
+                .unwrap(),
+            "successful batch export must exit multi-select mode"
+        );
+
+        // Enter multi-select from Room agent message and trigger a cancelled save dialog:
+        // selection mode and selection count must stay preserved.
+        app.right_click("text:/mercury venus earth/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+
+        app.press("role:button[Export as plain text]").unwrap();
+        app.wait_for("text:/export-state:batch:cancelled/").unwrap();
+        assert!(
+            app.screen().matches("text:1 message selected").unwrap(),
+            "cancelled save dialog must preserve current selection"
+        );
+
+        // Pressing Escape exits multi-select mode and removes selection controls.
+        app.press_key("escape").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "Escape must exit multi-select mode"
+        );
+        assert!(
+            !app.screen().matches("role:button[Select message]").unwrap(),
+            "exiting multi-select must unmount checkboxes"
+        );
+
+        // BotReply entrypoint enters multi-select and Cancel exits cleanly.
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Cancel]").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "Cancel button must exit multi-select mode"
+        );
     }
 }

@@ -4348,5 +4348,14 @@
   "Could not export message.": "메시지를 내보낼 수 없습니다.",
   "Rendering image…": "이미지를 생성하는 중…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 복사했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요.",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 {path}에 저장했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요."
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 {path}에 저장했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요.",
+  "Select messages": "메시지 여러 개 선택",
+  "Select message": "메시지 선택",
+  "Deselect message": "메시지 선택 해제",
+  "Markdown": "Markdown",
+  "Plain text": "일반 텍스트",
+  "Copy image": "이미지 복사",
+  "Save image": "이미지 저장",
+  "messageExport.selectedCount": "{count, plural, =0 {선택된 메시지 없음} other {메시지 #개 선택됨}}",
+  "messageExport.cardMessageCount": "{count, plural, other {메시지 #개}}"
 }

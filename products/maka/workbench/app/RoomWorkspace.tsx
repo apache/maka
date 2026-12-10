@@ -24,6 +24,7 @@ import {
   createAnimatedValue,
   Easing,
   effect,
+  keymap,
   reduceMotion,
   Scroll,
   signal,
@@ -99,7 +100,7 @@ import {
 import { inlineTitleBar, topChromeBar } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
 import { ContextMenu, Input } from './Workbench';
-import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
+import { ModalDialog, DialogHeader, DialogFooter, hasOpenModalSurface } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
 import { sessionIdFromLink } from './skillTokenText';
 import { ImageViewer } from './ImageViewer';
@@ -110,6 +111,14 @@ import {
   type RoomComposerPromptAction,
 } from './RoomComposer';
 import { RoomMessageRow } from './RoomMessageRow';
+import { createMessageExporter, isMessageExportSupported } from './MessageExportMenu';
+import { exportMessageFromRoomMessage } from './messageExport';
+import {
+  countSelectedExportables,
+  isRoomMessageExportable,
+  selectOrderedExportables,
+} from './messageExportSelectionCore';
+import { createMessageMultiSelect, MessageSelectionBar } from './MessageSelectionBar';
 import { dayLabel } from './TimelineDividers';
 import { resolveRoomVisit, roomOpenTarget, type RoomVisitMessage } from './timelineMarksCore';
 import {
@@ -1298,6 +1307,60 @@ export function RoomTimeline(props: {
   const viewing = () => props.visible() && props.foreground();
   const todayKey = signal(roomDayKey(Date.now()));
 
+  const exportSelection = createMessageMultiSelect();
+  const selectedExportCount = computed(() =>
+    countSelectedExportables(
+      messages(),
+      exportSelection.selectedIds(),
+      (message) => message.id,
+      (message) => isRoomMessageExportable(message),
+    ),
+  );
+  // Hosted on the stable RoomWorkspace owner so exiting selection mode or closing
+  // menus never aborts an in-flight batch export.
+  const batchExporter = createMessageExporter(
+    () => {
+      const chosen = selectOrderedExportables(
+        messages(),
+        exportSelection.selectedIds(),
+        (message) => message.id,
+        (message) => isRoomMessageExportable(message),
+      );
+      if (chosen.length === 0) return null;
+      const roomTitle = props.title?.();
+      return chosen.map((message) =>
+        exportMessageFromRoomMessage(message, {
+          resolveSessionName: props.name,
+          humanLabel: tr('You'),
+          roomTitle,
+        }),
+      );
+    },
+    props.title,
+    {
+      onComplete(outcome) {
+        if (outcome === 'completed') exportSelection.exit();
+      },
+    },
+  );
+  effect(() => {
+    if (!props.visible()) exportSelection.exit();
+  });
+  effect(() => {
+    if (
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      !membersOpen() &&
+      !editingTopic() &&
+      !viewer() &&
+      editingMessageId() === null &&
+      isMessageExportSupported() &&
+      exportSelection.active()
+    ) {
+      return keymap.bind('escape', () => exportSelection.exit(), { when: 'always' });
+    }
+  });
+
   // The New line marks what was unread when this visit began. It is a snapshot: markRead moves
   // the Host's read position moments later, and the line must stay put. markRead and the
   // automatic scroll to the end wait while the visit is capturing or placing.
@@ -2195,6 +2258,7 @@ export function RoomTimeline(props: {
                   <RoomMessageRow
                     sessionId={props.sessionId}
                     roomTitle={props.title}
+                    multiSelect={exportSelection}
                     through={throughSignal}
                     message={message}
                     isFirst={() => index() === 0}
@@ -2343,6 +2407,15 @@ export function RoomTimeline(props: {
           </Button>
         </If>
       </View>
+
+      <MessageSelectionBar
+        active={exportSelection.active}
+        selectedCount={selectedExportCount}
+        busy={batchExporter.busy}
+        onExport={(format) => void batchExporter.run(format)}
+        onClear={exportSelection.clear}
+        onCancel={exportSelection.exit}
+      />
 
       <RoomComposer
         sessionId={props.sessionId}
