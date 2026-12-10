@@ -56,6 +56,9 @@ pub(super) async fn authorize(
                 .and_then(|sandbox| sandbox.intersect(&grant_floor))
                 .map_err(failed)?;
         }
+        let captured_policy_path = maka_sandbox::policy_path_from_resolved(&captured.path)
+            .map_err(failed)?
+            .into_owned();
         let paths = maka_fs_tools::mutation_paths(tool, input, &captured.path)?;
         let mut requested = Vec::new();
         for path in paths {
@@ -72,27 +75,34 @@ pub(super) async fn authorize(
                     can_ask,
                 ));
             }
-            let (root, directory, relative) = match path.strip_prefix(&captured.path) {
-                Ok(relative) => (
-                    captured.path.clone(),
-                    captured.directory.try_clone().map_err(failed)?,
-                    relative.to_owned(),
-                ),
-                Err(_) => {
-                    let root = path
-                        .ancestors()
-                        .last()
-                        .ok_or_else(|| failed("Absolute file path required"))?;
-                    let directory =
-                        cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
-                            .map_err(failed)?;
-                    (
-                        root.to_owned(),
-                        directory,
-                        path.strip_prefix(root).map_err(failed)?.to_owned(),
-                    )
-                }
-            };
+            let (in_workspace, root, directory, relative) =
+                match maka_fs_tools::relative_to_captured(
+                    &path,
+                    &captured.path,
+                    &captured.directory,
+                ) {
+                    Some(relative) => (
+                        true,
+                        captured_policy_path.clone(),
+                        captured.directory.try_clone().map_err(failed)?,
+                        relative.to_owned(),
+                    ),
+                    None => {
+                        let root = path
+                            .ancestors()
+                            .last()
+                            .ok_or_else(|| failed("Absolute file path required"))?;
+                        let directory =
+                            cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
+                                .map_err(failed)?;
+                        (
+                            false,
+                            root.to_owned(),
+                            directory,
+                            path.strip_prefix(root).map_err(failed)?.to_owned(),
+                        )
+                    }
+                };
             if relative
                 .components()
                 .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
@@ -127,15 +137,30 @@ pub(super) async fn authorize(
                 .components()
                 .filter(|part| *part != Component::CurDir)
                 .collect();
-            if (root == captured.path && resolved != relative)
-                || directory
-                    .symlink_metadata(&relative)
-                    .is_ok_and(|m| m.is_symlink())
+            let mut prefix = PathBuf::new();
+            let mut symlink_component = false;
+            for component in relative.components() {
+                if let Component::Normal(name) = component {
+                    prefix.push(name);
+                    if directory
+                        .symlink_metadata(&prefix)
+                        .is_ok_and(|m| m.is_symlink())
+                    {
+                        symlink_component = true;
+                        break;
+                    }
+                }
+            }
+            if (in_workspace && !maka_fs_tools::same_path_spelling(&resolved, &relative))
+                || symlink_component
             {
                 return Err(failed("Write does not support symlink targets"));
             }
+            let target = maka_sandbox::policy_path_from_resolved(&root.join(&resolved))
+                .map_err(failed)?
+                .into_owned();
             let permissions = Permissions {
-                filesystem: vec![Rule::exact(root.join(resolved), Access::Write)],
+                filesystem: vec![Rule::exact(target, Access::Write)],
                 network: Network::Denied,
             };
             if !captured.ceiling.permits(&permissions).map_err(failed)? {

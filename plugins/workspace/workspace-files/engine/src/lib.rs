@@ -39,6 +39,7 @@ pub use mutation::{
     EDIT_DESCRIPTION, EDIT_NAME, WRITE_DESCRIPTION, WRITE_NAME, edit_schema, write_schema,
 };
 pub use patch::{PATCH_DESCRIPTION, PATCH_NAME, patch_paths, patch_result_is_error, patch_schema};
+pub use scoped::{relative_to_captured, same_path_spelling};
 pub use write::{MutationExecutor, WriteCoordinator, WriteScope, mutation_paths};
 
 use maka_agent_facts::read::ReadInput;

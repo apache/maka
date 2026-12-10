@@ -60,24 +60,100 @@ pub(super) fn resolve(cwd: &Path, input: &Path) -> Result<PathBuf, ToolError> {
             ));
         }
         if input.has_root() && !input.is_absolute() {
-            let mut absolute = cwd.components().next().unwrap().as_os_str().to_owned();
-            absolute.push(input);
+            let base = if has_parent_dir(input) {
+                dunce::simplified(cwd)
+            } else {
+                cwd
+            };
+            let mut absolute = base.components().next().unwrap().as_os_str().to_owned();
+            append_windows_components(&mut absolute, input);
             return Ok(absolute.into());
         }
+        if input.is_absolute() {
+            if matches!(
+                input.components().next(),
+                Some(Component::Prefix(prefix))
+                    if matches!(prefix.kind(), Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..))
+            ) {
+                return Ok(input.to_owned());
+            }
+            return Ok(input.components().collect());
+        }
+        let base = if has_parent_dir(input) {
+            dunce::simplified(cwd)
+        } else {
+            cwd
+        };
+        let mut absolute = base.as_os_str().to_owned();
+        append_windows_components(&mut absolute, input);
+        return Ok(absolute.into());
     }
-    if input.is_absolute() {
-        return Ok(input.to_owned());
+    #[cfg(not(windows))]
+    {
+        if input.is_absolute() {
+            return Ok(input.to_owned());
+        }
+        // PathBuf::push normalizes parent components for verbatim Windows paths.
+        // Retain the requested components for capability lookup and mutation checks.
+        let mut absolute = cwd.as_os_str().to_owned();
+        absolute.push(std::path::MAIN_SEPARATOR_STR);
+        absolute.push(input);
+        Ok(absolute.into())
     }
-    // PathBuf::push normalizes parent components for verbatim Windows paths.
-    // Retain the requested components for capability lookup and mutation checks.
-    let mut absolute = cwd.as_os_str().to_owned();
-    absolute.push(std::path::MAIN_SEPARATOR_STR);
-    absolute.push(input);
-    Ok(absolute.into())
+}
+
+pub(super) fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|part| match part {
+        std::path::Component::ParentDir => true,
+        #[cfg(windows)]
+        std::path::Component::Normal(name) => name == "..",
+        _ => false,
+    })
+}
+
+pub(super) fn join_preserving_components(base: &Path, relative: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let mut joined = base.as_os_str().to_owned();
+        append_windows_components(&mut joined, relative);
+        joined.into()
+    }
+    #[cfg(not(windows))]
+    {
+        base.join(relative).components().collect()
+    }
+}
+
+#[cfg(windows)]
+fn append_windows_components(base: &mut std::ffi::OsString, input: &Path) {
+    use std::path::Component;
+    for component in input.components() {
+        match component {
+            Component::Prefix(prefix) => base.push(prefix.as_os_str()),
+            Component::RootDir => {
+                if !base.as_encoded_bytes().ends_with(b"\\") {
+                    base.push("\\");
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !base.as_encoded_bytes().ends_with(b"\\") {
+                    base.push("\\");
+                }
+                base.push("..");
+            }
+            Component::Normal(part) => {
+                if !base.as_encoded_bytes().ends_with(b"\\") {
+                    base.push("\\");
+                }
+                base.push(part);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
-fn relative_to<'a>(
+pub(super) fn relative_to<'a>(
     absolute: &'a Path,
     root: &Path,
     _directory: &cap_std::fs::Dir,
@@ -86,7 +162,7 @@ fn relative_to<'a>(
 }
 
 #[cfg(windows)]
-fn relative_to<'a>(
+pub(super) fn relative_to<'a>(
     absolute: &'a Path,
     root: &Path,
     directory: &cap_std::fs::Dir,
@@ -154,5 +230,34 @@ fn ordinal_equal(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     // SAFETY: both UTF-16 buffers are live for the exact explicitly supplied lengths.
     unsafe {
         CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == CSTR_EQUAL
+    }
+}
+
+pub(super) fn same_spelling(left: &Path, right: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut left = left.components();
+        let mut right = right.components();
+        loop {
+            match (left.next(), right.next()) {
+                (Some(Component::Normal(a)), Some(Component::Normal(b))) => {
+                    if !ordinal_equal(a, b) {
+                        return false;
+                    }
+                }
+                (Some(a), Some(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
     }
 }
