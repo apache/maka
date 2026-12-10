@@ -694,6 +694,7 @@ export function createExternalAgentSettings(
             mode: 'add',
             original: null,
             wasEnabled: false,
+            acknowledged: false,
           };
         }
       }

@@ -543,19 +543,14 @@ fn is_session_missing_error(error: &sdk::Error, session_id: &str) -> bool {
     {
         return false;
     }
-    if code == -32002 {
-        if let Some(data) = &error.data {
-            let data_text = data.to_string().to_ascii_lowercase();
-            let mentions_session = data_text.contains("session")
-                || data_text.contains(&session_id.to_ascii_lowercase());
-            let mentions_other = data_text.contains("\"uri\"")
-                || data_text.contains("\"file\"")
-                || data_text.contains("\"tool\"")
-                || data_text.contains("\"model\"");
-            if mentions_other && !mentions_session {
-                return false;
-            }
-        }
+    if code == -32002
+        && error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("sessionId"))
+            .and_then(Value::as_str)
+            == Some(session_id)
+    {
         return true;
     }
     lower.contains("session not found")
@@ -1591,7 +1586,7 @@ async fn run_v2(
 
     let observation = journal.observation();
     observation.turn_started();
-    let outcome = match drive_v2_turn(
+    let outcome = drive_v2_turn(
         connection,
         &session_id,
         blocks,
@@ -1603,23 +1598,8 @@ async fn run_v2(
         Some(&bridge),
         signals,
     )
-    .await
-    {
-        Ok(outcome) => {
-            observation.turn_finished();
-            outcome
-        }
-        Err(error @ (Error::Provider(_) | Error::Invalid(_))) => {
-            observation.turn_finished();
-            bridge.close_admission();
-            return Ok(Outcome::Failed {
-                message: error.to_string(),
-                code: Some("external_agent_failed".into()),
-                recoverable: false,
-            });
-        }
-        Err(error) => return Err(error),
-    };
+    .await?;
+    observation.turn_finished();
     bridge.close_admission();
     let _ = rpc_simple(
         connection,
@@ -1753,7 +1733,22 @@ async fn drive_v2_turn<S: V2SteerSource>(
     projection.mark_prompt_submitted();
     let prompt_req = acp_v2::PromptRequest::new(session_id.to_owned(), initial_blocks)
         .idempotency_key(acp_v2::IdempotencyKey::from(uuid::Uuid::new_v4()));
-    let accepted = rpc_with_v2_events(connection, prompt_req, projection, output, signals).await?;
+    let accepted =
+        match rpc_with_v2_events(connection, prompt_req, projection, output, signals).await {
+            Ok(accepted) => accepted,
+            Err(RpcFailure::Protocol(error)) => {
+                if let Some(bridge) = bridge {
+                    bridge.close_admission();
+                }
+                projection.finish(output).await?;
+                return Ok(Outcome::Failed {
+                    message: error.to_string(),
+                    code: Some("external_agent_failed".into()),
+                    recoverable: false,
+                });
+            }
+            Err(RpcFailure::Execution(error)) => return Err(error),
+        };
     projection.accept_initial_prompt(accepted.message_id.0.to_string());
     if let Some((journal, instructions_update)) = delivery {
         journal.confirm_delivery().await?;
@@ -1887,7 +1882,7 @@ async fn rpc_with_v2_events<R: sdk::JsonRpcRequest>(
     projection: &mut V2TurnProjection,
     sink: &dyn OutputSink,
     signals: &ExecSignals,
-) -> Result<R::Response, Error>
+) -> Result<R::Response, RpcFailure>
 where
     R::Response: Send + 'static,
 {
@@ -1899,29 +1894,29 @@ where
             let _ = tx.send(Event::RpcResponse(seq, Box::new(result))).await;
             Ok(())
         })
-        .map_err(|error| Error::Provider(error.to_string()))?;
+        .map_err(|error| RpcFailure::Execution(Error::Provider(error.to_string())))?;
     loop {
         tokio::select! {
             biased;
-            () = signals.retired.cancelled() => return Err(Error::ObservationRetired),
-            () = signals.bridge_failed.cancelled() => return Err(Error::Unknown),
-            () = signals.cancellation.cancelled() => return Err(Error::Cancelled),
+            () = signals.retired.cancelled() => return Err(RpcFailure::Execution(Error::ObservationRetired)),
+            () = signals.bridge_failed.cancelled() => return Err(RpcFailure::Execution(Error::Unknown)),
+            () = signals.cancellation.cancelled() => return Err(RpcFailure::Execution(Error::Cancelled)),
             res = &mut connection.run => {
-                return Err(Error::Provider(match res {
+                return Err(RpcFailure::Execution(Error::Provider(match res {
                     Ok(()) => "ACP agent closed before acknowledging prompt".into(),
                     Err(error) => error.to_string(),
-                }));
+                })));
             }
             event = connection.events.recv() => {
                 let Some(event) = event else {
-                    return Err(Error::Provider("ACP event channel closed".into()));
+                    return Err(RpcFailure::Execution(Error::Provider("ACP event channel closed".into())));
                 };
                 match event {
                     Event::RpcResponse(id, payload) if id == seq => {
                         let result = *payload
                             .downcast::<sdk::Result<R::Response>>()
                             .expect("ACP rpc response type matches request");
-                        return result.map_err(|error| Error::Provider(error.to_string()));
+                        return result.map_err(RpcFailure::Protocol);
                     }
                     Event::V2Update(update)
                         if is_root_v2_update(
@@ -1930,7 +1925,10 @@ where
                             &update,
                         ) =>
                     {
-                        projection.handle(*update, sink).await?;
+                        projection
+                            .handle(*update, sink)
+                            .await
+                            .map_err(RpcFailure::Execution)?;
                     }
                     _ => {}
                 }
@@ -3167,6 +3165,19 @@ pub(super) async fn replay(
                             serde_json::from_value(result.clone()).map_err(|_| Error::Unknown)?;
                         return projection.finish_with_response(response, output).await;
                     }
+                    if let Some(error) = row.get("error") {
+                        projection.finish(output).await?;
+                        let message = error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| error.to_string());
+                        return Ok(Outcome::Failed {
+                            message,
+                            code: Some("external_agent_failed".into()),
+                            recoverable: false,
+                        });
+                    }
                     return Err(Error::Unknown);
                 }
             }
@@ -3230,6 +3241,21 @@ pub(super) async fn replay(
                 {
                     let matched_id = pending_ids.remove(pos);
                     let Some(result) = row.get("result") else {
+                        if matched_id == initial_id
+                            && let Some(error) = row.get("error")
+                        {
+                            projection.finish(output).await?;
+                            let message = error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| error.to_string());
+                            return Ok(Outcome::Failed {
+                                message,
+                                code: Some("external_agent_failed".into()),
+                                recoverable: false,
+                            });
+                        }
                         return Err(Error::Unknown);
                     };
                     let response: acp_v2::PromptResponse =
@@ -4320,10 +4346,15 @@ rl.on('line', (line) => {
     fn session_missing_error_does_not_match_invalid_session_config() {
         let config_err = sdk::Error::invalid_params().data("Invalid session configuration");
         assert!(!is_session_missing_error(&config_err, "s_1"));
+        let bare_not_found = sdk::Error::new(-32002, "Resource not found");
+        assert!(!is_session_missing_error(&bare_not_found, "s_1"));
+        let session_uri_file = sdk::Error::new(-32002, "Resource not found")
+            .data(json!({"uri": "file:///tmp/session-notes.txt"}));
+        assert!(!is_session_missing_error(&session_uri_file, "s_1"));
+        let typed_missing =
+            sdk::Error::new(-32002, "Resource not found").data(json!({"sessionId": "s_1"}));
+        assert!(is_session_missing_error(&typed_missing, "s_1"));
         let missing_err = sdk::Error::new(-32002, "Session not found");
         assert!(is_session_missing_error(&missing_err, "s_1"));
-        let other_resource = sdk::Error::new(-32002, "Resource not found")
-            .data(json!({"uri": "file:///tmp/missing.txt"}));
-        assert!(!is_session_missing_error(&other_resource, "s_1"));
     }
 }
