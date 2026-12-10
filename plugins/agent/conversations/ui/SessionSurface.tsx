@@ -457,8 +457,9 @@ export function createConversationUi(
   const error = createText();
   const status = createTransientText();
   const switching = signal(false);
-  const busy = signal(false);
-  const creatingFork = signal(false);
+  const activeControls = signal<ReadonlySet<string>>(new Set());
+  const busy = () => activeControls().size > 0;
+
   const controls = signal<any[]>([]);
   const controlsKnown = signal(false);
   const recovering = signal(false);
@@ -850,8 +851,7 @@ export function createConversationUi(
     },
     anchor?: RecallAnchor,
   ): Promise<boolean> => {
-    const current = () =>
-      alive && selected() === source.sessionId && (overlay()?.instance ?? null) === source.instance;
+    const current = () => alive && selected() === source.sessionId;
     if (!current() || switching() || reloading()) return false;
     const priorFork = forkNotice();
     const owner = handle();
@@ -953,6 +953,17 @@ export function createConversationUi(
     'setCompactionPrompt',
     'setSystemPrompt',
   ];
+  const controlKey = (method: string, input: any): string => {
+    const sid = input.sessionId ?? '';
+    if (revisionControls.includes(method)) return `revision:${sid}`;
+    if (method === 'respond') return `respond:${sid}:${input.requestId ?? ''}`;
+    if (method === 'continueRun') return `continueRun:${sid}:${input.sourceRunId ?? ''}`;
+    return `${method}:${sid}`;
+  };
+  const isControlActive = (method: string, input: any): boolean =>
+    activeControls().has(controlKey(method, input));
+  const isRevisionControlActive = (sessionId: string): boolean =>
+    activeControls().has(`revision:${sessionId}`);
   const control: Control = async (method, input) => {
     const urgent = method === 'stop' || method === 'stopComputerApp';
     if (!urgent && !controlsKnown()) throw new ActionPending();
@@ -969,11 +980,13 @@ export function createConversationUi(
         (method !== 'stopComputerApp' || original.correlation.operationId === input.operationId) &&
         (method !== 'respond' || original.correlation.requestId === input.requestId),
     );
-    if (unresolved || (!urgent && busy())) throw new ActionPending();
+    const key = controlKey(method, input);
+    if (unresolved || (!urgent && activeControls().has(key))) throw new ActionPending();
     const pendingCreation = method === 'create' && pendingSending() && pendingWorkspace() !== null;
     if (!urgent) {
-      busy.set(true);
-      creatingFork.set(method === 'fork');
+      const next = new Set(activeControls());
+      next.add(key);
+      activeControls.set(next);
     }
     try {
       let result: any;
@@ -1014,8 +1027,9 @@ export function createConversationUi(
         report(reason);
       });
       if (!urgent && alive) {
-        busy.set(false);
-        creatingFork.set(false);
+        const next = new Set(activeControls());
+        next.delete(key);
+        activeControls.set(next);
       }
     }
   };
@@ -1695,7 +1709,7 @@ export function createConversationUi(
     origin: string | null,
     prefill?: { text: string; send: boolean },
   ): Promise<boolean> => {
-    if (!alive || selected() !== origin || switching() || busy())
+    if (!alive || switching() || isRevisionControlActive(action.session.id))
       throw new UiError('This conversation action is no longer current.');
     const owner = handle();
     if (action.kind === 'remove') {
@@ -1710,9 +1724,8 @@ export function createConversationUi(
           'The draft is not ready to save. Return to the conversation before deleting it.',
         );
     }
-    if (!alive || selected() !== origin || handle() !== owner)
-      throw new UiError('This conversation action is no longer current.');
-    const source = { sessionId: origin, instance: overlay()?.instance ?? null };
+    if (!alive) throw new UiError('This conversation action is no longer current.');
+    const source = { sessionId: selected(), instance: overlay()?.instance ?? null };
     const result = await performSessionAction(control, action);
     if (result.kind === 'removed') {
       await removeSelected(result.sessionId);
@@ -1743,12 +1756,12 @@ export function createConversationUi(
     if (
       !alive ||
       !(shell()?.visible() ?? false) ||
-      overlay() ||
       !owner ||
       !owner.connected() ||
       selected() !== sessionId ||
       owner.sessionId !== sessionId ||
-      owner.run() !== runId
+      owner.run() !== runId ||
+      !runId
     )
       return;
     void owner.stop(runId).catch(report);
@@ -2807,7 +2820,7 @@ export function createConversationUi(
   const expandedProjects = signal<ReadonlySet<string>>(new Set());
   const stepSession = (step: 1 | -1) => {
     const current = overlay();
-    if (switching() || busy() || (current && current.kind !== 'sessions')) return;
+    if (switching() || (current && current.kind !== 'sessions')) return;
     const visible = visibleWorkspaceSessions();
     const mode =
       platform.idiom !== 'terminal' && browsing.filter() === 'all'
@@ -2847,8 +2860,7 @@ export function createConversationUi(
     const open = shell()?.openSideQuestion;
     if (!branch?.side || !open) return null;
     const parent = branch.sessionId;
-    const current = () =>
-      alive && selected() === source.sessionId && (overlay()?.instance ?? null) === source.instance;
+    const current = () => alive && selected() === source.sessionId;
     if (!current() || switching() || reloading()) return 'blocked';
     const sourceOverlay = overlay();
     switching.set(true);
@@ -2996,7 +3008,7 @@ export function createConversationUi(
     host,
     useNativeFolderPicker: () => ownTitleBar,
     alive: () => alive,
-    blocked: () => connectionLost() || recovering() || busy() || removingProject(),
+    blocked: () => connectionLost() || recovering() || removingProject(),
     refresh: () => browsing.refresh(),
     expandProject: expandProjectGroup,
     openPicker: () =>
@@ -3019,11 +3031,11 @@ export function createConversationUi(
     overlay()?.kind === 'rename_project' ||
     overlay()?.kind === 'remove_project';
   const openRenameProject = (project: AgentProject) => {
-    if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
+    if (!alive || connectionLost() || recovering() || projectActionBusy()) return;
     openLocalOverlay(() => ({ kind: 'rename_project', sessionId: selected(), project }));
   };
   const startRemoveProject = (target: SidebarProjectRemoveTarget) => {
-    if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
+    if (!alive || connectionLost() || recovering() || projectActionBusy()) return;
     if (target.kind !== 'project' || target.project.archived || target.knownSessionCount > 0) {
       openLocalOverlay(() => ({ kind: 'remove_project', sessionId: selected(), target }));
       return;
@@ -3141,7 +3153,7 @@ export function createConversationUi(
     onScrollYChange: (y) => {
       sidebarScrollY = y;
     },
-    switching: () => switching() || busy(),
+    switching,
     focusRequest: browserFocus,
     focusHandled: () => browserFocus.set(false),
     attach: () => {},
@@ -3532,7 +3544,6 @@ export function createConversationUi(
         return false;
       const owner = handle();
       const origin = selected();
-      const originalOverlay = overlay();
       const visible = shell()?.visible();
       let shouldCloseAutomations = false;
       if (automationsOpen() && automationsLeaveGuard) {
@@ -3544,11 +3555,7 @@ export function createConversationUi(
         if (!(await owner.flushDraft())) return false;
       }
       const ok =
-        alive &&
-        handle() === owner &&
-        selected() === origin &&
-        overlay() === originalOverlay &&
-        shell()?.visible() === visible;
+        alive && handle() === owner && selected() === origin && shell()?.visible() === visible;
       if (ok && shouldCloseAutomations) closeAutomations();
       return ok;
     },
@@ -3925,7 +3932,13 @@ export function createConversationUi(
                         openBeside={shell()?.openBeside}
                         focusComposer={focusComposer}
                         confirming={() =>
-                          connectionLost() || !owner.connected() || busy() || !controlsKnown()
+                          connectionLost() ||
+                          !owner.connected() ||
+                          !controlsKnown() ||
+                          isControlActive('respond', {
+                            sessionId: owner.sessionId,
+                            requestId: entry().requestId,
+                          })
                         }
                       />
                     )}
@@ -4137,7 +4150,7 @@ export function createConversationUi(
                     changeSession={async (action) => {
                       await changeBrowsedSession(action, id());
                     }}
-                    sessionActionBusy={() => switching() || busy()}
+                    sessionActionBusy={() => switching() || isRevisionControlActive(id())}
                     openBeside={shell()?.openBeside}
                     besideSessionIds={() => shell()?.besideSessionIds?.() ?? []}
                     // A fork made to edit or regenerate opens in the window: a side
@@ -4673,7 +4686,7 @@ export function createConversationUi(
                     <ProjectRestoreDialog
                       project={current.project}
                       location={current.location}
-                      blocked={() => connectionLost() || recovering() || busy()}
+                      blocked={() => connectionLost() || recovering()}
                       close={() => closeOverlay(current.instance)}
                       restored={async (project) => {
                         await browsing.refresh();
@@ -4686,7 +4699,7 @@ export function createConversationUi(
                   return (
                     <ProjectRenameDialog
                       project={current.project}
-                      blocked={() => connectionLost() || recovering() || busy()}
+                      blocked={() => connectionLost() || recovering()}
                       close={() => closeOverlay(current.instance)}
                       renamed={async () => {
                         await browsing.refresh();
@@ -4699,7 +4712,7 @@ export function createConversationUi(
                     <ProjectRemoveDialog
                       target={current.target}
                       initialSessions={current.initialSessions}
-                      blocked={() => connectionLost() || recovering() || busy()}
+                      blocked={() => connectionLost() || recovering()}
                       archiveSession={async (session) => {
                         await performSessionAction(control, { kind: 'archive', session });
                       }}

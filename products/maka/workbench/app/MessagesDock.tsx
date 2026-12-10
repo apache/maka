@@ -216,15 +216,13 @@ export function createMessagesDock(
   const act = async (request: RowAction) => {
     if (!alive || !connected() || request.sessionId !== queue.sessionId || busy()) return;
     const row = entry(request.messageId);
-    if (!row || request.revision !== revision()) {
-      setError(
-        uiMessage('The queue changed before this action. Select the current row again.'),
-        request.kind === 'promote' ? request.messageId : undefined,
-      );
+    if (!row) {
+      setError(missingMessage(), request.kind === 'promote' ? request.messageId : undefined);
       return;
     }
+    const currentRevision = revision();
     if (request.kind === 'edit') {
-      const result = await read(row.messageId, request.revision);
+      const result = await read(row.messageId, currentRevision);
       if (result && alive) {
         review.set(null);
         composing.set(false);
@@ -237,7 +235,7 @@ export function createMessagesDock(
         });
       }
     } else {
-      await change(request.revision, { kind: request.kind, messageId: row.messageId });
+      await change(currentRevision, { kind: request.kind, messageId: row.messageId });
     }
   };
   const save = async () => {

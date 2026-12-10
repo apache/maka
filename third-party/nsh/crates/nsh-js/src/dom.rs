@@ -1585,6 +1585,23 @@ fn part_style(
     }
 }
 
+/// Whether node `target` is `subtree` or a descendant of it.
+pub(crate) fn is_in_subtree(cx: *mut JsContext, subtree: JsValue, target: NodeId) -> bool {
+    let root = node_ptr(cx, subtree);
+    if root.is_null() {
+        return false;
+    }
+    let mut cur = dom(cx).by_id(target);
+    while !cur.is_null() {
+        if ptr::eq(cur, root) {
+            return true;
+        }
+        // SAFETY: live intrusive parent links on the JS thread.
+        cur = unsafe { (*cur).parent_ptr };
+    }
+    false
+}
+
 /// Removes node `child` from `parent` (nothing when it is not a child).
 fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(), JsValue> {
     let parent = content_of(cx, parent, child);
@@ -1608,9 +1625,10 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
             child: child_id,
         },
     );
+    let terminated = crate::touch::on_removed(cx, child, pushed.is_ok());
     // Last: this may finalize the child.
     unsafe { qjs::JS_FreeValue(cx, owned) };
-    pushed
+    pushed.and(terminated)
 }
 
 /// Hands the `onDismiss` handlers of the dialogs in detached subtree

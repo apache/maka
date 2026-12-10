@@ -535,6 +535,54 @@ fn release(cx: *mut JsContext) -> Result<(), JsValue> {
     Ok(())
 }
 
+/// Prunes detached nodes from active touch paths and terminates the active
+/// responder when its node leaves the tree so a detached view cannot leave
+/// drag/gesture state stuck or be re-granted on later moves.
+pub(crate) fn on_removed(
+    cx: *mut JsContext,
+    subtree: JsValue,
+    emit_terminate: bool,
+) -> Result<(), JsValue> {
+    let t = touches(cx);
+    if !t.paths.borrow().is_empty() {
+        let mut paths = t.paths.borrow_mut();
+        for path in paths.values_mut() {
+            path.retain(|&id| !dom::is_in_subtree(cx, subtree, id));
+        }
+    }
+    let Some(responder) = t.responder.get() else {
+        return Ok(());
+    };
+    if !dom::is_in_subtree(cx, subtree, responder) {
+        return Ok(());
+    }
+    if !emit_terminate {
+        release_after_throw(cx);
+        return Ok(());
+    }
+    let pos = t.gesture.get().position;
+    let about = TouchPoint {
+        id: 0,
+        target: responder,
+        path: Vec::new(),
+        page: pos,
+        location: pos,
+        changed: true,
+        pointer_type: nsh_core::PointerType::Mouse,
+        pressure: 0.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        coalesced: Vec::new(),
+        eraser: false,
+        barrel: false,
+    };
+    release(cx)?;
+    let e = event(cx, &about, &[], &[&about], 0.0, &Modifiers::default())?;
+    let res = run(cx, responder, index("onResponderTerminate"), e);
+    free(cx, e);
+    res
+}
+
 /// [`release`] after a handler threw: what it threw stays the pending
 /// exception (the release's own, past the op limit, is dropped for it).
 fn release_after_throw(cx: *mut JsContext) {
@@ -752,8 +800,8 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
         }
         if let Some(r) = touches(cx).responder.get() {
             if phase == TouchPhase::Cancel {
-                run(cx, r, index("onResponderTerminate"), e)?;
                 release(cx)?;
+                run(cx, r, index("onResponderTerminate"), e)?;
             } else {
                 let handler = match phase {
                     TouchPhase::Start => "onResponderStart",
@@ -761,7 +809,8 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
                     _ => "onResponderEnd",
                 };
                 run(cx, r, index(handler), e)?;
-                if phase == TouchPhase::End && down.is_empty() {
+                if phase == TouchPhase::End && down.is_empty() && current_grant(touches(cx)) == ours
+                {
                     release(cx)?;
                     run(cx, r, index("onResponderRelease"), e)?;
                 }
@@ -1623,5 +1672,275 @@ mod tests {
             })
             .unwrap();
         assert_eq!(summary, "inner|inner:2001");
+    }
+
+    #[test]
+    fn removing_an_active_responder_node_terminates_and_releases_it() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { element, append, insert, spread } from "nsh:rt";
+            const log = [];
+            globalThis.log = log;
+            const shown = signal(true);
+            globalThis.shown = shown;
+            const root = element("view");
+            insert(root, () => {
+                if (!shown()) return null;
+                const branch = element("view");
+                const drag = element("view");
+                globalThis.retainedDrag = drag;
+                append(branch, drag);
+                spread(drag, {
+                    onMoveShouldSetResponder: () => true,
+                    onResponderGrant: () => (log.push("grant"), true),
+                    onResponderMove: () => log.push("move"),
+                    onResponderRelease: () => log.push("release"),
+                    onResponderTerminate: () => log.push("terminate"),
+                });
+                return branch;
+            });
+            globalThis.keep = root;
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let drag_id = ops
+            .iter()
+            .find_map(|o| match o {
+                Op::Listen {
+                    id,
+                    event: EventKind::Touch,
+                    enabled: true,
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("draggable node should listen to touches");
+
+        let make_touch = |phase: TouchPhase, x: f32, t: f64| {
+            EventPayload::Touch(Box::new(TouchEvent {
+                phase,
+                timestamp: t,
+                points: vec![TouchPoint {
+                    id: 1,
+                    target: drag_id,
+                    path: vec![drag_id],
+                    page: point(nsh_core::Points(x), nsh_core::Points(10.0)),
+                    location: point(nsh_core::Points(x), nsh_core::Points(10.0)),
+                    changed: true,
+                    pointer_type: nsh_core::PointerType::Mouse,
+                    pressure: if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                        0.0
+                    } else {
+                        0.5
+                    },
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    coalesced: Vec::new(),
+                    eraser: false,
+                    barrel: false,
+                }],
+                modifiers: nsh_core::keymap::Modifiers::default(),
+                activated: None,
+            }))
+        };
+
+        host.dispatch_event(
+            drag_id,
+            EventKind::Touch,
+            &make_touch(TouchPhase::Start, 10.0, 0.0),
+        );
+        host.dispatch_event(
+            drag_id,
+            EventKind::Touch,
+            &make_touch(TouchPhase::Move, 25.0, 16.0),
+        );
+        host.take_ops(&mut ops);
+
+        // Unmounting an ancestor subtree mid-drag must immediately terminate and clear the responder.
+        ops.clear();
+        host.eval_script("unmount.js", "globalThis.shown.set(false);")
+            .unwrap();
+        host.take_ops(&mut ops);
+        let cleared = ops.iter().any(|o| {
+            matches!(
+                o,
+                Op::Command {
+                    id: 1,
+                    command: nsh_core::Command::ClearJsResponder
+                }
+            )
+        });
+        assert!(
+            cleared,
+            "unmounting the responder subtree must emit ClearJsResponder"
+        );
+
+        // Continuing to move while the detached node is still retained in JS must
+        // neither re-grant it as a zombie responder nor emit SetJsResponder.
+        ops.clear();
+        host.dispatch_event(
+            drag_id,
+            EventKind::Touch,
+            &make_touch(TouchPhase::Move, 45.0, 24.0),
+        );
+        host.take_ops(&mut ops);
+        assert!(
+            !ops.iter().any(|o| matches!(
+                o,
+                Op::Command {
+                    command: nsh_core::Command::SetJsResponder { .. },
+                    ..
+                }
+            )),
+            "detached node must not be re-granted on subsequent move"
+        );
+
+        // A late TouchPhase::End after unmount must not double-fire release or terminate.
+        host.dispatch_event(
+            drag_id,
+            EventKind::Touch,
+            &make_touch(TouchPhase::End, 45.0, 32.0),
+        );
+        host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
+            .unwrap();
+        host.take_ops(&mut ops);
+        let summary = ops
+            .iter()
+            .rev()
+            .find_map(|o| match o {
+                Op::CreateText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(summary, "grant|move|terminate");
+    }
+
+    #[test]
+    fn unmounting_inside_responder_cancel_or_end_does_not_double_fire() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { element, append, insert, spread } from "nsh:rt";
+            const log = [];
+            globalThis.log = log;
+            const shown = signal(true);
+            globalThis.shown = shown;
+            globalThis.unmountOnEnd = false;
+            const root = element("view");
+            insert(root, () => {
+                if (!shown()) return null;
+                const branch = element("view");
+                const drag = element("view");
+                append(branch, drag);
+                spread(drag, {
+                    onStartShouldSetResponder: () => true,
+                    onResponderGrant: () => (log.push("grant"), true),
+                    onResponderEnd: () => {
+                        log.push("end");
+                        if (globalThis.unmountOnEnd) shown.set(false);
+                    },
+                    onResponderRelease: () => log.push("release"),
+                    onResponderTerminate: () => {
+                        log.push("terminate");
+                        shown.set(false);
+                    },
+                });
+                return branch;
+            });
+            globalThis.keep = root;
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let drag_id = |ops: &[Op]| {
+            ops.iter()
+                .rev()
+                .find_map(|o| match o {
+                    Op::Listen {
+                        id,
+                        event: EventKind::Touch,
+                        enabled: true,
+                    } => Some(*id),
+                    _ => None,
+                })
+                .expect("draggable node should listen to touches")
+        };
+        let make_touch = |id: nsh_core::NodeId, phase: TouchPhase, t: f64| {
+            EventPayload::Touch(Box::new(TouchEvent {
+                phase,
+                timestamp: t,
+                points: vec![TouchPoint {
+                    id: 1,
+                    target: id,
+                    path: vec![id],
+                    page: point(nsh_core::Points(10.0), nsh_core::Points(10.0)),
+                    location: point(nsh_core::Points(10.0), nsh_core::Points(10.0)),
+                    changed: true,
+                    pointer_type: nsh_core::PointerType::Mouse,
+                    pressure: if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                        0.0
+                    } else {
+                        0.5
+                    },
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    coalesced: Vec::new(),
+                    eraser: false,
+                    barrel: false,
+                }],
+                modifiers: nsh_core::keymap::Modifiers::default(),
+                activated: None,
+            }))
+        };
+
+        // 1. Unmounting inside onResponderTerminate during Cancel must fire terminate only once.
+        let id1 = drag_id(&ops);
+        host.dispatch_event(
+            id1,
+            EventKind::Touch,
+            &make_touch(id1, TouchPhase::Start, 0.0),
+        );
+        host.dispatch_event(
+            id1,
+            EventKind::Touch,
+            &make_touch(id1, TouchPhase::Cancel, 16.0),
+        );
+
+        // 2. Remount, then unmount inside onResponderEnd: must terminate once and skip release.
+        host.eval_script(
+            "remount.js",
+            "globalThis.unmountOnEnd = true; globalThis.shown.set(true);",
+        )
+        .unwrap();
+        host.take_ops(&mut ops);
+        let id2 = drag_id(&ops);
+        host.dispatch_event(
+            id2,
+            EventKind::Touch,
+            &make_touch(id2, TouchPhase::Start, 32.0),
+        );
+        host.dispatch_event(
+            id2,
+            EventKind::Touch,
+            &make_touch(id2, TouchPhase::End, 48.0),
+        );
+
+        host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
+            .unwrap();
+        host.take_ops(&mut ops);
+        let summary = ops
+            .iter()
+            .rev()
+            .find_map(|o| match o {
+                Op::CreateText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(summary, "grant|terminate|grant|end|terminate");
     }
 }

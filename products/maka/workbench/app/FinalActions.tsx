@@ -25,7 +25,6 @@ import { toast } from './toastStore';
 import { cleanup, computed, inputAction, signal, Text, View } from 'nsh';
 import type { JSX } from 'nsh';
 import { useHost } from './host';
-import { sameValue } from '../../../../plugins/shared/value';
 import { sameHistoryRow, type Row } from './history';
 import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import { MessageCopy } from './MessageCopy';
@@ -220,9 +219,8 @@ export function FinalActions(props: {
     )
       usage.set({ ...original, turnId: original.turnId });
   };
-  const closeUsage = (original: Target | null) => {
-    if (!alive || original === null || !sameValue(usage(), original)) return;
-    usage.set(null);
+  const closeUsage = () => {
+    if (alive) usage.set(null);
   };
   return (
     <View style={{ gap: 8, maxWidth: '100%' }}>
@@ -299,7 +297,7 @@ export function FinalActions(props: {
           promptCache={props.row().timing?.promptCache}
           turnId={usage()!.turnId}
           current={() => usage() !== null && owns(usage()!)}
-          close={inputAction(closeUsage, usage())}
+          close={closeUsage}
         />
       </If>
     </View>

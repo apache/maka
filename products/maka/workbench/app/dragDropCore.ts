@@ -17,7 +17,7 @@
  * under the License.
  */
 
-export const DRAG_SLOP = 5;
+export const DRAG_SLOP = 8;
 
 export interface DragPoint {
   readonly pageX: number;

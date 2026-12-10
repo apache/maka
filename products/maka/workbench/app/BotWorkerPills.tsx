@@ -206,13 +206,8 @@ export function BotWorkerPills(props: {
     }
   });
 
-  // NSH responder-owning views do not emit onResponderTerminate when unmounted mid-drag.
   effect(() => {
-    const allowed = canDrag();
-    const visible = visibleWorkers();
-    const currentId = untracked(draggedWorkerId);
-    if (currentId === null) return;
-    if (!allowed || !visible.some((worker) => worker.id === currentId)) {
+    if (!canDrag() && untracked(draggedWorkerId) !== null) {
       dropSession.cancel();
     }
   });

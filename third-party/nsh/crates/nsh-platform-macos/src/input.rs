@@ -284,6 +284,8 @@ enum Mode {
 struct Pointer {
     /// Touch identifier for JS.
     id: u32,
+    /// Root node of the window that owns this press.
+    root: NodeId,
     x: f32,
     y: f32,
     start: (f32, f32),
@@ -298,6 +300,9 @@ struct Pointer {
     /// Its touches are reported to JS.
     reporting: bool,
     press: Option<Press>,
+    /// Press view local coordinates and size captured at mouse-down so passive
+    /// layout shifts (e.g. live list reordering) do not silently drop clicks.
+    press_origin: Option<((f32, f32), nsh_core::Size<Points>)>,
     /// What a drag may start, innermost first.
     candidates: Vec<(NshView, Candidate)>,
     /// The undecided `panActivation` around it.
@@ -630,7 +635,21 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
     match command {
         Command::SetJsResponder { block } => {
             surface.input.js_block.set(*block);
-            let Some(mut p) = surface.input.pointer.borrow_mut().take() else {
+            let mut p = surface.input.pointer.borrow_mut().take();
+            if *block {
+                let (x, y) = p
+                    .as_ref()
+                    .map(|p| (p.x, p.y))
+                    .or_else(|| surface.input.last.get().map(|pos| (pos.x, pos.y)))
+                    .unwrap_or((0.0, 0.0));
+                if !surface.input.hovered.borrow().is_empty() {
+                    set_hovered(surface, Vec::new(), x, y, Mouse::now());
+                }
+                if surface.input.link_hovered.borrow().is_some() {
+                    hover_link(surface, None, x, y);
+                }
+            }
+            let Some(mut p) = p.take() else {
                 return;
             };
             // Granted on a move: the JS gesture takes over from the native
@@ -647,7 +666,12 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             }
             put(surface, p);
         }
-        Command::ClearJsResponder => surface.input.js_block.set(false),
+        Command::ClearJsResponder => {
+            if surface.input.js_block.replace(false) {
+                surface.input.cursor_dirty.set(true);
+                content_moved(surface, None);
+            }
+        }
         _ => {}
     }
 }
@@ -1330,13 +1354,15 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         }
         NSEventType::LeftMouseUp => {
             remember_pointer(surface, position, event);
+            let mouse = Mouse::of(event);
             let button = if input.control_click.replace(false) {
                 MouseButton::Right
             } else {
                 MouseButton::Left
             };
-            mouse_up(surface, x, y, Mouse::of(event), button);
+            mouse_up(surface, x, y, mouse, button);
             up(surface, x, y, time);
+            hover(surface, &root, x, y, mouse);
             set_cursor_at(surface, &root, x, y, true);
             let control = input.window_control.borrow_mut().take();
             if let Some((view, control)) = control
@@ -2387,7 +2413,8 @@ fn down(
     if let Some(stale) = take(surface) {
         finish(surface, stale, true);
     }
-    let hit = pick(&event_root(surface), x, y);
+    let root = event_root(surface);
+    let hit = pick(&root, x, y);
     // A selectable view around the view selects across its texts; else a
     // selectable text selects alone.
     let selecting = hit.as_ref().filter(|h| h.native.is_none()).and_then(|h| {
@@ -2460,6 +2487,7 @@ fn down(
         input.next_id.set(id.wrapping_add(1));
         let mut p = Pointer {
             id,
+            root: root.id(),
             x,
             y,
             start: (x, y),
@@ -2470,6 +2498,7 @@ fn down(
             path: Vec::new(),
             reporting: false,
             press: None,
+            press_origin: None,
             candidates: Vec::new(),
             gate: None,
             pressed: Vec::new(),
@@ -2563,10 +2592,16 @@ fn down(
         }
         None => crate::text::selection_down(surface, None, 0.0, 0.0, clicks, shift, false),
     }
+    let press_origin = press.as_ref().map(|press| {
+        let pos = local(surface, &press.view, x, y);
+        let size = press.view.state().frame.size;
+        (pos, size)
+    });
     let id = input.next_id.get();
     input.next_id.set(id.wrapping_add(1));
     let mut p = Pointer {
         id,
+        root: root.id(),
         x,
         y,
         start: (x, y),
@@ -2577,6 +2612,7 @@ fn down(
         reporting: !path.is_empty(),
         path,
         press,
+        press_origin,
         candidates,
         gate,
         pressed,
@@ -2936,6 +2972,42 @@ pub(crate) fn cancel_pointer(surface: &Rc<Surface>) {
     }
 }
 
+/// Touch identifier of the active press when it belongs to `root_id`, used by
+/// deferred resign-key checks so they cannot cancel a newer press in another
+/// window on the same surface.
+pub(crate) fn pointer_id_for_root(surface: &Surface, root_id: NodeId) -> Option<u32> {
+    surface
+        .input
+        .pointer
+        .borrow()
+        .as_ref()
+        .filter(|p| p.root == root_id)
+        .map(|p| p.id)
+}
+
+/// Cancels a press captured when `root_id`'s window resigned key, provided
+/// neither that window nor its popup panels now hold key focus and the active
+/// press still matches `(root_id, pointer_id)`.
+pub(crate) fn cancel_resigned_pointer(surface: &Rc<Surface>, root_id: NodeId, pointer_id: u32) {
+    let window = if root_id == nsh_core::ROOT_ID {
+        surface.root.ns().window()
+    } else {
+        crate::window::window_of(surface, root_id)
+    };
+    if window.is_some_and(|w| crate::popup::owns_key_window(&w)) {
+        return;
+    }
+    let matches = surface
+        .input
+        .pointer
+        .borrow()
+        .as_ref()
+        .is_some_and(|p| p.id == pointer_id && p.root == root_id);
+    if matches {
+        cancel_pointer(surface);
+    }
+}
+
 /// The button lifted (or the press was cancelled): ends what it did.
 fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
     if p.reporting {
@@ -2967,7 +3039,9 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
                 if cancelled {
                     press_out(surface, &mut press, false, at);
                 } else {
-                    let inside = released_inside(surface, &press.view, p.x, p.y);
+                    let inside = !press.view.state().props().accessibility.state.disabled
+                        && (released_inside(surface, &press.view, p.x, p.y)
+                            || released_inside_after_shift(surface, &press.view, &p));
                     press_out(surface, &mut press, inside, at);
                 }
             }
@@ -3290,6 +3364,30 @@ fn released_inside(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
         point(Points(lx), Points(ly)),
         s.frame.size,
         s.props().hit_slop,
+    )
+}
+
+/// Recovers a press when the target view moved passively between mouse-down and
+/// mouse-up (e.g. live list reordering or streaming layout shifts) while the
+/// pointer stayed inside the view's original hit box.
+fn released_inside_after_shift(surface: &Surface, view: &NshView, p: &Pointer) -> bool {
+    let Some(((down_lx, down_ly), down_size)) = p.press_origin else {
+        return false;
+    };
+    if view.ns().window().is_none() || !view.can_target() || view.ns().isHiddenOrHasHiddenAncestor()
+    {
+        return false;
+    }
+    let (start_lx, start_ly) = local(surface, view, p.start.0, p.start.1);
+    if (start_lx - down_lx).hypot(start_ly - down_ly) < 0.5 {
+        return false;
+    }
+    let dx = p.x - p.start.0;
+    let dy = p.y - p.start.1;
+    input::released_inside(
+        point(Points(down_lx + dx), Points(down_ly + dy)),
+        down_size,
+        view.state().props().hit_slop,
     )
 }
 
@@ -3703,6 +3801,9 @@ fn held_button() -> Option<MouseButton> {
 /// `onMouseEnter` / `onMouseLeave` along the views under it.
 fn hover(surface: &Surface, root: &NshView, x: f32, y: f32, mouse: Mouse) {
     let input = &surface.input;
+    if input.js_block.get() {
+        return;
+    }
     if input.hover_tracked.borrow().is_empty() && input.hovered.borrow().is_empty() {
         return;
     }

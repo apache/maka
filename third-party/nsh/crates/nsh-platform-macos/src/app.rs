@@ -1069,8 +1069,20 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
-            dispatch2::DispatchQueue::main().exec_async(|| {
+            let main_press = RUNNING.with(|running| {
+                running.borrow().as_ref().and_then(|running| {
+                    let surface = running.view.surface();
+                    crate::input::pointer_id_for_root(surface, nsh_core::ROOT_ID)
+                        .map(|pointer_id| (surface.key(), pointer_id))
+                })
+            });
+            dispatch2::DispatchQueue::main().exec_async(move || {
                 crate::popup::resign_key_unfocused();
+                if let Some((key, pointer_id)) = main_press
+                    && let Some(surface) = crate::surface::Surface::with_key(key)
+                {
+                    crate::input::cancel_resigned_pointer(&surface, nsh_core::ROOT_ID, pointer_id);
+                }
                 sync_running_active();
             });
         }
