@@ -108,8 +108,9 @@ function createSidebarPreferencesOwner() {
       persist();
     },
     whenIdle: () => saving ?? Promise.resolve(),
-    initialize() {
-      if (initialized || !supported) return;
+    initialize(): Promise<void> {
+      if (!supported) return Promise.resolve();
+      if (initialized) return loading ?? Promise.resolve();
       initialized = true;
       loading = Storage.getItem(STORAGE_KEY)
         .then((raw) => {
@@ -127,6 +128,7 @@ function createSidebarPreferencesOwner() {
         .finally(() => {
           loading = null;
         });
+      return loading;
     },
   };
 }

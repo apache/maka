@@ -3326,32 +3326,36 @@ export function createConversationUi(
     },
   });
   createPendingRecovery({
-    pending: () => !controlsKnown() || controls().length > 0,
+    pending: () => shell() !== null && (!controlsKnown() || controls().length > 0),
     blocked: () => recovering() || busy() || projectActionBusy(),
     recover: recoverControls,
   });
-  // Whether the Host has no model connection or enabled external agent, read
-  // each time the composer is shown again (back from Settings, too) or the
-  // deployment catalog changes: the start pane then asks for one.
-  const noConnections = signal(false);
+  const connectionStatus = signal<'unknown' | 'connected' | 'missing'>('unknown');
+  const noConnections = computed(() => connectionStatus() === 'missing');
   let connectionRead = 0;
-  effect(() => {
-    if (overlay() !== null || reloading() || !(shell()?.visible() ?? false)) return;
-    runtime.source();
+  const refreshConnections = () => {
     const read = ++connectionRead;
     void (async () => {
       const result = await host.query('settings', 'connections', { kind: 'start' });
       if (!alive || read !== connectionRead || result.kind === 'changed') return;
       if (result.connections.length > 0 || result.next !== null) {
-        noConnections.set(false);
+        connectionStatus.set('connected');
         return;
       }
       const external = await host.query('agent', 'externalAgents', { inspect: true });
       if (!alive || read !== connectionRead) return;
-      noConnections.set(
-        external.state.kind === 'disabled' || !external.runtimes.some((item) => item.enabled),
+      connectionStatus.set(
+        external.state.kind === 'disabled' || !external.runtimes.some((item) => item.enabled)
+          ? 'missing'
+          : 'connected',
       );
     })().catch(() => undefined);
+  };
+  refreshConnections();
+  effect(() => {
+    if (overlay() !== null || reloading() || !(shell()?.visible() ?? false)) return;
+    runtime.source();
+    refreshConnections();
   });
   const composerTarget = context.configuration.composer as UiTarget;
   const ComposerView = (input: ComposerViewInput<JSX.Element>) => (

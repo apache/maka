@@ -897,6 +897,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       const sessions = !more || expanded().has(group.key) ? all : collapsedSessions;
       items.push(heading, ...sessions, ...(more ? [`show-more:${group.key}`] : []));
     }
+    if (items.length === 0 && browser.loading()) return items;
     if (includeProjectsSection && !projectsSectionInserted) {
       items.push('section:projects');
       if (!browser.loading() && !browser.hasMore() && !browser.error() && !browser.projectError())
