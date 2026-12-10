@@ -27,6 +27,9 @@ base64 = "0.23.1"
 jiff.workspace = true
 maka-event-log.workspace = true
 maka-app-client.workspace = true
+maka-config.workspace = true
+maka-network.workspace = true
+maka-wsl-bridge.workspace = true
 maka-host-runtime.workspace = true
 maka-updater.workspace = true
 maka-workbench.workspace = true
@@ -35,8 +38,9 @@ nsh-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 uuid.workspace = true
+which = "8.0.6"
 
 [build-dependencies]
 embed-resource = "3.0"
@@ -49,11 +53,7 @@ maka-process.workspace = true
 nsh-platform-linux.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-maka-config.workspace = true
-maka-network.workspace = true
 maka-sandbox.workspace = true
-maka-wsl-bridge.workspace = true
-tokio = { workspace = true, features = ["process"] }
 nsh-platform-windows.workspace = true
 png = "0.18.1"
 clipboard-win = "5.4.1"

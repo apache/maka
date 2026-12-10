@@ -97,9 +97,15 @@ pub(crate) fn progress(phase: Phase, completed: Option<u64>, total: Option<u64>)
     }
 }
 
+pub(super) enum Input {
+    None,
+    Settings,
+    JoinToken,
+}
+
 /// Detach only this finite command so the caller can leave while accepted
 /// blocking work retains its existing leases. Never terminate a discovered Host.
-pub(crate) async fn observe(timeout: Duration, settings_stdin: bool) -> Result<(), HostError> {
+pub(super) async fn observe(timeout: Duration, input: Input) -> Result<(), HostError> {
     // Leave a small part of the same budget for the timeout diagnostic.
     let deadline = Instant::now() + timeout.saturating_sub(Duration::from_millis(10));
     // Only this observer may be exited at the deadline: it owns no Root or
@@ -115,12 +121,14 @@ pub(crate) async fn observe(timeout: Duration, settings_stdin: bool) -> Result<(
     let result = tokio::time::timeout_at(deadline, async {
         // Read and validate bootstrap input before detaching any work. Incomplete
         // input cannot leave a worker waiting on the caller after this deadline.
-        let input = if settings_stdin {
-            let bytes = crate::initialize::settings_input().await?;
-            crate::initialize::validate_settings_input(&bytes).await?;
-            Some(bytes)
-        } else {
-            None
+        let input = match input {
+            Input::None => None,
+            Input::Settings => {
+                let bytes = crate::initialize::settings_input().await?;
+                crate::initialize::validate_settings_input(&bytes).await?;
+                Some(bytes)
+            }
+            Input::JoinToken => Some(crate::server::read_join_token().await?.into_bytes()),
         };
         let mut command = tokio::process::Command::new(std::env::current_exe()?);
         command
@@ -171,7 +179,6 @@ pub(crate) async fn observe(timeout: Duration, settings_stdin: bool) -> Result<(
         if let Some(input) = input {
             let mut stdin = child.stdin.take().ok_or("missing command stdin")?;
             stdin.write_all(&input).await?;
-            // EOF marks the end of the complete, validated settings document.
             drop(stdin);
         }
         let stdout = child.stdout.take().ok_or("missing command stdout")?;
