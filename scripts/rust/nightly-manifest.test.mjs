@@ -18,6 +18,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,6 +38,8 @@ test('nightly-manifest generates SHA256SUMS, signed latest.json, and release not
   await writeFile(join(dir, 'Maka-nightly-macos-arm64.tar.gz'), 'fake-mac-tar');
   await writeFile(join(dir, 'Maka-nightly-linux-x64.tar.gz'), 'fake-linux-x64');
   await writeFile(join(dir, 'Maka-nightly-linux-arm64.tar.gz'), 'fake-linux-arm64');
+  await writeFile(join(dir, 'Maka-nightly-linux-x64-headless.tar.gz'), 'fake-headless-x64');
+  await writeFile(join(dir, 'Maka-nightly-linux-arm64-headless.tar.gz'), 'fake-headless-arm64');
   await writeFile(join(dir, 'Maka-nightly-windows-x64-setup.exe'), 'fake-setup');
   await writeFile(join(dir, 'Maka-nightly-windows-x64.zip'), 'fake-win-zip');
   await writeFile(join(dir, 'Maka-nightly-ios-arm64.ipa'), 'fake-ipa');
@@ -116,7 +119,9 @@ test('nightly-manifest generates SHA256SUMS, signed latest.json, and release not
   assert.equal(manifest.version, '0.2.0-nightly.20261121.42');
   assert.deepEqual(Object.keys(manifest.platforms).sort(), [
     'linux-aarch64',
+    'linux-aarch64-headless',
     'linux-x86_64',
+    'linux-x86_64-headless',
     'macos-aarch64',
     'windows-x86_64',
   ]);
@@ -124,6 +129,21 @@ test('nightly-manifest generates SHA256SUMS, signed latest.json, and release not
   const checksums = await readFile(join(dir, 'SHA256SUMS.txt'), 'utf8');
   assert.match(checksums, /Maka-nightly-macos-arm64\.dmg/);
   assert.match(checksums, /Maka-nightly-linux-arm64\.tar\.gz/);
+  for (const [arch, cpu] of [
+    ['x86_64', 'x64'],
+    ['aarch64', 'arm64'],
+  ]) {
+    const url = `Maka-nightly-linux-${cpu}-headless.tar.gz`;
+    const bytes = await readFile(join(dir, url));
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    assert.deepEqual(manifest.platforms[`linux-${arch}-headless`], {
+      url,
+      sha256,
+      size: bytes.length,
+    });
+    assert.ok(checksums.split('\n').includes(`${sha256}  ${url}`));
+    assert.ok(result.assets.includes(url));
+  }
   assert.match(checksums, /Maka-nightly-ios-arm64\.ipa/);
   assert.ok(result.assets.includes('Maka-nightly-ios-arm64.ipa'));
 
@@ -163,7 +183,7 @@ test('release channel signs versioned latest.json, omits nightly-meta.json, and 
     /stable X\.Y\.Z/,
   );
 
-  const result = await generateNightlyMetadata({
+  const options = {
     directory: dir,
     version: '0.3.0',
     commit: '1234567890abcdef1234567890abcdef12345678',
@@ -175,7 +195,11 @@ test('release channel signs versioned latest.json, omits nightly-meta.json, and 
     expectedPublicKey: keys.publicKey,
     requireSignature: true,
     npmPublished: true,
-  });
+  };
+  await assert.rejects(generateNightlyMetadata(options), /Missing Linux SSH runtime archive/);
+  await writeFile(join(dir, 'Maka-0.3.0-linux-x64-headless.tar.gz'), 'fake-headless-x64');
+  await writeFile(join(dir, 'Maka-0.3.0-linux-arm64-headless.tar.gz'), 'fake-headless-arm64');
+  const result = await generateNightlyMetadata(options);
 
   assert.equal(result.signed, true);
   const manifestBytes = await readFile(join(dir, 'latest.json'));
@@ -187,6 +211,14 @@ test('release channel signs versioned latest.json, omits nightly-meta.json, and 
   assert.equal(manifest.platforms['macos-aarch64'].url, 'Maka-0.3.0-macos-arm64.tar.gz');
   assert.equal(manifest.platforms['linux-x86_64'].url, 'Maka-0.3.0-linux-x64.tar.gz');
   assert.equal(manifest.platforms['linux-aarch64'].url, 'Maka-0.3.0-linux-arm64.tar.gz');
+  assert.equal(
+    manifest.platforms['linux-x86_64-headless'].url,
+    'Maka-0.3.0-linux-x64-headless.tar.gz',
+  );
+  assert.equal(
+    manifest.platforms['linux-aarch64-headless'].url,
+    'Maka-0.3.0-linux-arm64-headless.tar.gz',
+  );
   assert.equal(manifest.platforms['windows-x86_64'].url, 'Maka-0.3.0-windows-x64.zip');
   await assert.rejects(readFile(join(dir, 'nightly-meta.json')));
 
