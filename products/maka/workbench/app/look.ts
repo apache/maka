@@ -34,7 +34,8 @@ export type LookId =
   | 'terminal'
   | 'blueprint'
   | 'bauhaus'
-  | 'brutalist';
+  | 'brutalist'
+  | 'contrast';
 export const lookIds: LookId[] = [
   'default',
   'mono',
@@ -44,6 +45,7 @@ export const lookIds: LookId[] = [
   'blueprint',
   'bauhaus',
   'brutalist',
+  'contrast',
 ];
 
 /** The colors picked for one appearance; the last three are derived while left out. */
@@ -107,6 +109,27 @@ export const shapeValue = (look: Look, key: ShapeKey) =>
  * draws the window's own elevation, `flat` its lines alone. */
 export type Depth = 'flat' | 'lifted';
 export const depths: Depth[] = ['flat', 'lifted'];
+/** What a look draws pressed things as (buttons, chips, pickers, fields): pills, or rectangles
+ * with its corner radius. */
+export type ControlShape = 'pill' | 'rounded';
+export const controlShapes: ControlShape[] = ['pill', 'rounded'];
+/** How strongly a look draws its lines, state layers and secondary text. */
+export type Contrast = 'standard' | 'high';
+export const contrasts: Contrast[] = ['standard', 'high'];
+/** The keys of a look's theme that name one of a few choices, with the choices and the app's
+ * default. */
+const choiceKeys = {
+  depth: [depths, 'lifted'],
+  'control-shape': [controlShapes, 'pill'],
+  contrast: [contrasts, 'standard'],
+} as const;
+type ChoiceKey = keyof typeof choiceKeys;
+type Choices = { depth?: Depth; 'control-shape'?: ControlShape; contrast?: Contrast };
+/** A look's choice for `key`, the app's default where it has none. */
+export const lookChoice = <K extends ChoiceKey>(look: Look, key: K) =>
+  (look.cssVars.theme[key] ?? choiceKeys[key][1]) as NonNullable<Choices[K]>;
+const validChoice = (key: ChoiceKey, value: unknown) =>
+  (choiceKeys[key][0] as readonly unknown[]).includes(value);
 
 export type Look = {
   /** The preset it started from. */
@@ -114,7 +137,7 @@ export type Look = {
   cssVars: {
     light: LookColors;
     dark: LookColors;
-    theme: { 'font-sans'?: string; depth?: Depth } & LookShape;
+    theme: { 'font-sans'?: string } & Choices & LookShape;
   };
 };
 
@@ -122,11 +145,7 @@ export type Look = {
  * with the window's elevation, or not at all. */
 export type Elevation = 'own' | Depth;
 export const lookElevation = (look: Look | null): Elevation =>
-  !look
-    ? 'lifted'
-    : shapeValue(look, 'shadow-opacity') > 0
-      ? 'own'
-      : (look.cssVars.theme.depth ?? 'lifted');
+  !look ? 'lifted' : shapeValue(look, 'shadow-opacity') > 0 ? 'own' : lookChoice(look, 'depth');
 
 export type FontChoice = 'system' | 'serif' | 'mono' | 'geometric';
 export const fontChoices: FontChoice[] = ['system', 'serif', 'mono', 'geometric'];
@@ -148,7 +167,7 @@ const look = (
   light: LookColors,
   dark: LookColors,
   font?: Exclude<FontChoice, 'system'>,
-  shape: LookShape & { depth?: Depth } = {},
+  shape: LookShape & Choices = {},
 ): Look => ({
   base,
   cssVars: {
@@ -197,7 +216,7 @@ export const presetLooks: Record<LookId, Look> = {
     { background: '#f6f1e5', foreground: '#23201c', primary: '#b5392a', border: '#d9d0bc' },
     { background: '#1d1b18', foreground: '#e9e2d2', primary: '#d4574a', border: '#3a362f' },
     'serif',
-    { radius: 2, 'letter-spacing': 0.5, depth: 'flat' },
+    { radius: 2, 'letter-spacing': 0.5, depth: 'flat', 'control-shape': 'rounded' },
   ),
   morandi: look(
     'morandi',
@@ -223,21 +242,33 @@ export const presetLooks: Record<LookId, Look> = {
       'shadow-color': '#7ce38b',
     },
     'mono',
-    { radius: 0, 'shadow-blur': 8, 'shadow-opacity': 0.25, depth: 'flat' },
+    {
+      radius: 0,
+      'shadow-blur': 8,
+      'shadow-opacity': 0.25,
+      depth: 'flat',
+      'control-shape': 'rounded',
+    },
   ),
   blueprint: look(
     'blueprint',
     { background: '#f7fafd', foreground: '#123a6b', primary: '#1f5fa8', border: '#9db7d6' },
     { background: '#123a6b', foreground: '#eaf2fb', primary: '#9fd3ff', border: '#5c86b8' },
     'mono',
-    { radius: 2, 'letter-spacing': 0.5, depth: 'flat' },
+    { radius: 2, 'letter-spacing': 0.5, depth: 'flat', 'control-shape': 'rounded' },
   ),
   bauhaus: look(
     'bauhaus',
     { background: '#f4f1ea', foreground: '#111111', primary: '#d62b1f', border: '#111111' },
     { background: '#141414', foreground: '#f2efe8', primary: '#f2c12e', border: '#5a5a5a' },
     'geometric',
-    { radius: 0, 'border-width': 2, 'letter-spacing': 0.3, depth: 'flat' },
+    {
+      radius: 0,
+      'border-width': 2,
+      'letter-spacing': 0.3,
+      depth: 'flat',
+      'control-shape': 'rounded',
+    },
   ),
   brutalist: look(
     'brutalist',
@@ -258,7 +289,29 @@ export const presetLooks: Record<LookId, Look> = {
       'shadow-color': '#55555e',
     },
     undefined,
-    { radius: 6, 'border-width': 2, ...hardShadow, depth: 'flat' },
+    { radius: 6, 'border-width': 2, ...hardShadow, depth: 'flat', 'control-shape': 'rounded' },
+  ),
+  // Text and secondary text at 7:1 or more, lines and state layers drawn strongly.
+  contrast: look(
+    'contrast',
+    {
+      background: '#ffffff',
+      foreground: '#000000',
+      primary: '#0040c0',
+      card: '#ffffff',
+      border: '#3d3d3d',
+      'muted-foreground': '#333333',
+    },
+    {
+      background: '#000000',
+      foreground: '#ffffff',
+      primary: '#7cc4ff',
+      card: '#000000',
+      border: '#8c8c8c',
+      'muted-foreground': '#d6d6d6',
+    },
+    undefined,
+    { depth: 'flat', contrast: 'high' },
   ),
 };
 
@@ -276,7 +329,9 @@ export const sameAppearance = (a: Look, b: Look) =>
   outlineKeys.every((key) => shapeValue(a, key) === shapeValue(b, key)) &&
   lookShadow(a, false) === lookShadow(b, false) &&
   lookShadow(a, true) === lookShadow(b, true) &&
-  lookElevation(a) === lookElevation(b);
+  lookElevation(a) === lookElevation(b) &&
+  lookChoice(a, 'control-shape') === lookChoice(b, 'control-shape') &&
+  lookChoice(a, 'contrast') === lookChoice(b, 'contrast');
 /** Whether two looks, or the absence of one, are the same. */
 export const sameLook = (a: Look | null, b: Look | null) =>
   a === b || (!!a && !!b && a.base === b.base && sameAppearance(a, b));
@@ -315,10 +370,15 @@ export function readLook(value: unknown): Look | null {
   )
     return null;
   const font = saved.cssVars.theme?.['font-sans'];
-  // A look saved before depth was kept has its preset's.
-  const depth = depths.includes(saved.cssVars.theme?.depth as Depth)
-    ? saved.cssVars.theme.depth
-    : presetLooks[saved.base].cssVars.theme.depth;
+  // A look saved before a choice was kept has its preset's.
+  const choices = Object.fromEntries(
+    (Object.keys(choiceKeys) as ChoiceKey[]).flatMap((key) => {
+      const value = validChoice(key, saved.cssVars.theme?.[key])
+        ? saved.cssVars.theme[key]
+        : presetLooks[saved.base].cssVars.theme[key];
+      return value === undefined ? [] : [[key, value]];
+    }),
+  );
   return {
     base: saved.base,
     cssVars: {
@@ -326,7 +386,7 @@ export function readLook(value: unknown): Look | null {
       dark: { ...saved.cssVars.dark },
       theme: {
         ...(typeof font === 'string' && font.trim() ? { 'font-sans': font } : {}),
-        ...(depth ? { depth } : {}),
+        ...choices,
         ...readShape(saved.cssVars.theme),
       },
     },
@@ -373,9 +433,10 @@ export function readThemeBlock(value: unknown): ThemeBlock | null {
   const theme: Record<string, unknown> = { ...preset.cssVars.theme };
   for (const [key, field] of Object.entries(fields ?? {})) {
     const limits = Object.hasOwn(shapeLimits, key) ? shapeLimits[key as ShapeKey] : undefined;
-    if (field === null && (key === 'font-sans' || key === 'depth' || limits)) delete theme[key];
+    const choice = Object.hasOwn(choiceKeys, key) ? (key as ChoiceKey) : undefined;
+    if (field === null && (key === 'font-sans' || choice || limits)) delete theme[key];
     else if (key === 'font-sans' && typeof field === 'string' && field.trim()) theme[key] = field;
-    else if (key === 'depth' && depths.includes(field as Depth)) theme[key] = field;
+    else if (choice && validChoice(choice, field)) theme[key] = field;
     else if (limits && typeof field === 'number' && field >= limits[0] && field <= limits[1])
       theme[key] = field;
     else ignored++;
@@ -427,6 +488,14 @@ export const hardToRead = (look: Look) =>
  * corner scales alike, a panel's no rounder than 24. */
 export const scaledRadius = (n: number, r: number) =>
   Math.min(Math.round((n * r) / defaultShape.radius), Math.max(n, 24));
+/** The radius of anything pressed: buttons, chips, pickers and fields are pills. */
+export const PILL = 999;
+/** A corner of radius `n` in the default look as `look` draws it: a pill is the look's own
+ * radius where it draws controls as rectangles. */
+export const lookRadius = (look: Look, n: number) => {
+  const r = shapeValue(look, 'radius');
+  return n >= PILL && lookChoice(look, 'control-shape') === 'rounded' ? r : scaledRadius(n, r);
+};
 
 /** The look's shadow in one appearance as CSS, its offsets and blur times `scale`; null for none. */
 export function lookShadow(value: Look, dark: boolean, scale = 1): string | null {
@@ -543,20 +612,26 @@ export type LookTokens = {
 
 // A look's colors are never changed in place, so each set is derived once however many views
 // read it: the window, the theme preview and the editor's rows during a drag.
-const derived = new WeakMap<LookColors, LookTokens>();
+const derived = {
+  standard: new WeakMap<LookColors, LookTokens>(),
+  high: new WeakMap<LookColors, LookTokens>(),
+};
 /** The tokens of one appearance's colors. Regions follow whether its background is dark: the
  * content sits on `background` in a light window, on `surface` in a dark one. The sidebar is
  * the picked `card`, else the step below the content. */
-export function lookTokens(colors: LookColors): LookTokens {
-  let tokens = derived.get(colors);
-  if (!tokens) derived.set(colors, (tokens = deriveTokens(colors)));
+export function lookTokens(colors: LookColors, level: Contrast = 'standard'): LookTokens {
+  let tokens = derived[level].get(colors);
+  if (!tokens) derived[level].set(colors, (tokens = deriveTokens(colors, level === 'high')));
   return tokens;
 }
-function deriveTokens(colors: LookColors): LookTokens {
+function deriveTokens(colors: LookColors, high: boolean): LookTokens {
   const { background: content, foreground: text, primary: accent } = colors;
   const dark = darkBackground(content);
+  // High contrast holds secondary and accent text to 7:1.
+  const minimum = high ? 7 : 4.5;
   const muted =
-    colors['muted-foreground'] ?? readable(mix(text, content, dark ? 0.38 : 0.42), content, 4.5);
+    colors['muted-foreground'] ??
+    readable(mix(text, content, dark ? 0.38 : 0.42), content, minimum);
   // A picked border may be as strong as the text; the fills a step up keep to the derived tone.
   const pressed = mix(content, text, dark ? 0.13 : 0.14);
   const below = dark ? mix(content, '#000000', 0.16) : mix(content, text, 0.04);
@@ -567,15 +642,17 @@ function deriveTokens(colors: LookColors): LookTokens {
     ...tones,
     sidebar: colors.card ?? below,
     // The ink at an opacity, as the default's lines are, unless a border was picked.
-    line: colors.border ?? `${text}${dark ? '1c' : '17'}`,
-    lineSoft: colors.border ? mix(content, colors.border, 0.6) : `${text}${dark ? '12' : '0f'}`,
+    line: colors.border ?? `${text}${high ? '8c' : dark ? '1c' : '17'}`,
+    lineSoft: colors.border
+      ? mix(content, colors.border, high ? 0.85 : 0.6)
+      : `${text}${high ? '4d' : dark ? '12' : '0f'}`,
     pressed,
     text,
     secondary: mix(text, muted, 0.5),
     muted,
     accent,
     accentHover: lighten(accent, dark ? 0.08 : -0.07),
-    accentText: readable(accent, content, 4.5),
+    accentText: readable(accent, content, minimum),
     onAccent: contrast('#ffffff', accent) >= contrast('#111111', accent) ? '#ffffff' : '#111111',
     // A look leads with its ink, as the default does, and marks itself with its own accent.
     ...actionTokens(text, content),

@@ -41,8 +41,10 @@ import {
   fontChoice,
   fontChoices,
   fontFamilies,
+  lookChoice,
   lookElevation,
   lookIds,
+  lookRadius,
   lookShadow,
   lookTokens,
   minimumContrast,
@@ -52,12 +54,13 @@ import {
   readable,
   readThemeBlock,
   sameLook,
-  scaledRadius,
   hardShadow,
   shapeLimits,
   shapeValue,
   unchanged,
   writeThemeBlock,
+  type Contrast,
+  type ControlShape,
   type Depth,
   type FontChoice,
   type Look,
@@ -107,6 +110,7 @@ export const lookLabel = (id: LookId) =>
     blueprint: tr('Blueprint'),
     bauhaus: tr('Bauhaus'),
     brutalist: tr('Neo-brutalism'),
+    contrast: tr('High contrast'),
   })[id];
 
 const colorLabel = (key: LookColor) =>
@@ -161,7 +165,7 @@ function effective(look: Look, key: LookColor): string {
   const colors = look.cssVars[mode()];
   const picked = colors[key];
   if (picked !== undefined) return picked;
-  const tokens = lookTokens(colors);
+  const tokens = lookTokens(colors, lookChoice(look, 'contrast'));
   return key === 'card' ? tokens.sidebar : key === 'border' ? tokens.line : tokens.muted;
 }
 
@@ -230,6 +234,17 @@ export function ThemeEditor() {
         <Each of={[...pickedColors, ...derivedColors]} key={(key) => key}>
           {(key) => <ColorRow color={key()} picking={picking} />}
         </Each>
+        <SettingsSelect
+          label={tr('Contrast')}
+          value={lookChoice(appearance.shown(), 'contrast')}
+          choices={[
+            { value: 'standard', title: tr('Standard') },
+            { value: 'high', title: tr('High') },
+          ]}
+          change={(value) =>
+            appearance.changeLook(withTheme({ contrast: value as Contrast }), true)
+          }
+        />
       </SettingsSection>
       <SettingsSection title={tr('Shape')}>
         <ShapeRows picking={picking} />
@@ -435,8 +450,8 @@ function ThemeStatus() {
 function PresetCard(props: { id: LookId }) {
   const preset = presetLooks[props.id];
   const colors = () => preset.cssVars[mode()];
-  const tokens = () => lookTokens(colors());
-  const corner = (n: number) => scaledRadius(n, shapeValue(preset, 'radius'));
+  const tokens = () => lookTokens(colors(), lookChoice(preset, 'contrast'));
+  const corner = (n: number) => lookRadius(preset, n);
   const selected = () => appearance.shown().base === props.id;
   return (
     <SettingsPreset
@@ -458,7 +473,7 @@ function PresetCard(props: { id: LookId }) {
               style={{
                 height: 12,
                 width: 32,
-                borderRadius: corner(4),
+                borderRadius: corner(PILL),
                 backgroundColor: tokens().accent,
                 ...(() => {
                   const shadow = lookShadow(preset, mode() === 'dark', 0.5);
@@ -470,7 +485,7 @@ function PresetCard(props: { id: LookId }) {
               style={{
                 height: 12,
                 width: 20,
-                borderRadius: corner(4),
+                borderRadius: corner(PILL),
                 borderWidth: shapeValue(preset, 'border-width'),
                 borderColor: tokens().line,
               }}
@@ -765,6 +780,17 @@ function ShapeRows(props: { picking: Picking }) {
   return (
     <>
       <ShapeSlider label={tr('Corners')} shape="radius" step={1} picking={props.picking} />
+      <SettingsSelect
+        label={tr('Buttons')}
+        value={lookChoice(appearance.shown(), 'control-shape')}
+        choices={[
+          { value: 'pill', title: tr('Pill') },
+          { value: 'rounded', title: tr('Rounded rectangle') },
+        ]}
+        change={(value) =>
+          appearance.changeLook(withTheme({ 'control-shape': value as ControlShape }), true)
+        }
+      />
       <SettingsSelect
         label={tr('Line width')}
         value={String(shapeValue(appearance.shown(), 'border-width'))}

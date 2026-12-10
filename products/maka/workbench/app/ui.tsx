@@ -46,11 +46,13 @@ import {
 import { appearance } from './appearance';
 import {
   darkBackground,
+  lookChoice,
   lookElevation,
+  lookRadius,
   lookShadow,
   lookTokens,
   mix,
-  scaledRadius,
+  PILL,
   shapeValue,
   type Look,
   type LookTokens,
@@ -210,7 +212,7 @@ export function lookShape(look: () => Look | null, dark?: boolean) {
     /** A corner of radius `n` in the default look, as this look draws it. */
     radius: (n: number) => {
       const value = shaped();
-      return value ? scaledRadius(n, shapeValue(value, 'radius')) : n;
+      return value ? lookRadius(value, n) : n;
     },
     /** The width of the line around a control, a field or a card. */
     lineWidth: () => {
@@ -269,7 +271,7 @@ export function lookColors(look: () => Look | null, appearanceDark?: boolean): C
       made = {
         look: value,
         dark,
-        tokens: lookTokens(picked),
+        tokens: lookTokens(picked, lookChoice(value, 'contrast')),
         darkBackground: darkBackground(picked.background),
       };
     }
@@ -480,12 +482,20 @@ const TERMINAL_STATE = {
   selected: 'raised',
   press: 'pressed',
 } as const;
-type State = keyof typeof STATE_ALPHA;
+export type State = keyof typeof STATE_ALPHA;
 const alphaHex = (alpha: number) =>
   Math.round(alpha * 255)
     .toString(16)
     .padStart(2, '0');
-const stateAlpha = (state: State) => STATE_ALPHA[state][isDark() ? 'dark' : 'light'];
+/** Whether the look in effect draws its states, lines and focus strongly. */
+const highContrast = () => {
+  const value = platform.idiom === 'terminal' ? null : appearance.look();
+  return !!value && lookChoice(value, 'contrast') === 'high';
+};
+/** The ink's opacity for `state` in a light or dark appearance; high contrast draws it stronger. */
+export const stateAlphaOf = (state: State, dark: boolean, high: boolean) =>
+  STATE_ALPHA[state][dark ? 'dark' : 'light'] * (high ? 1.7 : 1);
+const stateAlpha = (state: State) => stateAlphaOf(state, isDark(), highContrast());
 /** The ink at `alpha`: a line, a layer or a ring that reads alike on any surface. */
 export const ink = (alpha: number) => `${C.text}${alphaHex(alpha)}`;
 /** The `state` layer as a fill, for an element that is transparent at rest. */
@@ -500,10 +510,11 @@ export const selectedRowStyle = () =>
     ? { backgroundColor: C.raised }
     : {
         backgroundColor: stateLayer('selected'),
-        boxShadow: `inset 0 0 0 1px ${ink(isDark() ? 0.06 : 0.055)}`,
+        boxShadow: `inset 0 0 0 1px ${highContrast() ? C.line : ink(isDark() ? 0.06 : 0.055)}`,
       };
-/** The ring keyboard focus draws: the accent at 55%, so it marks without shouting. */
-export const focusRingColor = () => `${C.accent.slice(0, 7)}8c`;
+/** The ring keyboard focus draws: the accent at 55%, so it marks without shouting; solid in high
+ * contrast. */
+export const focusRingColor = () => `${C.accent.slice(0, 7)}${highContrast() ? 'ff' : '8c'}`;
 export const controlHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
 export const controlFocusStyle = () => ({
   backgroundColor: stateLayer('hover'),
@@ -629,8 +640,7 @@ export const sheetStyle = (corner = 12, lifted = false) => ({
   borderRadius: radius(corner),
   ...(lifted ? sheetElevation() : {}),
 });
-/** The radius of anything pressed: buttons, chips, pickers and fields are pills. */
-export const PILL = 999;
+export { PILL };
 /** The composer's two rings. The tray, a band in the sidebar's fill ringed by `lineSoft`, holds what
  * the conversation docks above the field (its details, a warning) and frames the field, a lifted
  * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.
