@@ -378,5 +378,284 @@ mod tests {
             !app.screen().matches("role:menuitem[Export]").unwrap(),
             "terminal Bot context menu must not expose Export"
         );
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Select messages]")
+                .unwrap(),
+            "terminal UI must not expose Select messages"
+        );
+        assert!(
+            !app.screen().matches("role:button[Select message]").unwrap(),
+            "terminal UI must not expose message selection checkboxes"
+        );
+    }
+
+    #[test]
+    fn multi_select_batch_export_orders_chronologically_handles_cancel_and_escape() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/User first second/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        // Enter multi-select from the 2nd message (userRow), then check the 1st (assistantRow).
+        app.right_click("text:/User first second/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+
+        app.wait_for("text:1 message selected").unwrap();
+        app.wait_for("role:button[Export as Markdown]").unwrap();
+
+        // Fixture has 5 exportable rows (1 pre-selected + 4 unselected) and 1 deleted room row
+        // which must not render a checkbox.
+        assert!(
+            app.screen()
+                .matches("role:button[Select message] >> nth=3")
+                .unwrap(),
+            "all 4 remaining exportable messages must show checkboxes"
+        );
+        assert!(
+            !app.screen()
+                .matches("role:button[Select message] >> nth=4")
+                .unwrap(),
+            "deleted room message must not render a selection checkbox"
+        );
+
+        // Check the first unselected message (assistantRow) to verify reverse-order clicks
+        // still export strictly chronologically (assistant before user).
+        app.press("role:button[Select message] >> nth=0").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.press("role:button[Export as Markdown]").unwrap();
+
+        app.wait_for(
+            "text:export-state:batch:md:assistant,user|toast:info:Exported Markdown to /tmp/out.md",
+        )
+        .unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Export as Markdown]")
+                .unwrap(),
+            "successful batch export must exit multi-select mode"
+        );
+
+        // Enter multi-select from Room agent message and trigger a cancelled save dialog:
+        // selection mode and selection count must stay preserved.
+        app.right_click("text:/mercury venus earth/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+
+        app.press("role:button[Export as plain text]").unwrap();
+        app.wait_for("text:/export-state:batch:cancelled/").unwrap();
+        assert!(
+            app.screen().matches("text:1 message selected").unwrap(),
+            "cancelled save dialog must preserve current selection"
+        );
+
+        // Pressing Escape exits multi-select mode and removes selection controls.
+        app.press_key("escape").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "Escape must exit multi-select mode"
+        );
+        assert!(
+            !app.screen().matches("role:button[Select message]").unwrap(),
+            "exiting multi-select must unmount checkboxes"
+        );
+
+        // BotReply entrypoint enters multi-select and Cancel exits cleanly.
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Cancel]").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "Cancel button must exit multi-select mode"
+        );
+    }
+
+    #[test]
+    fn multi_select_covers_button_entry_clear_zero_state_batch_images_and_session_switch() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:export-state:idle|toast:none").unwrap();
+
+        // Enter multi-select via the message action bar Export button menu (not context menu).
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+
+        // Clear selection transitions cleanly to 0-selected state and disables all 4 export actions.
+        app.press("role:button[Clear selection]").unwrap();
+        app.wait_for("text:No messages selected").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Clear selection]")
+                .unwrap(),
+            "Clear selection must hide when 0 messages are selected"
+        );
+        for action in [
+            "role:button[Export as Markdown]",
+            "role:button[Export as plain text]",
+            "role:button[Copy as image]",
+            "role:button[Save as image]",
+        ] {
+            assert!(
+                app.press(action).is_err(),
+                "{action} must be disabled when 0 messages are selected"
+            );
+        }
+        assert!(
+            app.screen()
+                .matches("text:export-state:idle|toast:none")
+                .unwrap(),
+            "disabled export buttons must not trigger export"
+        );
+
+        // Select assistantRow (nth=0) and BotReply (nth=3 of remaining 4) and run batch Copy image.
+        app.press("role:button[Select message] >> nth=0").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Select message] >> nth=3").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.press("role:button[Copy as image]").unwrap();
+        app.wait_for(
+            "text:export-state:batch:image:copy:assistant,bot:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
+        )
+        .unwrap();
+        assert!(
+            !app.screen().matches("role:button[Copy as image]").unwrap(),
+            "successful batch Copy image must exit multi-select mode"
+        );
+
+        // Enter via Export button again and run batch Save image with truncated warning toast.
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Select message] >> nth=3").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.press("role:button[Save as image]").unwrap();
+        app.wait_for(
+            "text:export-state:batch:image:save:assistant,bot:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
+        )
+        .unwrap();
+        assert!(
+            !app.screen().matches("role:button[Save as image]").unwrap(),
+            "successful batch Save image must exit multi-select mode"
+        );
+
+        // Switching sessions automatically exits and clears multi-select mode.
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Switch session]").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "switching sessions must exit multi-select mode"
+        );
+        assert!(
+            !app.screen().matches("role:button[Select message]").unwrap(),
+            "switching sessions must unmount checkboxes"
+        );
+
+        // Switching reading view (e.g. chat -> trajectory) also exits multi-select mode.
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Switch view]").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "switching view mode must exit multi-select mode"
+        );
+    }
+
+    #[test]
+    fn multi_select_escape_respects_pane_focus_and_text_editing_and_hides_hover_export() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:sibling-escape:0").unwrap();
+        assert!(
+            app.screen().matches("role:button[Export]").unwrap(),
+            "single-message hover Export buttons must be present before entering multi-select"
+        );
+
+        // Start with focus in the sibling pane, then enter multi-select via the Export button menu.
+        // Entering multi-select must hide single-message Export buttons and move focus into the
+        // primary pane so an immediate Escape exits multi-select cleanly.
+        app.press("role:button[Focus sibling pane]").unwrap();
+        app.press("role:button[Export] >> nth=0").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Export]").unwrap(),
+            "single-message hover Export buttons must hide while multi-select is active"
+        );
+
+        // Moving focus to the sibling pane must prevent the primary pane from hijacking Escape.
+        app.press("role:button[Focus sibling pane]").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:sibling-escape:1").unwrap();
+        assert!(
+            app.screen().matches("text:1 message selected").unwrap(),
+            "Escape pressed in a focused sibling pane must not exit another pane's multi-select"
+        );
+
+        // Moving focus into a text input inside the primary pane must not hijack Escape either.
+        app.press("role:button[Focus primary draft]").unwrap();
+        app.press_key("escape").unwrap();
+        assert!(
+            app.screen().matches("text:1 message selected").unwrap(),
+            "Escape pressed while editing a text input must not exit multi-select"
+        );
+        assert!(
+            app.screen().matches("text:sibling-escape:1").unwrap(),
+            "sibling pane must not receive Escape when primary pane holds focus"
+        );
+
+        // Pressing Clear selection unmounts the Clear button; focus stays on Cancel so Escape
+        // still exits multi-select cleanly.
+        app.press("role:button[Clear selection]").unwrap();
+        app.wait_for("text:No messages selected").unwrap();
+        app.press_key("escape").unwrap();
+        assert!(
+            !app.screen().matches("text:No messages selected").unwrap(),
+            "Escape after Clear selection must exit multi-select"
+        );
+        assert!(
+            app.screen().matches("role:button[Export]").unwrap(),
+            "exiting multi-select must restore single-message hover Export buttons"
+        );
+
+        // Re-entering via ContextMenu from an unfocused pane also restores focus to the primary
+        // pane so pressing Escape immediately exits multi-select and restores hover Export buttons.
+        app.press("role:button[Focus sibling pane]").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Select messages]").unwrap();
+        app.press("role:menuitem[Select messages]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+
+        app.press_key("escape").unwrap();
+        assert!(
+            !app.screen().matches("text:1 message selected").unwrap(),
+            "Escape immediately after entering via ContextMenu must exit multi-select"
+        );
+        assert!(
+            app.screen().matches("text:sibling-escape:1").unwrap(),
+            "focus must have moved off the sibling pane on enter()"
+        );
     }
 }

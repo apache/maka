@@ -49,6 +49,7 @@ export interface MessageExportFormatOptions {
 export interface MessageExportHtmlOptions extends MessageExportFormatOptions {
   theme?: 'light' | 'dark';
   footerBrand?: string;
+  messageCountLabel?: string;
   renderMermaidSvg?: (source: string) => string | null;
   renderMathSvg?: (tex: string, display: boolean) => string | null;
 }
@@ -551,10 +552,22 @@ export function buildMessageExportHtml(
     return `<div class="code-wrap">${header}<pre class="code-block"><code${langAttr}>${escHtml(raw)}</code></pre></div>`;
   };
 
+  const isMulti = messages.length > 1;
+  const countLabel = isMulti
+    ? options.messageCountLabel?.trim() || `${messages.length} messages`
+    : '';
+
   const renderedMessages = messages
     .map((msg) => {
       const time = formatExportTimestamp(msg.timestamp, options);
-      const roleClass = msg.role === 'user' ? 'role-user' : 'role-assistant';
+      const roleClass =
+        msg.role === 'user'
+          ? 'role-user'
+          : msg.role === 'bot'
+            ? 'role-bot'
+            : msg.role === 'system'
+              ? 'role-system'
+              : 'role-assistant';
       const modelChip = msg.modelName
         ? `<span class="model-pill">${escHtml(msg.modelName)}</span>`
         : '';
@@ -591,7 +604,10 @@ export function buildMessageExportHtml(
     })
     .join('\n');
 
-  const topTitleHtml = title ? `<div class="conv-title">${escHtml(title)}</div>` : '';
+  const topTitleHtml =
+    title || countLabel
+      ? `<header class="card-head">${title ? `<span class="conv-title">${escHtml(title)}</span>` : '<span class="conv-title"></span>'}${countLabel ? `<span class="msg-count-pill">${escHtml(countLabel)}</span>` : ''}</header>`
+      : '';
   const latestTimestamp = messages.reduce<number | null>(
     (acc, msg) =>
       typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp) ? msg.timestamp : acc,
@@ -610,10 +626,13 @@ export function buildMessageExportHtml(
           text: '#eceef2',
           muted: '#8f96a6',
           divider: '#232833',
+          userMsgBg: '#1b1f29',
           userAvatarBg: '#252b38',
           userAvatarFg: '#d6dce8',
           aiAvatarBg: '#1c2a42',
           aiAvatarFg: '#7ab3ff',
+          botAvatarBg: '#132c29',
+          botAvatarFg: '#5eead4',
           pillBg: '#20242e',
           pillBorder: '#2e3442',
           codeBg: '#222733',
@@ -635,10 +654,13 @@ export function buildMessageExportHtml(
           text: '#18181b',
           muted: '#6b7280',
           divider: '#eceef2',
+          userMsgBg: '#f8fafc',
           userAvatarBg: '#eef0f4',
           userAvatarFg: '#374151',
           aiAvatarBg: '#ebf3ff',
           aiAvatarFg: '#1d4ed8',
+          botAvatarBg: '#e7f7f2',
+          botAvatarFg: '#0f766e',
           pillBg: '#f4f5f7',
           pillBorder: '#e5e7eb',
           codeBg: '#f3f4f6',
@@ -686,18 +708,43 @@ export function buildMessageExportHtml(
       box-shadow: ${palette.cardShadow};
       overflow: hidden;
     }
-    .conv-title {
-      padding: 14px 24px;
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 24px;
       border-bottom: 1px solid ${palette.divider};
-      font-size: 12.5px;
-      font-weight: 500;
-      color: ${palette.muted};
+    }
+    .conv-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: ${palette.text};
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+      min-width: 0;
+    }
+    .msg-count-pill {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: ${palette.muted};
+      background: ${palette.pillBg};
+      border: 1px solid ${palette.pillBorder};
+      border-radius: 999px;
+      padding: 2px 9px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
     }
     .msg {
       padding: 22px 24px;
+    }
+    .card-multi .msg {
+      padding: 18px 24px 20px;
+    }
+    .card-multi .msg.role-user {
+      background: ${palette.userMsgBg};
     }
     .msg + .msg {
       border-top: 1px solid ${palette.divider};
@@ -730,9 +777,13 @@ export function buildMessageExportHtml(
       background: ${palette.userAvatarBg};
       color: ${palette.userAvatarFg};
     }
-    .role-assistant .avatar {
+    .role-assistant .avatar, .role-system .avatar {
       background: ${palette.aiAvatarBg};
       color: ${palette.aiAvatarFg};
+    }
+    .role-bot .avatar {
+      background: ${palette.botAvatarBg};
+      color: ${palette.botAvatarFg};
     }
     .author-name {
       font-size: 14px;
@@ -760,6 +811,7 @@ export function buildMessageExportHtml(
       flex-shrink: 0;
     }
     .msg-body {
+      min-width: 0;
       overflow-wrap: break-word;
       word-break: break-word;
     }
@@ -775,13 +827,14 @@ export function buildMessageExportHtml(
     .msg-body h2 { font-size: 1.26em; }
     .msg-body h3 { font-size: 1.12em; }
     .msg-body p { margin: 0.68em 0; }
-    .msg-body a { color: ${palette.link}; text-decoration: none; }
+    .msg-body a { color: ${palette.link}; text-decoration: none; overflow-wrap: anywhere; }
     .msg-body code {
       font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
       font-size: 0.87em;
       background: ${palette.codeBg};
       padding: 0.14em 0.38em;
       border-radius: 4px;
+      overflow-wrap: anywhere;
     }
     .code-wrap {
       margin: 0.9em 0;
@@ -920,7 +973,7 @@ export function buildMessageExportHtml(
 </head>
 <body>
   <div id="export-root">
-    <main class="card">
+    <main class="${isMulti ? 'card card-multi' : 'card'}">
       ${topTitleHtml}
       ${renderedMessages}
       <footer class="card-foot">

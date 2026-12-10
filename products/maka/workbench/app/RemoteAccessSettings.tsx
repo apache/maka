@@ -624,13 +624,50 @@ function BuiltinServerSection({ owner }: Props) {
               />
             </If>
             <If when={form()!.bindMode !== 'localOnly'}>
+              <If
+                when={live()!.state === 'running' && (live()!.reachableAddresses?.length ?? 0) > 0}
+              >
+                <SettingsRow
+                  label={tr('Reachable addresses')}
+                  detail={
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        marginTop: 2,
+                      }}
+                    >
+                      <Each of={live()!.reachableAddresses ?? []} key={(a) => a.url}>
+                        {(addr) => (
+                          <Text
+                            style={{
+                              ...captionTextStyle,
+                              color: C.secondary,
+                              backgroundColor: C.field,
+                              borderRadius: 6,
+                              paddingHorizontal: 8,
+                              paddingVertical: 2,
+                              userSelect: 'text',
+                            }}
+                          >
+                            {`${addr.kind === 'lan' ? tr('LAN') : addr.kind === 'vpn' ? tr('VPN') : addr.kind === 'public' ? tr('Public') : tr('Custom')} · ${addr.host}`}
+                          </Text>
+                        )}
+                      </Each>
+                    </View>
+                  }
+                />
+              </If>
               <SettingsInput
-                label={tr('Advertise hostname or IP (optional)')}
-                description={tr('Public hostname or IP shared in invite links and relay routes.')}
-                placeholder="mac.tailnet.ts.net"
-                value={form()!.advertiseHost}
+                label={tr('Additional addresses (optional)')}
+                description={tr(
+                  'Extra VPN IPs or domains bundled into invitations and certificates.',
+                )}
+                placeholder="100.64.0.10, maka.example.com"
+                value={form()!.extraHosts}
                 disabled={disabled()}
-                change={(advertiseHost) => owner.setBuiltinAdvertiseHost(advertiseHost)}
+                change={(extraHosts) => owner.setBuiltinExtraHosts(extraHosts)}
               />
             </If>
 
@@ -965,18 +1002,7 @@ function BuiltinServerSection({ owner }: Props) {
                   }
                   change={(quicPort) => owner.editBuiltin({ quicPort })}
                 />
-                <If when={form()!.tlsMode === 'auto'}>
-                  <SettingsInput
-                    label={tr('Extra TLS SANs')}
-                    description={tr(
-                      'Comma-separated extra DNS names or IP addresses embedded in the self-signed certificate.',
-                    )}
-                    placeholder="mac.local, 100.64.0.10"
-                    value={form()!.tlsSans}
-                    disabled={disabled()}
-                    change={(tlsSans) => owner.editBuiltin({ tlsSans })}
-                  />
-                </If>
+
                 <SettingsSelect
                   label={tr('Relay auth token')}
                   description={tr('Optional Bearer token required by HTTPS relay clients.')}
@@ -1258,14 +1284,18 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
   const dir = () => owner.directoryFor(scope);
   const dirError = () => owner.directoryErrorFor(scope);
   const canRevoke = () => owner.canRevokeServerMembers(scope);
+  const selfHostPeerId = () => owner.status()?.peerId ?? '';
   const selfPeerId = () => owner.fleetServer()?.devicePeerId ?? '';
-  const hostNameFor = (rootId: string) =>
-    dir()?.hosts.find((h) => h.rootId === rootId)?.displayName ?? null;
+  const hostNameFor = (rootId: string) => {
+    const match = dir()?.hosts.find((h) => h.rootId === rootId);
+    if (!match) return null;
+    return match.displayName.trim() || shortPeerId(match.rootId);
+  };
 
   return (
-    <If when={dir() || dirError()}>
-      <SettingsSection title={tr('Computers & devices on this server')}>
-        <If when={dirError()}>
+    <>
+      <If when={dirError()}>
+        <SettingsSection title={tr('Computers & devices on this server')}>
           <SettingsRow
             label={tr('Error')}
             description={dirError()!}
@@ -1278,54 +1308,68 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
               />
             }
           />
-        </If>
-        <If when={dir()}>
+        </SettingsSection>
+      </If>
+      <If when={dir()}>
+        <SettingsSection title={tr('Host computers')}>
           <If when={dir()!.hosts.length === 0}>
-            <SettingsRow label={tr('No computers enrolled yet.')} />
+            <SettingsRow label={tr('No computers enrolled yet.')} tone="muted" />
           </If>
           <Each of={dir()!.hosts} key={(item) => item.rootId}>
-            {(item) => (
-              <SettingsRow
-                label={item().displayName}
-                description={[
-                  item().online ? tr('Online') : tr('Offline'),
-                  shortPeerId(item().rootId),
-                ].join(' · ')}
-                trailing={
-                  <If when={canRevoke()}>
-                    <SettingsButton
-                      label={tr('Revoke')}
-                      tone="danger"
-                      disabled={owner.serverRevokeBusy()}
-                      onPress={() =>
-                        owner.requestServerRevoke({
-                          kind: 'host',
-                          scope,
-                          instanceId: dir()!.instanceId,
-                          rootId: item().rootId,
-                          displayName: item().displayName,
-                        })
-                      }
-                    />
-                  </If>
-                }
-              />
-            )}
+            {(item) => {
+              const isSelfHost = () =>
+                Boolean(selfHostPeerId()) && item().peerId === selfHostPeerId();
+              return (
+                <SettingsRow
+                  label={item().displayName}
+                  description={[
+                    item().online ? tr('Online') : tr('Offline'),
+                    isSelfHost() ? tr('This computer') : shortPeerId(item().rootId),
+                  ].join(' · ')}
+                  trailing={
+                    <If when={canRevoke()}>
+                      <SettingsButton
+                        label={tr('Revoke')}
+                        tone="danger"
+                        disabled={owner.serverRevokeBusy()}
+                        onPress={() =>
+                          owner.requestServerRevoke({
+                            kind: 'host',
+                            scope,
+                            instanceId: dir()!.instanceId,
+                            rootId: item().rootId,
+                            displayName: item().displayName,
+                          })
+                        }
+                      />
+                    </If>
+                  }
+                />
+              );
+            }}
           </Each>
+        </SettingsSection>
+        <SettingsSection title={tr('Client devices')}>
+          <If when={dir()!.devices.length === 0}>
+            <SettingsRow label={tr('No devices enrolled.')} tone="muted" />
+          </If>
           <Each of={dir()!.devices} key={(item) => item.peerId}>
             {(item) => {
-              const isSelf = () => item().peerId === selfPeerId();
+              const isSelf = () => Boolean(selfPeerId()) && item().peerId === selfPeerId();
+              const linkedHost = () => {
+                const rootId = item().hostRootId;
+                return rootId ? hostNameFor(rootId) : null;
+              };
               return (
                 <SettingsRow
                   label={item().displayName}
                   description={[
                     item().role === 'control' ? tr('Control') : tr('Device'),
-                    isSelf()
-                      ? tr('This computer')
-                      : item().hostRootId && hostNameFor(item().hostRootId!)
-                        ? hostNameFor(item().hostRootId!)!
-                        : shortPeerId(item().peerId),
-                  ].join(' · ')}
+                    isSelf() ? tr('This computer') : shortPeerId(item().peerId),
+                    linkedHost() ? tr('Linked to Host: {name}', { name: linkedHost()! }) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
                   trailing={
                     <If when={canRevoke() && !isSelf()}>
                       <SettingsButton
@@ -1348,9 +1392,9 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
               );
             }}
           </Each>
-        </If>
-      </SettingsSection>
-    </If>
+        </SettingsSection>
+      </If>
+    </>
   );
 }
 

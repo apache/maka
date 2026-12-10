@@ -1025,6 +1025,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         Request::JoinServer(
             maka_host_runtime::application::host::remote_access::JoinServer {
                 server_url: "http://127.0.0.1:3456".into(),
+                server_urls: Vec::new(),
                 invite: "fixture".into(),
                 name: None,
                 trust: maka_host_runtime::application::host::remote_access::ServerTrust::System,

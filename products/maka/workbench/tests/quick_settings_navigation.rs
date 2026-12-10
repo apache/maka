@@ -492,3 +492,101 @@ fn sidebar_hover_peek_windows_top_chrome_mode_switch_releases_hover() {
     app.wait_for(SIDEBAR_DOCKED).unwrap();
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
 }
+
+fn quick_fallbacks_app() -> nsh_testing::Headless {
+    fixture_app("tests/fixtures/quick-fallbacks.tsx")
+}
+
+#[test]
+fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter() {
+    let mut app = quick_fallbacks_app();
+    app.wait_for("text:Maka Bot").unwrap();
+
+    app.type_text("text:Search tools or ask Maka", "zzzz-unmatched")
+        .unwrap();
+    app.wait_for("text:Use \"zzzz-unmatched\" with…").unwrap();
+    assert!(app.shows("Ask Maka"));
+    assert!(app.shows("Search Google"));
+    assert!(app.shows("Search Docs"));
+    assert!(app.shows("docs.example.com/search?q=zzzz-unmatched"));
+    assert!(app.shows("Quick question"));
+    assert!(!app.shows("Duplicate Google"));
+    assert!(!app.shows("No matches."));
+
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:ask-maka:zzzz-unmatched")
+        .unwrap();
+
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:web-search-ui/tool/fallback/google")
+        .unwrap();
+    assert!(!app.shows("ui-2/"));
+    assert_eq!(
+        app.screen()
+            .texts()
+            .iter()
+            .filter(|&&t| t == "Search Google")
+            .count(),
+        2
+    );
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:google:zzzz-unmatched")
+        .unwrap();
+
+    app.press_key("up").unwrap();
+    app.wait_for("text:selected:quick-chat-ui/tool/fallback/ask-maka")
+        .unwrap();
+    assert!(!app.shows("ui-1/"));
+
+    app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:web-search-ui/tool/fallback/docs")
+        .unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:docs:zzzz-unmatched").unwrap();
+
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("text:triggered:quick-qa:zzzz-unmatched")
+        .unwrap();
+}
+
+#[test]
+fn launcher_places_fallbacks_after_regular_matches_and_clears_on_scope_or_empty_input() {
+    let mut app = quick_fallbacks_app();
+    app.wait_for("text:Maka Bot").unwrap();
+
+    app.type_text("text:Search tools or ask Maka", "alpha")
+        .unwrap();
+    app.wait_for("text:Alpha Note").unwrap();
+    app.wait_for("text:Use \"alpha\" with…").unwrap();
+    assert!(app.shows("Search Google"));
+    assert!(app.shows("Search Docs"));
+
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:item:alpha").unwrap();
+
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:quick-chat-ui/tool/fallback/ask-maka")
+        .unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:web-search-ui/tool/fallback/google")
+        .unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:google:alpha").unwrap();
+
+    app.press_key("mod+a").unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait_for("text:Tools").unwrap();
+    assert!(!app.shows("Use \"alpha\" with…"));
+    assert!(!app.shows("Ask Maka"));
+    assert!(!app.shows("Search Google"));
+    assert!(!app.shows("Quick question"));
+
+    app.type_text("text:Search tools or ask Maka", "notes zzzz")
+        .unwrap();
+    app.wait_for("text:scoped:notes").unwrap();
+    app.wait_for("text:No matches.").unwrap();
+    assert!(!app.shows("Search Google"));
+    assert!(!app.shows("Ask Maka"));
+    assert!(!app.shows("Quick question"));
+}

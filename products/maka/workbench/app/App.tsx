@@ -1289,19 +1289,46 @@ function App(
   // A side question's card opens beside the conversation it was asked from, which is
   // selected first. The card open before closes once, and a pane showing the side question
   // gives it up. The last request wins.
+  const isUnavailableSession = (reason: unknown): boolean =>
+    reason === 'agent_session_unavailable' ||
+    (reason instanceof Error && reason.message === 'agent_session_unavailable');
   const openSideQuestion = async (id: string, parent = selected()): Promise<boolean> => {
     const opening = ++sideOpening;
-    const current = () => alive && !blocked() && opening === sideOpening;
+    const generation = ++navigationGeneration;
+    const current = () =>
+      alive && !blocked() && opening === sideOpening && navigationGeneration === generation;
     if (!current() || parent === null || id === parent) return false;
     const shown = sideCard();
     const needsRoute =
       parent !== selected() || workspaceMode() !== 'conversations' || settingsOpened();
     if (shown?.parent === parent && shown.pane()?.id() === id && selected() === parent)
-      return !needsRoute || ((await openSession(parent)) && current());
-    if (!(await closeSideCard()) || !(await releaseAssistant(id))) return false;
+      return !needsRoute || ((await openSessionOn(rootId(), parent, { generation })) && current());
+    let parentKind: 'agent' | 'room' | undefined;
+    if (parent !== selected()) {
+      try {
+        parentKind = session()
+          ? await session()!.kind(parent)
+          : (await rootClient(rootId()).query('agent', 'observe', { sessionId: parent })).session
+              .kind;
+      } catch (reason) {
+        if (!current()) return false;
+        if (isUnavailableSession(reason)) {
+          return openSessionOn(rootId(), id, { generation });
+        }
+        reportRoots(reason);
+        return false;
+      }
+      if (!current()) return false;
+    }
+    if (!(await closeSideCard()) || !current() || !(await releaseAssistant(id)) || !current())
+      return false;
     const from = sideFor(id);
-    if (from && !(await openSide(from, null))) return false;
-    if (needsRoute && !(await openSession(parent))) return false;
+    if (from && (!(await openSide(from, null)) || !current())) return false;
+    if (
+      needsRoute &&
+      (!(await openSessionOn(rootId(), parent, { generation, kind: parentKind })) || !current())
+    )
+      return false;
     if (
       !current() ||
       selected() !== parent ||
@@ -1441,17 +1468,22 @@ function App(
       return false;
     }
   };
-  const openSessionOn = async (targetRoot: string, id: string | null): Promise<boolean> => {
-    const generation = ++navigationGeneration;
+  const openSessionOn = async (
+    targetRoot: string,
+    id: string | null,
+    options?: { generation?: number; kind?: 'agent' | 'room' },
+  ): Promise<boolean> => {
+    const generation = options?.generation ?? ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
     try {
       const kind =
-        id === null
+        options?.kind ??
+        (id === null
           ? 'agent'
           : targetRoot === rootId() && session()
             ? await session()!.kind(id)
             : (await rootClient(targetRoot).query('agent', 'observe', { sessionId: id })).session
-                .kind;
+                .kind);
       if (
         !current() ||
         !(await switchSelection({ rootId: targetRoot, sessionId: id, kind }, current))

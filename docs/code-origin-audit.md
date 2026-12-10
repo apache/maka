@@ -67,7 +67,9 @@ and original-request ownership model; no upstream implementation or tests are co
 - `website/src/assets/social.en.png`: English website preview rendered by `website/scripts/social-preview.mjs`; includes the product mark and self-hosted OFL-1.1 fonts.
 - `website/src/assets/social.zh-CN.png`: Chinese website preview rendered by the same source and toolchain.
 - `third-party/nsh/crates/nsh-base/fonts/katex.pack.zst`: Zstandard-compressed KaTeX math fonts (`KaTeX_*.ttf`); source and revision are recorded in `third-party/nsh/upstream.json`, and the SIL OFL-1.1 license is preserved alongside it in `katex.LICENSE.txt`.
+- `third-party/nsh/crates/nsh-cli/tests/fixtures/*.mobileprovision`: Unmodified NSH CLI provisioning profile test fixtures from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-apple/tests/fixtures/primary-second.heic`: Unmodified NSH Apple HEIC image test fixture from the pinned upstream snapshot; Apache-2.0.
+- `third-party/nsh/crates/nsh-platform-ios/tests/paste/broken.png`: Unmodified NSH iOS paste corrupted-PNG test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-ios/tests/paste/report.pdf`: Unmodified NSH iOS paste PDF test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-ios/tests/video_file/clip.mp4`: Unmodified NSH iOS video test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-macos/tests/host/clip.mp4`: Unmodified NSH macOS video test fixture from the pinned upstream snapshot; Apache-2.0.
@@ -76,6 +78,7 @@ and original-request ownership model; no upstream implementation or tests are co
 - `third-party/nsh/crates/nsh-platform-web/tests/video/clip.mp4`: Unmodified NSH web video test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-windows/src/text_input.rs`: Unmodified NSH Windows Rust source containing a literal NUL (0x00) character in a `trim_end_matches` call; Apache-2.0.
 - `third-party/nsh/crates/nsh-testing/tests/testing/fonts/Pacifico-Regular.woff2`: Unmodified Pacifico WOFF2 test font from the NSH source snapshot; its SIL OFL-1.1 notice is preserved in `examples/gallery/fonts/OFL.txt`.
+- `third-party/nsh/examples/gallery-rs/icon-macos.png`: Unmodified NSH example macOS application artwork; source and revision are recorded in `third-party/nsh/upstream.json`.
 - `third-party/nsh/examples/gallery-rs/icon.png`: Unmodified NSH example application artwork; source and revision are recorded in `third-party/nsh/upstream.json`.
 - `third-party/nsh/examples/gallery-rs/native/assets/bounce.gif`: Unmodified NSH gallery animation fixture from the same source snapshot.
 - `third-party/nsh/examples/gallery-rs/native/assets/fonts/Pacifico-Regular.ttf`: Unmodified Pacifico example font; its SIL OFL-1.1 notice is preserved alongside it in `OFL.txt`.
@@ -83,6 +86,7 @@ and original-request ownership model; no upstream implementation or tests are co
 - `third-party/nsh/examples/gallery-rs/native/assets/spinner.webp`: Unmodified NSH gallery animation fixture from the same source snapshot.
 - `third-party/nsh/examples/gallery/bounce.gif`: Unmodified NSH gallery animation fixture from the same source snapshot.
 - `third-party/nsh/examples/gallery/fonts/Pacifico-Regular.ttf`: Unmodified Pacifico example font; its SIL OFL-1.1 notice is preserved alongside it in `OFL.txt`.
+- `third-party/nsh/examples/gallery/icon-macos.png`: Unmodified NSH example macOS application artwork from the same source snapshot.
 - `third-party/nsh/examples/gallery/icon.png`: Unmodified NSH example application artwork from the same source snapshot.
 - `third-party/nsh/examples/gallery/logo@2x.png`: Unmodified NSH gallery image fixture from the same source snapshot.
 - `third-party/nsh/examples/gallery/sounds/*.wav`: Unmodified NSH gallery sound fixtures from the same source snapshot; their MIT license is preserved alongside them in `LICENSE`.

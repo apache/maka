@@ -27,6 +27,11 @@ import type {
   RoleWorkspace,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { RoleSummary } from './roleSettingsState';
+import {
+  INLINE_MARKDOWN_RE,
+  LINE_START_MARKDOWN_RE,
+  MULTILINE_OR_IMAGE_MARKDOWN_RE,
+} from './skillMessageCore.ts';
 
 type RootName = { rootId: string; name: string };
 
@@ -412,11 +417,8 @@ const INLINE_TOKEN_RE = new RegExp(
   'g',
 );
 
-const LINE_START_MARKDOWN_RE = /^(?: {4}|\t)|^\s*(?:[-+=]|\d+[.)])/;
-const INLINE_MARKDOWN_RE = /[#*_~`\[\]<>!\\&@$]|https?:|www\./i;
-
 export function roomInlineSegments(text: string): RoomInlineSegment[] | null {
-  if (/[\r\n]/.test(text) || LINE_START_MARKDOWN_RE.test(text)) return null;
+  if (MULTILINE_OR_IMAGE_MARKDOWN_RE.test(text) || LINE_START_MARKDOWN_RE.test(text)) return null;
   const segments: RoomInlineSegment[] = [];
   const plain = (value: string) => {
     if (INLINE_MARKDOWN_RE.test(value)) return false;

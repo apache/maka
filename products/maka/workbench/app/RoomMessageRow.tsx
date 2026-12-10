@@ -33,6 +33,8 @@ import {
   MessageExportSubmenu,
   resolveRoomExportMessages,
 } from './MessageExportMenu';
+import { isRoomMessageExportable } from './messageExportSelectionCore';
+import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
 import { createMessageSelection } from './messageSelection';
 import { RoomDeliveryStrip } from './RoomPanels';
 import {
@@ -111,14 +113,17 @@ export function RoomMessageRow(props: {
   /** A message the Host has not posted yet: no actions, and progress in place of the time. */
   sending?: boolean;
   roomTitle?: () => string | undefined;
+  multiSelect?: MessageMultiSelectHandle;
 }) {
   const pickerOpen = signal(false);
   const editComposing = signal(false);
   const selection = createMessageSelection();
   const canExport = () =>
     isMessageExportSupported() &&
-    (props.message().content.text.trim().length > 0 ||
-      props.message().content.attachments.length > 0);
+    isRoomMessageExportable(props.message(), { sending: props.sending });
+  const isSelecting = () => Boolean(props.multiSelect?.active() && canExport());
+  const isSelected = () =>
+    Boolean(isSelecting() && props.multiSelect?.isSelected(props.message().id));
   const exporter = createMessageExporter(
     () =>
       resolveRoomExportMessages(props.message(), {
@@ -126,6 +131,15 @@ export function RoomMessageRow(props: {
         roomTitle: props.roomTitle?.(),
       }),
     props.roomTitle,
+    props.multiSelect
+      ? {
+          selectMultiple: {
+            active: () => props.multiSelect!.active(),
+            available: () => isMessageExportSupported() && !props.multiSelect!.active(),
+            enter: () => props.multiSelect!.enter(props.message().id),
+          },
+        }
+      : undefined,
   );
   const highlight = createJumpHighlightValue();
   const enterStyle = useLiveMessageStyle(props.isLive());
@@ -160,7 +174,14 @@ export function RoomMessageRow(props: {
   const isInspected = () => Boolean(authorId() && props.inspecting() === authorId());
 
   const handleDoubleClick = (event: { clickCount?: number }) => {
-    if (event.clickCount !== 2 || isDeleted() || props.isEditing() || props.sending) return;
+    if (
+      event.clickCount !== 2 ||
+      isDeleted() ||
+      props.isEditing() ||
+      props.sending ||
+      props.multiSelect?.active()
+    )
+      return;
     const emoji = defaultDoubleClickReaction();
     recordRecentReaction(emoji);
     props.onReact(props.message().id, emoji);
@@ -453,175 +474,310 @@ export function RoomMessageRow(props: {
         <NewDivider />
       </If>
 
-      <ContextMenu
-        offset={4}
-        margin={8}
-        popupStyle={floatingStyle()}
-        disabled={props.sending}
-        onOpenChange={({ open }) => selection.holdForMenu(open)}
-        trigger={
-          <View
-            class="group"
-            onPress={handleDoubleClick}
-            style={{
-              position: 'relative',
-              borderRadius: radius(12),
-              paddingVertical: props.isContinuation() ? 2 : 5,
-              paddingHorizontal: 8,
-              backgroundColor: highlight.interpolate({
-                inputRange: [0, 1],
-                outputRange: [C.accent + '00', C.accent + '1A'],
-              }),
-            }}
-          >
-            {/* Breathing 2px left accent bar during jump highlight */}
-            <View
-              accessibilityElementsHidden
-              style={{
-                position: 'absolute',
-                left: 0,
-                top: 4,
-                bottom: 4,
-                width: 2,
-                borderRadius: 1,
-                backgroundColor: C.accent,
-                opacity: highlight,
-                pointerEvents: 'none',
-              }}
-            />
+      <View
+        style={{
+          alignSelf: 'stretch',
+          flexDirection: 'row',
+          alignItems: 'flex-start',
+          gap: isSelecting() ? 8 : 0,
+          borderRadius: radius(12),
+          backgroundColor: isSelected() ? C.accent + '12' : undefined,
+        }}
+      >
+        <If when={isSelecting()}>
+          <MessageSelectCheckbox
+            selected={isSelected}
+            disabled={props.multiSelect!.busy()}
+            onToggle={() => props.multiSelect!.toggle(props.message().id)}
+            style={{ marginTop: props.isContinuation() ? 2 : 6, marginLeft: 4 }}
+          />
+        </If>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <ContextMenu
+            offset={4}
+            margin={8}
+            popupStyle={floatingStyle()}
+            disabled={props.sending}
+            onOpenChange={({ open }) => selection.holdForMenu(open)}
+            trigger={
+              <View
+                class="group"
+                onPress={handleDoubleClick}
+                style={{
+                  position: 'relative',
+                  borderRadius: radius(12),
+                  paddingVertical: props.isContinuation() ? 2 : 5,
+                  paddingHorizontal: 8,
+                  backgroundColor: highlight.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [C.accent + '00', C.accent + '1A'],
+                  }),
+                }}
+              >
+                {/* Breathing 2px left accent bar during jump highlight */}
+                <View
+                  accessibilityElementsHidden
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    top: 4,
+                    bottom: 4,
+                    width: 2,
+                    borderRadius: 1,
+                    backgroundColor: C.accent,
+                    opacity: highlight,
+                    pointerEvents: 'none',
+                  }}
+                />
 
-            <If when={!isDeleted() && !props.isEditing() && !props.sending}>
-              <RoomQuickReactBar
-                pickerOpen={pickerOpen}
-                setPickerOpen={(v) => pickerOpen.set(v)}
-                onReact={(emoji) => props.onReact(props.message().id, emoji)}
-                onReply={() => props.onReply(props.message())}
-                align="right"
-              />
-            </If>
+                <If
+                  when={
+                    !isDeleted() &&
+                    !props.isEditing() &&
+                    !props.sending &&
+                    !props.multiSelect?.active()
+                  }
+                >
+                  <RoomQuickReactBar
+                    pickerOpen={pickerOpen}
+                    setPickerOpen={(v) => pickerOpen.set(v)}
+                    onReact={(emoji) => props.onReact(props.message().id, emoji)}
+                    onReply={() => props.onReply(props.message())}
+                    align="right"
+                  />
+                </If>
 
-            <If
-              when={isHuman()}
-              else={
-                /* Agent voice: left-aligned avatar + full-width Markdown */
-                <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10 }}>
-                  <If
-                    when={!props.isContinuation()}
-                    else={
-                      <View
-                        style={{
-                          width: 30,
-                          paddingTop: 3,
-                          alignItems: 'flex-end',
-                        }}
+                <If
+                  when={isHuman()}
+                  else={
+                    /* Agent voice: left-aligned avatar + full-width Markdown */
+                    <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10 }}>
+                      <If
+                        when={!props.isContinuation()}
+                        else={
+                          <View
+                            style={{
+                              width: 30,
+                              paddingTop: 3,
+                              alignItems: 'flex-end',
+                            }}
+                          >
+                            <Text
+                              class={
+                                platform.idiom === 'terminal' || isTouchIdiom()
+                                  ? undefined
+                                  : 'opacity-0 group-hover:opacity-100'
+                              }
+                              style={{ fontSize: fontSizes.micro, color: C.muted }}
+                            >
+                              {props.timeLabel}
+                            </Text>
+                          </View>
+                        }
                       >
-                        <Text
-                          class={
-                            platform.idiom === 'terminal' || isTouchIdiom()
-                              ? undefined
-                              : 'opacity-0 group-hover:opacity-100'
-                          }
-                          style={{ fontSize: fontSizes.micro, color: C.muted }}
-                        >
-                          {props.timeLabel}
-                        </Text>
-                      </View>
-                    }
-                  >
-                    <Button
-                      accessibilityLabel={props.name(authorId()!)}
-                      tooltip={textTooltip(() => props.name(authorId()!))}
-                      onPress={() => authorId() && props.onOpenAgent(authorId()!)}
-                      style={{
-                        width: 30,
-                        height: 30,
-                        borderRadius: 15,
-                        backgroundColor: roomAvatarColor(authorId()!),
-                        borderWidth: isInspected() ? 2 : 0,
-                        borderColor: isInspected() ? C.accent : 'transparent',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        marginTop: 1,
-                      }}
-                      hoverStyle={{ opacity: 0.9 }}
-                      activeStyle={{ opacity: 0.78 }}
-                      focusStyle={controlFocusStyle()}
-                    >
-                      <Text
-                        style={{
-                          fontSize: fontSizes.small,
-                          fontWeight: fontWeights.medium,
-                          color: '#FFFFFF',
-                        }}
-                      >
-                        {roomAvatarInitial(props.name(authorId()!))}
-                      </Text>
-                    </Button>
-                  </If>
-
-                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                    <If when={!props.isContinuation()}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
                         <Button
                           accessibilityLabel={props.name(authorId()!)}
+                          tooltip={textTooltip(() => props.name(authorId()!))}
                           onPress={() => authorId() && props.onOpenAgent(authorId()!)}
-                          hoverStyle={{ opacity: 0.8 }}
-                          activeStyle={{ opacity: 0.65 }}
+                          style={{
+                            width: 30,
+                            height: 30,
+                            borderRadius: 15,
+                            backgroundColor: roomAvatarColor(authorId()!),
+                            borderWidth: isInspected() ? 2 : 0,
+                            borderColor: isInspected() ? C.accent : 'transparent',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            marginTop: 1,
+                          }}
+                          hoverStyle={{ opacity: 0.9 }}
+                          activeStyle={{ opacity: 0.78 }}
+                          focusStyle={controlFocusStyle()}
                         >
                           <Text
                             style={{
-                              fontSize: fontSizes.secondary,
+                              fontSize: fontSizes.small,
                               fontWeight: fontWeights.medium,
-                              color: isInspected() ? C.accentText : C.text,
+                              color: '#FFFFFF',
                             }}
                           >
-                            {props.name(authorId()!)}
+                            {roomAvatarInitial(props.name(authorId()!))}
                           </Text>
                         </Button>
-                        <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                          {props.timeLabel}
-                        </Text>
+                      </If>
+
+                      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                        <If when={!props.isContinuation()}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+                            <Button
+                              accessibilityLabel={props.name(authorId()!)}
+                              onPress={() => authorId() && props.onOpenAgent(authorId()!)}
+                              hoverStyle={{ opacity: 0.8 }}
+                              activeStyle={{ opacity: 0.65 }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: fontSizes.secondary,
+                                  fontWeight: fontWeights.medium,
+                                  color: isInspected() ? C.accentText : C.text,
+                                }}
+                              >
+                                {props.name(authorId()!)}
+                              </Text>
+                            </Button>
+                            <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                              {props.timeLabel}
+                            </Text>
+                            <If when={Boolean(props.message().editedAt) && !isDeleted()}>
+                              <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                                {tr('Edited')}
+                              </Text>
+                            </If>
+                            <If when={props.message().pinned}>
+                              <Icon name="pin" size={11} color={C.accentText} />
+                            </If>
+                          </View>
+                        </If>
+
+                        <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 4 }}>
+                          <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                            {replyQuoteBlock()}
+                            {bodySection()}
+                          </View>
+                          <If when={isTouchIdiom() && !isDeleted()}>
+                            <Menu
+                              offset={4}
+                              margin={8}
+                              popupStyle={floatingStyle()}
+                              trigger={
+                                <Button
+                                  accessibilityLabel={tr('More')}
+                                  style={{
+                                    width: 28,
+                                    height: 28,
+                                    borderRadius: radius(6),
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    flexShrink: 0,
+                                  }}
+                                  focusStyle={controlFocusStyle()}
+                                >
+                                  <Icon name="more" size={14} color={C.muted} />
+                                </Button>
+                              }
+                            >
+                              {contextMenuContent()}
+                            </Menu>
+                          </If>
+                        </View>
+
+                        <If when={!isDeleted()}>
+                          <RoomReactionStrip
+                            reactions={() => props.message().reactions ?? []}
+                            burstFor={props.burstFor}
+                            onBurstDone={props.onBurstDone}
+                            name={props.name}
+                            align="left"
+                            onToggle={(emoji) => props.onReact(props.message().id, emoji)}
+                            onOpenAgent={props.onOpenAgent}
+                          />
+                        </If>
+
+                        <RoomDeliveryStrip
+                          states={props.message().deliveryStates ?? []}
+                          name={props.name}
+                          align="left"
+                          onOpenAgent={props.onOpenAgent}
+                        />
+                      </View>
+                    </View>
+                  }
+                >
+                  {/* Human voice: right-aligned calm card (no self-avatar or self-nametag) */}
+                  <View style={{ alignItems: 'flex-end', gap: 3 }}>
+                    <View
+                      style={{
+                        width: '100%',
+                        flexDirection: 'row',
+                        alignItems: 'flex-end',
+                        justifyContent: 'flex-end',
+                        gap: 8,
+                      }}
+                    >
+                      <View
+                        class={
+                          platform.idiom === 'terminal' || isTouchIdiom() || props.sending
+                            ? undefined
+                            : 'opacity-0 group-hover:opacity-100'
+                        }
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          paddingBottom: 4,
+                          flexShrink: 0,
+                        }}
+                      >
+                        <If when={props.message().pinned}>
+                          <Icon name="pin" size={11} color={C.accentText} />
+                        </If>
                         <If when={Boolean(props.message().editedAt) && !isDeleted()}>
                           <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
                             {tr('Edited')}
                           </Text>
                         </If>
-                        <If when={props.message().pinned}>
-                          <Icon name="pin" size={11} color={C.accentText} />
+                        <If when={props.sending}>
+                          <LoadingIndicator size={12} color={C.muted} label={tr('Sending…')} />
+                        </If>
+                        <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                          {props.sending ? tr('Sending…') : props.timeLabel}
+                        </Text>
+                        <If when={isTouchIdiom() && !isDeleted() && !props.sending}>
+                          <Menu
+                            offset={4}
+                            margin={8}
+                            popupStyle={floatingStyle()}
+                            trigger={
+                              <Button
+                                accessibilityLabel={tr('More')}
+                                style={{
+                                  width: 28,
+                                  height: 28,
+                                  borderRadius: radius(6),
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                }}
+                                focusStyle={controlFocusStyle()}
+                              >
+                                <Icon name="more" size={14} color={C.muted} />
+                              </Button>
+                            }
+                          >
+                            {contextMenuContent()}
+                          </Menu>
                         </If>
                       </View>
-                    </If>
-
-                    <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 4 }}>
-                      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                      <View
+                        style={{
+                          width: humanCardNeedsFixedWidth() ? '78%' : undefined,
+                          maxWidth: '78%',
+                          paddingHorizontal: 15,
+                          paddingVertical: 10,
+                          ...(platform.idiom === 'terminal'
+                            ? { borderRadius: radius(18), ...raisedShadow() }
+                            : sheetStyle(18, true)),
+                          borderTopRightRadius: props.isContinuation() ? radius(8) : radius(18),
+                          backgroundColor: isDeleted()
+                            ? C.surface
+                            : platform.idiom === 'terminal'
+                              ? C.card
+                              : C.sheet,
+                          gap: 6,
+                        }}
+                      >
                         {replyQuoteBlock()}
                         {bodySection()}
                       </View>
-                      <If when={isTouchIdiom() && !isDeleted()}>
-                        <Menu
-                          offset={4}
-                          margin={8}
-                          popupStyle={floatingStyle()}
-                          trigger={
-                            <Button
-                              accessibilityLabel={tr('More')}
-                              style={{
-                                width: 28,
-                                height: 28,
-                                borderRadius: radius(6),
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                flexShrink: 0,
-                              }}
-                              focusStyle={controlFocusStyle()}
-                            >
-                              <Icon name="more" size={14} color={C.muted} />
-                            </Button>
-                          }
-                        >
-                          {contextMenuContent()}
-                        </Menu>
-                      </If>
                     </View>
 
                     <If when={!isDeleted()}>
@@ -630,7 +786,7 @@ export function RoomMessageRow(props: {
                         burstFor={props.burstFor}
                         onBurstDone={props.onBurstDone}
                         name={props.name}
-                        align="left"
+                        align="right"
                         onToggle={(emoji) => props.onReact(props.message().id, emoji)}
                         onOpenAgent={props.onOpenAgent}
                       />
@@ -639,125 +795,18 @@ export function RoomMessageRow(props: {
                     <RoomDeliveryStrip
                       states={props.message().deliveryStates ?? []}
                       name={props.name}
-                      align="left"
+                      align="right"
                       onOpenAgent={props.onOpenAgent}
                     />
                   </View>
-                </View>
-              }
-            >
-              {/* Human voice: right-aligned calm card (no self-avatar or self-nametag) */}
-              <View style={{ alignItems: 'flex-end', gap: 3 }}>
-                <View
-                  style={{
-                    width: '100%',
-                    flexDirection: 'row',
-                    alignItems: 'flex-end',
-                    justifyContent: 'flex-end',
-                    gap: 8,
-                  }}
-                >
-                  <View
-                    class={
-                      platform.idiom === 'terminal' || isTouchIdiom() || props.sending
-                        ? undefined
-                        : 'opacity-0 group-hover:opacity-100'
-                    }
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 4,
-                      paddingBottom: 4,
-                      flexShrink: 0,
-                    }}
-                  >
-                    <If when={props.message().pinned}>
-                      <Icon name="pin" size={11} color={C.accentText} />
-                    </If>
-                    <If when={Boolean(props.message().editedAt) && !isDeleted()}>
-                      <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                        {tr('Edited')}
-                      </Text>
-                    </If>
-                    <If when={props.sending}>
-                      <LoadingIndicator size={12} color={C.muted} label={tr('Sending…')} />
-                    </If>
-                    <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                      {props.sending ? tr('Sending…') : props.timeLabel}
-                    </Text>
-                    <If when={isTouchIdiom() && !isDeleted() && !props.sending}>
-                      <Menu
-                        offset={4}
-                        margin={8}
-                        popupStyle={floatingStyle()}
-                        trigger={
-                          <Button
-                            accessibilityLabel={tr('More')}
-                            style={{
-                              width: 28,
-                              height: 28,
-                              borderRadius: radius(6),
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                            focusStyle={controlFocusStyle()}
-                          >
-                            <Icon name="more" size={14} color={C.muted} />
-                          </Button>
-                        }
-                      >
-                        {contextMenuContent()}
-                      </Menu>
-                    </If>
-                  </View>
-                  <View
-                    style={{
-                      width: humanCardNeedsFixedWidth() ? '78%' : undefined,
-                      maxWidth: '78%',
-                      paddingHorizontal: 15,
-                      paddingVertical: 10,
-                      ...(platform.idiom === 'terminal'
-                        ? { borderRadius: radius(18), ...raisedShadow() }
-                        : sheetStyle(18, true)),
-                      borderTopRightRadius: props.isContinuation() ? radius(8) : radius(18),
-                      backgroundColor: isDeleted()
-                        ? C.surface
-                        : platform.idiom === 'terminal'
-                          ? C.card
-                          : C.sheet,
-                      gap: 6,
-                    }}
-                  >
-                    {replyQuoteBlock()}
-                    {bodySection()}
-                  </View>
-                </View>
-
-                <If when={!isDeleted()}>
-                  <RoomReactionStrip
-                    reactions={() => props.message().reactions ?? []}
-                    burstFor={props.burstFor}
-                    onBurstDone={props.onBurstDone}
-                    name={props.name}
-                    align="right"
-                    onToggle={(emoji) => props.onReact(props.message().id, emoji)}
-                    onOpenAgent={props.onOpenAgent}
-                  />
                 </If>
-
-                <RoomDeliveryStrip
-                  states={props.message().deliveryStates ?? []}
-                  name={props.name}
-                  align="right"
-                  onOpenAgent={props.onOpenAgent}
-                />
               </View>
-            </If>
-          </View>
-        }
-      >
-        {contextMenuContent()}
-      </ContextMenu>
+            }
+          >
+            {contextMenuContent()}
+          </ContextMenu>
+        </View>
+      </View>
     </View>
   );
 }

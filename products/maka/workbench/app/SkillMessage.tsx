@@ -22,25 +22,12 @@ import type { JSX } from 'nsh';
 import { SkillInput } from './SkillInput';
 import { MarkdownBody } from './MarkdownBody';
 import { SourceText } from './SourceText';
-import { hasComposerToken, skillTextGroups } from './skillTokenText';
-import { hasTextPrefix, type Row } from './history';
+import type { Row } from './history';
 import type { MessageSelection } from './messageSelection';
+import { userMessagePresentation } from './skillMessageCore';
 import { C, readingTextStyle } from './ui';
 
-export function userMessagePresentation(row: Row) {
-  const prefix = hasTextPrefix(row);
-  if (prefix && /[\r\n]|!\[/.test(row.text)) return { kind: 'markdown' as const };
-  const groups = skillTextGroups(row.fragments ?? [{ offset: 0, text: row.text }]);
-  if (groups.some(hasComposerToken)) return { kind: 'tokens' as const, groups };
-  // Plain messages can keep their intrinsic bubble width. A block renderer
-  // needs a width up front and owns parsing the possible syntax.
-  if (
-    prefix &&
-    /[#*_~`\[\]<>!\\&@$]|^(?: {4}|\t)|^\s*(?:[-+=]|\d+[.)])|https?:|www\./i.test(row.text)
-  )
-    return { kind: 'markdown' as const };
-  return { kind: 'plain' as const };
-}
+export { userMessagePresentation };
 
 export function SkillMessage(props: {
   row(): Row;

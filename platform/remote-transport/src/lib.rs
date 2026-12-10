@@ -26,6 +26,8 @@ pub mod host;
 #[cfg(feature = "relay-server")]
 pub mod maka_server;
 #[cfg(feature = "relay-server")]
+pub mod network;
+#[cfg(feature = "relay-server")]
 pub mod server;
 
 pub use peer::{
