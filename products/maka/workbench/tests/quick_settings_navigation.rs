@@ -723,6 +723,7 @@ fn quick_tools_settings_fallback_order_and_toggles_update_launcher_immediately()
     app.wait_for("text:Fallback commands").unwrap();
     app.wait_for("text:Use \"rust\" with…").unwrap();
     app.wait_for("role:button[Move Google up]").unwrap();
+    assert!(!app.shows("Reset default order"));
     assert!(
         app.screen()
             .texts()
@@ -769,12 +770,14 @@ fn quick_tools_settings_fallback_order_and_toggles_update_launcher_immediately()
     app.wait_for("text:triggered:github:rust").unwrap();
 
     app.press("role:button[Clear triggered]").unwrap();
+    app.wait_for("role:button[Reset default order]").unwrap();
     app.press("role:button[Reset default order]").unwrap();
     app.press("role:button[Read storage]").unwrap();
     app.wait_for(
         "text:stored:{\"version\":1,\"order\":[],\"disabled\":[\"maka.quick-chat/tool/ask-maka\"]}",
     )
     .unwrap();
+    assert!(!app.shows("Reset default order"));
     app.type_text("label:Search tools or ask Maka", "").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:triggered:google:rust").unwrap();

@@ -23,8 +23,6 @@ import {
   applyFallbackPrefs,
   buildSearchSections,
   collectFallbacks,
-  createFallbackPrefsBridgeState,
-  createFallbackPrefsController,
   DEFAULT_FALLBACK_PREFS,
   FALLBACK_PREFS_STORAGE_KEY,
   fallbackKey,
@@ -35,9 +33,9 @@ import {
   parseFallbackPrefs,
   reorderVisibleFallbackKeys,
   resetFallbackOrder,
-  resetFallbackPrefs,
+  sameFallbackPrefs,
   serializeFallbackPrefs,
-  toggleFallbackDisabled,
+  setFallbackEnabled,
 } from '../app/quick-fallbacks.ts';
 import { selectedRowIndex } from '../app/quick-results.ts';
 
@@ -90,11 +88,15 @@ test('collectFallbacks separates bar/row/mod+enter and keeps deterministic defau
         fallbacks: (q) => {
           seenQueries.push(['qa', q]);
           return [
-            { id: 'quick-question', title: 'Quick question', shortcut: 'mod+enter', run() {} },
+            {
+              id: 'quick-question',
+              title: 'Quick question',
+              shortcut: 'mod+enter',
+              run() {},
+            },
             {
               id: 'secondary-bar',
-              title: 'Secondary bar',
-              placement: 'bar',
+              title: 'Secondary',
               shortcut: 'mod+enter',
               run() {},
             },
@@ -287,45 +289,31 @@ test('fallbackPreferenceKey is stable across random instance UUID paths and avoi
   assert.notEqual(slashA, slashB);
 });
 
-test('parseFallbackPrefs recovers safely from empty, corrupted, wrong-version, or malformed payloads', () => {
+test('parseFallbackPrefs rejects damaged or unknown-version payloads so stored prefs are never overwritten silently', () => {
   assert.equal(FALLBACK_PREFS_STORAGE_KEY, 'maka.quick-launcher.fallbacks');
   assert.deepEqual(parseFallbackPrefs(null), DEFAULT_FALLBACK_PREFS);
-  assert.deepEqual(parseFallbackPrefs(undefined), DEFAULT_FALLBACK_PREFS);
-  assert.deepEqual(parseFallbackPrefs('   '), DEFAULT_FALLBACK_PREFS);
-  assert.deepEqual(parseFallbackPrefs('{not valid json'), DEFAULT_FALLBACK_PREFS);
-  assert.deepEqual(parseFallbackPrefs('[]'), DEFAULT_FALLBACK_PREFS);
-  assert.deepEqual(parseFallbackPrefs('"hello"'), DEFAULT_FALLBACK_PREFS);
-  assert.deepEqual(
-    parseFallbackPrefs(JSON.stringify({ version: 2, order: ['a'], disabled: ['b'] })),
-    DEFAULT_FALLBACK_PREFS,
-  );
-  assert.deepEqual(
-    parseFallbackPrefs(
-      JSON.stringify({
-        version: 1,
-        order: ['a', '', 42, 'a', '  b  ', null],
-        disabled: [true, 'x', 'x', '  '],
-      }),
-    ),
-    {
-      version: 1,
-      order: ['a', 'b'],
-      disabled: ['x'],
-    },
-  );
-  assert.deepEqual(
-    parseFallbackPrefs(JSON.stringify({ version: 1, order: 'bad', disabled: 123 })),
-    {
-      version: 1,
-      order: [],
-      disabled: [],
-    },
-  );
+
+  for (const damaged of [
+    '',
+    '   ',
+    '{not valid json',
+    '[]',
+    '"hello"',
+    'null',
+    JSON.stringify({ version: 2, order: ['a'], disabled: ['b'] }),
+    JSON.stringify({ order: ['a'] }),
+    JSON.stringify({ version: 1, order: 'bad', disabled: [] }),
+    JSON.stringify({ version: 1, order: [], disabled: 123 }),
+    JSON.stringify({ version: 1, order: ['a', 42], disabled: [] }),
+    JSON.stringify({ version: 1, order: [], disabled: [true] }),
+  ]) {
+    assert.throws(() => parseFallbackPrefs(damaged));
+  }
 
   const serialized = serializeFallbackPrefs({
     version: 1,
-    order: ['k1', 'k1', 'k2'],
-    disabled: ['k3', ''],
+    order: ['k1', 'k1', '  k2  ', ''],
+    disabled: ['k3', 'k3', ''],
   });
   assert.deepEqual(parseFallbackPrefs(serialized), {
     version: 1,
@@ -417,14 +405,12 @@ test('applyFallbackPrefs reorders row fallbacks, appends new ones in determinist
   assert.equal(selectedRowIndex([], null), -1);
 });
 
-test('moveFallbackItem, reorderVisibleFallbackKeys, toggleFallbackDisabled, and reset helpers enforce boundaries', () => {
+test('moveFallbackItem, reorderVisibleFallbackKeys, setFallbackEnabled, and resetFallbackOrder enforce boundaries and ghost-key skipping', () => {
   const initial = ['a', 'b', 'c'];
 
-  // Boundary moves are no-ops and do not mutate input.
   assert.deepEqual(moveFallbackItem(initial, 'a', 'up'), ['a', 'b', 'c']);
   assert.deepEqual(moveFallbackItem(initial, 'c', 'down'), ['a', 'b', 'c']);
   assert.deepEqual(moveFallbackItem(initial, 'missing', 'up'), ['a', 'b', 'c']);
-
   assert.deepEqual(moveFallbackItem(initial, 'b', 'up'), ['b', 'a', 'c']);
   assert.deepEqual(moveFallbackItem(initial, 'b', 'down'), ['a', 'c', 'b']);
   assert.deepEqual(initial, ['a', 'b', 'c']);
@@ -444,240 +430,33 @@ test('moveFallbackItem, reorderVisibleFallbackKeys, toggleFallbackDisabled, and 
     false,
   );
 
-  // Hidden offline plugin keys are preserved behind reordered visible items.
-  const withHidden = reorderVisibleFallbackKeys(
-    ['a', 'offline', 'b', 'c'],
-    ['a', 'b', 'c'],
-    ['a', 'b', 'c'],
-    'c',
-    'up',
-  );
-  assert.deepEqual(withHidden, ['a', 'c', 'b', 'offline']);
-
-  // Toggle disabled and explicit enabled/disabled states.
-  const afterDisable = toggleFallbackDisabled([], 'a');
-  assert.deepEqual(afterDisable, ['a']);
-  assert.deepEqual(toggleFallbackDisabled(afterDisable, 'a', false), ['a']);
-  assert.deepEqual(toggleFallbackDisabled(afterDisable, 'a', true), []);
-  assert.deepEqual(toggleFallbackDisabled(afterDisable, 'a'), []);
-
-  // Resetting order preserves disabled toggles; resetFallbackPrefs clears everything.
-  const customized = { version: 1, order: ['b', 'a'], disabled: ['c'] };
-  assert.deepEqual(resetFallbackOrder(customized), { version: 1, order: [], disabled: ['c'] });
-  assert.deepEqual(resetFallbackPrefs(), DEFAULT_FALLBACK_PREFS);
-
-  // orderFallbackEntries preserves default order when prefs.order is empty.
-  assert.deepEqual(orderFallbackEntries([{ prefKey: 'a' }, { prefKey: 'b' }], []), [
-    { prefKey: 'a' },
-    { prefKey: 'b' },
-  ]);
-});
-
-test('reorderVisibleFallbackKeys steps past multiple ghost keys in a single move', () => {
-  const nextOrder = reorderVisibleFallbackKeys(
+  // A single move steps cleanly past multiple ghost keys while preserving them for later re-enable.
+  const pastGhosts = reorderVisibleFallbackKeys(
     ['a', 'ghost1', 'ghost2', 'b', 'c'],
     ['a', 'b', 'c'],
     ['a', 'b', 'c'],
     'b',
     'up',
   );
-  assert.deepEqual(nextOrder, ['b', 'a', 'c', 'ghost1', 'ghost2']);
+  assert.deepEqual(pastGhosts, ['b', 'a', 'c', 'ghost1', 'ghost2']);
   assert.deepEqual(
-    orderFallbackEntries([{ prefKey: 'a' }, { prefKey: 'b' }, { prefKey: 'c' }], nextOrder).map(
+    orderFallbackEntries([{ prefKey: 'a' }, { prefKey: 'b' }, { prefKey: 'c' }], pastGhosts).map(
       (entry) => entry.prefKey,
     ),
     ['b', 'a', 'c'],
   );
-});
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+  // Absolute enable/disable is idempotent so replaying against hydrated disk state cannot flip user intent.
+  const afterDisable = setFallbackEnabled([], 'a', false);
+  assert.deepEqual(afterDisable, ['a']);
+  assert.deepEqual(setFallbackEnabled(afterDisable, 'a', false), ['a']);
+  assert.deepEqual(setFallbackEnabled(afterDisable, 'a', true), []);
+  assert.deepEqual(setFallbackEnabled([], 'a', true), []);
 
-test('createFallbackPrefsController queues pre-hydration toggle and move onto disk prefs without clobbering', async () => {
-  const readGate = deferred();
-  const writes = [];
-  const storage = {
-    getItem: () => readGate.promise,
-    setItem: async (_key, value) => {
-      writes.push(value);
-    },
-  };
-
-  const shared = createFallbackPrefsBridgeState();
-  const settingsCtrl = createFallbackPrefsController(storage, shared);
-  const launcherCtrl = createFallbackPrefsController(storage, shared);
-
-  const launcherSnapshots = [];
-  launcherCtrl.subscribe(() => {
-    launcherSnapshots.push(launcherCtrl.state.prefs);
-  });
-
-  void settingsCtrl.hydrate();
-  // User toggles 'y' and moves 'b' up before disk hydration resolves.
-  // Disk already has order ['c', 'a', 'b'] and disabled ['x']; move must recompute visible order from disk prefs.
-  settingsCtrl.toggle('y');
-  settingsCtrl.move(['a', 'b', 'c'], 'b', 'up');
-
-  assert.equal(writes.length, 0);
-  assert.equal(settingsCtrl.state.hydrated, false);
-
-  readGate.resolve(
-    JSON.stringify({
-      version: 1,
-      order: ['c', 'a', 'b'],
-      disabled: ['x'],
-    }),
-  );
-  await settingsCtrl.whenIdle();
-
-  assert.equal(settingsCtrl.state.hydrated, true);
-  assert.deepEqual(settingsCtrl.state.prefs, {
-    version: 1,
-    order: ['c', 'b', 'a'],
-    disabled: ['x', 'y'],
-  });
-  assert.equal(writes.length, 1);
-  assert.deepEqual(JSON.parse(writes[0]), {
-    version: 1,
-    order: ['c', 'b', 'a'],
-    disabled: ['x', 'y'],
-  });
-  assert.deepEqual(launcherSnapshots.at(-1), settingsCtrl.state.prefs);
-});
-
-test('createFallbackPrefsController keeps hydrated false on read failure, refuses blind overwrite, and retries cleanly', async () => {
-  let failRead = true;
-  let diskValue = JSON.stringify({ version: 1, order: ['b', 'a'], disabled: ['x'] });
-  const writes = [];
-  const storage = {
-    getItem: async () => {
-      if (failRead) throw new Error('disk offline');
-      return diskValue;
-    },
-    setItem: async (_key, value) => {
-      writes.push(value);
-      diskValue = value;
-    },
-  };
-
-  const ctrl = createFallbackPrefsController(storage);
-  await ctrl.hydrate();
-  assert.equal(ctrl.state.hydrated, false);
-  assert.ok(ctrl.state.failure instanceof Error);
-
-  // Non-reset mutation while read keeps failing must retry hydration and never overwrite disk with empty defaults.
-  ctrl.toggle('y');
-  await ctrl.whenIdle();
-  assert.equal(ctrl.state.hydrated, false);
-  assert.equal(writes.length, 0);
-  assert.ok(ctrl.state.failure instanceof Error);
-
-  // Once disk recovers, retrying merges the new mutation onto the real disk prefs.
-  failRead = false;
-  ctrl.toggle('y');
-  await ctrl.whenIdle();
-  assert.equal(ctrl.state.hydrated, true);
-  assert.equal(ctrl.state.failure, null);
-  assert.deepEqual(ctrl.state.prefs, {
-    version: 1,
-    order: ['b', 'a'],
-    disabled: ['x', 'y'],
-  });
-  assert.equal(writes.length, 1);
-
-  // Explicit resetAll is allowed even when read fails persistently.
-  const brokenWrites = [];
-  const brokenCtrl = createFallbackPrefsController({
-    getItem: async () => {
-      throw new Error('corrupt storage');
-    },
-    setItem: async (_key, value) => {
-      brokenWrites.push(value);
-    },
-  });
-  await brokenCtrl.hydrate();
-  assert.equal(brokenCtrl.state.hydrated, false);
-  brokenCtrl.resetAll();
-  await brokenCtrl.whenIdle();
-  assert.equal(brokenCtrl.state.hydrated, true);
-  assert.equal(brokenCtrl.state.failure, null);
-  assert.deepEqual(brokenCtrl.state.prefs, DEFAULT_FALLBACK_PREFS);
-  assert.equal(brokenWrites.length, 1);
-  assert.deepEqual(JSON.parse(brokenWrites[0]), DEFAULT_FALLBACK_PREFS);
-});
-
-test('createFallbackPrefsController serializes writes, skips no-op edits, and guards failure state with writeToken', async () => {
-  const writeGates = [deferred(), deferred()];
-  const writeStarted = [deferred(), deferred()];
-  let activeWrites = 0;
-  let maxConcurrentWrites = 0;
-  const startedWrites = [];
-  const settledWrites = [];
-
-  const storage = {
-    getItem: async () => null,
-    setItem: async (_key, value) => {
-      const idx = startedWrites.length;
-      startedWrites.push(value);
-      writeStarted[idx].resolve();
-      activeWrites += 1;
-      maxConcurrentWrites = Math.max(maxConcurrentWrites, activeWrites);
-      try {
-        await writeGates[idx].promise;
-        settledWrites.push(value);
-      } finally {
-        activeWrites -= 1;
-      }
-    },
-  };
-
-  const ctrl = createFallbackPrefsController(storage);
-  await ctrl.hydrate();
-
-  let notifications = 0;
-  const failuresSeen = [];
-  ctrl.subscribe(() => {
-    notifications += 1;
-    failuresSeen.push(ctrl.state.failure);
-  });
-
-  // No-op operations must not emit or schedule writes.
-  ctrl.resetOrder();
-  ctrl.move(['a', 'b'], 'a', 'up');
-  ctrl.setEnabled('a', true);
-  assert.equal(notifications, 0);
-  assert.equal(startedWrites.length, 0);
-
-  // Two rapid writes: write #1 fails, write #2 succeeds.
-  // Strict serialization ensures write #2 only starts after write #1 settles; writeToken prevents stale failure flicker.
-  ctrl.toggle('a');
-  ctrl.toggle('b');
-  await writeStarted[0].promise;
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(startedWrites.length, 1);
-  assert.equal(maxConcurrentWrites, 1);
-
-  writeGates[0].reject(new Error('transient io error'));
-  await writeStarted[1].promise;
-  assert.equal(startedWrites.length, 2);
-  assert.equal(maxConcurrentWrites, 1);
-
-  writeGates[1].resolve();
-  await ctrl.whenIdle();
-
-  assert.equal(ctrl.state.failure, null);
-  assert.ok(failuresSeen.every((entry) => entry === null));
-  assert.equal(settledWrites.length, 1);
-  assert.deepEqual(JSON.parse(settledWrites[0]), {
-    version: 1,
-    order: [],
-    disabled: ['a', 'b'],
-  });
+  // Resetting order preserves disabled toggles.
+  const customized = { version: 1, order: ['b', 'a'], disabled: ['c'] };
+  const reset = resetFallbackOrder(customized);
+  assert.deepEqual(reset, { version: 1, order: [], disabled: ['c'] });
+  assert.equal(sameFallbackPrefs(customized, reset), false);
+  assert.equal(sameFallbackPrefs(reset, { version: 1, order: [], disabled: ['c'] }), true);
 });

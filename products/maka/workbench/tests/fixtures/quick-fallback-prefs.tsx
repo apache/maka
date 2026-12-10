@@ -182,9 +182,12 @@ function Fixture() {
         <Button
           accessibilityLabel="Read storage"
           onPress={() => {
-            void Storage.getItem(FALLBACK_PREFS_STORAGE_KEY).then((raw) => {
-              storedRaw.set(raw ?? 'null');
-            });
+            void quick
+              .whenIdle()
+              .then(() => Storage.getItem(FALLBACK_PREFS_STORAGE_KEY))
+              .then((raw) => {
+                storedRaw.set(raw ?? 'null');
+              });
           }}
         >
           <Text>Read storage</Text>
