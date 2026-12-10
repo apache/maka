@@ -22,7 +22,6 @@ import test from 'node:test';
 import {
   isDesktopCapabilitySupportedOnOs,
   requiredGrantsForDesktopCapability,
-  requiresOsPermissionGrants,
 } from '../app/desktopLeasePolicy.ts';
 
 test('Windows enables only keyMapping and keeps menuBarItems unsupported', () => {
@@ -36,16 +35,11 @@ test('Windows enables only keyMapping and keeps menuBarItems unsupported', () =>
   assert.equal(isDesktopCapabilitySupportedOnOs('menuBarItems', 'linux'), false);
 });
 
-test('OS prerequisite permission grants are separated from explicit user confirmation', () => {
-  const macKeyMappingGrants = requiredGrantsForDesktopCapability('keyMapping', 'macos');
-  assert.deepEqual(macKeyMappingGrants, ['accessibility', 'input_monitoring']);
-  assert.equal(requiresOsPermissionGrants(macKeyMappingGrants), true);
-
-  const macMenuBarGrants = requiredGrantsForDesktopCapability('menuBarItems', 'macos');
-  assert.deepEqual(macMenuBarGrants, ['accessibility']);
-  assert.equal(requiresOsPermissionGrants(macMenuBarGrants), true);
-
-  const winKeyMappingGrants = requiredGrantsForDesktopCapability('keyMapping', 'windows');
-  assert.deepEqual(winKeyMappingGrants, []);
-  assert.equal(requiresOsPermissionGrants(winKeyMappingGrants), false);
+test('OS prerequisite permission grants are required on macOS and empty on Windows', () => {
+  assert.deepEqual(requiredGrantsForDesktopCapability('keyMapping', 'macos'), [
+    'accessibility',
+    'input_monitoring',
+  ]);
+  assert.deepEqual(requiredGrantsForDesktopCapability('menuBarItems', 'macos'), ['accessibility']);
+  assert.deepEqual(requiredGrantsForDesktopCapability('keyMapping', 'windows'), []);
 });

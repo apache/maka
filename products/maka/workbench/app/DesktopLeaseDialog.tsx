@@ -31,7 +31,6 @@ import {
   type LeasePermissionGrant,
   type PendingDesktopLeasePrompt,
 } from './desktopLeaseHost';
-import { requiresOsPermissionGrants } from './desktopLeasePolicy';
 import { tr, type MessageKey } from './locale';
 import { names, type DesktopGrantState, type DesktopStatus } from './permissionSettingsState';
 import { C, bodyTextStyle, captionTextStyle, fontWeights, lineWidth, radius } from './ui';
@@ -64,7 +63,7 @@ function DesktopLeasePromptContent(props: {
   prompt: PendingDesktopLeasePrompt;
   openSystemPermissions(): void;
 }) {
-  const needsOsPermissions = requiresOsPermissionGrants(props.prompt.requiredGrants);
+  const needsOsPermissions = props.prompt.requiredGrants.length > 0;
   const isWindowsKeyMapping =
     !needsOsPermissions && platform.os === 'windows' && props.prompt.capability === 'keyMapping';
   const status = signal<DesktopStatus | null>(null);

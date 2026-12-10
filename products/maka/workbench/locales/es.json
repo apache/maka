@@ -4000,7 +4000,7 @@
   "desktopLeases.requestedAccess": "Acceso solicitado",
   "desktopLeases.supersedeWarning": "Al permitir esto se revocará el acceso actual de {plugin}.",
   "desktopLeases.windowsScopeHeading": "Alcance en Windows",
-  "desktopLeases.windowsScopeNote": "Se aplica solo a ventanas de escritorio normales. No cubre aplicaciones ejecutadas como administrador, avisos de UAC, pantallas seguras del sistema ni algunos campos de contraseña protegidos. No se requiere ningún permiso adicional de privacidad de Windows.",
+  "desktopLeases.windowsScopeNote": "Se aplica solo a ventanas de escritorio normales. No cubre aplicaciones ejecutadas como administrador, avisos de UAC, pantallas seguras del sistema ni algunos campos de contraseña protegidos.",
   "dictation.error.already_active": "El dictado ya está activo.",
   "dictation.error.app_bundle_required": "Abre Maka.app para usar el dictado.",
   "dictation.error.chat_window_required": "Abre primero la ventana de chat.",

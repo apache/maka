@@ -4000,7 +4000,7 @@
   "desktopLeases.requestedAccess": "申请的权限范围",
   "desktopLeases.supersedeWarning": "允许后将立即撤销「{plugin}」的当前访问权限。",
   "desktopLeases.windowsScopeHeading": "Windows 生效范围",
-  "desktopLeases.windowsScopeNote": "仅适用于普通桌面窗口，不支持以管理员身份运行的应用、UAC 提示、系统安全界面或部分受保护的密码输入框。Windows 无需额外配置系统隐私权限。",
+  "desktopLeases.windowsScopeNote": "仅适用于普通桌面窗口，不支持以管理员身份运行的应用、UAC 提示、系统安全界面或部分受保护的密码输入框。",
   "dictation.error.already_active": "已有听写正在进行。",
   "dictation.error.app_bundle_required": "请从 Maka.app 打开听写。",
   "dictation.error.chat_window_required": "请先打开聊天窗口。",

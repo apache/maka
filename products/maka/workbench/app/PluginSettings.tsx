@@ -27,7 +27,7 @@ import type {
   SettingValue,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { capabilityDescriptionKey, capabilityTitleKey } from './DesktopLeaseDialog';
-import { desktopLeaseHost } from './desktopLeaseHost';
+import { desktopCapabilitySupported, desktopLeaseHost } from './desktopLeaseHost';
 import { C, captionTextStyle, fontWeights, ink, PILL, radius } from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
 import { entryLabel, groupEnabledState } from './pluginGrouping';
@@ -339,6 +339,7 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
     const items: { instance: ManagedInstance; cap: DesktopCapability; key: string }[] = [];
     for (const member of members()) {
       for (const cap of member.desktopCapabilities ?? []) {
+        if (!desktopCapabilitySupported(cap)) continue;
         items.push({
           instance: member,
           cap,

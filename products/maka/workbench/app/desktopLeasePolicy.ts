@@ -66,9 +66,3 @@ export function requiredGrantsForDesktopCapability(
   }
   return [];
 }
-
-export function requiresOsPermissionGrants(
-  requiredGrants: readonly LeasePermissionGrant[],
-): boolean {
-  return requiredGrants.length > 0;
-}

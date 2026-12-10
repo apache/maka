@@ -23,7 +23,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::{
-        Mutex, OnceLock,
+        OnceLock,
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -297,7 +297,7 @@ fn is_reserved_windows_chord(key: u16, modifiers: u8) -> Option<&'static str> {
     {
         return Some("Ctrl+Alt+Delete is a Windows system-reserved shortcut");
     }
-    if key == KEY_L && (modifiers & MOD_COMMAND) != 0 {
+    if key == KEY_L && modifiers == MOD_COMMAND {
         return Some("Win+L is a Windows system-reserved lock shortcut");
     }
     None
@@ -464,6 +464,7 @@ enum ActiveKey {
         to_key: u16,
         target_sides: u8,
         seq: u64,
+        override_modifiers: bool,
     },
     ModifierToKey {
         to_key: u16,
@@ -510,6 +511,9 @@ pub(crate) enum PreparedHookEvent {
 pub(crate) struct WindowsKeyMapper {
     compiled: CompiledRuleSet,
     state: MapperState,
+    // Synthetic keyups rejected by UIPI while entering an elevated/secure desktop;
+    // flushed before re-syncing OS modifier state upon returning to a standard window.
+    pending_release_keys: [bool; KEY_COUNT],
 }
 
 impl Default for WindowsKeyMapper {
@@ -517,6 +521,7 @@ impl Default for WindowsKeyMapper {
         Self {
             compiled: CompiledRuleSet::default(),
             state: MapperState::default(),
+            pending_release_keys: [false; KEY_COUNT],
         }
     }
 }
@@ -526,7 +531,42 @@ impl WindowsKeyMapper {
         Self {
             compiled,
             state: MapperState::default(),
+            pending_release_keys: [false; KEY_COUNT],
         }
+    }
+
+    pub(crate) fn record_undelivered_releases(&mut self, undelivered: &[WinKeyOutput]) {
+        for ev in undelivered {
+            if ev.key_up
+                && let Some(canonical) = ev.tracked_canonical
+            {
+                let idx = usize::from(canonical);
+                if idx < KEY_COUNT {
+                    self.pending_release_keys[idx] = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn take_pending_releases(&mut self) -> Vec<WinKeyOutput> {
+        let mut non_mod_ups = Vec::new();
+        let mut mod_ups = Vec::new();
+        for key_idx in 0..KEY_COUNT {
+            if !self.pending_release_keys[key_idx] {
+                continue;
+            }
+            self.pending_release_keys[key_idx] = false;
+            let key = key_idx as u16;
+            if let Some(ev) = WinKeyOutput::tracked_up(key) {
+                if is_modifier_key(key) {
+                    mod_ups.push(ev);
+                } else {
+                    non_mod_ups.push(ev);
+                }
+            }
+        }
+        non_mod_ups.extend(mod_ups);
+        non_mod_ups
     }
 
     pub(crate) fn install_rules_and_sync_physical<F>(
@@ -546,6 +586,10 @@ impl WindowsKeyMapper {
     {
         let mut held = 0u8;
         for (idx, &vk) in SIDE_TO_VK.iter().enumerate() {
+            // Never mistake an uncompensated synthetic modifier release for a physical hold.
+            if self.pending_release_keys[usize::from(SIDE_TO_KEY[idx])] {
+                continue;
+            }
             if is_vk_down(vk) {
                 held |= 1u8 << idx;
             }
@@ -605,7 +649,10 @@ impl WindowsKeyMapper {
         let mut best: Option<(u64, u8)> = None;
         for slot in self.state.active.iter().flatten() {
             if let ActiveKey::Chord {
-                target_sides, seq, ..
+                target_sides,
+                seq,
+                override_modifiers: true,
+                ..
             } = *slot
                 && best.is_none_or(|(best_seq, _)| seq > best_seq)
             {
@@ -613,6 +660,17 @@ impl WindowsKeyMapper {
             }
         }
         best.map(|(_, sides)| sides)
+    }
+
+    fn clear_chord_modifier_overrides(&mut self) {
+        for slot in self.state.active.iter_mut().flatten() {
+            if let ActiveKey::Chord {
+                override_modifiers, ..
+            } = slot
+            {
+                *override_modifiers = false;
+            }
+        }
     }
 
     fn desired_os_mod_down(&self) -> u8 {
@@ -799,6 +857,9 @@ impl WindowsKeyMapper {
                     outputs,
                 };
             }
+            // Release any previously OS-held physical modifier (e.g. key repeat after
+            // sync_physical_sides_from_os) before emitting the remapped target key.
+            self.sync_os_modifiers(&mut outputs);
             if let Some(ev) = WinKeyOutput::tracked_down(remap.to_key) {
                 outputs.push(ev);
             }
@@ -821,6 +882,7 @@ impl WindowsKeyMapper {
                     to_key,
                     target_sides,
                     seq: self.state.next_chord_seq,
+                    override_modifiers: true,
                 });
 
                 let mut outputs = Vec::new();
@@ -830,6 +892,16 @@ impl WindowsKeyMapper {
                 }
                 return HookAction {
                     suppress: true,
+                    outputs,
+                };
+            }
+
+            if self.latest_active_chord_target_sides().is_some() {
+                self.clear_chord_modifier_overrides();
+                let mut outputs = Vec::new();
+                self.sync_os_modifiers(&mut outputs);
+                return HookAction {
+                    suppress: false,
                     outputs,
                 };
             }
@@ -898,6 +970,7 @@ impl WindowsKeyMapper {
                 if let Some(ev) = WinKeyOutput::tracked_up(to_key) {
                     outputs.push(ev);
                 }
+                self.sync_os_modifiers(&mut outputs);
             }
             ActiveKey::ModifierToModifier { target_side_idx } => {
                 let idx = usize::from(target_side_idx);
@@ -1074,16 +1147,23 @@ fn query_current_process_integrity_rid() -> u32 {
 }
 
 fn is_foreground_window_elevated(hwnd: HWND, self_integrity_rid: u32) -> bool {
-    if hwnd.is_null() {
-        return false;
-    }
     let mut pid = 0u32;
-    // SAFETY: Writes owning PID for a valid HWND.
-    unsafe {
-        GetWindowThreadProcessId(hwnd, &mut pid);
+    if !hwnd.is_null() {
+        // SAFETY: Writes owning PID for a valid HWND (or leaves 0 if destroyed).
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
     }
     if pid == 0 {
-        return true;
+        let live_hwnd = unsafe { GetForegroundWindow() };
+        if !live_hwnd.is_null() {
+            unsafe {
+                GetWindowThreadProcessId(live_hwnd, &mut pid);
+            }
+        }
+    }
+    if pid == 0 {
+        return false;
     }
     if pid == unsafe { GetCurrentProcessId() } {
         return false;
@@ -1231,6 +1311,32 @@ unsafe extern "system" fn win_event_proc(
     }));
 }
 
+fn flush_releases_with_uipi_compensation(releases: &[WinKeyOutput]) {
+    if releases.is_empty() {
+        return;
+    }
+    let sent = send_outputs(releases);
+    if sent < releases.len() {
+        HOOK_STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut()
+                && let Some(state) = guard.as_mut()
+            {
+                state.mapper.record_undelivered_releases(&releases[sent..]);
+            }
+        });
+    }
+}
+
+fn flush_pending_releases_before_resync() {
+    let pending = HOOK_STATE.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.as_mut().map(|s| s.mapper.take_pending_releases()))
+            .unwrap_or_default()
+    });
+    flush_releases_with_uipi_compensation(&pending);
+}
+
 fn win_event_proc_inner(event: u32, hwnd: HWND) {
     match event {
         EVENT_SYSTEM_DESKTOPSWITCH => {
@@ -1243,11 +1349,12 @@ fn win_event_proc_inner(event: u32, hwnd: HWND) {
                 };
                 (state.mapper.release_all(), state.self_integrity_rid)
             });
-            if !releases.is_empty() {
-                let _ = send_outputs(&releases);
-            }
+            flush_releases_with_uipi_compensation(&releases);
             let fg_hwnd = unsafe { GetForegroundWindow() };
             let elevated = is_foreground_window_elevated(fg_hwnd, self_rid);
+            if !elevated {
+                flush_pending_releases_before_resync();
+            }
             HOOK_STATE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut()
                     && let Some(state) = guard.as_mut()
@@ -1266,12 +1373,7 @@ fn win_event_proc_inner(event: u32, hwnd: HWND) {
                     .and_then(|guard| guard.as_ref().map(|s| s.self_integrity_rid))
                     .unwrap_or(SECURITY_MANDATORY_MEDIUM_RID)
             });
-            let target_hwnd = if hwnd.is_null() {
-                unsafe { GetForegroundWindow() }
-            } else {
-                hwnd
-            };
-            let next_elevated = is_foreground_window_elevated(target_hwnd, self_rid);
+            let next_elevated = is_foreground_window_elevated(hwnd, self_rid);
 
             let (releases, returned_to_normal) = HOOK_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -1289,10 +1391,9 @@ fn win_event_proc_inner(event: u32, hwnd: HWND) {
                 }
             });
 
-            if !releases.is_empty() {
-                let _ = send_outputs(&releases);
-            }
+            flush_releases_with_uipi_compensation(&releases);
             if returned_to_normal {
+                flush_pending_releases_before_resync();
                 HOOK_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(state) = guard.as_mut()
@@ -1352,9 +1453,8 @@ fn drain_worker_commands() {
             NextCmd::Update(compiled, releases, ack) => {
                 // Flush synthetic keyups BEFORE polling GetAsyncKeyState so just-released
                 // synthetic modifiers are never mistaken for physically held keys.
-                if !releases.is_empty() {
-                    let _ = send_outputs(&releases);
-                }
+                flush_releases_with_uipi_compensation(&releases);
+                flush_pending_releases_before_resync();
                 HOOK_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(state) = guard.as_mut()
@@ -1368,9 +1468,8 @@ fn drain_worker_commands() {
             }
             NextCmd::Shutdown(hook, fg_hook, desktop_hook, releases, ack) => {
                 unhook_all(hook, fg_hook, desktop_hook);
-                if !releases.is_empty() {
-                    let _ = send_outputs(&releases);
-                }
+                flush_releases_with_uipi_compensation(&releases);
+                flush_pending_releases_before_resync();
                 let _ = ack.send(());
                 break;
             }
@@ -1434,10 +1533,13 @@ fn run_hook_thread(
         )
     };
     if hook.is_null() {
+        let win32_err = unsafe { GetLastError() };
         HOOK_STATE.with(|cell| {
             *cell.borrow_mut() = None;
         });
-        let _ = ready_tx.send(Err("SetWindowsHookExW(WH_KEYBOARD_LL) failed".to_owned()));
+        let _ = ready_tx.send(Err(format!(
+            "SetWindowsHookExW(WH_KEYBOARD_LL) failed (Win32 error {win32_err})"
+        )));
         return;
     }
 
@@ -1518,7 +1620,9 @@ fn run_hook_thread(
             state.fg_event_hook = ptr::null_mut();
             state.desktop_event_hook = ptr::null_mut();
             let releases = state.mapper.release_all();
-            (h, fg, dt, releases)
+            state.mapper.record_undelivered_releases(&releases);
+            let all_releases = state.mapper.take_pending_releases();
+            (h, fg, dt, all_releases)
         });
     unhook_all(remaining_hook, remaining_fg, remaining_desktop);
     if !remaining_releases.is_empty() {
@@ -1634,19 +1738,10 @@ impl Drop for HookWorker {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum StoppedStatus {
     Inactive,
-    Unavailable,
-}
-
-impl StoppedStatus {
-    fn as_status_code(self) -> StatusCode {
-        match self {
-            Self::Inactive => StatusCode::Inactive,
-            Self::Unavailable => StatusCode::Unavailable,
-        }
-    }
+    Unavailable(Option<String>),
 }
 
 struct ActiveController {
@@ -1676,7 +1771,7 @@ impl ControllerState {
 
     fn publish(&self) -> PublishedState {
         match self {
-            Self::Stopped(status) => PublishedState::Stopped(*status),
+            Self::Stopped(status) => PublishedState::Stopped(status.clone()),
             Self::Active(active) => PublishedState::Active {
                 owner: active.owner.clone(),
                 lease_id: active.lease_id.clone(),
@@ -1722,17 +1817,24 @@ impl PublishedState {
                 active_lease_id: self.visible_lease_for(caller_owner),
                 error: None,
             },
-            Self::Stopped(status) => StatusSnapshot {
+            Self::Stopped(StoppedStatus::Inactive) => StatusSnapshot {
                 supported: true,
-                status: status.as_status_code(),
+                status: StatusCode::Inactive,
                 rule_count: 0,
                 active_lease_id: None,
                 error: None,
             },
+            Self::Stopped(StoppedStatus::Unavailable(error)) => StatusSnapshot {
+                supported: true,
+                status: StatusCode::Unavailable,
+                rule_count: 0,
+                active_lease_id: None,
+                error: error.clone(),
+            },
         }
     }
 
-    fn invalid_rules_snapshot(&self, owner: &str, error: String) -> StatusSnapshot {
+    fn invalid_rules_snapshot(&self, caller_owner: Option<&str>, error: String) -> StatusSnapshot {
         let rule_count = match self {
             Self::Active { rule_count, .. } => *rule_count,
             Self::Stopped(_) => 0,
@@ -1741,7 +1843,7 @@ impl PublishedState {
             supported: true,
             status: StatusCode::InvalidRules,
             rule_count,
-            active_lease_id: self.visible_lease_for(Some(owner)),
+            active_lease_id: self.visible_lease_for(caller_owner),
             error: Some(error),
         }
     }
@@ -1754,6 +1856,15 @@ enum ControlCommand {
         compiled: CompiledRuleSet,
         call: HostCall,
     },
+    Status {
+        owner: Option<String>,
+        call: HostCall,
+    },
+    InvalidRules {
+        owner: Option<String>,
+        error: String,
+        call: HostCall,
+    },
     Deactivate {
         owner: String,
         call: HostCall,
@@ -1761,26 +1872,12 @@ enum ControlCommand {
     RevokeLease {
         lease_id: String,
     },
-    ClearAll,
+    ClearAll {
+        ack: SyncSender<()>,
+    },
 }
 
-static PUBLISHED: OnceLock<Mutex<PublishedState>> = OnceLock::new();
 static CONTROL_TX: OnceLock<Sender<ControlCommand>> = OnceLock::new();
-
-fn published_lock() -> &'static Mutex<PublishedState> {
-    PUBLISHED.get_or_init(|| Mutex::new(PublishedState::default()))
-}
-
-fn read_published() -> PublishedState {
-    published_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
-fn write_published(next: PublishedState) {
-    *published_lock().lock().unwrap_or_else(|e| e.into_inner()) = next;
-}
 
 fn ensure_control_actor() -> &'static Sender<ControlCommand> {
     CONTROL_TX.get_or_init(|| {
@@ -1821,8 +1918,8 @@ fn run_control_actor(rx: Receiver<ControlCommand>) {
                             active.rule_count = next_count;
                             Ok(())
                         }
-                        Err(_) => {
-                            state.stop(StoppedStatus::Unavailable);
+                        Err(error) => {
+                            state.stop(StoppedStatus::Unavailable(Some(error)));
                             Err(())
                         }
                     },
@@ -1836,8 +1933,8 @@ fn run_control_actor(rx: Receiver<ControlCommand>) {
                             });
                             Ok(())
                         }
-                        Err(_) => {
-                            state.stop(StoppedStatus::Unavailable);
+                        Err(error) => {
+                            state.stop(StoppedStatus::Unavailable(Some(error)));
                             Err(())
                         }
                     },
@@ -1847,23 +1944,28 @@ fn run_control_actor(rx: Receiver<ControlCommand>) {
                     Ok(()) => {
                         if !verify_lease(&lease_id, &owner, PrivilegedCapability::KeyMapping) {
                             state.stop(StoppedStatus::Inactive);
-                            write_published(state.publish());
                             call.reject("active keyMapping lease is required");
                         } else {
-                            let published = state.publish();
-                            let snapshot = published.status_snapshot(Some(&owner));
-                            write_published(published);
+                            let snapshot = state.publish().status_snapshot(Some(&owner));
                             resolve_snapshot(call, snapshot);
                         }
                     }
                     Err(()) => {
-                        let published = state.publish();
-                        let snapshot = published.status_snapshot(Some(&owner));
-                        write_published(published);
+                        let snapshot = state.publish().status_snapshot(Some(&owner));
                         revoke_lease_by_id(&lease_id, RevokeReason::Unavailable);
                         resolve_snapshot(call, snapshot);
                     }
                 }
+            }
+            ControlCommand::Status { owner, call } => {
+                let snapshot = state.publish().status_snapshot(owner.as_deref());
+                resolve_snapshot(call, snapshot);
+            }
+            ControlCommand::InvalidRules { owner, error, call } => {
+                let snapshot = state
+                    .publish()
+                    .invalid_rules_snapshot(owner.as_deref(), error);
+                resolve_snapshot(call, snapshot);
             }
             ControlCommand::Deactivate { owner, call } => {
                 if let ControllerState::Active(active) = &state
@@ -1871,9 +1973,7 @@ fn run_control_actor(rx: Receiver<ControlCommand>) {
                 {
                     state.stop(StoppedStatus::Inactive);
                 }
-                let published = state.publish();
-                let snapshot = published.status_snapshot(Some(&owner));
-                write_published(published);
+                let snapshot = state.publish().status_snapshot(Some(&owner));
                 resolve_snapshot(call, snapshot);
             }
             ControlCommand::RevokeLease { lease_id } => {
@@ -1881,12 +1981,11 @@ fn run_control_actor(rx: Receiver<ControlCommand>) {
                     && active.lease_id == lease_id
                 {
                     state.stop(StoppedStatus::Inactive);
-                    write_published(state.publish());
                 }
             }
-            ControlCommand::ClearAll => {
+            ControlCommand::ClearAll { ack } => {
                 state.stop(StoppedStatus::Inactive);
-                write_published(state.publish());
+                let _ = ack.send(());
             }
         }
     }
@@ -1918,13 +2017,34 @@ pub(crate) fn apply_async(
 }
 
 pub(crate) fn invalid_rules_async(owner: String, error: String, call: HostCall) {
-    let snapshot = read_published().invalid_rules_snapshot(&owner, error);
-    resolve_snapshot(call, snapshot);
+    if let Some(tx) = CONTROL_TX.get() {
+        if let Err(err) = tx.send(ControlCommand::InvalidRules {
+            owner: Some(owner),
+            error,
+            call,
+        }) {
+            err.0
+                .reject_if_call("key mapping control thread is unavailable");
+        }
+    } else {
+        let snapshot = PublishedState::default().invalid_rules_snapshot(Some(&owner), error);
+        resolve_snapshot(call, snapshot);
+    }
 }
 
 pub(crate) fn status_async(owner: String, call: HostCall) {
-    let snapshot = read_published().status_snapshot(Some(&owner));
-    resolve_snapshot(call, snapshot);
+    if let Some(tx) = CONTROL_TX.get() {
+        if let Err(err) = tx.send(ControlCommand::Status {
+            owner: Some(owner),
+            call,
+        }) {
+            err.0
+                .reject_if_call("key mapping control thread is unavailable");
+        }
+    } else {
+        let snapshot = PublishedState::default().status_snapshot(Some(&owner));
+        resolve_snapshot(call, snapshot);
+    }
 }
 
 pub(crate) fn deactivate_async(owner: String, call: HostCall) {
@@ -1934,7 +2054,7 @@ pub(crate) fn deactivate_async(owner: String, call: HostCall) {
                 .reject_if_call("key mapping control thread is unavailable");
         }
     } else {
-        let snapshot = read_published().status_snapshot(Some(&owner));
+        let snapshot = PublishedState::default().status_snapshot(Some(&owner));
         resolve_snapshot(call, snapshot);
     }
 }
@@ -1947,15 +2067,23 @@ pub(crate) fn revoke_lease(lease_id: String) {
 
 pub(crate) fn clear_all() {
     if let Some(tx) = CONTROL_TX.get() {
-        let _ = tx.send(ControlCommand::ClearAll);
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if tx.send(ControlCommand::ClearAll { ack: ack_tx }).is_ok() {
+            // Drain with a bounded wait so shutdown/reload unhooks and flushes keyups
+            // before exiting, without risking an unbounded hang.
+            let _ = ack_rx.recv_timeout(WORKER_ACK_TIMEOUT);
+        }
     }
 }
 
 impl ControlCommand {
     fn reject_if_call(self, reason: &str) {
         match self {
-            Self::Apply { call, .. } | Self::Deactivate { call, .. } => call.reject(reason),
-            Self::RevokeLease { .. } | Self::ClearAll => {}
+            Self::Apply { call, .. }
+            | Self::Status { call, .. }
+            | Self::InvalidRules { call, .. }
+            | Self::Deactivate { call, .. } => call.reject(reason),
+            Self::RevokeLease { .. } | Self::ClearAll { .. } => {}
         }
     }
 }
@@ -1965,7 +2093,7 @@ mod tests {
     use super::*;
     use crate::key_mapping::{
         KEY_CAPS_LOCK, KEY_LEFT_CONTROL, KeyAction, KeyMappingRule, MOD_COMMAND, MOD_CONTROL,
-        MOD_OPTION, ModifierRemapRule, TapHoldRule, is_supported_key,
+        MOD_OPTION, MOD_SHIFT, ModifierRemapRule, TapHoldRule, is_supported_key,
         state_machine::{SIDE_LEFT_CONTROL, SIDE_LEFT_SHIFT},
     };
     use std::collections::HashSet;
@@ -2168,6 +2296,14 @@ mod tests {
                 .unwrap_err()
                 .contains("Win+L")
         );
+
+        let allowed_win_l_variants = CompiledRuleSet::compile(vec![
+            chord(KEY_L, MOD_COMMAND | MOD_SHIFT, KEY_ESCAPE, 0),
+            chord(KEY_L, MOD_COMMAND | MOD_CONTROL, KEY_ESCAPE, 0),
+            chord(KEY_L, MOD_COMMAND | MOD_OPTION, KEY_ESCAPE, 0),
+        ])
+        .unwrap();
+        assert!(validate_windows_mvp_rules(&allowed_win_l_variants).is_ok());
     }
 
     #[test]
@@ -2559,16 +2695,192 @@ mod tests {
         assert_eq!(other.rule_count, 2);
         assert_eq!(other.active_lease_id, None);
 
-        let invalid = active.invalid_rules_snapshot("owner-a", "bad rule".to_owned());
+        let invalid = active.invalid_rules_snapshot(Some("owner-a"), "bad rule".to_owned());
         assert_eq!(invalid.status, StatusCode::InvalidRules);
         assert_eq!(invalid.rule_count, 2);
         assert_eq!(invalid.active_lease_id.as_deref(), Some("lease-1"));
         assert_eq!(invalid.error.as_deref(), Some("bad rule"));
 
-        let unavailable = PublishedState::Stopped(StoppedStatus::Unavailable);
+        let unavailable = PublishedState::Stopped(StoppedStatus::Unavailable(Some(
+            "SetWindowsHookExW(WH_KEYBOARD_LL) failed (Win32 error 5)".to_owned(),
+        )));
+        let unavail_snap = unavailable.status_snapshot(Some("owner-a"));
+        assert_eq!(unavail_snap.status, StatusCode::Unavailable);
         assert_eq!(
-            unavailable.status_snapshot(Some("owner-a")).status,
-            StatusCode::Unavailable
+            unavail_snap.error.as_deref(),
+            Some("SetWindowsHookExW(WH_KEYBOARD_LL) failed (Win32 error 5)")
         );
+    }
+
+    #[test]
+    fn unmapped_normal_key_rollover_during_active_chord_restores_non_chord_modifiers() {
+        // Case A: F1 -> Ctrl+C held, rollover presses unmapped A -> must release synthetic LCtrl before passing A through.
+        let compiled_a =
+            CompiledRuleSet::compile(vec![chord(KEY_F1, 0, KEY_C, MOD_CONTROL)]).unwrap();
+        let mut mapper_a = WindowsKeyMapper::new(compiled_a);
+
+        let f1_down = mapper_a.handle_key_event(VK_F1, false, false);
+        assert!(f1_down.suppress);
+        assert!(
+            mapper_a
+                .commit_send_result(&f1_down.outputs, f1_down.outputs.len())
+                .is_empty()
+        );
+        assert_eq!(mapper_a.os_mod_down_mask(), SIDE_LEFT_CONTROL);
+
+        let a_down = mapper_a.handle_key_event(VK_A, false, false);
+        assert!(!a_down.suppress);
+        assert_eq!(a_down.outputs.len(), 1);
+        assert_eq!(a_down.outputs[0].spec.vk, VK_LCONTROL);
+        assert!(a_down.outputs[0].key_up);
+        assert!(
+            mapper_a
+                .commit_send_result(&a_down.outputs, a_down.outputs.len())
+                .is_empty()
+        );
+        assert_eq!(mapper_a.os_mod_down_mask(), 0);
+        assert_eq!(mapper_a.synthetic_held_keys(), vec![KEY_C]);
+
+        let f1_up = mapper_a.handle_key_event(VK_F1, false, true);
+        assert!(f1_up.suppress);
+        assert_eq!(f1_up.outputs.len(), 1);
+        assert_eq!(f1_up.outputs[0].spec.vk, VK_C);
+        assert!(f1_up.outputs[0].key_up);
+        assert!(
+            mapper_a
+                .commit_send_result(&f1_up.outputs, f1_up.outputs.len())
+                .is_empty()
+        );
+        assert!(mapper_a.synthetic_held_keys().is_empty());
+
+        // Case B: Ctrl+J -> Down held (physical LCtrl temporarily released), rollover presses unmapped C ->
+        // must restore physical LCtrl before passing C through so the app receives Ctrl+C, not bare c.
+        let compiled_b =
+            CompiledRuleSet::compile(vec![chord(KEY_J, MOD_CONTROL, KEY_DOWN, 0)]).unwrap();
+        let mut mapper_b = WindowsKeyMapper::new(compiled_b);
+
+        assert!(
+            !mapper_b
+                .handle_key_event(VK_LCONTROL, false, false)
+                .suppress
+        );
+        let j_down = mapper_b.handle_key_event(VK_J, false, false);
+        assert!(j_down.suppress);
+        assert!(
+            mapper_b
+                .commit_send_result(&j_down.outputs, j_down.outputs.len())
+                .is_empty()
+        );
+        assert_eq!(mapper_b.os_mod_down_mask(), 0);
+
+        let c_down = mapper_b.handle_key_event(VK_C, false, false);
+        assert!(!c_down.suppress);
+        assert_eq!(c_down.outputs.len(), 1);
+        assert_eq!(c_down.outputs[0].spec.vk, VK_LCONTROL);
+        assert!(!c_down.outputs[0].key_up);
+        assert_eq!(c_down.outputs[0].tracked_canonical, None);
+        assert!(
+            mapper_b
+                .commit_send_result(&c_down.outputs, c_down.outputs.len())
+                .is_empty()
+        );
+        assert_eq!(mapper_b.os_mod_down_mask(), SIDE_LEFT_CONTROL);
+
+        let j_up = mapper_b.handle_key_event(VK_J, false, true);
+        assert!(j_up.suppress);
+        assert_eq!(j_up.outputs.len(), 1);
+        assert_eq!(j_up.outputs[0].spec.vk, VK_DOWN);
+        assert!(j_up.outputs[0].key_up);
+        assert!(
+            mapper_b
+                .commit_send_result(&j_up.outputs, j_up.outputs.len())
+                .is_empty()
+        );
+        assert_eq!(mapper_b.os_mod_down_mask(), SIDE_LEFT_CONTROL);
+        assert!(mapper_b.synthetic_held_keys().is_empty());
+    }
+
+    #[test]
+    fn modifier_to_key_repeat_after_os_sync_releases_os_modifier_without_sticking() {
+        let compiled = CompiledRuleSet::compile_v2(
+            Vec::new(),
+            vec![remap(KEY_LEFT_CONTROL, KEY_ESCAPE)],
+            Vec::new(),
+        )
+        .unwrap();
+        let mut mapper = WindowsKeyMapper::new(compiled);
+
+        // Simulate returning from an elevated window / hot-swap while physical LCtrl is already held.
+        mapper.sync_physical_sides_from_os(|vk| vk == VK_LCONTROL);
+        assert_eq!(mapper.physical_sides_mask(), SIDE_LEFT_CONTROL);
+        assert_eq!(mapper.os_mod_down_mask(), SIDE_LEFT_CONTROL);
+
+        // Repeat WM_KEYDOWN for LeftControl enters ModifierToKey: must release OS LCtrl before Escape down.
+        let repeat_down = mapper.handle_key_event(VK_LCONTROL, false, false);
+        assert!(repeat_down.suppress);
+        assert_eq!(repeat_down.outputs.len(), 2);
+        assert_eq!(repeat_down.outputs[0].spec.vk, VK_LCONTROL);
+        assert!(repeat_down.outputs[0].key_up);
+        assert_eq!(repeat_down.outputs[1].spec.vk, VK_ESCAPE);
+        assert!(!repeat_down.outputs[1].key_up);
+        assert!(
+            mapper
+                .commit_send_result(&repeat_down.outputs, repeat_down.outputs.len())
+                .is_empty()
+        );
+        assert_eq!(mapper.os_mod_down_mask(), 0);
+        assert_eq!(mapper.synthetic_held_keys(), vec![KEY_ESCAPE]);
+
+        let up = mapper.handle_key_event(VK_LCONTROL, false, true);
+        assert!(up.suppress);
+        assert_eq!(up.outputs.len(), 1);
+        assert_eq!(up.outputs[0].spec.vk, VK_ESCAPE);
+        assert!(up.outputs[0].key_up);
+        assert!(
+            mapper
+                .commit_send_result(&up.outputs, up.outputs.len())
+                .is_empty()
+        );
+        assert_eq!(mapper.physical_sides_mask(), 0);
+        assert_eq!(mapper.os_mod_down_mask(), 0);
+        assert!(mapper.synthetic_held_keys().is_empty());
+    }
+
+    #[test]
+    fn uipi_blocked_release_all_is_compensated_before_resync_on_return() {
+        let compiled =
+            CompiledRuleSet::compile(vec![chord(KEY_F1, 0, KEY_C, MOD_CONTROL)]).unwrap();
+        let mut mapper = WindowsKeyMapper::new(compiled);
+
+        let f1_down = mapper.handle_key_event(VK_F1, false, false);
+        assert!(
+            mapper
+                .commit_send_result(&f1_down.outputs, f1_down.outputs.len())
+                .is_empty()
+        );
+        assert_eq!(mapper.synthetic_held_keys(), vec![KEY_C, KEY_LEFT_CONTROL]);
+
+        // Switching to an elevated foreground window calls release_all(), but UIPI rejects SendInput (sent = 0).
+        let releases = mapper.release_all();
+        assert_eq!(releases.len(), 2);
+        mapper.record_undelivered_releases(&releases);
+
+        // While LCtrl is still pending release, sync_physical_sides_from_os must NOT mistake it for a physical hold.
+        mapper.sync_physical_sides_from_os(|vk| vk == VK_LCONTROL || vk == VK_LSHIFT);
+        assert_eq!(mapper.physical_sides_mask(), SIDE_LEFT_SHIFT);
+        assert_eq!(mapper.os_mod_down_mask(), SIDE_LEFT_SHIFT);
+
+        // Returning to a standard desktop flushes pending releases first, then re-syncs physical modifiers.
+        let compensated = mapper.take_pending_releases();
+        assert_eq!(compensated.len(), 2);
+        assert_eq!(compensated[0].spec.vk, VK_C);
+        assert!(compensated[0].key_up);
+        assert_eq!(compensated[1].spec.vk, VK_LCONTROL);
+        assert!(compensated[1].key_up);
+
+        mapper.sync_physical_sides_from_os(|vk| vk == VK_LSHIFT);
+        assert_eq!(mapper.physical_sides_mask(), SIDE_LEFT_SHIFT);
+        assert_eq!(mapper.os_mod_down_mask(), SIDE_LEFT_SHIFT);
+        assert!(mapper.take_pending_releases().is_empty());
     }
 }

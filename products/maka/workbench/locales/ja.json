@@ -4000,7 +4000,7 @@
   "desktopLeases.requestedAccess": "要求されたアクセス",
   "desktopLeases.supersedeWarning": "許可すると、「{plugin}」の現在のアクセス権は取り消されます。",
   "desktopLeases.windowsScopeHeading": "Windows での適用範囲",
-  "desktopLeases.windowsScopeNote": "通常のデスクトップウィンドウにのみ適用されます。管理者として実行されているアプリ、UAC プロンプト、システムの保護画面、一部の保護されたパスワード入力欄には適用されません。Windows で追加のプライバシー権限は不要です。",
+  "desktopLeases.windowsScopeNote": "通常のデスクトップウィンドウにのみ適用されます。管理者として実行されているアプリ、UAC プロンプト、システムの保護画面、一部の保護されたパスワード入力欄には適用されません。",
   "dictation.error.already_active": "音声入力はすでに実行中です。",
   "dictation.error.app_bundle_required": "音声入力を使うには Maka.app から起動してください。",
   "dictation.error.chat_window_required": "先にチャットウィンドウを開いてください。",
