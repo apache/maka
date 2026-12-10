@@ -204,9 +204,12 @@ export interface QuickEntry {
 export interface QuickFallback {
   readonly id: string;
   readonly title: string;
+  readonly icon?: QuickIcon | 'maka' | undefined;
+  readonly detail?: string | undefined;
   /**
    * Where the fallback appears while a query is typed on the home screen.
-   * Defaults to `'bar'`. When multiple tools offer a `'row'` fallback, the first match wins.
+   * Defaults to `'bar'`. Multiple `'row'` fallbacks appear together in registration order
+   * under a dedicated fallback section after ranked search results.
    */
   readonly placement?: 'bar' | 'row' | undefined;
   /** Shortcut bound while a query is typed on the home screen; the first matching fallback wins. */

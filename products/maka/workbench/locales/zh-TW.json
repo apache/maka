@@ -3707,6 +3707,7 @@
   "Usage limit": "用量限制",
   "Usage limits": "用量限制",
   "Usage limits unavailable": "暫時無法讀取用量限制",
+  "Use \"{query}\" with…": "對「{query}」使用…",
   "Use 90% ({count})": "使用 90%（{count}）",
   "Use 90% compaction threshold ({count} tokens)": "使用 90% 上下文壓縮閾值（{count} tokens）",
   "Use Host default": "使用 Host 預設值",
