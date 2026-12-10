@@ -38,6 +38,7 @@ export type ExternalServerStatus = {
 };
 type Status = {
   config: Config;
+  localComputerName: string;
   status: 'disabled' | 'starting' | 'connected' | 'error';
   peerId: string;
   connectedRelays: string[];
