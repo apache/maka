@@ -21,7 +21,6 @@
 
 <p align="center">
   <a href="https://maka.apache.org/zh-CN/downloads/"><img src="https://img.shields.io/badge/Apache%20Release-0.2.2%20(incubating)-blue" alt="Apache 正式版 0.2.2 (incubating)" /></a>
-  <a href="https://github.com/apache/maka/releases/tag/nightly"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fapache%2Fmaka%2Freleases%2Fdownload%2Fnightly%2Flatest.json&amp;query=%24.version&amp;label=nightly%20(test%20only)&amp;color=orange" alt="Nightly 构建（仅限测试）" /></a>
 </p>
 
 [English](README.md)
@@ -85,7 +84,5 @@ cargo build --release --locked -p maka-cli -p maka-python-runtime
 **Apache Releases**：最新获批的正式版本是 Apache Maka `0.2.2`（孵化中）。带签名的源码包才是正式 release，下载与验包步骤见[下载页面](https://maka.apache.org/zh-CN/downloads/)与 [`.github/ASF_SOURCE_RELEASE.md`](.github/ASF_SOURCE_RELEASE.md)。
 
 **便利构建**：`@maka-agent/cli` 只做按平台分发并启动原生二进制的薄封装，本身不包含运行时逻辑；各平台二进制由同一份经校验的源码归档构建，发布流程见 [packages/cli](packages/cli/README.zh-CN.md)。
-
-**Nightly 构建**：滚动更新的预发布二进制与安装脚本发布在 [GitHub Releases (`nightly`)](https://github.com/apache/maka/releases/tag/nightly)。Nightly 构建仅作为开发者测试预览，不是 ASF 官方正式发行版。
 
 Apache Maka 正在 Apache 软件基金会（ASF）孵化，详见 [DISCLAIMER](DISCLAIMER)、[LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
