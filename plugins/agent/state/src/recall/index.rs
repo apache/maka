@@ -3265,13 +3265,13 @@ fn head(
             c.query_row(
                 "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
                 params![ns_id, number(sequence)?],
-                |r| r.get(0),
+                |r| crate::session_history::read_prefix_digest(r, 0),
             )?
         }
         MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => c.query_row(
             "SELECT prefix_digest FROM agent_session_history WHERE owner=? AND session=? AND sequence=?",
             params![owner, spec.session_id, number(sequence)?],
-            |r| r.get(0),
+            |r| crate::session_history::read_prefix_digest(r, 0),
         )?,
     };
     c.execute(
@@ -4014,7 +4014,9 @@ fn catch_up_session_inner(
                 .prepare_cached(
                     "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
                 )?
-                .query_row(params![ns_id, seq], |r| r.get(0))
+                .query_row(params![ns_id, seq], |r| {
+                    crate::session_history::read_prefix_digest(r, 0)
+                })
                 .optional()?;
             if expected_digest.as_deref() != Some(digest.as_str()) {
                 return Err(invalid("Recall head digest mismatch; rebuild required"));

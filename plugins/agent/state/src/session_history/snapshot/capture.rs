@@ -189,7 +189,7 @@ impl Statement for Capture {
                     admitted.3 = true;
                 }
                 prefix = super::super::sql::chain(&prefix, sequence, &body.digest)?;
-                if prefix != row.get::<_, String>(8)? {
+                if prefix != super::super::sql::read_prefix_digest(row, 8)? {
                     return Err(invalid(
                         "snapshot source prefix index is incomplete; explicit history rebuild required",
                     ));

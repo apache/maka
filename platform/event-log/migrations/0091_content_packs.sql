@@ -18,14 +18,17 @@
 CREATE TABLE content_packs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     logical_bytes INTEGER NOT NULL CHECK(logical_bytes > 0),
-    payload BLOB NOT NULL
+    payload BLOB NOT NULL,
+    owned_by_apps INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE content_pack_state (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-    cursor_id INTEGER NOT NULL DEFAULT 0
+    cursor_id INTEGER NOT NULL DEFAULT 0,
+    ops_cursor_rowid INTEGER NOT NULL DEFAULT 0,
+    intents_cursor INTEGER NOT NULL DEFAULT 0
 );
-INSERT OR IGNORE INTO content_pack_state(singleton, cursor_id) VALUES (1, 0);
+INSERT OR IGNORE INTO content_pack_state(singleton, cursor_id, ops_cursor_rowid, intents_cursor) VALUES (1, 0, 0, 0);
 
 ALTER TABLE contents ADD COLUMN pack_id INTEGER REFERENCES content_packs(id);
 CREATE INDEX contents_pack_id ON contents(pack_id) WHERE pack_id IS NOT NULL;

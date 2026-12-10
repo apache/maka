@@ -539,7 +539,7 @@ fn read_inner(
             ],
             |row| {
                 let req_enc: i64 = row.get(3)?;
-                let request_json = crate::content::decode_inline_text(row.get_ref(2)?, req_enc)
+                let request_json = crate::content::decode_inline_text_with_conn(connection, row.get_ref(2)?, req_enc)
                     .map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
                             2,

@@ -200,7 +200,7 @@ pub(crate) fn checked_source_range(
                 .query_row(
                     "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
                     params![ns_id, sequence],
-                    |r| r.get(0),
+                    |r| crate::session_history::read_prefix_digest(r, 0),
                 )
                 .optional()?,
             None => None,
@@ -699,7 +699,7 @@ fn search_inner(
                AND (?6 IS NULL OR ns.session=?7)
                AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
                AND rh.digest <> COALESCE(
-                 (SELECT h.prefix_digest FROM agent_session_history h WHERE h.namespace_id=ns.id AND h.sequence=rh.sequence),
+                 (SELECT CASE WHEN typeof(h.prefix_digest)='blob' THEN 'sha256:' || lower(hex(h.prefix_digest)) ELSE h.prefix_digest END FROM agent_session_history h WHERE h.namespace_id=ns.id AND h.sequence=rh.sequence),
                  ''
                )",
         )?;

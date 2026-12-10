@@ -216,7 +216,7 @@ impl Query for Read {
                     admission: row.get(8)?,
                     step: row.get(9)?,
                     attempt: row.get(10)?,
-                    expected: row.get(11)?,
+                    expected: sql::read_optional_prefix_digest(row, 11)?,
                 })
             })?;
             if length > MAX_BYTES as u64 && !output.facts.is_empty() {
@@ -291,7 +291,7 @@ impl Query for Read {
                         )?
                         .query_row(
                             params![&owner_key, &output.session, sql::bind_u64(after)?],
-                            |row| row.get(0),
+                            |row| sql::read_prefix_digest(row, 0),
                         )
                         .optional()?;
                     match previous {

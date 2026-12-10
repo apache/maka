@@ -883,6 +883,27 @@ pub fn decode(
     }
 }
 
+/// Decode an inline encoded JSON column (`BLOB` or `TEXT`) supporting solid packs (`0..=4`).
+pub fn decode_inline_text_with_conn(
+    connection: &rusqlite::Connection,
+    value: ValueRef<'_>,
+    encoding: i64,
+) -> Result<String, StoreError> {
+    if encoding == ENCODING_PACKED {
+        let ValueRef::Blob(bytes) = value else {
+            return Err(StoreError::InvalidTransition(format!(
+                "unexpected packed inline payload storage class {:?}",
+                value.data_type()
+            )));
+        };
+        let decoded = packs::decode_packed_with_conn(connection, bytes, None)?;
+        return String::from_utf8(decoded).map_err(|err| {
+            StoreError::InvalidTransition(format!("packed inline payload is not valid UTF-8: {err}"))
+        });
+    }
+    decode_inline_text(value, encoding)
+}
+
 /// Decode an inline encoded JSON column (`BLOB` or `TEXT`) using `encoding` (`0..=3`).
 pub fn decode_inline_text(value: ValueRef<'_>, encoding: i64) -> Result<String, StoreError> {
     let bytes = match value {

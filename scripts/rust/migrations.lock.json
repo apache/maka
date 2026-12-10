@@ -56,7 +56,7 @@
       },
       "platform/event-log/migrations/0091_content_packs.sql": {
         "version": 91,
-        "sha384": "f12a51626225340cc94687c55c377dacd4e9b8a88abe8f6aa351782f9c29e71252f9335b1807f08474f7198aa90483b0"
+        "sha384": "21c689217448ca7007366bde14830679631030375993ec71109c3a4bc6916880bef4cb984371fb0248ee44978bd21fe9"
       },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
@@ -360,7 +360,7 @@
       },
       "plugins/agent/state/migrations/0090_normalize_runtime_storage.sql": {
         "version": 90,
-        "sha384": "fc944d08af52a398c542237808b4a35dcec2b7da9b6096faf1fbded422615ab870fdada0ccb1f989d9bf0490259c2a18"
+        "sha384": "b8997cd36572b368034ae34decc4ed356da15be24486faa3c1aa6d49cc817df688cbc9f01163fc387f8c2e8b2724db31"
       }
     },
     "checkpoint-repository": {

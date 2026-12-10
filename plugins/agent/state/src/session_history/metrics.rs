@@ -331,7 +331,7 @@ impl Query for ReadMainModelUsage {
              LEFT JOIN agent_facts f ON r.cache_read=0 AND f.sequence=r.sequence
              LEFT JOIN contents b ON b.id=f.body_content_id
              WHERE h.namespace_id=?1 AND h.run=?2 AND h.sequence<=?3
-               AND h.kind='model_attempt_prepared' AND u.purpose=?4",
+               AND h.kind='model_attempt_prepared' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND u.purpose=?4",
         )?;
         let mut rows = statement.query(params![
             namespace_id,
@@ -542,6 +542,7 @@ impl Query for ReadRequestTraces {
                           AND u.run=h.run AND u.admission_sequence=h.sequence
                      WHERE h.namespace_id=?1 AND h.run=?2
                        AND h.kind IN ('model_attempt_prepared','proactive_summary_prepared')
+                       AND h.kind NOT IN ('cell','external_task_observed','external_effect')
                        AND h.sequence>?3 AND h.sequence<=?4 ORDER BY h.sequence LIMIT ?5",
                     )?;
                     let mut rows = statement.query(params![
@@ -934,7 +935,7 @@ fn live(
         Selection::LatestSuccess => "model_closed",
         Selection::LatestRequest => "model_attempt_prepared",
     };
-    let mut statement = c.prepare_cached("SELECT c.admission_sequence,h.run,h.step,h.attempt,(SELECT p.fact_id FROM agent_session_history p WHERE p.namespace_id=h.namespace_id AND p.sequence=c.admission_sequence AND p.run=h.run AND p.step=h.step AND p.attempt=h.attempt AND p.kind IN ('model_attempt_prepared','proactive_summary_prepared')),c.request,c.source,c.kind,c.namespace_id,c.run,c.purpose,c.origin_json FROM agent_session_history h INDEXED BY agent_session_history_kind LEFT JOIN agent_usage_calls c ON c.request='model:'||h.run||':'||h.attempt WHERE h.namespace_id=? AND h.kind=? AND h.sequence<=? AND h.admission_sequence>? ORDER BY h.sequence DESC")?;
+    let mut statement = c.prepare_cached("SELECT c.admission_sequence,h.run,h.step,h.attempt,(SELECT p.fact_id FROM agent_session_history p WHERE p.namespace_id=h.namespace_id AND p.sequence=c.admission_sequence AND p.run=h.run AND p.step=h.step AND p.attempt=h.attempt AND p.kind IN ('model_attempt_prepared','proactive_summary_prepared')),c.request,c.source,c.kind,c.namespace_id,c.run,c.purpose,maka_content_text(c.origin_json,c.origin_encoding) FROM agent_session_history h INDEXED BY agent_session_history_kind LEFT JOIN agent_usage_calls c ON c.request='model:'||h.run||':'||h.attempt WHERE h.namespace_id=? AND h.kind=? AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.sequence<=? AND h.admission_sequence>? ORDER BY h.sequence DESC")?;
     let mut rows = statement.query(params![
         namespace_id,
         kind,
@@ -1010,7 +1011,7 @@ fn live(
         if !accepted(selection, &closed) {
             continue;
         }
-        let step_sequence: u64 = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='step_prepared' AND sequence<=? ORDER BY sequence LIMIT 1",params![namespace_id,run.to_string(),step.to_string(),sql::bind_u64(prepared)?],|r|sql::read_u64(r,0))?;
+        let step_sequence: u64 = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='step_prepared' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? ORDER BY sequence LIMIT 1",params![namespace_id,run.to_string(),step.to_string(),sql::bind_u64(prepared)?],|r|sql::read_u64(r,0))?;
         let item = sql::item(c, &history.namespace, cut, step_sequence)?
             .ok_or_else(|| invalid("metrics original StepPrepared is missing"))?;
         let Fact::StepPrepared {
@@ -1096,7 +1097,7 @@ fn live_closed(
          LEFT JOIN contents b ON b.id=f.body_content_id
          LEFT JOIN agent_usage_results r ON r.request=?1 AND r.sequence=h.sequence
          WHERE h.namespace_id=?2 AND h.run=?3 AND h.step=?4
-           AND h.kind='model_closed' AND h.attempt=?5 AND h.sequence<=?6
+           AND h.kind='model_closed' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.attempt=?5 AND h.sequence<=?6
          ORDER BY h.sequence DESC LIMIT 1",
             params![
                 request,
@@ -1200,7 +1201,7 @@ fn live_model_time(
     else {
         return Ok(None);
     };
-    let row:Option<(String,u32,i64)>=c.query_row("SELECT f.id,f.schema_version,f.at FROM agent_session_history h INDEXED BY agent_session_history_run LEFT JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind=? AND h.attempt=? AND h.sequence<=? ORDER BY h.sequence LIMIT 1",params![namespace_id,run.to_string(),step.to_string(),kind,attempt.to_string(),sql::bind_u64(cut.through_sequence)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let row:Option<(String,u32,i64)>=c.query_row("SELECT f.id,f.schema_version,f.at FROM agent_session_history h INDEXED BY agent_session_history_run LEFT JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind=? AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.attempt=? AND h.sequence<=? ORDER BY h.sequence LIMIT 1",params![namespace_id,run.to_string(),step.to_string(),kind,attempt.to_string(),sql::bind_u64(cut.through_sequence)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     row.map(|(id, schema, at)| {
         let _: FactId = sql::identity(id)?;
         if schema != SCHEMA_VERSION || at < 0 {
@@ -1476,7 +1477,7 @@ fn changes(
        AND NOT (h.kind='model_attempt_admitted' AND EXISTS(
            SELECT 1 FROM agent_session_history p INDEXED BY agent_session_history_run
            WHERE p.namespace_id=h.namespace_id AND p.run=h.run AND p.step=h.step
-             AND p.attempt=h.attempt AND p.kind='proactive_summary_prepared'))) OR h.kind IN ('tool_result_accepted','local_tool_returned','host_tool_result_recorded','external_task_observed','external_effect','cell','tools_loaded') THEN 1 ELSE 0 END),0),coalesce(max(h.kind='context_compacted'),0) FROM agent_session_history h WHERE h.namespace_id=?1 AND h.sequence>?2 AND h.sequence<=?3 AND h.admission_sequence>?4",params![namespace_id,sql::bind_u64(after)?,sql::bind_u64(cut.through_sequence)?,sql::bind_u64(segment.after_admission)?,run,step,attempt],|r|Ok((r.get(0)?,r.get(1)?)))?,
+             AND p.attempt=h.attempt AND p.kind='proactive_summary_prepared' AND p.kind NOT IN ('cell','external_task_observed','external_effect')))) OR h.kind IN ('tool_result_accepted','local_tool_returned','host_tool_result_recorded','external_task_observed','external_effect','cell','tools_loaded') THEN 1 ELSE 0 END),0),coalesce(max(h.kind='context_compacted'),0) FROM agent_session_history h WHERE h.namespace_id=?1 AND h.sequence>?2 AND h.sequence<=?3 AND h.admission_sequence>?4",params![namespace_id,sql::bind_u64(after)?,sql::bind_u64(cut.through_sequence)?,sql::bind_u64(segment.after_admission)?,run,step,attempt],|r|Ok((r.get(0)?,r.get(1)?)))?,
             None => (false, false),
         },
         HistoryDataSource::Snapshot(snapshot)=>{
@@ -1586,7 +1587,7 @@ fn latest_checkpoint(
             else {
                 return Ok(None);
             };
-            let sequence: Option<u64> = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='context_compacted' AND sequence<=? AND admission_sequence>? ORDER BY sequence DESC LIMIT 1", params![namespace_id, sql::bind_u64(cut.through_sequence)?, sql::bind_u64(segment.after_admission)?], |row| sql::read_u64(row, 0)).optional()?;
+            let sequence: Option<u64> = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='context_compacted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? AND admission_sequence>? ORDER BY sequence DESC LIMIT 1", params![namespace_id, sql::bind_u64(cut.through_sequence)?, sql::bind_u64(segment.after_admission)?], |row| sql::read_u64(row, 0)).optional()?;
             sequence
                 .map(|sequence| sql::item(c, &history.namespace, cut, sequence))
                 .transpose()

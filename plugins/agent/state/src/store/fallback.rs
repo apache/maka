@@ -143,7 +143,7 @@ fn prepared(c: &Connection, scope: &Scope, step: StepId) -> Result<PreparedStep,
         Option<u32>,
     );
     let row:Option<ProviderObservationRow>=c.query_row(
-        "SELECT h.sequence,h.fact_id,f.id,f.run,f.revision,f.schema_version FROM agent_session_history h INDEXED BY agent_session_history_run LEFT JOIN agent_facts f ON f.sequence=h.sequence WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind='step_prepared' AND h.sequence<=? ORDER BY h.sequence LIMIT 1",
+        "SELECT h.sequence,h.fact_id,f.id,f.run,f.revision,f.schema_version FROM agent_session_history h INDEXED BY agent_session_history_run LEFT JOIN agent_facts f ON f.sequence=h.sequence WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind='step_prepared' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.sequence<=? ORDER BY h.sequence LIMIT 1",
         params![scope.namespace_id,scope.run.to_string(),step.to_string(),scope.sequence],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
     ).optional()?;
     let (sequence, id, f_id, run, revision, schema) =
@@ -322,7 +322,7 @@ fn compacted(
     let Some(baseline) = &view.baseline else {
         return Ok(false);
     };
-    let id:Option<String>=c.query_row("SELECT fact_id FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step IS NULL AND kind='context_compacted' AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![scope.namespace_id,scope.run.to_string(),scope.sequence],|r|r.get(0)).optional()?;
+    let id:Option<String>=c.query_row("SELECT fact_id FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step IS NULL AND kind='context_compacted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![scope.namespace_id,scope.run.to_string(),scope.sequence],|r|r.get(0)).optional()?;
     let id: FactId =
         serde_json::from_value(serde_json::Value::String(id.ok_or_else(|| {
             invalid("compaction baseline has no actual canonical checkpoint")
@@ -564,6 +564,7 @@ impl Query for ReadySummary {
                 "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
                  WHERE namespace_id=?1 AND run=?2 AND step=?3
                    AND kind IN ('step_prepared','proactive_summary_prepared')
+                   AND kind NOT IN ('cell','external_task_observed','external_effect')
                  ORDER BY sequence LIMIT 1",
                 params![namespace_id, run.to_string(), attempt.step.to_string()],
                 |r| r.get(0),
@@ -575,7 +576,7 @@ impl Query for ReadySummary {
         let superseded: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run
              WHERE namespace_id=?1 AND run=?2 AND step IS NULL
-               AND kind='context_compacted' AND sequence>?3)",
+               AND kind='context_compacted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence>?3)",
             params![namespace_id, run.to_string(), prepared_seq],
             |r| r.get(0),
         )?;
@@ -665,13 +666,13 @@ pub(crate) fn deferred_summary(
             "deferred compaction requires its actual known successful private Summary",
         ));
     }
-    let admitted: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM agent_session_history h INDEXED BY agent_session_history_run JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind='model_attempt_admitted' AND h.attempt=? AND h.sequence>? AND h.sequence<? AND f.schema_version=?)",params![scope.namespace_id,view.run.to_string(),summary_step.to_string(),marker.to_string(),summary.sequence,current.sequence,SCHEMA_VERSION],|r|r.get(0))?;
+    let admitted: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM agent_session_history h INDEXED BY agent_session_history_run JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind='model_attempt_admitted' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.attempt=? AND h.sequence>? AND h.sequence<? AND f.schema_version=?)",params![scope.namespace_id,view.run.to_string(),summary_step.to_string(),marker.to_string(),summary.sequence,current.sequence,SCHEMA_VERSION],|r|r.get(0))?;
     if !admitted {
         return Err(invalid(
             "deferred Summary has no actual original model admission",
         ));
     }
-    let (id,schema,revision):(String,u32,i64)=c.query_row("SELECT f.id,f.schema_version,f.revision FROM agent_session_history h INDEXED BY agent_session_history_run JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind='model_closed' AND h.attempt=? AND h.sequence<? ORDER BY h.sequence DESC LIMIT 1",params![scope.namespace_id,view.run.to_string(),summary_step.to_string(),marker.to_string(),current.sequence],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let (id,schema,revision):(String,u32,i64)=c.query_row("SELECT f.id,f.schema_version,f.revision FROM agent_session_history h INDEXED BY agent_session_history_run JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind='model_closed' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.attempt=? AND h.sequence<? ORDER BY h.sequence DESC LIMIT 1",params![scope.namespace_id,view.run.to_string(),summary_step.to_string(),marker.to_string(),current.sequence],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     if schema != SCHEMA_VERSION || revision <= 0 || revision as u64 > scope.revision {
         return Err(invalid(
             "deferred Summary closure is outside its actual original prefix",
@@ -710,7 +711,7 @@ pub(crate) fn deferred_summary(
     if saving_for_next_run {
         return Ok((summary.request, attempt));
     }
-    let attempted: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='model_attempt_prepared' AND sequence<=?)",params![scope.namespace_id,view.run.to_string(),current.request.step.to_string(),scope.sequence],|r|r.get(0))?;
+    let attempted: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='model_attempt_prepared' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=?)",params![scope.namespace_id,view.run.to_string(),current.request.step.to_string(),scope.sequence],|r|r.get(0))?;
     if attempted {
         let main = view
             .current_attempt
@@ -924,7 +925,7 @@ pub(crate) fn progress_in_snapshot(
     }
     let anchor = match budget.request.accounting.purpose {
         ModelPurpose::Summary => {
-            let closure: Option<(i64,String)> = c.query_row("SELECT sequence,fact_id FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='model_closed' AND attempt=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![scope.namespace_id,scope.run.to_string(),old_step.to_string(),marker.to_string(),scope.sequence],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let closure: Option<(i64,String)> = c.query_row("SELECT sequence,fact_id FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='model_closed' AND kind NOT IN ('cell','external_task_observed','external_effect') AND attempt=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![scope.namespace_id,scope.run.to_string(),old_step.to_string(),marker.to_string(),scope.sequence],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             let Some((sequence, id)) = closure else {
                 return Ok(None);
             };
@@ -1002,7 +1003,7 @@ pub(crate) fn progress_in_snapshot(
                 .ok_or_else(|| invalid("compaction budget has no original Frozen Main"))?
         }
         ModelPurpose::Main => {
-            let row: Option<(i64,String)> = c.query_row("SELECT sequence,fact_id FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='attempt_recovery_recorded' AND attempt=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![scope.namespace_id,scope.run.to_string(),old_step.to_string(),marker.to_string(),scope.sequence],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let row: Option<(i64,String)> = c.query_row("SELECT sequence,fact_id FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='attempt_recovery_recorded' AND kind NOT IN ('cell','external_task_observed','external_effect') AND attempt=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![scope.namespace_id,scope.run.to_string(),old_step.to_string(),marker.to_string(),scope.sequence],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             let Some((sequence, id)) = row else {
                 return Ok(None);
             };
@@ -1011,7 +1012,7 @@ pub(crate) fn progress_in_snapshot(
             {
                 return Ok(None);
             }
-            let closure:Option<(String,u32,i64,Option<String>)>=c.query_row("SELECT f.id,f.schema_version,f.revision,r.outcome FROM agent_session_history h INDEXED BY agent_session_history_run JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run LEFT JOIN agent_usage_results r ON r.request='model:'||h.run||':'||h.attempt AND r.sequence=h.sequence WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind='model_closed' AND h.attempt=? AND h.sequence<=? ORDER BY h.sequence DESC LIMIT 1",params![scope.namespace_id,scope.run.to_string(),old_step.to_string(),marker.to_string(),scope.sequence],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+            let closure:Option<(String,u32,i64,Option<String>)>=c.query_row("SELECT f.id,f.schema_version,f.revision,r.outcome FROM agent_session_history h INDEXED BY agent_session_history_run JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run LEFT JOIN agent_usage_results r ON r.request='model:'||h.run||':'||h.attempt AND r.sequence=h.sequence WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind='model_closed' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.attempt=? AND h.sequence<=? ORDER BY h.sequence DESC LIMIT 1",params![scope.namespace_id,scope.run.to_string(),old_step.to_string(),marker.to_string(),scope.sequence],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             if let Some((id, schema, revision, outcome)) = closure {
                 let _: FactId = serde_json::from_value(serde_json::Value::String(id))?;
                 if schema != SCHEMA_VERSION || revision <= 0 || revision as u64 > scope.revision {
@@ -1042,7 +1043,7 @@ pub(crate) fn progress_in_snapshot(
     }
     let through = i64::try_from(captured.current.through_sequence)
         .map_err(|_| invalid("compaction progress source exceeds SQLite range"))?;
-    let mut statement=c.prepare_cached("SELECT sequence,fact_id FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='tool_result_accepted' AND run=? AND sequence>? AND sequence<=? ORDER BY sequence")?;
+    let mut statement=c.prepare_cached("SELECT sequence,fact_id FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='tool_result_accepted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND run=? AND sequence>? AND sequence<=? ORDER BY sequence")?;
     let mut rows = statement.query(params![
         scope.namespace_id,
         scope.run.to_string(),
@@ -1077,7 +1078,7 @@ fn message_progress(
     through: i64,
 ) -> Result<Option<FactId>, StoreError> {
     use crate::queue::{DeliveryTarget, Event, QueueEdit};
-    let mut statement=c.prepare_cached("SELECT h.sequence,h.fact_id,h.step,q.revision,b.content_sha256,maka_content_bytes(b.payload,b.encoding) FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_queue_events q ON q.session=? AND q.id=h.fact_id JOIN contents b ON b.id=q.body_content_id WHERE h.namespace_id=? AND h.kind='step_prepared' AND h.run=? AND h.sequence>? AND (h.sequence<=? OR h.sequence=?) ORDER BY h.sequence")?;
+    let mut statement=c.prepare_cached("SELECT h.sequence,h.fact_id,h.step,q.revision,b.content_sha256,maka_content_bytes(b.payload,b.encoding) FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_queue_events q ON q.session=? AND q.id=h.fact_id JOIN contents b ON b.id=q.body_content_id WHERE h.namespace_id=? AND h.kind='step_prepared' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.run=? AND h.sequence>? AND (h.sequence<=? OR h.sequence=?) ORDER BY h.sequence")?;
     let mut rows = statement.query(params![
         scope.session,
         scope.namespace_id,

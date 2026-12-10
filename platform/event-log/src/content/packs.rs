@@ -538,11 +538,527 @@ pub(crate) fn sweep_orphan_packs(conn: &mut Connection) -> Result<usize, StoreEr
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let deleted = tx.execute(
         "DELETE FROM content_packs
-         WHERE NOT EXISTS(SELECT 1 FROM contents c WHERE c.pack_id = content_packs.id)",
+         WHERE owned_by_apps = 0
+           AND NOT EXISTS(SELECT 1 FROM contents c WHERE c.pack_id = content_packs.id)",
         [],
     )?;
     tx.commit().map_err(StoreError::CommitUnknown)?;
     Ok(deleted)
+}
+
+fn insert_app_pack(
+    c: &Connection,
+    logical_len: usize,
+    compressed: &[u8],
+    entries: &[(usize, usize)],
+) -> Result<Vec<[u8; PACK_POINTER_BYTES]>, StoreError> {
+    let logical_i64 = i64::try_from(logical_len)
+        .map_err(|_| StoreError::InvalidTransition("app pack logical_bytes overflow".into()))?;
+    let tag = pack_tag(compressed);
+    c.prepare_cached(
+        "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps) VALUES (?1, ?2, 1)",
+    )?
+    .execute(params![logical_i64, compressed])?;
+    let pack_id = c.last_insert_rowid();
+    let mut ptrs = Vec::with_capacity(entries.len());
+    for &(offset, len) in entries {
+        ptrs.push(
+            PackPointer {
+                pack_id,
+                offset,
+                len,
+                tag,
+            }
+            .encode()?,
+        );
+    }
+    Ok(ptrs)
+}
+
+pub(crate) fn migrate_v91_app_tables(c: &Connection) -> Result<(), StoreError> {
+    let file_backed = c.path().is_some_and(|p| !p.is_empty());
+    let saved_views: Vec<(String, String)> = c
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type='view' AND sql IS NOT NULL ORDER BY rowid")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let saved_triggers: Vec<(String, String)> = c
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL ORDER BY rowid")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+
+    for (name, _) in &saved_triggers {
+        c.execute(&format!(r#"DROP TRIGGER "{name}""#), [])?;
+    }
+    for (name, _) in &saved_views {
+        c.execute(&format!(r#"DROP VIEW "{name}""#), [])?;
+    }
+
+    // 1. Rebuild application_operations allowing encoding=4 and solid-packing settled rows.
+    c.execute_batch(
+        r#"CREATE TABLE "application_operations_v91" (
+             deployment TEXT NOT NULL,
+             namespace TEXT NOT NULL,
+             operation TEXT NOT NULL,
+             source_revision INTEGER NOT NULL,
+             request_json BLOB NOT NULL,
+             request_encoding INTEGER NOT NULL DEFAULT 0 CHECK(request_encoding IN (0, 1, 2, 3, 4)),
+             outcome_content_id INTEGER REFERENCES contents(id),
+             outcome_json TEXT NOT NULL CHECK(json_valid(outcome_json)),
+             cleanup_json TEXT NOT NULL CHECK(json_valid(cleanup_json)),
+             contract_digest TEXT NOT NULL REFERENCES application_operation_contracts(digest),
+             PRIMARY KEY(deployment, namespace, operation),
+             CHECK(request_encoding != 0 OR json_valid(CAST(request_json AS TEXT)))
+         );"#,
+    )?;
+    {
+        struct OpRow {
+            deployment: String,
+            namespace: String,
+            operation: String,
+            source_revision: i64,
+            request_bytes: Vec<u8>,
+            request_encoding: i64,
+            outcome_content_id: Option<i64>,
+            outcome_json: String,
+            cleanup_json: String,
+            contract_digest: String,
+        }
+        let mut select = c.prepare(
+            "SELECT deployment, namespace, operation, source_revision,
+                    request_json, request_encoding,
+                    outcome_content_id, outcome_json, cleanup_json, contract_digest
+             FROM application_operations ORDER BY rowid",
+        )?;
+        let mut insert = c.prepare(
+            "INSERT INTO application_operations_v91(
+                 deployment, namespace, operation, source_revision,
+                 request_json, request_encoding,
+                 outcome_content_id, outcome_json, cleanup_json, contract_digest
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        let mut pending: Vec<OpRow> = Vec::new();
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let mut slices: Vec<(usize, usize)> = Vec::new();
+        let mut stored_sum = 0usize;
+
+        let flush_ops = |c: &Connection,
+                         insert: &mut rusqlite::Statement<'_>,
+                         pending: &mut Vec<OpRow>,
+                         raw_buf: &mut Vec<u8>,
+                         slices: &mut Vec<(usize, usize)>,
+                         stored_sum: &mut usize|
+         -> Result<(), StoreError> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let can_pack = file_backed && pending.len() >= 16 && !raw_buf.is_empty();
+            let ptrs = if can_pack {
+                let comp = zstd::bulk::compress(raw_buf, PACK_ZSTD_LEVEL)?;
+                let new_sz = comp.len() + pending.len() * PACK_POINTER_BYTES;
+                if new_sz.saturating_mul(10) < (*stored_sum).saturating_mul(9) {
+                    Some(insert_app_pack(c, raw_buf.len(), &comp, slices)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            raw_buf.clear();
+            slices.clear();
+            for (idx, row) in pending.drain(..).enumerate() {
+                let (payload_ref, enc): (&[u8], i64) = match &ptrs {
+                    Some(p) => (p[idx].as_slice(), ENCODING_PACKED),
+                    None => (row.request_bytes.as_slice(), row.request_encoding),
+                };
+                insert.execute(params![
+                    row.deployment,
+                    row.namespace,
+                    row.operation,
+                    row.source_revision,
+                    payload_ref,
+                    enc,
+                    row.outcome_content_id,
+                    row.outcome_json,
+                    row.cleanup_json,
+                    row.contract_digest,
+                ])?;
+            }
+            *stored_sum = 0;
+            Ok(())
+        };
+
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let req_enc: i64 = row.get(5)?;
+            let req_val = row.get_ref(4)?;
+            let req_bytes = match req_val {
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
+                _ => return Err(StoreError::InvalidTransition("unexpected operation request_json".into())),
+            };
+            let decoded = super::decode_inline_text(req_val, req_enc)?;
+            let offset = raw_buf.len();
+            let len = decoded.len();
+            if !pending.is_empty()
+                && (pending.len() >= PACK_MAX_ROWS
+                    || raw_buf.len().saturating_add(len) > PACK_TARGET_LOGICAL_BYTES)
+            {
+                flush_ops(c, &mut insert, &mut pending, &mut raw_buf, &mut slices, &mut stored_sum)?;
+            }
+            let offset = if pending.is_empty() { 0 } else { offset };
+            stored_sum = stored_sum.saturating_add(req_bytes.len());
+            raw_buf.extend_from_slice(decoded.as_bytes());
+            slices.push((offset, len));
+            pending.push(OpRow {
+                deployment: row.get(0)?,
+                namespace: row.get(1)?,
+                operation: row.get(2)?,
+                source_revision: row.get(3)?,
+                request_bytes: req_bytes,
+                request_encoding: req_enc,
+                outcome_content_id: row.get(6)?,
+                outcome_json: row.get(7)?,
+                cleanup_json: row.get(8)?,
+                contract_digest: row.get(9)?,
+            });
+        }
+        flush_ops(c, &mut insert, &mut pending, &mut raw_buf, &mut slices, &mut stored_sum)?;
+    }
+    c.execute_batch(
+        "DROP TABLE application_operations;
+         ALTER TABLE application_operations_v91 RENAME TO application_operations;
+         CREATE INDEX operation_content_refs ON application_operations(outcome_content_id)
+         WHERE outcome_content_id IS NOT NULL;",
+    )?;
+
+    // 2. Rebuild application_intents allowing encoding=4 and solid-packing reference & recovery JSON.
+    let saved_seq: Option<i64> = c
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'application_intents'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    c.execute_batch(
+        r#"CREATE TABLE "application_intents_v91" (
+             cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+             deployment TEXT NOT NULL,
+             consumer TEXT NOT NULL CHECK(json_valid(consumer)),
+             operation TEXT NOT NULL,
+             source_revision INTEGER NOT NULL,
+             reference_json BLOB NOT NULL,
+             reference_encoding INTEGER NOT NULL DEFAULT 0 CHECK(reference_encoding IN (0, 1, 2, 3, 4)),
+             recovery_json BLOB NOT NULL DEFAULT X'6e756c6c',
+             recovery_encoding INTEGER NOT NULL DEFAULT 0 CHECK(recovery_encoding IN (0, 1, 2, 3, 4)),
+             UNIQUE(deployment, consumer, operation),
+             CHECK(reference_encoding != 0 OR json_valid(CAST(reference_json AS TEXT))),
+             CHECK(recovery_encoding != 0 OR json_valid(CAST(recovery_json AS TEXT)))
+         );"#,
+    )?;
+    {
+        struct IntentRow {
+            cursor: i64,
+            deployment: String,
+            consumer: String,
+            operation: String,
+            source_revision: i64,
+            ref_bytes: Vec<u8>,
+            ref_enc: i64,
+            rec_bytes: Vec<u8>,
+            rec_enc: i64,
+        }
+        let mut select = c.prepare(
+            "SELECT cursor, deployment, consumer, operation, source_revision,
+                    reference_json, reference_encoding, recovery_json, recovery_encoding
+             FROM application_intents ORDER BY cursor",
+        )?;
+        let mut insert = c.prepare(
+            "INSERT INTO application_intents_v91(
+                 cursor, deployment, consumer, operation, source_revision,
+                 reference_json, reference_encoding, recovery_json, recovery_encoding
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        let mut pending: Vec<IntentRow> = Vec::new();
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let mut slices: Vec<(usize, usize)> = Vec::new();
+        let mut stored_sum = 0usize;
+
+        let flush_intents = |c: &Connection,
+                             insert: &mut rusqlite::Statement<'_>,
+                             pending: &mut Vec<IntentRow>,
+                             raw_buf: &mut Vec<u8>,
+                             slices: &mut Vec<(usize, usize)>,
+                             stored_sum: &mut usize|
+         -> Result<(), StoreError> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let can_pack = file_backed && pending.len() >= 16 && !raw_buf.is_empty();
+            let ptrs = if can_pack {
+                let comp = zstd::bulk::compress(raw_buf, PACK_ZSTD_LEVEL)?;
+                let new_sz = comp.len() + slices.len() * PACK_POINTER_BYTES;
+                if new_sz.saturating_mul(10) < (*stored_sum).saturating_mul(9) {
+                    Some(insert_app_pack(c, raw_buf.len(), &comp, slices)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            raw_buf.clear();
+            slices.clear();
+            for (idx, row) in pending.drain(..).enumerate() {
+                let (ref_p, ref_e, rec_p, rec_e): (&[u8], i64, &[u8], i64) = match &ptrs {
+                    Some(p) => (
+                        p[idx * 2].as_slice(),
+                        ENCODING_PACKED,
+                        p[idx * 2 + 1].as_slice(),
+                        ENCODING_PACKED,
+                    ),
+                    None => (
+                        row.ref_bytes.as_slice(),
+                        row.ref_enc,
+                        row.rec_bytes.as_slice(),
+                        row.rec_enc,
+                    ),
+                };
+                insert.execute(params![
+                    row.cursor,
+                    row.deployment,
+                    row.consumer,
+                    row.operation,
+                    row.source_revision,
+                    ref_p,
+                    ref_e,
+                    rec_p,
+                    rec_e,
+                ])?;
+            }
+            *stored_sum = 0;
+            Ok(())
+        };
+
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let ref_enc: i64 = row.get(6)?;
+            let rec_enc: i64 = row.get(8)?;
+            let ref_val = row.get_ref(5)?;
+            let rec_val = row.get_ref(7)?;
+            let ref_bytes = match ref_val {
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
+                _ => return Err(StoreError::InvalidTransition("unexpected intent reference_json".into())),
+            };
+            let rec_bytes = match rec_val {
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
+                _ => return Err(StoreError::InvalidTransition("unexpected intent recovery_json".into())),
+            };
+            let ref_text = super::decode_inline_text(ref_val, ref_enc)?;
+            let rec_text = super::decode_inline_text(rec_val, rec_enc)?;
+            let added = ref_text.len() + rec_text.len();
+            if !pending.is_empty()
+                && (pending.len() >= PACK_MAX_ROWS / 2
+                    || raw_buf.len().saturating_add(added) > PACK_TARGET_LOGICAL_BYTES)
+            {
+                flush_intents(c, &mut insert, &mut pending, &mut raw_buf, &mut slices, &mut stored_sum)?;
+            }
+            stored_sum = stored_sum
+                .saturating_add(ref_bytes.len())
+                .saturating_add(rec_bytes.len());
+            let o1 = raw_buf.len();
+            raw_buf.extend_from_slice(ref_text.as_bytes());
+            slices.push((o1, ref_text.len()));
+            let o2 = raw_buf.len();
+            raw_buf.extend_from_slice(rec_text.as_bytes());
+            slices.push((o2, rec_text.len()));
+            pending.push(IntentRow {
+                cursor: row.get(0)?,
+                deployment: row.get(1)?,
+                consumer: row.get(2)?,
+                operation: row.get(3)?,
+                source_revision: row.get(4)?,
+                ref_bytes,
+                ref_enc,
+                rec_bytes,
+                rec_enc,
+            });
+        }
+        flush_intents(c, &mut insert, &mut pending, &mut raw_buf, &mut slices, &mut stored_sum)?;
+    }
+    c.execute_batch(
+        "DROP TABLE application_intents;
+         ALTER TABLE application_intents_v91 RENAME TO application_intents;
+         CREATE INDEX application_intent_history ON application_intents(deployment, consumer, cursor);",
+    )?;
+    if let Some(seq) = saved_seq {
+        c.execute(
+            "INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES('application_intents', ?1)",
+            [seq],
+        )?;
+    }
+
+    let max_op_rowid: i64 = c.query_row(
+        "SELECT COALESCE(MAX(rowid), 0) FROM application_operations",
+        [],
+        |r| r.get(0),
+    )?;
+    let max_intent_cursor: i64 = c.query_row(
+        "SELECT COALESCE(MAX(cursor), 0) FROM application_intents",
+        [],
+        |r| r.get(0),
+    )?;
+    c.execute(
+        "UPDATE content_pack_state SET ops_cursor_rowid = ?1, intents_cursor = ?2 WHERE singleton = 1",
+        params![max_op_rowid, max_intent_cursor],
+    )?;
+
+    for (_, sql) in &saved_views {
+        c.execute_batch(sql)?;
+    }
+    for (_, sql) in &saved_triggers {
+        c.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
+/// Pack newly accumulated application_operations & application_intents rows during compact_storage().
+pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<bool, StoreError> {
+    if conn.path().is_none_or(|p| p.is_empty()) || !has_pack_tables(conn)? {
+        return Ok(false);
+    }
+    let (ops_cursor, intents_cursor): (i64, i64) = conn
+        .prepare_cached(
+            "SELECT ops_cursor_rowid, intents_cursor FROM content_pack_state WHERE singleton = 1",
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+
+    // Try one batch of application_operations
+    let op_rows: Vec<(i64, Vec<u8>, i64)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT rowid, request_json, request_encoding
+             FROM application_operations
+             WHERE rowid > ?1 AND request_encoding IN (0, 1, 2, 3)
+             ORDER BY rowid ASC LIMIT 1024",
+        )?;
+        stmt.query_map([ops_cursor], |r| {
+            let raw = match r.get_ref(1)? {
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
+                _ => Vec::new(),
+            };
+            Ok((r.get(0)?, raw, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    if op_rows.len() >= 64 {
+        let mut raw_buf = Vec::new();
+        let mut slices = Vec::new();
+        let mut rowids = Vec::new();
+        let mut stored_sum = 0usize;
+        let mut next_cursor = ops_cursor;
+        for (rowid, bytes, enc) in op_rows {
+            let text = super::decode_inline_text(rusqlite::types::ValueRef::Blob(&bytes), enc)?;
+            if !rowids.is_empty() && raw_buf.len().saturating_add(text.len()) > PACK_TARGET_LOGICAL_BYTES {
+                break;
+            }
+            stored_sum = stored_sum.saturating_add(bytes.len());
+            let off = raw_buf.len();
+            raw_buf.extend_from_slice(text.as_bytes());
+            slices.push((off, text.len()));
+            rowids.push(rowid);
+            next_cursor = rowid;
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
+        if (comp.len() + rowids.len() * PACK_POINTER_BYTES).saturating_mul(10) < stored_sum.saturating_mul(9) {
+            let ptrs = insert_app_pack(&tx, raw_buf.len(), &comp, &slices)?;
+            let mut upd = tx.prepare_cached(
+                "UPDATE application_operations SET request_json = ?1, request_encoding = ?2
+                 WHERE rowid = ?3 AND request_encoding != 4",
+            )?;
+            for (rowid, ptr) in rowids.into_iter().zip(ptrs) {
+                upd.execute(params![ptr.as_slice(), ENCODING_PACKED, rowid])?;
+            }
+        }
+        tx.execute(
+            "UPDATE content_pack_state SET ops_cursor_rowid = MAX(ops_cursor_rowid, ?1) WHERE singleton = 1",
+            [next_cursor],
+        )?;
+        tx.commit().map_err(StoreError::CommitUnknown)?;
+        return Ok(true);
+    }
+
+    // Try one batch of application_intents
+    let intent_rows: Vec<(i64, Vec<u8>, i64, Vec<u8>, i64)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT cursor, reference_json, reference_encoding, recovery_json, recovery_encoding
+             FROM application_intents
+             WHERE cursor > ?1 AND (reference_encoding IN (0, 1, 2, 3) OR recovery_encoding IN (0, 1, 2, 3))
+             ORDER BY cursor ASC LIMIT 1024",
+        )?;
+        stmt.query_map([intents_cursor], |r| {
+            let b1 = match r.get_ref(1)? {
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
+                _ => Vec::new(),
+            };
+            let b2 = match r.get_ref(3)? {
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
+                _ => Vec::new(),
+            };
+            Ok((r.get(0)?, b1, r.get(2)?, b2, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    if intent_rows.len() >= 64 {
+        let mut raw_buf = Vec::new();
+        let mut slices = Vec::new();
+        let mut cursors = Vec::new();
+        let mut stored_sum = 0usize;
+        let mut next_cursor = intents_cursor;
+        for (cursor, b1, e1, b2, e2) in intent_rows {
+            let t1 = super::decode_inline_text_with_conn(conn, rusqlite::types::ValueRef::Blob(&b1), e1)?;
+            let t2 = super::decode_inline_text_with_conn(conn, rusqlite::types::ValueRef::Blob(&b2), e2)?;
+            if !cursors.is_empty()
+                && raw_buf.len().saturating_add(t1.len() + t2.len()) > PACK_TARGET_LOGICAL_BYTES
+            {
+                break;
+            }
+            stored_sum = stored_sum.saturating_add(b1.len()).saturating_add(b2.len());
+            let o1 = raw_buf.len();
+            raw_buf.extend_from_slice(t1.as_bytes());
+            slices.push((o1, t1.len()));
+            let o2 = raw_buf.len();
+            raw_buf.extend_from_slice(t2.as_bytes());
+            slices.push((o2, t2.len()));
+            cursors.push(cursor);
+            next_cursor = cursor;
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
+        if (comp.len() + slices.len() * PACK_POINTER_BYTES).saturating_mul(10) < stored_sum.saturating_mul(9) {
+            let ptrs = insert_app_pack(&tx, raw_buf.len(), &comp, &slices)?;
+            let mut upd = tx.prepare_cached(
+                "UPDATE application_intents
+                 SET reference_json = ?1, reference_encoding = ?2,
+                     recovery_json = ?3, recovery_encoding = ?4
+                 WHERE cursor = ?5",
+            )?;
+            for (idx, cursor) in cursors.into_iter().enumerate() {
+                upd.execute(params![
+                    ptrs[idx * 2].as_slice(),
+                    ENCODING_PACKED,
+                    ptrs[idx * 2 + 1].as_slice(),
+                    ENCODING_PACKED,
+                    cursor,
+                ])?;
+            }
+        }
+        tx.execute(
+            "UPDATE content_pack_state SET intents_cursor = MAX(intents_cursor, ?1) WHERE singleton = 1",
+            [next_cursor],
+        )?;
+        tx.commit().map_err(StoreError::CommitUnknown)?;
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
 /// Synchronous one-pack step used by compact_storage() (yields between packs).

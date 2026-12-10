@@ -925,7 +925,7 @@ fn load_with_admission(
     } else {
         match crate::namespace::find_owner_id(c, &view.spec.owner, &view.spec.session_id)? {
             Some(namespace_id) => c
-                .prepare_cached("SELECT attempt FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='retry_charged' AND run=? AND sequence>=? AND sequence<=(SELECT sequence FROM agent_facts WHERE run=? AND revision=?) ORDER BY sequence")?
+                .prepare_cached("SELECT attempt FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='retry_charged' AND kind NOT IN ('cell','external_task_observed','external_effect') AND run=? AND sequence>=? AND sequence<=(SELECT sequence FROM agent_facts WHERE run=? AND revision=?) ORDER BY sequence")?
                 .query_map(
                     params![
                         namespace_id,

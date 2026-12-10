@@ -116,10 +116,10 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
     },
     crate::migration::Migration {
         version: 91,
-        description: "add solid zstd content_packs storage for settled contents blobs",
+        description: "add solid zstd content_packs storage for settled contents and application tables",
         sql: include_str!("../migrations/0091_content_packs.sql"),
         configure: Some(crate::content::register_sql_functions),
-        data: None,
+        data: Some(crate::content::packs::migrate_v91_app_tables),
     },
 ];
 

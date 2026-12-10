@@ -508,6 +508,7 @@ impl CompactionDuration {
                                 "SELECT sequence FROM agent_session_history {index}
                                  WHERE namespace_id=?1 AND run=?2
                                    AND (kind=?3 OR (?3='step_prepared' AND kind='proactive_summary_prepared'))
+                                   AND kind NOT IN ('cell','external_task_observed','external_effect')
                                    AND sequence<=?4 AND {live_key}=?5{attempt_step}
                                  ORDER BY sequence LIMIT 1"
                             ),
@@ -682,7 +683,7 @@ impl CompactionDuration {
         }
         let crossed: bool=match &self.0 {
             HistoryDataSource::Live {history,..} => match crate::namespace::find_owner_id(c, &history.namespace.owner, &history.namespace.session)? {
-                Some(namespace_id) => c.query_row("SELECT EXISTS(SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step IS NULL AND kind='context_compacted' AND sequence>? AND sequence<?)",params![namespace_id,self.1.to_string(),sql::bind_u64(prepared.sequence)?,sql::bind_u64(adopted.sequence)?],|row|row.get(0))?,
+                Some(namespace_id) => c.query_row("SELECT EXISTS(SELECT 1 FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step IS NULL AND kind='context_compacted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence>? AND sequence<?)",params![namespace_id,self.1.to_string(),sql::bind_u64(prepared.sequence)?,sql::bind_u64(adopted.sequence)?],|row|row.get(0))?,
                 None => false,
             },
             HistoryDataSource::Snapshot(snapshot) => c.query_row("SELECT EXISTS(SELECT 1 FROM agent_history_snapshot_entries WHERE snapshot=? AND run=? AND kind='fact' AND fact_kind='context_compacted' AND sequence>? AND sequence<?)",params![snapshot.id().to_string(),self.1.to_string(),sql::bind_u64(prepared.sequence)?,sql::bind_u64(adopted.sequence)?],|row|row.get(0))?,
@@ -733,7 +734,7 @@ impl CompactionDuration {
                     let mut stmt = c.prepare_cached(
                         "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
                          WHERE namespace_id=?1 AND run=?2 AND step=?3 AND kind='model_closed'
-                           AND sequence>?4 AND sequence<?5
+                           AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence>?4 AND sequence<?5
                          ORDER BY sequence DESC",
                     )?;
                     let sequences = stmt

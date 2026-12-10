@@ -168,7 +168,7 @@ fn read_inner(
             |row| {
                 let ref_enc: i64 = row.get(3)?;
                 let rec_enc: i64 = row.get(5)?;
-                let reference_json = crate::content::decode_inline_text(row.get_ref(2)?, ref_enc)
+                let reference_json = crate::content::decode_inline_text_with_conn(connection, row.get_ref(2)?, ref_enc)
                     .map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         2,
@@ -176,7 +176,7 @@ fn read_inner(
                         Box::new(e),
                     )
                 })?;
-                let recovery_json = crate::content::decode_inline_text(row.get_ref(4)?, rec_enc)
+                let recovery_json = crate::content::decode_inline_text_with_conn(connection, row.get_ref(4)?, rec_enc)
                     .map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
                             4,

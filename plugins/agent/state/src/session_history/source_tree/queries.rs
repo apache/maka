@@ -528,7 +528,7 @@ impl Query for ReportedModelAt {
              JOIN agent_facts f ON f.sequence=h.sequence
              JOIN contents b ON b.id=f.body_content_id
              WHERE h.namespace_id=?1 AND h.run=?2 AND h.step=?3
-               AND h.kind='model_closed' AND h.attempt=?4 AND h.sequence<=?5",
+               AND h.kind='model_closed' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.attempt=?4 AND h.sequence<=?5",
                 params![
                     namespace_id,
                     self.2.to_string(),

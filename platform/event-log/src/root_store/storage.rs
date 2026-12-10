@@ -304,6 +304,16 @@ impl RootStore {
                 break;
             }
         }
+        for _ in 0..DEFAULT_COMPACT_PACK_STEPS {
+            let packed = self
+                .log
+                .connection
+                .run(|connection| crate::content::packs::pack_app_tables_one_step_sync(connection))
+                .await?;
+            if !packed {
+                break;
+            }
+        }
 
         let mut vacuumed_pages = 0u64;
         for _ in 0..DEFAULT_COMPACT_VACUUM_STEPS {

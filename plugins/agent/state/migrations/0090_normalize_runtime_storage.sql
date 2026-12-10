@@ -17,6 +17,13 @@
 
 DROP INDEX IF EXISTS agent_memory_cell_tool;
 DROP INDEX IF EXISTS agent_facts_diagnostics_tail;
+DROP INDEX IF EXISTS agent_session_history_session;
+DROP INDEX IF EXISTS agent_session_history_run;
+CREATE INDEX agent_session_history_run ON agent_session_history(run, step, kind)
+WHERE kind NOT IN ('cell', 'external_task_observed', 'external_effect');
+DROP INDEX IF EXISTS agent_session_history_kind;
+CREATE INDEX agent_session_history_kind ON agent_session_history(namespace_id, kind)
+WHERE kind NOT IN ('cell', 'external_task_observed', 'external_effect');
 
 DROP VIEW IF EXISTS agent_run_content;
 CREATE VIEW agent_run_content AS
@@ -42,3 +49,9 @@ WHERE EXISTS (
  SELECT 1 FROM agent_facts f
  WHERE f.run = agent_content_pins.run AND f.body_content_id = agent_content_pins.content_id
 );
+
+UPDATE agent_session_history
+SET prefix_digest = unhex(substr(prefix_digest, 8))
+WHERE typeof(prefix_digest) = 'text'
+  AND substr(prefix_digest, 1, 7) = 'sha256:'
+  AND length(prefix_digest) = 71;

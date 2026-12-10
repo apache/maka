@@ -100,8 +100,9 @@ pub(in crate::session_history) fn ranges(
     )?;
     let mut rows = statement.query(params![namespace_id])?;
     let mut last = c.prepare_cached(
-        "SELECT max(sequence) FROM agent_session_history INDEXED BY agent_session_history_run
-         WHERE run=? AND namespace_id=? AND kind<>?",
+        "SELECT max(h.sequence) FROM agent_facts f INDEXED BY agent_facts_run_sequence
+         JOIN agent_session_history h ON h.sequence=f.sequence
+         WHERE f.run=? AND h.namespace_id=? AND h.kind<>?",
     )?;
     let mut ranges = vec![];
     while let Some(row) = rows.next()? {

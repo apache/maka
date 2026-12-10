@@ -171,6 +171,7 @@ impl Query for CountMatchingFailedProactiveSummaries {
                  JOIN agent_attempts a ON a.run=h.run AND a.key=h.attempt
                  WHERE h.namespace_id=?1
                    AND h.kind='proactive_summary_prepared'
+                   AND h.kind NOT IN ('cell','external_task_observed','external_effect')
                    AND h.run=?2
                    AND h.sequence>=?3
              )
