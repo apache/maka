@@ -31,7 +31,7 @@ fn wsl_stdio_starts_host_with_the_login_shell_path() {
     fs::write(
         &shell,
         format!(
-            "#!/bin/sh\nexport PATH='{expected_path}'\nexport MAKA_PROFILE_TEST=private\nexec /bin/sh -c \"$4\"\n"
+            "#!/bin/sh\nexport PATH='{expected_path}'\nexport MAKA_PROFILE_TEST=private\nfor script do :; done\nexec /bin/sh -c \"$script\"\n"
         ),
     )
     .unwrap();
