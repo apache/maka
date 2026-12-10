@@ -1348,6 +1348,7 @@ fn format_interaction_kind(kind: &InteractionKind) -> &'static str {
         InteractionKind::ClientCapability => "client_capability",
         InteractionKind::ComputerApp => "computer_app",
         InteractionKind::SystemPermission => "system_permission",
+        InteractionKind::QuickToolsSettings => "quick_tools_settings",
     }
 }
 

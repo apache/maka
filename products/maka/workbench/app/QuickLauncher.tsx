@@ -40,6 +40,8 @@ import {
 } from 'nsh';
 import { Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
 import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand';
+import { registerQuickToolsShortcutReconciler } from './quickToolsSettingsBus';
+import { createShortcutCoordinator, type ShortcutBindingTarget } from './quickToolsSettingsCore';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
@@ -1954,22 +1956,48 @@ export function QuickLauncher(
     show(found);
     void frontmost.currentOrCapture().then((app) => usage.record(key, { app }));
   };
-  const register = (shortcut: string, onPress: () => void) => {
-    let active = true;
-    cleanup(() => {
-      active = false;
-      GlobalShortcut.unregister(shortcut);
-    });
-    void (async () => {
-      try {
-        const registered = await GlobalShortcut.register(shortcut, onPress);
-        if (active) commands.registered(shortcut, registered ? null : 'Taken by another app');
-      } catch (reason) {
-        console.warn('Quick tools shortcut registration failed:', reason);
-        if (active) commands.registered(shortcut, 'Could not register shortcut');
-      }
-    })();
+  const shortcutCoordinator = createShortcutCoordinator(GlobalShortcut);
+  const buildShortcutTargets = (
+    enabled: boolean,
+    launcherShortcut: string,
+    commandList: readonly { key: string; shortcut: string }[],
+  ): ShortcutBindingTarget[] => {
+    if (!enabled) return [];
+    const targets: ShortcutBindingTarget[] = [
+      {
+        shortcut: launcherShortcut,
+        field: 'launcherShortcut',
+        ownerId: 'launcher',
+        onPress: toggle,
+      },
+    ];
+    for (const item of commandList) {
+      targets.push({
+        shortcut: item.shortcut,
+        field: `commands.${item.key}.shortcut`,
+        ownerId: `command:${item.key}`,
+        onPress: () => launch(item.key),
+      });
+    }
+    return targets;
   };
+  cleanup(
+    registerQuickToolsShortcutReconciler((next) => {
+      const attachedKeys = new Set(untracked(quick.entries).map((item) => item.key));
+      const commandTargets = Object.entries(next.commands ?? {}).flatMap(([key, choice]) =>
+        choice?.shortcut && (attachedKeys.size === 0 || attachedKeys.has(key))
+          ? [{ key, shortcut: choice.shortcut }]
+          : [],
+      );
+      return shortcutCoordinator.applyTransactional(
+        buildShortcutTargets(next.toolsEnabled, next.launcherShortcut, commandTargets),
+        (shortcut, problem) => commands.registered(shortcut, problem),
+      );
+    }),
+  );
+  cleanup(() => {
+    void shortcutCoordinator.clearAll();
+  });
   // Only a change of the shortcuts themselves registers them again.
   const bound = computed(() =>
     (quick.enabled() ? quick.entries() : [])
@@ -1980,19 +2008,20 @@ export function QuickLauncher(
       .join('\n'),
   );
   effect(() => {
-    const list = bound()
+    if (!quick.enabled() && untracked(props.opened)) {
+      void props.close();
+    }
+    const commandTargets = bound()
       .split('\n')
       .filter(Boolean)
-      .map((line) => line.split('\t') as [string, string]);
-    for (const [shortcut, key] of list) register(shortcut, () => launch(key));
-  });
-  // The whole launcher is off until the user turns it on: no shortcut, no popup.
-  effect(() => {
-    if (!quick.enabled()) {
-      if (untracked(props.opened)) void props.close();
-      return;
-    }
-    register(commands.launcher(), toggle);
+      .map((line) => {
+        const [shortcut, key] = line.split('\t') as [string, string];
+        return { key, shortcut };
+      });
+    void shortcutCoordinator.sync(
+      buildShortcutTargets(quick.enabled(), commands.launcher(), commandTargets),
+      (shortcut, problem) => commands.registered(shortcut, problem),
+    );
   });
   effect(() => {
     if (props.opened() && quick.enabled()) void quick.ensureStarted();

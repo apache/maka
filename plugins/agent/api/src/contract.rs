@@ -60,6 +60,8 @@ mod scheduler;
 pub use scheduler::*;
 mod bot;
 pub use bot::*;
+mod quick_tools;
+pub use quick_tools::*;
 mod recall;
 pub use imports::*;
 pub use recall::*;
@@ -2966,6 +2968,18 @@ pub fn contract() -> Contract {
                 (
                     "respond".into(),
                     method::<InteractionRespond, InteractionResult>(MethodMode::Mutation),
+                ),
+                (
+                    "quickToolsConnect".into(),
+                    method::<QuickToolsConnect, QuickToolsClientEvent>(MethodMode::Subscription),
+                ),
+                (
+                    "quickToolsSync".into(),
+                    method::<QuickToolsSync, QuickToolsSyncResult>(MethodMode::Query),
+                ),
+                (
+                    "quickToolsApplyResult".into(),
+                    method::<QuickToolsApplyReply, QuickToolsApplyAck>(MethodMode::Query),
                 ),
                 (
                     "sessionList".into(),

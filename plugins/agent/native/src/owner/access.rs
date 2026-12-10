@@ -1229,6 +1229,70 @@ impl RunAccess {
 
     #[expect(
         clippy::too_many_arguments,
+        reason = "QuickTools confirmation binds the exact client, platform, revision, expected state, patch, diff, and call context"
+    )]
+    pub(crate) async fn establish_quick_tools_settings(
+        &self,
+        context: &ToolCallContext,
+        client_id: &str,
+        platform: maka_agent_facts::configuration::quick_tools::QuickToolsPlatform,
+        expected_revision: u64,
+        expected_before: &maka_agent_facts::configuration::quick_tools::QuickToolsPreferences,
+        patch: &maka_agent_facts::configuration::quick_tools::QuickToolsPreferencesPatch,
+        changes: &[maka_agent_facts::configuration::quick_tools::QuickToolsPreferenceChange],
+        summary: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<InteractionRecord, ToolError> {
+        if cancellation.is_cancelled() {
+            return Err(ToolError::Failed(
+                "QuickToolsSettingsUpdate confirmation cancelled".into(),
+            ));
+        }
+        let target = self.target_for_context(context).await?;
+        let request_id = format!(
+            "quick_tools_{}",
+            hex::encode(Sha256::digest(
+                serde_json::to_vec(&(
+                    &self.execution,
+                    &target,
+                    client_id,
+                    expected_revision,
+                    patch,
+                ))
+                .expect("quick tools confirmation identity")
+            ))
+        );
+        let mut record = InteractionRecord {
+            execution: self.execution.clone(),
+            request_id,
+            created_at: now(),
+            request: InteractionRequest::QuickToolsSettings {
+                tool_use_id: context.tool_use_id(),
+                tool_name: crate::owner::quick_tools_tools::UPDATE.into(),
+                client_id: client_id.into(),
+                platform,
+                expected_revision,
+                expected_before: expected_before.clone(),
+                patch: patch.clone(),
+                changes: changes.to_vec(),
+                summary: summary.into(),
+            },
+            outcome: None,
+        };
+        if let Some(original) = self
+            .read(&record.request_id)
+            .await
+            .map_err(ToolError::Persistence)?
+        {
+            record.created_at = original.created_at;
+        }
+        self.publish(&record, None, Vec::new())
+            .await
+            .map_err(ToolError::Persistence)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
         reason = "Confirmation must match the exact tool, method, binding, service, input and original call context"
     )]
     pub(crate) async fn confirm_service(

@@ -1123,6 +1123,369 @@ export type AgentHostPermissionsOutput_HostPermissionState =
   | 'missing'
   | 'effective'
   | 'pendingHost';
+export type AgentInteractionOutput_RunId = string;
+export type AgentInteractionOutput_InteractionRequest =
+  | {
+      kind: 'session_approval';
+      toolUseId: string;
+      basis: AgentInteractionOutput_PermissionBasis;
+      sessionId: string;
+      requestId: string;
+      answer: AgentInteractionOutput_SessionApprovalAnswer;
+    }
+  | {
+      kind: 'service_approval';
+      toolUseId: string;
+      toolName: string;
+      service: string;
+      method: string;
+      binding: string;
+      through: number;
+    }
+  | {
+      kind: 'permissions';
+      target: AgentInteractionOutput_AuthorizationObligation;
+      toolUseId: string | null;
+      basis: AgentInteractionOutput_PermissionBasis;
+      request: AgentInteractionOutput_PermissionRequest;
+    }
+  | {
+      kind: 'question';
+      toolUseId: string;
+      questions: AgentInteractionOutput_InteractionQuestion[];
+    }
+  | {
+      kind: 'form';
+      toolUseId: string;
+      message: string;
+      requester: AgentInteractionOutput_FormRequester;
+      fields: AgentInteractionOutput_FormField[];
+    }
+  | {
+      kind: 'client_capability';
+      toolUseId: string;
+      target: AgentInteractionOutput_GrantTarget;
+      /**
+       * Agent-owned approvals expire with this original permission boundary.
+       * Unbound capabilities are explicit; Agent-owned capabilities capture a full binding stamp.
+       */
+      basis?: AgentInteractionOutput_PermissionBasis | null;
+    }
+  | {
+      kind: 'computer_app';
+      toolUseId: string;
+      nativeOperationId: string;
+      target: AgentInteractionOutput_GrantTarget;
+      basis: AgentInteractionOutput_PermissionBasis;
+      display: AgentInteractionOutput_ComputerAppDisplay;
+      allowAlways: boolean;
+      authorityRevision: number;
+    }
+  | {
+      kind: 'system_permission';
+      toolUseId: string;
+      /**
+       * Distinct missing grants.
+       *
+       * @minItems 1
+       */
+      grants: [
+        AgentInteractionOutput_SystemPermissionGrant,
+        ...AgentInteractionOutput_SystemPermissionGrant[],
+      ];
+      /**
+       * The application name the operating system lists in its settings.
+       */
+      application: string;
+      applicationLocation?: AgentInteractionOutput_SystemPermissionApplicationLocation | null;
+    }
+  | {
+      kind: 'quick_tools_settings';
+      toolUseId: string;
+      toolName: string;
+      clientId: string;
+      platform: AgentInteractionOutput_QuickToolsPlatform;
+      expectedRevision: number;
+      expectedBefore: AgentInteractionOutput_QuickToolsPreferences;
+      patch: AgentInteractionOutput_QuickToolsPreferencesPatch;
+      changes: AgentInteractionOutput_QuickToolsPreferenceChange[];
+      summary: string;
+    };
+/**
+ * Only access-expanding child decisions can require a parent's human confirmation.
+ */
+export type AgentInteractionOutput_SessionApprovalAnswer =
+  | {
+      kind: 'service_approval';
+      decision: AgentInteractionOutput_ApprovalAllow;
+    }
+  | {
+      kind: 'permissions';
+      decision: AgentInteractionOutput_PermissionApproval;
+    }
+  | {
+      kind: 'client_capability';
+      decision: AgentInteractionOutput_ApprovalAllow;
+    }
+  | {
+      kind: 'computer_app';
+      decision: AgentInteractionOutput_ComputerAppApproval;
+    };
+export type AgentInteractionOutput_ApprovalAllow = 'allow';
+export type AgentInteractionOutput_PermissionApproval = {
+  decision: 'allow';
+  permissions: AgentInteractionOutput_Permissions;
+  scope: AgentInteractionOutput_PermissionScope;
+};
+export type AgentInteractionOutput_Scope = 'subtree' | 'exact';
+/**
+ * Equal-path conflict priority is different from authority breadth: deny wins.
+ */
+export type AgentInteractionOutput_Access = 'read' | 'write' | 'deny';
+export type AgentInteractionOutput_Network =
+  | ('denied' | 'allowed')
+  | {
+      restricted: {
+        destinations: AgentInteractionOutput_Destination[];
+      };
+    };
+/**
+ * The Host supplies the real operation description; it is display information,
+ * not authority inferred from a command string or a plugin-supplied Session ID.
+ */
+export type AgentInteractionOutput_PermissionScope = 'once' | 'run' | 'session';
+export type AgentInteractionOutput_ComputerAppApproval = 'once' | 'session' | 'always';
+export type AgentInteractionOutput_AuthorizationObligation =
+  | {
+      kind: 'external';
+      task: AgentInteractionOutput_ExternalTaskId;
+      operation: string;
+    }
+  | {
+      kind: 'tool';
+      tool: AgentInteractionOutput_ToolKey;
+    }
+  | {
+      kind: 'cell';
+      cell: AgentInteractionOutput_CellId;
+      operation: string;
+    };
+export type AgentInteractionOutput_ExternalTaskId = string;
+export type AgentInteractionOutput_ModelAttemptId = string;
+export type AgentInteractionOutput_CellId = string;
+/**
+ * The tool family whose authority raised a permission request.
+ */
+export type AgentInteractionOutput_PermissionSource = 'processes' | 'web' | 'files';
+export type AgentInteractionOutput_FormField = {
+  name: string;
+  label: string;
+  required: boolean;
+  description?: string | null;
+  [k: string]: unknown | undefined;
+} & AgentInteractionOutput_FormField1;
+export type AgentInteractionOutput_FormField1 =
+  | {
+      kind: 'string';
+      default?: string | null;
+      minLength?: number | null;
+      maxLength?: number | null;
+      format?: AgentInteractionOutput_FormFormat | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'number';
+      default?: number | null;
+      minimum?: number | null;
+      maximum?: number | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'integer';
+      default?: number | null;
+      minimum?: number | null;
+      maximum?: number | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'boolean';
+      default?: boolean | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'single_select';
+      options: AgentInteractionOutput_FormOption[];
+      default?: string | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'multi_select';
+      options: AgentInteractionOutput_FormOption[];
+      default?: string[] | null;
+      minItems?: number | null;
+      maxItems?: number | null;
+      [k: string]: unknown | undefined;
+    };
+export type AgentInteractionOutput_FormFormat = 'email' | 'uri' | 'date' | 'date-time';
+export type AgentInteractionOutput_GrantCapability =
+  | ('browser' | 'computer_use' | 'computer_audio' | 'desktop_mcp' | 'mcp')
+  | 'browser_download'
+  | 'browser_history'
+  | 'browser_upload';
+export type AgentInteractionOutput_GrantScope =
+  | {
+      kind: 'browser_origin';
+      origin: string;
+    }
+  | {
+      kind: 'browser_profile';
+      browserId: string;
+      generation: string;
+    }
+  | {
+      kind: 'capability';
+    }
+  | {
+      kind: 'mcp_tool';
+      serverId: string;
+      toolName: string;
+    }
+  | {
+      kind: 'computer_app';
+      platform: AgentInteractionOutput_ComputerAppPlatform;
+      applicationId: string;
+    };
+export type AgentInteractionOutput_ComputerAppPlatform = 'macos' | 'windows';
+export type AgentInteractionOutput_ComputerAppRisk = 'low' | 'high';
+/**
+ * A macOS privacy grant (TCC) that the Host process itself needs before native
+ * Computer Use can run. This is operating-system state the user changes in
+ * System Settings, not a Maka grant; the Host observes it and commits the outcome.
+ */
+export type AgentInteractionOutput_SystemPermissionGrant = 'accessibility' | 'screen_recording';
+export type AgentInteractionOutput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
+export type AgentInteractionOutput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentInteractionOutput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentInteractionOutput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentInteractionOutput_NullableString = string | null;
+export type AgentInteractionOutput_InteractionOutcome =
+  | {
+      kind: 'session_approval_decision';
+      decision: AgentInteractionOutput_Decision;
+      committedAt: number;
+    }
+  | {
+      kind: 'service_approval_decision';
+      decision: AgentInteractionOutput_Decision;
+      committedAt: number;
+    }
+  | {
+      kind: 'permissions_decision';
+      decision: AgentInteractionOutput_PermissionDecision;
+      committedAt: number;
+    }
+  | {
+      kind: 'question_answer';
+      answers: (string | null)[];
+      committedAt: number;
+    }
+  | ((
+      | {
+          action: 'accept';
+          values: {
+            [k: string]: AgentInteractionOutput_FormValue | undefined;
+          };
+          [k: string]: unknown | undefined;
+        }
+      | {
+          action: 'decline';
+          [k: string]: unknown | undefined;
+        }
+      | {
+          action: 'cancel';
+          [k: string]: unknown | undefined;
+        }
+    ) & {
+      kind: 'form_answer';
+      committedAt: number;
+      [k: string]: unknown | undefined;
+    })
+  | {
+      kind: 'client_capability_decision';
+      decision: AgentInteractionOutput_Decision;
+      committedAt: number;
+    }
+  | {
+      kind: 'computer_app_decision';
+      decision: AgentInteractionOutput_ComputerAppDecision;
+      committedAt: number;
+    }
+  | {
+      kind: 'system_permission_granted';
+      committedAt: number;
+    }
+  | {
+      kind: 'quick_tools_settings_result';
+      result: AgentInteractionOutput_QuickToolsSettingsAnswer;
+      committedAt: number;
+    }
+  | {
+      kind: 'closure';
+      reason: AgentInteractionOutput_ClosureReason;
+      committedAt: number;
+    };
+export type AgentInteractionOutput_Decision = 'allow' | 'deny';
+export type AgentInteractionOutput_PermissionDecision =
+  | {
+      decision: 'deny';
+    }
+  | {
+      decision: 'allow';
+      permissions: AgentInteractionOutput_Permissions;
+      scope: AgentInteractionOutput_PermissionScope;
+    };
+export type AgentInteractionOutput_FormValue = string | number | boolean | string[];
+export type AgentInteractionOutput_ComputerAppDecision = 'once' | 'session' | 'always' | 'deny';
+export type AgentInteractionOutput_QuickToolsSettingsAnswer =
+  | {
+      status: 'applied';
+      revision: number;
+      settings: AgentInteractionOutput_QuickToolsPreferences;
+      changes: AgentInteractionOutput_QuickToolsPreferenceChange[];
+    }
+  | {
+      status: 'conflict';
+      expectedRevision: number;
+      actualRevision: number;
+      settings: AgentInteractionOutput_QuickToolsPreferences;
+      conflictingFields?: string[];
+    }
+  | {
+      status: 'shortcut_failed';
+      revision: number;
+      settings: AgentInteractionOutput_QuickToolsPreferences;
+      failures: AgentInteractionOutput_QuickToolsShortcutFailure[];
+    }
+  | {
+      status: 'rejected';
+    };
+export type AgentInteractionOutput_QuickToolsShortcutFailureReason =
+  | 'taken_by_another_app'
+  | 'registration_failed';
+export type AgentInteractionOutput_ClosureReason =
+  | 'steered'
+  | 'run_stopped'
+  | 'run_terminal'
+  | 'producer_cancelled'
+  | 'timed_out'
+  | 'host_restarted'
+  | 'provider_disconnected';
 export type AgentListRootSessionsInput_AgentSessionKind = 'agent' | 'room';
 export type AgentListRootSessionsInput_AgentSessionToolScope = ('all' | 'archived') | 'children';
 export type AgentListRootSessionsInput_AgentSessionActivity = 'idle' | 'working' | 'waiting';
@@ -1565,6 +1928,36 @@ export type AgentPublishCheckpointOutput_AgentCheckpointWorkspaceConsistency =
   | 'unverified';
 export type AgentPublishCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+export type AgentQuickToolsConnectInput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
+export type AgentQuickToolsConnectInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsConnectInput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsConnectInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentQuickToolsConnectOutput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsConnectOutput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsConnectOutput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentQuickToolsConnectOutput_NullableString = string | null;
+export type AgentQuickToolsSyncInput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
+export type AgentQuickToolsSyncInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsSyncInput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsSyncInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
 /**
  * A file selected for reading. Only workspace paths are accepted by editing APIs.
  */
@@ -1841,6 +2234,378 @@ export type AgentResolveRevealTargetInput_FileReadPath =
   | {
       absolute: string;
     };
+export type AgentRespondOutput_RunId = string;
+export type AgentRespondOutput_InteractionRequest =
+  | {
+      kind: 'session_approval';
+      toolUseId: string;
+      basis: AgentRespondOutput_PermissionBasis;
+      sessionId: string;
+      requestId: string;
+      answer: AgentRespondOutput_SessionApprovalAnswer;
+    }
+  | {
+      kind: 'service_approval';
+      toolUseId: string;
+      toolName: string;
+      service: string;
+      method: string;
+      binding: string;
+      through: number;
+    }
+  | {
+      kind: 'permissions';
+      target: AgentRespondOutput_AuthorizationObligation;
+      toolUseId: string | null;
+      basis: AgentRespondOutput_PermissionBasis;
+      request: AgentRespondOutput_PermissionRequest;
+    }
+  | {
+      kind: 'question';
+      toolUseId: string;
+      questions: AgentRespondOutput_InteractionQuestion[];
+    }
+  | {
+      kind: 'form';
+      toolUseId: string;
+      message: string;
+      requester: AgentRespondOutput_FormRequester;
+      fields: AgentRespondOutput_FormField[];
+    }
+  | {
+      kind: 'client_capability';
+      toolUseId: string;
+      target: AgentRespondOutput_GrantTarget;
+      /**
+       * Agent-owned approvals expire with this original permission boundary.
+       * Unbound capabilities are explicit; Agent-owned capabilities capture a full binding stamp.
+       */
+      basis?: AgentRespondOutput_PermissionBasis | null;
+    }
+  | {
+      kind: 'computer_app';
+      toolUseId: string;
+      nativeOperationId: string;
+      target: AgentRespondOutput_GrantTarget;
+      basis: AgentRespondOutput_PermissionBasis;
+      display: AgentRespondOutput_ComputerAppDisplay;
+      allowAlways: boolean;
+      authorityRevision: number;
+    }
+  | {
+      kind: 'system_permission';
+      toolUseId: string;
+      /**
+       * Distinct missing grants.
+       *
+       * @minItems 1
+       */
+      grants: [
+        AgentRespondOutput_SystemPermissionGrant,
+        ...AgentRespondOutput_SystemPermissionGrant[],
+      ];
+      /**
+       * The application name the operating system lists in its settings.
+       */
+      application: string;
+      applicationLocation?: AgentRespondOutput_SystemPermissionApplicationLocation | null;
+    }
+  | {
+      kind: 'quick_tools_settings';
+      toolUseId: string;
+      toolName: string;
+      clientId: string;
+      platform: AgentRespondOutput_QuickToolsPlatform;
+      expectedRevision: number;
+      expectedBefore: AgentRespondOutput_QuickToolsPreferences;
+      patch: AgentRespondOutput_QuickToolsPreferencesPatch;
+      changes: AgentRespondOutput_QuickToolsPreferenceChange[];
+      summary: string;
+    };
+/**
+ * Only access-expanding child decisions can require a parent's human confirmation.
+ */
+export type AgentRespondOutput_SessionApprovalAnswer =
+  | {
+      kind: 'service_approval';
+      decision: AgentRespondOutput_ApprovalAllow;
+    }
+  | {
+      kind: 'permissions';
+      decision: AgentRespondOutput_PermissionApproval;
+    }
+  | {
+      kind: 'client_capability';
+      decision: AgentRespondOutput_ApprovalAllow;
+    }
+  | {
+      kind: 'computer_app';
+      decision: AgentRespondOutput_ComputerAppApproval;
+    };
+export type AgentRespondOutput_ApprovalAllow = 'allow';
+export type AgentRespondOutput_PermissionApproval = {
+  decision: 'allow';
+  permissions: AgentRespondOutput_Permissions;
+  scope: AgentRespondOutput_PermissionScope;
+};
+export type AgentRespondOutput_Scope = 'subtree' | 'exact';
+/**
+ * Equal-path conflict priority is different from authority breadth: deny wins.
+ */
+export type AgentRespondOutput_Access = 'read' | 'write' | 'deny';
+export type AgentRespondOutput_Network =
+  | ('denied' | 'allowed')
+  | {
+      restricted: {
+        destinations: AgentRespondOutput_Destination[];
+      };
+    };
+/**
+ * The Host supplies the real operation description; it is display information,
+ * not authority inferred from a command string or a plugin-supplied Session ID.
+ */
+export type AgentRespondOutput_PermissionScope = 'once' | 'run' | 'session';
+export type AgentRespondOutput_ComputerAppApproval = 'once' | 'session' | 'always';
+export type AgentRespondOutput_AuthorizationObligation =
+  | {
+      kind: 'external';
+      task: AgentRespondOutput_ExternalTaskId;
+      operation: string;
+    }
+  | {
+      kind: 'tool';
+      tool: AgentRespondOutput_ToolKey;
+    }
+  | {
+      kind: 'cell';
+      cell: AgentRespondOutput_CellId;
+      operation: string;
+    };
+export type AgentRespondOutput_ExternalTaskId = string;
+export type AgentRespondOutput_ModelAttemptId = string;
+export type AgentRespondOutput_CellId = string;
+/**
+ * The tool family whose authority raised a permission request.
+ */
+export type AgentRespondOutput_PermissionSource = 'processes' | 'web' | 'files';
+export type AgentRespondOutput_FormField = {
+  name: string;
+  label: string;
+  required: boolean;
+  description?: string | null;
+  [k: string]: unknown | undefined;
+} & AgentRespondOutput_FormField1;
+export type AgentRespondOutput_FormField1 =
+  | {
+      kind: 'string';
+      default?: string | null;
+      minLength?: number | null;
+      maxLength?: number | null;
+      format?: AgentRespondOutput_FormFormat | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'number';
+      default?: number | null;
+      minimum?: number | null;
+      maximum?: number | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'integer';
+      default?: number | null;
+      minimum?: number | null;
+      maximum?: number | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'boolean';
+      default?: boolean | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'single_select';
+      options: AgentRespondOutput_FormOption[];
+      default?: string | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'multi_select';
+      options: AgentRespondOutput_FormOption[];
+      default?: string[] | null;
+      minItems?: number | null;
+      maxItems?: number | null;
+      [k: string]: unknown | undefined;
+    };
+export type AgentRespondOutput_FormFormat = 'email' | 'uri' | 'date' | 'date-time';
+export type AgentRespondOutput_GrantCapability =
+  | ('browser' | 'computer_use' | 'computer_audio' | 'desktop_mcp' | 'mcp')
+  | 'browser_download'
+  | 'browser_history'
+  | 'browser_upload';
+export type AgentRespondOutput_GrantScope =
+  | {
+      kind: 'browser_origin';
+      origin: string;
+    }
+  | {
+      kind: 'browser_profile';
+      browserId: string;
+      generation: string;
+    }
+  | {
+      kind: 'capability';
+    }
+  | {
+      kind: 'mcp_tool';
+      serverId: string;
+      toolName: string;
+    }
+  | {
+      kind: 'computer_app';
+      platform: AgentRespondOutput_ComputerAppPlatform;
+      applicationId: string;
+    };
+export type AgentRespondOutput_ComputerAppPlatform = 'macos' | 'windows';
+export type AgentRespondOutput_ComputerAppRisk = 'low' | 'high';
+/**
+ * A macOS privacy grant (TCC) that the Host process itself needs before native
+ * Computer Use can run. This is operating-system state the user changes in
+ * System Settings, not a Maka grant; the Host observes it and commits the outcome.
+ */
+export type AgentRespondOutput_SystemPermissionGrant = 'accessibility' | 'screen_recording';
+export type AgentRespondOutput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
+export type AgentRespondOutput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentRespondOutput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentRespondOutput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentRespondOutput_NullableString = string | null;
+export type AgentRespondOutput_InteractionOutcome =
+  | {
+      kind: 'session_approval_decision';
+      decision: AgentRespondOutput_Decision;
+      committedAt: number;
+    }
+  | {
+      kind: 'service_approval_decision';
+      decision: AgentRespondOutput_Decision;
+      committedAt: number;
+    }
+  | {
+      kind: 'permissions_decision';
+      decision: AgentRespondOutput_PermissionDecision;
+      committedAt: number;
+    }
+  | {
+      kind: 'question_answer';
+      answers: (string | null)[];
+      committedAt: number;
+    }
+  | ((
+      | {
+          action: 'accept';
+          values: {
+            [k: string]: AgentRespondOutput_FormValue | undefined;
+          };
+          [k: string]: unknown | undefined;
+        }
+      | {
+          action: 'decline';
+          [k: string]: unknown | undefined;
+        }
+      | {
+          action: 'cancel';
+          [k: string]: unknown | undefined;
+        }
+    ) & {
+      kind: 'form_answer';
+      committedAt: number;
+      [k: string]: unknown | undefined;
+    })
+  | {
+      kind: 'client_capability_decision';
+      decision: AgentRespondOutput_Decision;
+      committedAt: number;
+    }
+  | {
+      kind: 'computer_app_decision';
+      decision: AgentRespondOutput_ComputerAppDecision;
+      committedAt: number;
+    }
+  | {
+      kind: 'system_permission_granted';
+      committedAt: number;
+    }
+  | {
+      kind: 'quick_tools_settings_result';
+      result: AgentRespondOutput_QuickToolsSettingsAnswer;
+      committedAt: number;
+    }
+  | {
+      kind: 'closure';
+      reason: AgentRespondOutput_ClosureReason;
+      committedAt: number;
+    };
+export type AgentRespondOutput_Decision = 'allow' | 'deny';
+export type AgentRespondOutput_PermissionDecision =
+  | {
+      decision: 'deny';
+    }
+  | {
+      decision: 'allow';
+      permissions: AgentRespondOutput_Permissions;
+      scope: AgentRespondOutput_PermissionScope;
+    };
+export type AgentRespondOutput_FormValue = string | number | boolean | string[];
+export type AgentRespondOutput_ComputerAppDecision = 'once' | 'session' | 'always' | 'deny';
+export type AgentRespondOutput_QuickToolsSettingsAnswer =
+  | {
+      status: 'applied';
+      revision: number;
+      settings: AgentRespondOutput_QuickToolsPreferences;
+      changes: AgentRespondOutput_QuickToolsPreferenceChange[];
+    }
+  | {
+      status: 'conflict';
+      expectedRevision: number;
+      actualRevision: number;
+      settings: AgentRespondOutput_QuickToolsPreferences;
+      conflictingFields?: string[];
+    }
+  | {
+      status: 'shortcut_failed';
+      revision: number;
+      settings: AgentRespondOutput_QuickToolsPreferences;
+      failures: AgentRespondOutput_QuickToolsShortcutFailure[];
+    }
+  | {
+      status: 'rejected';
+    };
+export type AgentRespondOutput_QuickToolsShortcutFailureReason =
+  | 'taken_by_another_app'
+  | 'registration_failed';
+export type AgentRespondOutput_ClosureReason =
+  | 'steered'
+  | 'run_stopped'
+  | 'run_terminal'
+  | 'producer_cancelled'
+  | 'timed_out'
+  | 'host_restarted'
+  | 'provider_disconnected';
+export type AgentRespondOutput_AgentInteractionRejection =
+  | 'not_your_child'
+  | 'human_action_required'
+  | 'authorization_changed'
+  | 'permission_requests_disabled'
+  | 'closed'
+  | 'unavailable'
+  | 'invalid_answer'
+  | 'unsupported';
 /**
  * Session sandbox policy. Full access disables isolation and permits Computer Use
  * without additional application, browser or audio consent.
@@ -3189,6 +3954,18 @@ export type AgentSessionReadOutput_InteractionRequest =
        */
       application: string;
       applicationLocation?: AgentSessionReadOutput_SystemPermissionApplicationLocation | null;
+    }
+  | {
+      kind: 'quick_tools_settings';
+      toolUseId: string;
+      toolName: string;
+      clientId: string;
+      platform: AgentSessionReadOutput_QuickToolsPlatform;
+      expectedRevision: number;
+      expectedBefore: AgentSessionReadOutput_QuickToolsPreferences;
+      patch: AgentSessionReadOutput_QuickToolsPreferencesPatch;
+      changes: AgentSessionReadOutput_QuickToolsPreferenceChange[];
+      summary: string;
     };
 /**
  * Only access-expanding child decisions can require a parent's human confirmation.
@@ -3342,6 +4119,17 @@ export type AgentSessionReadOutput_ComputerAppRisk = 'low' | 'high';
  * System Settings, not a Maka grant; the Host observes it and commits the outcome.
  */
 export type AgentSessionReadOutput_SystemPermissionGrant = 'accessibility' | 'screen_recording';
+export type AgentSessionReadOutput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
+export type AgentSessionReadOutput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentSessionReadOutput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentSessionReadOutput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentSessionReadOutput_NullableString = string | null;
 export type AgentSessionReadOutput_InteractionOutcome =
   | {
       kind: 'session_approval_decision';
@@ -3399,6 +4187,11 @@ export type AgentSessionReadOutput_InteractionOutcome =
       committedAt: number;
     }
   | {
+      kind: 'quick_tools_settings_result';
+      result: AgentSessionReadOutput_QuickToolsSettingsAnswer;
+      committedAt: number;
+    }
+  | {
       kind: 'closure';
       reason: AgentSessionReadOutput_ClosureReason;
       committedAt: number;
@@ -3415,6 +4208,32 @@ export type AgentSessionReadOutput_PermissionDecision =
     };
 export type AgentSessionReadOutput_FormValue = string | number | boolean | string[];
 export type AgentSessionReadOutput_ComputerAppDecision = 'once' | 'session' | 'always' | 'deny';
+export type AgentSessionReadOutput_QuickToolsSettingsAnswer =
+  | {
+      status: 'applied';
+      revision: number;
+      settings: AgentSessionReadOutput_QuickToolsPreferences;
+      changes: AgentSessionReadOutput_QuickToolsPreferenceChange[];
+    }
+  | {
+      status: 'conflict';
+      expectedRevision: number;
+      actualRevision: number;
+      settings: AgentSessionReadOutput_QuickToolsPreferences;
+      conflictingFields?: string[];
+    }
+  | {
+      status: 'shortcut_failed';
+      revision: number;
+      settings: AgentSessionReadOutput_QuickToolsPreferences;
+      failures: AgentSessionReadOutput_QuickToolsShortcutFailure[];
+    }
+  | {
+      status: 'rejected';
+    };
+export type AgentSessionReadOutput_QuickToolsShortcutFailureReason =
+  | 'taken_by_another_app'
+  | 'registration_failed';
 export type AgentSessionReadOutput_ClosureReason =
   | 'steered'
   | 'run_stopped'
@@ -5126,7 +5945,13 @@ export interface ServiceMethods {
     interaction: {
       mode: 'query';
       input: Runtime.AgentInteractionRead;
-      output: Runtime.InteractionRecord;
+      output: {
+        execution: AgentInteractionOutput_ExecutionIdentity;
+        requestId: string;
+        createdAt: number;
+        request: AgentInteractionOutput_InteractionRequest;
+        outcome: AgentInteractionOutput_InteractionOutcome | null;
+      };
     };
     list: {
       mode: 'query';
@@ -5591,6 +6416,65 @@ export interface ServiceMethods {
       input: Runtime.AgentQueueMessage;
       output: Runtime.AgentQueueMessageResult;
     };
+    quickToolsApplyResult: {
+      mode: 'query';
+      /**
+       * Reports the local CAS + shortcut registration result for a direct apply event.
+       */
+      input: {
+        clientId: string;
+        requestId: string;
+        result: Runtime.QuickToolsSettingsAnswer;
+      };
+      output: {
+        accepted: boolean;
+      };
+    };
+    quickToolsConnect: {
+      mode: 'subscription';
+      /**
+       * Opens a desktop-client lifetime subscription that registers the client's in-memory
+       * QuickTools snapshot and receives direct apply commands when permitted.
+       */
+      input: {
+        clientId: string;
+        platform: AgentQuickToolsConnectInput_QuickToolsPlatform;
+        revision: number;
+        settings: AgentQuickToolsConnectInput_QuickToolsPreferences;
+        commands?: AgentQuickToolsConnectInput_QuickToolCommandInfo[];
+      };
+      output:
+        | {
+            kind: 'connected';
+            clientId: string;
+            revision: number;
+          }
+        | {
+            kind: 'apply';
+            requestId: string;
+            expectedRevision: number;
+            expectedBefore: AgentQuickToolsConnectOutput_QuickToolsPreferences;
+            patch: AgentQuickToolsConnectOutput_QuickToolsPreferencesPatch;
+            changes: AgentQuickToolsConnectOutput_QuickToolsPreferenceChange[];
+          };
+    };
+    quickToolsSync: {
+      mode: 'query';
+      /**
+       * Refreshes the in-memory QuickTools snapshot for an already connected desktop client.
+       */
+      input: {
+        clientId: string;
+        platform: AgentQuickToolsSyncInput_QuickToolsPlatform;
+        revision: number;
+        settings: AgentQuickToolsSyncInput_QuickToolsPreferences;
+        commands?: AgentQuickToolsSyncInput_QuickToolCommandInfo[];
+      };
+      output: {
+        accepted: boolean;
+        revision: number;
+      };
+    };
     readFile: {
       mode: 'subscription';
       /**
@@ -5739,7 +6623,15 @@ export interface ServiceMethods {
     respond: {
       mode: 'mutation';
       input: Runtime.AgentInteractionRespond;
-      output: Runtime.AgentInteractionResult;
+      output:
+        | {
+            kind: 'recorded';
+            record: AgentRespondOutput_InteractionRecord;
+          }
+        | {
+            kind: 'rejected';
+            reason: AgentRespondOutput_AgentInteractionRejection;
+          };
     };
     restoreSessionCheckpoint: {
       mode: 'mutation';
@@ -9105,6 +9997,190 @@ export interface AgentHostPermissionsOutput_HostGrantState {
   grant: AgentHostPermissionsOutput_SystemPermissionGrant;
   state: AgentHostPermissionsOutput_HostPermissionState;
 }
+export interface AgentInteractionOutput_ExecutionIdentity {
+  sessionId: string;
+  turnId: string;
+  runId: AgentInteractionOutput_RunId;
+}
+/**
+ * Captured authority, never silently upgraded by resolving a current binding.
+ */
+export interface AgentInteractionOutput_PermissionBasis {
+  boundaryRevision: number;
+  binding: AgentInteractionOutput_BindingStamp;
+}
+export interface AgentInteractionOutput_BindingStamp {
+  id: string;
+  permissionEpoch: number;
+}
+export interface AgentInteractionOutput_Permissions {
+  filesystem: AgentInteractionOutput_Rule[];
+  network: AgentInteractionOutput_Network;
+}
+/**
+ * Paths have executor-native meaning. Validate and materialize them on the
+ * execution host, never on a remote Desktop. This document alone grants nothing.
+ */
+export interface AgentInteractionOutput_Rule {
+  path: string;
+  scope: AgentInteractionOutput_Scope;
+  access: AgentInteractionOutput_Access;
+}
+/**
+ * Destination authority, independent of the upstream proxy used to reach it.
+ * A domain grant does not authorize its subdomains or other ports.
+ */
+export interface AgentInteractionOutput_Destination {
+  host: string;
+  port: number;
+}
+export interface AgentInteractionOutput_ToolKey {
+  attempt: AgentInteractionOutput_ModelAttemptId;
+  call: string;
+}
+export interface AgentInteractionOutput_PermissionRequest {
+  reason: string;
+  command?: AgentInteractionOutput_PermissionCommand | null;
+  permissions: AgentInteractionOutput_Permissions;
+  /**
+   * Network access granted for this request covers only later requests from
+   * the same source; filesystem access covers all of them. Requests stored
+   * before sources were recorded decode as Web, the only source that could
+   * be granted network access then.
+   */
+  source?: AgentInteractionOutput_PermissionSource;
+}
+export interface AgentInteractionOutput_PermissionCommand {
+  command: string;
+  cwd: string;
+}
+export interface AgentInteractionOutput_InteractionQuestion {
+  question: string;
+  /**
+   * @minItems 2
+   * @maxItems 3
+   */
+  options:
+    | [AgentInteractionOutput_QuestionOption, AgentInteractionOutput_QuestionOption]
+    | [
+        AgentInteractionOutput_QuestionOption,
+        AgentInteractionOutput_QuestionOption,
+        AgentInteractionOutput_QuestionOption,
+      ];
+}
+export interface AgentInteractionOutput_QuestionOption {
+  label: string;
+  description?: string;
+}
+export interface AgentInteractionOutput_FormRequester {
+  name: string;
+  source?: string | null;
+}
+export interface AgentInteractionOutput_FormOption {
+  value: string;
+  label: string;
+}
+export interface AgentInteractionOutput_GrantTarget {
+  providerId: string;
+  contractId: string;
+  serverId: string;
+  toolName: string;
+  capability: AgentInteractionOutput_GrantCapability;
+  scope: AgentInteractionOutput_GrantScope;
+  [k: string]: unknown | undefined;
+}
+export interface AgentInteractionOutput_ComputerAppDisplay {
+  name: string;
+  appPath: string;
+  risk?: AgentInteractionOutput_ComputerAppRisk | null;
+  warning?: string | null;
+}
+export interface AgentInteractionOutput_SystemPermissionApplicationLocation {
+  fileUrl: string;
+  stateDomain: string;
+}
+export interface AgentInteractionOutput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentInteractionOutput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentInteractionOutput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentInteractionOutput_QuickToolsScreenshotPreferences;
+}
+export interface AgentInteractionOutput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentInteractionOutput_QuickToolsScreenshotPreferences {
+  color: AgentInteractionOutput_ScreenshotInkColor;
+  size: AgentInteractionOutput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentInteractionOutput_QuickToolsPreferencesPatch {
+  /**
+   * Enable or disable desktop Quick Tools.
+   */
+  toolsEnabled?: boolean | null;
+  /**
+   * Global shortcut to open the quick launcher (e.g. "alt+space", "cmd+shift+space").
+   */
+  launcherShortcut?: string | null;
+  /**
+   * Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.
+   */
+  commands?: {
+    [k: string]: AgentInteractionOutput_QuickCommandChoicePatch | undefined;
+  } | null;
+  /**
+   * Maximum entries kept by clipboard history (20, 50, 100, or 200).
+   */
+  clipboardHistoryLimit?: AgentInteractionOutput_ClipboardHistoryLimit | null;
+  /**
+   * Sync quick Q&A questions into regular conversations.
+   */
+  quickQaSyncQuestions?: boolean | null;
+  /**
+   * Screenshot annotation and snapping style preferences (save folder is excluded).
+   */
+  screenshot?: AgentInteractionOutput_QuickToolsScreenshotPreferencesPatch | null;
+}
+export interface AgentInteractionOutput_QuickCommandChoicePatch {
+  /**
+   * Global shortcut for this command; pass null to clear.
+   */
+  shortcut?: AgentInteractionOutput_NullableString;
+  /**
+   * Short lowercase alias for this command; pass null to clear.
+   */
+  alias?: AgentInteractionOutput_NullableString;
+}
+export interface AgentInteractionOutput_QuickToolsScreenshotPreferencesPatch {
+  /**
+   * Annotation ink color hex value.
+   */
+  color?: AgentInteractionOutput_ScreenshotInkColor | null;
+  /**
+   * Annotation line width preset ("small", "medium", or "large").
+   */
+  size?: AgentInteractionOutput_ScreenshotInkSize | null;
+  /**
+   * Whether screenshot snapping also detects boxes inside the picture.
+   */
+  pictureBoxes?: boolean | null;
+}
+export interface AgentInteractionOutput_QuickToolsPreferenceChange {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+export interface AgentInteractionOutput_QuickToolsShortcutFailure {
+  field: string;
+  shortcut: string;
+  reason: AgentInteractionOutput_QuickToolsShortcutFailureReason;
+  detail?: string | null;
+}
 export interface AgentListRootSessionsOutput_AgentSessionSummary {
   id: string;
   kind: AgentListRootSessionsOutput_AgentSessionKind;
@@ -9400,6 +10476,130 @@ export interface AgentPublishCheckpointOutput_AgentCheckpointWorkspaceNotice {
   consistency: AgentPublishCheckpointOutput_AgentCheckpointWorkspaceConsistency;
   warning: AgentPublishCheckpointOutput_AgentCheckpointWorkspaceWarning;
 }
+export interface AgentQuickToolsConnectInput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsConnectInput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsConnectInput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsConnectInput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsConnectInput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsConnectInput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsConnectInput_ScreenshotInkColor;
+  size: AgentQuickToolsConnectInput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsConnectInput_QuickToolCommandInfo {
+  key: string;
+  title: string;
+  keywords?: string[];
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsConnectOutput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsConnectOutput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsConnectOutput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsConnectOutput_ScreenshotInkColor;
+  size: AgentQuickToolsConnectOutput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsPreferencesPatch {
+  /**
+   * Enable or disable desktop Quick Tools.
+   */
+  toolsEnabled?: boolean | null;
+  /**
+   * Global shortcut to open the quick launcher (e.g. "alt+space", "cmd+shift+space").
+   */
+  launcherShortcut?: string | null;
+  /**
+   * Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.
+   */
+  commands?: {
+    [k: string]: AgentQuickToolsConnectOutput_QuickCommandChoicePatch | undefined;
+  } | null;
+  /**
+   * Maximum entries kept by clipboard history (20, 50, 100, or 200).
+   */
+  clipboardHistoryLimit?: AgentQuickToolsConnectOutput_ClipboardHistoryLimit | null;
+  /**
+   * Sync quick Q&A questions into regular conversations.
+   */
+  quickQaSyncQuestions?: boolean | null;
+  /**
+   * Screenshot annotation and snapping style preferences (save folder is excluded).
+   */
+  screenshot?: AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferencesPatch | null;
+}
+export interface AgentQuickToolsConnectOutput_QuickCommandChoicePatch {
+  /**
+   * Global shortcut for this command; pass null to clear.
+   */
+  shortcut?: AgentQuickToolsConnectOutput_NullableString;
+  /**
+   * Short lowercase alias for this command; pass null to clear.
+   */
+  alias?: AgentQuickToolsConnectOutput_NullableString;
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferencesPatch {
+  /**
+   * Annotation ink color hex value.
+   */
+  color?: AgentQuickToolsConnectOutput_ScreenshotInkColor | null;
+  /**
+   * Annotation line width preset ("small", "medium", or "large").
+   */
+  size?: AgentQuickToolsConnectOutput_ScreenshotInkSize | null;
+  /**
+   * Whether screenshot snapping also detects boxes inside the picture.
+   */
+  pictureBoxes?: boolean | null;
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsPreferenceChange {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+export interface AgentQuickToolsSyncInput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsSyncInput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsSyncInput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsSyncInput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsSyncInput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsSyncInput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsSyncInput_ScreenshotInkColor;
+  size: AgentQuickToolsSyncInput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsSyncInput_QuickToolCommandInfo {
+  key: string;
+  title: string;
+  keywords?: string[];
+}
 export interface AgentReadFileInput_WorkspacePath {
   bytesBase64: string;
 }
@@ -9478,6 +10678,197 @@ export interface AgentRequestSystemPermissionOutput_AgentSystemPermissionState {
 }
 export interface AgentResolveRevealTargetInput_WorkspacePath {
   bytesBase64: string;
+}
+export interface AgentRespondOutput_InteractionRecord {
+  execution: AgentRespondOutput_ExecutionIdentity;
+  requestId: string;
+  createdAt: number;
+  request: AgentRespondOutput_InteractionRequest;
+  outcome: AgentRespondOutput_InteractionOutcome | null;
+}
+export interface AgentRespondOutput_ExecutionIdentity {
+  sessionId: string;
+  turnId: string;
+  runId: AgentRespondOutput_RunId;
+}
+/**
+ * Captured authority, never silently upgraded by resolving a current binding.
+ */
+export interface AgentRespondOutput_PermissionBasis {
+  boundaryRevision: number;
+  binding: AgentRespondOutput_BindingStamp;
+}
+export interface AgentRespondOutput_BindingStamp {
+  id: string;
+  permissionEpoch: number;
+}
+export interface AgentRespondOutput_Permissions {
+  filesystem: AgentRespondOutput_Rule[];
+  network: AgentRespondOutput_Network;
+}
+/**
+ * Paths have executor-native meaning. Validate and materialize them on the
+ * execution host, never on a remote Desktop. This document alone grants nothing.
+ */
+export interface AgentRespondOutput_Rule {
+  path: string;
+  scope: AgentRespondOutput_Scope;
+  access: AgentRespondOutput_Access;
+}
+/**
+ * Destination authority, independent of the upstream proxy used to reach it.
+ * A domain grant does not authorize its subdomains or other ports.
+ */
+export interface AgentRespondOutput_Destination {
+  host: string;
+  port: number;
+}
+export interface AgentRespondOutput_ToolKey {
+  attempt: AgentRespondOutput_ModelAttemptId;
+  call: string;
+}
+export interface AgentRespondOutput_PermissionRequest {
+  reason: string;
+  command?: AgentRespondOutput_PermissionCommand | null;
+  permissions: AgentRespondOutput_Permissions;
+  /**
+   * Network access granted for this request covers only later requests from
+   * the same source; filesystem access covers all of them. Requests stored
+   * before sources were recorded decode as Web, the only source that could
+   * be granted network access then.
+   */
+  source?: AgentRespondOutput_PermissionSource;
+}
+export interface AgentRespondOutput_PermissionCommand {
+  command: string;
+  cwd: string;
+}
+export interface AgentRespondOutput_InteractionQuestion {
+  question: string;
+  /**
+   * @minItems 2
+   * @maxItems 3
+   */
+  options:
+    | [AgentRespondOutput_QuestionOption, AgentRespondOutput_QuestionOption]
+    | [
+        AgentRespondOutput_QuestionOption,
+        AgentRespondOutput_QuestionOption,
+        AgentRespondOutput_QuestionOption,
+      ];
+}
+export interface AgentRespondOutput_QuestionOption {
+  label: string;
+  description?: string;
+}
+export interface AgentRespondOutput_FormRequester {
+  name: string;
+  source?: string | null;
+}
+export interface AgentRespondOutput_FormOption {
+  value: string;
+  label: string;
+}
+export interface AgentRespondOutput_GrantTarget {
+  providerId: string;
+  contractId: string;
+  serverId: string;
+  toolName: string;
+  capability: AgentRespondOutput_GrantCapability;
+  scope: AgentRespondOutput_GrantScope;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRespondOutput_ComputerAppDisplay {
+  name: string;
+  appPath: string;
+  risk?: AgentRespondOutput_ComputerAppRisk | null;
+  warning?: string | null;
+}
+export interface AgentRespondOutput_SystemPermissionApplicationLocation {
+  fileUrl: string;
+  stateDomain: string;
+}
+export interface AgentRespondOutput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentRespondOutput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentRespondOutput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentRespondOutput_QuickToolsScreenshotPreferences;
+}
+export interface AgentRespondOutput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentRespondOutput_QuickToolsScreenshotPreferences {
+  color: AgentRespondOutput_ScreenshotInkColor;
+  size: AgentRespondOutput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentRespondOutput_QuickToolsPreferencesPatch {
+  /**
+   * Enable or disable desktop Quick Tools.
+   */
+  toolsEnabled?: boolean | null;
+  /**
+   * Global shortcut to open the quick launcher (e.g. "alt+space", "cmd+shift+space").
+   */
+  launcherShortcut?: string | null;
+  /**
+   * Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.
+   */
+  commands?: {
+    [k: string]: AgentRespondOutput_QuickCommandChoicePatch | undefined;
+  } | null;
+  /**
+   * Maximum entries kept by clipboard history (20, 50, 100, or 200).
+   */
+  clipboardHistoryLimit?: AgentRespondOutput_ClipboardHistoryLimit | null;
+  /**
+   * Sync quick Q&A questions into regular conversations.
+   */
+  quickQaSyncQuestions?: boolean | null;
+  /**
+   * Screenshot annotation and snapping style preferences (save folder is excluded).
+   */
+  screenshot?: AgentRespondOutput_QuickToolsScreenshotPreferencesPatch | null;
+}
+export interface AgentRespondOutput_QuickCommandChoicePatch {
+  /**
+   * Global shortcut for this command; pass null to clear.
+   */
+  shortcut?: AgentRespondOutput_NullableString;
+  /**
+   * Short lowercase alias for this command; pass null to clear.
+   */
+  alias?: AgentRespondOutput_NullableString;
+}
+export interface AgentRespondOutput_QuickToolsScreenshotPreferencesPatch {
+  /**
+   * Annotation ink color hex value.
+   */
+  color?: AgentRespondOutput_ScreenshotInkColor | null;
+  /**
+   * Annotation line width preset ("small", "medium", or "large").
+   */
+  size?: AgentRespondOutput_ScreenshotInkSize | null;
+  /**
+   * Whether screenshot snapping also detects boxes inside the picture.
+   */
+  pictureBoxes?: boolean | null;
+}
+export interface AgentRespondOutput_QuickToolsPreferenceChange {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+export interface AgentRespondOutput_QuickToolsShortcutFailure {
+  field: string;
+  shortcut: string;
+  reason: AgentRespondOutput_QuickToolsShortcutFailureReason;
+  detail?: string | null;
 }
 export interface AgentRestoreSessionCheckpointInput_AgentHistoryCheckpointRead {
   sessionId: string;
@@ -10195,6 +11586,88 @@ export interface AgentSessionReadOutput_ComputerAppDisplay {
 export interface AgentSessionReadOutput_SystemPermissionApplicationLocation {
   fileUrl: string;
   stateDomain: string;
+}
+export interface AgentSessionReadOutput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentSessionReadOutput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentSessionReadOutput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentSessionReadOutput_QuickToolsScreenshotPreferences;
+}
+export interface AgentSessionReadOutput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentSessionReadOutput_QuickToolsScreenshotPreferences {
+  color: AgentSessionReadOutput_ScreenshotInkColor;
+  size: AgentSessionReadOutput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentSessionReadOutput_QuickToolsPreferencesPatch {
+  /**
+   * Enable or disable desktop Quick Tools.
+   */
+  toolsEnabled?: boolean | null;
+  /**
+   * Global shortcut to open the quick launcher (e.g. "alt+space", "cmd+shift+space").
+   */
+  launcherShortcut?: string | null;
+  /**
+   * Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.
+   */
+  commands?: {
+    [k: string]: AgentSessionReadOutput_QuickCommandChoicePatch | undefined;
+  } | null;
+  /**
+   * Maximum entries kept by clipboard history (20, 50, 100, or 200).
+   */
+  clipboardHistoryLimit?: AgentSessionReadOutput_ClipboardHistoryLimit | null;
+  /**
+   * Sync quick Q&A questions into regular conversations.
+   */
+  quickQaSyncQuestions?: boolean | null;
+  /**
+   * Screenshot annotation and snapping style preferences (save folder is excluded).
+   */
+  screenshot?: AgentSessionReadOutput_QuickToolsScreenshotPreferencesPatch | null;
+}
+export interface AgentSessionReadOutput_QuickCommandChoicePatch {
+  /**
+   * Global shortcut for this command; pass null to clear.
+   */
+  shortcut?: AgentSessionReadOutput_NullableString;
+  /**
+   * Short lowercase alias for this command; pass null to clear.
+   */
+  alias?: AgentSessionReadOutput_NullableString;
+}
+export interface AgentSessionReadOutput_QuickToolsScreenshotPreferencesPatch {
+  /**
+   * Annotation ink color hex value.
+   */
+  color?: AgentSessionReadOutput_ScreenshotInkColor | null;
+  /**
+   * Annotation line width preset ("small", "medium", or "large").
+   */
+  size?: AgentSessionReadOutput_ScreenshotInkSize | null;
+  /**
+   * Whether screenshot snapping also detects boxes inside the picture.
+   */
+  pictureBoxes?: boolean | null;
+}
+export interface AgentSessionReadOutput_QuickToolsPreferenceChange {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+export interface AgentSessionReadOutput_QuickToolsShortcutFailure {
+  field: string;
+  shortcut: string;
+  reason: AgentSessionReadOutput_QuickToolsShortcutFailureReason;
+  detail?: string | null;
 }
 export interface AgentSessionReadOutput_AgentQueuedMessageOverview {
   messageId: string;

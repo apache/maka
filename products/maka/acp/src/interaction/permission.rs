@@ -288,6 +288,19 @@ pub(super) fn answer(
                 return Err("Client selected an unoffered system permission option".into());
             }
         },
+        InteractionRequest::QuickToolsSettings { .. } => match response {
+            None => InteractionAnswer::QuickToolsSettings {
+                result: maka_agent_facts::configuration::quick_tools::QuickToolsSettingsAnswer::Rejected {},
+            },
+            Some(selected) if selected.as_str() == "reject_once" => {
+                InteractionAnswer::QuickToolsSettings {
+                    result: maka_agent_facts::configuration::quick_tools::QuickToolsSettingsAnswer::Rejected {},
+                }
+            }
+            Some(_) => {
+                return Err("Quick tools settings can only be confirmed in the desktop app".into());
+            }
+        },
         _ => return Err("Expected a permission interaction".into()),
     })
 }

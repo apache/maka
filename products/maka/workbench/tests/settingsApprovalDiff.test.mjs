@@ -19,7 +19,10 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseSettingsApprovalChanges } from '../app/settingsApprovalDiff.ts';
+import {
+  formatQuickToolsApprovalRows,
+  parseSettingsApprovalChanges,
+} from '../app/settingsApprovalDiff.ts';
 
 test('parses single and multiple field diffs including booleans and nulls', () => {
   assert.deepEqual(parseSettingsApprovalChanges('update[language: "auto" -> "zh-CN"]'), [
@@ -74,4 +77,80 @@ test('rejects malformed tokens, trailing garbage, and unrelated service methods 
     null,
   );
   assert.equal(parseSettingsApprovalChanges('update[language: undefined -> "en"]'), null);
+});
+
+test('parses QuickToolsSettingsUpdate command keys with slashes, hyphens, and cleared aliases', () => {
+  assert.deepEqual(
+    parseSettingsApprovalChanges(
+      'update[launcherShortcut: "alt+space" -> "cmd+shift+space", commands.clipboard-history-ui/tool/clipboard.alias: "cb" -> null, screenshot.color: "#FF3B30" -> "#2A8FFF"]',
+    ),
+    [
+      { field: 'launcherShortcut', before: '"alt+space"', after: '"cmd+shift+space"' },
+      {
+        field: 'commands.clipboard-history-ui/tool/clipboard.alias',
+        before: '"cb"',
+        after: 'null',
+      },
+      { field: 'screenshot.color', before: '"#FF3B30"', after: '"#2A8FFF"' },
+    ],
+  );
+});
+
+test('formats QuickTools approval diff rows into plain user-facing labels and values', () => {
+  const rows = formatQuickToolsApprovalRows(
+    [
+      { field: 'toolsEnabled', before: false, after: true },
+      { field: 'launcherShortcut', before: 'alt+space', after: 'cmd+shift+k' },
+      {
+        field: 'commands.clipboard-history-ui/tool/clipboard.alias',
+        before: 'cb',
+        after: null,
+      },
+      { field: 'screenshot.color', before: '#FF3B30', after: '#2A8FFF' },
+      { field: 'screenshot.size', before: 'medium', after: 'large' },
+      { field: 'clipboardHistoryLimit', before: 50, after: 100 },
+    ],
+    {
+      translate: (key, values) => (values ? key.replace('{command}', values.command ?? '') : key),
+      formatShortcut: (shortcut) => shortcut.toUpperCase(),
+      resolveCommandTitle: (entryKey) =>
+        entryKey === 'clipboard-history-ui/tool/clipboard' ? 'Clipboard history' : undefined,
+    },
+  );
+
+  assert.deepEqual(rows, [
+    { field: 'toolsEnabled', label: 'Quick tools', before: 'Off', after: 'On' },
+    {
+      field: 'launcherShortcut',
+      label: 'Quick launcher shortcut',
+      before: 'ALT+SPACE',
+      after: 'CMD+SHIFT+K',
+    },
+    {
+      field: 'commands.clipboard-history-ui/tool/clipboard.alias',
+      label: 'Command alias · Clipboard history',
+      before: 'cb',
+      after: 'None',
+    },
+    {
+      field: 'screenshot.color',
+      label: 'Screenshot mark color',
+      before: 'Red',
+      after: 'Blue',
+      swatchBefore: '#FF3B30',
+      swatchAfter: '#2A8FFF',
+    },
+    {
+      field: 'screenshot.size',
+      label: 'Screenshot line width',
+      before: 'Medium',
+      after: 'Thick',
+    },
+    {
+      field: 'clipboardHistoryLimit',
+      label: 'Clipboard history limit',
+      before: '50',
+      after: '100',
+    },
+  ]);
 });

@@ -84,6 +84,7 @@ mod roles;
 pub use roles::role_model_availability;
 mod projects;
 mod queue;
+pub(crate) mod quick_tools_tools;
 mod recall;
 mod runs;
 pub(crate) mod sample;
@@ -265,6 +266,7 @@ pub(crate) struct Owner {
     wake_notify: tokio::sync::Notify,
     physical_changes: tokio::sync::watch::Sender<()>,
     pub(crate) progress: worker_progress::Registry,
+    pub(crate) quick_tools: Arc<quick_tools_tools::QuickToolsRegistry>,
     pub recall: Arc<recall::Recall>,
     scheduler: Arc<scheduler::Scheduler>,
     todo: Arc<todo::Todo>,
@@ -626,6 +628,7 @@ impl Owner {
         additional.push(image_generation::declaration());
         additional.extend(mcp::tools::declarations());
         additional.extend(settings_tools::declarations());
+        additional.extend(quick_tools_tools::declarations());
         let mut mcp = match crate::mcp::Servers::open(&settings.mcp_servers, &configuration).await {
             Ok(mcp) => mcp,
             Err(error) => {
@@ -767,6 +770,7 @@ impl Owner {
             todo,
             bot,
             progress: Default::default(),
+            quick_tools: Arc::default(),
             scheduler,
             recall,
             store: persistence.store().clone(),

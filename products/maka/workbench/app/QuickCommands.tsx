@@ -43,6 +43,10 @@ import {
 } from './quick-commands';
 import { SettingsButton, SettingsInlineInput, SettingsRow, SettingsSection } from './SettingsPage';
 import { SettingsAnchor } from './SettingsAnchor';
+import {
+  notifyQuickToolsLocalChange,
+  subscribeQuickToolsExternalApply,
+} from './quickToolsSettingsBus';
 import { createSettingsList } from './settingsList';
 import type { InputRef } from 'nsh';
 import {
@@ -116,6 +120,21 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
       launcher.set(stored);
     })
     .catch(report);
+  const stopExternal = subscribeQuickToolsExternalApply((next) => {
+    chosen = true;
+    launcherChosen = true;
+    const normalized: Record<string, CommandChoice> = {};
+    for (const [key, value] of Object.entries(next.commands ?? {})) {
+      if (!value) continue;
+      const entry: { shortcut?: string; alias?: string } = {};
+      if (typeof value.shortcut === 'string' && value.shortcut) entry.shortcut = value.shortcut;
+      if (typeof value.alias === 'string' && value.alias) entry.alias = value.alias;
+      if (entry.shortcut || entry.alias) normalized[key] = entry;
+    }
+    choices.set(normalized);
+    launcher.set(next.launcherShortcut);
+  });
+  cleanup(stopExternal);
   return {
     failure,
     reserved: (field, value) =>
@@ -128,13 +147,23 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
       const next = choose(choices(), key, patch);
       choices.set(next);
       const value = JSON.stringify(next);
-      saving = saving.then(() => Storage.setItem(KEY, value)).catch(report);
+      saving = saving
+        .then(async () => {
+          await Storage.setItem(KEY, value);
+          notifyQuickToolsLocalChange('commands');
+        })
+        .catch(report);
     },
     launcher,
     setLauncher(shortcut) {
       launcherChosen = true;
       launcher.set(shortcut);
-      saving = saving.then(() => Storage.setItem(LAUNCHER_KEY, shortcut)).catch(report);
+      saving = saving
+        .then(async () => {
+          await Storage.setItem(LAUNCHER_KEY, shortcut);
+          notifyQuickToolsLocalChange('launcherShortcut');
+        })
+        .catch(report);
     },
     shortcutProblem(shortcut) {
       const problem = shortcut === undefined ? undefined : shortcutProblems().get(shortcut);
@@ -235,6 +264,12 @@ function CommandRow(props: {
       return keymap.bind('escape', () => props.list.focus(item.key), { when: 'always' });
   });
   const alias = signal(commands.choice(item.key)?.alias ?? '');
+  effect(() => {
+    const current = commands.choice(item.key)?.alias ?? '';
+    if (!aliasFocused() && alias() !== current) {
+      alias.set(current);
+    }
+  });
   const problem = signal<string | null>(null);
   const holder = (taken: (choice: CommandChoice | undefined) => boolean) =>
     props.all.find((other) => other.key !== item.key && taken(commands.choice(other.key)));

@@ -160,6 +160,34 @@ fn request(v: &Value) -> Result<InteractionRequest> {
                 fields: input.fields,
             }
         }
+        Some("quick_tools_settings") => {
+            shape(
+                v,
+                &[
+                    "kind",
+                    "toolUseId",
+                    "toolName",
+                    "clientId",
+                    "platform",
+                    "expectedRevision",
+                    "expectedBefore",
+                    "patch",
+                    "changes",
+                    "summary",
+                ],
+            )?;
+            InteractionRequest::QuickToolsSettings {
+                tool_use_id: field(v, "toolUseId")?,
+                tool_name: field(v, "toolName")?,
+                client_id: field(v, "clientId")?,
+                platform: field(v, "platform")?,
+                expected_revision: field(v, "expectedRevision")?,
+                expected_before: field(v, "expectedBefore")?,
+                patch: field(v, "patch")?,
+                changes: field(v, "changes")?,
+                summary: field(v, "summary")?,
+            }
+        }
         _ => return Err("Unsupported interaction kind"),
     };
     value.validate()?;
@@ -229,6 +257,12 @@ fn answer(v: &Value) -> Result<InteractionAnswer> {
         Some("form") => InteractionAnswer::Form {
             result: result(v, false)?,
         },
+        Some("quick_tools_settings") => {
+            shape(v, &["kind", "result"])?;
+            InteractionAnswer::QuickToolsSettings {
+                result: field(v, "result")?,
+            }
+        }
         _ => return Err("Unsupported answer kind"),
     };
     value.validate()?;
@@ -294,6 +328,13 @@ fn outcome(v: &Value) -> Result<InteractionOutcome> {
             result: result(v, true)?,
             committed_at,
         },
+        Some("quick_tools_settings_result") => {
+            shape(v, &["kind", "result", "committedAt"])?;
+            InteractionOutcome::QuickToolsSettingsResult {
+                result: field(v, "result")?,
+                committed_at,
+            }
+        }
         _ => return Err("Unsupported outcome kind"),
     };
     value.validate()?;

@@ -716,6 +716,9 @@ async fn approvals(
                 InteractionRequest::SystemPermission { application, .. } => {
                     format!("System permissions for {application}")
                 }
+                InteractionRequest::QuickToolsSettings { summary, .. } => {
+                    format!("Quick tools settings: {summary}")
+                }
                 InteractionRequest::Question { .. } | InteractionRequest::Form { .. } => {
                     return None;
                 }

@@ -260,6 +260,7 @@ const interactionLabels: Record<string, MessageKey> = {
   client_capability: 'Capability approval',
   computer_app: 'Computer access',
   system_permission: 'System permission',
+  quick_tools_settings: 'Quick tools settings',
 };
 
 const approvalLabels: Record<string, MessageKey> = {
@@ -290,13 +291,16 @@ function interaction(value: unknown): ToolSection[] | null {
   const answers = Array.isArray(outcome?.answers) ? outcome.answers : [];
   const permissionRequest = record(request.request);
   const application = record(request.display)?.name ?? request.application;
+  const quickToolsStatus = record(outcome?.result)?.status;
   const state = !outcome
     ? 'Waiting for input'
     : outcome.kind === 'closure'
       ? 'Request closed'
-      : decision === 'deny'
+      : decision === 'deny' || quickToolsStatus === 'rejected'
         ? 'Denied'
-        : approvalDecision(outcome.decision) || outcome.kind === 'system_permission_granted'
+        : approvalDecision(outcome.decision) ||
+            outcome.kind === 'system_permission_granted' ||
+            quickToolsStatus === 'applied'
           ? 'Allowed'
           : 'Response recorded';
   return [

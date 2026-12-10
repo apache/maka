@@ -237,7 +237,7 @@ impl ToolPreparer for SettingsTools {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum SettingsMutationPolicy {
+pub(in crate::owner) enum SettingsMutationPolicy {
     Denied(String),
     RequireApproval,
     AllowDirect,
@@ -505,6 +505,21 @@ async fn resolve_run_lineage(
     }
 }
 
+pub(in crate::owner) async fn prepare_mutation_policy_for(
+    owner: &Owner,
+    access: &RunAccess,
+    context: &ToolCallContext,
+    subject: &str,
+) -> Result<SettingsMutationPolicy, String> {
+    let policy = prepare_mutation_policy(owner, access, context).await?;
+    Ok(match policy {
+        SettingsMutationPolicy::Denied(message) if subject != "Application settings" => {
+            SettingsMutationPolicy::Denied(message.replace("Application settings", subject))
+        }
+        other => other,
+    })
+}
+
 async fn prepare_mutation_policy(
     owner: &Owner,
     access: &RunAccess,
@@ -576,6 +591,23 @@ async fn prepare_mutation_policy(
         }
     }
     Ok(classify_turn_messages(&provenances, policy))
+}
+
+pub(in crate::owner) async fn verify_execution_policy_for(
+    owner: &Owner,
+    access: &RunAccess,
+    require_approval: bool,
+    approved: bool,
+    subject: &str,
+) -> Result<(), ToolError> {
+    verify_execution_policy(owner, access, require_approval, approved)
+        .await
+        .map_err(|error| match error {
+            ToolError::Failed(message) if subject != "Application settings" => {
+                ToolError::Failed(message.replace("Application settings", subject))
+            }
+            other => other,
+        })
 }
 
 async fn verify_execution_policy(

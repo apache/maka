@@ -67,6 +67,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Application, currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
+import { startDesktopQuickToolsSync } from './quickToolsSettingsSync';
 import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
 import { settingsValue } from './settingsOperations';
 import { appIcons } from './appIcons';
@@ -912,6 +913,9 @@ function App(
     const timer = setInterval(poll, 500);
     cleanup(() => clearInterval(timer));
   });
+  if (ownTitleBar) {
+    cleanup(startDesktopQuickToolsSync(appHost, props.quick));
+  }
   if (desktopAvailable && platform.os !== 'web') {
     cleanup(
       Application.on('secondInstance', ({ args }) => {

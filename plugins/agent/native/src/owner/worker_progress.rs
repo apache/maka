@@ -206,7 +206,8 @@ impl Run {
             }
             let kind = match record.request {
                 InteractionRequest::SessionApproval { .. }
-                | InteractionRequest::ServiceApproval { .. } => Kind::Approval,
+                | InteractionRequest::ServiceApproval { .. }
+                | InteractionRequest::QuickToolsSettings { .. } => Kind::Approval,
                 InteractionRequest::Question { .. } => Kind::Question,
                 InteractionRequest::Form { .. } => Kind::Form,
                 _ => Kind::Permission,

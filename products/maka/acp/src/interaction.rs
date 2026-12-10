@@ -83,6 +83,9 @@ pub fn request(
         InteractionRequest::SessionApproval { .. } => {
             Err("Review child-session decisions in the Maka workbench".into())
         }
+        InteractionRequest::QuickToolsSettings { .. } => {
+            Err("Review quick tools settings changes in the Maka desktop app".into())
+        }
         InteractionRequest::ServiceApproval { .. }
         | InteractionRequest::Permissions { .. }
         | InteractionRequest::ClientCapability { .. }

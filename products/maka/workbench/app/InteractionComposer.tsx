@@ -72,7 +72,8 @@ import { FormRequest } from './FormRequest';
 import { ComputerAppRequest } from './ComputerAppRequest';
 import { SystemPermissionRequest } from './SystemPermissionRequest';
 import { computerAppOptions } from './interaction-computer-app';
-import { parseSettingsApprovalChanges } from './settingsApprovalDiff';
+import { formatQuickToolsApprovalRows, parseSettingsApprovalChanges } from './settingsApprovalDiff';
+import { getQuickToolsAgentBridge } from './quickToolsSettingsBus';
 import {
   formSubmission,
   initialForm,
@@ -185,6 +186,17 @@ export function interactionOutcomeSummary(outcome: InteractionOutcome): UiText {
       ? uiMessage('Capability allowed')
       : uiMessage('Capability denied');
   if (outcome.kind === 'system_permission_granted') return uiMessage('System permissions granted');
+  if (outcome.kind === 'quick_tools_settings_result') {
+    const result = outcome.result;
+    if (result.status === 'applied') return uiMessage('Quick tools settings updated');
+    if (result.status === 'conflict')
+      return uiMessage('Not applied · Quick tools settings changed locally before confirmation');
+    if (result.status === 'shortcut_failed')
+      return uiMessage('Not applied · Could not register shortcut ({shortcut})', {
+        shortcut: result.failures.map((item) => keymap.label(item.shortcut)).join(', '),
+      });
+    return uiMessage('Quick tools changes declined');
+  }
   if (outcome.kind === 'computer_app_decision')
     return outcome.decision === 'deny'
       ? uiMessage('Application access denied')
@@ -291,6 +303,24 @@ export function InteractionComposer({
     const current = request();
     return current?.kind === 'system_permission' ? current : null;
   };
+  const quickToolsRequest = () => {
+    const current = request();
+    return current?.kind === 'quick_tools_settings' ? current : null;
+  };
+  const quickToolsCanApplyHere = () => {
+    const current = quickToolsRequest();
+    if (!current) return false;
+    const bridge = getQuickToolsAgentBridge();
+    return Boolean(bridge && bridge.clientId === current.clientId);
+  };
+  const quickToolsChanges = computed(() => {
+    const current = quickToolsRequest();
+    if (!current) return null;
+    return formatQuickToolsApprovalRows(current.changes, {
+      translate: (key, values) => tr(key as Parameters<typeof tr>[0], values),
+      formatShortcut: (value) => keymap.label(value),
+    });
+  });
   // A cancel answer has a kind of its own; it applies to its request kind.
   const cancels = (answer: InteractionAnswer) =>
     (answer.kind === 'computer_app_cancel' && !!computerAppRequest()) ||
@@ -625,8 +655,43 @@ export function InteractionComposer({
     }
     return null;
   };
+  const confirmQuickTools = async () => {
+    const current = quickToolsRequest();
+    if (!current || blocked()) return;
+    const bridge = getQuickToolsAgentBridge();
+    if (!bridge || bridge.clientId !== current.clientId) {
+      error.set(
+        uiMessage('Confirm this change in the Maka desktop app where quick tools are running.'),
+      );
+      return;
+    }
+    phase.set('responding');
+    error.set('');
+    let answerResult;
+    try {
+      answerResult = await bridge.applyFromConfirmation(current);
+    } catch (reason) {
+      if (alive) {
+        error.set(errorText(reason, 'Could not submit the answer.'));
+        phase.set('idle');
+      }
+      return;
+    }
+    if (!alive) return;
+    phase.set('idle');
+    await respond({ kind: 'quick_tools_settings', result: answerResult });
+  };
+  const confirmQuickToolsRendered = (owner: InteractionOwner & { requestJSON: string | null }) => {
+    if (!ownsAction(owner) || blocked()) return;
+    if (owner.requestJSON !== responseIdentity()) return;
+    void confirmQuickTools();
+  };
   const submit = () => {
     if (blocked()) return;
+    if (quickToolsRequest()) {
+      if (quickToolsCanApplyHere()) void confirmQuickTools();
+      return;
+    }
     if (request()?.kind === 'question' && !questionReady()) {
       error.set(uiMessage('Answer every question or explicitly choose Skip.'));
       return;
@@ -647,6 +712,8 @@ export function InteractionComposer({
     if (kind === 'client_capability' && computerCapability(capabilityRequest()!))
       return { kind, decision: 'deny' };
     if (kind === 'computer_app') return { kind, decision: 'deny' };
+    if (kind === 'quick_tools_settings')
+      return { kind: 'quick_tools_settings', result: { status: 'rejected' } };
     return null;
   };
   const deny = () => {
@@ -674,6 +741,7 @@ export function InteractionComposer({
         'computer_app',
         'computer_app_cancel',
         'system_permission_cancel',
+        'quick_tools_settings',
       ].includes(answer.kind) &&
       rendered.requestJSON !== responseIdentity()
     )
@@ -744,6 +812,7 @@ export function InteractionComposer({
           client_capability: tr('Capability request'),
           computer_app: tr('Application access request'),
           system_permission: tr('System permission request'),
+          quick_tools_settings: tr('Review quick tools changes'),
         }[current.kind]
       : tr('Review request');
   };
@@ -1177,6 +1246,116 @@ export function InteractionComposer({
                     edit={editForm}
                   />
                 </If>
+                <If when={quickToolsRequest()}>
+                  <View
+                    style={{
+                      gap: 8,
+                      padding: 12,
+                      backgroundColor: C.panel,
+                      borderRadius: radius(8),
+                    }}
+                  >
+                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      {tr('Proposed changes')}
+                    </Text>
+                    <View style={{ gap: 10 }}>
+                      <Each of={quickToolsChanges() ?? []} key={(item) => item.field}>
+                        {(item) => (
+                          <View style={{ gap: 3, minWidth: 0 }}>
+                            <Text
+                              style={[
+                                {
+                                  ...bodyTextStyle,
+                                  color: C.text,
+                                  fontWeight: fontWeights.medium,
+                                  flexShrink: 1,
+                                  maxWidth: '100%',
+                                },
+                                { userSelect: 'text' },
+                              ]}
+                            >
+                              {item().label}
+                            </Text>
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                gap: 6,
+                                minWidth: 0,
+                              }}
+                            >
+                              <If when={item().swatchBefore}>
+                                <View
+                                  style={{
+                                    width: 10,
+                                    height: 10,
+                                    borderRadius: radius(999),
+                                    backgroundColor: item().swatchBefore,
+                                    borderWidth: lineWidth(),
+                                    borderColor: C.line,
+                                  }}
+                                />
+                              </If>
+                              <Text
+                                style={[
+                                  {
+                                    ...codeTextStyle,
+                                    color: C.muted,
+                                    flexShrink: 1,
+                                    maxWidth: '100%',
+                                  },
+                                  { userSelect: 'text' },
+                                ]}
+                              >
+                                {item().before}
+                              </Text>
+                              <Text style={{ ...captionTextStyle, color: C.muted }}>→</Text>
+                              <If when={item().swatchAfter}>
+                                <View
+                                  style={{
+                                    width: 10,
+                                    height: 10,
+                                    borderRadius: radius(999),
+                                    backgroundColor: item().swatchAfter,
+                                    borderWidth: lineWidth(),
+                                    borderColor: C.line,
+                                  }}
+                                />
+                              </If>
+                              <Text
+                                style={[
+                                  {
+                                    ...codeTextStyle,
+                                    color: C.text,
+                                    fontWeight: fontWeights.medium,
+                                    flexShrink: 1,
+                                    maxWidth: '100%',
+                                  },
+                                  { userSelect: 'text' },
+                                ]}
+                              >
+                                {item().after}
+                              </Text>
+                            </View>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </View>
+                  <Text
+                    style={{
+                      ...bodyTextStyle,
+                      color: quickToolsCanApplyHere() ? C.secondary : C.warning,
+                    }}
+                  >
+                    {quickToolsCanApplyHere()
+                      ? tr('These changes will be saved locally on this device after you confirm.')
+                      : tr(
+                          'Confirm this change in the Maka desktop app where quick tools are running.',
+                        )}
+                  </Text>
+                </If>
                 <If when={request()?.kind === 'client_capability'}>
                   <CapabilityRequest request={capabilityRequest()!} sessionId={sessionId} />
                 </If>
@@ -1311,6 +1490,7 @@ export function InteractionComposer({
                 (sessionApprovalRequest() ||
                   approvalRequest() ||
                   permissionsRequest() ||
+                  quickToolsRequest() ||
                   (capabilityRequest() && computerCapability(capabilityRequest()!)))
               }
             >
@@ -1323,6 +1503,19 @@ export function InteractionComposer({
                 }
                 disabled={blocked()}
                 onPress={answerBinding(denialAnswer())}
+              />
+            </If>
+            <If when={!record()?.outcome && quickToolsRequest()}>
+              <InteractionAction
+                primary
+                tooltip={shortcut(tr('Apply changes'), 'mod+enter')}
+                label={busy() ? tr('Recording answer…') : tr('Apply changes')}
+                disabled={blocked() || !quickToolsCanApplyHere()}
+                onPress={inputAction(confirmQuickToolsRendered, {
+                  sessionId,
+                  requestId,
+                  requestJSON: responseIdentity(),
+                })}
               />
             </If>
             <If

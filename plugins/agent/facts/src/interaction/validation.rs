@@ -287,6 +287,38 @@ impl InteractionRequest {
                     return Err("Invalid computer application authority revision");
                 }
             }
+            Self::QuickToolsSettings {
+                tool_use_id,
+                tool_name,
+                client_id,
+                platform,
+                expected_revision,
+                expected_before,
+                changes,
+                summary,
+                ..
+            } => {
+                if tool_use_id.trim().is_empty() {
+                    return Err("Interaction tool_use_id must not be empty");
+                }
+                if tool_name != "QuickToolsSettingsUpdate" {
+                    return Err("QuickToolsSettings interaction toolName is invalid");
+                }
+                if !crate::configuration::quick_tools::is_valid_client_id(client_id) {
+                    return Err("QuickToolsSettings interaction clientId is invalid");
+                }
+                crate::configuration::validation::revision(*expected_revision, false)
+                    .map_err(|_| "QuickToolsSettings expectedRevision is invalid")?;
+                expected_before
+                    .validate(*platform)
+                    .map_err(|_| "QuickToolsSettings expectedBefore is invalid")?;
+                if changes.is_empty() {
+                    return Err("QuickToolsSettings interaction requires at least one change");
+                }
+                if summary.trim().is_empty() {
+                    return Err("QuickToolsSettings summary must not be empty");
+                }
+            }
             Self::SystemPermission {
                 tool_use_id,
                 grants,
@@ -341,6 +373,9 @@ impl InteractionOutcome {
         if let Self::QuestionAnswer { answers, .. } = self {
             question::validate_answers(answers)?;
         }
+        if let Self::QuickToolsSettingsResult { result, .. } = self {
+            result.validate_shape()?;
+        }
         Ok(())
     }
 
@@ -373,6 +408,10 @@ impl InteractionOutcome {
                 InteractionRequest::ComputerApp { allow_always, .. },
                 Self::ComputerAppDecision { decision, .. },
             ) => decision.validate_for(*allow_always),
+            (
+                InteractionRequest::QuickToolsSettings { platform, .. },
+                Self::QuickToolsSettingsResult { result, .. },
+            ) => result.validate_for_platform(*platform),
             _ => Err("Interaction outcome does not match request"),
         }
     }
@@ -396,6 +435,9 @@ impl InteractionAnswer {
         }
         if let Self::Question { answers } = self {
             question::validate_answers(answers)?;
+        }
+        if let Self::QuickToolsSettings { result } = self {
+            result.validate_shape()?;
         }
         Ok(())
     }
@@ -437,6 +479,10 @@ impl InteractionAnswer {
             | (Self::SystemPermissionCancel {}, InteractionRequest::SystemPermission { .. }) => {
                 Ok(())
             }
+            (
+                Self::QuickToolsSettings { result },
+                InteractionRequest::QuickToolsSettings { platform, .. },
+            ) => result.validate_for_platform(*platform),
             _ => Err("Interaction answer does not match request"),
         }
     }

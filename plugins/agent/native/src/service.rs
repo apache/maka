@@ -1242,6 +1242,15 @@ impl Handler for Agent {
                 encode(owner.context(decode(input)?, context.scope()).await?)
             }),
             // workspace
+            "quickToolsConnect" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.quick_tools_connect(decode(input)?, context).await
+            }),
+            "quickToolsSync" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.quick_tools_sync(decode(input)?, context.scope())?)
+            }),
+            "quickToolsApplyResult" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.quick_tools_apply_result(decode(input)?, context.scope())?)
+            }),
             "sessionMcp" => json_rpc(&mut args, |owner, input, context| async move {
                 owner.session_mcp(decode(input)?, context).await
             }),
