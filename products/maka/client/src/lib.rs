@@ -138,8 +138,8 @@ const SETTINGS_METHODS: [&str; 12] = [
     "setDefault",
     "updateAssistantPreferences",
     "updateNetwork",
-    "storageCleanup",
     "channelSave",
+    "storageCleanup",
 ];
 fn settings_route(endpoint: &str, method: &str) -> bool {
     (endpoint == "settings" && SETTINGS_METHODS.contains(&method))
@@ -785,7 +785,12 @@ impl Client {
             {
                 return Err("settings credential requires one UTF-8 secret resource".into());
             }
-        } else if endpoint == "settings" && method == "updateNetwork" {
+        } else if endpoint == "settings" && matches!(method, "updateNetwork" | "channelSave") {
+            let label = if method == "channelSave" {
+                "channel"
+            } else {
+                "network"
+            };
             match input.get("credential").and_then(Value::as_str) {
                 Some("replace") => {
                     if resources.len() != 1
@@ -799,37 +804,16 @@ impl Client {
                                 })
                         })
                     {
-                        return Err("settings network credential requires one nonempty UTF-8 secret resource".into());
+                        return Err(format!(
+                            "settings {label} credential requires one nonempty UTF-8 secret resource"
+                        ));
                     }
                 }
                 Some("keep" | "delete") if resources.is_empty() => {}
                 Some("keep" | "delete") => {
                     return Err("settings mutation does not accept resources".into());
                 }
-                _ => return Err("settings network credential action is invalid".into()),
-            }
-        } else if endpoint == "settings" && method == "channelSave" {
-            match input.get("credential").and_then(Value::as_str) {
-                Some("replace") => {
-                    if resources.len() != 1
-                        || !resources.get("secret").is_some_and(|secret| {
-                            let bytes = secret.bytes();
-                            secret.resource_type() == text_resource_type()
-                                && secret.encoding() == ResourceEncoding::Utf8
-                                && bytes > 0
-                                && secret.read(0..bytes).is_ok_and(|value| {
-                                    value.len() == bytes && std::str::from_utf8(&value).is_ok()
-                                })
-                        })
-                    {
-                        return Err("settings channel credential requires one nonempty UTF-8 secret resource".into());
-                    }
-                }
-                Some("keep" | "delete") if resources.is_empty() => {}
-                Some("keep" | "delete") => {
-                    return Err("settings mutation does not accept resources".into());
-                }
-                _ => return Err("settings channel credential action is invalid".into()),
+                _ => return Err(format!("settings {label} credential action is invalid")),
             }
         } else if endpoint == "decisions_api" && method == "credential" {
             match input.get("change").and_then(Value::as_str) {

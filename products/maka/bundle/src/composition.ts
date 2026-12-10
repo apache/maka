@@ -44,6 +44,7 @@ export const packageNames = [
   'quick-notes',
   'quick-qa',
   'notes',
+  'channel-discord',
   'channel-wechat',
   'channel-telegram',
   'screenshot',
@@ -86,6 +87,7 @@ export const instanceNames = [
   'quick-notes-ui',
   'quick-qa-ui',
   'notes-ui',
+  'channel-discord-ui',
   'channel-wechat-ui',
   'channel-telegram-ui',
   'screenshot-ui',
@@ -165,6 +167,7 @@ const defaultUi = {
   'quick-notes-ui': { package: 'quick-notes', views: {} },
   'quick-qa-ui': { package: 'quick-qa', views: {} },
   'notes-ui': { package: 'notes', views: {} },
+  'channel-discord-ui': { package: 'channel-discord', views: {} },
   'channel-wechat-ui': { package: 'channel-wechat', views: {} },
   'channel-telegram-ui': { package: 'channel-telegram', views: {} },
   'screenshot-ui': { package: 'screenshot', views: {} },
@@ -268,6 +271,13 @@ function settingsComposition(configuration: CompositionConfiguration) {
       settings: node('settings', {
         locale: configuration.locale,
       }),
+      'channel-discord': node(
+        'channel-discord',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
       'channel-wechat': node(
         'channel-wechat',
         {},
@@ -373,6 +383,10 @@ export function composition(configuration: CompositionConfiguration): Applicatio
   source.host.instances['quick-chat-ui']!.bindings = selectUiBindings(bindings, ['agent']);
   source.host.instances['quick-notes-ui']!.bindings = selectUiBindings(bindings, ['notes']);
   source.host.instances['quick-qa-ui']!.bindings = selectUiBindings(bindings, ['agent']);
+  source.host.instances['channel-discord-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    discord: [{ kind: 'instance' as const, path: ['channel-discord'], export: 'discord' }],
+  };
   source.host.instances['channel-wechat-ui']!.bindings = {
     ...selectUiBindings(bindings, ['settings']),
     wechat: [{ kind: 'instance' as const, path: ['channel-wechat'], export: 'wechat' }],

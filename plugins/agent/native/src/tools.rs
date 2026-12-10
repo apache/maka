@@ -307,6 +307,81 @@ impl Declarations {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultErrorContract {
+    RpcOnly,
+    Files,
+    Processes,
+    Web,
+}
+
+impl ResultErrorContract {
+    fn for_contract(
+        contract: &maka_plugin_core::contract::Contract,
+        file_contract: &maka_plugin_core::contract::Contract,
+        process_contract: &maka_plugin_core::contract::Contract,
+        web_contract: &maka_plugin_core::contract::Contract,
+    ) -> Self {
+        if contract == file_contract {
+            Self::Files
+        } else if contract == process_contract {
+            Self::Processes
+        } else if contract == web_contract {
+            Self::Web
+        } else {
+            Self::RpcOnly
+        }
+    }
+
+    fn for_recovery_contract(
+        contract: &maka_plugin_core::operation::RecoveryContract,
+    ) -> Option<Self> {
+        if contract.transport != maka_plugin_core::contract::Transport::Remote {
+            return None;
+        }
+        match (contract.name.as_str(), contract.version) {
+            (
+                maka_workspace_api::files::CONTRACT_NAME,
+                maka_workspace_api::files::CONTRACT_VERSION,
+            ) => Some(Self::Files),
+            (
+                maka_workspace_api::processes::CONTRACT_NAME,
+                maka_workspace_api::processes::CONTRACT_VERSION,
+            ) => Some(Self::Processes),
+            (maka_web_api::contract::CONTRACT_NAME, maka_web_api::contract::CONTRACT_VERSION) => {
+                Some(Self::Web)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_error(self, method: &str, value: &Value) -> bool {
+        match self {
+            Self::RpcOnly => false,
+            Self::Files => maka_workspace_api::files::FileResult::method_is_error(method, value),
+            Self::Processes => {
+                maka_workspace_api::processes::ProcessResult::method_is_error(method, value)
+            }
+            Self::Web => maka_web_api::contract::ResultValue::method_is_error(method, value),
+        }
+    }
+}
+
+pub(crate) fn workspace_operation_is_error(reply: &OperationReply) -> Option<bool> {
+    let Receipt::Recorded {
+        outcome:
+            OperationOutcome::Returned {
+                result: OperationResult::Success { value },
+            },
+        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+    } = &reply.receipt
+    else {
+        return None;
+    };
+    let contract = ResultErrorContract::for_recovery_contract(&reply.reference.contract)?;
+    Some(contract.is_error(&reply.reference.method, value))
+}
+
 struct PreparedServiceTool {
     selected: SelectedTool,
     services: NativeServices,
@@ -314,6 +389,7 @@ struct PreparedServiceTool {
     computer: bool,
     network_ceiling: bool,
     file_ceiling: bool,
+    error_contract: ResultErrorContract,
     input_projection: Projection,
     title_kind: Option<title::Kind>,
     presentation: Option<String>,
@@ -392,6 +468,7 @@ impl PreparedCatalog {
                 computer: template.computer,
                 network_ceiling: template.network_ceiling,
                 file_ceiling: template.file_ceiling,
+                error_contract: template.error_contract,
                 input_projection: template.input_projection,
                 title_kind: template.title_kind,
                 presentation: template.presentation.clone(),
@@ -709,6 +786,12 @@ pub(crate) fn catalog(
                 file_ceiling: contract == &file_contract
                     || (contract == &process_contract
                         && matches!(selection.method.as_str(), "execute" | "writeStdin")),
+                error_contract: ResultErrorContract::for_contract(
+                    contract,
+                    &file_contract,
+                    &process_contract,
+                    &web_contract,
+                ),
                 input_projection,
                 title_kind,
                 presentation,
@@ -823,6 +906,7 @@ struct Service {
     /// The workspace file and process tools ask for file writes per call, so
     /// their floor carries the Run's file approval ceiling.
     file_ceiling: bool,
+    error_contract: ResultErrorContract,
     input_projection: Projection,
     title_kind: Option<title::Kind>,
     presentation: Option<String>,
@@ -959,6 +1043,7 @@ impl Service {
             computer,
             network_ceiling,
             file_ceiling,
+            error_contract,
             ..
         } = self;
         Box::pin(async move {
@@ -1074,17 +1159,19 @@ impl Service {
                     AssertUnwindSafe(async {
                         match mode {
                             MethodMode::Query => {
+                                let method = selection.method;
                                 let result = request
                                     .call_target(
                                         &selection.target,
-                                        selection.method,
+                                        method.clone(),
                                         input,
                                         Attachments::default(),
                                     )
                                     .map_err(ToolError::Failed)?
                                     .await
                                     .map_err(ToolError::Failed)?;
-                                Ok(ToolSuccess::from(result))
+                                let failed = error_contract.is_error(&method, &result);
+                                Ok(ToolSuccess::from(result).reporting_error(failed))
                             }
                             MethodMode::Mutation => {
                                 let language = access.spec().language;
@@ -1107,6 +1194,7 @@ impl Service {
                                     }),
                                 })
                                 .map_err(|error| ToolError::Failed(error.to_string()))?;
+                                let method = selection.method.clone();
                                 let observer = request
                                     .begin_mutation_target(
                                         &selection.target,
@@ -1140,7 +1228,11 @@ impl Service {
                                 if selection.result == ToolResult::Computer {
                                     computer::project(&access, reply, language).await
                                 } else {
-                                    mutation_result(reply, language)
+                                    mutation_result(
+                                        reply,
+                                        |value| error_contract.is_error(&method, value),
+                                        language,
+                                    )
                                 }
                             }
                             MethodMode::Subscription => {
@@ -1222,12 +1314,19 @@ pub(crate) fn operation_uuid(
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
 }
-fn mutation_result(reply: OperationReply, language: Language) -> Result<ToolSuccess, ToolError> {
+fn mutation_result(
+    reply: OperationReply,
+    is_error: impl FnOnce(&Value) -> bool,
+    language: Language,
+) -> Result<ToolSuccess, ToolError> {
     let unknown = maka_agent_facts::i18n::driver::operation_result_unknown(language);
     match &reply.receipt {
         Receipt::Recorded { outcome, .. } => match outcome {
             OperationOutcome::Returned { result } => {
-                let failed = matches!(result, OperationResult::Failure { .. });
+                let failed = match result {
+                    OperationResult::Failure { .. } => true,
+                    OperationResult::Success { value } => is_error(value),
+                };
                 Ok(ToolSuccess::from(ToolOutput::Operation(Box::new(reply)))
                     .reporting_error(failed))
             }
@@ -1269,5 +1368,151 @@ impl maka_tools::request::RequestBinding for SkillBinding {
                 maka_tools::request::BoundTool::Prepared(Arc::new(service) as Arc<dyn ToolPreparer>),
             )]))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        artifact::ToolReturn,
+        operation::resolve_reply,
+        tool_output::{DurableToolProjection, StoredOperationReturn, StoredToolResult},
+    };
+    use maka_agent_state::operation::{record_reply, recovered_cell_return, recovered_host_return};
+    use maka_plugin_core::{
+        composition::InstanceId,
+        deployment::DeploymentRef,
+        operation::{OperationCleanup, RecoveryContract, RecoveryProtocol, RecoveryRef},
+        shell_result::ShellStatus,
+    };
+
+    fn op_reply(
+        contract: &maka_plugin_core::contract::Contract,
+        method: &str,
+        cleanup: OperationCleanup,
+        result: OperationResult,
+    ) -> OperationReply {
+        OperationReply {
+            reference: RecoveryRef {
+                source: DeploymentRef {
+                    state_domain: "0".repeat(64),
+                    deployment: Uuid::new_v4(),
+                    revision: 1,
+                },
+                namespace: InstanceId(vec![Uuid::new_v4()]),
+                export: "export".into(),
+                method: method.into(),
+                operation: Uuid::new_v4(),
+                fingerprint: format!("sha256-{}", "0".repeat(64)),
+                contract: RecoveryContract::for_method(contract, method).expect("mutation method"),
+                recovery: RecoveryProtocol::JournalV1,
+            },
+            receipt: Receipt::Recorded {
+                outcome: OperationOutcome::Returned { result },
+                cleanup,
+            },
+        }
+    }
+
+    #[test]
+    fn recovered_workspace_operations_classify_contracts_and_roundtrip_offloaded_payloads() {
+        let processes = maka_workspace_api::processes::contract();
+        let files = maka_workspace_api::files::contract();
+        let web = maka_web_api::contract();
+        let computer = maka_workspace_api::computer::contract();
+
+        let payload = serde_json::json!({
+            "kind": "completed",
+            "value": {"status": ShellStatus::Failed, "exitCode": 1, "stderr": "x".repeat(4096)},
+        });
+        let failed_shell = op_reply(
+            &processes,
+            "execute",
+            OperationCleanup::Confirmed,
+            OperationResult::Success {
+                value: payload.clone(),
+            },
+        );
+        assert_eq!(workspace_operation_is_error(&failed_shell), Some(true));
+        assert_eq!(
+            workspace_operation_is_error(&op_reply(
+                &files,
+                "write",
+                OperationCleanup::Confirmed,
+                OperationResult::Success {
+                    value: serde_json::json!({"kind": "failed", "message": "denied"})
+                },
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            workspace_operation_is_error(&op_reply(
+                &web,
+                "fetch",
+                OperationCleanup::Confirmed,
+                OperationResult::Success {
+                    value: serde_json::json!({"kind": "failed", "message": "404"})
+                },
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            workspace_operation_is_error(&op_reply(
+                &computer,
+                "evaluate",
+                OperationCleanup::Confirmed,
+                OperationResult::Success {
+                    value: serde_json::json!({"kind": "failed", "message": "boom"})
+                },
+            )),
+            None
+        );
+        assert_eq!(
+            workspace_operation_is_error(&op_reply(
+                &processes,
+                "execute",
+                OperationCleanup::Unconfirmed,
+                OperationResult::Success {
+                    value: payload.clone()
+                },
+            )),
+            None
+        );
+
+        let (recorded, material) = record_reply(failed_shell).expect("record");
+        let offloaded: OperationResult = serde_json::from_slice(
+            material
+                .expect("offloaded blob")
+                .memory_bytes()
+                .expect("bytes"),
+        )
+        .expect("decode");
+        let restored = resolve_reply(recorded.clone(), Some(offloaded)).expect("resolve");
+
+        let host_blob = recovered_host_return(&recorded, true).expect("host blob");
+        let host_ret: ToolReturn<StoredToolResult> =
+            serde_json::from_slice(host_blob.memory_bytes().expect("bytes")).expect("decode");
+        let StoredToolResult::Operation(op) = host_ret.body else {
+            panic!("expected operation");
+        };
+        let resolved_host = op.resolve(restored.clone()).expect("resolve host");
+        assert!(resolved_host.is_error);
+        assert_eq!(
+            resolved_host.projection,
+            DurableToolProjection::Json {
+                value: payload.clone()
+            }
+        );
+
+        let cell_blob = recovered_cell_return(&recorded, true).expect("cell blob");
+        let cell_ret: ToolReturn<StoredOperationReturn> =
+            serde_json::from_slice(cell_blob.memory_bytes().expect("bytes")).expect("decode");
+        let resolved_cell = cell_ret.body.resolve(restored).expect("resolve cell");
+        assert!(resolved_cell.is_error);
+        assert_eq!(
+            resolved_cell.projection,
+            DurableToolProjection::Json { value: payload }
+        );
     }
 }

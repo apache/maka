@@ -519,24 +519,21 @@ fn credential_attachments(rpc: &Rpc, secret: Option<String>) -> Result<Attachmen
     }
     let required = match operation {
         ("settings", "saveCredential" | "saveUsageCredential") | ("web", "saveKey") => true,
-        ("settings", "updateNetwork") => {
+        ("settings", "updateNetwork" | "channelSave") => {
+            let label = if rpc.method == "channelSave" {
+                "channel"
+            } else {
+                "network"
+            };
             match rpc.input.get("credential").and_then(Value::as_str) {
                 Some("replace") => true,
                 Some("keep" | "delete") => false,
-                _ => return Err("settings network credential action is invalid".into()),
+                _ => return Err(format!("settings {label} credential action is invalid")),
             }
         }
-        ("settings", "channelSave") => match rpc.input.get("credential").and_then(Value::as_str) {
-            Some("replace") => true,
-            Some("keep" | "delete") => false,
-            _ => return Err("settings channel credential action is invalid".into()),
-        },
         _ => false,
     };
     match (required, secret) {
-        (true, Some(secret)) if operation == ("settings", "channelSave") && secret.is_empty() => {
-            Err("this mutation requires a nonempty secret attachment".into())
-        }
         (true, Some(secret)) => Ok(Attachments::from([(
             "secret".into(),
             ReadResource::utf8(secret),

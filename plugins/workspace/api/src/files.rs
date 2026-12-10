@@ -25,6 +25,8 @@ use std::collections::BTreeMap;
 
 pub const IMPLEMENTATION: &str = "maka.workspace.files";
 pub const EXPORT: &str = "files";
+pub const CONTRACT_NAME: &str = "maka.workspace.Files";
+pub const CONTRACT_VERSION: u32 = 1;
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -37,6 +39,25 @@ pub enum FileResult {
     Failed {
         message: String,
     },
+}
+
+impl FileResult {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    pub fn method_is_error(method: &str, value: &Value) -> bool {
+        if !matches!(method, "read" | "write" | "edit" | "applyPatch") {
+            return false;
+        }
+        match value.get("kind").and_then(Value::as_str) {
+            Some("failed") => Self::deserialize(value).is_ok_and(|result| result.is_error()),
+            Some("completed") if method == "applyPatch" => value
+                .get("value")
+                .is_some_and(maka_fs_tools::patch_result_is_error),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -101,8 +122,8 @@ pub fn contract() -> Contract {
         },
     );
     Contract {
-        name: "maka.workspace.Files".into(),
-        version: 1,
+        name: CONTRACT_NAME.into(),
+        version: CONTRACT_VERSION,
         transport: Transport::Remote,
         interface: Interface::Service { methods },
     }

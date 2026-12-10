@@ -126,50 +126,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channel_save_allows_secret_only_when_replacing() {
-        let replace = json!({ "credential": "replace" });
-        let keep = json!({ "credential": "keep" });
-        let delete = json!({ "credential": "delete" });
-
-        let attached = settings(
+    fn channel_save_requires_secret_only_on_replace() {
+        let replaced = settings(
             "settings",
             "channelSave",
-            &replace,
-            Some("secret-val".into()),
+            &json!({ "credential": "replace" }),
+            Some("channel-bot-secret".into()),
         )
-        .expect("replace with secret must succeed");
-        let resource = attached.get("secret").expect("secret attachment present");
-        assert_eq!(resource.read(0..resource.bytes()).unwrap(), b"secret-val");
+        .expect("replace with secret should succeed");
+        let resource = replaced.get("secret").expect("secret attachment present");
+        assert_eq!(
+            resource.read(0..resource.bytes()).unwrap(),
+            b"channel-bot-secret"
+        );
 
-        assert!(settings("settings", "channelSave", &replace, None).is_err());
-        assert!(
-            settings("settings", "channelSave", &keep, None)
-                .unwrap()
-                .is_empty()
+        let missing = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "replace" }),
+            None,
         );
-        assert!(settings("settings", "channelSave", &keep, Some("secret-val".into())).is_err());
-        assert!(
-            settings("settings", "channelSave", &delete, None)
-                .unwrap()
-                .is_empty()
+        assert!(missing.is_err());
+
+        let kept = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "keep" }),
+            None,
+        )
+        .expect("keep without secret should succeed");
+        assert!(kept.is_empty());
+
+        let deleted = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "delete" }),
+            None,
+        )
+        .expect("delete without secret should succeed");
+        assert!(deleted.is_empty());
+
+        let rejected_keep = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "keep" }),
+            Some("unexpected".into()),
         );
-        assert!(
-            settings(
-                "settings",
-                "channelSave",
-                &delete,
-                Some("secret-val".into())
-            )
-            .is_err()
+        assert!(rejected_keep.is_err());
+
+        let rejected_delete = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "delete" }),
+            Some("unexpected".into()),
         );
-        assert!(
-            settings(
-                "settings",
-                "channelSave",
-                &json!({ "credential": "bogus" }),
-                None
-            )
-            .is_err()
+        assert!(rejected_delete.is_err());
+
+        let invalid = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "bogus" }),
+            None,
         );
+        assert!(invalid.is_err());
     }
 }

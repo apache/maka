@@ -25,6 +25,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+pub const CONTRACT_NAME: &str = "maka.workspace.Web";
+pub const CONTRACT_VERSION: u32 = 1;
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "WorkspaceWebConfiguration")]
@@ -100,6 +103,18 @@ pub enum ResultValue {
     Completed { value: Value },
     Failed { message: String },
 }
+
+impl ResultValue {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    pub fn method_is_error(method: &str, value: &Value) -> bool {
+        matches!(method, "fetch" | "search" | "probe")
+            && value.get("kind").and_then(Value::as_str) == Some("failed")
+            && Self::deserialize(value).is_ok_and(|result| result.is_error())
+    }
+}
 fn method<I: JsonSchema, O: JsonSchema>(mode: MethodMode) -> Method {
     Method {
         mode,
@@ -111,8 +126,8 @@ fn method<I: JsonSchema, O: JsonSchema>(mode: MethodMode) -> Method {
 }
 pub fn contract() -> Contract {
     Contract {
-        name: "maka.workspace.Web".into(),
-        version: 1,
+        name: CONTRACT_NAME.into(),
+        version: CONTRACT_VERSION,
         transport: Transport::Remote,
         interface: Interface::Service {
             methods: BTreeMap::from([
