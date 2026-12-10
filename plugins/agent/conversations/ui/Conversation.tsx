@@ -158,6 +158,7 @@ import {
   replayStartCursor,
   groupStepsFollowCursor,
   senderSession,
+  isReplyWithActions,
   stableRowId,
   replaceHistoryMetadata,
 } from '../../../../products/maka/workbench/app/history';
@@ -261,6 +262,27 @@ import {
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
+import {
+  isMessageExportSupported,
+  resolveHistoryRowExportMessage,
+} from '../../../../products/maka/workbench/app/MessageExportMenu';
+import {
+  exportMessageFromBotMessage,
+  type ExportMessage,
+} from '../../../../products/maka/workbench/app/messageExport';
+import {
+  botSelectionId,
+  historySelectionId,
+  isBotMessageExportable,
+  isHistoryRowExportable,
+  parseBotSelectionId,
+  parseHistorySelectionId,
+} from '../../../../products/maka/workbench/app/messageExportSelectionCore';
+import {
+  createMessageBatchExportController,
+  MessageSelectionBar,
+} from '../../../../products/maka/workbench/app/MessageSelectionBar';
+import type { BotTranscriptMessage } from '../../../../products/maka/workbench/app/botTranscript';
 import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { createTurnToc } from '../../../../products/maka/workbench/app/turnToc';
@@ -2661,6 +2683,7 @@ export function Conversation(props: ConversationProps) {
         deferOlderUntilScroll = jumpToTail;
         if (jumpToTail) historyScrollInput = 'idle';
         historyRows.set(new HistoryRows());
+        batchExport.exit();
         toolSettlements.clear();
         reconcilePendingOnTail = false;
         turnPages.clear();
@@ -5620,6 +5643,113 @@ export function Conversation(props: ConversationProps) {
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
   const floatingInspector = () => inspectorOpen() && !inspectorSideBySide();
+  type OrderedExportableItem =
+    | { kind: 'row'; rowId: string; row: Row }
+    | { kind: 'bot'; message: BotTranscriptMessage };
+  const isExportableConversationRow = (row: Row) =>
+    isHistoryRowExportable(row, {
+      allowAssistant: isReplyWithActions(row) && Boolean(row.position),
+    });
+  // Reading liveRows() inside a computed would re-run on every streaming delta;
+  // check persisted history first so selecting historical rows never subscribes to liveRows().
+  const countSelectedConversationExportables = (selectedIds: ReadonlySet<string>): number => {
+    if (selectedIds.size === 0 || reading() !== 'chat') return 0;
+    const durable = historyRows().byId;
+    let count = 0;
+    let hasBotSelection = false;
+    for (const id of selectedIds) {
+      const rowId = parseHistorySelectionId(id);
+      if (rowId !== null) {
+        if (displayEntry(rowId)?.kind !== 'row') continue;
+        const row =
+          durable.get(rowId) ??
+          shownPending().find((candidate) => stableRowId(candidate) === rowId) ??
+          liveRows().byId.get(rowId);
+        if (row && isExportableConversationRow(row)) count += 1;
+      } else if (parseBotSelectionId(id) !== null) {
+        hasBotSelection = true;
+      }
+    }
+    if (hasBotSelection) {
+      for (const [turnId, messages] of bot.turns()) {
+        if (displayEntry(`bot/${turnId}`)?.kind !== 'bot') continue;
+        for (const message of messages) {
+          if (
+            selectedIds.has(botSelectionId(message.sequence)) &&
+            isBotMessageExportable(message)
+          ) {
+            count += 1;
+          }
+        }
+      }
+    }
+    return count;
+  };
+  const collectSelectedConversationItems = (
+    selectedIds: ReadonlySet<string>,
+  ): OrderedExportableItem[] => {
+    if (selectedIds.size === 0 || reading() !== 'chat') return [];
+    const seen = new Set<string>();
+    const chosen: OrderedExportableItem[] = [];
+    for (const entries of displaySections()) {
+      for (const entry of entries) {
+        if (entry.kind === 'row') {
+          const id = historySelectionId(entry.rowId);
+          if (!selectedIds.has(id) || seen.has(id)) continue;
+          const row = currentRow(entry.rowId);
+          if (!row || !isExportableConversationRow(row)) continue;
+          seen.add(id);
+          chosen.push({ kind: 'row', rowId: entry.rowId, row });
+        } else if (entry.kind === 'bot') {
+          for (const message of bot.forTurn(entry.turnId)) {
+            const id = botSelectionId(message.sequence);
+            if (!selectedIds.has(id) || seen.has(id) || !isBotMessageExportable(message)) continue;
+            seen.add(id);
+            chosen.push({ kind: 'bot', message });
+          }
+        }
+        if (seen.size === selectedIds.size) return chosen;
+      }
+    }
+    return chosen;
+  };
+  const batchExport = createMessageBatchExportController({
+    focused,
+    canSelect: () => props.visible() && reading() === 'chat',
+    canHandleEscape: () => !hasOpenModalSurface() && !floatingInspector(),
+    countSelected: countSelectedConversationExportables,
+    resolveMessages: async (selectedIds, stillAlive) => {
+      const chosen = collectSelectedConversationItems(selectedIds);
+      if (chosen.length === 0) return null;
+      const conversationTitle = title() ?? undefined;
+      const resolved: ExportMessage[] = [];
+      for (const item of chosen) {
+        if (!stillAlive()) return null;
+        if (item.kind === 'bot') {
+          resolved.push(
+            exportMessageFromBotMessage(item.message, {
+              botLabel: 'Maka',
+              conversationTitle,
+            }),
+          );
+        } else {
+          const message = await resolveHistoryRowExportMessage(host, item.row, {
+            sessionId,
+            ownerKey: item.rowId,
+            through: latestKnown,
+            conversationTitle,
+            current: stillAlive,
+          });
+          if (!message) return null;
+          resolved.push(message);
+        }
+      }
+      return resolved;
+    },
+    conversationTitle: () => title() ?? undefined,
+  });
+
+  const exportSelectionActive = () => isMessageExportSupported() && batchExport.active();
   const trajectoryRangeEscape = () =>
     reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
@@ -5633,6 +5763,7 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
+      !exportSelectionActive() &&
       trajectoryRangeEscape()
     ) {
       return keymap.bind('escape', () => selectTrajectoryRange(null), { when: 'always' });
@@ -5645,6 +5776,7 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
+      !exportSelectionActive() &&
       !trajectoryRangeEscape() &&
       runId() !== null
     ) {
@@ -6676,6 +6808,7 @@ export function Conversation(props: ConversationProps) {
             return (
               <BotReply
                 conversationTitle={() => title() ?? undefined}
+                multiSelect={batchExport.selection}
                 bindToc={tocRow?.bindTextView}
                 metrics={
                   props.compact
@@ -6751,6 +6884,8 @@ export function Conversation(props: ConversationProps) {
             <MessageRow
               item={row}
               conversationTitle={() => title() ?? undefined}
+              multiSelect={batchExport.selection}
+              multiSelectId={() => historySelectionId(initial.rowId)}
               compactChat={props.compact}
               beside={props.side}
               bindToc={bindToc}
@@ -7015,6 +7150,7 @@ export function Conversation(props: ConversationProps) {
         >
           {entryRow}
         </List>
+        <MessageSelectionBar controller={batchExport} />
       </View>
     );
   return (
@@ -7520,6 +7656,7 @@ export function Conversation(props: ConversationProps) {
               </View>
             )}
           </Each>
+          <MessageSelectionBar controller={batchExport} />
         </View>
         <Each
           of={selectedTrajectory() === null ? [] : [selectedTrajectory()!]}

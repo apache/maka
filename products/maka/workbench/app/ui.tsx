@@ -762,6 +762,7 @@ export function Button(props: ButtonProps) {
 
 /** A command button in a dialog footer, section header, row, or toolbar. */
 export function ActionButton(props: {
+  ref?: (node: ViewRef) => void;
   label: string;
   accessibilityLabel?: string;
   onPress(): void;
@@ -793,6 +794,7 @@ export function ActionButton(props: {
   return (
     <Button
       ref={(node) => {
+        props.ref?.(node);
         if (props.autoFocus) node.focus();
       }}
       surface={segment() ? 'bare' : primary() ? 'action' : quiet() ? 'quiet' : 'filled'}
