@@ -835,7 +835,7 @@ impl Editor {
         mut width: i32,
         mut height: i32,
     ) -> windows::core::Result<LineMetrics> {
-        let hwnd = self.host().shown_in.get();
+        let hwnd = self.host().hwnd;
         let mut ascent = 0;
         // SAFETY: the window DC is released after the call; the live services
         // receive a valid HIMETRIC extent and writable pixel outputs.
@@ -847,7 +847,7 @@ impl Editor {
                     "GetDC failed for the RichEdit line measurement",
                 ));
             }
-            let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY) as f64;
+            let dpi = f64::from(vertical_dpi(dc));
             let himetric = |px: i32| (px as f64 * 2540.0 / dpi).round() as i32;
             let extent = SIZE {
                 cx: himetric(width),
@@ -2023,10 +2023,19 @@ pub(crate) fn dpi(hwnd: HWND) -> f32 {
     // SAFETY: a DC of the window, released after the query.
     unsafe {
         let dc = GetDC(Some(hwnd));
-        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
+        if dc.is_invalid() {
+            return 96.0;
+        }
+        let dpi = vertical_dpi(dc);
         ReleaseDC(Some(hwnd), dc);
-        if dpi > 0 { dpi as f32 } else { 96.0 }
+        dpi
     }
+}
+
+fn vertical_dpi(dc: HDC) -> f32 {
+    // SAFETY: callers hold the DC until this query returns.
+    let dpi = unsafe { GetDeviceCaps(Some(dc), LOGPIXELSY) };
+    if dpi > 0 { dpi as f32 } else { 96.0 }
 }
 
 #[cfg(test)]

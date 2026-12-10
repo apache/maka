@@ -216,6 +216,21 @@ struct CachedDrawn {
     list: ID2D1CommandList,
 }
 
+#[derive(Clone, Copy)]
+enum NativeLine {
+    Fresh(richedit::LineMetrics),
+    Stale(Option<richedit::LineMetrics>),
+}
+
+impl NativeLine {
+    fn last(self) -> Option<richedit::LineMetrics> {
+        match self {
+            Self::Fresh(line) => Some(line),
+            Self::Stale(last) => last,
+        }
+    }
+}
+
 /// The native side of an input view ([`crate::view::ViewState::input`]),
 /// and the RichEdit control it hosts.
 pub(crate) struct InputState {
@@ -292,7 +307,7 @@ pub(crate) struct InputState {
     /// from the config's font at the recorded custom-font generation.
     format: RefCell<Option<(u64, IDWriteTextFormat)>>,
     font_line: Cell<Option<(u64, DWRITE_LINE_METRICS)>>,
-    native_line: Cell<Option<richedit::LineMetrics>>,
+    native_line: Cell<NativeLine>,
     /// The custom-font generation last applied to RichEdit's character format.
     font_generation: Cell<u64>,
     /// The `LCID` last published to the current RichEdit editor (`None` when
@@ -421,7 +436,7 @@ impl InputState {
                 select_on_up: Cell::new(false),
                 format: RefCell::new(None),
                 font_line: Cell::new(None),
-                native_line: Cell::new(None),
+                native_line: Cell::new(NativeLine::Stale(None)),
                 font_generation: Cell::new(crate::text::font_generation()),
                 applied_lcid: Cell::new(None),
                 pending_inserted: Cell::new(None),
@@ -572,8 +587,13 @@ impl InputState {
     fn set_size(&self, size: (f32, f32)) {
         if self.size.replace(size) != size {
             self.placeholder.borrow_mut().take();
-            self.native_line.set(None);
+            self.invalidate_native_line();
         }
+    }
+
+    fn invalidate_native_line(&self) {
+        self.native_line
+            .set(NativeLine::Stale(self.native_line.get().last()));
     }
 
     /// Several lines too narrow for a character: the rich editor's sink, a
@@ -798,9 +818,9 @@ impl InputState {
             (oy, height)
         } else {
             let font = self.font_line();
-            let center = (h - font.height).max(0.0) / 2.0;
+            let center = (h - font.height) / 2.0;
             let top = oy + (center * s).round() as i32;
-            if let Some(native) = self.native_line.get() {
+            if let Some(native) = self.native_line.get().last() {
                 // RichEdit may enlarge the line ascent after a password mode change.
                 // Align the actual baseline to the same centered font box as the placeholder.
                 let baseline = (font.baseline * s).round() as i32;
@@ -907,15 +927,20 @@ impl InputState {
         let bits_changed = e.props().bits != bits;
         if bits_changed {
             e.update(|p| p.bits = bits, 0);
-            self.native_line.set(None);
+            self.invalidate_native_line();
         }
         let (w, h) = self.size.get();
-        if self.native_line.get().is_none() && !self.multiline() && !e.is_composing() {
+        // RichEdit cannot safely measure a line while its IME owns the edit.
+        if matches!(self.native_line.get(), NativeLine::Stale(_))
+            && !self.multiline()
+            && self.composing.get().is_none()
+            && !e.is_composing()
+        {
             let s = self.scale.get().max(0.01);
             let (width, height) = ((w * s).round() as i32, (h * s).round() as i32);
             if width > 0 && height > 0 {
                 match e.line_metrics(width, height) {
-                    Ok(line) if line.height > 0 => self.native_line.set(Some(line)),
+                    Ok(line) if line.height > 0 => self.native_line.set(NativeLine::Fresh(line)),
                     Ok(_) => {}
                     Err(err) => log::warn!("could not measure the RichEdit line: {err}"),
                 }
@@ -1098,7 +1123,7 @@ impl InputState {
         } else {
             target_lcid
         };
-        self.native_line.set(None);
+        self.invalidate_native_line();
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -2686,8 +2711,8 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         input.follow_limit();
     }
     input.keep_left();
-    if notes.changed || started.is_some() || notes.composition_end {
-        input.native_line.set(None);
+    if notes.changed || notes.composition_end {
+        input.invalidate_native_line();
         input.with_editor(|e| input.update_client_on(e));
     }
     if notes.changed || notes.selection {
@@ -2933,7 +2958,7 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
         return;
     }
     input.record_retries.set(0);
-    input.native_line.set(None);
+    input.invalidate_native_line();
     input.programmatic.set(true);
     // The app's value is never cut to `maxLength`, as on every platform.
     uncut(input, || {
@@ -6395,11 +6420,12 @@ mod tests {
         char_input(&surface, "dummy-api-key");
         let gfx = crate::gfx::get().expect("Direct2D");
         let target = crate::render::target_bitmap(&gfx.dc, size, 1.0).expect("target");
+        let input = input_of(&view).expect("input");
         for secure in [true, false, true] {
             cfg.secure = secure;
             config(&surface, &view, &cfg);
             crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).expect("paint");
-            let caret = caret_bounds(&view, &input_of(&view).expect("input"));
+            let caret = caret_bounds(&view, &input);
             let y = caret.origin.y.0 - 4.0;
             let height = caret.size.height.0;
             assert!(
@@ -6408,6 +6434,25 @@ mod tests {
                 y + height
             );
         }
+        let before = caret_bounds(&view, &input);
+        let position = editor(&input).position(0);
+        editor(&input).start_composition();
+        process(&surface, &view, &input);
+        assert_eq!(caret_bounds(&view, &input).origin.y, before.origin.y);
+        assert_eq!(editor(&input).position(0).y, position.y);
+        replace_selection(&input, "ni");
+        process(&surface, &view, &input);
+        assert_eq!(caret_bounds(&view, &input).origin.y, before.origin.y);
+        assert_eq!(editor(&input).position(0).y, position.y);
+        config(&surface, &view, &cfg);
+        content(&view, crate::geom::rect(10.0, 4.0, 260.0, HEIGHT));
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).expect("preedit paint");
+        assert_eq!(caret_bounds(&view, &input).origin.y, before.origin.y);
+        assert_eq!(editor(&input).position(0).y, position.y);
+        editor(&input).end_composition();
+        process(&surface, &view, &input);
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).expect("commit paint");
+        assert_eq!(caret_bounds(&view, &input).origin.y, before.origin.y);
         blur(&view);
     }
 
