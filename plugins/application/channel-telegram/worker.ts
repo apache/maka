@@ -403,10 +403,6 @@ export class TelegramAccountWorker {
     this.outboxSleeps.close();
   }
 
-  done(): Promise<void> {
-    return this.runPromise ?? Promise.resolve();
-  }
-
   isStopped(): boolean {
     return this.stopped;
   }
@@ -1232,19 +1228,14 @@ export class TelegramRuntimeCoordinator {
   async cleanup(): Promise<void> {
     this.closed = true;
     this.reconcileSleeps.close();
-    const pendingWorkers: Promise<void>[] = [];
     for (const worker of this.workers.values()) {
       worker.stop();
-      pendingWorkers.push(worker.done());
     }
     this.workers.clear();
     this.profiles.clear();
     if (this.loopPromise) {
       await this.loopPromise;
       this.loopPromise = null;
-    }
-    if (pendingWorkers.length > 0) {
-      await Promise.allSettled(pendingWorkers);
     }
   }
 }

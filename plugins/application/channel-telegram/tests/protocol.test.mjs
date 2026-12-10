@@ -333,6 +333,59 @@ test('decodeGetUpdatesResponse selects entities vs caption_entities strictly by 
   assert.equal(batch.messages[0].text, 'inspect photo');
 });
 
+test('decodeGetUpdatesResponse omits replyTarget.messageThreadId unless is_topic_message is true', () => {
+  const updates = [
+    {
+      update_id: 300,
+      message: {
+        message_id: 30,
+        message_thread_id: 1,
+        from: { id: 1001, is_bot: false },
+        chat: { id: -100888, type: 'supergroup' },
+        text: '@MakaBot general topic ping',
+        entities: [{ type: 'mention', offset: 0, length: 8 }],
+      },
+    },
+    {
+      update_id: 301,
+      message: {
+        message_id: 31,
+        message_thread_id: 2,
+        is_topic_message: false,
+        from: { id: 1002, is_bot: false },
+        chat: { id: -100888, type: 'supergroup' },
+        text: '@MakaBot non-forum reply thread',
+        entities: [{ type: 'mention', offset: 0, length: 8 }],
+      },
+    },
+    {
+      update_id: 302,
+      message: {
+        message_id: 32,
+        message_thread_id: 77,
+        is_topic_message: true,
+        from: { id: 1003, is_bot: false },
+        chat: { id: -100999, type: 'supergroup' },
+        text: '@MakaBot forum topic ping',
+        entities: [{ type: 'mention', offset: 0, length: 8 }],
+      },
+    },
+  ];
+  const batch = protocol.decodeGetUpdatesResponse(updates, {
+    chatScope: 'private_and_mentions',
+    botId: '999',
+    botUsername: 'makabot',
+    previousOffset: null,
+  });
+  assert.equal(batch.messages.length, 3);
+  assert.equal(batch.messages[0].conversationId, '-100888');
+  assert.equal(batch.messages[0].replyTarget.messageThreadId, undefined);
+  assert.equal(batch.messages[1].conversationId, '-100888');
+  assert.equal(batch.messages[1].replyTarget.messageThreadId, undefined);
+  assert.equal(batch.messages[2].conversationId, '-100999:topic:77');
+  assert.equal(batch.messages[2].replyTarget.messageThreadId, 77);
+});
+
 test('buildSendMessageBody uses plain text by default without parse_mode', () => {
   const body = protocol.buildSendMessageBody(
     { kind: 'telegram', chatId: '-100555', replyToMessageId: 11, messageThreadId: 77 },

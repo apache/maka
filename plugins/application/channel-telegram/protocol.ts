@@ -714,7 +714,7 @@ export function decodeGetUpdatesResponse(
     if (isGroup) {
       replyTarget.replyToMessageId = messageId;
     }
-    if (threadId !== null) {
+    if (isTopic && threadId !== null) {
       replyTarget.messageThreadId = threadId;
     }
 

@@ -289,6 +289,7 @@ where
 
 struct StubState {
     release_second_msg: AtomicBool,
+    third_poll_in_flight: AtomicBool,
     poll_count: AtomicUsize,
     getupdates_offsets: Mutex<Vec<Option<i64>>>,
     sent_messages: Mutex<Vec<Value>>,
@@ -357,6 +358,7 @@ async fn spawn_telegram_stub(stop: CancellationToken) -> (String, Arc<StubState>
     let addr = listener.local_addr().unwrap();
     let state = Arc::new(StubState {
         release_second_msg: AtomicBool::new(false),
+        third_poll_in_flight: AtomicBool::new(false),
         poll_count: AtomicUsize::new(0),
         getupdates_offsets: Mutex::new(Vec::new()),
         sent_messages: Mutex::new(Vec::new()),
@@ -466,11 +468,10 @@ async fn spawn_telegram_stub(stop: CancellationToken) -> (String, Arc<StubState>
                                     ).await;
                                     return;
                                 }
-                                tokio::select! {
-                                    _ = stop_req.cancelled() => return,
-                                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
-                                }
-                                write_json_response(&mut stream, 200, &json!({ "ok": true, "result": [] })).await;
+                                // Hold poll 3+ open like a real 25s Telegram long poll until stub stops,
+                                // so Host shutdown genuinely tests that JS close() never blocks on in-flight fetch.
+                                state.third_poll_in_flight.store(true, Ordering::SeqCst);
+                                stop_req.cancelled().await;
                             }
                             "sendMessage" => {
                                 state.sent_messages.lock().unwrap().push(req_json.clone());
@@ -1034,11 +1035,25 @@ async fn channel_telegram_real_host_js_secret_attachment_and_polling_boundary() 
             "offset must advance to 102 after update_id 100 & 101"
         );
 
+        // Wait until poll 3 is actively hanging in-flight, then cancel Host BEFORE stub_stop
+        // to prove JS close() returns immediately without hitting Host-JS's 5s close timeout.
+        wait_until(Duration::from_secs(5), || async {
+            stub.third_poll_in_flight.load(Ordering::SeqCst)
+        })
+        .await;
+
         drop(config_store);
         drop(client);
-        stub_stop.cancel();
         stop.cancel();
-        let _ = server.await;
+        let serve_res = tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .expect("host shutdown must not block on hanging getUpdates long poll")
+            .expect("host server task panicked");
+        assert!(
+            serve_res.is_ok(),
+            "host shutdown returned close() hook error: {serve_res:?}"
+        );
+        stub_stop.cancel();
         drop(store);
 
         // 7. Hard security audit: ZERO plaintext botToken in application_operations, DB file, WAL, or channel config.

@@ -182,11 +182,7 @@ export function TelegramSettings(props: {
     if (isEditing()) return store.hasUnsavedDraft();
     return store.installations().length > 0 && store.tokenDraft().trim().length > 0;
   };
-  const canTest = () => {
-    if (store.busy()) return false;
-    if (store.tokenDraft().trim().length > 0) return true;
-    return isEditing();
-  };
+  const canTest = () => store.canTestForm();
 
   return (
     <>

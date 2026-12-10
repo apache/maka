@@ -743,6 +743,82 @@ test('invalid_endpoint parks worker until generation changes and foreign provide
   assert.equal(tracked.activeTimerCount(), 0);
 });
 
+test('cleanup() returns immediately without blocking on a hanging in-flight getUpdates fetch', async () => {
+  const tracked = createTrackedTimers();
+  let getUpdatesEntered = false;
+  let releaseHangingFetch;
+  const hangingFetch = new Promise((resolve) => {
+    releaseHangingFetch = resolve;
+  });
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount()];
+    },
+    async readCredential() {
+      return {
+        kind: 'found',
+        generation: 1,
+        secret: protocolMod.serializeVaultCredential({ token: VALID_TOKEN }),
+      };
+    },
+    async reportStatus() {
+      return { kind: 'applied' };
+    },
+    async submitInbound() {
+      return { outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox() {
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  const http = {
+    async fetch(req) {
+      const method = req.url.split('/').pop();
+      if (method === 'getMe') {
+        return okJson({ id: 999, is_bot: true, username: 'maka_hang_bot', first_name: 'Maka' });
+      }
+      if (method === 'getUpdates') {
+        getUpdatesEntered = true;
+        await hangingFetch;
+        return okJson([]);
+      }
+      throw new Error(`unexpected method: ${method}`);
+    },
+  };
+
+  const coordinator = new workerMod.TelegramRuntimeCoordinator(runtime, http, {
+    timers: tracked.timers,
+    reconcileIntervalMs: 50,
+    outboxIdlePollMs: 50,
+  });
+
+  coordinator.start();
+  await waitFor(() => getUpdatesEntered);
+
+  // Do NOT resolve hangingFetch before calling cleanup(); cleanup() must return promptly.
+  const startedAt = Date.now();
+  await Promise.race([
+    coordinator.cleanup(),
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('cleanup() blocked on hanging getUpdates fetch')), 500),
+    ),
+  ]);
+  assert.ok(Date.now() - startedAt < 500);
+  assert.equal(coordinator.activeWorkerCount(), 0);
+  assert.equal(tracked.activeTimerCount(), 0);
+
+  // Release mock promise after cleanup verified so Node process exits cleanly.
+  releaseHangingFetch();
+});
+
 test('401 unauthorized marks account session_expired and stops worker cleanly', async () => {
   const tracked = createTrackedTimers();
   const statuses = [];

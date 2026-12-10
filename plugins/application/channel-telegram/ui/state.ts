@@ -240,6 +240,15 @@ export function createTelegramSettingsStore(
     );
   };
 
+  const canTestForm = (): boolean => {
+    if (busy()) return false;
+    if (tokenDraft().trim().length > 0) return true;
+    const editId = editingAccountId();
+    if (editId === null) return false;
+    const current = accounts().find((a) => a.id === editId) ?? null;
+    return current !== null && current.enabled && current.credentialConfigured;
+  };
+
   const resetForm = () => {
     editingAccountId.set(null);
     editBaseline.set({ label: '', apiBaseUrl: '', chatScope: 'private' });
@@ -408,8 +417,12 @@ export function createTelegramSettingsStore(
     const editId = editingAccountId();
     if (!rawToken && editId !== null) {
       const target = accounts().find((a) => a.id === editId);
-      if (!target) {
+      if (!target || !target.enabled) {
         formProbe.set({ kind: 'error', messageKey: 'probe.conflict' });
+        return;
+      }
+      if (!target.credentialConfigured) {
+        formProbe.set({ kind: 'error', messageKey: 'probe.missingToken' });
         return;
       }
       let savedApiBaseUrl = '';
@@ -818,6 +831,7 @@ export function createTelegramSettingsStore(
     accountProbes,
     confirmRemoveId,
     hasUnsavedDraft,
+    canTestForm,
     discardDraft,
     startEdit,
     cancelEdit,

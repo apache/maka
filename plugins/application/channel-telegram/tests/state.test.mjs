@@ -450,6 +450,71 @@ test('generateUuid produces valid RFC 4122 v4 UUIDs even when crypto.randomUUID 
   }
 });
 
+test('canTestForm aligns with Verify button for disabled and unconfigured edited accounts', async () => {
+  const disabledAcc = makeAccount('tg-disabled', {
+    enabled: false,
+    credentialConfigured: true,
+  });
+  const unconfiguredAcc = makeAccount('tg-no-cred', {
+    enabled: true,
+    credentialConfigured: false,
+  });
+  const activeAcc = makeAccount('tg-active', {
+    enabled: true,
+    credentialConfigured: true,
+  });
+
+  const settings = {
+    async query() {
+      return {
+        channels: [disabledAcc, unconfiguredAcc, activeAcc],
+        installations: [{ id: ['bot'], name: 'Bot' }],
+      };
+    },
+    async mutation() {
+      return okReply({ kind: 'applied', revision: 2, generation: 2 });
+    },
+  };
+  const telegram = {
+    async query() {
+      return { profiles: [] };
+    },
+    async mutation() {
+      return okReply({ activeAccounts: 1 });
+    },
+  };
+
+  const store = stateMod.createTelegramSettingsStore(settings, telegram);
+  try {
+    await store.load(false);
+
+    // New bot form with blank token cannot test.
+    assert.equal(store.canTestForm(), false);
+
+    // Editing disabled account with blank token cannot test.
+    store.startEdit(disabledAcc);
+    assert.equal(store.canTestForm(), false);
+
+    // Typing a new draft token while editing a disabled account enables Test connection.
+    store.tokenDraft.set(VALID_TOKEN);
+    assert.equal(store.canTestForm(), true);
+
+    // Editing enabled account without saved credential and blank token cannot test.
+    store.startEdit(unconfiguredAcc);
+    assert.equal(store.canTestForm(), false);
+
+    // Editing enabled + configured account with blank token can test via Vault.
+    store.startEdit(activeAcc);
+    assert.equal(store.canTestForm(), true);
+
+    // Busy state disables Test connection.
+    store.busy.set(true);
+    assert.equal(store.canTestForm(), false);
+  } finally {
+    store.dispose();
+  }
+});
+
 test('Settings discard guard blocks leaving with unsaved draft and while busy', async () => {
   const discardMod = await loadPluginModule(
     '../../../products/maka/workbench/app/settingsDiscard.ts',
