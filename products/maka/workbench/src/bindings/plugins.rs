@@ -151,37 +151,51 @@ impl Packages {
         ))
     }
 
+    fn find_local_match<'a>(
+        state: &'a State,
+        remote_package: &PackageRef,
+    ) -> Option<Option<&'a Arc<UiInstance>>> {
+        if state
+            .instances
+            .values()
+            .any(|local| local.package == *remote_package)
+        {
+            return Some(None);
+        }
+        let mut candidate: Option<&Arc<UiInstance>> = None;
+        for local in state
+            .instances
+            .values()
+            .filter(|local| local.package.id == remote_package.id)
+        {
+            match candidate {
+                None => candidate = Some(local),
+                Some(prev) if prev.package.revision == local.package.revision => {}
+                Some(_) => return None,
+            }
+        }
+        candidate.map(Some)
+    }
+
+    pub(super) fn authorizes_remote_ui(&self, remote_package: &PackageRef) -> bool {
+        let state = self.0.lock().unwrap();
+        Self::find_local_match(&state, remote_package).is_some()
+    }
+
     pub(super) fn resolve_remote_ui(&self, catalog: &mut UiCatalog) {
         let state = self.0.lock().unwrap();
         catalog.instances.retain_mut(|instance| {
-            if state
-                .instances
-                .values()
-                .any(|local| local.package == instance.package)
-            {
-                return true;
-            }
-            let mut candidate: Option<&Arc<UiInstance>> = None;
-            for local in state
-                .instances
-                .values()
-                .filter(|local| local.package.id == instance.package.id)
-            {
-                match candidate {
-                    None => candidate = Some(local),
-                    Some(prev) if prev.package.revision == local.package.revision => {}
-                    Some(_) => return false,
-                }
-            }
-            let Some(local) = candidate else {
+            let Some(replacement) = Self::find_local_match(&state, &instance.package) else {
                 return false;
             };
-            instance
-                .package
-                .revision
-                .clone_from(&local.package.revision);
-            instance.module.clone_from(&local.module);
-            instance.contributions.clone_from(&local.contributions);
+            if let Some(local) = replacement {
+                instance
+                    .package
+                    .revision
+                    .clone_from(&local.package.revision);
+                instance.module.clone_from(&local.module);
+                instance.contributions.clone_from(&local.contributions);
+            }
             true
         });
         if let Some(ui) = catalog.ui.as_ref()
@@ -561,5 +575,19 @@ mod tests {
         let multi_exact = &remote_catalog.instances[1];
         assert_eq!(multi_exact.package.revision, multi_rev_b);
         assert_eq!(multi_exact.module, "ui/multi-b.js");
+
+        // 3. Disabling the plugin locally revokes bindUi authorization for an already-observed
+        //    remote Root even without a remote catalog refresh.
+        assert!(desktop.authorizes_remote_ui(&bound_meta.package));
+        desktop.observe(UiCatalog {
+            source: DeploymentRef {
+                state_domain: "1".repeat(64),
+                deployment: Uuid::new_v4(),
+                revision: 2,
+            },
+            ui: None,
+            instances: Vec::new(),
+        });
+        assert!(!desktop.authorizes_remote_ui(&bound_meta.package));
     }
 }
