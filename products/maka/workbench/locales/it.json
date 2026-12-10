@@ -3999,6 +3999,8 @@
   "desktopLeases.permissionsHeading": "Permessi macOS richiesti",
   "desktopLeases.requestedAccess": "Accesso richiesto",
   "desktopLeases.supersedeWarning": "Consentendo questa azione verrà revocato l’accesso attuale di {plugin}.",
+  "desktopLeases.windowsScopeHeading": "Ambito su Windows",
+  "desktopLeases.windowsScopeNote": "Si applica solo alle normali finestre desktop. Le app eseguite come amministratore, le richieste UAC, le schermate di sicurezza di sistema e alcuni campi password protetti non sono coperti. Non è richiesta alcuna autorizzazione aggiuntiva per la privacy di Windows.",
   "dictation.error.already_active": "La dettatura è già attiva.",
   "dictation.error.app_bundle_required": "Apri Maka.app per usare la dettatura.",
   "dictation.error.chat_window_required": "Apri prima la finestra di chat.",

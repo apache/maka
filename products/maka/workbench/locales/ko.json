@@ -3999,6 +3999,8 @@
   "desktopLeases.permissionsHeading": "필수 macOS 권한",
   "desktopLeases.requestedAccess": "요청된 접근 범위",
   "desktopLeases.supersedeWarning": "허용하면 {plugin}의 현재 접근 권한이 철회됩니다.",
+  "desktopLeases.windowsScopeHeading": "Windows 적용 범위",
+  "desktopLeases.windowsScopeNote": "일반 데스크톱 창에만 적용됩니다. 관리자 권한으로 실행 중인 앱, UAC 프롬프트, 보안 시스템 화면 및 일부 보호된 비밀번호 입력란에는 적용되지 않습니다. 별도의 Windows 개인정보 권한 설정은 필요하지 않습니다.",
   "dictation.error.already_active": "받아쓰기가 이미 실행 중입니다.",
   "dictation.error.app_bundle_required": "받아쓰기를 사용하려면 Maka.app에서 여세요.",
   "dictation.error.chat_window_required": "먼저 채팅 창을 여세요.",

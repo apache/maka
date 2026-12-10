@@ -69,6 +69,8 @@ mod system_metrics;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod updater;
 #[cfg(windows)]
+mod windows;
+#[cfg(windows)]
 mod wsl_stdio;
 #[cfg(target_os = "macos")]
 use appkit as backend;

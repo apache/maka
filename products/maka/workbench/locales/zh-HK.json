@@ -504,6 +504,7 @@
   "appIcon.split": "在深色模式使用另一個圖示",
   "deployment.more_count": "{count, plural, other {另有 # 項}}",
   "desktopLeases.ephemeralNote": "僅限本次執行有效。停用插件、在設定中撤銷或結束 Maka 後將立即失效。",
+  "desktopLeases.windowsScopeNote": "僅適用於一般桌面視窗，不支援以系統管理員身份執行的應用程式、UAC 提示、系統安全畫面或部分受保護的密碼輸入欄位。Windows 無需額外設定系統私隱權限。",
   "dictation.error.microphone_in_use": "另一個應用程式正在使用咪高風。",
   "dictation.error.microphone_permission_denied": "請在系統設定中允許 Maka 使用咪高風。",
   "dictation.error.microphone_permission_denied_windows": "請在「設定」中允許桌面應用程式使用咪高風。",

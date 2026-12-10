@@ -3999,6 +3999,8 @@
   "desktopLeases.permissionsHeading": "所需的 macOS 系統權限",
   "desktopLeases.requestedAccess": "申請的存取範圍",
   "desktopLeases.supersedeWarning": "允許後將立即撤銷「{plugin}」目前的存取權限。",
+  "desktopLeases.windowsScopeHeading": "Windows 生效範圍",
+  "desktopLeases.windowsScopeNote": "僅適用於一般桌面視窗，不支援以系統管理員身分執行的應用程式、UAC 提示、系統安全畫面或部分受保護的密碼輸入欄位。Windows 無需額外設定系統隱私權限。",
   "dictation.error.already_active": "已有聽寫正在進行。",
   "dictation.error.app_bundle_required": "請從 Maka.app 開啟聽寫。",
   "dictation.error.chat_window_required": "請先開啟聊天視窗。",
