@@ -278,20 +278,6 @@ export function createQuickQaStore(agent: UiService) {
     return result.sessionId;
   };
   let promoted: { threadId: string; sessionId: string } | null = null;
-  let nextPendingQuoteId = 0;
-  const pendingQuoteState = signal<{ id: number; quote: QuickQaQuote } | null>(null);
-  const pendingQuote = () => pendingQuoteState()?.quote ?? null;
-  const setPendingQuote = (quote: QuickQaQuote): number => {
-    const id = ++nextPendingQuoteId;
-    pendingQuoteState.set({ id, quote });
-    return id;
-  };
-  const clearPendingQuote = (expectedId?: number) => {
-    const current = pendingQuoteState();
-    if (!current) return;
-    if (expectedId !== undefined && current.id !== expectedId) return;
-    pendingQuoteState.set(null);
-  };
   const question = createQuickQuestion(
     openBot,
     (input) => agent.beginMutation('sample', input),
@@ -438,9 +424,6 @@ export function createQuickQaStore(agent: UiService) {
   return {
     openBot,
     question,
-    pendingQuote,
-    setPendingQuote,
-    clearPendingQuote,
     promoting,
     library,
     libraryStatus,

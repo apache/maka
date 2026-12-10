@@ -419,7 +419,7 @@ mod tests {
         app.wait_for("text:/Room one two three/").unwrap();
         app.wait_for("text:/Bot apple banana/").unwrap();
         app.wait_for(
-            "text:quick-qa:enabled=true|open=false|quote=none|staleCancelled=false|turns=0|prompt=none",
+            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|history=none|prompt=none",
         )
         .unwrap();
 
@@ -448,23 +448,27 @@ mod tests {
         app.wait_for("text:Ask about the selected text…").unwrap();
         assert!(
             app.screen()
-                .matches("text:/quick-qa:enabled=true\\|open=true\\|quote=.+/")
+                .matches("text:/quick-qa:enabled=true\\|open=true\\|closes=0/")
                 .unwrap(),
-            "Quick Q&A panel must receive the selected passage"
+            "Quick Q&A panel must open through QuickQaTool.openFromSelection"
         );
 
-        // Clearing the quote removes the context banner; Escape closes the panel.
-        app.press("role:button[Remove quote]").unwrap();
-        app.wait_for(
-            "text:quick-qa:enabled=true|open=true|quote=none|staleCancelled=false|turns=0|prompt=none",
-        )
-        .unwrap();
-        assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
+        // From-selection panel menu must offer Close (not Back), and clearing the quote removes the banner.
+        app.press("role:button[Launcher actions]").unwrap();
+        app.wait_for("role:menuitem[Close]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Back]").unwrap(),
+            "fromSelection panel menu must label its exit action Close instead of Back"
+        );
         app.press_key("escape").unwrap();
-        app.wait_for(
-            "text:quick-qa:enabled=true|open=false|quote=none|staleCancelled=false|turns=0|prompt=none",
-        )
-        .unwrap();
+
+        app.press("role:button[Remove quote]").unwrap();
+        app.wait_for("text:Quick question").unwrap();
+        assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
+        // Escape in fromSelection mode invokes input.close() directly.
+        app.press_key("escape").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=1/")
+            .unwrap();
 
         // Selecting text in RoomMessageRow opens Quick Q&A, submits with quoted context, clears quote, and streams answer.
         app.drag(
@@ -489,15 +493,15 @@ mod tests {
         );
         assert!(
             app.screen()
-                .matches("text:/prompt=Quoted context:\\|> .+\\|\\|Question:\\|What is this\\?/")
+                .matches("text:/prompt=> .+\\|\\|What is this\\?/")
                 .unwrap(),
-            "submitted prompt must include structured quoted context and user question"
+            "submitted prompt must use language-neutral Markdown blockquote + question"
         );
-        app.press_key("escape").unwrap();
-        app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|quote=none/")
-            .unwrap();
+        // Switching to QuickQaTool's history scope must surface the saved turn with a compact quote detail.
+        app.press("role:button[Show QA history]").unwrap();
+        app.wait_for("text:/history=What is this\\?::.+/").unwrap();
 
-        // Selecting text in BotReply also triggers Quick Q&A cleanly.
+        // Selecting text in BotReply also triggers Quick Q&A cleanly and closes via Close menu item.
         app.drag(
             "text:/Bot apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -508,8 +512,10 @@ mod tests {
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
         app.wait_for("role:button[Remove quote]").unwrap();
-        app.press_key("escape").unwrap();
-        app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|quote=none/")
+        app.press("role:button[Launcher actions]").unwrap();
+        app.wait_for("role:menuitem[Close]").unwrap();
+        app.press("role:menuitem[Close]").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=2/")
             .unwrap();
 
         // Disabling quick-qa hides the Quick Q&A menu item even when text is selected.
@@ -536,9 +542,12 @@ mod tests {
         app.wait_for("text:/Alpha beta gamma/").unwrap();
         app.wait_for("text:/Room one two three/").unwrap();
         app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=0/")
+            .unwrap();
 
         // 1. Consecutive selection replacement before submit must remount the panel, clear unsent draft,
         // and replace pendingQuote cleanly without stale cleanup wiping the newer quote.
+        app.hover("text:/Alpha beta gamma/").unwrap();
         app.drag(
             "text:/Alpha beta gamma/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -568,20 +577,37 @@ mod tests {
             !app.screen().matches("text:unsent draft").unwrap(),
             "re-opening Quick Q&A with a new selection must reset unsent draft"
         );
-        assert!(
-            app.screen()
-                .matches("text:/quick-qa:enabled=true\\|open=true\\|quote=[^|]*(Room|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)/")
-                .unwrap(),
-            "newer selection must replace the pending quote intact"
-        );
-
-        // 2. Retriggering Quick Q&A mid-stream cancels the stale run, prevents stale chunks/finished
-        // events from resurrecting, and lets the fresh selection submit immediately in a new thread.
+        // 2. Retriggering Quick Q&A mid-stream:
+        //    a) If openPanel is rejected (e.g. launcher conversation refuses to close), active stream is NOT reset.
+        //    b) Once openPanel commits, mounting QuickQaPanelView resets the stale run, blocks late chunks,
+        //       and lets the fresh selection submit immediately in a new thread.
         app.type_text("text:Ask about the selected text…", "Slow question")
             .unwrap();
         app.press_key("enter").unwrap();
         app.wait_for("text:/Stale streaming partial/").unwrap();
 
+        app.press("role:button[Toggle reject open]").unwrap();
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+        assert!(
+            app.screen().matches("text:/staleCancelled=false/").unwrap(),
+            "rejected openPanel must not prematurely reset or cancel the active quick-qa stream"
+        );
+        assert!(
+            app.screen()
+                .matches("text:/Stale streaming partial/")
+                .unwrap(),
+            "active quick-qa transcript must remain intact when openPanel is rejected"
+        );
+
+        app.press("role:button[Toggle reject open]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -592,8 +618,7 @@ mod tests {
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
         app.wait_for("role:button[Remove quote]").unwrap();
-        app.wait_for("text:/staleCancelled=true\\|turns=0/")
-            .unwrap();
+        app.wait_for("text:/staleCancelled=true/").unwrap();
 
         // Force the superseded stream to emit late progress + finished events: it must not resurrect.
         app.press("role:button[Release stale stream]").unwrap();
@@ -613,8 +638,8 @@ mod tests {
             "cancelled quick-qa turn must not remain in the fresh thread"
         );
         assert!(
-            app.screen().matches("text:/turns=1/").unwrap(),
-            "fresh question must start a clean single-turn thread"
+            app.screen().matches("text:/samples=1/").unwrap(),
+            "fresh question must complete cleanly as a single new sample"
         );
     }
 

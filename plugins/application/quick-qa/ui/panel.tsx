@@ -19,7 +19,6 @@
 
 import {
   cleanup,
-  effect,
   keymap,
   List,
   openUrl,
@@ -63,8 +62,8 @@ import type { createQuickQuestion } from './store';
 
 export function QuickQuestionPanel(props: {
   question: ReturnType<typeof createQuickQuestion>;
-  pendingQuote?(): QuickQaQuote | null;
-  clearPendingQuote?(): void;
+  initialQuote?: QuickQaQuote | null;
+  closeOnBack?: boolean;
   promoting(): boolean;
   promote(): void;
   back(): void;
@@ -72,8 +71,9 @@ export function QuickQuestionPanel(props: {
   const { question } = props;
   const draft = signal('');
   const menu = signal(false);
+  const pendingQuote = signal<QuickQaQuote | null>(props.initialQuote ?? null);
   let inputRef: InputRef | undefined;
-  const activeQuote = () => props.pendingQuote?.() ?? null;
+  const activeQuote = () => pendingQuote();
   const busy = () => question.running() || props.promoting();
   const back = () => {
     if (menu()) menu.set(false);
@@ -82,16 +82,13 @@ export function QuickQuestionPanel(props: {
   };
   cleanup(keymap.bind('escape', back, { when: 'always' }));
   cleanup(keymap.bind('mod+k', () => menu.set(!menu()), { when: 'always' }));
-  effect(() => {
-    if (activeQuote()) inputRef?.focus();
-  });
   const submit = () => {
     if (busy()) return;
     const quote = activeQuote();
     const text = draft().trim() || (quote ? tr('Explain the selected text') : '');
     if (!text) return;
     draft.set('');
-    if (quote) props.clearPendingQuote?.();
+    if (quote) pendingQuote.set(null);
     list?.scrollToEnd({ animated: false });
     void question.ask(text, question.thread(), quote);
   };
@@ -222,8 +219,10 @@ export function QuickQuestionPanel(props: {
                   props.back();
                 }}
               >
-                <Icon name="back" size={16} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{tr('Back')}</Text>
+                <Icon name={props.closeOnBack ? 'close' : 'back'} size={16} color={C.secondary} />
+                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                  {props.closeOnBack ? tr('Close') : tr('Back')}
+                </Text>
               </MenuItem>
             </Menu>
           </>
@@ -267,7 +266,7 @@ export function QuickQuestionPanel(props: {
               label={tr('Remove quote')}
               icon="close"
               onPress={() => {
-                props.clearPendingQuote?.();
+                pendingQuote.set(null);
                 inputRef?.focus();
               }}
             />

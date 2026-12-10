@@ -17,14 +17,19 @@
  * under the License.
  */
 
-export const MAX_QUICK_QA_QUOTE_CHARS = 4000;
+// Matches ImportChange::QuickQuestion's 16,000-byte UTF-8 question limit in imports.rs.
+export const MAX_QUICK_QA_IMPORT_BYTES = 16000;
+// Reserves half the import byte budget for the formatted blockquote so user questions still fit.
+export const MAX_QUICK_QA_QUOTE_BYTES = 8000;
 export const QUICK_QA_QUOTE_PREVIEW_CHARS = 180;
 export const QUICK_QA_HISTORY_DETAIL_CHARS = 80;
+
+const ELLIPSIS = '…';
+const ELLIPSIS_BYTES = 3;
 
 export interface QuickQaQuote {
   readonly text: string;
   readonly truncated: boolean;
-  readonly originalLength: number;
 }
 
 export interface QuickQaSelectionHandler {
@@ -40,44 +45,140 @@ export interface QuickQaSelectionBridge {
   subscribe(listener: QuickQaSelectionListener): () => void;
 }
 
+function utf8CodePointBytes(code: number): number {
+  if (code <= 0x7f) return 1;
+  if (code <= 0x7ff) return 2;
+  if (code <= 0xffff) return 3;
+  return 4;
+}
+
+export function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; ) {
+    const code = text.codePointAt(i)!;
+    bytes += utf8CodePointBytes(code);
+    i += code > 0xffff ? 2 : 1;
+  }
+  return bytes;
+}
+
+function truncateUtf8ByCodePoints(
+  text: string,
+  maxBytes: number,
+): { text: string; truncated: boolean } {
+  if (maxBytes <= 0) return { text: '', truncated: text.length > 0 };
+  let bytes = 0;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.codePointAt(i)!;
+    const cpBytes = utf8CodePointBytes(code);
+    if (bytes + cpBytes > maxBytes) {
+      return { text: text.slice(0, i).trimEnd(), truncated: true };
+    }
+    bytes += cpBytes;
+    i += code > 0xffff ? 2 : 1;
+  }
+  return { text, truncated: false };
+}
+
+function formatBlockquoteWithinBytes(
+  rawText: string,
+  alreadyTruncated: boolean,
+  maxBytes: number,
+): string {
+  const normalized = rawText.replace(/\r\n?/g, '\n');
+  if (maxBytes <= 0 || !normalized) return '';
+
+  // Reserve room for a trailing ellipsis when we may need to mark truncation.
+  const full = normalized
+    .split('\n')
+    .map((line) => (line.length > 0 ? `> ${line}` : '>'))
+    .join('\n');
+  const fullWithMark = alreadyTruncated && !full.endsWith(ELLIPSIS) ? full + ELLIPSIS : full;
+  if (utf8ByteLength(fullWithMark) <= maxBytes) return fullWithMark;
+
+  const contentBudget = maxBytes - ELLIPSIS_BYTES;
+  if (contentBudget <= 2) return '';
+
+  let out = '';
+  let bytes = 0;
+  let atLineStart = true;
+  let i = 0;
+  while (i < normalized.length) {
+    const code = normalized.codePointAt(i)!;
+    const width = code > 0xffff ? 2 : 1;
+    if (code === 0x0a) {
+      const prefix = atLineStart ? '>' : '';
+      const needed = prefix.length + 1;
+      if (bytes + needed > contentBudget) break;
+      out += prefix + '\n';
+      bytes += needed;
+      atLineStart = true;
+      i += 1;
+      continue;
+    }
+    const prefix = atLineStart ? '> ' : '';
+    const cpBytes = utf8CodePointBytes(code);
+    if (bytes + prefix.length + cpBytes > contentBudget) break;
+    out += prefix + normalized.slice(i, i + width);
+    bytes += prefix.length + cpBytes;
+    atLineStart = false;
+    i += width;
+  }
+
+  const trimmed = out.trimEnd();
+  if (!trimmed || trimmed === '>') return '';
+  return trimmed.endsWith(ELLIPSIS) ? trimmed : trimmed + ELLIPSIS;
+}
+
 export function normalizeQuickQaQuote(
   raw: string,
-  maxChars = MAX_QUICK_QA_QUOTE_CHARS,
+  maxBytes = MAX_QUICK_QA_QUOTE_BYTES,
 ): QuickQaQuote | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const limit = Number.isFinite(maxChars)
-    ? Math.max(1, Math.floor(maxChars))
-    : MAX_QUICK_QA_QUOTE_CHARS;
+  const limit = Math.max(8, Math.floor(maxBytes));
 
   let text = '';
-  let count = 0;
+  // Track blockquote-formatted UTF-8 bytes so formatted quotes never exceed maxBytes.
+  let formattedBytes = 0;
+  let atLineStart = true;
   let truncated = false;
   let i = 0;
+  // Reserve 3 bytes for the trailing ellipsis emitted when truncated.
+  const bodyBudget = limit - ELLIPSIS_BYTES;
+
   while (i < trimmed.length) {
     const code = trimmed.codePointAt(i)!;
-    let ch: string;
-    if (code === 0x0d) {
-      i += trimmed.charCodeAt(i + 1) === 0x0a ? 2 : 1;
-      ch = '\n';
-    } else {
-      const width = code > 0xffff ? 2 : 1;
-      ch = trimmed.slice(i, i + width);
-      i += width;
+    if (code === 0x0d || code === 0x0a) {
+      const step = code === 0x0d && trimmed.charCodeAt(i + 1) === 0x0a ? 2 : 1;
+      const needed = (atLineStart ? 1 : 0) + 1;
+      if (formattedBytes + needed > bodyBudget) {
+        truncated = true;
+        break;
+      }
+      text += '\n';
+      formattedBytes += needed;
+      atLineStart = true;
+      i += step;
+      continue;
     }
-    count += 1;
-    if (count <= limit) {
-      text += ch;
-    } else {
+    const width = code > 0xffff ? 2 : 1;
+    const prefixBytes = atLineStart ? 2 : 0;
+    const cpBytes = utf8CodePointBytes(code);
+    if (formattedBytes + prefixBytes + cpBytes > bodyBudget) {
       truncated = true;
+      break;
     }
+    text += trimmed.slice(i, i + width);
+    formattedBytes += prefixBytes + cpBytes;
+    atLineStart = false;
+    i += width;
   }
 
-  return {
-    text: truncated ? text.trimEnd() : text,
-    truncated,
-    originalLength: count,
-  };
+  const finalText = truncated ? text.trimEnd() : text;
+  if (!finalText) return null;
+  return { text: finalText, truncated };
 }
 
 export function previewQuickQaQuote(
@@ -87,9 +188,7 @@ export function previewQuickQaQuote(
   const raw = typeof quote === 'string' ? quote : quote.text;
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  const limit = Number.isFinite(maxChars)
-    ? Math.max(1, Math.floor(maxChars))
-    : QUICK_QA_QUOTE_PREVIEW_CHARS;
+  const limit = Math.max(1, Math.floor(maxChars));
 
   let text = '';
   let count = 0;
@@ -105,12 +204,12 @@ export function previewQuickQaQuote(
       continue;
     }
     if (pendingSpace) {
-      if (count >= limit) return text.trimEnd() + '…';
+      if (count >= limit) return text.trimEnd() + ELLIPSIS;
       text += ' ';
       count += 1;
       pendingSpace = false;
     }
-    if (count >= limit) return text.trimEnd() + '…';
+    if (count >= limit) return text.trimEnd() + ELLIPSIS;
     text += ch;
     count += 1;
   }
@@ -120,17 +219,28 @@ export function previewQuickQaQuote(
 export function formatQuickQaPrompt(
   question: string,
   quote: { readonly text: string; readonly truncated?: boolean | undefined } | null,
+  maxBytes = MAX_QUICK_QA_IMPORT_BYTES,
 ): string {
   const trimmedQuestion = question.trim();
-  if (!quote) return trimmedQuestion;
-  const quotedLines = quote.text
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((line) => (line.length > 0 ? `> ${line}` : '>'))
-    .join('\n');
-  const note = quote.truncated ? '\n\n[Excerpt truncated]' : '';
-  if (!trimmedQuestion) return `Quoted context:\n${quotedLines}${note}`;
-  return `Quoted context:\n${quotedLines}${note}\n\nQuestion:\n${trimmedQuestion}`;
+  const limit = Math.max(1, Math.floor(maxBytes));
+  if (!quote) {
+    return truncateUtf8ByCodePoints(trimmedQuestion, limit).text;
+  }
+  if (!trimmedQuestion) {
+    return formatBlockquoteWithinBytes(quote.text, Boolean(quote.truncated), limit);
+  }
+  const safeQuestion = truncateUtf8ByCodePoints(trimmedQuestion, limit).text;
+  const questionBytes = utf8ByteLength(safeQuestion);
+  const separatorBytes = 2; // '\n\n'
+  const quoteBudget = limit - questionBytes - separatorBytes;
+  if (quoteBudget <= 5) return safeQuestion;
+  const quotedBlock = formatBlockquoteWithinBytes(
+    quote.text,
+    Boolean(quote.truncated),
+    quoteBudget,
+  );
+  if (!quotedBlock) return safeQuestion;
+  return `${quotedBlock}\n\n${safeQuestion}`;
 }
 
 export function createQuickQaSelectionBridge(): QuickQaSelectionBridge {

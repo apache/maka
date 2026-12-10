@@ -24,10 +24,12 @@ import {
   formatQuickQaPrompt,
   getQuickQaSelectionBridge,
   GLOBAL_QUICK_QA_SELECTION_KEY,
-  MAX_QUICK_QA_QUOTE_CHARS,
+  MAX_QUICK_QA_IMPORT_BYTES,
+  MAX_QUICK_QA_QUOTE_BYTES,
   normalizeQuickQaQuote,
   previewQuickQaQuote,
   quickQaSelection,
+  utf8ByteLength,
 } from '../app/quickQaSelection.ts';
 
 test('normalizeQuickQaQuote rejects empty or whitespace-only text and normalizes line endings', () => {
@@ -36,38 +38,30 @@ test('normalizeQuickQaQuote rejects empty or whitespace-only text and normalizes
   assert.deepEqual(normalizeQuickQaQuote('  line 1\r\nline 2\rline 3  '), {
     text: 'line 1\nline 2\nline 3',
     truncated: false,
-    originalLength: 20,
   });
 });
 
-test('normalizeQuickQaQuote trims long text by Unicode code points without splitting surrogate pairs', () => {
-  const emojis = '🚀'.repeat(MAX_QUICK_QA_QUOTE_CHARS + 5);
-  const clipped = normalizeQuickQaQuote(emojis);
-  assert.ok(clipped);
-  assert.equal(clipped.truncated, true);
-  assert.equal(clipped.originalLength, MAX_QUICK_QA_QUOTE_CHARS + 5);
-  assert.equal(Array.from(clipped.text).length, MAX_QUICK_QA_QUOTE_CHARS);
-  assert.equal(clipped.text, '🚀'.repeat(MAX_QUICK_QA_QUOTE_CHARS));
+test('normalizeQuickQaQuote enforces UTF-8 byte budget without splitting CJK or 4-byte emoji code points', () => {
+  const emojis = '🚀'.repeat(3000);
+  const clippedEmoji = normalizeQuickQaQuote(emojis);
+  assert.ok(clippedEmoji);
+  assert.equal(clippedEmoji.truncated, true);
+  assert.ok(
+    utf8ByteLength(formatQuickQaPrompt('', clippedEmoji)) <= MAX_QUICK_QA_QUOTE_BYTES,
+    'formatted 4-byte emoji quote must fit within quote byte budget',
+  );
+  // Ensure no unpaired UTF-16 surrogates remain after truncation.
+  assert.equal(clippedEmoji.text, Array.from(clippedEmoji.text).join(''));
+  assert.ok(!/[\uD800-\uDFFF]/.test(clippedEmoji.text.replace(/\p{Emoji}/gu, '')));
 
-  const custom = normalizeQuickQaQuote('abcdef   xyz', 8);
-  assert.deepEqual(custom, {
-    text: 'abcdef',
-    truncated: true,
-    originalLength: 12,
-  });
-
-  // Non-finite maxChars falls back safely to default cap instead of producing an empty quote.
-  for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
-    const res = normalizeQuickQaQuote('hello world', invalid);
-    assert.deepEqual(res, { text: 'hello world', truncated: false, originalLength: 11 });
-    assert.equal(previewQuickQaQuote('hello world', invalid), 'hello world');
-  }
-  assert.deepEqual(normalizeQuickQaQuote('abc', 0), {
-    text: 'a',
-    truncated: true,
-    originalLength: 3,
-  });
-  assert.equal(previewQuickQaQuote('abc', -5), 'a…');
+  const cjk = '中文测试内容，包含多字节字符。\n'.repeat(400);
+  const clippedCjk = normalizeQuickQaQuote(cjk);
+  assert.ok(clippedCjk);
+  assert.equal(clippedCjk.truncated, true);
+  assert.ok(
+    utf8ByteLength(formatQuickQaPrompt('', clippedCjk)) <= MAX_QUICK_QA_QUOTE_BYTES,
+    'formatted multi-line CJK quote must fit within quote byte budget',
+  );
 });
 
 test('previewQuickQaQuote collapses whitespace and truncates cleanly', () => {
@@ -77,20 +71,48 @@ test('previewQuickQaQuote collapses whitespace and truncates cleanly', () => {
   assert.equal(previewQuickQaQuote('😀😁😂😃😄', 3), '😀😁😂…');
 });
 
-test('formatQuickQaPrompt assembles quoted context and question cleanly', () => {
+test('formatQuickQaPrompt emits language-neutral Markdown quotes and stays within 16,000-byte import limit', () => {
   assert.equal(formatQuickQaPrompt('  What is this?  ', null), 'What is this?');
   assert.equal(
     formatQuickQaPrompt('Explain', { text: 'first\n\nsecond', truncated: false }),
-    'Quoted context:\n> first\n>\n> second\n\nQuestion:\nExplain',
+    '> first\n>\n> second\n\nExplain',
   );
   assert.equal(
     formatQuickQaPrompt('Summarize', { text: 'very long text', truncated: true }),
-    'Quoted context:\n> very long text\n\n[Excerpt truncated]\n\nQuestion:\nSummarize',
+    '> very long text…\n\nSummarize',
   );
   assert.equal(
     formatQuickQaPrompt('   ', { text: 'only context', truncated: false }),
-    'Quoted context:\n> only context',
+    '> only context',
   );
+
+  // Worst-case import boundary: max-size CJK quote + huge CJK/4-byte emoji question must never exceed 16,000 UTF-8 bytes.
+  const hugeCjkQuote = normalizeQuickQaQuote('这是一段很长的中文引用内容\n'.repeat(500));
+  assert.ok(hugeCjkQuote);
+  const longCjkQuestion = '请详细解释这段中文引用的含义并举例说明。'.repeat(200);
+  const combinedCjk = formatQuickQaPrompt(longCjkQuestion, hugeCjkQuote);
+  assert.ok(
+    utf8ByteLength(combinedCjk) <= MAX_QUICK_QA_IMPORT_BYTES,
+    `combined CJK prompt (${utf8ByteLength(combinedCjk)} bytes) exceeded ${MAX_QUICK_QA_IMPORT_BYTES}`,
+  );
+  assert.ok(combinedCjk.endsWith(longCjkQuestion));
+
+  const hugeEmojiQuote = normalizeQuickQaQuote('🚀'.repeat(4000));
+  assert.ok(hugeEmojiQuote);
+  const longEmojiQuestion = '🔥'.repeat(3000);
+  const combinedEmoji = formatQuickQaPrompt(longEmojiQuestion, hugeEmojiQuote);
+  assert.ok(
+    utf8ByteLength(combinedEmoji) <= MAX_QUICK_QA_IMPORT_BYTES,
+    `combined 4-byte emoji prompt (${utf8ByteLength(combinedEmoji)} bytes) exceeded ${MAX_QUICK_QA_IMPORT_BYTES}`,
+  );
+  assert.equal(Buffer.byteLength(combinedEmoji, 'utf8'), utf8ByteLength(combinedEmoji));
+  assert.ok(combinedEmoji.endsWith(longEmojiQuestion));
+
+  // Even a question that exceeds 16,000 bytes by itself is capped safely without splitting 4-byte code points.
+  const oversizedQuestion = '🚀'.repeat(5000);
+  const cappedOnly = formatQuickQaPrompt(oversizedQuestion, hugeEmojiQuote);
+  assert.ok(Buffer.byteLength(cappedOnly, 'utf8') <= MAX_QUICK_QA_IMPORT_BYTES);
+  assert.equal(Buffer.byteLength(cappedOnly, 'utf8'), MAX_QUICK_QA_IMPORT_BYTES);
 });
 
 test('createQuickQaSelectionBridge tracks availability, ignores stale unregister, and passes normalized quotes', () => {
@@ -115,9 +137,7 @@ test('createQuickQaSelectionBridge tracks availability, ignores stale unregister
   assert.equal(received.length, 0);
 
   assert.equal(bridge.open('  selected passage  '), true);
-  assert.deepEqual(received, [
-    ['first', { text: 'selected passage', truncated: false, originalLength: 16 }],
-  ]);
+  assert.deepEqual(received, [['first', { text: 'selected passage', truncated: false }]]);
 
   // Replacing with a second handler keeps availability true; calling the first unregister must not clear it.
   const unregisterSecond = bridge.register({

@@ -46,7 +46,7 @@ import { createQuickQaStore, type QuickQaStore } from './store';
 interface PanelParams {
   readonly fromHistory?: boolean;
   readonly fromSelection?: boolean;
-  readonly quoteId?: number;
+  readonly quote?: QuickQaQuote;
 }
 
 const keywords = () =>
@@ -71,24 +71,10 @@ function QuickQaTool(props: {
   });
 
   const openFromSelection = (quote: QuickQaQuote): boolean => {
-    store.question.reset();
-    const quoteId = store.setPendingQuote(quote);
     const opened = input.openPanel('question', {
-      params: { fromSelection: true, quoteId } satisfies PanelParams,
+      params: { fromSelection: true, quote } satisfies PanelParams,
     });
-    if (opened === false) {
-      store.clearPendingQuote(quoteId);
-      return false;
-    }
-    if (opened && typeof (opened as Promise<boolean>).then === 'function') {
-      void (opened as Promise<boolean>).then(
-        (ok) => {
-          if (!ok) store.clearPendingQuote(quoteId);
-        },
-        () => store.clearPendingQuote(quoteId),
-      );
-    }
-    return true;
+    return opened !== false;
   };
   cleanup(quickQaSelection.register({ open: openFromSelection }));
 
@@ -112,7 +98,6 @@ function QuickQaTool(props: {
       if (!input.visible()) return;
       if (!store.syncQuestions()) {
         if (store.question.running()) return;
-        store.clearPendingQuote();
         const pending = store.question.ask(text, null);
         input.openPanel('question', { params: { fromHistory: false } satisfies PanelParams });
         await pending;
@@ -178,7 +163,6 @@ function QuickQaTool(props: {
               }
               if (store.question.running() && store.question.thread()?.id !== item.id) return;
               if (!store.question.running()) {
-                store.clearPendingQuote();
                 store.question.thread.set(item.local);
                 store.question.error.set('');
               }
@@ -201,23 +185,18 @@ function QuickQaPanelView(props: {
   const params = props.input.params as PanelParams | undefined;
   const fromHistory = params?.fromHistory === true;
   const fromSelection = params?.fromSelection === true;
-  const quoteId = params?.quoteId;
-  if (!fromSelection) props.store.clearPendingQuote();
+  // Reset only once the panel actually commits and mounts so a rejected openPanel leaves active runs intact.
+  if (fromSelection) props.store.question.reset();
   effect(() => {
     props.panelOpen.set(true);
-    cleanup(() => {
-      props.panelOpen.set(false);
-      // Scope cleanup to this panel's quote id so re-opening with a newer selection is not wiped.
-      if (quoteId !== undefined) props.store.clearPendingQuote(quoteId);
-      else props.store.clearPendingQuote();
-    });
+    cleanup(() => props.panelOpen.set(false));
   });
   return (
     <HostProvider value={props.host}>
       <QuickQuestionPanel
         question={props.store.question}
-        pendingQuote={props.store.pendingQuote}
-        clearPendingQuote={() => props.store.clearPendingQuote()}
+        initialQuote={fromSelection ? params?.quote : undefined}
+        closeOnBack={fromSelection}
         promoting={props.store.promoting}
         promote={() =>
           void props.store.promote((id) => props.input.openSession(id, { target: 'main' }))
