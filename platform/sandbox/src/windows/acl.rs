@@ -23,7 +23,7 @@
 
 mod coordinator;
 mod target;
-pub use target::{Removal, Reopen, Target};
+pub use target::{Removal, Reopen, Target, is_device_offline};
 
 use super::{LocalMemory, checked};
 use crate::filesystem::Scope;

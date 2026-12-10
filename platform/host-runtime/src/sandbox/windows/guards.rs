@@ -26,7 +26,7 @@ use maka_sandbox::{
     account_home,
     filesystem::{Access, Compiled, Rule, Scope},
     windows::{
-        acl::{Removal, Reopen, Target},
+        acl::{Removal, Reopen, Target, is_device_offline},
         ensure_drained,
     },
 };
@@ -741,13 +741,6 @@ fn collect(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn is_device_offline(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(20 | 21 | 55 | 1005 | 1110 | 1112 | 1167 | 1617)
-    )
-}
-
 fn collect_pending_staging(
     root: &Path,
     registry_target: &Target,
@@ -798,9 +791,19 @@ fn collect_pending_staging(
         }
         Err(error) => return Err(error),
     };
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || file.metadata()?.is_dir() != pending.directory
-        || validate_private(&file).is_err()
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
+        Err(error) => return Err(error),
+    };
+    let private = match validate_private(&file) {
+        Ok(()) => true,
+        Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
+        Err(_) => false,
+    };
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.is_dir() != pending.directory
+        || !private
     {
         return if in_registry {
             Err(io::Error::new(
@@ -811,8 +814,15 @@ fn collect_pending_staging(
             Ok(Removal::Preserved)
         };
     }
-    if !pending.directory && (file.metadata()?.len() != 0 || file_identity(&file)?.links != 1) {
-        return Ok(Removal::Preserved);
+    if !pending.directory {
+        let id = match file_identity(&file) {
+            Ok(id) => id,
+            Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
+            Err(error) => return Err(error),
+        };
+        if metadata.len() != 0 || id.links != 1 {
+            return Ok(Removal::Preserved);
+        }
     }
     match mark_deleted(&file) {
         Ok(()) => {

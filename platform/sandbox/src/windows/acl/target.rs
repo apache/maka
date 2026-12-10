@@ -211,7 +211,13 @@ impl Target {
             }
             Err(error) => return Err(error),
         };
-        reject_reparse(&file)?;
+        if let Err(error) = reject_reparse(&file) {
+            return if is_device_offline(&error) {
+                Ok(Removal::VolumeOffline)
+            } else {
+                Err(error)
+            };
+        }
         let current = match identity(&file) {
             Ok(info) => info,
             Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
@@ -220,7 +226,11 @@ impl Target {
         if current.VolumeSerialNumber != self.serial || current.FileId.Identifier != self.file {
             return Ok(Removal::InUse);
         }
-        let metadata = file.metadata()?;
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if is_device_offline(&error) => return Ok(Removal::VolumeOffline),
+            Err(error) => return Err(error),
+        };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             let error = io::Error::last_os_error();
@@ -346,10 +356,10 @@ fn volume_from_handle(file: &File) -> io::Result<Uuid> {
         })
 }
 
-fn is_device_offline(error: &io::Error) -> bool {
+pub fn is_device_offline(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(20 | 21 | 55 | 1005 | 1110 | 1112 | 1167 | 1617)
+        Some(20 | 21 | 55 | 1005 | 1006 | 1110 | 1112 | 1167 | 1617)
     )
 }
 
