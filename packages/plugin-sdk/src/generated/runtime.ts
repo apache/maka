@@ -3750,8 +3750,7 @@ export type AgentInteractionKind =
   | 'form'
   | 'client_capability'
   | 'computer_app'
-  | 'system_permission'
-  | 'quick_tools_settings';
+  | 'system_permission';
 export type InteractionAnswer =
   | {
       kind: 'session_approval';
@@ -3802,10 +3801,6 @@ export type InteractionAnswer =
     }
   | {
       kind: 'system_permission_cancel';
-    }
-  | {
-      kind: 'quick_tools_settings';
-      decision: Decision;
     };
 export type Decision = 'allow' | 'deny';
 export type PermissionDecision =
@@ -3904,16 +3899,6 @@ export type InteractionRequest =
        */
       application: string;
       applicationLocation?: SystemPermissionApplicationLocation | null;
-    }
-  | {
-      kind: 'quick_tools_settings';
-      toolUseId: string;
-      toolName: string;
-      clientId: string;
-      platform: QuickToolsPlatform;
-      expectedRevision: number;
-      changes: QuickToolsPreferenceChange[];
-      summary: string;
     };
 /**
  * Only access-expanding child decisions can require a parent's human confirmation.
@@ -4047,7 +4032,6 @@ export type ComputerAppRisk = 'low' | 'high';
  * System Settings, not a Maka grant; the Host observes it and commits the outcome.
  */
 export type SystemPermissionGrant = 'accessibility' | 'screen_recording';
-export type QuickToolsPlatform = 'macos' | 'windows' | 'linux';
 export type InteractionOutcome =
   | {
       kind: 'session_approval_decision';
@@ -4102,11 +4086,6 @@ export type InteractionOutcome =
     }
   | {
       kind: 'system_permission_granted';
-      committedAt: number;
-    }
-  | {
-      kind: 'quick_tools_settings_decision';
-      decision: Decision;
       committedAt: number;
     }
   | {
@@ -8822,11 +8801,6 @@ export interface ComputerAppDisplay {
 export interface SystemPermissionApplicationLocation {
   fileUrl: string;
   stateDomain: string;
-}
-export interface QuickToolsPreferenceChange {
-  field: string;
-  before: unknown;
-  after: unknown;
 }
 export interface QuestionAsk {
   /**

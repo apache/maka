@@ -21,6 +21,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   formatQuickToolsApprovalRows,
+  parseQuickToolsApprovalRows,
+  parseQuickToolsBindingClientId,
   parseSettingsApprovalChanges,
 } from '../app/settingsApprovalDiff.ts';
 
@@ -153,4 +155,47 @@ test('formats QuickTools approval diff rows into plain user-facing labels and va
       after: '100',
     },
   ]);
+});
+
+test('parses QuickTools ServiceApproval binding clientId and formatted diff rows directly from method', () => {
+  assert.equal(
+    parseQuickToolsBindingClientId('quick_tools:update:12:desktop-macos-abc'),
+    'desktop-macos-abc',
+  );
+  assert.equal(
+    parseQuickToolsBindingClientId('quick_tools:update:3:client:with:colons'),
+    'client:with:colons',
+  );
+  assert.equal(parseQuickToolsBindingClientId('settings:update:1'), null);
+  assert.equal(parseQuickToolsBindingClientId('quick_tools:update:bad:desktop-1'), null);
+  assert.equal(parseQuickToolsBindingClientId('quick_tools:update:1:'), null);
+
+  const rows = parseQuickToolsApprovalRows(
+    'update[toolsEnabled: false -> true, commands.clipboard-history-ui/tool/clipboard.alias: null -> "cb", screenshot.color: "#FF3B30" -> "#2A8FFF"]',
+    {
+      translate: (key, values) => (values ? key.replace('{command}', values.command ?? '') : key),
+      formatShortcut: (shortcut) => shortcut.toUpperCase(),
+      resolveCommandTitle: (entryKey) =>
+        entryKey === 'clipboard-history-ui/tool/clipboard' ? 'Clipboard history' : undefined,
+    },
+  );
+
+  assert.deepEqual(rows, [
+    { field: 'toolsEnabled', label: 'Quick tools', before: 'Off', after: 'On' },
+    {
+      field: 'commands.clipboard-history-ui/tool/clipboard.alias',
+      label: 'Command alias · Clipboard history',
+      before: 'None',
+      after: 'cb',
+    },
+    {
+      field: 'screenshot.color',
+      label: 'Screenshot mark color',
+      before: 'Red',
+      after: 'Blue',
+      swatchBefore: '#FF3B30',
+      swatchAfter: '#2A8FFF',
+    },
+  ]);
+  assert.equal(parseQuickToolsApprovalRows('invalid', { translate: (k) => k }), null);
 });

@@ -1584,6 +1584,10 @@ export type AgentQuickToolsApplyResultInput_QuickToolsSettingsAnswer =
       revision: number;
       settings: AgentQuickToolsApplyResultInput_QuickToolsPreferences;
       failures: AgentQuickToolsApplyResultInput_QuickToolsShortcutFailure[];
+    }
+  | {
+      status: 'failed';
+      message: string;
     };
 export type AgentQuickToolsApplyResultInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
 export type AgentQuickToolsApplyResultInput_ScreenshotInkColor =
@@ -1616,7 +1620,6 @@ export type AgentQuickToolsConnectOutput_ScreenshotInkColor =
   | '#FFFFFF'
   | '#1C1C1E';
 export type AgentQuickToolsConnectOutput_ScreenshotInkSize = 'small' | 'medium' | 'large';
-export type AgentQuickToolsConnectOutput_NullableString = string | null;
 export type AgentQuickToolsSyncInput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
 export type AgentQuickToolsSyncInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
 export type AgentQuickToolsSyncInput_ScreenshotInkColor =
@@ -3251,16 +3254,6 @@ export type AgentSessionReadOutput_InteractionRequest =
        */
       application: string;
       applicationLocation?: AgentSessionReadOutput_SystemPermissionApplicationLocation | null;
-    }
-  | {
-      kind: 'quick_tools_settings';
-      toolUseId: string;
-      toolName: string;
-      clientId: string;
-      platform: AgentSessionReadOutput_QuickToolsPlatform;
-      expectedRevision: number;
-      changes: AgentSessionReadOutput_QuickToolsPreferenceChange[];
-      summary: string;
     };
 /**
  * Only access-expanding child decisions can require a parent's human confirmation.
@@ -3414,7 +3407,6 @@ export type AgentSessionReadOutput_ComputerAppRisk = 'low' | 'high';
  * System Settings, not a Maka grant; the Host observes it and commits the outcome.
  */
 export type AgentSessionReadOutput_SystemPermissionGrant = 'accessibility' | 'screen_recording';
-export type AgentSessionReadOutput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
 export type AgentSessionReadOutput_InteractionOutcome =
   | {
       kind: 'session_approval_decision';
@@ -3469,11 +3461,6 @@ export type AgentSessionReadOutput_InteractionOutcome =
     }
   | {
       kind: 'system_permission_granted';
-      committedAt: number;
-    }
-  | {
-      kind: 'quick_tools_settings_decision';
-      decision: AgentSessionReadOutput_Decision;
       committedAt: number;
     }
   | {
@@ -5707,7 +5694,6 @@ export interface ServiceMethods {
             requestId: string;
             expectedRevision: number;
             expectedBefore: AgentQuickToolsConnectOutput_QuickToolsPreferences;
-            patch: AgentQuickToolsConnectOutput_QuickToolsPreferencesPatch;
             changes: AgentQuickToolsConnectOutput_QuickToolsPreferenceChange[];
           };
     };
@@ -9610,58 +9596,6 @@ export interface AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferences {
   size: AgentQuickToolsConnectOutput_ScreenshotInkSize;
   pictureBoxes: boolean;
 }
-export interface AgentQuickToolsConnectOutput_QuickToolsPreferencesPatch {
-  /**
-   * Enable or disable desktop Quick Tools.
-   */
-  toolsEnabled?: boolean | null;
-  /**
-   * Global shortcut to open the quick launcher (e.g. "alt+space", "cmd+shift+space").
-   */
-  launcherShortcut?: string | null;
-  /**
-   * Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.
-   */
-  commands?: {
-    [k: string]: AgentQuickToolsConnectOutput_QuickCommandChoicePatch | undefined;
-  } | null;
-  /**
-   * Maximum entries kept by clipboard history (20, 50, 100, or 200).
-   */
-  clipboardHistoryLimit?: AgentQuickToolsConnectOutput_ClipboardHistoryLimit | null;
-  /**
-   * Sync quick Q&A questions into regular conversations.
-   */
-  quickQaSyncQuestions?: boolean | null;
-  /**
-   * Screenshot annotation and snapping style preferences (save folder is excluded).
-   */
-  screenshot?: AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferencesPatch | null;
-}
-export interface AgentQuickToolsConnectOutput_QuickCommandChoicePatch {
-  /**
-   * Global shortcut for this command; pass null to clear.
-   */
-  shortcut?: AgentQuickToolsConnectOutput_NullableString;
-  /**
-   * Short lowercase alias for this command; pass null to clear.
-   */
-  alias?: AgentQuickToolsConnectOutput_NullableString;
-}
-export interface AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferencesPatch {
-  /**
-   * Annotation ink color hex value.
-   */
-  color?: AgentQuickToolsConnectOutput_ScreenshotInkColor | null;
-  /**
-   * Annotation line width preset ("small", "medium", or "large").
-   */
-  size?: AgentQuickToolsConnectOutput_ScreenshotInkSize | null;
-  /**
-   * Whether screenshot snapping also detects boxes inside the picture.
-   */
-  pictureBoxes?: boolean | null;
-}
 export interface AgentQuickToolsConnectOutput_QuickToolsPreferenceChange {
   field: string;
   before: unknown;
@@ -10486,11 +10420,6 @@ export interface AgentSessionReadOutput_ComputerAppDisplay {
 export interface AgentSessionReadOutput_SystemPermissionApplicationLocation {
   fileUrl: string;
   stateDomain: string;
-}
-export interface AgentSessionReadOutput_QuickToolsPreferenceChange {
-  field: string;
-  before: unknown;
-  after: unknown;
 }
 export interface AgentSessionReadOutput_AgentQueuedMessageOverview {
   messageId: string;

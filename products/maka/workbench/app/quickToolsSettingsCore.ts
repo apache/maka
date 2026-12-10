@@ -20,16 +20,23 @@
 import type {
   ClipboardHistoryLimit,
   QuickCommandChoice,
-  QuickCommandChoicePatch,
+  QuickToolCommandInfo,
   QuickToolsPlatform,
   QuickToolsPreferenceChange,
   QuickToolsPreferences,
-  QuickToolsPreferencesPatch,
   QuickToolsScreenshotPreferences,
   QuickToolsSettingsAnswer,
   QuickToolsShortcutFailure,
+  QuickToolsShortcutReconciler,
   ScreenshotInkColor,
   ScreenshotInkSize,
+} from './quickToolsSettingsBus.ts';
+import {
+  getQuickToolsShortcutReconciler,
+  publishQuickToolsExternalApply,
+  registerQuickToolsAgentBridge,
+  subscribeQuickToolsLocalChange,
+  updateQuickToolsAgentBridge,
 } from './quickToolsSettingsBus.ts';
 import {
   MAX_ALIAS_LENGTH,
@@ -76,9 +83,15 @@ export const DEFAULT_QUICK_TOOLS_PREFERENCES: QuickToolsPreferences = {
   screenshot: { ...DEFAULT_SCREENSHOT_PREFERENCES },
 };
 
+export const MAX_COMMANDS = 256;
+export const MAX_ENTRY_KEY_LENGTH = 160;
+export const MAX_COMMAND_TITLE_LENGTH = 160;
+export const MAX_COMMAND_KEYWORDS = 32;
+export const MAX_COMMAND_KEYWORD_LENGTH = 64;
+const MAX_APPLY_FAILURE_MESSAGE_LENGTH = 1024;
+
 const ENTRY_KEY_PATTERN = /^[a-zA-Z0-9._:/-]+$/;
-const MAX_ENTRY_KEY_LENGTH = 160;
-const MAX_COMMANDS = 256;
+const CONTROL_CHARS_PATTERN = /\p{Cc}/gu;
 
 const recordableCache = new Map<boolean, ReadonlySet<string>>();
 
@@ -91,48 +104,97 @@ export function isRecordableShortcut(shortcut: string, apple: boolean): boolean 
   return set.has(shortcut);
 }
 
+function stripControlChars(value: string): string {
+  return value.replace(CONTROL_CHARS_PATTERN, '');
+}
+
+function truncateCodePoints(value: string, max: number): string {
+  const chars = Array.from(value);
+  return chars.length <= max ? value : chars.slice(0, max).join('');
+}
+
+export interface RawQuickToolCommandEntry {
+  readonly key: string;
+  readonly title: string;
+  readonly keywords?: readonly string[];
+}
+
+export function sanitizeCommandCatalog(
+  entries: readonly RawQuickToolCommandEntry[],
+): QuickToolCommandInfo[] {
+  const out: QuickToolCommandInfo[] = [];
+  const seenKeys = new Set<string>();
+  for (const item of entries) {
+    if (out.length >= MAX_COMMANDS) break;
+    if (
+      typeof item.key !== 'string' ||
+      item.key.length === 0 ||
+      item.key.length > MAX_ENTRY_KEY_LENGTH ||
+      !ENTRY_KEY_PATTERN.test(item.key) ||
+      seenKeys.has(item.key)
+    ) {
+      continue;
+    }
+    const title = truncateCodePoints(
+      stripControlChars(typeof item.title === 'string' ? item.title : '').trim(),
+      MAX_COMMAND_TITLE_LENGTH,
+    ).trim();
+    if (!title) continue;
+
+    const keywords: string[] = [];
+    for (const rawKeyword of item.keywords ?? []) {
+      if (keywords.length >= MAX_COMMAND_KEYWORDS) break;
+      if (typeof rawKeyword !== 'string') continue;
+      const cleaned = truncateCodePoints(
+        stripControlChars(rawKeyword).trim(),
+        MAX_COMMAND_KEYWORD_LENGTH,
+      ).trim();
+      if (cleaned) keywords.push(cleaned);
+    }
+
+    seenKeys.add(item.key);
+    out.push({ key: item.key, title, keywords });
+  }
+  return out;
+}
+
 export interface StorageBackend {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
 }
-
-export type ShortcutRegisterOutcome = 'ok' | 'taken_by_another_app' | 'registration_failed';
 
 export interface GlobalShortcutAdapter {
   register(shortcut: string, onPress: () => void): Promise<boolean>;
   unregister(shortcut: string): void;
 }
 
-export interface StoredScreenshotDocument {
-  folder: string | null;
-  color: ScreenshotInkColor;
-  size: ScreenshotInkSize;
-  pictureBoxes: boolean;
+function parseRawJsonObject(raw: string | null): Record<string, unknown> {
+  if (raw === null) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Fall back to defaults when on-disk JSON is corrupt.
+  }
+  return {};
 }
 
-function parseScreenshotDocument(raw: string | null): StoredScreenshotDocument {
-  const defaults: StoredScreenshotDocument = {
-    folder: null,
-    ...DEFAULT_SCREENSHOT_PREFERENCES,
+function parseScreenshotPreferences(raw: string | null): QuickToolsScreenshotPreferences {
+  const parsed = parseRawJsonObject(raw);
+  return {
+    color: SCREENSHOT_COLORS.includes(parsed.color as ScreenshotInkColor)
+      ? (parsed.color as ScreenshotInkColor)
+      : DEFAULT_SCREENSHOT_PREFERENCES.color,
+    size: SCREENSHOT_SIZES.includes(parsed.size as ScreenshotInkSize)
+      ? (parsed.size as ScreenshotInkSize)
+      : DEFAULT_SCREENSHOT_PREFERENCES.size,
+    pictureBoxes:
+      typeof parsed.pictureBoxes === 'boolean'
+        ? parsed.pictureBoxes
+        : DEFAULT_SCREENSHOT_PREFERENCES.pictureBoxes,
   };
-  if (raw === null) return defaults;
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return defaults;
-    return {
-      folder: typeof parsed.folder === 'string' ? parsed.folder : null,
-      color: SCREENSHOT_COLORS.includes(parsed.color as ScreenshotInkColor)
-        ? (parsed.color as ScreenshotInkColor)
-        : defaults.color,
-      size: SCREENSHOT_SIZES.includes(parsed.size as ScreenshotInkSize)
-        ? (parsed.size as ScreenshotInkSize)
-        : defaults.size,
-      pictureBoxes:
-        typeof parsed.pictureBoxes === 'boolean' ? parsed.pictureBoxes : defaults.pictureBoxes,
-    };
-  } catch {
-    return defaults;
-  }
 }
 
 function normalizeCommandsForPlatform(
@@ -143,8 +205,9 @@ function normalizeCommandsForPlatform(
   const out: Record<string, QuickCommandChoice> = {};
   const usedShortcuts = new Set<string>([launcherShortcut]);
   const usedAliases = new Set<string>();
-  const keys = Object.keys(raw).sort();
-  for (const key of keys) {
+  let count = 0;
+  for (const key of Object.keys(raw).sort()) {
+    if (count >= MAX_COMMANDS) break;
     if (!key || key.length > MAX_ENTRY_KEY_LENGTH || !ENTRY_KEY_PATTERN.test(key)) continue;
     const choice = raw[key];
     if (!choice) continue;
@@ -158,7 +221,10 @@ function normalizeCommandsForPlatform(
       usedShortcuts.add(choice.shortcut);
     }
     if (typeof choice.alias === 'string') {
-      const normalized = normalAlias(choice.alias);
+      const normalized = truncateCodePoints(
+        normalAlias(stripControlChars(choice.alias)),
+        MAX_ALIAS_LENGTH,
+      );
       if (normalized && !usedAliases.has(normalized)) {
         next.alias = normalized;
         usedAliases.add(normalized);
@@ -166,6 +232,7 @@ function normalizeCommandsForPlatform(
     }
     if (next.shortcut || next.alias) {
       out[key] = next;
+      count += 1;
     }
   }
   return out;
@@ -208,7 +275,7 @@ export async function readQuickToolsPreferences(
     : DEFAULT_CLIPBOARD_LIMIT;
 
   const quickQaSyncQuestions = rawSync === 'true';
-  const screenshotDoc = parseScreenshotDocument(rawScreenshot);
+  const screenshot = parseScreenshotPreferences(rawScreenshot);
 
   return {
     toolsEnabled,
@@ -216,11 +283,7 @@ export async function readQuickToolsPreferences(
     commands: parsedCommands,
     clipboardHistoryLimit,
     quickQaSyncQuestions,
-    screenshot: {
-      color: screenshotDoc.color,
-      size: screenshotDoc.size,
-      pictureBoxes: screenshotDoc.pictureBoxes,
-    },
+    screenshot,
   };
 }
 
@@ -258,12 +321,10 @@ export async function writeQuickToolsPreferences(
     );
   }
   if ([...changedFields].some((field) => field.startsWith('screenshot.'))) {
-    // Preserve excluded device-local folder untouched on disk.
-    const existingDoc = parseScreenshotDocument(
-      await storage.getItem(QUICK_TOOLS_STORAGE_KEYS.screenshot),
-    );
-    const merged: StoredScreenshotDocument = {
-      folder: existingDoc.folder,
+    // Shallow-merge onto the parsed on-disk object so excluded and future plugin fields survive writes.
+    const existing = parseRawJsonObject(await storage.getItem(QUICK_TOOLS_STORAGE_KEYS.screenshot));
+    const merged: Record<string, unknown> = {
+      ...existing,
       color: next.screenshot.color,
       size: next.screenshot.size,
       pictureBoxes: next.screenshot.pictureBoxes,
@@ -295,34 +356,13 @@ function valueAtField(settings: QuickToolsPreferences, field: string): unknown {
   return undefined;
 }
 
-const ALLOWED_TOP_KEYS = new Set([
-  'toolsEnabled',
-  'launcherShortcut',
-  'commands',
-  'clipboardHistoryLimit',
-  'quickQaSyncQuestions',
-  'screenshot',
-]);
-const ALLOWED_SCREENSHOT_KEYS = new Set(['color', 'size', 'pictureBoxes']);
-const ALLOWED_COMMAND_KEYS = new Set(['shortcut', 'alias']);
-
-function validateAndApplyPatch(
+export function applyChangesToPreferences(
   current: QuickToolsPreferences,
-  patch: QuickToolsPreferencesPatch,
-  platform: QuickToolsPlatform,
-): { next: QuickToolsPreferences; changes: QuickToolsPreferenceChange[] } {
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-    throw new Error('Quick tools patch must be an object.');
-  }
-  for (const key of Object.keys(patch)) {
-    if (!ALLOWED_TOP_KEYS.has(key)) {
-      throw new Error(`Field "${key}" is not allowed in QuickTools settings.`);
-    }
-  }
-  const apple = platform === 'macos';
+  changes: readonly QuickToolsPreferenceChange[],
+): QuickToolsPreferences {
   const nextCommands: Record<string, QuickCommandChoice> = {};
-  for (const [key, value] of Object.entries(current.commands ?? {})) {
-    if (value) nextCommands[key] = { ...value };
+  for (const [key, choice] of Object.entries(current.commands ?? {})) {
+    nextCommands[key] = { ...choice };
   }
   const next: QuickToolsPreferences = {
     toolsEnabled: current.toolsEnabled,
@@ -332,235 +372,53 @@ function validateAndApplyPatch(
     quickQaSyncQuestions: current.quickQaSyncQuestions,
     screenshot: { ...current.screenshot },
   };
-  const changes: QuickToolsPreferenceChange[] = [];
 
-  if (patch.toolsEnabled !== undefined) {
-    if (typeof patch.toolsEnabled !== 'boolean') {
-      throw new Error('toolsEnabled must be a boolean.');
-    }
-    if (next.toolsEnabled !== patch.toolsEnabled) {
-      changes.push({
-        field: 'toolsEnabled',
-        before: next.toolsEnabled,
-        after: patch.toolsEnabled,
-      });
-      next.toolsEnabled = patch.toolsEnabled;
-    }
-  }
-
-  if (patch.launcherShortcut !== undefined) {
-    if (
-      typeof patch.launcherShortcut !== 'string' ||
-      !isRecordableShortcut(patch.launcherShortcut, apple)
-    ) {
-      throw new Error(`Unsupported launcherShortcut "${String(patch.launcherShortcut)}".`);
-    }
-    if (next.launcherShortcut !== patch.launcherShortcut) {
-      changes.push({
-        field: 'launcherShortcut',
-        before: next.launcherShortcut,
-        after: patch.launcherShortcut,
-      });
-      next.launcherShortcut = patch.launcherShortcut;
-    }
-  }
-
-  if (patch.commands !== undefined) {
-    if (!patch.commands || typeof patch.commands !== 'object' || Array.isArray(patch.commands)) {
-      throw new Error('commands must be an object.');
-    }
-    const keys = Object.keys(patch.commands).sort();
-    if (keys.length > MAX_COMMANDS) {
-      throw new Error(`commands exceeds maximum of ${MAX_COMMANDS} entries.`);
-    }
-    for (const key of keys) {
-      if (!key || key.length > MAX_ENTRY_KEY_LENGTH || !ENTRY_KEY_PATTERN.test(key)) {
-        throw new Error(`Invalid command entryKey "${key}".`);
+  for (const change of changes) {
+    if (change.field === 'toolsEnabled') {
+      next.toolsEnabled = Boolean(change.after);
+    } else if (change.field === 'launcherShortcut') {
+      next.launcherShortcut = String(change.after);
+    } else if (change.field === 'clipboardHistoryLimit') {
+      next.clipboardHistoryLimit = change.after as ClipboardHistoryLimit;
+    } else if (change.field === 'quickQaSyncQuestions') {
+      next.quickQaSyncQuestions = Boolean(change.after);
+    } else if (change.field === 'screenshot.color') {
+      next.screenshot.color = change.after as ScreenshotInkColor;
+    } else if (change.field === 'screenshot.size') {
+      next.screenshot.size = change.after as ScreenshotInkSize;
+    } else if (change.field === 'screenshot.pictureBoxes') {
+      next.screenshot.pictureBoxes = Boolean(change.after);
+    } else if (change.field.startsWith('commands.')) {
+      const rest = change.field.slice('commands.'.length);
+      const isShortcut = rest.endsWith('.shortcut');
+      const isAlias = rest.endsWith('.alias');
+      if (!isShortcut && !isAlias) {
+        throw new Error(`Unsupported quick tools change field: ${change.field}`);
       }
-      const entryPatch = patch.commands[key] as QuickCommandChoicePatch | undefined;
-      if (!entryPatch || typeof entryPatch !== 'object' || Array.isArray(entryPatch)) {
-        throw new Error(`Invalid command patch for "${key}".`);
-      }
-      for (const field of Object.keys(entryPatch)) {
-        if (!ALLOWED_COMMAND_KEYS.has(field)) {
-          throw new Error(`Field "commands.${key}.${field}" is not allowed.`);
-        }
-      }
-      const prev = nextCommands[key] ?? {};
-      const updated: QuickCommandChoice = { ...prev };
-
-      if (Object.hasOwn(entryPatch, 'shortcut')) {
-        if (entryPatch.shortcut === null) {
-          delete updated.shortcut;
-        } else if (
-          typeof entryPatch.shortcut === 'string' &&
-          isRecordableShortcut(entryPatch.shortcut, apple)
-        ) {
-          updated.shortcut = entryPatch.shortcut;
+      const entryKey = rest.slice(0, -(isShortcut ? '.shortcut'.length : '.alias'.length));
+      const existing = nextCommands[entryKey] ? { ...nextCommands[entryKey] } : {};
+      if (isShortcut) {
+        if (change.after === null || change.after === undefined) {
+          delete existing.shortcut;
         } else {
-          throw new Error(`Unsupported shortcut "${String(entryPatch.shortcut)}" for "${key}".`);
+          existing.shortcut = String(change.after);
         }
-      }
-
-      if (Object.hasOwn(entryPatch, 'alias')) {
-        if (entryPatch.alias === null) {
-          delete updated.alias;
-        } else if (typeof entryPatch.alias === 'string') {
-          const trimmed = entryPatch.alias.trim();
-          if (trimmed === '') {
-            delete updated.alias;
-          } else {
-            if (/\s/.test(trimmed)) {
-              throw new Error(`Alias for "${key}" must not contain whitespace.`);
-            }
-            if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
-              throw new Error(`Alias for "${key}" must not contain control characters.`);
-            }
-            const normalized = trimmed.toLowerCase();
-            if ([...normalized].length > MAX_ALIAS_LENGTH) {
-              throw new Error(`Alias for "${key}" exceeds ${MAX_ALIAS_LENGTH} characters.`);
-            }
-            updated.alias = normalized;
-          }
-        } else {
-          throw new Error(`Invalid alias for "${key}".`);
-        }
-      }
-
-      const prevShortcut = prev.shortcut ?? null;
-      const nextShortcut = updated.shortcut ?? null;
-      if (prevShortcut !== nextShortcut) {
-        changes.push({
-          field: `commands.${key}.shortcut`,
-          before: prevShortcut,
-          after: nextShortcut,
-        });
-      }
-      const prevAlias = prev.alias ?? null;
-      const nextAlias = updated.alias ?? null;
-      if (prevAlias !== nextAlias) {
-        changes.push({
-          field: `commands.${key}.alias`,
-          before: prevAlias,
-          after: nextAlias,
-        });
-      }
-
-      if (!updated.shortcut && !updated.alias) {
-        delete nextCommands[key];
+      } else if (change.after === null || change.after === undefined) {
+        delete existing.alias;
       } else {
-        nextCommands[key] = updated;
+        existing.alias = String(change.after);
       }
+      if (existing.shortcut || existing.alias) {
+        nextCommands[entryKey] = existing;
+      } else {
+        delete nextCommands[entryKey];
+      }
+    } else {
+      throw new Error(`Unsupported quick tools change field: ${change.field}`);
     }
   }
 
-  if (patch.clipboardHistoryLimit !== undefined) {
-    const limit = patch.clipboardHistoryLimit;
-    if (limit === null || !CLIPBOARD_LIMITS.includes(limit)) {
-      throw new Error(`Unsupported clipboardHistoryLimit "${String(limit)}".`);
-    }
-    if (next.clipboardHistoryLimit !== limit) {
-      changes.push({
-        field: 'clipboardHistoryLimit',
-        before: next.clipboardHistoryLimit,
-        after: limit,
-      });
-      next.clipboardHistoryLimit = limit;
-    }
-  }
-
-  if (patch.quickQaSyncQuestions !== undefined) {
-    if (typeof patch.quickQaSyncQuestions !== 'boolean') {
-      throw new Error('quickQaSyncQuestions must be a boolean.');
-    }
-    if (next.quickQaSyncQuestions !== patch.quickQaSyncQuestions) {
-      changes.push({
-        field: 'quickQaSyncQuestions',
-        before: next.quickQaSyncQuestions,
-        after: patch.quickQaSyncQuestions,
-      });
-      next.quickQaSyncQuestions = patch.quickQaSyncQuestions;
-    }
-  }
-
-  if (patch.screenshot !== undefined) {
-    if (
-      !patch.screenshot ||
-      typeof patch.screenshot !== 'object' ||
-      Array.isArray(patch.screenshot)
-    ) {
-      throw new Error('screenshot must be an object.');
-    }
-    for (const key of Object.keys(patch.screenshot)) {
-      if (!ALLOWED_SCREENSHOT_KEYS.has(key)) {
-        throw new Error(`Field "screenshot.${key}" is not allowed in QuickTools settings.`);
-      }
-    }
-    if (patch.screenshot.color !== undefined) {
-      const color = patch.screenshot.color;
-      if (color === null || !SCREENSHOT_COLORS.includes(color)) {
-        throw new Error(`Unsupported screenshot.color "${String(color)}".`);
-      }
-      if (next.screenshot.color !== color) {
-        changes.push({
-          field: 'screenshot.color',
-          before: next.screenshot.color,
-          after: color,
-        });
-        next.screenshot.color = color;
-      }
-    }
-    if (patch.screenshot.size !== undefined) {
-      const size = patch.screenshot.size;
-      if (size === null || !SCREENSHOT_SIZES.includes(size)) {
-        throw new Error(`Unsupported screenshot.size "${String(size)}".`);
-      }
-      if (next.screenshot.size !== size) {
-        changes.push({
-          field: 'screenshot.size',
-          before: next.screenshot.size,
-          after: size,
-        });
-        next.screenshot.size = size;
-      }
-    }
-    if (patch.screenshot.pictureBoxes !== undefined) {
-      if (typeof patch.screenshot.pictureBoxes !== 'boolean') {
-        throw new Error('screenshot.pictureBoxes must be a boolean.');
-      }
-      if (next.screenshot.pictureBoxes !== patch.screenshot.pictureBoxes) {
-        changes.push({
-          field: 'screenshot.pictureBoxes',
-          before: next.screenshot.pictureBoxes,
-          after: patch.screenshot.pictureBoxes,
-        });
-        next.screenshot.pictureBoxes = patch.screenshot.pictureBoxes;
-      }
-    }
-  }
-
-  // Cross-field uniqueness validation on the final state (supports atomic swaps).
-  const shortcuts = new Set<string>([next.launcherShortcut]);
-  const aliases = new Set<string>();
-  for (const [key, choice] of Object.entries(nextCommands)) {
-    if (choice?.shortcut) {
-      if (shortcuts.has(choice.shortcut)) {
-        throw new Error(`Shortcut "${choice.shortcut}" is already assigned.`);
-      }
-      shortcuts.add(choice.shortcut);
-    }
-    if (choice?.alias) {
-      if (aliases.has(choice.alias)) {
-        throw new Error(`Alias "${choice.alias}" is already assigned.`);
-      }
-      aliases.add(choice.alias);
-    }
-    if (!choice?.shortcut && !choice?.alias) {
-      delete nextCommands[key];
-    }
-  }
-
-  return { next, changes };
+  return next;
 }
 
 export function detectCasConflicts(
@@ -592,8 +450,13 @@ export interface ShortcutBindingTarget {
   readonly onPress: () => void;
 }
 
+type ShortcutStatusCallback = (
+  shortcut: string,
+  problem: 'Taken by another app' | 'Could not register shortcut' | null,
+) => void;
+
 export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
-  let active = new Map<string, ShortcutBindingTarget>();
+  const active = new Map<string, ShortcutBindingTarget>();
   let queue: Promise<void> = Promise.resolve();
 
   const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
@@ -615,10 +478,7 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
 
     sync(
       desiredList: readonly ShortcutBindingTarget[],
-      onStatus?: (
-        shortcut: string,
-        problem: 'Taken by another app' | 'Could not register shortcut' | null,
-      ) => void,
+      onStatus?: ShortcutStatusCallback,
     ): Promise<void> {
       return enqueue(async () => {
         const desired = new Map<string, ShortcutBindingTarget>();
@@ -651,10 +511,8 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
 
     applyTransactional(
       desiredList: readonly ShortcutBindingTarget[],
-      onStatus?: (
-        shortcut: string,
-        problem: 'Taken by another app' | 'Could not register shortcut' | null,
-      ) => void,
+      onStatus?: ShortcutStatusCallback,
+      requiredFields?: ReadonlySet<string>,
     ): Promise<QuickToolsShortcutFailure[]> {
       return enqueue(async () => {
         const previous = new Map(active);
@@ -673,28 +531,39 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
 
         const added: ShortcutBindingTarget[] = [];
         const failures: QuickToolsShortcutFailure[] = [];
+        const softStatuses: [
+          shortcut: string,
+          problem: 'Taken by another app' | 'Could not register shortcut',
+        ][] = [];
 
         for (const [shortcut, next] of desired.entries()) {
           if (active.has(shortcut)) continue;
+          const isRequired = !requiredFields || requiredFields.has(next.field);
           try {
             const ok = await adapter.register(shortcut, next.onPress);
             if (ok) {
               active.set(shortcut, next);
               added.push(next);
-            } else {
+            } else if (isRequired) {
               failures.push({
                 field: next.field,
                 shortcut,
                 reason: 'taken_by_another_app',
               });
+            } else {
+              softStatuses.push([shortcut, 'Taken by another app']);
             }
           } catch (reason) {
-            failures.push({
-              field: next.field,
-              shortcut,
-              reason: 'registration_failed',
-              detail: reason instanceof Error ? reason.message : String(reason),
-            });
+            if (isRequired) {
+              failures.push({
+                field: next.field,
+                shortcut,
+                reason: 'registration_failed',
+                detail: reason instanceof Error ? reason.message : String(reason),
+              });
+            } else {
+              softStatuses.push([shortcut, 'Could not register shortcut']);
+            }
           }
         }
 
@@ -715,7 +584,6 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
               onStatus?.(item.shortcut, 'Could not register shortcut');
             }
           }
-          // Restore status markers for prior bindings.
           for (const [shortcut] of previous) {
             if (active.has(shortcut)) onStatus?.(shortcut, null);
           }
@@ -724,6 +592,9 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
 
         for (const item of added) {
           onStatus?.(item.shortcut, null);
+        }
+        for (const [shortcut, problem] of softStatuses) {
+          onStatus?.(shortcut, problem);
         }
         return [];
       });
@@ -747,11 +618,8 @@ export interface LocalQuickToolsApplyParams {
   readonly advanceRevision: () => number;
   readonly expectedRevision: number;
   readonly expectedBefore: QuickToolsPreferences;
-  readonly patch: QuickToolsPreferencesPatch;
   readonly changes: readonly QuickToolsPreferenceChange[];
-  readonly reconcileShortcuts?: (
-    next: QuickToolsPreferences,
-  ) => Promise<QuickToolsShortcutFailure[]>;
+  readonly reconcileShortcuts?: QuickToolsShortcutReconciler;
   readonly onApplied?: (next: QuickToolsPreferences, revision: number) => void | Promise<void>;
   readonly onConflict?: (current: QuickToolsPreferences, revision: number) => void | Promise<void>;
 }
@@ -769,7 +637,7 @@ export async function applyQuickToolsSettingsLocally(
     params.expectedBefore,
     params.changes,
   );
-  if (conflict) {
+  if (conflict || params.changes.length === 0) {
     await params.onConflict?.(currentSettings, currentRevision);
     return {
       status: 'conflict',
@@ -780,19 +648,9 @@ export async function applyQuickToolsSettingsLocally(
     };
   }
 
-  const { next, changes } = validateAndApplyPatch(currentSettings, params.patch, params.platform);
-  if (changes.length === 0) {
-    await params.onConflict?.(currentSettings, currentRevision);
-    return {
-      status: 'conflict',
-      expectedRevision: params.expectedRevision,
-      actualRevision: currentRevision,
-      settings: currentSettings,
-      conflictingFields: params.changes.map((item) => item.field),
-    };
-  }
-
-  const affectsShortcuts = changes.some(
+  const next = applyChangesToPreferences(currentSettings, params.changes);
+  const changedFields = new Set(params.changes.map((change) => change.field));
+  const affectsShortcuts = params.changes.some(
     (change) =>
       change.field === 'toolsEnabled' ||
       change.field === 'launcherShortcut' ||
@@ -800,7 +658,7 @@ export async function applyQuickToolsSettingsLocally(
   );
 
   if (affectsShortcuts && params.reconcileShortcuts) {
-    const failures = await params.reconcileShortcuts(next);
+    const failures = await params.reconcileShortcuts(next, changedFields);
     if (failures.length > 0) {
       return {
         status: 'shortcut_failed',
@@ -811,13 +669,11 @@ export async function applyQuickToolsSettingsLocally(
     }
   }
 
-  const changedFields = new Set(changes.map((change) => change.field));
   try {
     await writeQuickToolsPreferences(params.storage, next, changedFields);
   } catch (reason) {
-    // Roll back OS shortcuts if disk persistence failed.
     if (affectsShortcuts && params.reconcileShortcuts) {
-      await params.reconcileShortcuts(currentSettings).catch(() => {});
+      await params.reconcileShortcuts(currentSettings, new Set()).catch(() => {});
     }
     throw reason;
   }
@@ -828,6 +684,359 @@ export async function applyQuickToolsSettingsLocally(
     status: 'applied',
     revision: nextRevision,
     settings: next,
-    changes,
+    changes: [...params.changes],
+  };
+}
+
+export type QuickToolsClientStreamEvent =
+  | { kind: 'connected'; clientId: string; revision: number }
+  | {
+      kind: 'apply';
+      requestId: string;
+      expectedRevision: number;
+      expectedBefore: QuickToolsPreferences;
+      changes: QuickToolsPreferenceChange[];
+    };
+
+export interface QuickToolsClientStream {
+  next(): Promise<QuickToolsClientStreamEvent | null>;
+  close(): Promise<void>;
+}
+
+export interface QuickToolsSyncHost {
+  subscribe(
+    service: 'agent',
+    method: 'quickToolsConnect',
+    input: {
+      clientId: string;
+      platform: QuickToolsPlatform;
+      revision: number;
+      settings: QuickToolsPreferences;
+      commands: QuickToolCommandInfo[];
+    },
+  ): Promise<QuickToolsClientStream>;
+  query(
+    service: 'agent',
+    method: 'quickToolsSync',
+    input: {
+      clientId: string;
+      platform: QuickToolsPlatform;
+      revision: number;
+      settings: QuickToolsPreferences;
+      commands: QuickToolCommandInfo[];
+    },
+  ): Promise<{ accepted?: boolean; revision?: number } | unknown>;
+  query(
+    service: 'agent',
+    method: 'quickToolsApplyResult',
+    input: {
+      clientId: string;
+      requestId: string;
+      result: QuickToolsSettingsAnswer;
+    },
+  ): Promise<unknown>;
+}
+
+export interface QuickToolsSyncEngineParams {
+  readonly host: QuickToolsSyncHost;
+  readonly storage: StorageBackend;
+  readonly platform: QuickToolsPlatform;
+  readonly clientId: string;
+  readonly getCommands: () => readonly RawQuickToolCommandEntry[];
+  readonly subscribeCommands: (onChanged: () => void) => () => void;
+  readonly resolveCommandTitle: (entryKey: string) => string | undefined;
+  readonly reconnectDelaysMs?: readonly number[];
+  readonly onWarn?: (message: string, reason: unknown) => void;
+}
+
+const DEFAULT_RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000] as const;
+
+function commandsSignature(commands: readonly QuickToolCommandInfo[]): string {
+  return commands
+    .map((item) => `${item.key}\t${item.title}\t${(item.keywords ?? []).join(',')}`)
+    .join('\n');
+}
+
+function isTransientTransportError(reason: unknown): boolean {
+  const message = (reason instanceof Error ? reason.message : String(reason)).toLowerCase();
+  return (
+    message.includes('closed') ||
+    message.includes('disconnect') ||
+    message.includes('abort') ||
+    message.includes('econnreset') ||
+    message.includes('econnrefused') ||
+    message.includes('epipe') ||
+    message.includes('socket') ||
+    message.includes('network') ||
+    message.includes('timed out') ||
+    message.includes('timeout') ||
+    message.includes('unavailable') ||
+    message.includes('offline')
+  );
+}
+
+function formatApplyFailureMessage(reason: unknown): string {
+  const raw = reason instanceof Error ? reason.message : String(reason);
+  const cleaned = truncateCodePoints(
+    stripControlChars(raw).trim(),
+    MAX_APPLY_FAILURE_MESSAGE_LENGTH,
+  ).trim();
+  return cleaned || 'Local quick tools apply failed';
+}
+
+export function startQuickToolsSyncEngine(params: QuickToolsSyncEngineParams): () => void {
+  const {
+    host,
+    storage,
+    platform: desktopPlatform,
+    clientId,
+    getCommands,
+    subscribeCommands,
+    resolveCommandTitle,
+    reconnectDelaysMs = DEFAULT_RECONNECT_DELAYS_MS,
+    onWarn = (message, reason) => console.warn(message, reason),
+  } = params;
+
+  let alive = true;
+  let revision = 1;
+  let connected = false;
+  let syncedRevision = -1;
+  let syncedCommandsSignature: string | null = null;
+  let activeStream: QuickToolsClientStream | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let workQueue: Promise<void> = Promise.resolve();
+
+  const serialize = <T>(work: () => Promise<T>): Promise<T> => {
+    const run = workQueue.then(work, work);
+    workQueue = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  };
+
+  const currentBridge = () => ({
+    clientId,
+    platform: desktopPlatform,
+    connected,
+    resolveCommandTitle,
+  });
+
+  const publishConnectionState = (nextConnected: boolean) => {
+    if (connected === nextConnected) return;
+    connected = nextConnected;
+    updateQuickToolsAgentBridge(currentBridge());
+  };
+
+  const pushSnapshot = async (
+    settings?: QuickToolsPreferences,
+    currentRevision?: number,
+    preCollectedCommands?: QuickToolCommandInfo[],
+    preCollectedSignature?: string,
+  ) => {
+    if (!alive || !connected) return;
+    try {
+      const snapshot = settings ?? (await readQuickToolsPreferences(storage, desktopPlatform));
+      const rev = currentRevision ?? revision;
+      const commands = preCollectedCommands ?? sanitizeCommandCatalog(getCommands());
+      const signature = preCollectedSignature ?? commandsSignature(commands);
+      if (!alive || !connected) return;
+      const response = (await host.query('agent', 'quickToolsSync', {
+        clientId,
+        platform: desktopPlatform,
+        revision: rev,
+        settings: snapshot,
+        commands,
+      })) as { accepted?: boolean } | undefined;
+      if (response?.accepted !== false) {
+        syncedRevision = Math.max(syncedRevision, rev);
+        syncedCommandsSignature = signature;
+      }
+    } catch (reason) {
+      if (!isTransientTransportError(reason)) {
+        onWarn('QuickTools sync rejected:', reason);
+      }
+    }
+  };
+
+  const executeLocalApply = (
+    expectedRevision: number,
+    expectedBefore: QuickToolsPreferences,
+    changes: readonly QuickToolsPreferenceChange[],
+  ): Promise<QuickToolsSettingsAnswer> =>
+    serialize(async () =>
+      applyQuickToolsSettingsLocally({
+        storage,
+        platform: desktopPlatform,
+        getRevision: () => revision,
+        advanceRevision: () => {
+          revision += 1;
+          return revision;
+        },
+        expectedRevision,
+        expectedBefore,
+        changes,
+        reconcileShortcuts: getQuickToolsShortcutReconciler() ?? undefined,
+        onApplied: async (next, nextRevision) => {
+          publishQuickToolsExternalApply(next);
+          await pushSnapshot(next, nextRevision);
+        },
+        onConflict: async (current, currentRevision) => {
+          await pushSnapshot(current, currentRevision);
+        },
+      }),
+    );
+
+  const stopBridge = registerQuickToolsAgentBridge(currentBridge());
+
+  const stopLocalListener = subscribeQuickToolsLocalChange(() => {
+    void serialize(async () => {
+      if (!alive) return;
+      revision += 1;
+      await pushSnapshot(undefined, revision);
+    });
+  });
+
+  // Keep the same revision on catalog metadata refreshes so pending CAS confirmations stay valid.
+  let lastCommandsSignature = commandsSignature(sanitizeCommandCatalog(getCommands()));
+  const stopCommandsListener = subscribeCommands(() => {
+    const commands = sanitizeCommandCatalog(getCommands());
+    const signature = commandsSignature(commands);
+    if (signature === lastCommandsSignature) return;
+    lastCommandsSignature = signature;
+    if (connected) {
+      updateQuickToolsAgentBridge(currentBridge());
+      void serialize(async () => {
+        if (!alive || !connected) return;
+        const latestCommands = sanitizeCommandCatalog(getCommands());
+        const latestSignature = commandsSignature(latestCommands);
+        if (latestSignature !== syncedCommandsSignature) {
+          await pushSnapshot(undefined, revision, latestCommands, latestSignature);
+        }
+      });
+    }
+  });
+
+  const waitMs = (ms: number) =>
+    new Promise<boolean>((resolve) => {
+      if (!alive) {
+        resolve(false);
+        return;
+      }
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        resolve(alive);
+      }, ms);
+    });
+
+  void (async () => {
+    let attempt = 0;
+    while (alive) {
+      let stream: QuickToolsClientStream | null = null;
+      try {
+        const initial = await serialize(async () => {
+          const snapshot = await readQuickToolsPreferences(storage, desktopPlatform);
+          const commands = sanitizeCommandCatalog(getCommands());
+          return {
+            connectRevision: revision,
+            snapshot,
+            commands,
+            signature: commandsSignature(commands),
+          };
+        });
+        if (!alive) return;
+        stream = await host.subscribe('agent', 'quickToolsConnect', {
+          clientId,
+          platform: desktopPlatform,
+          revision: initial.connectRevision,
+          settings: initial.snapshot,
+          commands: initial.commands,
+        });
+        if (!alive) {
+          await stream.close().catch(() => {});
+          return;
+        }
+        activeStream = stream;
+        syncedRevision = initial.connectRevision;
+        syncedCommandsSignature = initial.signature;
+        publishConnectionState(true);
+        // Reconcile any local edits or catalog updates that arrived while connect was in flight.
+        void serialize(async () => {
+          if (!alive || !connected) return;
+          const latestCommands = sanitizeCommandCatalog(getCommands());
+          const latestSignature = commandsSignature(latestCommands);
+          if (revision > syncedRevision || latestSignature !== syncedCommandsSignature) {
+            await pushSnapshot(undefined, revision, latestCommands, latestSignature);
+          }
+        });
+        attempt = 0;
+        for (;;) {
+          const event = await stream.next();
+          if (!alive || event === null) break;
+          if (event.kind === 'apply') {
+            let result: QuickToolsSettingsAnswer;
+            try {
+              result = await executeLocalApply(
+                event.expectedRevision,
+                event.expectedBefore,
+                event.changes,
+              );
+            } catch (reason) {
+              onWarn('QuickTools apply failed:', reason);
+              result = {
+                status: 'failed',
+                message: formatApplyFailureMessage(reason),
+              };
+            }
+            if (alive) {
+              try {
+                await host.query('agent', 'quickToolsApplyResult', {
+                  clientId,
+                  requestId: event.requestId,
+                  result,
+                });
+              } catch (replyReason) {
+                if (!isTransientTransportError(replyReason)) {
+                  onWarn('QuickTools apply result reply rejected:', replyReason);
+                }
+              }
+            }
+          }
+        }
+      } catch (reason) {
+        if (!isTransientTransportError(reason)) {
+          onWarn('QuickTools connect rejected:', reason);
+        }
+      } finally {
+        syncedRevision = -1;
+        syncedCommandsSignature = null;
+        publishConnectionState(false);
+        if (stream) {
+          if (activeStream === stream) activeStream = null;
+          await stream.close().catch(() => {});
+        }
+      }
+      if (!alive) return;
+      const delay = reconnectDelaysMs[Math.min(attempt, reconnectDelaysMs.length - 1)]!;
+      attempt += 1;
+      if (!(await waitMs(delay))) return;
+    }
+  })();
+
+  return () => {
+    alive = false;
+    connected = false;
+    syncedRevision = -1;
+    syncedCommandsSignature = null;
+    stopCommandsListener();
+    stopLocalListener();
+    stopBridge();
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    const stream = activeStream;
+    activeStream = null;
+    void stream?.close().catch(() => {});
   };
 }

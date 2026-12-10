@@ -102,8 +102,6 @@ function waitingBody(record: InteractionRecord): string {
         tr('Waiting for approval'),
         previewText(req.toolName) ?? previewText(`${req.service}.${req.method}`),
       );
-    case 'quick_tools_settings':
-      return labeled(tr('Waiting for approval'), tr('Quick tools settings'));
     case 'session_approval':
     case 'client_capability':
       return tr('Waiting for approval');

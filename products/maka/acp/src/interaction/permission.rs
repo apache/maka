@@ -288,19 +288,6 @@ pub(super) fn answer(
                 return Err("Client selected an unoffered system permission option".into());
             }
         },
-        InteractionRequest::QuickToolsSettings { .. } => match response {
-            None => InteractionAnswer::QuickToolsSettings {
-                decision: Decision::Deny,
-            },
-            Some(selected) if selected.as_str() == "reject_once" => {
-                InteractionAnswer::QuickToolsSettings {
-                    decision: Decision::Deny,
-                }
-            }
-            Some(_) => {
-                return Err("Quick tools settings can only be confirmed in the desktop app".into());
-            }
-        },
         _ => return Err("Expected a permission interaction".into()),
     })
 }

@@ -72,7 +72,11 @@ import { FormRequest } from './FormRequest';
 import { ComputerAppRequest } from './ComputerAppRequest';
 import { SystemPermissionRequest } from './SystemPermissionRequest';
 import { computerAppOptions } from './interaction-computer-app';
-import { formatQuickToolsApprovalRows, parseSettingsApprovalChanges } from './settingsApprovalDiff';
+import {
+  parseQuickToolsApprovalRows,
+  parseQuickToolsBindingClientId,
+  parseSettingsApprovalChanges,
+} from './settingsApprovalDiff';
 import { getQuickToolsAgentBridge, subscribeQuickToolsAgentBridge } from './quickToolsSettingsBus';
 import {
   formSubmission,
@@ -186,10 +190,6 @@ export function interactionOutcomeSummary(outcome: InteractionOutcome): UiText {
       ? uiMessage('Capability allowed')
       : uiMessage('Capability denied');
   if (outcome.kind === 'system_permission_granted') return uiMessage('System permissions granted');
-  if (outcome.kind === 'quick_tools_settings_decision')
-    return outcome.decision === 'allow'
-      ? uiMessage('Quick tools changes approved')
-      : uiMessage('Quick tools changes declined');
   if (outcome.kind === 'computer_app_decision')
     return outcome.decision === 'deny'
       ? uiMessage('Application access denied')
@@ -298,24 +298,28 @@ export function InteractionComposer({
   };
   const quickToolsBridge = signal(getQuickToolsAgentBridge());
   cleanup(subscribeQuickToolsAgentBridge((next) => quickToolsBridge.set(next)));
-  const quickToolsRequest = () => {
-    const current = request();
-    return current?.kind === 'quick_tools_settings' ? current : null;
+  const quickToolsApproval = () => {
+    const current = approvalRequest();
+    return current &&
+      current.service === 'quick_tools' &&
+      current.toolName === 'QuickToolsSettingsUpdate'
+      ? current
+      : null;
   };
-  const quickToolsTargetState = (): 'ready' | 'reconnecting' | 'disconnected' | 'other_client' => {
-    const current = quickToolsRequest();
+  const quickToolsTargetState = (): 'ready' | 'reconnecting' | 'other_desktop' | 'other_client' => {
+    const current = quickToolsApproval();
     if (!current) return 'other_client';
+    const targetClientId = parseQuickToolsBindingClientId(current.binding);
     const bridge = quickToolsBridge();
     if (!bridge) return 'other_client';
-    if (bridge.clientId !== current.clientId) return 'disconnected';
+    if (!targetClientId || bridge.clientId !== targetClientId) return 'other_desktop';
     return bridge.connected ? 'ready' : 'reconnecting';
   };
-  const quickToolsCanApplyHere = () => quickToolsTargetState() === 'ready';
   const quickToolsChanges = computed(() => {
-    const current = quickToolsRequest();
+    const current = quickToolsApproval();
     if (!current) return null;
     const bridge = quickToolsBridge();
-    return formatQuickToolsApprovalRows(current.changes, {
+    return parseQuickToolsApprovalRows(current.method, {
       translate: (key, values) => tr(key as Parameters<typeof tr>[0], values),
       formatShortcut: (value) => keymap.label(value),
       resolveCommandTitle: bridge ? (key) => bridge.resolveCommandTitle(key) : undefined,
@@ -335,6 +339,7 @@ export function InteractionComposer({
   };
   const responseIdentity = () =>
     sessionApprovalRequest() ||
+    approvalRequest() ||
     formRequest() ||
     capabilityRequest() ||
     computerAppRequest() ||
@@ -652,8 +657,6 @@ export function InteractionComposer({
       return { kind: 'client_capability', decision: 'allow' };
     } else if (current.kind === 'computer_app') {
       return { kind: 'computer_app', decision: 'session' };
-    } else if (current.kind === 'quick_tools_settings') {
-      return quickToolsCanApplyHere() ? { kind: 'quick_tools_settings', decision: 'allow' } : null;
     }
     return null;
   };
@@ -679,7 +682,6 @@ export function InteractionComposer({
     if (kind === 'client_capability' && computerCapability(capabilityRequest()!))
       return { kind, decision: 'deny' };
     if (kind === 'computer_app') return { kind, decision: 'deny' };
-    if (kind === 'quick_tools_settings') return { kind: 'quick_tools_settings', decision: 'deny' };
     return null;
   };
   const deny = () => {
@@ -702,12 +704,12 @@ export function InteractionComposer({
     if (
       [
         'session_approval',
+        'service_approval',
         'form',
         'client_capability',
         'computer_app',
         'computer_app_cancel',
         'system_permission_cancel',
-        'quick_tools_settings',
       ].includes(answer.kind) &&
       rendered.requestJSON !== responseIdentity()
     )
@@ -771,14 +773,15 @@ export function InteractionComposer({
           session_approval: tr('Review child decision'),
           service_approval: settingsChanges()
             ? tr('Review settings changes')
-            : tr('Review tool call'),
+            : quickToolsChanges()
+              ? tr('Review quick tools changes')
+              : tr('Review tool call'),
           permissions: tr('Review additional access'),
           question: tr('A question for you'),
           form: tr('Form request'),
           client_capability: tr('Capability request'),
           computer_app: tr('Application access request'),
           system_permission: tr('System permission request'),
-          quick_tools_settings: tr('Review quick tools changes'),
         }[current.kind]
       : tr('Review request');
   };
@@ -875,7 +878,7 @@ export function InteractionComposer({
                     >
                       {approvalRequest()?.toolName}
                     </Text>
-                    <If when={!settingsChanges()}>
+                    <If when={!settingsChanges() && !quickToolsChanges()}>
                       <Text style={[{ ...codeTextStyle, color: C.muted }, { userSelect: 'text' }]}>
                         {`${approvalRequest()?.service}.${approvalRequest()?.method}`}
                       </Text>
@@ -954,6 +957,119 @@ export function InteractionComposer({
                         </Each>
                       </View>
                     </View>
+                  </If>
+                  <If when={quickToolsChanges()}>
+                    <View
+                      style={{
+                        gap: 8,
+                        padding: 12,
+                        backgroundColor: C.panel,
+                        borderRadius: radius(8),
+                      }}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('Proposed changes')}
+                      </Text>
+                      <View style={{ gap: 10 }}>
+                        <Each of={quickToolsChanges() ?? []} key={(item) => item.field}>
+                          {(item) => (
+                            <View style={{ gap: 3, minWidth: 0 }}>
+                              <Text
+                                style={[
+                                  {
+                                    ...bodyTextStyle,
+                                    color: C.text,
+                                    fontWeight: fontWeights.medium,
+                                    flexShrink: 1,
+                                    maxWidth: '100%',
+                                  },
+                                  { userSelect: 'text' },
+                                ]}
+                              >
+                                {item().label}
+                              </Text>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <If when={item().swatchBefore}>
+                                  <View
+                                    style={{
+                                      width: 12,
+                                      height: 12,
+                                      borderRadius: radius(999),
+                                      backgroundColor: item().swatchBefore,
+                                      borderWidth: 1,
+                                      borderColor: C.secondary,
+                                    }}
+                                  />
+                                </If>
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.muted,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().before}
+                                </Text>
+                                <Text style={{ ...captionTextStyle, color: C.muted }}>→</Text>
+                                <If when={item().swatchAfter}>
+                                  <View
+                                    style={{
+                                      width: 12,
+                                      height: 12,
+                                      borderRadius: radius(999),
+                                      backgroundColor: item().swatchAfter,
+                                      borderWidth: 1,
+                                      borderColor: C.secondary,
+                                    }}
+                                  />
+                                </If>
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.text,
+                                      fontWeight: fontWeights.medium,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().after}
+                                </Text>
+                              </View>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </View>
+                    <If when={!record()?.outcome && quickToolsTargetState() !== 'ready'}>
+                      <Text
+                        style={{
+                          ...bodyTextStyle,
+                          color:
+                            quickToolsTargetState() === 'reconnecting' ? C.warning : C.secondary,
+                        }}
+                      >
+                        {quickToolsTargetState() === 'reconnecting'
+                          ? tr('Waiting for the desktop app to reconnect…')
+                          : quickToolsTargetState() === 'other_desktop'
+                            ? tr('This request targets another desktop device.')
+                            : tr('This request targets a connected Maka desktop device.')}
+                      </Text>
+                    </If>
                   </If>
                   <Text style={{ ...bodyTextStyle, color: C.secondary }}>
                     {tr(
@@ -1212,122 +1328,6 @@ export function InteractionComposer({
                     edit={editForm}
                   />
                 </If>
-                <If when={quickToolsRequest()}>
-                  <View
-                    style={{
-                      gap: 8,
-                      padding: 12,
-                      backgroundColor: C.panel,
-                      borderRadius: radius(8),
-                    }}
-                  >
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>
-                      {tr('Proposed changes')}
-                    </Text>
-                    <View style={{ gap: 10 }}>
-                      <Each of={quickToolsChanges() ?? []} key={(item) => item.field}>
-                        {(item) => (
-                          <View style={{ gap: 3, minWidth: 0 }}>
-                            <Text
-                              style={[
-                                {
-                                  ...bodyTextStyle,
-                                  color: C.text,
-                                  fontWeight: fontWeights.medium,
-                                  flexShrink: 1,
-                                  maxWidth: '100%',
-                                },
-                                { userSelect: 'text' },
-                              ]}
-                            >
-                              {item().label}
-                            </Text>
-                            <View
-                              style={{
-                                flexDirection: 'row',
-                                flexWrap: 'wrap',
-                                alignItems: 'center',
-                                gap: 6,
-                                minWidth: 0,
-                              }}
-                            >
-                              <If when={item().swatchBefore}>
-                                <View
-                                  style={{
-                                    width: 12,
-                                    height: 12,
-                                    borderRadius: radius(999),
-                                    backgroundColor: item().swatchBefore,
-                                    borderWidth: 1,
-                                    borderColor: C.secondary,
-                                  }}
-                                />
-                              </If>
-                              <Text
-                                style={[
-                                  {
-                                    ...codeTextStyle,
-                                    color: C.muted,
-                                    flexShrink: 1,
-                                    maxWidth: '100%',
-                                  },
-                                  { userSelect: 'text' },
-                                ]}
-                              >
-                                {item().before}
-                              </Text>
-                              <Text style={{ ...captionTextStyle, color: C.muted }}>→</Text>
-                              <If when={item().swatchAfter}>
-                                <View
-                                  style={{
-                                    width: 12,
-                                    height: 12,
-                                    borderRadius: radius(999),
-                                    backgroundColor: item().swatchAfter,
-                                    borderWidth: 1,
-                                    borderColor: C.secondary,
-                                  }}
-                                />
-                              </If>
-                              <Text
-                                style={[
-                                  {
-                                    ...codeTextStyle,
-                                    color: C.text,
-                                    fontWeight: fontWeights.medium,
-                                    flexShrink: 1,
-                                    maxWidth: '100%',
-                                  },
-                                  { userSelect: 'text' },
-                                ]}
-                              >
-                                {item().after}
-                              </Text>
-                            </View>
-                          </View>
-                        )}
-                      </Each>
-                    </View>
-                  </View>
-                  <Text
-                    style={{
-                      ...bodyTextStyle,
-                      color: quickToolsCanApplyHere() ? C.secondary : C.warning,
-                    }}
-                  >
-                    {quickToolsTargetState() === 'ready'
-                      ? tr('These changes will be saved locally on this device after you confirm.')
-                      : quickToolsTargetState() === 'reconnecting'
-                        ? tr('Waiting for the desktop app to reconnect…')
-                        : quickToolsTargetState() === 'disconnected'
-                          ? tr(
-                              'The desktop session for this request is no longer connected. Decline this request and try again.',
-                            )
-                          : tr(
-                              'Confirm this change in the Maka desktop app where quick tools are running.',
-                            )}
-                  </Text>
-                </If>
                 <If when={request()?.kind === 'client_capability'}>
                   <CapabilityRequest request={capabilityRequest()!} sessionId={sessionId} />
                 </If>
@@ -1462,7 +1462,6 @@ export function InteractionComposer({
                 (sessionApprovalRequest() ||
                   approvalRequest() ||
                   permissionsRequest() ||
-                  quickToolsRequest() ||
                   (capabilityRequest() && computerCapability(capabilityRequest()!)))
               }
             >
@@ -1475,15 +1474,6 @@ export function InteractionComposer({
                 }
                 disabled={blocked()}
                 onPress={answerBinding(denialAnswer())}
-              />
-            </If>
-            <If when={!record()?.outcome && quickToolsRequest()}>
-              <InteractionAction
-                primary
-                tooltip={shortcut(tr('Apply changes'), 'mod+enter')}
-                label={busy() ? tr('Recording answer…') : tr('Apply changes')}
-                disabled={blocked() || !quickToolsCanApplyHere()}
-                onPress={answerBinding(submissionAnswer())}
               />
             </If>
             <If

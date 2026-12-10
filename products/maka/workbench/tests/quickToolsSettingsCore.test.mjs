@@ -24,6 +24,7 @@ import {
   notifyQuickToolsLocalChange,
   publishQuickToolsExternalApply,
   registerQuickToolsAgentBridge,
+  registerQuickToolsShortcutReconciler,
   subscribeQuickToolsAgentBridge,
   subscribeQuickToolsExternalApply,
   subscribeQuickToolsLocalChange,
@@ -34,11 +35,17 @@ import {
   createShortcutCoordinator,
   DEFAULT_QUICK_TOOLS_PREFERENCES,
   isRecordableShortcut,
+  MAX_COMMAND_KEYWORD_LENGTH,
+  MAX_COMMAND_KEYWORDS,
+  MAX_COMMAND_TITLE_LENGTH,
+  MAX_COMMANDS,
   QUICK_TOOLS_STORAGE_KEYS,
   readQuickToolsPreferences,
+  sanitizeCommandCatalog,
+  startQuickToolsSyncEngine,
 } from '../app/quickToolsSettingsCore.ts';
 
-function memoryStorage(initial = {}) {
+function memoryStorage(initial = {}, options = {}) {
   const map = new Map(Object.entries(initial));
   return {
     map,
@@ -46,6 +53,9 @@ function memoryStorage(initial = {}) {
       return map.has(key) ? map.get(key) : null;
     },
     async setItem(key, value) {
+      if (options.failSetItem) {
+        throw options.failSetItem(key, value);
+      }
       map.set(key, value);
     },
   };
@@ -61,9 +71,7 @@ function fakeShortcuts(options = {}) {
       if (throwOn.has(shortcut)) {
         throw new Error(throwOn.get(shortcut));
       }
-      if (reject.has(shortcut) || registered.has(shortcut)) {
-        return false;
-      }
+      if (reject.has(shortcut)) return false;
       registered.set(shortcut, onPress);
       return true;
     },
@@ -73,63 +81,88 @@ function fakeShortcuts(options = {}) {
   };
 }
 
-test('whitelist validation enforces platform shortcuts and rejects excluded fields', async () => {
+function buildTargets(prefs, onPress = () => {}) {
+  if (!prefs.toolsEnabled) return [];
+  const list = [
+    {
+      shortcut: prefs.launcherShortcut,
+      field: 'launcherShortcut',
+      ownerId: 'launcher',
+      onPress,
+    },
+  ];
+  for (const [key, choice] of Object.entries(prefs.commands ?? {})) {
+    if (choice?.shortcut) {
+      list.push({
+        shortcut: choice.shortcut,
+        field: `commands.${key}.shortcut`,
+        ownerId: `command:${key}`,
+        onPress,
+      });
+    }
+  }
+  return list;
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function waitUntil(predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+test('shortcut whitelist respects macOS vs non-Apple reserved shortcuts', () => {
   assert.equal(isRecordableShortcut('alt+space', true), true);
   assert.equal(isRecordableShortcut('cmd+shift+k', true), true);
   assert.equal(isRecordableShortcut('cmd+q', true), false);
+  assert.equal(isRecordableShortcut('cmd+ctrl+f', true), false);
   assert.equal(isRecordableShortcut('cmd+q', false), true);
+  assert.equal(isRecordableShortcut('ctrl+q', false), false);
   assert.equal(isRecordableShortcut('alt+f4', false), false);
+  assert.equal(isRecordableShortcut('f11', true), true);
   assert.equal(isRecordableShortcut('f11', false), false);
-  assert.equal(isRecordableShortcut('a', true), false);
   assert.equal(isRecordableShortcut('shift+a', true), false);
-
-  const storage = memoryStorage();
-  const base = await readQuickToolsPreferences(storage, 'macos');
-
-  for (const invalidPatch of [
-    { screenshot: { folder: '/Users/test/Desktop' } },
-    { fileSearch: { roots: ['/'] } },
-    { dictation: { deviceId: 'mic-1' } },
-    { clipboardHistoryLimit: 75 },
-    { screenshot: { color: '#123456' } },
-    { screenshot: { size: 'xl' } },
-    { launcherShortcut: 'cmd+q' },
-    { commands: { 'clip/tool/cb': { shortcut: 'shift+a' } } },
-    { commands: { 'clip/tool/cb': { alias: 'two word' } } },
-    { commands: { 'clip/tool/cb': { alias: 'a'.repeat(33) } } },
-  ]) {
-    let rev = 1;
-    await assert.rejects(() =>
-      applyQuickToolsSettingsLocally({
-        storage,
-        platform: 'macos',
-        getRevision: () => rev,
-        advanceRevision: () => ++rev,
-        expectedRevision: 1,
-        expectedBefore: base,
-        patch: invalidPatch,
-        changes: [],
-      }),
-    );
-  }
+  assert.equal(isRecordableShortcut('a', true), false);
 });
 
-test('preserves excluded screenshot.folder on disk and preserves unmentioned commands', async () => {
+test('read/write preserves unknown screenshot fields, folder, and unmentioned commands', async () => {
   const storage = memoryStorage({
+    [QUICK_TOOLS_STORAGE_KEYS.toolsEnabled]: 'true',
+    [QUICK_TOOLS_STORAGE_KEYS.launcherShortcut]: 'alt+space',
+    [QUICK_TOOLS_STORAGE_KEYS.commands]: JSON.stringify({
+      'clipboard-history-ui/tool/clipboard': { shortcut: 'cmd+shift+v', alias: 'cb' },
+      'screenshot-ui/tool/capture': { shortcut: 'cmd+shift+4', alias: 'shot' },
+    }),
+    [QUICK_TOOLS_STORAGE_KEYS.clipboardHistoryLimit]: '50',
+    [QUICK_TOOLS_STORAGE_KEYS.quickQaSyncQuestions]: 'false',
     [QUICK_TOOLS_STORAGE_KEYS.screenshot]: JSON.stringify({
       folder: '/Users/alice/Screenshots',
       color: '#FF3B30',
       size: 'medium',
       pictureBoxes: true,
-    }),
-    [QUICK_TOOLS_STORAGE_KEYS.commands]: JSON.stringify({
-      'clipboard-history-ui/tool/clipboard': { shortcut: 'cmd+shift+v', alias: 'cb' },
-      'screenshot-ui/tool/capture': { shortcut: 'cmd+shift+4', alias: 'shot' },
+      futurePluginFlag: true,
+      customPreset: { scale: 2 },
     }),
   });
-  const before = await readQuickToolsPreferences(storage, 'macos');
-  let revision = 2;
 
+  const before = await readQuickToolsPreferences(storage, 'macos');
+  assert.equal(before.toolsEnabled, true);
+  assert.equal(before.clipboardHistoryLimit, 50);
+  assert.deepEqual(before.screenshot, { color: '#FF3B30', size: 'medium', pictureBoxes: true });
+
+  let revision = 2;
   const result = await applyQuickToolsSettingsLocally({
     storage,
     platform: 'macos',
@@ -137,14 +170,6 @@ test('preserves excluded screenshot.folder on disk and preserves unmentioned com
     advanceRevision: () => ++revision,
     expectedRevision: 2,
     expectedBefore: before,
-    patch: {
-      clipboardHistoryLimit: 100,
-      quickQaSyncQuestions: true,
-      screenshot: { color: '#2A8FFF', size: 'large', pictureBoxes: false },
-      commands: {
-        'clipboard-history-ui/tool/clipboard': { alias: null },
-      },
-    },
     changes: [
       { field: 'clipboardHistoryLimit', before: 50, after: 100 },
       { field: 'quickQaSyncQuestions', before: false, after: true },
@@ -169,9 +194,10 @@ test('preserves excluded screenshot.folder on disk and preserves unmentioned com
     'screenshot-ui/tool/capture': { shortcut: 'cmd+shift+4', alias: 'shot' },
   });
 
-  // Verify excluded folder was preserved untouched on disk.
   const storedScreenshot = JSON.parse(storage.map.get(QUICK_TOOLS_STORAGE_KEYS.screenshot));
   assert.equal(storedScreenshot.folder, '/Users/alice/Screenshots');
+  assert.equal(storedScreenshot.futurePluginFlag, true);
+  assert.deepEqual(storedScreenshot.customPreset, { scale: 2 });
   assert.equal(storedScreenshot.color, '#2A8FFF');
 });
 
@@ -181,7 +207,6 @@ test('local CAS detects mid-flight user edits and refuses to overwrite Storage',
   });
   const staleBefore = await readQuickToolsPreferences(storage, 'macos');
 
-  // Simulate manual user edit in Settings UI before confirmation click.
   await storage.setItem(QUICK_TOOLS_STORAGE_KEYS.clipboardHistoryLimit, '200');
   let revision = 4;
   let conflictCallbackCount = 0;
@@ -193,7 +218,6 @@ test('local CAS detects mid-flight user edits and refuses to overwrite Storage',
     advanceRevision: () => ++revision,
     expectedRevision: 3,
     expectedBefore: staleBefore,
-    patch: { clipboardHistoryLimit: 100 },
     changes: [{ field: 'clipboardHistoryLimit', before: 50, after: 100 }],
     onConflict: () => {
       conflictCallbackCount += 1;
@@ -210,7 +234,7 @@ test('local CAS detects mid-flight user edits and refuses to overwrite Storage',
   assert.equal(conflictCallbackCount, 1);
 });
 
-test('OS shortcut registration conflict rolls back hotkeys and Storage with zero dirty state', async () => {
+test('OS shortcut registration conflict on changed field rolls back hotkeys and Storage', async () => {
   const storage = memoryStorage({
     [QUICK_TOOLS_STORAGE_KEYS.toolsEnabled]: 'true',
     [QUICK_TOOLS_STORAGE_KEYS.launcherShortcut]: 'alt+space',
@@ -220,30 +244,6 @@ test('OS shortcut registration conflict rolls back hotkeys and Storage with zero
   });
   const adapter = fakeShortcuts({ taken: ['cmd+shift+k'] });
   const coordinator = createShortcutCoordinator(adapter);
-  const noop = () => {};
-
-  const buildTargets = (prefs) => {
-    if (!prefs.toolsEnabled) return [];
-    const list = [
-      {
-        shortcut: prefs.launcherShortcut,
-        field: 'launcherShortcut',
-        ownerId: 'launcher',
-        onPress: noop,
-      },
-    ];
-    for (const [key, choice] of Object.entries(prefs.commands ?? {})) {
-      if (choice?.shortcut) {
-        list.push({
-          shortcut: choice.shortcut,
-          field: `commands.${key}.shortcut`,
-          ownerId: `command:${key}`,
-          onPress: noop,
-        });
-      }
-    }
-    return list;
-  };
 
   const before = await readQuickToolsPreferences(storage, 'macos');
   await coordinator.sync(buildTargets(before));
@@ -257,12 +257,6 @@ test('OS shortcut registration conflict rolls back hotkeys and Storage with zero
     advanceRevision: () => ++revision,
     expectedRevision: 5,
     expectedBefore: before,
-    patch: {
-      launcherShortcut: 'cmd+shift+k',
-      commands: {
-        'clipboard-history-ui/tool/clipboard': { shortcut: 'cmd+shift+c' },
-      },
-    },
     changes: [
       { field: 'launcherShortcut', before: 'alt+space', after: 'cmd+shift+k' },
       {
@@ -271,7 +265,12 @@ test('OS shortcut registration conflict rolls back hotkeys and Storage with zero
         after: 'cmd+shift+c',
       },
     ],
-    reconcileShortcuts: (next) => coordinator.applyTransactional(buildTargets(next)),
+    reconcileShortcuts: (next, changedFields) =>
+      coordinator.applyTransactional(
+        buildTargets(next),
+        undefined,
+        !changedFields || changedFields.has('toolsEnabled') ? undefined : changedFields,
+      ),
   });
 
   assert.equal(failed.status, 'shortcut_failed');
@@ -280,26 +279,124 @@ test('OS shortcut registration conflict rolls back hotkeys and Storage with zero
   assert.equal(failed.failures[0].field, 'launcherShortcut');
   assert.equal(failed.failures[0].shortcut, 'cmd+shift+k');
   assert.equal(failed.failures[0].reason, 'taken_by_another_app');
-
-  // Previous shortcuts must be fully restored and Storage/revision unchanged.
   assert.deepEqual([...adapter.registered.keys()].sort(), ['alt+space', 'cmd+shift+v']);
   assert.equal(storage.map.get(QUICK_TOOLS_STORAGE_KEYS.launcherShortcut), 'alt+space');
   assert.equal(revision, 5);
+});
 
-  // Now test an atomic swap between launcherShortcut and command shortcut: must succeed cleanly.
+test('pre-existing OS shortcut conflict does not block unrelated launcher or command shortcut edits', async () => {
+  const storage = memoryStorage({
+    [QUICK_TOOLS_STORAGE_KEYS.toolsEnabled]: 'true',
+    [QUICK_TOOLS_STORAGE_KEYS.launcherShortcut]: 'alt+space',
+    [QUICK_TOOLS_STORAGE_KEYS.commands]: JSON.stringify({
+      'clipboard-history-ui/tool/clipboard': { shortcut: 'alt+1' },
+      'screenshot-ui/tool/capture': { shortcut: 'alt+2' },
+    }),
+  });
+  const adapter = fakeShortcuts({ taken: ['alt+1'] });
+  const coordinator = createShortcutCoordinator(adapter);
+  const statuses = [];
+
+  const initial = await readQuickToolsPreferences(storage, 'macos');
+  await coordinator.sync(buildTargets(initial), (s, p) => statuses.push([s, p]));
+  assert.deepEqual([...adapter.registered.keys()].sort(), ['alt+2', 'alt+space']);
+  statuses.length = 0;
+
+  let revision = 1;
+  const reconcile = (next, changedFields) =>
+    coordinator.applyTransactional(
+      buildTargets(next),
+      (shortcut, problem) => statuses.push([shortcut, problem]),
+      !changedFields || changedFields.has('toolsEnabled') ? undefined : changedFields,
+    );
+
+  // 1. Changing launcherShortcut succeeds despite untouched alt+1 conflict.
+  const launcherRes = await applyQuickToolsSettingsLocally({
+    storage,
+    platform: 'macos',
+    getRevision: () => revision,
+    advanceRevision: () => ++revision,
+    expectedRevision: 1,
+    expectedBefore: initial,
+    changes: [{ field: 'launcherShortcut', before: 'alt+space', after: 'cmd+shift+space' }],
+    reconcileShortcuts: reconcile,
+  });
+  assert.equal(launcherRes.status, 'applied');
+  assert.equal(launcherRes.settings.launcherShortcut, 'cmd+shift+space');
+  assert.deepEqual([...adapter.registered.keys()].sort(), ['alt+2', 'cmd+shift+space']);
+  assert.ok(statuses.some(([s, p]) => s === 'alt+1' && p === 'Taken by another app'));
+
+  // 2. Changing another command shortcut succeeds despite untouched alt+1 conflict.
+  const cmdRes = await applyQuickToolsSettingsLocally({
+    storage,
+    platform: 'macos',
+    getRevision: () => revision,
+    advanceRevision: () => ++revision,
+    expectedRevision: 2,
+    expectedBefore: launcherRes.settings,
+    changes: [
+      {
+        field: 'commands.screenshot-ui/tool/capture.shortcut',
+        before: 'alt+2',
+        after: 'alt+3',
+      },
+    ],
+    reconcileShortcuts: reconcile,
+  });
+  assert.equal(cmdRes.status, 'applied');
+  assert.equal(cmdRes.settings.commands['screenshot-ui/tool/capture'].shortcut, 'alt+3');
+  assert.deepEqual([...adapter.registered.keys()].sort(), ['alt+3', 'cmd+shift+space']);
+
+  // 3. Turning toolsEnabled false -> true enforces newly activated bindings and rolls back on alt+1.
+  const disabledRes = await applyQuickToolsSettingsLocally({
+    storage,
+    platform: 'macos',
+    getRevision: () => revision,
+    advanceRevision: () => ++revision,
+    expectedRevision: 3,
+    expectedBefore: cmdRes.settings,
+    changes: [{ field: 'toolsEnabled', before: true, after: false }],
+    reconcileShortcuts: reconcile,
+  });
+  assert.equal(disabledRes.status, 'applied');
+  assert.deepEqual([...adapter.registered.keys()], []);
+
+  const reEnableRes = await applyQuickToolsSettingsLocally({
+    storage,
+    platform: 'macos',
+    getRevision: () => revision,
+    advanceRevision: () => ++revision,
+    expectedRevision: 4,
+    expectedBefore: disabledRes.settings,
+    changes: [{ field: 'toolsEnabled', before: false, after: true }],
+    reconcileShortcuts: reconcile,
+  });
+  assert.equal(reEnableRes.status, 'shortcut_failed');
+  assert.equal(reEnableRes.failures[0].shortcut, 'alt+1');
+  assert.deepEqual([...adapter.registered.keys()], []);
+});
+
+test('atomic shortcut swap between launcher and command succeeds without spurious collision', async () => {
+  const storage = memoryStorage({
+    [QUICK_TOOLS_STORAGE_KEYS.toolsEnabled]: 'true',
+    [QUICK_TOOLS_STORAGE_KEYS.launcherShortcut]: 'alt+space',
+    [QUICK_TOOLS_STORAGE_KEYS.commands]: JSON.stringify({
+      'clipboard-history-ui/tool/clipboard': { shortcut: 'cmd+shift+v' },
+    }),
+  });
+  const adapter = fakeShortcuts();
+  const coordinator = createShortcutCoordinator(adapter);
+  const before = await readQuickToolsPreferences(storage, 'macos');
+  await coordinator.sync(buildTargets(before));
+
+  let revision = 1;
   const swapped = await applyQuickToolsSettingsLocally({
     storage,
     platform: 'macos',
     getRevision: () => revision,
     advanceRevision: () => ++revision,
-    expectedRevision: 5,
+    expectedRevision: 1,
     expectedBefore: before,
-    patch: {
-      launcherShortcut: 'cmd+shift+v',
-      commands: {
-        'clipboard-history-ui/tool/clipboard': { shortcut: 'alt+space' },
-      },
-    },
     changes: [
       { field: 'launcherShortcut', before: 'alt+space', after: 'cmd+shift+v' },
       {
@@ -308,12 +405,254 @@ test('OS shortcut registration conflict rolls back hotkeys and Storage with zero
         after: 'alt+space',
       },
     ],
-    reconcileShortcuts: (next) => coordinator.applyTransactional(buildTargets(next)),
+    reconcileShortcuts: (next, changedFields) =>
+      coordinator.applyTransactional(buildTargets(next), undefined, changedFields),
   });
+
   assert.equal(swapped.status, 'applied');
-  assert.equal(swapped.revision, 6);
+  assert.equal(swapped.settings.launcherShortcut, 'cmd+shift+v');
+  assert.equal(
+    swapped.settings.commands['clipboard-history-ui/tool/clipboard'].shortcut,
+    'alt+space',
+  );
   assert.deepEqual([...adapter.registered.keys()].sort(), ['alt+space', 'cmd+shift+v']);
-  assert.equal(storage.map.get(QUICK_TOOLS_STORAGE_KEYS.launcherShortcut), 'cmd+shift+v');
+});
+
+test('sanitizeCommandCatalog filters invalid entries and clamps fields to Host contract', () => {
+  const entries = [
+    { key: 'bad key with spaces', title: 'Invalid Key', keywords: ['ok'] },
+    { key: 'unicode/🔑/key', title: 'Non-ASCII Key', keywords: ['ok'] },
+    { key: 'valid/blank-title', title: '   \u0007\n  ', keywords: ['ok'] },
+    {
+      key: 'clipboard-history-ui/tool/clipboard',
+      title: `  Clip\u0000board \u001b${'x'.repeat(200)}  `,
+      keywords: [
+        '  cb\u0007  ',
+        '\u0000',
+        'k'.repeat(100),
+        ...Array.from({ length: 40 }, (_, i) => `kw${i}`),
+      ],
+    },
+    {
+      key: 'clipboard-history-ui/tool/clipboard',
+      title: 'Duplicate Key Ignored',
+      keywords: [],
+    },
+    ...Array.from({ length: MAX_COMMANDS + 20 }, (_, i) => ({
+      key: `plugin/cmd/${i}`,
+      title: `Command ${i}`,
+      keywords: [],
+    })),
+  ];
+
+  const sanitized = sanitizeCommandCatalog(entries);
+  assert.equal(sanitized.length, MAX_COMMANDS);
+  assert.equal(sanitized[0].key, 'clipboard-history-ui/tool/clipboard');
+  assert.equal(Array.from(sanitized[0].title).length, MAX_COMMAND_TITLE_LENGTH);
+  assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(sanitized[0].title), false);
+  assert.equal(sanitized[0].keywords.length, MAX_COMMAND_KEYWORDS);
+  assert.equal(sanitized[0].keywords[0], 'cb');
+  assert.equal(Array.from(sanitized[0].keywords[1]).length, MAX_COMMAND_KEYWORD_LENGTH);
+  for (const kw of sanitized[0].keywords) {
+    assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(kw), false);
+  }
+});
+
+test('readQuickToolsPreferences strips control characters from legacy stored aliases', async () => {
+  const storage = memoryStorage({
+    [QUICK_TOOLS_STORAGE_KEYS.commands]: JSON.stringify({
+      'clipboard-history-ui/tool/clipboard': { alias: '  C\u0007B\u001b  ' },
+      'screenshot-ui/tool/capture': { alias: '\u0000\u0007' },
+    }),
+  });
+  const prefs = await readQuickToolsPreferences(storage, 'macos');
+  assert.deepEqual(prefs.commands, {
+    'clipboard-history-ui/tool/clipboard': { alias: 'cb' },
+  });
+});
+
+test('sync engine reconciles commands arriving while connect is in flight and local edits during reconnect', async () => {
+  const storage = memoryStorage({
+    [QUICK_TOOLS_STORAGE_KEYS.clipboardHistoryLimit]: '50',
+  });
+  let commands = [];
+  const commandListeners = new Set();
+  const emitCommands = (next) => {
+    commands = next;
+    for (const fn of commandListeners) fn();
+  };
+
+  const connectCalls = [];
+  const syncCalls = [];
+  const streams = [];
+  let connectDeferred = deferred();
+
+  const host = {
+    async subscribe(_service, method, input) {
+      assert.equal(method, 'quickToolsConnect');
+      connectCalls.push(input);
+      const pending = connectDeferred;
+      return pending.promise;
+    },
+    async query(_service, method, input) {
+      if (method === 'quickToolsSync') {
+        syncCalls.push(input);
+        return { accepted: true, revision: input.revision };
+      }
+      return { accepted: true };
+    },
+  };
+
+  const stop = startQuickToolsSyncEngine({
+    host,
+    storage,
+    platform: 'macos',
+    clientId: 'desktop-macos-race',
+    getCommands: () => commands,
+    subscribeCommands: (fn) => {
+      commandListeners.add(fn);
+      return () => commandListeners.delete(fn);
+    },
+    resolveCommandTitle: (key) => commands.find((c) => c.key === key)?.title,
+    reconnectDelaysMs: [10],
+  });
+
+  try {
+    // 1. Wait for first quickToolsConnect to be sent with empty commands [].
+    await waitUntil(() => connectCalls.length === 1);
+    assert.deepEqual(connectCalls[0].commands, []);
+    assert.equal(connectCalls[0].revision, 1);
+
+    // 2. While connect is STILL in flight, QuickLauncher populates commands AND user makes a local edit.
+    emitCommands([
+      { key: 'clipboard-history-ui/tool/clipboard', title: 'Clipboard history', keywords: ['cb'] },
+    ]);
+    await storage.setItem(QUICK_TOOLS_STORAGE_KEYS.clipboardHistoryLimit, '100');
+    notifyQuickToolsLocalChange('clipboardHistoryLimit');
+
+    // 3. Resolve connect; post-connect reconciliation must immediately push the newer revision & commands.
+    const stream1Close = deferred();
+    const stream1 = {
+      next: () => stream1Close.promise,
+      close: async () => {},
+    };
+    streams.push(stream1);
+    connectDeferred.resolve(stream1);
+
+    await waitUntil(() => syncCalls.length >= 1);
+    const synced1 = syncCalls[syncCalls.length - 1];
+    assert.equal(synced1.revision, 2);
+    assert.equal(synced1.settings.clipboardHistoryLimit, 100);
+    assert.equal(synced1.commands.length, 1);
+    assert.equal(synced1.commands[0].key, 'clipboard-history-ui/tool/clipboard');
+
+    // 4. Simulate disconnect, local edit while disconnected, and reconnect.
+    connectDeferred = deferred();
+    stream1Close.resolve(null);
+    await waitUntil(() => connectCalls.length === 2);
+
+    // Make a local edit while reconnect #2 is in flight!
+    await storage.setItem(QUICK_TOOLS_STORAGE_KEYS.clipboardHistoryLimit, '200');
+    notifyQuickToolsLocalChange('clipboardHistoryLimit');
+
+    const stream2Close = deferred();
+    const stream2 = {
+      next: () => stream2Close.promise,
+      close: async () => {},
+    };
+    connectDeferred.resolve(stream2);
+
+    await waitUntil(() => syncCalls.some((call) => call.revision === 3));
+    const synced2 = syncCalls.find((call) => call.revision === 3);
+    assert.equal(synced2.settings.clipboardHistoryLimit, 200);
+    stream2Close.resolve(null);
+  } finally {
+    stop();
+  }
+});
+
+test('sync engine replies immediately with failed status when local apply throws and logs server rejections', async () => {
+  const storage = memoryStorage(
+    {
+      [QUICK_TOOLS_STORAGE_KEYS.toolsEnabled]: 'true',
+      [QUICK_TOOLS_STORAGE_KEYS.launcherShortcut]: 'alt+space',
+    },
+    {
+      failSetItem: () => new Error('Storage quota exceeded'),
+    },
+  );
+  const adapter = fakeShortcuts();
+  const coordinator = createShortcutCoordinator(adapter);
+  const initial = await readQuickToolsPreferences(storage, 'macos');
+  await coordinator.sync(buildTargets(initial));
+  const stopReconciler = registerQuickToolsShortcutReconciler((next, changedFields) =>
+    coordinator.applyTransactional(buildTargets(next), undefined, changedFields),
+  );
+
+  const applyReplies = [];
+  const warnings = [];
+  const eventQueue = [
+    {
+      kind: 'apply',
+      requestId: 'req-disk-fail',
+      expectedRevision: 1,
+      expectedBefore: initial,
+      changes: [{ field: 'launcherShortcut', before: 'alt+space', after: 'cmd+shift+space' }],
+    },
+  ];
+  const streamEnd = deferred();
+  let syncShouldReject = true;
+
+  const host = {
+    async subscribe() {
+      return {
+        async next() {
+          if (eventQueue.length > 0) return eventQueue.shift();
+          return streamEnd.promise;
+        },
+        async close() {},
+      };
+    },
+    async query(_service, method, input) {
+      if (method === 'quickToolsApplyResult') {
+        applyReplies.push(input);
+        return { accepted: true };
+      }
+      if (method === 'quickToolsSync' && syncShouldReject) {
+        syncShouldReject = false;
+        throw new Error('invalid command title for "bad/tool"');
+      }
+      return { accepted: true, revision: input.revision };
+    },
+  };
+
+  const stop = startQuickToolsSyncEngine({
+    host,
+    storage,
+    platform: 'macos',
+    clientId: 'desktop-macos-fail',
+    getCommands: () => [],
+    subscribeCommands: () => () => {},
+    resolveCommandTitle: () => undefined,
+    onWarn: (message, reason) => warnings.push([message, reason]),
+  });
+
+  try {
+    await waitUntil(() => applyReplies.length === 1);
+    assert.equal(applyReplies[0].requestId, 'req-disk-fail');
+    assert.equal(applyReplies[0].result.status, 'failed');
+    assert.match(applyReplies[0].result.message, /Storage quota exceeded/);
+    // Shortcut must have been rolled back to alt+space after Storage.setItem threw.
+    assert.deepEqual([...adapter.registered.keys()], ['alt+space']);
+
+    // Trigger a non-network quickToolsSync rejection and verify warning is logged.
+    notifyQuickToolsLocalChange('toolsEnabled');
+    await waitUntil(() => warnings.some(([msg]) => msg.includes('sync rejected')));
+    streamEnd.resolve(null);
+  } finally {
+    stop();
+    stopReconciler();
+  }
 });
 
 test('bus suppresses local-change echoes during external Agent apply', () => {
@@ -335,49 +674,6 @@ test('bus suppresses local-change echoes during external Agent apply', () => {
   } finally {
     stopExternal();
     stopLocal();
-  }
-});
-
-test('alias validation accepts aliases containing s and rejects whitespace/control chars without s', async () => {
-  const storage = memoryStorage();
-  let before = await readQuickToolsPreferences(storage, 'macos');
-  let revision = 1;
-
-  for (const validAlias of ['shot', 'snip', 'search']) {
-    const applied = await applyQuickToolsSettingsLocally({
-      storage,
-      platform: 'macos',
-      getRevision: () => revision,
-      advanceRevision: () => ++revision,
-      expectedRevision: revision,
-      expectedBefore: before,
-      patch: { commands: { 'screenshot-ui/tool/capture': { alias: validAlias } } },
-      changes: [
-        {
-          field: 'commands.screenshot-ui/tool/capture.alias',
-          before: before.commands['screenshot-ui/tool/capture']?.alias ?? null,
-          after: validAlias,
-        },
-      ],
-    });
-    assert.equal(applied.status, 'applied');
-    assert.equal(applied.settings.commands['screenshot-ui/tool/capture']?.alias, validAlias);
-    before = applied.settings;
-  }
-
-  for (const invalidAlias of ['two word', 'tab\tkey', 'ab\u0007c', 'ab\nc']) {
-    await assert.rejects(() =>
-      applyQuickToolsSettingsLocally({
-        storage,
-        platform: 'macos',
-        getRevision: () => revision,
-        advanceRevision: () => ++revision,
-        expectedRevision: revision,
-        expectedBefore: before,
-        patch: { commands: { 'screenshot-ui/tool/capture': { alias: invalidAlias } } },
-        changes: [],
-      }),
-    );
   }
 });
 
@@ -422,7 +718,6 @@ test('rollback reports status when restoring a previous shortcut fails and await
     advanceRevision: () => ++revision,
     expectedRevision: 1,
     expectedBefore: before,
-    patch: { toolsEnabled: true },
     changes: [{ field: 'toolsEnabled', before: false, after: true }],
     onApplied: async () => {
       await new Promise((r) => setTimeout(r, 10));

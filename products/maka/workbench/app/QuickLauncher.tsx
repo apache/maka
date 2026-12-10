@@ -1966,7 +1966,7 @@ export function QuickLauncher(
     return targets;
   };
   cleanup(
-    registerQuickToolsShortcutReconciler((next) => {
+    registerQuickToolsShortcutReconciler((next, changedFields) => {
       const attachedKeys = new Set(untracked(quick.entries).map((item) => item.key));
       const enabledTools = untracked(() => quick.tools().filter(quick.toolEnabled));
       const allAttached =
@@ -1978,9 +1978,12 @@ export function QuickLauncher(
           ? [{ key, shortcut: choice.shortcut }]
           : [],
       );
+      const requiredFields =
+        !changedFields || changedFields.has('toolsEnabled') ? undefined : changedFields;
       return shortcutCoordinator.applyTransactional(
         buildShortcutTargets(next.toolsEnabled, next.launcherShortcut, commandTargets),
         (shortcut, problem) => commands.registered(shortcut, problem),
+        requiredFields,
       );
     }),
   );

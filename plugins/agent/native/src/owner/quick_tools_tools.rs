@@ -30,7 +30,8 @@ use crate::owner::{
     Owner,
     access::RunAccess,
     settings_tools::{
-        SettingsMutationPolicy, prepare_mutation_policy_for, verify_execution_policy_for,
+        SettingsMutationPolicy, prepare_mutation_policy_for, request_service_write_approval,
+        verify_execution_policy_for,
     },
 };
 use maka_agent_api::contract::{
@@ -46,7 +47,6 @@ use maka_agent_facts::{
         },
         validation,
     },
-    interaction::{ClosureReason, Decision, InteractionOutcome},
     tool_call::ToolRejection,
     tool_output::ToolSuccess,
     tools::{
@@ -355,7 +355,6 @@ impl QuickToolsRegistry {
         client_id: &str,
         expected_revision: u64,
         expected_before: QuickToolsPreferences,
-        patch: QuickToolsPreferencesPatch,
         changes: Vec<QuickToolsPreferenceChange>,
     ) -> Result<(String, oneshot::Receiver<QuickToolsSettingsAnswer>), String> {
         let request_id = format!("qt_apply_{}", Uuid::new_v4().simple());
@@ -371,7 +370,6 @@ impl QuickToolsRegistry {
                 request_id: request_id.clone(),
                 expected_revision,
                 expected_before,
-                patch,
                 changes,
             };
             if entry.sender.send(event).is_err() {
@@ -707,6 +705,7 @@ impl ToolPreparer for QuickToolsSettingsTools {
                     }))
                 }
                 UPDATE => {
+                    let confirmation_input = input.clone();
                     let request = parse_update_input(input).map_err(|message| {
                         ToolRejection::InvalidInput {
                             message: format!(
@@ -714,7 +713,15 @@ impl ToolPreparer for QuickToolsSettingsTools {
                             ),
                         }
                     })?;
-                    prepare_update(owner, access, request, context, cancellation).await
+                    prepare_update(
+                        owner,
+                        access,
+                        request,
+                        confirmation_input,
+                        context,
+                        cancellation,
+                    )
+                    .await
                 }
                 _ => Err(ToolRejection::Unavailable),
             }
@@ -768,7 +775,7 @@ fn format_answer_result(
     client_id: &str,
     platform: QuickToolsPlatform,
     answer: QuickToolsSettingsAnswer,
-) -> ToolSuccess {
+) -> Result<ToolSuccess, ToolError> {
     match answer {
         QuickToolsSettingsAnswer::Applied {
             revision,
@@ -778,14 +785,14 @@ fn format_answer_result(
             owner
                 .quick_tools
                 .record_observed_state(client_id, revision, settings.clone());
-            ToolSuccess::from(json!({
+            Ok(ToolSuccess::from(json!({
                 "status": "updated",
                 "clientId": client_id,
                 "platform": platform,
                 "revision": revision,
                 "settings": settings,
                 "changes": changes,
-            }))
+            })))
         }
         QuickToolsSettingsAnswer::Conflict {
             expected_revision,
@@ -796,7 +803,7 @@ fn format_answer_result(
             owner
                 .quick_tools
                 .record_observed_state(client_id, actual_revision, settings.clone());
-            ToolSuccess::from(json!({
+            Ok(ToolSuccess::from(json!({
                 "status": "conflict",
                 "clientId": client_id,
                 "platform": platform,
@@ -805,7 +812,7 @@ fn format_answer_result(
                 "conflictingFields": conflicting_fields,
                 "settings": settings,
                 "message": "Quick tools settings changed on the desktop client before confirmation. No changes were written. Review the latest settings and ask the user to confirm again.",
-            }))
+            })))
         }
         QuickToolsSettingsAnswer::ShortcutFailed {
             revision,
@@ -815,7 +822,7 @@ fn format_answer_result(
             owner
                 .quick_tools
                 .record_observed_state(client_id, revision, settings.clone());
-            ToolSuccess::from(json!({
+            Ok(ToolSuccess::from(json!({
                 "status": "shortcut_failed",
                 "clientId": client_id,
                 "platform": platform,
@@ -823,8 +830,11 @@ fn format_answer_result(
                 "settings": settings,
                 "failures": failures,
                 "message": "One or more global shortcuts could not be registered by the operating system. Failed shortcuts were rolled back.",
-            }))
+            })))
         }
+        QuickToolsSettingsAnswer::Failed { message } => Err(ToolError::Failed(format!(
+            "Failed to apply quick tools settings on desktop client: {message}"
+        ))),
     }
 }
 
@@ -832,7 +842,6 @@ async fn execute_desktop_apply(
     owner: &Owner,
     snapshot: QuickToolsClientSnapshot,
     cas_revision: u64,
-    patch: QuickToolsPreferencesPatch,
     changes: Vec<QuickToolsPreferenceChange>,
     cancel: &CancellationToken,
 ) -> Result<ToolSuccess, ToolError> {
@@ -840,7 +849,7 @@ async fn execute_desktop_apply(
     let platform = snapshot.platform;
     let (request_id, rx) = owner
         .quick_tools
-        .dispatch_direct_apply(client_id, cas_revision, snapshot.settings, patch, changes)
+        .dispatch_direct_apply(client_id, cas_revision, snapshot.settings, changes)
         .map_err(ToolError::Failed)?;
     let answer = tokio::select! {
         biased;
@@ -863,15 +872,16 @@ async fn execute_desktop_apply(
             }
         }
     };
-    Ok(format_answer_result(owner, client_id, platform, answer))
+    format_answer_result(owner, client_id, platform, answer)
 }
 
 async fn prepare_update(
     owner: Arc<Owner>,
     access: Arc<RunAccess>,
     request: UpdateRequest,
+    confirmation_input: Value,
     context: ToolCallContext,
-    _cancellation: CancellationToken,
+    cancellation: CancellationToken,
 ) -> Result<PreparedEffect, ToolRejection> {
     let policy = prepare_mutation_policy_for(&owner, &access, &context, POLICY_SUBJECT)
         .await
@@ -952,94 +962,44 @@ async fn prepare_update(
     }
 
     let cas_revision = request.expected_revision.unwrap_or(snapshot.revision);
-    let summary = format_changes_summary(&changes);
-    let patch = request.patch;
-
-    match policy {
-        SettingsMutationPolicy::Denied(message) => Err(ToolRejection::PolicyDenied { message }),
-        SettingsMutationPolicy::RequireApproval => Ok(PreparedEffect::new(move |cancel| {
-            Box::pin(async move {
-                if cancel.is_cancelled() {
-                    return Err(ToolError::Failed(
-                        "QuickToolsSettingsUpdate cancelled".into(),
-                    ));
-                }
-                verify_execution_policy_for(&owner, &access, true, true, POLICY_SUBJECT).await?;
-                let record = access
-                    .establish_quick_tools_settings(
-                        &context,
-                        &snapshot.client_id,
-                        snapshot.platform,
-                        cas_revision,
-                        &patch,
-                        &changes,
-                        &summary,
-                        &cancel,
-                    )
-                    .await?;
-                let outcome =
-                    maka_agent_authority::interaction_wait::wait(&*access, &record, &cancel)
-                        .await
-                        .map_err(|error| ToolError::Failed(error.into()))?;
-                match outcome {
-                    InteractionOutcome::QuickToolsSettingsDecision {
-                        decision: Decision::Allow,
-                        ..
-                    } => {
-                        // Re-verify execution policy after approval settlement before
-                        // dispatching the local write to the bound desktop client.
-                        verify_execution_policy_for(&owner, &access, true, true, POLICY_SUBJECT)
-                            .await?;
-                        execute_desktop_apply(
-                            &owner,
-                            snapshot,
-                            cas_revision,
-                            patch,
-                            changes,
-                            &cancel,
-                        )
-                        .await
-                    }
-                    InteractionOutcome::QuickToolsSettingsDecision {
-                        decision: Decision::Deny,
-                        ..
-                    } => Ok(ToolSuccess::from(json!({
-                        "status": "rejected",
-                        "clientId": snapshot.client_id,
-                        "platform": snapshot.platform,
-                        "message": "The user declined the quick tools settings update. No local changes were written.",
-                    }))),
-                    InteractionOutcome::Closure {
-                        reason: ClosureReason::Steered,
-                        ..
-                    } => Err(ToolError::Failed(
-                        "Not executed: superseded by new user input".into(),
-                    )),
-                    InteractionOutcome::Closure { .. } => Ok(ToolSuccess::from(json!({
-                        "status": "rejected",
-                        "clientId": snapshot.client_id,
-                        "platform": snapshot.platform,
-                        "reason": "cancelled",
-                        "message": "Quick tools settings update was cancelled.",
-                    }))),
-                    _ => Err(ToolError::Failed(
-                        "Quick tools settings confirmation outcome invalid".into(),
-                    )),
-                }
-            })
-        })),
-        SettingsMutationPolicy::AllowDirect => Ok(PreparedEffect::new(move |cancel| {
-            Box::pin(async move {
-                if cancel.is_cancelled() {
-                    return Err(ToolError::Failed(
-                        "QuickToolsSettingsUpdate cancelled".into(),
-                    ));
-                }
-                verify_execution_policy_for(&owner, &access, false, false, POLICY_SUBJECT).await?;
-                execute_desktop_apply(&owner, snapshot, cas_revision, patch, changes, &cancel).await
-            })
-        })),
-    }
+    let method = format_changes_summary(&changes);
+    let binding = format!("quick_tools:update:{cas_revision}:{}", snapshot.client_id);
+    let approval = request_service_write_approval(
+        &access,
+        &policy,
+        &context,
+        UPDATE,
+        "quick_tools",
+        &method,
+        &binding,
+        &confirmation_input,
+        &cancellation,
+    )
+    .await?;
+    let require_approval = matches!(policy, SettingsMutationPolicy::RequireApproval);
+    let approved = approval.is_some();
+    let prepared = PreparedEffect::new(move |cancel| {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(ToolError::Failed(
+                    "QuickToolsSettingsUpdate cancelled".into(),
+                ));
+            }
+            verify_execution_policy_for(
+                &owner,
+                &access,
+                require_approval,
+                approved,
+                POLICY_SUBJECT,
+            )
+            .await?;
+            execute_desktop_apply(&owner, snapshot, cas_revision, changes, &cancel).await
+        })
+    });
+    Ok(match approval {
+        Some(id) => prepared.requiring_approval(id),
+        None => prepared,
+    })
 }
 
 #[cfg(test)]
@@ -1174,10 +1134,6 @@ mod tests {
                 "desktop-macos-1",
                 3,
                 updated.clone(),
-                QuickToolsPreferencesPatch {
-                    tools_enabled: Some(true),
-                    ..Default::default()
-                },
                 vec![QuickToolsPreferenceChange {
                     field: "toolsEnabled".into(),
                     before: json!(false),
@@ -1464,7 +1420,9 @@ mod tests {
                         UPDATE,
                         json!({ "launcherShortcut": "cmd+shift+k" }),
                     ),
-                    _ => reply("shortcut-failed"),
+                    7 => reply("shortcut-failed"),
+                    8 => tool_call("b5".into(), UPDATE, json!({ "quickQaSyncQuestions": true })),
+                    _ => reply("apply-failed"),
                 }
             })
             .await;
@@ -1491,30 +1449,31 @@ mod tests {
             let initial = QuickToolsPreferences::default();
             let (_conn, mut stream) = fx.connect_desktop("desktop-macos-bot", 1, &initial).await;
 
-            // Round-trip 1: Lightweight Allow -> Host dispatches Apply over quickToolsConnect -> Applied
+            // Round-trip 1: ServiceApproval Allow -> Host dispatches Apply over quickToolsConnect -> Applied
             let sb1 = fx
                 .send(
                     &bot_session,
                     json!({ "message": "enable and alias clip", "backend": fx.backend() }),
                 )
                 .await;
-            let (req1, rec1) = fx.wait_quick_tools_confirmation(&bot_session).await;
-            assert_eq!(rec1["request"]["expectedRevision"], 1);
-            assert_eq!(rec1["request"]["clientId"], "desktop-macos-bot");
-            assert!(rec1["request"].get("expectedBefore").is_none());
-            assert!(rec1["request"].get("patch").is_none());
+            let (req1, rec1) = fx.service_approval_record(&bot_session).await;
+            assert_eq!(rec1["request"]["kind"], "service_approval");
+            assert_eq!(rec1["request"]["service"], "quick_tools");
+            assert_eq!(rec1["request"]["toolName"], UPDATE);
+            assert_eq!(
+                rec1["request"]["binding"],
+                "quick_tools:update:1:desktop-macos-bot"
+            );
+            let method1 = rec1["request"]["method"].as_str().expect("method1");
+            assert!(method1.contains("toolsEnabled: false -> true"), "{method1}");
+            assert!(
+                method1.contains(
+                    r#"commands.clipboard-history-ui/tool/clipboard.alias: null -> "clip""#
+                ),
+                "{method1}"
+            );
 
-            let resp1 = fx
-                .mutate(
-                    "respond",
-                    json!({
-                        "sessionId": bot_session,
-                        "requestId": req1,
-                        "answer": { "kind": "quick_tools_settings", "decision": "allow" }
-                    }),
-                )
-                .await;
-            assert_eq!(resp1["kind"], "recorded", "{resp1}");
+            fx.respond(&bot_session, &req1, "allow").await;
 
             let ev1 = stream.recv().await.expect("apply after allow");
             assert_eq!(ev1["kind"], "apply", "{ev1}");
@@ -1543,24 +1502,19 @@ mod tests {
             .await;
             fx.wait_done(&bot_session, &sb1).await;
 
-            // Round-trip 2: Deny -> NO Apply sent over quickToolsConnect
+            // Round-trip 2: ServiceApproval Deny -> NO Apply sent over quickToolsConnect
             let sb2 = fx
                 .send(
                     &bot_session,
                     json!({ "message": "set limit 200", "backend": fx.backend() }),
                 )
                 .await;
-            let (req2, rec2) = fx.wait_quick_tools_confirmation(&bot_session).await;
-            assert_eq!(rec2["request"]["expectedRevision"], 2);
-            fx.mutate(
-                "respond",
-                json!({
-                    "sessionId": bot_session,
-                    "requestId": req2,
-                    "answer": { "kind": "quick_tools_settings", "decision": "deny" }
-                }),
-            )
-            .await;
+            let (req2, rec2) = fx.service_approval_record(&bot_session).await;
+            assert_eq!(
+                rec2["request"]["binding"],
+                "quick_tools:update:2:desktop-macos-bot"
+            );
+            fx.respond(&bot_session, &req2, "deny").await;
             fx.wait_done(&bot_session, &sb2).await;
 
             // Round-trip 3: Allow -> Host dispatches Apply -> Desktop reports CAS conflict
@@ -1570,17 +1524,12 @@ mod tests {
                     json!({ "message": "thick screenshot line", "backend": fx.backend() }),
                 )
                 .await;
-            let (req3, rec3) = fx.wait_quick_tools_confirmation(&bot_session).await;
-            assert_eq!(rec3["request"]["expectedRevision"], 2);
-            fx.mutate(
-                "respond",
-                json!({
-                    "sessionId": bot_session,
-                    "requestId": req3,
-                    "answer": { "kind": "quick_tools_settings", "decision": "allow" }
-                }),
-            )
-            .await;
+            let (req3, rec3) = fx.service_approval_record(&bot_session).await;
+            assert_eq!(
+                rec3["request"]["binding"],
+                "quick_tools:update:2:desktop-macos-bot"
+            );
+            fx.respond(&bot_session, &req3, "allow").await;
             let ev3 = stream.recv().await.expect("apply for conflict");
             let mut conflicted = after1.clone();
             conflicted.screenshot.size = ScreenshotInkSize::Small;
@@ -1608,17 +1557,12 @@ mod tests {
                     json!({ "message": "bind cmd+shift+k", "backend": fx.backend() }),
                 )
                 .await;
-            let (req4, rec4) = fx.wait_quick_tools_confirmation(&bot_session).await;
-            assert_eq!(rec4["request"]["expectedRevision"], 3);
-            fx.mutate(
-                "respond",
-                json!({
-                    "sessionId": bot_session,
-                    "requestId": req4,
-                    "answer": { "kind": "quick_tools_settings", "decision": "allow" }
-                }),
-            )
-            .await;
+            let (req4, rec4) = fx.service_approval_record(&bot_session).await;
+            assert_eq!(
+                rec4["request"]["binding"],
+                "quick_tools:update:3:desktop-macos-bot"
+            );
+            fx.respond(&bot_session, &req4, "allow").await;
             let ev4 = stream.recv().await.expect("apply for shortcut failure");
             fx.query(
                 "quickToolsApplyResult",
@@ -1641,15 +1585,52 @@ mod tests {
             .await;
             fx.wait_done(&bot_session, &sb4).await;
 
+            // Round-trip 5: Allow -> Host dispatches Apply -> Desktop reports Failed (immediate wakeup, no 15s timeout)
+            let sb5 = fx
+                .send(
+                    &bot_session,
+                    json!({ "message": "enable sync questions", "backend": fx.backend() }),
+                )
+                .await;
+            let (req5, rec5) = fx.service_approval_record(&bot_session).await;
+            assert_eq!(
+                rec5["request"]["binding"],
+                "quick_tools:update:3:desktop-macos-bot"
+            );
+            fx.respond(&bot_session, &req5, "allow").await;
+            let ev5 = stream.recv().await.expect("apply for local failure");
+            let started_fail = std::time::Instant::now();
+            fx.query(
+                "quickToolsApplyResult",
+                json!({
+                    "clientId": "desktop-macos-bot",
+                    "requestId": ev5["requestId"],
+                    "result": {
+                        "status": "failed",
+                        "message": "Storage disk full"
+                    }
+                }),
+            )
+            .await;
+            fx.wait_done(&bot_session, &sb5).await;
+            assert!(
+                started_fail.elapsed() < Duration::from_secs(5),
+                "Failed reply must wake Host immediately without hitting DIRECT_APPLY_TIMEOUT"
+            );
+
             let results = script.all().await;
-            assert_eq!(results.len(), 4, "captured bot results: {results:?}");
+            assert_eq!(results.len(), 5, "captured bot results: {results:?}");
 
             let r1: Value = serde_json::from_str(&results[0]).expect("r1");
             assert_eq!(r1["status"], "updated");
             assert_eq!(r1["revision"], 2);
 
-            let r2: Value = serde_json::from_str(&results[1]).expect("r2");
-            assert_eq!(r2["status"], "rejected");
+            assert!(
+                results[1].to_lowercase().contains("denied")
+                    || results[1].to_lowercase().contains("rejected"),
+                "unexpected deny result: {}",
+                results[1]
+            );
 
             let r3: Value = serde_json::from_str(&results[2]).expect("r3");
             assert_eq!(r3["status"], "conflict");
@@ -1659,6 +1640,12 @@ mod tests {
             let r4: Value = serde_json::from_str(&results[3]).expect("r4");
             assert_eq!(r4["status"], "shortcut_failed");
             assert_eq!(r4["failures"][0]["reason"], "taken_by_another_app");
+
+            assert!(
+                results[4].contains("Storage disk full"),
+                "unexpected failed apply result: {}",
+                results[4]
+            );
         })
         .await
         .expect("bot quick tools boundary test timed out");

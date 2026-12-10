@@ -552,9 +552,6 @@
   "Extra VPN IPs or domains bundled into invitations and certificates.": "打包入邀請連結同證書嘅額外 VPN IP 或域名。",
   "Clipboard history limit": "剪貼簿歷史保留數量",
   "Command shortcut · {command}": "命令快捷鍵 · {command}",
-  "Confirm this change in the Maka desktop app where quick tools are running.": "請在正在運行快捷工具的 Maka 桌面版中確認此變更。",
   "Quick launcher shortcut": "快捷啟動器快捷鍵",
-  "These changes will be saved locally on this device after you confirm.": "確認後，這些變更會儲存在本機設定中。",
-  "Quick tools changes approved": "已批准快捷工具變更",
-  "The desktop session for this request is no longer connected. Decline this request and try again.": "此請求對應的桌面端會話已中斷連線，請拒絕並重新發起。"
+  "This request targets another desktop device.": "此請求針對另一部桌面裝置。"
 }

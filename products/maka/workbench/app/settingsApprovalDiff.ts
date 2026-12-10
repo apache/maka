@@ -17,7 +17,11 @@
  * under the License.
  */
 
-import type { QuickToolsPreferenceChange } from '../../../../packages/plugin-sdk/src/generated/runtime';
+export interface QuickToolsPreferenceChangeInput {
+  readonly field: string;
+  readonly before: unknown;
+  readonly after: unknown;
+}
 
 export interface SettingsApprovalChange {
   readonly field: string;
@@ -266,8 +270,21 @@ function formatQuickToolsFieldLabel(field: string, formatters: QuickToolsDiffFor
  * Format structured `QuickToolsSettingsUpdate` diff items into user-friendly,
  * localized before/after rows with zero internal storage or protocol jargon.
  */
+const QUICK_TOOLS_BINDING_PREFIX = 'quick_tools:update:';
+
+export function parseQuickToolsBindingClientId(binding: string): string | null {
+  if (!binding.startsWith(QUICK_TOOLS_BINDING_PREFIX)) return null;
+  const rest = binding.slice(QUICK_TOOLS_BINDING_PREFIX.length);
+  const colon = rest.indexOf(':');
+  if (colon <= 0) return null;
+  const revision = rest.slice(0, colon);
+  if (!/^\d+$/.test(revision)) return null;
+  const clientId = rest.slice(colon + 1);
+  return clientId.length > 0 ? clientId : null;
+}
+
 export function formatQuickToolsApprovalRows(
-  changes: readonly QuickToolsPreferenceChange[],
+  changes: readonly QuickToolsPreferenceChangeInput[],
   formatters: QuickToolsDiffFormatters,
 ): FormattedQuickToolsChange[] {
   return changes.map((change) => {
@@ -282,4 +299,18 @@ export function formatQuickToolsApprovalRows(
       ...(after.swatch ? { swatchAfter: after.swatch } : {}),
     };
   });
+}
+
+export function parseQuickToolsApprovalRows(
+  method: string,
+  formatters: QuickToolsDiffFormatters,
+): FormattedQuickToolsChange[] | null {
+  const parsed = parseSettingsApprovalChanges(method);
+  if (!parsed) return null;
+  const changes: QuickToolsPreferenceChangeInput[] = parsed.map((item) => ({
+    field: item.field,
+    before: JSON.parse(item.before),
+    after: JSON.parse(item.after),
+  }));
+  return formatQuickToolsApprovalRows(changes, formatters);
 }

@@ -640,10 +640,16 @@ async fn verify_execution_policy(
     }
 }
 
-async fn request_write_approval(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Approval wiring needs access, policy, context, tool, service, method, binding, input, and cancellation"
+)]
+pub(in crate::owner) async fn request_service_write_approval(
     access: &Arc<RunAccess>,
     policy: &SettingsMutationPolicy,
     context: &ToolCallContext,
+    tool_name: &str,
+    service: &str,
     method: &str,
     binding: &str,
     confirmation_input: &Value,
@@ -673,10 +679,10 @@ async fn request_write_approval(
         access
             .establish_service(
                 context,
-                UPDATE,
+                tool_name,
                 method,
                 binding,
-                "settings",
+                service,
                 confirmation_input,
                 cancellation,
             )
@@ -686,10 +692,10 @@ async fn request_write_approval(
         access
             .confirm_service(
                 context,
-                UPDATE,
+                tool_name,
                 method,
                 binding,
-                "settings",
+                service,
                 confirmation_input,
                 cancellation,
             )
@@ -847,10 +853,12 @@ async fn prepare_update(
     let cas_revision = request.expected_revision.unwrap_or(snapshot.revision);
     let method = approval_method(&changes);
     let binding = format!("settings:update:{cas_revision}");
-    let approval = request_write_approval(
+    let approval = request_service_write_approval(
         &access,
         &policy,
         &context,
+        UPDATE,
+        "settings",
         &method,
         &binding,
         &confirmation_input,

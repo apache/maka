@@ -758,24 +758,14 @@ impl Boundary {
         (req, stream)
     }
 
-    pub(crate) async fn wait_quick_tools_confirmation(&self, session: &str) -> (String, Value) {
-        for _ in 0..300 {
-            let pending = self
-                .query("pendingInteractions", json!({ "sessionId": session }))
-                .await;
-            if let Some(entry) = pending["entries"].as_array().and_then(|e| e.first()) {
-                assert_eq!(entry["kind"], "quick_tools_settings", "{entry}");
-                let request_id = entry["requestId"].as_str().expect("request id").to_owned();
-                let record = self
-                    .query(
-                        "interaction",
-                        json!({ "sessionId": session, "requestId": request_id }),
-                    )
-                    .await;
-                return (request_id, record);
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("quick_tools_settings interaction never appeared");
+    pub(crate) async fn service_approval_record(&self, session: &str) -> (String, Value) {
+        let (request_id, _) = self.approval(session).await;
+        let record = self
+            .query(
+                "interaction",
+                json!({ "sessionId": session, "requestId": request_id }),
+            )
+            .await;
+        (request_id, record)
     }
 }

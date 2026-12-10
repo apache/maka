@@ -109,7 +109,6 @@ pub enum InteractionKind {
     ClientCapability,
     ComputerApp,
     SystemPermission,
-    QuickToolsSettings,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

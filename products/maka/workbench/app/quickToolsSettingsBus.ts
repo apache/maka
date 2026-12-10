@@ -20,28 +20,24 @@
 import type {
   AgentQuickToolsApplyResultInput_ClipboardHistoryLimit as ClipboardHistoryLimit,
   AgentQuickToolsApplyResultInput_QuickCommandChoice as QuickCommandChoice,
+  AgentQuickToolsApplyResultInput_QuickToolsPreferenceChange as QuickToolsPreferenceChange,
   AgentQuickToolsApplyResultInput_QuickToolsPreferences as QuickToolsPreferences,
   AgentQuickToolsApplyResultInput_QuickToolsScreenshotPreferences as QuickToolsScreenshotPreferences,
   AgentQuickToolsApplyResultInput_QuickToolsSettingsAnswer as QuickToolsSettingsAnswer,
   AgentQuickToolsApplyResultInput_QuickToolsShortcutFailure as QuickToolsShortcutFailure,
   AgentQuickToolsApplyResultInput_ScreenshotInkColor as ScreenshotInkColor,
   AgentQuickToolsApplyResultInput_ScreenshotInkSize as ScreenshotInkSize,
-  AgentQuickToolsConnectOutput_QuickCommandChoicePatch as QuickCommandChoicePatch,
-  AgentQuickToolsConnectOutput_QuickToolsPreferencesPatch as QuickToolsPreferencesPatch,
+  AgentQuickToolsConnectInput_QuickToolCommandInfo as QuickToolCommandInfo,
+  AgentQuickToolsConnectInput_QuickToolsPlatform as QuickToolsPlatform,
 } from '../../../../packages/plugin-sdk/src/generated/methods';
-import type {
-  QuickToolsPlatform,
-  QuickToolsPreferenceChange,
-} from '../../../../packages/plugin-sdk/src/generated/runtime';
 
 export type {
   ClipboardHistoryLimit,
   QuickCommandChoice,
-  QuickCommandChoicePatch,
+  QuickToolCommandInfo,
   QuickToolsPlatform,
   QuickToolsPreferenceChange,
   QuickToolsPreferences,
-  QuickToolsPreferencesPatch,
   QuickToolsScreenshotPreferences,
   QuickToolsSettingsAnswer,
   QuickToolsShortcutFailure,
@@ -59,6 +55,7 @@ export type QuickToolsLocalField =
 
 export type QuickToolsShortcutReconciler = (
   next: QuickToolsPreferences,
+  changedFields?: ReadonlySet<string>,
 ) => Promise<QuickToolsShortcutFailure[]>;
 
 export interface QuickToolsAgentBridge {

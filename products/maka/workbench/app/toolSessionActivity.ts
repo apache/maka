@@ -260,7 +260,6 @@ const interactionLabels: Record<string, MessageKey> = {
   client_capability: 'Capability approval',
   computer_app: 'Computer access',
   system_permission: 'System permission',
-  quick_tools_settings: 'Quick tools settings',
 };
 
 const approvalLabels: Record<string, MessageKey> = {

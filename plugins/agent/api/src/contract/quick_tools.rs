@@ -19,7 +19,7 @@
 
 use maka_agent_facts::configuration::quick_tools::{
     QuickToolCommandInfo, QuickToolsPlatform, QuickToolsPreferenceChange, QuickToolsPreferences,
-    QuickToolsPreferencesPatch, QuickToolsSettingsAnswer,
+    QuickToolsSettingsAnswer,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,6 @@ pub enum QuickToolsClientEvent {
         request_id: String,
         expected_revision: u64,
         expected_before: QuickToolsPreferences,
-        patch: QuickToolsPreferencesPatch,
         changes: Vec<QuickToolsPreferenceChange>,
     },
 }

@@ -342,6 +342,9 @@ pub enum QuickToolsSettingsAnswer {
         settings: QuickToolsPreferences,
         failures: Vec<QuickToolsShortcutFailure>,
     },
+    Failed {
+        message: String,
+    },
 }
 
 fn is_valid_key_token(token: &str) -> bool {
@@ -774,6 +777,12 @@ impl QuickToolsSettingsAnswer {
                 }
                 Ok(())
             }
+            Self::Failed { message } => {
+                if message.trim().is_empty() || message.chars().count() > 1024 {
+                    return Err("Failed quick tools answer requires a non-empty message");
+                }
+                Ok(())
+            }
         }
     }
 
@@ -785,6 +794,7 @@ impl QuickToolsSettingsAnswer {
             | Self::ShortcutFailed { settings, .. } => settings
                 .validate(platform)
                 .map_err(|_| "Invalid quick tools settings"),
+            Self::Failed { .. } => Ok(()),
         }
     }
 }
@@ -1010,5 +1020,35 @@ mod tests {
             keywords: vec![],
         }];
         assert!(validate_command_catalog(&bad_title).is_err());
+    }
+
+    #[test]
+    fn validates_failed_apply_answer_bounds() {
+        let valid = QuickToolsSettingsAnswer::Failed {
+            message: "Storage quota exceeded".into(),
+        };
+        assert!(
+            valid
+                .validate_for_platform(QuickToolsPlatform::Macos)
+                .is_ok()
+        );
+
+        let blank = QuickToolsSettingsAnswer::Failed {
+            message: "   ".into(),
+        };
+        assert!(
+            blank
+                .validate_for_platform(QuickToolsPlatform::Macos)
+                .is_err()
+        );
+
+        let oversized = QuickToolsSettingsAnswer::Failed {
+            message: "x".repeat(1025),
+        };
+        assert!(
+            oversized
+                .validate_for_platform(QuickToolsPlatform::Macos)
+                .is_err()
+        );
     }
 }

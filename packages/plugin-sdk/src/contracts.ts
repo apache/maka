@@ -27587,54 +27587,6 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'toolUseId', 'grants', 'application'],
                   },
-                  {
-                    description:
-                      'User confirmation for whitelisted QuickTools desktop preference updates.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'quick_tools_settings',
-                      },
-                      toolUseId: {
-                        type: 'string',
-                      },
-                      toolName: {
-                        type: 'string',
-                      },
-                      clientId: {
-                        type: 'string',
-                      },
-                      platform: {
-                        $ref: '#/$defs/QuickToolsPlatform',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      changes: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsPreferenceChange',
-                        },
-                      },
-                      summary: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: [
-                      'kind',
-                      'toolUseId',
-                      'toolName',
-                      'clientId',
-                      'platform',
-                      'expectedRevision',
-                      'changes',
-                      'summary',
-                    ],
-                  },
                 ],
               },
               PermissionBasis: {
@@ -28414,22 +28366,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['fileUrl', 'stateDomain'],
               },
-              QuickToolsPlatform: {
-                type: 'string',
-                enum: ['macos', 'windows', 'linux'],
-              },
-              QuickToolsPreferenceChange: {
-                type: 'object',
-                properties: {
-                  field: {
-                    type: 'string',
-                  },
-                  before: true,
-                  after: true,
-                },
-                additionalProperties: false,
-                required: ['field', 'before', 'after'],
-              },
               InteractionOutcome: {
                 oneOf: [
                   {
@@ -28620,25 +28556,6 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'committedAt'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'quick_tools_settings_decision',
-                      },
-                      decision: {
-                        $ref: '#/$defs/Decision',
-                      },
-                      committedAt: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'decision', 'committedAt'],
                   },
                   {
                     type: 'object',
@@ -39708,7 +39625,6 @@ export const contracts: {
                   'client_capability',
                   'computer_app',
                   'system_permission',
-                  'quick_tools_settings',
                 ],
               },
             },
@@ -41596,6 +41512,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['status', 'revision', 'settings', 'failures'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      status: {
+                        type: 'string',
+                        const: 'failed',
+                      },
+                      message: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['status', 'message'],
+                  },
                 ],
               },
               QuickToolsPreferences: {
@@ -41901,9 +41831,6 @@ export const contracts: {
                   expectedBefore: {
                     $ref: '#/$defs/QuickToolsPreferences',
                   },
-                  patch: {
-                    $ref: '#/$defs/QuickToolsPreferencesPatch',
-                  },
                   changes: {
                     type: 'array',
                     items: {
@@ -41912,14 +41839,7 @@ export const contracts: {
                   },
                 },
                 additionalProperties: false,
-                required: [
-                  'kind',
-                  'requestId',
-                  'expectedRevision',
-                  'expectedBefore',
-                  'patch',
-                  'changes',
-                ],
+                required: ['kind', 'requestId', 'expectedRevision', 'expectedBefore', 'changes'],
               },
             ],
             $defs: {
@@ -41997,106 +41917,6 @@ export const contracts: {
               ScreenshotInkSize: {
                 type: 'string',
                 enum: ['small', 'medium', 'large'],
-              },
-              QuickToolsPreferencesPatch: {
-                type: 'object',
-                properties: {
-                  toolsEnabled: {
-                    description: 'Enable or disable desktop Quick Tools.',
-                    type: ['boolean', 'null'],
-                  },
-                  launcherShortcut: {
-                    description:
-                      'Global shortcut to open the quick launcher (e.g. "alt+space", "cmd+shift+space").',
-                    type: ['string', 'null'],
-                  },
-                  commands: {
-                    description:
-                      'Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.',
-                    type: ['object', 'null'],
-                    additionalProperties: {
-                      $ref: '#/$defs/QuickCommandChoicePatch',
-                    },
-                  },
-                  clipboardHistoryLimit: {
-                    description: 'Maximum entries kept by clipboard history (20, 50, 100, or 200).',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ClipboardHistoryLimit',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  quickQaSyncQuestions: {
-                    description: 'Sync quick Q&A questions into regular conversations.',
-                    type: ['boolean', 'null'],
-                  },
-                  screenshot: {
-                    description:
-                      'Screenshot annotation and snapping style preferences (save folder is excluded).',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/QuickToolsScreenshotPreferencesPatch',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                },
-                additionalProperties: false,
-              },
-              QuickCommandChoicePatch: {
-                type: 'object',
-                properties: {
-                  shortcut: {
-                    description: 'Global shortcut for this command; pass null to clear.',
-                    $ref: '#/$defs/Nullable_string',
-                  },
-                  alias: {
-                    description: 'Short lowercase alias for this command; pass null to clear.',
-                    $ref: '#/$defs/Nullable_string',
-                  },
-                },
-                additionalProperties: false,
-              },
-              Nullable_string: {
-                type: ['string', 'null'],
-              },
-              QuickToolsScreenshotPreferencesPatch: {
-                type: 'object',
-                properties: {
-                  color: {
-                    description: 'Annotation ink color hex value.',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ScreenshotInkColor',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  size: {
-                    description: 'Annotation line width preset ("small", "medium", or "large").',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ScreenshotInkSize',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  pictureBoxes: {
-                    description:
-                      'Whether screenshot snapping also detects boxes inside the picture.',
-                    type: ['boolean', 'null'],
-                  },
-                },
-                additionalProperties: false,
               },
               QuickToolsPreferenceChange: {
                 type: 'object',
@@ -45303,20 +45123,6 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind'],
                   },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'quick_tools_settings',
-                      },
-                      decision: {
-                        $ref: '#/$defs/Decision',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'decision'],
-                  },
                 ],
               },
               Decision: {
@@ -45818,54 +45624,6 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'toolUseId', 'grants', 'application'],
-                  },
-                  {
-                    description:
-                      'User confirmation for whitelisted QuickTools desktop preference updates.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'quick_tools_settings',
-                      },
-                      toolUseId: {
-                        type: 'string',
-                      },
-                      toolName: {
-                        type: 'string',
-                      },
-                      clientId: {
-                        type: 'string',
-                      },
-                      platform: {
-                        $ref: '#/$defs/QuickToolsPlatform',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      changes: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsPreferenceChange',
-                        },
-                      },
-                      summary: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: [
-                      'kind',
-                      'toolUseId',
-                      'toolName',
-                      'clientId',
-                      'platform',
-                      'expectedRevision',
-                      'changes',
-                      'summary',
-                    ],
                   },
                 ],
               },
@@ -46646,22 +46404,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['fileUrl', 'stateDomain'],
               },
-              QuickToolsPlatform: {
-                type: 'string',
-                enum: ['macos', 'windows', 'linux'],
-              },
-              QuickToolsPreferenceChange: {
-                type: 'object',
-                properties: {
-                  field: {
-                    type: 'string',
-                  },
-                  before: true,
-                  after: true,
-                },
-                additionalProperties: false,
-                required: ['field', 'before', 'after'],
-              },
               InteractionOutcome: {
                 oneOf: [
                   {
@@ -46852,25 +46594,6 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'committedAt'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'quick_tools_settings_decision',
-                      },
-                      decision: {
-                        $ref: '#/$defs/Decision',
-                      },
-                      committedAt: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'decision', 'committedAt'],
                   },
                   {
                     type: 'object',
@@ -61060,54 +60783,6 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'toolUseId', 'grants', 'application'],
                   },
-                  {
-                    description:
-                      'User confirmation for whitelisted QuickTools desktop preference updates.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'quick_tools_settings',
-                      },
-                      toolUseId: {
-                        type: 'string',
-                      },
-                      toolName: {
-                        type: 'string',
-                      },
-                      clientId: {
-                        type: 'string',
-                      },
-                      platform: {
-                        $ref: '#/$defs/QuickToolsPlatform',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      changes: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsPreferenceChange',
-                        },
-                      },
-                      summary: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: [
-                      'kind',
-                      'toolUseId',
-                      'toolName',
-                      'clientId',
-                      'platform',
-                      'expectedRevision',
-                      'changes',
-                      'summary',
-                    ],
-                  },
                 ],
               },
               PermissionBasis: {
@@ -61887,22 +61562,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['fileUrl', 'stateDomain'],
               },
-              QuickToolsPlatform: {
-                type: 'string',
-                enum: ['macos', 'windows', 'linux'],
-              },
-              QuickToolsPreferenceChange: {
-                type: 'object',
-                properties: {
-                  field: {
-                    type: 'string',
-                  },
-                  before: true,
-                  after: true,
-                },
-                additionalProperties: false,
-                required: ['field', 'before', 'after'],
-              },
               InteractionOutcome: {
                 oneOf: [
                   {
@@ -62093,25 +61752,6 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'committedAt'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'quick_tools_settings_decision',
-                      },
-                      decision: {
-                        $ref: '#/$defs/Decision',
-                      },
-                      committedAt: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'decision', 'committedAt'],
                   },
                   {
                     type: 'object',
@@ -69125,7 +68765,6 @@ export const contracts: {
                   'client_capability',
                   'computer_app',
                   'system_permission',
-                  'quick_tools_settings',
                 ],
               },
               AgentComputerApps: {

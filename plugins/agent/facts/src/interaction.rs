@@ -249,16 +249,6 @@ pub enum InteractionRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         application_location: Option<SystemPermissionApplicationLocation>,
     },
-    /// User confirmation for whitelisted QuickTools desktop preference updates.
-    QuickToolsSettings {
-        tool_use_id: String,
-        tool_name: String,
-        client_id: String,
-        platform: crate::configuration::quick_tools::QuickToolsPlatform,
-        expected_revision: u64,
-        changes: Vec<crate::configuration::quick_tools::QuickToolsPreferenceChange>,
-        summary: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -295,9 +285,6 @@ pub enum InteractionAnswer {
     },
     ComputerAppCancel {},
     SystemPermissionCancel {},
-    QuickToolsSettings {
-        decision: Decision,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
@@ -339,10 +326,6 @@ pub enum InteractionOutcome {
     },
     /// Producer-committed once every requested system grant is present; no answer maps here.
     SystemPermissionGranted { committed_at: u64 },
-    QuickToolsSettingsDecision {
-        decision: Decision,
-        committed_at: u64,
-    },
     Closure {
         reason: ClosureReason,
         committed_at: u64,
@@ -368,9 +351,6 @@ impl InteractionOutcome {
             } | Self::ComputerAppDecision {
                 decision: ComputerAppDecision::Deny,
                 ..
-            } | Self::QuickToolsSettingsDecision {
-                decision: Decision::Deny,
-                ..
             } | Self::Closure { .. }
         )
     }
@@ -384,7 +364,6 @@ impl InteractionOutcome {
             | Self::ClientCapabilityDecision { committed_at, .. }
             | Self::ComputerAppDecision { committed_at, .. }
             | Self::SystemPermissionGranted { committed_at }
-            | Self::QuickToolsSettingsDecision { committed_at, .. }
             | Self::Closure { committed_at, .. } => *committed_at,
         }
     }
@@ -427,12 +406,6 @@ impl InteractionAnswer {
                 result,
                 committed_at,
             },
-            Self::QuickToolsSettings { decision } => {
-                InteractionOutcome::QuickToolsSettingsDecision {
-                    decision,
-                    committed_at,
-                }
-            }
         }
     }
 
@@ -482,12 +455,6 @@ impl InteractionAnswer {
             (Self::Form { result: left }, InteractionOutcome::FormAnswer { result: right, .. }) => {
                 left == right
             }
-            (
-                Self::QuickToolsSettings { decision: left },
-                InteractionOutcome::QuickToolsSettingsDecision {
-                    decision: right, ..
-                },
-            ) => left == right,
             _ => false,
         }
     }

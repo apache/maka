@@ -67,7 +67,6 @@ impl Owner {
                         | InteractionRequest::ClientCapability { tool_use_id, .. }
                         | InteractionRequest::ComputerApp { tool_use_id, .. }
                         | InteractionRequest::SystemPermission { tool_use_id, .. }
-                        | InteractionRequest::QuickToolsSettings { tool_use_id, .. }
                         | InteractionRequest::SessionApproval { tool_use_id, .. } => {
                             Some(tool_use_id.clone())
                         }
@@ -88,9 +87,6 @@ impl Owner {
                         InteractionRequest::ComputerApp { .. } => InteractionKind::ComputerApp,
                         InteractionRequest::SystemPermission { .. } => {
                             InteractionKind::SystemPermission
-                        }
-                        InteractionRequest::QuickToolsSettings { .. } => {
-                            InteractionKind::QuickToolsSettings
                         }
                     },
                 })
@@ -196,7 +192,6 @@ impl Owner {
                     | InteractionRequest::Permissions { .. }
                     | InteractionRequest::Form { .. }
                     | InteractionRequest::SystemPermission { .. }
-                    | InteractionRequest::QuickToolsSettings { .. }
                     | InteractionRequest::SessionApproval { .. }
             )
         {
@@ -212,7 +207,6 @@ impl Owner {
                 | InteractionAnswer::ComputerApp { .. }
                 | InteractionAnswer::ComputerAppCancel {}
                 | InteractionAnswer::SystemPermissionCancel {}
-                | InteractionAnswer::QuickToolsSettings { .. }
                 | InteractionAnswer::SessionApproval { .. }
         ) || input.answer.validate_for_request(&record.request).is_err()
         {
