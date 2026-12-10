@@ -19,7 +19,24 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildSearchSections, collectFallbacks, fallbackKey } from '../app/quick-fallbacks.ts';
+import {
+  applyFallbackPrefs,
+  buildSearchSections,
+  collectFallbacks,
+  DEFAULT_FALLBACK_PREFS,
+  FALLBACK_PREFS_STORAGE_KEY,
+  fallbackKey,
+  fallbackPreferenceKey,
+  hasCustomFallbackOrder,
+  moveFallbackItem,
+  orderFallbackEntries,
+  parseFallbackPrefs,
+  reorderVisibleFallbackKeys,
+  resetFallbackOrder,
+  resetFallbackPrefs,
+  serializeFallbackPrefs,
+  toggleFallbackDisabled,
+} from '../app/quick-fallbacks.ts';
 import { selectedRowIndex } from '../app/quick-results.ts';
 
 test('collectFallbacks separates bar/row/mod+enter and keeps deterministic default tool order', () => {
@@ -239,4 +256,217 @@ test('collectFallbacks always ranks Ask Maka before quick-library and third-part
     assert.equal(selectedRowIndex(collected.row, null), 0);
     assert.equal(collected.row[0].fallback.id, 'ask-maka');
   }
+});
+
+test('fallbackPreferenceKey is stable across random instance UUID paths and avoids slash collisions', () => {
+  const firstRun = fallbackPreferenceKey(
+    {
+      packageId: 'maka.quick-library',
+      toolId: 'links',
+      toolPath: '550e8400-e29b-41d4-a716-446655440000/links',
+    },
+    'google',
+  );
+  const secondRun = fallbackPreferenceKey(
+    {
+      packageId: 'maka.quick-library',
+      toolId: 'links',
+      toolPath: '9f8c7b6a-1234-4321-8888-111122223333/links',
+    },
+    'google',
+  );
+  assert.equal(firstRun, secondRun);
+  assert.equal(firstRun, 'maka.quick-library/links/google');
+  assert.ok(!firstRun.includes('550e8400'));
+  assert.ok(!firstRun.includes('9f8c7b6a'));
+
+  const slashA = fallbackPreferenceKey({ packageId: 'a/b', toolId: 'c' }, 'd');
+  const slashB = fallbackPreferenceKey({ packageId: 'a', toolId: 'b/c' }, 'd');
+  assert.notEqual(slashA, slashB);
+});
+
+test('parseFallbackPrefs recovers safely from empty, corrupted, wrong-version, or malformed payloads', () => {
+  assert.equal(FALLBACK_PREFS_STORAGE_KEY, 'maka.quick-launcher.fallbacks');
+  assert.deepEqual(parseFallbackPrefs(null), DEFAULT_FALLBACK_PREFS);
+  assert.deepEqual(parseFallbackPrefs(undefined), DEFAULT_FALLBACK_PREFS);
+  assert.deepEqual(parseFallbackPrefs('   '), DEFAULT_FALLBACK_PREFS);
+  assert.deepEqual(parseFallbackPrefs('{not valid json'), DEFAULT_FALLBACK_PREFS);
+  assert.deepEqual(parseFallbackPrefs('[]'), DEFAULT_FALLBACK_PREFS);
+  assert.deepEqual(parseFallbackPrefs('"hello"'), DEFAULT_FALLBACK_PREFS);
+  assert.deepEqual(
+    parseFallbackPrefs(JSON.stringify({ version: 2, order: ['a'], disabled: ['b'] })),
+    DEFAULT_FALLBACK_PREFS,
+  );
+  assert.deepEqual(
+    parseFallbackPrefs(
+      JSON.stringify({
+        version: 1,
+        order: ['a', '', 42, 'a', '  b  ', null],
+        disabled: [true, 'x', 'x', '  '],
+      }),
+    ),
+    {
+      version: 1,
+      order: ['a', 'b'],
+      disabled: ['x'],
+    },
+  );
+  assert.deepEqual(
+    parseFallbackPrefs(JSON.stringify({ version: 1, order: 'bad', disabled: 123 })),
+    {
+      version: 1,
+      order: [],
+      disabled: [],
+    },
+  );
+
+  const serialized = serializeFallbackPrefs({
+    version: 1,
+    order: ['k1', 'k1', 'k2'],
+    disabled: ['k3', ''],
+  });
+  assert.deepEqual(parseFallbackPrefs(serialized), {
+    version: 1,
+    order: ['k1', 'k2'],
+    disabled: ['k3'],
+  });
+});
+
+test('applyFallbackPrefs reorders row fallbacks, appends new ones in deterministic default order, filters disabled rows, and keeps bar fallbacks intact', () => {
+  const collected = collectFallbacks(
+    [
+      {
+        toolPath: 'uuid-lib/links',
+        packageId: 'maka.quick-library',
+        toolId: 'links',
+        tool: { name: 'Quick Links' },
+        fallbacks: () => [
+          { id: 'google', title: 'Google', icon: 'link', placement: 'row', run() {} },
+          { id: 'github', title: 'GitHub', icon: 'link', placement: 'row', run() {} },
+          { id: 'wiki', title: 'Wikipedia', icon: 'link', placement: 'row', run() {} },
+        ],
+      },
+      {
+        toolPath: 'uuid-qa/tool',
+        packageId: 'maka.quick-qa',
+        toolId: 'tool',
+        tool: { name: 'Quick Q&A' },
+        fallbacks: () => [
+          {
+            id: 'quick-question',
+            title: 'Quick question',
+            shortcut: 'mod+enter',
+            run() {},
+          },
+        ],
+      },
+      {
+        toolPath: 'uuid-chat/tool',
+        packageId: 'maka.quick-chat',
+        toolId: 'tool',
+        tool: { name: 'Quick Chat' },
+        fallbacks: () => [{ id: 'ask-maka', title: 'Ask Maka', placement: 'row', run() {} }],
+      },
+    ],
+    'rust',
+  );
+
+  const askKey = 'maka.quick-chat/tool/ask-maka';
+  const googleKey = 'maka.quick-library/links/google';
+  const githubKey = 'maka.quick-library/links/github';
+  const wikiKey = 'maka.quick-library/links/wiki';
+  const qaKey = 'maka.quick-qa/tool/quick-question';
+
+  // Custom order names only google and ask-maka; newly added github and wiki follow in default order.
+  // Disabling qaKey must not filter out the bar fallback.
+  const applied = applyFallbackPrefs(collected, {
+    version: 1,
+    order: [googleKey, askKey],
+    disabled: [githubKey, qaKey],
+  });
+
+  assert.deepEqual(
+    applied.row.map((entry) => entry.prefKey),
+    [googleKey, askKey, wikiKey],
+  );
+  assert.deepEqual(
+    applied.bar.map((entry) => entry.prefKey),
+    [qaKey],
+  );
+  assert.equal(applied.modEnter?.prefKey, qaKey);
+
+  // Disabling every row fallback leaves no fallback section and no active row selection, while keeping bar fallbacks.
+  const allDisabled = applyFallbackPrefs(collected, {
+    version: 1,
+    order: [googleKey, askKey],
+    disabled: [askKey, googleKey, githubKey, wikiKey],
+  });
+  assert.deepEqual(allDisabled.row, []);
+  assert.deepEqual(
+    allDisabled.bar.map((entry) => entry.prefKey),
+    [qaKey],
+  );
+  const sections = buildSearchSections({
+    results: [],
+    fallbacks: allDisabled.row,
+    fallbackTitle: 'Use "rust" with…',
+  });
+  assert.deepEqual(sections, []);
+  assert.equal(selectedRowIndex([], null), -1);
+});
+
+test('moveFallbackItem, reorderVisibleFallbackKeys, toggleFallbackDisabled, and reset helpers enforce boundaries', () => {
+  const initial = ['a', 'b', 'c'];
+
+  // Boundary moves are no-ops and do not mutate input.
+  assert.deepEqual(moveFallbackItem(initial, 'a', 'up'), ['a', 'b', 'c']);
+  assert.deepEqual(moveFallbackItem(initial, 'c', 'down'), ['a', 'b', 'c']);
+  assert.deepEqual(moveFallbackItem(initial, 'missing', 'up'), ['a', 'b', 'c']);
+
+  assert.deepEqual(moveFallbackItem(initial, 'b', 'up'), ['b', 'a', 'c']);
+  assert.deepEqual(moveFallbackItem(initial, 'b', 'down'), ['a', 'c', 'b']);
+  assert.deepEqual(initial, ['a', 'b', 'c']);
+
+  // Moving back to default order collapses stored order to empty when no hidden items remain.
+  const movedOnce = reorderVisibleFallbackKeys([], ['a', 'b', 'c'], ['a', 'b', 'c'], 'b', 'up');
+  assert.deepEqual(movedOnce, ['b', 'a', 'c']);
+  assert.equal(
+    hasCustomFallbackOrder({ version: 1, order: movedOnce, disabled: [] }, ['a', 'b', 'c']),
+    true,
+  );
+
+  const movedBack = reorderVisibleFallbackKeys(movedOnce, movedOnce, ['a', 'b', 'c'], 'b', 'down');
+  assert.deepEqual(movedBack, []);
+  assert.equal(
+    hasCustomFallbackOrder({ version: 1, order: movedBack, disabled: [] }, ['a', 'b', 'c']),
+    false,
+  );
+
+  // Hidden offline plugin keys are preserved behind reordered visible items.
+  const withHidden = reorderVisibleFallbackKeys(
+    ['a', 'offline', 'b', 'c'],
+    ['a', 'b', 'c'],
+    ['a', 'b', 'c'],
+    'c',
+    'up',
+  );
+  assert.deepEqual(withHidden, ['a', 'c', 'b', 'offline']);
+
+  // Toggle disabled and explicit enabled/disabled states.
+  const afterDisable = toggleFallbackDisabled([], 'a');
+  assert.deepEqual(afterDisable, ['a']);
+  assert.deepEqual(toggleFallbackDisabled(afterDisable, 'a', false), ['a']);
+  assert.deepEqual(toggleFallbackDisabled(afterDisable, 'a', true), []);
+  assert.deepEqual(toggleFallbackDisabled(afterDisable, 'a'), []);
+
+  // Resetting order preserves disabled toggles; resetFallbackPrefs clears everything.
+  const customized = { version: 1, order: ['b', 'a'], disabled: ['c'] };
+  assert.deepEqual(resetFallbackOrder(customized), { version: 1, order: [], disabled: ['c'] });
+  assert.deepEqual(resetFallbackPrefs(), DEFAULT_FALLBACK_PREFS);
+
+  // orderFallbackEntries preserves default order when prefs.order is empty.
+  assert.deepEqual(orderFallbackEntries([{ prefKey: 'a' }, { prefKey: 'b' }], []), [
+    { prefKey: 'a' },
+    { prefKey: 'b' },
+  ]);
 });

@@ -19,6 +19,10 @@
 
 import type { QuickFallback } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 
+export const FALLBACK_PREFS_STORAGE_KEY = 'maka.quick-launcher.fallbacks';
+export const FALLBACK_PREFS_VERSION = 1 as const;
+export const FALLBACK_DISCOVERY_QUERY = '…';
+
 export interface FallbackSource<Tool = unknown> {
   readonly toolPath: string;
   readonly packageId?: string | undefined;
@@ -26,6 +30,20 @@ export interface FallbackSource<Tool = unknown> {
   readonly tool: Tool;
   readonly fallbacks?: ((query: string) => readonly QuickFallback[]) | undefined;
 }
+
+export interface FallbackPrefs {
+  readonly version: typeof FALLBACK_PREFS_VERSION;
+  readonly order: readonly string[];
+  readonly disabled: readonly string[];
+}
+
+export type FallbackMoveDirection = 'up' | 'down';
+
+export const DEFAULT_FALLBACK_PREFS: FallbackPrefs = Object.freeze({
+  version: FALLBACK_PREFS_VERSION,
+  order: Object.freeze([]),
+  disabled: Object.freeze([]),
+});
 
 const DEFAULT_FALLBACK_PACKAGE_PRIORITY: Readonly<Record<string, number>> = {
   'maka.quick-chat': 0,
@@ -68,6 +86,7 @@ export function sortFallbackSources<Tool>(
 
 export interface ResolvedFallback<Tool = unknown> {
   readonly key: string;
+  readonly prefKey: string;
   readonly tool: Tool;
   readonly fallback: QuickFallback;
 }
@@ -101,6 +120,208 @@ export function fallbackKey(toolPath: string, fallbackId: string): string {
   return `${toolPath}/fallback/${fallbackId}`;
 }
 
+export function fallbackPreferenceKey(
+  identity: {
+    readonly packageId?: string | undefined;
+    readonly toolId?: string | undefined;
+    readonly toolPath?: string | undefined;
+  },
+  fallbackId: string,
+): string {
+  const pkg = identity.packageId?.trim();
+  const tool = identity.toolId?.trim();
+  if (pkg && tool) {
+    return `${encodeURIComponent(pkg)}/${encodeURIComponent(tool)}/${encodeURIComponent(fallbackId)}`;
+  }
+  if (pkg) {
+    return `${encodeURIComponent(pkg)}/${encodeURIComponent(fallbackId)}`;
+  }
+  const path = identity.toolPath?.trim() ?? '';
+  return `${path}/fallback/${encodeURIComponent(fallbackId)}`;
+}
+
+function normalizeKeyList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
+export function parseFallbackPrefs(raw: string | null | undefined): FallbackPrefs {
+  if (raw === null || raw === undefined || raw.trim() === '') {
+    return DEFAULT_FALLBACK_PREFS;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return DEFAULT_FALLBACK_PREFS;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return DEFAULT_FALLBACK_PREFS;
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.version !== FALLBACK_PREFS_VERSION) {
+    return DEFAULT_FALLBACK_PREFS;
+  }
+  return {
+    version: FALLBACK_PREFS_VERSION,
+    order: normalizeKeyList(record.order),
+    disabled: normalizeKeyList(record.disabled),
+  };
+}
+
+export function serializeFallbackPrefs(prefs: FallbackPrefs): string {
+  return JSON.stringify({
+    version: FALLBACK_PREFS_VERSION,
+    order: normalizeKeyList(prefs.order),
+    disabled: normalizeKeyList(prefs.disabled),
+  });
+}
+
+export function orderFallbackEntries<Entry extends { readonly prefKey: string }>(
+  entries: readonly Entry[],
+  order: readonly string[],
+): Entry[] {
+  if (entries.length <= 1 || order.length === 0) {
+    return [...entries];
+  }
+  const rank = new Map<string, number>();
+  for (const key of order) {
+    if (!rank.has(key)) rank.set(key, rank.size);
+  }
+  return entries
+    .map((entry, index) => ({ entry, index, rank: rank.get(entry.prefKey) }))
+    .sort((left, right) => {
+      if (left.rank !== undefined && right.rank !== undefined) {
+        return left.rank - right.rank || left.index - right.index;
+      }
+      if (left.rank !== undefined) return -1;
+      if (right.rank !== undefined) return 1;
+      return left.index - right.index;
+    })
+    .map(({ entry }) => entry);
+}
+
+export function applyFallbackPrefs<Tool>(
+  collected: CollectedFallbacks<Tool>,
+  prefs: FallbackPrefs,
+): CollectedFallbacks<Tool> {
+  const disabledSet = new Set(prefs.disabled);
+  const enabledRows =
+    disabledSet.size === 0
+      ? collected.row
+      : collected.row.filter((entry) => !disabledSet.has(entry.prefKey));
+  const orderedRows = orderFallbackEntries(enabledRows, prefs.order);
+
+  let modEnter = collected.modEnter;
+  if (
+    modEnter !== undefined &&
+    (modEnter.fallback.placement ?? 'bar') === 'row' &&
+    disabledSet.has(modEnter.prefKey)
+  ) {
+    modEnter =
+      collected.bar.find((entry) => entry.fallback.shortcut === 'mod+enter') ??
+      orderedRows.find((entry) => entry.fallback.shortcut === 'mod+enter');
+  }
+
+  return {
+    bar: collected.bar,
+    row: orderedRows,
+    modEnter,
+  };
+}
+
+export function moveFallbackItem(
+  order: readonly string[],
+  key: string,
+  direction: FallbackMoveDirection,
+): string[] {
+  const index = order.indexOf(key);
+  if (index === -1) return [...order];
+  const target = direction === 'up' ? index - 1 : index + 1;
+  if (target < 0 || target >= order.length) return [...order];
+  const next = [...order];
+  const current = next[index]!;
+  next[index] = next[target]!;
+  next[target] = current;
+  return next;
+}
+
+function sameStringOrder(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+export function reorderVisibleFallbackKeys(
+  currentOrder: readonly string[],
+  visibleKeys: readonly string[],
+  defaultKeys: readonly string[],
+  key: string,
+  direction: FallbackMoveDirection,
+): string[] {
+  const movedVisible = moveFallbackItem(visibleKeys, key, direction);
+  if (sameStringOrder(movedVisible, visibleKeys)) {
+    return [...currentOrder];
+  }
+  const visibleSet = new Set(movedVisible);
+  const hiddenKeys = currentOrder.filter((entry) => !visibleSet.has(entry));
+  if (hiddenKeys.length === 0 && sameStringOrder(movedVisible, defaultKeys)) {
+    return [];
+  }
+  return [...movedVisible, ...hiddenKeys];
+}
+
+export function toggleFallbackDisabled(
+  disabled: readonly string[],
+  key: string,
+  enabled?: boolean,
+): string[] {
+  const normalized = normalizeKeyList(disabled);
+  const exists = normalized.includes(key);
+  const shouldDisable = enabled === undefined ? !exists : !enabled;
+  if (shouldDisable) {
+    return exists ? normalized : [...normalized, key];
+  }
+  return exists ? normalized.filter((item) => item !== key) : normalized;
+}
+
+export function hasCustomFallbackOrder(
+  prefs: FallbackPrefs,
+  defaultKeys?: readonly string[],
+): boolean {
+  if (prefs.order.length === 0) return false;
+  if (defaultKeys === undefined) return true;
+  if (defaultKeys.length <= 1) return false;
+  const ordered = orderFallbackEntries(
+    defaultKeys.map((prefKey) => ({ prefKey })),
+    prefs.order,
+  ).map((entry) => entry.prefKey);
+  return !sameStringOrder(ordered, defaultKeys);
+}
+
+export function resetFallbackOrder(prefs: FallbackPrefs): FallbackPrefs {
+  return {
+    version: FALLBACK_PREFS_VERSION,
+    order: [],
+    disabled: [...prefs.disabled],
+  };
+}
+
+export function resetFallbackPrefs(): FallbackPrefs {
+  return DEFAULT_FALLBACK_PREFS;
+}
+
 export function formatFallbackQuery(query: string): string {
   return query.replace(/\s+/gu, ' ').trim();
 }
@@ -129,6 +350,7 @@ export function collectFallbacks<Tool>(
       seen.add(key);
       const entry: ResolvedFallback<Tool> = {
         key,
+        prefKey: fallbackPreferenceKey(source, fallback.id),
         tool: source.tool,
         fallback,
       };

@@ -4396,5 +4396,12 @@
   "Yellow": "노랑",
   "Waiting for the desktop app to reconnect…": "데스크톱 앱이 다시 연결되기를 기다리는 중…",
   "This request targets another desktop device.": "이 요청은 다른 데스크톱 기기를 대상으로 합니다.",
-  "This request targets a connected Maka desktop device.": "이 요청은 연결된 Maka 데스크톱 기기를 대상으로 합니다."
+  "This request targets a connected Maka desktop device.": "이 요청은 연결된 Maka 데스크톱 기기를 대상으로 합니다.",
+  "Fallback commands": "대체 명령",
+  "Reset default order": "기본 순서로 복원",
+  "Move up": "위로 이동",
+  "Move down": "아래로 이동",
+  "Move {name} up": "{name} 위로 이동",
+  "Move {name} down": "{name} 아래로 이동",
+  "No fallback commands.": "사용 가능한 대체 명령이 없습니다."
 }

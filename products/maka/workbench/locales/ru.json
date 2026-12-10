@@ -4396,5 +4396,12 @@
   "Yellow": "Жёлтый",
   "Waiting for the desktop app to reconnect…": "Ожидание повторного подключения настольного приложения…",
   "This request targets another desktop device.": "Этот запрос относится к другому настольному устройству.",
-  "This request targets a connected Maka desktop device.": "Этот запрос относится к подключённому настольному устройству Maka."
+  "This request targets a connected Maka desktop device.": "Этот запрос относится к подключённому настольному устройству Maka.",
+  "Fallback commands": "Резервные команды",
+  "Reset default order": "Сбросить порядок",
+  "Move up": "Переместить вверх",
+  "Move down": "Переместить вниз",
+  "Move {name} up": "Переместить «{name}» вверх",
+  "Move {name} down": "Переместить «{name}» вниз",
+  "No fallback commands.": "Нет доступных резервных команд."
 }

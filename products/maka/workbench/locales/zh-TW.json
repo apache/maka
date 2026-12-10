@@ -4396,5 +4396,12 @@
   "Yellow": "黃色",
   "Waiting for the desktop app to reconnect…": "正在等待桌面端重新連線…",
   "This request targets another desktop device.": "此請求針對另一台桌面裝置。",
-  "This request targets a connected Maka desktop device.": "此請求針對已連線的 Maka 桌面裝置。"
+  "This request targets a connected Maka desktop device.": "此請求針對已連線的 Maka 桌面裝置。",
+  "Fallback commands": "回退命令",
+  "Reset default order": "恢復預設順序",
+  "Move up": "上移",
+  "Move down": "下移",
+  "Move {name} up": "將 {name} 上移",
+  "Move {name} down": "將 {name} 下移",
+  "No fallback commands.": "沒有可用的回退命令。"
 }

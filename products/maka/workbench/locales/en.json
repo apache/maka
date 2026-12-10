@@ -4396,5 +4396,12 @@
   "Yellow": "Yellow",
   "Waiting for the desktop app to reconnect…": "Waiting for the desktop app to reconnect…",
   "This request targets another desktop device.": "This request targets another desktop device.",
-  "This request targets a connected Maka desktop device.": "This request targets a connected Maka desktop device."
+  "This request targets a connected Maka desktop device.": "This request targets a connected Maka desktop device.",
+  "Fallback commands": "Fallback commands",
+  "Reset default order": "Reset default order",
+  "Move up": "Move up",
+  "Move down": "Move down",
+  "Move {name} up": "Move {name} up",
+  "Move {name} down": "Move {name} down",
+  "No fallback commands.": "No fallback commands."
 }

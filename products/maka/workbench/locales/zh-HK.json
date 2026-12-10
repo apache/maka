@@ -553,5 +553,7 @@
   "Clipboard history limit": "剪貼簿歷史保留數量",
   "Command shortcut · {command}": "命令快捷鍵 · {command}",
   "Quick launcher shortcut": "快捷啟動器快捷鍵",
-  "This request targets another desktop device.": "此請求針對另一部桌面裝置。"
+  "This request targets another desktop device.": "此請求針對另一部桌面裝置。",
+  "Reset default order": "重設預設次序",
+  "No fallback commands.": "暫無可用的回退命令。"
 }

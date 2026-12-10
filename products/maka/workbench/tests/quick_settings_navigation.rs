@@ -705,3 +705,68 @@ fn delayed_signal_does_not_starve_under_high_frequency_object_churn() {
     app.press("role:button[Set Worker Idle]").unwrap();
     app.wait_for("text:delayed-shown:false").unwrap();
 }
+
+#[test]
+fn quick_tools_settings_fallback_order_and_toggles_update_launcher_immediately() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/quick-fallback-prefs.tsx",
+        Size::new(px(900.0), px(900.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+
+    // Default deterministic order puts Ask Maka first when no regular result matches.
+    app.wait_for("text:Use \"rust\" with…").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:ask-maka:rust").unwrap();
+
+    // Open QuickToolsSettings, promote Google above Ask Maka, and disable Ask Maka.
+    app.press("role:button[Show settings]").unwrap();
+    app.wait_for("text:Fallback commands").unwrap();
+    app.wait_for("role:button[Move Google up]").unwrap();
+
+    app.press("role:button[Move Google up]").unwrap();
+    app.press("role:switch[Ask Maka]").unwrap();
+
+    // Persist check: stored prefs use stable packageId/toolId/id keys without random instance UUIDs.
+    app.press("role:button[Read storage]").unwrap();
+    app.wait_for("text:stored:{\"version\":1,\"order\":[\"maka.quick-library/links/google\",\"maka.quick-chat/tool/ask-maka\",\"maka.quick-library/links/github\"],\"disabled\":[\"maka.quick-chat/tool/ask-maka\"]}")
+        .unwrap();
+
+    // Switch back to Launcher: Google is now first and Enter runs it; Ask Maka is hidden.
+    app.press("role:button[Clear triggered]").unwrap();
+    app.press("role:button[Show launcher]").unwrap();
+    app.wait_for("text:Use \"rust\" with…").unwrap();
+    assert!(!app.shows("Ask Maka"));
+    assert!(app.shows("Google"));
+    assert!(app.shows("GitHub"));
+    app.press_key("enter").unwrap();
+    app.wait_for("text:triggered:google:rust").unwrap();
+
+    // Reset default order preserves disabled toggles, then disabling all row fallbacks hides the section
+    // while keeping the mod+enter bar fallback working.
+    app.press("role:button[Show settings]").unwrap();
+    app.wait_for("role:button[Reset default order]").unwrap();
+    app.press("role:button[Reset default order]").unwrap();
+    app.press("role:switch[Google]").unwrap();
+    app.press("role:switch[GitHub]").unwrap();
+
+    app.press("role:button[Clear triggered]").unwrap();
+    app.press("role:button[Show launcher]").unwrap();
+    app.wait_for("text:No matches.").unwrap();
+    assert!(!app.shows("Use \"rust\" with…"));
+    assert!(!app.shows("Ask Maka"));
+    assert!(!app.shows("Google"));
+    assert!(!app.shows("GitHub"));
+    assert!(app.shows("Quick question"));
+
+    app.press_key("enter").unwrap();
+    assert!(app.shows("triggered:none"));
+
+    app.press_key("mod+enter").unwrap();
+    app.wait_for("text:triggered:quick-qa:rust").unwrap();
+}

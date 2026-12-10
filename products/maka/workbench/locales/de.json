@@ -4396,5 +4396,12 @@
   "Yellow": "Gelb",
   "Waiting for the desktop app to reconnect…": "Warten auf die erneute Verbindung der Desktop-App…",
   "This request targets another desktop device.": "Diese Anfrage richtet sich an ein anderes Desktop-Gerät.",
-  "This request targets a connected Maka desktop device.": "Diese Anfrage richtet sich an ein verbundenes Maka-Desktop-Gerät."
+  "This request targets a connected Maka desktop device.": "Diese Anfrage richtet sich an ein verbundenes Maka-Desktop-Gerät.",
+  "Fallback commands": "Fallback-Befehle",
+  "Reset default order": "Standardreihenfolge wiederherstellen",
+  "Move up": "Nach oben verschieben",
+  "Move down": "Nach unten verschieben",
+  "Move {name} up": "{name} nach oben verschieben",
+  "Move {name} down": "{name} nach unten verschieben",
+  "No fallback commands.": "Keine Fallback-Befehle verfügbar."
 }

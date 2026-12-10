@@ -94,6 +94,7 @@ import { SettingsButton } from './SettingsPage';
 import { toolStoragePath, type ToolEntry } from './QuickCommands';
 import { entryMatch } from './quick-commands';
 import {
+  applyFallbackPrefs,
   buildSearchSections,
   collectFallbacks,
   EMPTY_FALLBACKS,
@@ -104,6 +105,7 @@ import {
   type FallbackSource,
   type LauncherSection,
 } from './quick-fallbacks';
+import { useFallbackPrefs } from './quickFallbackPrefs';
 import {
   quickPluginName,
   QuickToolSettings,
@@ -533,6 +535,7 @@ export function Launcher(props: {
   const problem = () => failure() ?? props.usage.failure();
 
   const { quick } = props;
+  const fallbackPrefs = useFallbackPrefs();
   const candidates = computed(() =>
     quick
       .attached()
@@ -623,7 +626,7 @@ export function Launcher(props: {
           fallbacks: (value) => getFallbacks.call(attached.handle, value),
         });
       }
-      return collectFallbacks(sources, text);
+      return applyFallbackPrefs(collectFallbacks(sources, text), fallbackPrefs.prefs());
     },
   );
   const barFallbacks = computed(() => collectedFallbacks().bar);
