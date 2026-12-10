@@ -20,6 +20,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  sanitizeExportHref,
+  sanitizeExportImgSrc,
+} from '../../../../plugins/shared/markdownHtml.ts';
+import {
   buildMessageExportHtml,
   buildSuggestedExportTitle,
   exportMessageFromBotMessage,
@@ -27,7 +31,10 @@ import {
   exportMessageFromRoomMessage,
   formatMessagesAsMarkdown,
   formatMessagesAsPlainText,
+  hasExportableMessageContent,
+  hasExportableMessages,
   markdownToPlainText,
+  sanitizeDownloadFilename,
 } from '../app/messageExport.ts';
 
 const SAMPLE_TS = Date.UTC(2026, 11, 10, 9, 30, 0);
@@ -179,7 +186,7 @@ test('markdownToPlainText strips syntax while preserving code blocks and readabl
   );
 });
 
-test('buildSuggestedExportTitle prefers conversation title then first plain line then fallback', () => {
+test('buildSuggestedExportTitle and sanitizeDownloadFilename handle edge cases safely', () => {
   assert.equal(
     buildSuggestedExportTitle([{ role: 'user', author: 'You', markdown: '# Hello' }], 'My Thread'),
     'My Thread',
@@ -194,9 +201,49 @@ test('buildSuggestedExportTitle prefers conversation title then first plain line
     buildSuggestedExportTitle([{ role: 'user', author: 'You', markdown: '   ' }]),
     'maka-message',
   );
+
+  assert.equal(sanitizeDownloadFilename('a/b:c*d?e"f<g>h|i'), 'a-b-c-d-e-f-g-h-i');
+  assert.equal(sanitizeDownloadFilename('CON'), 'maka-message');
+  assert.equal(sanitizeDownloadFilename('nul.txt'), 'maka-message');
+  assert.equal(sanitizeDownloadFilename('...'), 'maka-message');
+  const dotAtBoundary = `${'a'.repeat(79)}.suffix`;
+  assert.equal(sanitizeDownloadFilename(dotAtBoundary), 'a'.repeat(79));
 });
 
-test('buildMessageExportHtml escapes XSS payloads, strips unsafe schemes, and renders light/dark cards', () => {
+test('hasExportableMessageContent and hasExportableMessages reject blank messages', () => {
+  assert.equal(hasExportableMessageContent({ markdown: '   \n\t  ' }), false);
+  assert.equal(hasExportableMessageContent({ markdown: '', attachments: [] }), false);
+  assert.equal(hasExportableMessageContent({ markdown: 'Hello' }), true);
+  assert.equal(
+    hasExportableMessageContent({ markdown: '  ', attachments: [{ name: 'a.txt' }] }),
+    true,
+  );
+  assert.equal(hasExportableMessages([{ markdown: '  ' }]), false);
+  assert.equal(hasExportableMessages([{ markdown: '  ' }, { markdown: 'ok' }]), true);
+});
+
+test('sanitizeExportHref and sanitizeExportImgSrc block local paths, SSRF URLs, protocol-relative URLs, SVG data URIs, and control chars', () => {
+  assert.equal(
+    sanitizeExportHref('https://example.com/a?x=1&y=2'),
+    'https://example.com/a?x=1&y=2',
+  );
+  assert.equal(sanitizeExportHref('//attacker.example/share'), null);
+  assert.equal(sanitizeExportHref('/safe/path\u0007'), null);
+  assert.equal(sanitizeExportHref('#section\u0000'), null);
+  assert.equal(sanitizeExportHref('javascript:alert(1)'), null);
+
+  assert.equal(sanitizeExportImgSrc('data:image/png;base64,AAAA'), 'data:image/png;base64,AAAA');
+  assert.equal(sanitizeExportImgSrc('data:image/svg+xml;base64,PHN2Zz4='), null);
+  assert.equal(sanitizeExportImgSrc('https://attacker.example/pixel.png'), null);
+  assert.equal(sanitizeExportImgSrc('http://127.0.0.1:8080/internal.png'), null);
+  assert.equal(sanitizeExportImgSrc('http://169.254.169.254/latest/meta-data/'), null);
+  assert.equal(sanitizeExportImgSrc('/Users/victim/Desktop/secret.png'), null);
+  assert.equal(sanitizeExportImgSrc('../../../../etc/passwd'), null);
+  assert.equal(sanitizeExportImgSrc('//attacker.example/smb/leak.png'), null);
+  assert.equal(sanitizeExportImgSrc('file:///etc/passwd'), null);
+});
+
+test('buildMessageExportHtml enforces strict data-only image CSP, blocks remote/local images, and renders light/dark cards', () => {
   const malicious = [
     {
       role: 'user',
@@ -205,8 +252,14 @@ test('buildMessageExportHtml escapes XSS payloads, strips unsafe schemes, and re
       timestamp: SAMPLE_TS,
       markdown: [
         '<script>alert("xss")</script>',
-        'Click [bad](javascript:alert(1)) or [ok](https://example.com?a=1&b=2).',
-        '![badimg](javascript:alert(2))',
+        'Click [bad](javascript:alert(1)), [proto](//attacker.example/x), or [ok](https://example.com?a=1&b=2).',
+        '![tracking](https://attacker.example/pixel.png)',
+        '![loopback](http://127.0.0.1:8080/secret.png)',
+        '![metadata](http://169.254.169.254/latest/meta-data/)',
+        '![local](/Users/victim/Desktop/secret.png)',
+        '![smb](//attacker.example/share/leak.png)',
+        '![svgxss](data:image/svg+xml;base64,PHN2Zz4=)',
+        '![inline-ok](data:image/png;base64,AAAA)',
         '```ts"onclick="alert(1)',
         'const tag = "<img src=x onerror=alert(1)>";',
         '```',
@@ -236,9 +289,21 @@ test('buildMessageExportHtml escapes XSS payloads, strips unsafe schemes, and re
 
   assert.ok(lightHtml.includes('data-theme="light"'));
   assert.ok(lightHtml.includes('id="export-root"'));
-  assert.ok(lightHtml.includes("default-src 'none'"));
+  assert.ok(
+    lightHtml.includes("content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\""),
+  );
+  assert.ok(!lightHtml.includes('img-src data: https:'));
   assert.ok(!lightHtml.includes('<script>alert'));
   assert.ok(!lightHtml.includes('javascript:alert'));
+  assert.ok(!lightHtml.includes('src="https://attacker.example'));
+  assert.ok(!lightHtml.includes('src="http://127.0.0.1'));
+  assert.ok(!lightHtml.includes('src="http://169.254.169.254'));
+  assert.ok(!lightHtml.includes('src="/Users/victim'));
+  assert.ok(!lightHtml.includes('src="//attacker.example'));
+  assert.ok(!lightHtml.includes('src="data:image/svg+xml'));
+  assert.ok(!lightHtml.includes('href="//attacker.example'));
+  assert.ok(lightHtml.includes('src="data:image/png;base64,AAAA"'));
+  assert.ok(lightHtml.includes('tracking'));
   assert.ok(lightHtml.includes('&lt;script&gt;title&lt;/script&gt;'));
   assert.ok(lightHtml.includes('&lt;b&gt;Mallory&lt;/b&gt;'));
   assert.ok(lightHtml.includes('href="https://example.com?a=1&amp;b=2"'));

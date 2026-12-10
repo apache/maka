@@ -4327,5 +4327,6 @@
   "No supported browser found to save an image — opened the HTML version in your browser.": "이미지를 저장할 지원 브라우저를 찾지 못해 브라우저에서 HTML 버전을 열었습니다.",
   "Saving as an image requires the desktop app — downloaded an HTML file instead.": "이미지로 저장하려면 데스크톱 앱이 필요합니다. 대신 HTML 파일을 다운로드했습니다.",
   "Copying as an image requires the desktop app.": "이미지로 복사하려면 데스크톱 앱이 필요합니다.",
-  "Could not export message.": "메시지를 내보낼 수 없습니다."
+  "Could not export message.": "메시지를 내보낼 수 없습니다.",
+  "Rendering image…": "이미지를 생성하는 중…"
 }

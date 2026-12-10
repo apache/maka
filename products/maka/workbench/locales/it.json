@@ -4327,5 +4327,6 @@
   "No supported browser found to save an image — opened the HTML version in your browser.": "Nessun browser supportato trovato per salvare l’immagine: è stata aperta la versione HTML nel browser.",
   "Saving as an image requires the desktop app — downloaded an HTML file instead.": "Il salvataggio come immagine richiede l’app desktop: è stato scaricato un file HTML.",
   "Copying as an image requires the desktop app.": "La copia come immagine richiede l’app desktop.",
-  "Could not export message.": "Impossibile esportare il messaggio."
+  "Could not export message.": "Impossibile esportare il messaggio.",
+  "Rendering image…": "Generazione dell’immagine…"
 }

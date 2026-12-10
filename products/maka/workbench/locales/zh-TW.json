@@ -4327,5 +4327,6 @@
   "No supported browser found to save an image — opened the HTML version in your browser.": "找不到可用的瀏覽器來儲存圖片，已在瀏覽器中開啟網頁版卡片。",
   "Saving as an image requires the desktop app — downloaded an HTML file instead.": "儲存為圖片需要使用桌面應用程式，已改為下載 HTML 檔案。",
   "Copying as an image requires the desktop app.": "複製為圖片需要使用桌面應用程式。",
-  "Could not export message.": "無法匯出訊息。"
+  "Could not export message.": "無法匯出訊息。",
+  "Rendering image…": "正在產生圖片…"
 }

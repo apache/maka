@@ -635,6 +635,11 @@ export function MessageRow({
         const canExport = () => {
           const current = row();
           if (current.field !== 'body') return false;
+          const hasContent =
+            current.text.trim().length > 0 ||
+            (current.attachments?.length ?? 0) > 0 ||
+            (current.totalBytes ?? 0) > 0;
+          if (!hasContent) return false;
           if (current.role === 'user') return true;
           if (current.role === 'assistant') {
             return Boolean(localQuickReply || replyActions());
@@ -819,10 +824,12 @@ export function MessageRow({
                                         through={through}
                                         menu={menu}
                                       />
-                                      <MessageExportButton
-                                        resolveMessages={resolveExport}
-                                        conversationTitle={conversationTitle}
-                                      />
+                                      <If when={canExport()}>
+                                        <MessageExportButton
+                                          resolveMessages={resolveExport}
+                                          conversationTitle={conversationTitle}
+                                        />
+                                      </If>
                                     </>
                                   }
                                 >
@@ -861,11 +868,13 @@ export function MessageRow({
                           <CompactReplyFooter
                             copy={<LocalMessageCopy text={() => row().text} />}
                             extra={
-                              <MessageExportButton
-                                compact
-                                resolveMessages={resolveExport}
-                                conversationTitle={conversationTitle}
-                              />
+                              <If when={canExport()}>
+                                <MessageExportButton
+                                  compact
+                                  resolveMessages={resolveExport}
+                                  conversationTitle={conversationTitle}
+                                />
+                              </If>
                             }
                             at={row().timestamp}
                             metrics={() => replyMetrics(row())}
@@ -1105,11 +1114,13 @@ export function MessageRow({
                               through={through}
                               menu={menu}
                             />
-                            <MessageExportButton
-                              compact={compactChat}
-                              resolveMessages={resolveExport}
-                              conversationTitle={conversationTitle}
-                            />
+                            <If when={canExport()}>
+                              <MessageExportButton
+                                compact={compactChat}
+                                resolveMessages={resolveExport}
+                                conversationTitle={conversationTitle}
+                              />
+                            </If>
                             <If when={quoteMessage !== undefined}>
                               <MessageQuote
                                 compact={compactChat}
@@ -1128,11 +1139,13 @@ export function MessageRow({
                         }
                       >
                         <LocalMessageCopy user text={() => row().text} />
-                        <MessageExportButton
-                          compact
-                          resolveMessages={resolveExport}
-                          conversationTitle={conversationTitle}
-                        />
+                        <If when={canExport()}>
+                          <MessageExportButton
+                            compact
+                            resolveMessages={resolveExport}
+                            conversationTitle={conversationTitle}
+                          />
+                        </If>
                       </If>
                       {editMessage?.(row, () => rowKey(row()), menu)}
                     </View>

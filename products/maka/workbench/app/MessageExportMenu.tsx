@@ -24,6 +24,7 @@ import type { BotTranscriptMessage } from './botTranscript';
 import type { Row } from './history';
 import { useHost, type Host } from './host';
 import { Icon } from './Icon';
+import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { loadDiagramSvg } from './MermaidView';
 import { readOriginal, type OriginalMessage } from './MessageCopy';
@@ -35,6 +36,8 @@ import {
   exportMessageFromRoomMessage,
   formatMessagesAsMarkdown,
   formatMessagesAsPlainText,
+  hasExportableMessages,
+  sanitizeDownloadFilename,
   type ExportMessage,
 } from './messageExport';
 import { errorText, renderText } from './text';
@@ -223,10 +226,11 @@ export function createMessageExporter(
     busy.set(true);
     try {
       const messages = await resolveMessages(() => alive);
-      if (!alive || !messages || messages.length === 0) return;
+      if (!alive || !messages || !hasExportableMessages(messages)) return;
 
       const title = conversationTitle?.();
       const suggestedTitle = buildSuggestedExportTitle(messages, title);
+      const downloadStem = sanitizeDownloadFilename(suggestedTitle);
 
       if (format === 'markdown' || format === 'text') {
         const isMarkdown = format === 'markdown';
@@ -259,7 +263,7 @@ export function createMessageExporter(
         } else {
           const ext = isMarkdown ? 'md' : 'txt';
           const mime = isMarkdown ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8';
-          if (triggerWebDownload(`${suggestedTitle}.${ext}`, content, mime)) {
+          if (triggerWebDownload(`${downloadStem}.${ext}`, content, mime)) {
             toast.show({
               id: 'message.export',
               tone: 'info',
@@ -282,6 +286,13 @@ export function createMessageExporter(
       });
 
       if (host.exportMessageImage) {
+        if (format === 'copy_image') {
+          toast.show({
+            id: 'message.export',
+            tone: 'info',
+            message: tr('Rendering image…'),
+          });
+        }
         const res = await host.exportMessageImage(
           format === 'copy_image' ? 'copy' : 'save',
           suggestedTitle,
@@ -320,7 +331,7 @@ export function createMessageExporter(
           });
         }
       } else if (format === 'save_image') {
-        if (triggerWebDownload(`${suggestedTitle}.html`, html, 'text/html;charset=utf-8')) {
+        if (triggerWebDownload(`${downloadStem}.html`, html, 'text/html;charset=utf-8')) {
           toast.show({
             id: 'message.export',
             tone: 'info',
@@ -502,7 +513,9 @@ export function MessageExportButton(props: {
             flexShrink: 0,
           }}
         >
-          <Icon name="download" color={C.muted} />
+          <If when={exporter.busy()} else={<Icon name="download" color={C.muted} />}>
+            <LoadingIndicator size={14} color={C.muted} label={tr('Exporting…')} />
+          </If>
         </Button>
       }
     >

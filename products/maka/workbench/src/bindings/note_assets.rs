@@ -18,8 +18,9 @@
  */
 
 use super::browser_export::{
-    TempDirGuard, TempFileGuard, create_private_file, ensure_private_dir, file_url_for_path,
-    find_headless_browser, run_headless_command, sanitize_export_stem, sweep_stale_export_previews,
+    TempDirGuard, TempFileGuard, create_private_file, enforce_export_html_csp, ensure_private_dir,
+    file_url_for_path, find_headless_browser, headless_browser_args, run_headless_command,
+    sanitize_export_stem, sweep_stale_export_previews,
 };
 use super::{require_contract, resources};
 use base64::Engine as _;
@@ -664,13 +665,14 @@ pub(super) async fn export_note_document(
         .map_err(|_| "Probe local browser failed".to_owned())?;
     let export_dir = cache_dir()?.join("exports");
     let tmp_html = export_dir.join(format!("maka-export-{}.html", Uuid::now_v7().simple()));
+    let hardened_html = enforce_export_html_csp(&html, "")?;
     let tmp_write = tmp_html.clone();
     let export_dir_write = export_dir.clone();
     tokio::task::spawn_blocking(move || {
         ensure_private_dir(&export_dir_write)?;
         sweep_stale_export_previews(&export_dir_write);
         let mut f = create_private_file(&tmp_write)?;
-        f.write_all(html.as_bytes())
+        f.write_all(hardened_html.as_bytes())
             .map_err(|e| format!("Write temporary HTML: {e}"))
     })
     .await
@@ -685,22 +687,13 @@ pub(super) async fn export_note_document(
             tokio::task::spawn_blocking(move || TempDirGuard::create_private(profile_create))
                 .await
                 .map_err(|_| "Prepare PDF renderer profile failed".to_owned())??;
-        let mut profile_arg = OsString::from("--user-data-dir=");
-        profile_arg.push(profile_dir.as_os_str());
         let mut pdf_arg = OsString::from("--print-to-pdf=");
         pdf_arg.push(target_path.as_os_str());
         let url_arg = file_url_for_path(&tmp_html)?;
-        let args = [
-            OsString::from("--headless=new"),
-            OsString::from("--disable-gpu"),
-            OsString::from("--no-first-run"),
-            OsString::from("--no-default-browser-check"),
-            OsString::from("--disable-extensions"),
-            OsString::from("--no-pdf-header-footer"),
-            profile_arg,
-            pdf_arg,
-            OsString::from(url_arg),
-        ];
+        let mut args = headless_browser_args(&profile_dir);
+        args.push(OsString::from("--no-pdf-header-footer"));
+        args.push(pdf_arg);
+        args.push(OsString::from(url_arg));
         let out = run_headless_command(
             &chrome,
             &args,

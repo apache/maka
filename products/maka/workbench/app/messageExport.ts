@@ -228,18 +228,44 @@ function resolveConversationTitle(messages: readonly ExportMessage[], override?:
   return '';
 }
 
+export function hasExportableMessageContent(
+  message: Pick<ExportMessage, 'markdown' | 'attachments'>,
+): boolean {
+  return message.markdown.trim().length > 0 || (message.attachments?.length ?? 0) > 0;
+}
+
+export function hasExportableMessages(
+  messages: readonly Pick<ExportMessage, 'markdown' | 'attachments'>[],
+): boolean {
+  return messages.some(hasExportableMessageContent);
+}
+
+export function sanitizeDownloadFilename(raw: string, fallback = 'maka-message'): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 80)
+    .trim()
+    .replace(/^\.+|\.+$/g, '');
+  if (!cleaned || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(cleaned)) {
+    return fallback;
+  }
+  return cleaned;
+}
+
 function stripInlineMarkdown(raw: string): string {
   let text = raw;
   // Unwrap inline code spans first so markers inside code are preserved verbatim.
   text = text.replace(/`([^`]+)`/g, '$1');
-  // Images: keep alt text or fall back to URL when http(s).
   text = text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string, url: string) => {
     const cleanAlt = alt.trim();
     if (cleanAlt) return cleanAlt;
     const cleanUrl = url.trim();
     return /^https?:\/\//i.test(cleanUrl) ? cleanUrl : '';
   });
-  // Links: keep label, append http(s) URL when it adds information; drop internal maka:// URIs.
   text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, url: string) => {
     const cleanLabel = label.trim();
     const cleanUrl = url.trim();
@@ -248,14 +274,12 @@ function stripInlineMarkdown(raw: string): string {
     }
     return cleanLabel;
   });
-  // Emphasis and strikethrough.
   text = text.replace(/\*\*\*(.+?)\*\*\*/g, '$1');
   text = text.replace(/\*\*(.+?)\*\*/g, '$1');
   text = text.replace(/__(.+?)__/g, '$1');
   text = text.replace(/~~(.+?)~~/g, '$1');
   text = text.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, '$1');
   text = text.replace(/(?<![\w\\])_(?!_)(.+?)(?<!_)_(?!\w)/g, '$1');
-  // CommonMark backslash escapes.
   text = text.replace(/\\([\\`*_{}\[\]()#+\-.!|>~])/g, '$1');
   return text;
 }
@@ -573,7 +597,7 @@ export function buildMessageExportHtml(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=720, initial-scale=1" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;" />
   <title>${escHtml(docTitle)}</title>
   <style>
     :root { color-scheme: ${palette.scheme}; }

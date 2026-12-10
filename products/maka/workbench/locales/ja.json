@@ -4327,5 +4327,6 @@
   "No supported browser found to save an image — opened the HTML version in your browser.": "画像を保存できる対応ブラウザが見つからないため、HTML 版をブラウザで開きました。",
   "Saving as an image requires the desktop app — downloaded an HTML file instead.": "画像として保存するにはデスクトップアプリが必要です。代わりに HTML ファイルをダウンロードしました。",
   "Copying as an image requires the desktop app.": "画像としてコピーするにはデスクトップアプリが必要です。",
-  "Could not export message.": "メッセージをエクスポートできませんでした。"
+  "Could not export message.": "メッセージをエクスポートできませんでした。",
+  "Rendering image…": "画像を生成しています…"
 }

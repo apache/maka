@@ -4327,5 +4327,6 @@
   "No supported browser found to save an image — opened the HTML version in your browser.": "Не найден поддерживаемый браузер для сохранения изображения — HTML-версия открыта в браузере.",
   "Saving as an image requires the desktop app — downloaded an HTML file instead.": "Для сохранения в виде изображения требуется настольное приложение — вместо этого загружен HTML-файл.",
   "Copying as an image requires the desktop app.": "Для копирования в виде изображения требуется настольное приложение.",
-  "Could not export message.": "Не удалось экспортировать сообщение."
+  "Could not export message.": "Не удалось экспортировать сообщение.",
+  "Rendering image…": "Создание изображения…"
 }

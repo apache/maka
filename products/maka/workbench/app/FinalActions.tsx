@@ -185,21 +185,32 @@ export function FinalActions(props: {
       menu={props.menu}
     />
   );
+  const canExport = () => {
+    if (target() === null) return false;
+    const current = props.row();
+    return (
+      current.text.trim().length > 0 ||
+      (current.attachments?.length ?? 0) > 0 ||
+      (current.totalBytes ?? 0) > 0
+    );
+  };
   const exportAction = () => (
-    <MessageExportButton
-      compact={props.compact}
-      disabled={target() === null}
-      conversationTitle={props.conversationTitle}
-      resolveMessages={(current) =>
-        resolveHistoryExportMessages(host, props.row(), {
-          sessionId: props.sessionId,
-          ownerKey: props.ownerKey(),
-          through: props.through(),
-          conversationTitle: props.conversationTitle?.(),
-          current,
-        })
-      }
-    />
+    <If when={canExport()}>
+      <MessageExportButton
+        compact={props.compact}
+        disabled={target() === null}
+        conversationTitle={props.conversationTitle}
+        resolveMessages={(current) =>
+          resolveHistoryExportMessages(host, props.row(), {
+            sessionId: props.sessionId,
+            ownerKey: props.ownerKey(),
+            through: props.through(),
+            conversationTitle: props.conversationTitle?.(),
+            current,
+          })
+        }
+      />
+    </If>
   );
   const quote = () =>
     props.quote ? (

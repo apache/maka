@@ -25,9 +25,15 @@ export function escHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const SAFE_BITMAP_DATA_URI_RE =
+  /^data:image\/(png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
+
 export function sanitizeExportHref(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  // Reject protocol-relative URLs (//host/...) which resolve to network or SMB paths under file://.
+  if (trimmed.startsWith('//')) return null;
   if (
     trimmed.startsWith('#') ||
     trimmed.startsWith('/') ||
@@ -38,7 +44,7 @@ export function sanitizeExportHref(rawUrl: string): string | null {
   }
   const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
   if (!schemeMatch) {
-    return /[\u0000-\u001f]/.test(trimmed) ? null : trimmed;
+    return trimmed;
   }
   const scheme = schemeMatch[1]!.toLowerCase();
   if (scheme === 'http' || scheme === 'https' || scheme === 'mailto') {
@@ -47,11 +53,17 @@ export function sanitizeExportHref(rawUrl: string): string | null {
   return null;
 }
 
-export function sanitizeExportImgSrc(rawUrl: string): string | null {
+export function sanitizeExportImgSrc(
+  rawUrl: string,
+  options: { allowHttp?: boolean } = {},
+): string | null {
   const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('data:image/')) return trimmed;
-  return sanitizeExportHref(trimmed);
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  if (SAFE_BITMAP_DATA_URI_RE.test(trimmed)) return trimmed;
+  if (options.allowHttp && /^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
 }
 
 export function formatTextEmphases(raw: string): string {
@@ -70,6 +82,7 @@ export interface InlineMarkdownOptions {
   renderMathSvg?: (tex: string, display: boolean) => string | null;
   onImageAssetUri?: (uri: string) => void;
   enableWikilinks?: boolean;
+  allowHttpImages?: boolean;
 }
 
 export interface MarkdownHtmlOptions extends InlineMarkdownOptions {
@@ -101,7 +114,7 @@ export function renderInlineMarkdown(raw: string, options: InlineMarkdownOptions
       const rawUrl = (match[4] ?? '').trim();
       if (rawUrl.startsWith('note-asset://')) options.onImageAssetUri?.(rawUrl);
       const resolved = assets.get(rawUrl) ?? rawUrl;
-      const safeSrc = sanitizeExportImgSrc(resolved);
+      const safeSrc = sanitizeExportImgSrc(resolved, { allowHttp: options.allowHttpImages });
       if (safeSrc) {
         out += `<img src="${escHtml(safeSrc)}" alt="${escHtml(alt)}" />`;
       } else {

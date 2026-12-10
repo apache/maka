@@ -17,17 +17,29 @@
  * under the License.
  */
 
+use regex::Regex;
 use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::LazyLock,
     time::Duration,
 };
 use tokio::io::AsyncReadExt as _;
 
 const MAX_CAPTURED_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CAPTURED_STDERR_BYTES: usize = 64 * 1024;
+
+static META_CSP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy)[^>]*>"#,
+    )
+    .expect("valid CSP meta regex")
+});
+
+static HEAD_OPEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<head\b[^>]*>").expect("valid head regex"));
 
 pub(super) fn file_url_for_path(path: &Path) -> Result<String, String> {
     url::Url::from_file_path(path)
@@ -66,6 +78,18 @@ pub(super) fn create_private_file(path: &Path) -> Result<fs::File, String> {
         .map_err(|e| format!("Create private temp file: {e}"))
 }
 
+fn remove_dir_all_with_retry(path: &Path) {
+    // Windows Chromium child processes can briefly retain handles on profile files after exit.
+    const BACKOFF_MS: [u64; 3] = [25, 50, 100];
+    for delay in BACKOFF_MS {
+        if fs::remove_dir_all(path).is_ok() || !path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+    }
+    let _ = fs::remove_dir_all(path);
+}
+
 pub(super) struct TempFileGuard(Option<PathBuf>);
 
 impl TempFileGuard {
@@ -102,10 +126,7 @@ impl TempDirGuard {
         let Some(path) = self.0.take() else {
             return;
         };
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = fs::remove_dir_all(path);
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || remove_dir_all_with_retry(&path)).await;
     }
 }
 
@@ -114,9 +135,7 @@ impl Drop for TempDirGuard {
         let Some(path) = self.0.take() else {
             return;
         };
-        let cleanup = move || {
-            let _ = fs::remove_dir_all(path);
-        };
+        let cleanup = move || remove_dir_all_with_retry(&path);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(cleanup);
         } else {
@@ -203,12 +222,57 @@ pub(super) fn sanitize_export_stem(raw: &str, fallback: &str) -> String {
         })
         .collect();
     let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim().trim_matches('.');
-    if trimmed.is_empty() || is_windows_reserved_device_name(trimmed) {
+    let truncated: String = collapsed
+        .trim()
+        .trim_matches('.')
+        .chars()
+        .take(80)
+        .collect();
+    // Re-trim after truncation so Windows file creation never sees trailing spaces or dots.
+    let final_stem = truncated.trim().trim_matches('.');
+    if final_stem.is_empty() || is_windows_reserved_device_name(final_stem) {
         fallback.to_owned()
     } else {
-        trimmed.chars().take(80).collect()
+        final_stem.to_owned()
     }
+}
+
+pub(super) fn enforce_export_html_csp(
+    raw_html: &str,
+    extra_directives: &str,
+) -> Result<String, String> {
+    let stripped = META_CSP_RE.replace_all(raw_html, "");
+    let Some(head_match) = HEAD_OPEN_RE.find(&stripped) else {
+        return Err("Export HTML is missing a <head> element".to_owned());
+    };
+    let meta = format!(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';{extra_directives} style-src 'unsafe-inline'; img-src data:;\" />"
+    );
+    let insert_at = head_match.end();
+    let mut out = String::with_capacity(stripped.len() + meta.len() + 1);
+    out.push_str(&stripped[..insert_at]);
+    out.push_str(&meta);
+    out.push_str(&stripped[insert_at..]);
+    Ok(out)
+}
+
+pub(super) fn headless_browser_args(profile_dir: &Path) -> Vec<OsString> {
+    let mut profile_arg = OsString::from("--user-data-dir=");
+    profile_arg.push(profile_dir.as_os_str());
+    vec![
+        OsString::from("--headless=new"),
+        OsString::from("--disable-gpu"),
+        OsString::from("--no-first-run"),
+        OsString::from("--no-default-browser-check"),
+        OsString::from("--disable-extensions"),
+        OsString::from("--disable-background-networking"),
+        OsString::from("--hide-scrollbars"),
+        // Fail-closed process-level network isolation so untrusted HTML cannot reach remote or loopback hosts.
+        OsString::from("--host-resolver-rules=MAP * ~NOTFOUND"),
+        OsString::from("--proxy-server=http://127.0.0.1:0"),
+        OsString::from("--proxy-bypass-list=<-loopback>"),
+        profile_arg,
+    ]
 }
 
 fn find_first_existing(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -388,7 +452,7 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn sanitize_export_stem_strips_illegal_chars_and_reserved_names() {
+    fn sanitize_export_stem_strips_illegal_chars_reserved_names_and_post_truncation_dots() {
         assert_eq!(
             sanitize_export_stem("  Hello / World: *?  ", "msg"),
             "Hello - World- --"
@@ -409,6 +473,27 @@ mod tests {
         let long_title = "测".repeat(120);
         let truncated = sanitize_export_stem(&long_title, "maka-message");
         assert_eq!(truncated.chars().count(), 80);
+
+        let boundary_dot = format!("{}.tail", "a".repeat(79));
+        let cleaned_dot = sanitize_export_stem(&boundary_dot, "maka-message");
+        assert!(!cleaned_dot.ends_with('.'));
+        assert_eq!(cleaned_dot.len(), 79);
+
+        let boundary_space = format!("{} tail", "b".repeat(79));
+        let cleaned_space = sanitize_export_stem(&boundary_space, "maka-message");
+        assert!(!cleaned_space.ends_with(' '));
+        assert_eq!(cleaned_space.len(), 79);
+    }
+
+    #[test]
+    fn enforce_export_html_csp_replaces_untrusted_csp_and_fails_closed_without_head() {
+        let untrusted = r#"<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-inline'" /></head><body>hi</body></html>"#;
+        let hardened = enforce_export_html_csp(untrusted, "").expect("hardened html");
+        assert!(!hardened.contains("default-src *"));
+        assert!(hardened.contains(
+            r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;" />"#
+        ));
+        assert!(enforce_export_html_csp("<html><body>no head</body></html>", "").is_err());
     }
 
     #[test]
@@ -438,5 +523,36 @@ mod tests {
         assert!(dir.exists());
         guard.remove().await;
         assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn run_headless_command_kills_and_reaps_timed_out_child() {
+        #[cfg(unix)]
+        let (bin, args) = (PathBuf::from("/bin/sleep"), vec![OsString::from("10")]);
+        #[cfg(windows)]
+        let (bin, args) = (
+            PathBuf::from("cmd"),
+            vec![
+                OsString::from("/C"),
+                OsString::from("ping -n 10 127.0.0.1 >nul"),
+            ],
+        );
+
+        let started = std::time::Instant::now();
+        let err = run_headless_command(
+            &bin,
+            &args,
+            Duration::from_millis(150),
+            false,
+            "timeout probe",
+        )
+        .await
+        .err()
+        .expect("slow child should time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed-out child was not killed promptly"
+        );
     }
 }

@@ -387,7 +387,8 @@ export function RoomMessageRow(props: {
         </If>
         <If
           when={
-            Boolean(props.message().content.text) || props.message().content.attachments.length > 0
+            props.message().content.text.trim().length > 0 ||
+            props.message().content.attachments.length > 0
           }
         >
           <MessageExportSubmenu
