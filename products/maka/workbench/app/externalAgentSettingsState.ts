@@ -48,6 +48,14 @@ type Binding = { kind: 'current' | 'refreshing' } | { kind: 'failed'; message: s
 class BasisMismatchError extends UiError {}
 export type ExternalAgentAction = { view: number };
 
+type CustomAcpSnapshot = {
+  name: string;
+  executable: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled: boolean;
+};
+
 export type CustomAcpEditorState = {
   mode: 'add' | 'edit';
   basis: Basis;
@@ -56,7 +64,7 @@ export type CustomAcpEditorState = {
   executable: string;
   argsText: string;
   envText: string;
-  originalEnv: Record<string, string>;
+  original: CustomAcpSnapshot | null;
   envDirty: boolean;
   enabled: boolean;
   wasEnabled: boolean;
@@ -540,6 +548,43 @@ export function createExternalAgentSettings(
     }
     return all;
   };
+  const readAcpSnapshot = async (
+    targetBasis: Basis,
+    id: string,
+    fallbackName: string,
+    fallbackEnabled: boolean,
+  ): Promise<CustomAcpSnapshot> => {
+    const agentPath = targetBasis.target.instance.path.concat('acpAgents', id);
+    const fields = await readSettingsFields(targetBasis, agentPath);
+    const byKey = new Map(fields.map((field) => [field.key, field]));
+    const readText = (key: string) => {
+      const val = byKey.get(key)?.value;
+      return val?.kind === 'text' ? val.text : '';
+    };
+    const enabledVal = byKey.get('enabled')?.value;
+    const enabled = enabledVal?.kind === 'boolean' ? enabledVal.value : fallbackEnabled;
+    const args: string[] = [];
+    if (byKey.get('args')?.kind === 'array') {
+      const argFields = await readSettingsFields(targetBasis, agentPath.concat('args'));
+      for (const f of argFields) {
+        if (f.value?.kind === 'text') args.push(f.value.text);
+      }
+    }
+    const env: Record<string, string> = {};
+    if (byKey.get('env')?.kind === 'object') {
+      const envFields = await readSettingsFields(targetBasis, agentPath.concat('env'));
+      for (const f of envFields) {
+        if (f.value?.kind === 'text') env[f.key] = f.value.text;
+      }
+    }
+    return {
+      name: readText('name') || fallbackName,
+      executable: readText('executable'),
+      args,
+      env,
+      enabled,
+    };
+  };
   const openAddAcp = (request: ExternalAgentAction) => {
     if (!current(request) || disabled() || !basis()) return;
     view.set(view() + 1);
@@ -551,7 +596,7 @@ export function createExternalAgentSettings(
       executable: '',
       argsText: '',
       envText: '',
-      originalEnv: {},
+      original: null,
       envDirty: false,
       enabled: true,
       wasEnabled: false,
@@ -567,44 +612,22 @@ export function createExternalAgentSettings(
     void (async () => {
       try {
         readFailure.set(null);
-        const agentPath = original.target.instance.path.concat('acpAgents', item.id);
-        const fields = await readSettingsFields(original, agentPath);
-        const byKey = new Map(fields.map((field) => [field.key, field]));
-        const readText = (key: string) => {
-          const val = byKey.get(key)?.value;
-          return val?.kind === 'text' ? val.text : '';
-        };
-        const enabledVal = byKey.get('enabled')?.value;
-        const enabled = enabledVal?.kind === 'boolean' ? enabledVal.value : item.enabled;
-        const args: string[] = [];
-        if (byKey.get('args')?.kind === 'array') {
-          const argFields = await readSettingsFields(original, agentPath.concat('args'));
-          for (const f of argFields) {
-            if (f.value?.kind === 'text') args.push(f.value.text);
-          }
-        }
-        const env: Record<string, string> = {};
-        if (byKey.get('env')?.kind === 'object') {
-          const envFields = await readSettingsFields(original, agentPath.concat('env'));
-          for (const f of envFields) {
-            if (f.value?.kind === 'text') env[f.key] = f.value.text;
-          }
-        }
+        const snapshot = await readAcpSnapshot(original, item.id, item.name, item.enabled);
         if (!current(request)) return;
         view.set(view() + 1);
         editor.set({
           mode: 'edit',
           basis: original,
           id: item.id,
-          name: readText('name') || item.name,
-          executable: readText('executable'),
-          argsText: formatCommandArgs(args),
-          envText: formatEnvLines(env),
-          originalEnv: env,
+          name: snapshot.name,
+          executable: snapshot.executable,
+          argsText: formatCommandArgs(snapshot.args),
+          envText: formatEnvLines(snapshot.env),
+          original: snapshot,
           envDirty: false,
-          enabled,
-          wasEnabled: enabled,
-          acknowledged: enabled,
+          enabled: snapshot.enabled,
+          wasEnabled: snapshot.enabled,
+          acknowledged: snapshot.enabled,
           error: null,
         });
       } catch (error) {
@@ -614,7 +637,7 @@ export function createExternalAgentSettings(
   };
   const updateEditor = (
     patch: Partial<
-      Omit<CustomAcpEditorState, 'mode' | 'basis' | 'id' | 'wasEnabled' | 'originalEnv'>
+      Omit<CustomAcpEditorState, 'mode' | 'basis' | 'id' | 'wasEnabled' | 'original'>
     >,
   ) => {
     const currentEditor = editor();
@@ -627,6 +650,61 @@ export function createExternalAgentSettings(
     view.set(view() + 1);
     editor.set(null);
     removeTarget.set(null);
+  };
+  const keepEditorOnConflict = async (draft: CustomAcpEditorState, latest?: Basis) => {
+    try {
+      const nextBasis = latest ?? (await observeBasis());
+      let nextDraft: CustomAcpEditorState = {
+        ...draft,
+        basis: nextBasis,
+        error: changed().message,
+      };
+      if (draft.mode === 'edit') {
+        const currentItem = nextBasis.target.runtimes.find(
+          (item) => item.id === draft.id && item.kind === 'acp',
+        );
+        if (currentItem) {
+          const remote = await readAcpSnapshot(
+            nextBasis,
+            currentItem.id,
+            currentItem.name,
+            currentItem.enabled,
+          );
+          // Refresh untouched fields from the latest remote state while keeping edited draft inputs.
+          const prev = draft.original;
+          nextDraft = {
+            ...nextDraft,
+            original: remote,
+            wasEnabled: remote.enabled,
+            name: prev && draft.name.trim() === prev.name ? remote.name : draft.name,
+            executable:
+              prev && draft.executable.trim() === prev.executable
+                ? remote.executable
+                : draft.executable,
+            argsText:
+              prev && draft.argsText === formatCommandArgs(prev.args)
+                ? formatCommandArgs(remote.args)
+                : draft.argsText,
+            envText: draft.envDirty ? draft.envText : formatEnvLines(remote.env),
+            enabled: prev && draft.enabled === prev.enabled ? remote.enabled : draft.enabled,
+          };
+        } else {
+          nextDraft = {
+            ...nextDraft,
+            mode: 'add',
+            original: null,
+            wasEnabled: false,
+          };
+        }
+      }
+      batch(() => {
+        configuration.set({ basis: nextBasis, current: true });
+        view.set(view() + 1);
+        editor.set(nextDraft);
+      });
+    } catch (refreshError) {
+      failBasis(refreshError instanceof BasisMismatchError ? refreshError : changed());
+    }
   };
   const saveAcp = (request: ExternalAgentAction) => {
     const draft = editor();
@@ -647,8 +725,8 @@ export function createExternalAgentSettings(
       return;
     }
     let env: Record<string, string>;
-    if (draft.mode === 'edit' && !draft.envDirty) {
-      env = draft.originalEnv;
+    if (draft.mode === 'edit' && !draft.envDirty && draft.original) {
+      env = draft.original.env;
     } else {
       const parsedEnv = parseEnvLines(draft.envText);
       if (parsedEnv.error) {
@@ -671,23 +749,79 @@ export function createExternalAgentSettings(
       draft.mode === 'edit' ? draft.id : deriveAcpId(name, executable, existingIds);
     return operations.run(async () => {
       readFailure.set(null);
-      if (!(await verify(original, request))) return;
+      try {
+        const latest = await observeBasis();
+        if (!current(request)) return;
+        if (
+          !sameValue(latest.source, original.source) ||
+          !sameValue(latest.target, original.target)
+        ) {
+          await keepEditorOnConflict(draft, latest);
+          return;
+        }
+      } catch (error) {
+        if (!current(request)) return;
+        if (error instanceof BasisMismatchError) {
+          await keepEditorOnConflict(draft);
+          return;
+        }
+        throw error;
+      }
       const { instance, configured } = original.target;
       const changes: SettingChange[] = [];
-      if (!configured) changes.push({ path: instance.path as [string, ...string[]] });
-      changes.push({
-        path: instance.path.concat('acpAgents', id) as [string, ...string[]],
-        value: {
-          kind: 'json',
+      if (draft.mode === 'edit' && draft.original) {
+        const agentPath = instance.path.concat('acpAgents', id);
+        if (name !== draft.original.name) {
+          changes.push({
+            path: agentPath.concat('name') as [string, ...string[]],
+            value: { kind: 'text', text: name },
+          });
+        }
+        if (executable !== draft.original.executable) {
+          changes.push({
+            path: agentPath.concat('executable') as [string, ...string[]],
+            value: { kind: 'text', text: executable },
+          });
+        }
+        if (!sameValue(parsedArgs.args, draft.original.args)) {
+          changes.push({
+            path: agentPath.concat('args') as [string, ...string[]],
+            value: { kind: 'json', value: parsedArgs.args },
+          });
+        }
+        if (draft.envDirty && !sameValue(env, draft.original.env)) {
+          changes.push({
+            path: agentPath.concat('env') as [string, ...string[]],
+            value: { kind: 'json', value: env },
+          });
+        }
+        if (draft.enabled !== draft.original.enabled) {
+          changes.push({
+            path: agentPath.concat('enabled') as [string, ...string[]],
+            value: { kind: 'boolean', value: draft.enabled },
+          });
+        }
+        if (changes.length === 0) {
+          editor.set(null);
+          view.set(view() + 1);
+          return;
+        }
+      } else {
+        if (!configured) changes.push({ path: instance.path as [string, ...string[]] });
+        changes.push({
+          path: instance.path.concat('acpAgents', id) as [string, ...string[]],
           value: {
-            name,
-            enabled: draft.enabled,
-            executable,
-            args: parsedArgs.args,
-            env,
+            kind: 'json',
+            value: {
+              name,
+              enabled: draft.enabled,
+              executable,
+              args: parsedArgs.args,
+              env,
+            },
           },
-        },
-      });
+        });
+      }
       try {
         const outcome = await commitChanges(
           original,
@@ -696,18 +830,7 @@ export function createExternalAgentSettings(
           true,
         );
         if (outcome === 'conflict') {
-          try {
-            const latest = await observeBasis();
-            batch(() => {
-              configuration.set({ basis: latest, current: true });
-              view.set(view() + 1);
-              editor.set({ ...draft, basis: latest, error: changed().message });
-            });
-          } catch (refreshError) {
-            failBasis(
-              refreshError instanceof BasisMismatchError ? refreshError : changed(),
-            );
-          }
+          await keepEditorOnConflict(draft);
           return;
         }
         editor.set(null);

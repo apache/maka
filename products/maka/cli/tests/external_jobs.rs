@@ -4045,7 +4045,15 @@ rl.on('line', (line) => {
     });
   } else if (method === 'session/new') {
     send({ jsonrpc: '2.0', id, result: { sessionId: 's_v2_live', configOptions: [] } });
+  } else if (method === 'session/resume') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+    send({ jsonrpc: '2.0', id, result: { configOptions: [] } });
   } else if (method === 'session/prompt') {
+    const body = JSON.stringify(req.params || {});
+    if (body.includes('REJECT_PROMPT')) {
+      send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'explicit prompt rejection' } });
+      return;
+    }
     // Wait for >160 KiB stderr write flush before responding to prove active stderr draining.
     process.stderr.write('diag-line\n'.repeat(16000), () => {
       send({ jsonrpc: '2.0', id, result: { messageId: 'u_v2_1' } });
@@ -4268,6 +4276,18 @@ rl.on('line', (line) => {
         phase(
             "custom ACP v1 turn settles cleanly",
             terminal_state(&sdk, &session_v1, &run_v1, "completed"),
+        )
+        .await?;
+
+        // 6. Persistent stdio ACP CLI explicitly rejecting session/prompt must terminate and confirm cleanup.
+        let reject_v2_run = phase(
+            "send prompt rejected by persistent stdio v2 CLI",
+            send_native(&sdk, &session_v2, "reject", "REJECT_PROMPT", false),
+        )
+        .await?;
+        phase(
+            "rejected prompt fails and settles physical cleanup cleanly",
+            terminal_state(&sdk, &session_v2, &reject_v2_run, "failed"),
         )
         .await?;
 

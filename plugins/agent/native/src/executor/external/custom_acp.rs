@@ -170,6 +170,7 @@ enum Peer {
 
 enum Event {
     Initialized(Box<Peer>),
+    RpcResponse(u64, Box<dyn std::any::Any + Send>),
     V1Update(Box<acp_v1::SessionNotification>),
     V1PromptResult(Result<acp_v1::PromptResponse, String>),
     V2Update(Box<acp_v2::UpdateSessionNotification>),
@@ -182,6 +183,7 @@ struct Connection {
     run: sdk::BoxFuture<'static, sdk::Result<()>>,
     peer: Option<Peer>,
     children: BTreeSet<String>,
+    next_rpc_id: u64,
     close: CancellationToken,
 }
 
@@ -208,6 +210,7 @@ impl Connection {
             run,
             peer: None,
             children: BTreeSet::new(),
+            next_rpc_id: 0,
             close,
         }
     }
@@ -229,8 +232,14 @@ impl Connection {
             run,
             peer: None,
             children: BTreeSet::new(),
+            next_rpc_id: 0,
             close,
         }
+    }
+
+    fn next_rpc_seq(&mut self) -> u64 {
+        self.next_rpc_id += 1;
+        self.next_rpc_id
     }
 
     fn request<R: sdk::JsonRpcRequest>(&self, request: R) -> sdk::SentRequest<R::Response> {
@@ -527,20 +536,33 @@ impl RpcFailure {
     }
 }
 
-fn is_session_missing_error(error: &sdk::Error) -> bool {
+fn is_session_missing_error(error: &sdk::Error, session_id: &str) -> bool {
     let code = i32::from(error.code);
     let lower = error.to_string().to_ascii_lowercase();
     if lower.contains("auth") || lower.contains("unauthenticated") || lower.contains("unauthorized")
     {
         return false;
     }
-    code == -32002
-        || lower.contains("session not found")
+    if code == -32002 {
+        if let Some(data) = &error.data {
+            let data_text = data.to_string().to_ascii_lowercase();
+            let mentions_session = data_text.contains("session")
+                || data_text.contains(&session_id.to_ascii_lowercase());
+            let mentions_other = data_text.contains("\"uri\"")
+                || data_text.contains("\"file\"")
+                || data_text.contains("\"tool\"")
+                || data_text.contains("\"model\"");
+            if mentions_other && !mentions_session {
+                return false;
+            }
+        }
+        return true;
+    }
+    lower.contains("session not found")
         || lower.contains("unknown session")
         || lower.contains("no such session")
         || lower.contains("session does not exist")
         || lower.contains("session expired")
-        || lower.contains("invalid session")
 }
 
 async fn next_event(
@@ -581,7 +603,8 @@ async fn wait_initialized(
                 connection.peer = Some(*peer);
                 return Ok(());
             }
-            Event::V1Update(_)
+            Event::RpcResponse(_, _)
+            | Event::V1Update(_)
             | Event::V1PromptResult(_)
             | Event::V2Update(_)
             | Event::V2SteerAck(_) => {}
@@ -599,8 +622,15 @@ where
     R::Response: Send + 'static,
 {
     let deadline = tokio::time::Instant::now() + timeout;
-    let pending = connection.request(request).block_task();
-    tokio::pin!(pending);
+    let seq = connection.next_rpc_seq();
+    let tx = connection.send.clone();
+    connection
+        .request(request)
+        .on_receiving_result(move |result| async move {
+            let _ = tx.send(Event::RpcResponse(seq, Box::new(result))).await;
+            Ok(())
+        })
+        .map_err(|error| RpcFailure::Execution(Error::Provider(error.to_string())))?;
     loop {
         tokio::select! {
             biased;
@@ -616,10 +646,17 @@ where
                     Err(error) => error.to_string(),
                 })));
             }
-            res = &mut pending => return res.map_err(RpcFailure::Protocol),
             event = connection.events.recv() => {
-                if event.is_none() {
+                let Some(event) = event else {
                     return Err(RpcFailure::Execution(Error::Provider("ACP event channel closed".into())));
+                };
+                if let Event::RpcResponse(id, payload) = event
+                    && id == seq
+                {
+                    let result = *payload
+                        .downcast::<sdk::Result<R::Response>>()
+                        .expect("ACP rpc response type matches request");
+                    return result.map_err(RpcFailure::Protocol);
                 }
             }
         }
@@ -1483,7 +1520,7 @@ async fn run_v2(
                 (existing, response.config_options)
             }
             Err(RpcFailure::Execution(error)) => return Err(error),
-            Err(RpcFailure::Protocol(error)) if is_session_missing_error(&error) => {
+            Err(RpcFailure::Protocol(error)) if is_session_missing_error(&error, &existing) => {
                 tracing::warn!(%error, "ACP v2 resume session unavailable; creating a fresh session");
                 let mut new_req = acp_v2::NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
                 if let Some(sp) = native_system_prompt {
@@ -1554,7 +1591,7 @@ async fn run_v2(
 
     let observation = journal.observation();
     observation.turn_started();
-    let outcome = drive_v2_turn(
+    let outcome = match drive_v2_turn(
         connection,
         &session_id,
         blocks,
@@ -1566,8 +1603,23 @@ async fn run_v2(
         Some(&bridge),
         signals,
     )
-    .await?;
-    observation.turn_finished();
+    .await
+    {
+        Ok(outcome) => {
+            observation.turn_finished();
+            outcome
+        }
+        Err(error @ (Error::Provider(_) | Error::Invalid(_))) => {
+            observation.turn_finished();
+            bridge.close_admission();
+            return Ok(Outcome::Failed {
+                message: error.to_string(),
+                code: Some("external_agent_failed".into()),
+                recoverable: false,
+            });
+        }
+        Err(error) => return Err(error),
+    };
     bridge.close_admission();
     let _ = rpc_simple(
         connection,
@@ -1724,7 +1776,7 @@ async fn drive_v2_turn<S: V2SteerSource>(
                 if let Some(bridge) = bridge {
                     bridge.close_admission();
                 }
-                projection.finish(output, false).await?;
+                projection.finish(output).await?;
                 return Err(Error::Unknown);
             }
             () = signals.cancellation.cancelled() => {
@@ -1751,13 +1803,13 @@ async fn drive_v2_turn<S: V2SteerSource>(
                         }
                     }
                 }
-                projection.finish(output, false).await?;
+                projection.finish(output).await?;
                 return Ok(Outcome::Cancelled {
                     reason: Some("native_stopped".into()),
                 });
             }
             res = &mut connection.run => {
-                projection.finish(output, false).await?;
+                projection.finish(output).await?;
                 return Err(Error::Provider(match res {
                     Ok(()) => "ACP agent closed before completing prompt".into(),
                     Err(error) => error.to_string(),
@@ -1765,7 +1817,7 @@ async fn drive_v2_turn<S: V2SteerSource>(
             }
             event = connection.events.recv() => {
                 let Some(event) = event else {
-                    projection.finish(output, false).await?;
+                    projection.finish(output).await?;
                     return Err(Error::Provider("ACP event channel closed".into()));
                 };
                 match event {
@@ -1782,7 +1834,7 @@ async fn drive_v2_turn<S: V2SteerSource>(
                             }
                             Err(error) => {
                                 tracing::warn!(%error, "ACP v2 steer prompt rejected");
-                                projection.finish(output, false).await?;
+                                projection.finish(output).await?;
                                 return Err(Error::Provider(error));
                             }
                         }
@@ -1825,11 +1877,7 @@ async fn drive_v2_turn<S: V2SteerSource>(
         }
     }
 
-    let succeeded = matches!(
-        projection.stop_reason,
-        None | Some(acp_v2::StopReason::EndTurn)
-    );
-    projection.finish(output, succeeded).await?;
+    projection.finish(output).await?;
     Ok(projection.outcome())
 }
 
@@ -1843,8 +1891,15 @@ async fn rpc_with_v2_events<R: sdk::JsonRpcRequest>(
 where
     R::Response: Send + 'static,
 {
-    let pending = connection.request(request).block_task();
-    tokio::pin!(pending);
+    let seq = connection.next_rpc_seq();
+    let tx = connection.send.clone();
+    connection
+        .request(request)
+        .on_receiving_result(move |result| async move {
+            let _ = tx.send(Event::RpcResponse(seq, Box::new(result))).await;
+            Ok(())
+        })
+        .map_err(|error| Error::Provider(error.to_string()))?;
     loop {
         tokio::select! {
             biased;
@@ -1857,15 +1912,27 @@ where
                     Err(error) => error.to_string(),
                 }));
             }
-            res = &mut pending => return res.map_err(|error| Error::Provider(error.to_string())),
             event = connection.events.recv() => {
                 let Some(event) = event else {
                     return Err(Error::Provider("ACP event channel closed".into()));
                 };
-                if let Event::V2Update(update) = event
-                    && is_root_v2_update(&projection.session_id, &mut connection.children, &update)
-                {
-                    projection.handle(*update, sink).await?;
+                match event {
+                    Event::RpcResponse(id, payload) if id == seq => {
+                        let result = *payload
+                            .downcast::<sdk::Result<R::Response>>()
+                            .expect("ACP rpc response type matches request");
+                        return result.map_err(|error| Error::Provider(error.to_string()));
+                    }
+                    Event::V2Update(update)
+                        if is_root_v2_update(
+                            &projection.session_id,
+                            &mut connection.children,
+                            &update,
+                        ) =>
+                    {
+                        projection.handle(*update, sink).await?;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2370,25 +2437,7 @@ impl V2TurnProjection {
         Ok(())
     }
 
-    async fn finish(
-        &mut self,
-        sink: &dyn OutputSink,
-        close_unfinished_tools: bool,
-    ) -> Result<(), Error> {
-        if close_unfinished_tools {
-            for (id, state) in &mut self.tools {
-                if state.started && !state.done {
-                    state.done = true;
-                    sink.emit(Output::ToolResult {
-                        tool_call_id: id.clone(),
-                        text: String::new(),
-                        is_error: false,
-                        details: None,
-                    })
-                    .await?;
-                }
-            }
-        }
+    async fn finish(&mut self, sink: &dyn OutputSink) -> Result<(), Error> {
         let open = std::mem::take(&mut self.open_messages);
         for message_id in open {
             sink.emit(Output::MessageEnd { message_id }).await?;
@@ -2534,7 +2583,7 @@ async fn run_v1(
                 (existing, response.config_options.unwrap_or_default())
             }
             Err(RpcFailure::Execution(error)) => return Err(error),
-            Err(RpcFailure::Protocol(error)) if is_session_missing_error(&error) => {
+            Err(RpcFailure::Protocol(error)) if is_session_missing_error(&error, &existing) => {
                 tracing::warn!(%error, "ACP v1 loadSession unavailable; creating a fresh session");
                 let created = rpc_simple(
                     connection,
@@ -2634,7 +2683,7 @@ async fn run_v1(
             () = signals.retired.cancelled() => return Err(Error::ObservationRetired),
             () = signals.bridge_failed.cancelled(), if cancel_deadline.is_none() => {
                 bridge.close_admission();
-                projection.finish(output.as_ref(), false).await?;
+                projection.finish(output.as_ref()).await?;
                 return Err(Error::Unknown);
             }
             () = signals.cancellation.cancelled(), if cancel_deadline.is_none() => {
@@ -2646,7 +2695,7 @@ async fn run_v1(
                 return Err(Error::CleanupUnconfirmed);
             }
             res = &mut connection.run => {
-                projection.finish(output.as_ref(), false).await?;
+                projection.finish(output.as_ref()).await?;
                 return Err(Error::Provider(match res {
                     Ok(()) => "ACP agent closed before completing prompt".into(),
                     Err(error) => error.to_string(),
@@ -2654,7 +2703,7 @@ async fn run_v1(
             }
             event = connection.events.recv() => {
                 let Some(event) = event else {
-                    projection.finish(output.as_ref(), false).await?;
+                    projection.finish(output.as_ref()).await?;
                     return Err(Error::Provider("ACP event channel closed".into()));
                 };
                 match event {
@@ -2677,8 +2726,14 @@ async fn run_v1(
                         match result {
                             Ok(response) => break response,
                             Err(error) => {
-                                projection.finish(output.as_ref(), false).await?;
-                                return Err(Error::Provider(error));
+                                observation.turn_finished();
+                                bridge.close_admission();
+                                projection.finish(output.as_ref()).await?;
+                                return Ok(Outcome::Failed {
+                                    message: error,
+                                    code: Some("external_agent_failed".into()),
+                                    recoverable: false,
+                                });
                             }
                         }
                     }
@@ -2888,25 +2943,7 @@ impl V1TurnProjection {
         Ok(())
     }
 
-    async fn finish(
-        &mut self,
-        sink: &dyn OutputSink,
-        close_unfinished_tools: bool,
-    ) -> Result<(), Error> {
-        if close_unfinished_tools {
-            for (id, state) in &mut self.tools {
-                if state.started && !state.done {
-                    state.done = true;
-                    sink.emit(Output::ToolResult {
-                        tool_call_id: id.clone(),
-                        text: String::new(),
-                        is_error: false,
-                        details: None,
-                    })
-                    .await?;
-                }
-            }
-        }
+    async fn finish(&mut self, sink: &dyn OutputSink) -> Result<(), Error> {
         if let Some(message_id) = self.active_message.take() {
             sink.emit(Output::MessageEnd { message_id }).await?;
         }
@@ -2934,8 +2971,7 @@ impl V1TurnProjection {
             })
             .await?;
         }
-        let succeeded = matches!(response.stop_reason, acp_v1::StopReason::EndTurn);
-        self.finish(sink, succeeded).await?;
+        self.finish(sink).await?;
         Ok(match response.stop_reason {
             acp_v1::StopReason::EndTurn => Outcome::Completed {
                 message_id: self.last_message_id.clone(),
@@ -3183,11 +3219,7 @@ pub(super) async fn replay(
                         projection.handle(notification, output).await?;
                     }
                     if initial_acked && pending_ids.is_empty() && projection.is_turn_done() {
-                        let succeeded = matches!(
-                            projection.stop_reason,
-                            None | Some(acp_v2::StopReason::EndTurn)
-                        );
-                        projection.finish(output, succeeded).await?;
+                        projection.finish(output).await?;
                         return Ok(projection.outcome());
                     }
                     continue;
@@ -3210,21 +3242,13 @@ pub(super) async fn replay(
                         projection.accept_steer_prompt(response.message_id.0.to_string());
                     }
                     if initial_acked && pending_ids.is_empty() && projection.is_turn_done() {
-                        let succeeded = matches!(
-                            projection.stop_reason,
-                            None | Some(acp_v2::StopReason::EndTurn)
-                        );
-                        projection.finish(output, succeeded).await?;
+                        projection.finish(output).await?;
                         return Ok(projection.outcome());
                     }
                 }
             }
             if initial_acked && pending_ids.is_empty() && projection.is_turn_done() {
-                let succeeded = matches!(
-                    projection.stop_reason,
-                    None | Some(acp_v2::StopReason::EndTurn)
-                );
-                projection.finish(output, succeeded).await?;
+                projection.finish(output).await?;
                 return Ok(projection.outcome());
             }
             Err(Error::Unknown)
@@ -3782,7 +3806,7 @@ rl.on('line', (line) => {
                 live.handle(n, &live_sink).await.expect("live handle");
             }
         }
-        live.finish(&live_sink, true).await.expect("live finish");
+        live.finish(&live_sink).await.expect("live finish");
         let live_outcome = live.outcome();
         let live_events = live_sink.0.lock().await.clone();
 
@@ -4171,7 +4195,7 @@ rl.on('line', (line) => {
         proj.ensure_tool_started("tc_unfinished", "bash", json!({}), &sink)
             .await
             .expect("start tool");
-        proj.finish(&sink, false).await.expect("finish abnormal");
+        proj.finish(&sink).await.expect("finish abnormal");
         let events = sink.0.lock().await;
         assert!(
             !events
@@ -4179,5 +4203,127 @@ rl.on('line', (line) => {
                 .any(|e| matches!(e, Output::ToolResult { tool_call_id, .. } if tool_call_id == "tc_unfinished")),
             "unfinished tool must not receive synthetic success ToolResult on disconnect/error"
         );
+    }
+
+    #[tokio::test]
+    async fn live_resume_drains_stale_idle_and_leaves_background_terminal_open() {
+        let dir = TempDir::new().expect("temp dir");
+        let agent = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 2,
+        info: { name: 'mock-resume', version: '2.0.0' },
+        capabilities: { session: {} },
+        authMethods: [],
+      },
+    });
+  } else if (method === 'session/resume') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_old', update: { sessionUpdate: 'agent_message', messageId: 'm_stale', content: [{ type: 'text', text: 'stale-history' }] } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_old', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+    send({ jsonrpc: '2.0', id, result: { configOptions: [] } });
+  } else if (method === 'session/prompt') {
+    send({ jsonrpc: '2.0', id, result: { messageId: 'u_live' } });
+    setTimeout(() => {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_old', update: { sessionUpdate: 'state_update', state: 'running' } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_old', update: { sessionUpdate: 'terminal_update', terminalId: 'bg_term', command: 'tail -f app.log' } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_old', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm_real', content: { type: 'text', text: 'real-live-answer' } } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_old', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+    }, 80);
+  }
+});
+"#;
+        let cmd = node_script_command(dir.path(), "mock_live_resume.cjs", agent);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let resolved = runtime::resolve(&cmd, &cwd).await.require().expect("node");
+        let spawned = maka_process::pipe::spawn(resolved.command(&cwd))
+            .await
+            .expect("spawn");
+        let stderr_task = spawn_stderr_drain(spawned.stderr);
+        let mut child = spawned.child;
+
+        let mut conn = Connection::from_stdio(spawned.stdin, spawned.stdout);
+        let signals = ExecSignals::probe(CancellationToken::new());
+        wait_initialized(&mut conn, DISCOVERY_TIMEOUT, &signals)
+            .await
+            .expect("init");
+        let _resumed = rpc_raw(
+            &mut conn,
+            acp_v2::ResumeSessionRequest::new("s_old", &cwd),
+            RPC_TIMEOUT,
+            &signals,
+        )
+        .await
+        .map_err(RpcFailure::into_error)
+        .expect("resume");
+
+        let mut proj = V2TurnProjection::new("s_old".into(), None);
+        let sink = VecSink(tokio::sync::Mutex::new(Vec::new()));
+        let (_tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut steer = ChannelSteer { rx, buffered: None };
+        let outcome = drive_v2_turn(
+            &mut conn,
+            "s_old",
+            vec![acp_v2::ContentBlock::from("go")],
+            false,
+            &mut proj,
+            &sink,
+            &mut steer,
+            None,
+            None,
+            &signals,
+        )
+        .await
+        .expect("live turn succeeds");
+        conn.close();
+        drop(conn);
+        let _ = child.terminate().await;
+        let _ = child.wait().await;
+        let _ = stderr_task.await;
+
+        assert!(matches!(
+            outcome,
+            Outcome::Completed { message_id: Some(ref id) } if id == "m_real"
+        ));
+        let events = sink.0.lock().await;
+        let body: String = events
+            .iter()
+            .filter_map(|e| match e {
+                Output::OutputDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(body, "real-live-answer");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Output::ToolStart { tool_call_id, .. } if tool_call_id == "terminal:bg_term"
+        )));
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                Output::ToolResult { tool_call_id, .. } if tool_call_id == "terminal:bg_term"
+            )),
+            "running background terminal without exitStatus must not be marked as ToolResult"
+        );
+    }
+
+    #[test]
+    fn session_missing_error_does_not_match_invalid_session_config() {
+        let config_err = sdk::Error::invalid_params().data("Invalid session configuration");
+        assert!(!is_session_missing_error(&config_err, "s_1"));
+        let missing_err = sdk::Error::new(-32002, "Session not found");
+        assert!(is_session_missing_error(&missing_err, "s_1"));
+        let other_resource = sdk::Error::new(-32002, "Resource not found")
+            .data(json!({"uri": "file:///tmp/missing.txt"}));
+        assert!(!is_session_missing_error(&other_resource, "s_1"));
     }
 }
