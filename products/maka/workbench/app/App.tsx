@@ -60,6 +60,7 @@ import {
   type ConversationCompact,
   type SideQuestionRequest,
   type SettingsPageInput,
+  type SettingsViewHandle,
   type ConversationShell,
   type ConversationSessionHandle,
   type ConversationPreviewHandle,
@@ -82,8 +83,10 @@ import {
   controlsLeft,
   controlsRight,
   createTopChromeSidebar,
+  inlineTitleBar,
   ownTitleBar,
   routeRootCreation,
+  TITLE_BAR_HEIGHT,
   TOP_CHROME_HEIGHT,
   topChromeBar,
   topChromeEdgePadding,
@@ -102,7 +105,8 @@ import {
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
-import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
+import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
+import { Icon } from './Icon';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
 import {
@@ -112,6 +116,7 @@ import {
   controlHoverStyle,
   controlStyle,
   ink,
+  lineWidth,
   quietActiveStyle,
   quietFocusStyle,
   radius,
@@ -129,9 +134,10 @@ import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
-import { EnvironmentSwitcher, WslActivationPanel } from './EnvironmentSwitcher';
-import { ConnectComputer, RootEmptyState, RootSidebar } from './RootSidebar';
-import { WorkspacePicker } from './WorkspacePicker';
+import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
+import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
+import { WorkspaceBrowser } from './WorkspaceBrowser';
+import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
 import {
   activateWsl,
@@ -167,12 +173,12 @@ type Configuration = {
 };
 type SavedRoot = {
   selection: Selection;
-  showComputers?: boolean;
+  computerFilter?: string | null;
   activeWslDistro?: string | null;
   targetRootId?: string;
   sideSessionIds?: string[];
   sidebarExpanded: boolean;
-  settings: { model?: ModelSelection; page?: string } | null;
+  settings: { model?: ModelSelection; page?: string; rootId?: string | null } | null;
 };
 
 type Selection = { rootId: string; sessionId: string | null; kind: AgentSessionKind };
@@ -208,10 +214,7 @@ function App(
   const wslEnvs = signal<WslEnvironmentInfo[]>([]);
   const activatingWsl = signal<{ distro: string; overrideRoot?: string } | null>(null);
   const wslError = signal<string | null>(null);
-  const showComputers = signal(
-    saved?.showComputers ?? ((!isLocal() && !saved?.activeWslDistro) || platform.os === 'web'),
-  );
-  const computersDialog = signal(false);
+  const computerFilter = signal<string | null>(saved?.computerFilter ?? null);
   const serverSearch = signal(false);
   const roots = signal<RootInfo[]>([]);
   const appHost = createHost(uiHost);
@@ -296,7 +299,11 @@ function App(
   const connection = signal<{ rootId?: string; name?: string } | null>(null);
   const showConnect = (root?: RootInfo) =>
     connection.set(root?.kind === 'remote' ? { rootId: root.rootId, name: root.name } : {});
-  const picker = signal<{ root: RootInfo; instance: number } | null>(null);
+  const picker = signal<{
+    root: RootInfo;
+    targets?: readonly WorkspacePickerTarget[];
+    instance: number;
+  } | null>(null);
   const creating = signal(false);
   const writesChanged = signal(0);
   const onWritesChanged = () => writesChanged.update((version) => version + 1);
@@ -406,9 +413,86 @@ function App(
   });
   const settingsOpened = signal(saved?.settings !== null && saved?.settings !== undefined);
   const settingsMounted = signal(settingsOpened());
+  const settingsRootId = signal<string | null>(saved?.settings?.rootId ?? null);
+  const settingsActivatingWsl = signal<string | null>(null);
+  let settingsWslGen = 0;
+  const settingsHandle = signal<SettingsViewHandle | null>(null);
+  const settingsScopedUi = signal<{ rootId: string; runtime: typeof runtime } | null>(null);
+  const attachSettingsScopedUi = (id: string, active: typeof runtime) => {
+    const scoped = { rootId: id, runtime: active };
+    settingsScopedUi.set(scoped);
+    return () => {
+      if (settingsScopedUi() === scoped) settingsScopedUi.set(null);
+    };
+  };
   const settingsModel = signal<ModelSelection | undefined>(saved?.settings?.model);
   const settingsPage = signal<string | undefined>(saved?.settings?.page);
   const settingsNavigation = signal(0);
+  const resetSettingsClosedState = () => {
+    settingsWslGen++;
+    batch(() => {
+      settingsOpened.set(false);
+      settingsActivatingWsl.set(null);
+      settingsRootId.set(null);
+    });
+  };
+  const activeSettingsRootId = computed<string | null>(() => {
+    if (settingsPage() === 'system-permissions' && platform.os !== 'web') return localRootId;
+    const explicit = settingsRootId();
+    if (explicit) return explicit;
+    const cur = currentRoot();
+    if (cur?.connected) return cur.rootId;
+    if (platform.os !== 'web') return localRootId;
+    return roots().find((r) => r.connected)?.rootId ?? null;
+  });
+  const activeSettingsRoot = () => {
+    const id = activeSettingsRootId();
+    return id ? (roots().find((r) => r.rootId === id) ?? null) : null;
+  };
+  const settingsMountedRemote = computed<{ rootId: string; admission: string } | null>(() => {
+    if (!settingsOpened() || settingsActivatingWsl() !== null) return null;
+    const id = activeSettingsRootId();
+    if (!id || (platform.os !== 'web' && id === localRootId)) return null;
+    if (mountedRemote()?.rootId === id) return null;
+    const target = roots().find((r) => r.rootId === id);
+    if (!target?.connected) return null;
+    return { rootId: target.rootId, admission: target.admission ?? target.rootId };
+  });
+  const settingsOwner = computed<{
+    key: string;
+    runtime: typeof runtime;
+    scope: 'local' | 'current' | 'other';
+  } | null>(() => {
+    if (settingsActivatingWsl() !== null) return null;
+    const id = activeSettingsRootId();
+    if (!id) return null;
+    if (platform.os !== 'web' && id === localRootId) {
+      return runtime.ready() ? { key: 'local', runtime, scope: 'local' } : null;
+    }
+    if (!settingsOpened()) return null;
+    const target = roots().find((r) => r.rootId === id);
+    if (!target?.connected) return null;
+    const admission = target.admission ?? target.rootId;
+    if (scopedUi()?.rootId === id) {
+      const rt = scopedUi()!.runtime;
+      return rt.ready() ? { key: `${id}:${admission}`, runtime: rt, scope: 'current' } : null;
+    }
+    if (settingsScopedUi()?.rootId === id) {
+      const rt = settingsScopedUi()!.runtime;
+      return rt.ready() ? { key: `${id}:${admission}`, runtime: rt, scope: 'other' } : null;
+    }
+    return null;
+  });
+  const settingsPendingRuntime = () => {
+    if (settingsActivatingWsl() !== null) return null;
+    const id = activeSettingsRootId();
+    if (!id) return null;
+    if (platform.os !== 'web' && id === localRootId) return runtime;
+    if (!activeSettingsRoot()?.connected) return null;
+    if (scopedUi()?.rootId === id) return scopedUi()!.runtime;
+    if (settingsScopedUi()?.rootId === id) return settingsScopedUi()!.runtime;
+    return null;
+  };
   const session = signal<ConversationSessionHandle | null>(null);
   windowTitle(() =>
     settingsOpened()
@@ -468,6 +552,7 @@ function App(
     alive = false;
     navigationGeneration++;
   });
+  const rootsLoaded = signal(false);
   let rootsRead = 0;
   const refreshRoots = async () => {
     const read = ++rootsRead;
@@ -480,8 +565,12 @@ function App(
     if (live.size !== loads.size) writeLoads.set(live);
     const previous = roots();
     if (JSON.stringify(previous) !== JSON.stringify(found)) roots.set(found);
+    if (!rootsLoaded()) rootsLoaded.set(true);
+    const filtered = untracked(computerFilter);
+    if (filtered !== null && !found.some((root) => root.rootId === filtered)) {
+      computerFilter.set(null);
+    }
     if (found.length > 0 && !found.some((root) => root.kind === 'local')) {
-      if (!untracked(showComputers)) showComputers.set(true);
       const current = untracked(selection);
       if (current.rootId === localRootId) {
         const requested = (
@@ -653,7 +742,6 @@ function App(
         batch(() => {
           activatingWsl.set({ distro });
           wslError.set(renderText(errorText(reason, 'Could not connect to WSL.')));
-          showComputers.set(false);
         });
         return;
       }
@@ -693,7 +781,6 @@ function App(
         ...(options?.overrideRoot ? { overrideRoot: options.overrideRoot } : {}),
       });
       wslError.set(null);
-      showComputers.set(false);
     });
     const clearOwnedActivationPanel = () => {
       if (alive && wslActivationGen === gen && activatingWsl() !== null) {
@@ -848,7 +935,6 @@ function App(
           (route.kind === 'room' || route.kind === 'agent')
         ) {
           selection.set({ rootId: route.rootId, sessionId: route.sessionId, kind: route.kind });
-          showComputers.set(true);
         }
       })
       .catch(reportRoots);
@@ -932,8 +1018,10 @@ function App(
       void refreshRoots().catch(reportRoots);
     }
   });
+  const hasMultiComputer = () =>
+    roots().length > 1 || wslEnvs().length > 0 || platform.os === 'web';
   const rootCatalog = createRootCatalog(
-    () => showComputers() && workspaceMode() === 'conversations' && !settingsOpened(),
+    () => hasMultiComputer() && workspaceMode() === 'conversations' && !settingsOpened(),
     roots,
     checkConnections,
   );
@@ -950,7 +1038,7 @@ function App(
             .catch(reportRoots)
             .then(refreshRoots)
             .catch(reportRoots);
-        } else if (showComputers()) {
+        } else if (hasMultiComputer()) {
           checkConnections();
         }
       }
@@ -1286,7 +1374,7 @@ function App(
       else if (changesRoot) lastAgent.set(null);
       const nextRoot = roots().find((root) => root.rootId === next.rootId);
       batch(() => {
-        settingsOpened.set(false);
+        resetSettingsClosedState();
         activatingWsl.set(null);
         wslError.set(null);
         setSelection(next);
@@ -1295,11 +1383,9 @@ function App(
             const distro = nextRoot.wslDistro ?? null;
             activeWslDistro.set(distro);
             persistWslDistro(distro);
-            showComputers.set(false);
           } else {
             activeWslDistro.set(null);
             persistWslDistro(null);
-            if (next.rootId !== localRootId) showComputers.set(true);
           }
         }
       });
@@ -1309,19 +1395,23 @@ function App(
       return false;
     }
   };
-  const openSession = async (id: string | null): Promise<boolean> => {
+  const openSessionOn = async (targetRoot: string, id: string | null): Promise<boolean> => {
     const generation = ++navigationGeneration;
-    const root = rootId();
     const current = () => alive && !blocked() && navigationGeneration === generation;
     try {
       const kind =
         id === null
           ? 'agent'
-          : session()
+          : targetRoot === rootId() && session()
             ? await session()!.kind(id)
-            : (await rootClient(root).query('agent', 'observe', { sessionId: id })).session.kind;
-      if (!current() || !(await switchSelection({ rootId: root, sessionId: id, kind }, current)))
+            : (await rootClient(targetRoot).query('agent', 'observe', { sessionId: id })).session
+                .kind;
+      if (
+        !current() ||
+        !(await switchSelection({ rootId: targetRoot, sessionId: id, kind }, current))
+      )
         return false;
+      if (current() && target()?.rootId !== targetRoot) chooseTarget(targetRoot);
       if (kind !== 'room' || !id || roomWorkspace()) return current();
       return new Promise<boolean>((resolve) => pendingRoom.set({ id, resolve }));
     } catch (reason) {
@@ -1329,6 +1419,7 @@ function App(
       return false;
     }
   };
+  const openSession = (id: string | null): Promise<boolean> => openSessionOn(rootId(), id);
   const openScoped = async (ref: ScopedSessionRef) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
@@ -1345,7 +1436,6 @@ function App(
         options,
       )
     ) {
-      showComputers.set(false);
       if (localRoot()) chooseTarget(localRootId);
     }
   };
@@ -1474,7 +1564,6 @@ function App(
       connection()
     )
       return;
-    computersDialog.set(false);
     if (retryCreation()) {
       void createScoped(root);
       return;
@@ -1490,16 +1579,65 @@ function App(
       picker.set({ root, instance: ++pickerInstance });
     }
   };
-  const showingFleet = () =>
-    showComputers() && workspaceMode() === 'conversations' && !settingsOpened();
+  const newConversationOn = (targetId: string, nextCheckout?: ProjectCheckout) => {
+    const root = roots().find((r) => r.rootId === targetId);
+    if (
+      !root ||
+      !root.connected ||
+      !root.endpoints.includes('agent') ||
+      creating() ||
+      blocked() ||
+      picker() ||
+      connection()
+    )
+      return;
+    chooseTarget(root.rootId, nextCheckout);
+    if (nextCheckout) {
+      const workspace: AgentWorkspaceSelection = nextCheckout.projectId
+        ? { kind: 'project', path: nextCheckout.path, projectId: nextCheckout.projectId }
+        : { kind: 'directory', path: nextCheckout.path };
+      void createScoped(root, workspace);
+    } else {
+      picker.set({ root, instance: ++pickerInstance });
+    }
+  };
+  const newConversationMulti = () => {
+    if (creating() || blocked() || picker() || connection()) return;
+    const connected = roots().filter(
+      (r) => r.connected && r.endpoints.includes('agent') && canWrite(r),
+    );
+    if (connected.length === 0) return;
+    const preferred =
+      connected.find((r) => r.rootId === rootId()) ??
+      connected.find((r) => r.kind === 'local') ??
+      connected[0]!;
+    const targets: WorkspacePickerTarget[] = connected.map((r) => ({
+      rootId: r.rootId,
+      name: r.name,
+      kind: r.kind,
+      hostFs: r.hostFs,
+      wslDistro: r.wslDistro,
+      query: rootClient(r.rootId).query,
+    }));
+    picker.set({ root: preferred, targets, instance: ++pickerInstance });
+  };
   const fleetNew = () => {
-    if (!showingFleet()) return false;
-    newScoped();
-    return true;
+    if (workspaceMode() !== 'conversations' || settingsOpened()) return false;
+    const filter = computerFilter();
+    if (filter && filter !== localRootId) {
+      newConversationOn(filter);
+      return true;
+    }
+    const connected = roots().filter((r) => r.connected && r.endpoints.includes('agent'));
+    if (platform.os === 'web' || (filter === null && connected.length > 1)) {
+      newConversationMulti();
+      return true;
+    }
+    return false;
   };
   cleanup(routeRootCreation(fleetNew));
   effect(() => {
-    if (showingFleet())
+    if (platform.os === 'web' && workspaceMode() === 'conversations' && !settingsOpened())
       cleanup(keymap.bind('mod+n', fleetNew, { when: 'always', overFocused: true }));
   });
   const vacate = (id: string) => {
@@ -1534,7 +1672,7 @@ function App(
       (options?.scope === 'local' && !isLocal()) || workspaceMode() !== 'conversations';
     if (settingsOpened()) {
       navigationGeneration++;
-      settingsOpened.set(false);
+      resetSettingsClosedState();
     }
     if (needsSwitch) mainWindow?.focus();
     if (options?.scope === 'local' && !isLocal()) {
@@ -1619,10 +1757,148 @@ function App(
     async observeSession(rootId, sessionId) {
       return (await rootClient(rootId).query('agent', 'observe', { sessionId })).session;
     },
-    openAgent: (rootId, sessionId) => openScoped({ rootId, sessionId, kind: 'agent' }),
+    async openAgent(targetRootId, sessionId) {
+      const found = roots().find((root) => root.rootId === targetRootId);
+      if (!found) {
+        reportRoots(new UiError('Could not open the conversation.'));
+        return false;
+      }
+      const generation = ++navigationGeneration;
+      const current = () => alive && !blocked() && navigationGeneration === generation;
+      let kind: AgentSessionKind = 'agent';
+      if (found.connected && found.endpoints.includes('agent')) {
+        try {
+          kind = (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session
+            .kind;
+        } catch {
+          kind = 'agent';
+        }
+      }
+      if (!current()) return false;
+      const opened = await switchSelection({ rootId: targetRootId, sessionId, kind }, current);
+      if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
+      return opened;
+    },
   };
+  const defaultSettingsRootId = (page?: string): string | null => {
+    if (page === 'system-permissions' && platform.os !== 'web') return localRootId;
+    if (currentRoot()?.connected) return rootId();
+    if (platform.os !== 'web') return localRootId;
+    return roots().find((r) => r.connected)?.rootId ?? null;
+  };
+  const openSettingsFor = (targetId: string | null, model?: ModelSelection, page?: string) => {
+    if (!alive || blocked()) return;
+    const resolvedTarget =
+      page === 'system-permissions' && platform.os !== 'web' ? localRootId : targetId;
+    if (
+      settingsOpened() &&
+      resolvedTarget === activeSettingsRootId() &&
+      model === undefined &&
+      page === undefined
+    ) {
+      return;
+    }
+    const apply = () => {
+      if (!alive || blocked()) return;
+      cancelStageOpen();
+      navigationGeneration++;
+      settingsWslGen++;
+      batch(() => {
+        settingsActivatingWsl.set(null);
+        settingsRootId.set(resolvedTarget);
+        settingsModel.set(model);
+        settingsPage.set(page);
+        settingsNavigation.set(settingsNavigation() + 1);
+        if (!settingsMounted()) settingsMounted.set(true);
+        settingsOpened.set(true);
+      });
+    };
+    if (settingsOpened() && resolvedTarget !== activeSettingsRootId()) {
+      const guard = settingsHandle();
+      if (guard?.busy()) return;
+      if (guard) {
+        guard.leave(apply);
+        return;
+      }
+    }
+    apply();
+  };
+  const closeSettings = () => {
+    if (!alive || blocked()) return;
+    navigationGeneration++;
+    resetSettingsClosedState();
+    void discover();
+  };
+  const applySettingsComputer = (nextRootId: string) => {
+    if (!alive || blocked() || !settingsOpened()) return;
+    settingsWslGen++;
+    batch(() => {
+      settingsActivatingWsl.set(null);
+      settingsRootId.set(nextRootId);
+      settingsModel.set(undefined);
+      if (settingsPage() === 'system-permissions' && nextRootId !== localRootId) {
+        settingsPage.set(undefined);
+      }
+      settingsNavigation.set(settingsNavigation() + 1);
+    });
+  };
+  const switchSettingsComputer = (nextRootId: string) => {
+    if (!alive || blocked()) return;
+    const guard = settingsHandle();
+    if (guard?.busy()) return;
+    if (guard) guard.leave(() => applySettingsComputer(nextRootId));
+    else applySettingsComputer(nextRootId);
+  };
+  const startWslForSettings = (distro: string) => {
+    if (!alive || blocked() || !settingsOpened()) return;
+    const gen = ++settingsWslGen;
+    settingsActivatingWsl.set(distro);
+    const syncWsl = () =>
+      void listWslEnvironments()
+        .then((latest) => {
+          if (alive) wslEnvs.set(latest);
+        })
+        .catch(() => {});
+    void activateWsl(distro)
+      .then((confirmed) => {
+        if (!alive) return;
+        replaceDistroRoot(distro, confirmed);
+        void refreshRoots().catch(reportRoots);
+        syncWsl();
+        if (settingsWslGen !== gen || !settingsOpened()) return;
+        applySettingsComputer(confirmed.rootId);
+      })
+      .catch((reason) => {
+        if (!alive) return;
+        syncWsl();
+        if (settingsWslGen !== gen || !settingsOpened()) return;
+        settingsActivatingWsl.set(null);
+        toast.show({
+          tone: 'danger',
+          message: renderText(errorText(reason, 'Could not connect to WSL.')),
+        });
+      });
+  };
+  const activateWslForSettings = (distro: string) => {
+    if (!alive || blocked()) return;
+    const guard = settingsHandle();
+    if (guard?.busy()) return;
+    if (guard) guard.leave(() => startWslForSettings(distro));
+    else startWslForSettings(distro);
+  };
+  const showSettingsComputerSwitcher = () =>
+    hasMultiComputer() ||
+    (activeSettingsRootId() !== null &&
+      (platform.os === 'web' || activeSettingsRootId() !== localRootId));
+  effect(() => {
+    if (!settingsOpened() || settingsOwner() !== null) return;
+    cleanup(keymap.bind('escape', () => closeSettings(), { when: 'always' }));
+  });
   const shell: ConversationShell = {
     roomDirectory,
+    get fleet() {
+      return fleet;
+    },
     sessionId: selected,
     visible: () => workspaceMode() === 'conversations' && !settingsOpened(),
     paneVisible: conversationPaneVisible,
@@ -1631,17 +1907,8 @@ function App(
       viewRuntime()?.updateError() != null || (!isLocal() && !currentRoot()?.connected),
     openSession,
     openSettings(model, page) {
-      if (!alive || blocked()) return;
       if (settingsOpened() && model === undefined && page === undefined) return;
-      cancelStageOpen();
-      navigationGeneration++;
-      batch(() => {
-        settingsModel.set(model);
-        settingsPage.set(page);
-        settingsNavigation.set(settingsNavigation() + 1);
-        if (!settingsMounted()) settingsMounted.set(true);
-        settingsOpened.set(true);
-      });
+      openSettingsFor(defaultSettingsRootId(page), model, page);
     },
     sidebarShown: sidebarExpanded,
     sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
@@ -1658,7 +1925,7 @@ function App(
     dismissRoute() {
       if (!settingsOpened() || blocked()) return false;
       navigationGeneration++;
-      settingsOpened.set(false);
+      resetSettingsClosedState();
       void discover();
       return true;
     },
@@ -1693,13 +1960,7 @@ function App(
     blocked,
     rooms: () => roomWorkspace()?.sidebar ?? null,
     conversations: () => session()?.sidebar ?? null,
-    computersDrawer: () =>
-      showComputers() && !canDockBrowser(previewShown(), sideCardBudget())
-        ? {
-            shown: computersDialog,
-            toggle: () => computersDialog.set(!computersDialog()),
-          }
-        : null,
+
     fallback: {
       shown: conversationSidebarDocked,
       toggle: () => sidebarExpanded.set(!sidebarExpanded()),
@@ -1710,7 +1971,7 @@ function App(
     options?: { preserveStageOpen?: boolean },
   ) => {
     if (mode === workspaceMode()) {
-      settingsOpened.set(false);
+      resetSettingsClosedState();
       return Promise.resolve(true);
     }
     if (!alive || blocked()) return Promise.resolve(false);
@@ -1863,20 +2124,7 @@ function App(
     const id = assistant()?.id();
     if (id !== undefined && (await closeLauncher())) await showSession(id);
   };
-  const openComputers = () => {
-    if (activatingWsl() !== null) {
-      navigationGeneration++;
-    }
-    batch(() => {
-      activatingWsl.set(null);
-      wslError.set(null);
-      showComputers.set(true);
-    });
-    if (!shell.sidebarDocked()) computersDialog.set(true);
-    checkConnections();
-  };
   const openRemoteRooms = (root: RootInfo) => {
-    computersDialog.set(false);
     chooseTarget(root.rootId);
     const generation = ++navigationGeneration;
     void switchSelection(
@@ -1884,45 +2132,16 @@ function App(
       () => alive && !blocked() && navigationGeneration === generation,
     );
   };
-  const selectComputer = (nextRootId: string, nextCheckout?: ProjectCheckout) => {
-    chooseTarget(nextRootId, nextCheckout);
-    const current = selection();
-    const shouldClearToComputer =
-      current.kind === 'agent' &&
-      (nextCheckout === undefined
-        ? current.sessionId !== null || current.rootId !== nextRootId
-        : current.sessionId === null && current.rootId !== nextRootId);
-    if (shouldClearToComputer) {
-      const generation = ++navigationGeneration;
-      void switchSelection(
-        { rootId: nextRootId, sessionId: null, kind: 'agent' },
-        () => alive && !blocked() && navigationGeneration === generation,
-      );
-    } else if (activatingWsl() !== null) {
-      navigationGeneration++;
-      batch(() => {
-        activatingWsl.set(null);
-        wslError.set(null);
-      });
-    }
-  };
   const targetCreating = () => {
     const root = target();
     return creating() || (root !== undefined && !canWrite(root));
   };
-  const showEmptyRoot = () =>
-    showComputers() &&
-    selected() === null &&
-    (!isLocal() || (target() !== undefined && target()!.rootId !== localRootId));
+  const showEmptyRoot = () => selected() === null && !isLocal();
   const fallbackSidebarVisible = () =>
-    conversationSidebarDocked() || (isCompactViewport() && sidebarExpanded()) || computersDialog();
+    conversationSidebarDocked() || (isCompactViewport() && sidebarExpanded());
   const toggleFallbackSidebar = () => {
     if (blocked()) return;
-    if (canDockBrowser(previewShown(), sideCardBudget()) || isCompactViewport()) {
-      sidebarExpanded.set(!sidebarExpanded());
-    } else {
-      computersDialog.set(!computersDialog());
-    }
+    sidebarExpanded.set(!sidebarExpanded());
   };
   const withFallbackHeader = (content: JSX.Element, title?: string) => (
     <View style={{ flex: 1, minHeight: 0 }}>
@@ -1965,79 +2184,148 @@ function App(
       />,
       (target() ?? currentRoot())?.name,
     );
-  const fleetSidebar = (dialog?: boolean) => (
-    <RootSidebar
-      roots={roots}
-      catalog={rootCatalog}
-      selected={scopedSelection}
-      target={target}
-      targetRootId={targetRootId}
-      checkout={checkout}
-      choose={selectComputer}
-      open={(ref) => {
-        computersDialog.set(false);
-        if (isCompactViewport()) sidebarExpanded.set(false);
-        void openScoped(ref);
-      }}
-      newConversation={() => {
-        computersDialog.set(false);
-        if (isCompactViewport()) sidebarExpanded.set(false);
-        newScoped();
-      }}
-      creating={targetCreating}
-      retryCreation={retryCreation}
-      configureServer={() => {
-        computersDialog.set(false);
-        const webHost = nativeHost as { openServerConsole?: () => boolean };
-        if (webHost.openServerConsole?.()) return;
-        shell.openSettings(undefined, 'remote-access');
-      }}
-      searchServer={() => {
-        computersDialog.set(false);
-        serverSearch.set(true);
-      }}
-      openRooms={openRemoteRooms}
-      onSessionRemoved={(ref) => {
-        if (selection().rootId === ref.rootId && selection().sessionId === ref.sessionId) {
-          const generation = ++navigationGeneration;
-          void switchSelection(
-            { rootId: ref.rootId, sessionId: null, kind: 'agent' },
-            () => alive && !blocked() && navigationGeneration === generation,
-          );
-        }
-      }}
-      offline={(root) => {
-        computersDialog.set(false);
-        chooseTarget(root.rootId);
+  const fleet: WorkspaceBrowserFleet = {
+    localRootId: platform.os === 'web' ? null : localRootId,
+    activeRootId: rootId,
+    roots,
+    wslEnvs,
+    selectedRef: scopedSelection,
+    catalog: rootCatalog,
+    computerFilter,
+    setComputerFilter: (next) => {
+      computerFilter.set(next);
+      if (next !== null) chooseTarget(next);
+    },
+    openSession: (ref) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
+      void openScoped(ref);
+    },
+    newConversationOn: (targetId, nextCheckout) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
+      newConversationOn(targetId, nextCheckout);
+    },
+    newConversationMulti: () => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
+      newConversationMulti();
+    },
+    activateWsl: (distro) => {
+      void selectWslEnvironment(distro);
+    },
+    ...(platform.os === 'web' ? {} : { connectComputer: () => showConnect() }),
+    openRemoteSettings: () => {
+      const webHost = nativeHost as { openServerConsole?: () => boolean };
+      if (webHost.openServerConsole?.()) return;
+      openSettingsFor(
+        platform.os === 'web' ? defaultSettingsRootId('remote-access') : localRootId,
+        undefined,
+        'remote-access',
+      );
+    },
+    openSettingsOn: (root) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
+      openSettingsFor(root.rootId);
+    },
+    openRoomsOn: openRemoteRooms,
+    openOfflineMirror: (root) => {
+      chooseTarget(root.rootId);
+      const generation = ++navigationGeneration;
+      void switchSelection(
+        { rootId: root.rootId, sessionId: null, kind: 'agent' },
+        () => alive && !blocked() && navigationGeneration === generation,
+      );
+    },
+    searchAcrossComputers: () => serverSearch.set(true),
+    onRemoteSessionRemoved: (ref) => {
+      if (selection().rootId === ref.rootId && selection().sessionId === ref.sessionId) {
         const generation = ++navigationGeneration;
         void switchSelection(
-          { rootId: root.rootId, sessionId: null, kind: 'agent' },
+          { rootId: ref.rootId, sessionId: null, kind: 'agent' },
           () => alive && !blocked() && navigationGeneration === generation,
         );
-      }}
-      connect={() => {
-        computersDialog.set(false);
-        showConnect();
-      }}
-      local={() => {
-        computersDialog.set(false);
-        showLocal();
-      }}
-      toggle={shell.hideSidebar}
-      dialog={dialog}
-    />
+      }
+    },
+  };
+  const localNavShell: ConversationShell = {
+    ...shell,
+    fleet,
+    sessionId: () => (isLocal() ? selected() : null),
+    connectionLost: () => runtime.updateError() != null,
+    openSession: (id) => openSessionOn(localRootId, id),
+    get openBeside() {
+      return isLocal() && platform.idiom !== 'terminal' && sideRoom() > 0 ? openBeside : undefined;
+    },
+    ...(platform.idiom === 'terminal'
+      ? {}
+      : {
+          besideSessionIds: () => {
+            if (!isLocal()) return [];
+            const card = sideCard()?.pane()?.id();
+            return card ? [...besides(), card] : besides();
+          },
+          askBeside,
+          openSideQuestion: (sessionId, parent) =>
+            isLocal() ? openSideQuestion(sessionId, parent) : openSessionOn(localRootId, sessionId),
+          sideQuestionId: () => (isLocal() ? (sideCard()?.pane()?.id() ?? null) : null),
+        }),
+  };
+  const webEmptyFilter = signal<'all' | 'archived' | 'needs_you'>('all');
+  const webEmptyBrowsing = {
+    scope: () => ({ kind: 'all' as const }),
+    filter: webEmptyFilter,
+    sessions: () => [],
+    groupedSessions: () => [],
+    needsYouCount: () => 0,
+    projects: () => [],
+    sessionGroups: () => [],
+    sessionGroupsLoaded: () => true,
+    sessionGroupsError: () => '',
+    hasMore: () => false,
+    loading: () => rootCatalog.merged().loading,
+    waitingForRevision: () => false,
+    error: () => '',
+    projectError: () => '',
+    setScope: () => {},
+    setFilter: (next: 'all' | 'archived' | 'needs_you') => webEmptyFilter.set(next),
+    setGroupedSessionsActive: () => {},
+    loadMore: async () => 'complete' as const,
+    refresh: async () => rootCatalog.refresh(),
+  };
+  const renderWebFallbackSidebar = () => (
+    <HostProvider value={appHost}>
+      <WorkspaceBrowser
+        docked={shell.sidebarDocked}
+        connectionLost={() => false}
+        browsing={webEmptyBrowsing}
+        selected={() => null}
+        switching={blocked}
+        focusRequest={() => false}
+        focusHandled={() => {}}
+        attach={() => {}}
+        close={shell.hideSidebar}
+        collapse={shell.hideSidebar}
+        selectSession={async () => false}
+        create={async () => {}}
+        newConversation={() => newConversationMulti()}
+        settings={() => fleet.openRemoteSettings()}
+        search={() => serverSearch.set(true)}
+        changeSession={async () => {}}
+        fleet={fleet}
+      />
+    </HostProvider>
   );
   cleanup(
     props.saveWith(async () => {
       if (workspaceMode() === 'rooms') await roomWorkspace()?.flush();
       return {
         selection: selection(),
-        showComputers: showComputers(),
+        computerFilter: computerFilter(),
         activeWslDistro: activeWslDistro(),
         targetRootId: targetRootId(),
         sideSessionIds: besides(),
         sidebarExpanded: sidebarExpanded(),
-        settings: settingsOpened() ? { model: settingsModel(), page: settingsPage() } : null,
+        settings: settingsOpened()
+          ? { model: settingsModel(), page: settingsPage(), rootId: settingsRootId() }
+          : null,
       };
     }),
   );
@@ -2081,6 +2369,16 @@ function App(
           </View>
           <If when={!settingsOpened()}>
             <SidebarToggle expanded={topChromeSidebar.shown()} toggle={topChromeSidebar.toggle} />
+          </If>
+          <If when={settingsOpened() && showSettingsComputerSwitcher()}>
+            <SettingsComputerSwitcher
+              roots={roots}
+              wslEnvs={wslEnvs}
+              activeRootId={activeSettingsRootId}
+              activatingDistro={settingsActivatingWsl}
+              onSelectRoot={switchSettingsComputer}
+              onActivateWsl={activateWslForSettings}
+            />
           </If>
           <View style={{ flex: 1, minWidth: 0 }} />
         </View>
@@ -2127,46 +2425,45 @@ function App(
           sides={sides}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
           navigation={() => (
-            <If
-              when={showComputers()}
-              else={
-                <View style={{ flex: 1, minHeight: 0 }}>
-                  <If when={wslEnvs().length > 0}>
-                    <EnvironmentSwitcher
-                      environments={wslEnvs}
-                      activeDistro={() =>
-                        currentRoot()?.kind === 'wsl'
-                          ? (currentRoot()?.wslDistro ?? activeWslDistro())
-                          : null
-                      }
-                      activating={() => activatingWsl()?.distro ?? null}
-                      selectWindows={selectWindowsEnvironment}
-                      selectWsl={(distro) => void selectWslEnvironment(distro)}
-                    />
-                  </If>
-                  <If when={viewRuntime()?.ready()} else={<SidebarListSkeleton />}>
-                    {viewRuntime()?.renderView(
+            <View style={{ flex: 1, minHeight: 0 }}>
+              <If
+                when={platform.os === 'web'}
+                else={
+                  <If when={runtime.ready()} else={<SidebarListSkeleton />}>
+                    {runtime.renderView(
                       configuration.navigation,
                       conversationNavigationView,
                       {
-                        shell,
+                        shell: localNavShell,
                         openRooms: () => void switchWorkspace('rooms'),
                         modeSwitch,
-                        openComputers,
+                        fleet,
                       },
                       { loading: () => <SidebarListSkeleton /> },
                     )}
                   </If>
-                </View>
-              }
-            >
-              {fleetSidebar()}
-            </If>
+                }
+              >
+                <If when={viewRuntime()?.ready()} else={renderWebFallbackSidebar()}>
+                  {viewRuntime()?.renderView(
+                    configuration.navigation,
+                    conversationNavigationView,
+                    {
+                      shell,
+                      openRooms: () => void switchWorkspace('rooms'),
+                      modeSwitch,
+                      fleet,
+                    },
+                    { loading: () => renderWebFallbackSidebar() },
+                  )}
+                </If>
+              </If>
+            </View>
           )}
           preview={(docked) => (
             <If when={viewRuntime()?.ready()}>
               {viewRuntime()?.renderView(configuration.preview, conversationPreviewView, {
-                shell,
+                shell: platform.os !== 'web' && isLocal() ? localNavShell : shell,
                 surface: 'pane' as const,
                 docked,
                 attach(handle) {
@@ -2206,7 +2503,7 @@ function App(
                       <If
                         when={viewRuntime()?.ready()}
                         else={
-                          selected() !== null || !showComputers()
+                          selected() !== null || isLocal()
                             ? withFallbackHeader(<ConversationSkeleton />)
                             : emptyRootView()
                         }
@@ -2215,7 +2512,7 @@ function App(
                           configuration.session,
                           conversationSessionView,
                           {
-                            shell,
+                            shell: platform.os !== 'web' && isLocal() ? localNavShell : shell,
                             attach: session.set,
                           },
                           { loading: () => withFallbackHeader(<ConversationSkeleton />) },
@@ -2275,11 +2572,6 @@ function App(
             />
           </If>
         </Workbench>
-        <If when={!shell.sidebarDocked() && !isCompactViewport() && platform.os !== 'web'}>
-          <View style={{ alignItems: 'flex-end', paddingHorizontal: 8, paddingBottom: 4 }}>
-            <InteractionAction label={tr('All computers')} onPress={openComputers} />
-          </View>
-        </If>
       </WorkspaceSurface>
       <If when={roomsRoot() === rootId()}>
         <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'rooms'}>
@@ -2351,38 +2643,189 @@ function App(
       </If>
       <If when={settingsMounted()}>
         <WorkspaceSurface visible={settingsOpened}>
-          {(() => {
-            const ownerRuntime = settingsPage() === 'system-permissions' ? runtime : viewRuntime();
-            const ownerScope: 'local' | 'current' = ownerRuntime === runtime ? 'local' : 'current';
-            return ownerRuntime?.renderView(
-              configuration.settings,
-              settingsViewContract,
-              {
-                opened: settingsOpened,
-                navigation: settingsNavigation,
-                close: () => {
-                  if (!alive || blocked()) return;
-                  navigationGeneration++;
-                  settingsOpened.set(false);
-                  void discover();
-                },
-                openStageUri: (uri) => {
-                  if (!uri.trim() || !alive || blocked()) return false;
-                  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri.trim());
-                  if (!match || !ownerRuntime.stageForScheme(match[1].toLowerCase())) return false;
-                  void openMainStageUri(uri, { scope: ownerScope });
-                  return true;
-                },
-                get model() {
-                  return settingsModel();
-                },
-                get page() {
-                  return settingsPage();
-                },
-              },
-              { loading: false },
-            );
-          })()}
+          <If when={!topChromeBar && showSettingsComputerSwitcher()}>
+            <View
+              desktop={inlineTitleBar ? windowDrag : undefined}
+              style={{
+                height: inlineTitleBar ? TITLE_BAR_HEIGHT : 38,
+                flexShrink: 0,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                paddingLeft: inlineTitleBar ? controlsLeft(true) : 12,
+                paddingRight: 12,
+                backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+                borderBottomWidth: lineWidth(),
+                borderBottomColor: C.lineSoft,
+              }}
+            >
+              <SettingsComputerSwitcher
+                roots={roots}
+                wslEnvs={wslEnvs}
+                activeRootId={activeSettingsRootId}
+                activatingDistro={settingsActivatingWsl}
+                onSelectRoot={switchSettingsComputer}
+                onActivateWsl={activateWslForSettings}
+              />
+            </View>
+          </If>
+          <View style={{ flex: 1, minHeight: 0 }}>
+            <If
+              when={settingsOwner() !== null}
+              else={
+                <View
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      paddingHorizontal: 12,
+                      paddingTop:
+                        topChromeBar || (!topChromeBar && showSettingsComputerSwitcher()) ? 8 : 12,
+                    }}
+                  >
+                    <Button
+                      surface="subtle"
+                      accessibilityLabel={tr('Back to app')}
+                      onPress={closeSettings}
+                      style={{
+                        ...controlStyle(),
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 8,
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        borderRadius: radius(8),
+                      }}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <Icon name="back" color={C.secondary} />
+                      <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                        {tr('Back to app')}
+                      </Text>
+                    </Button>
+                  </View>
+                  <If
+                    when={
+                      settingsPendingRuntime()?.updateError() == null &&
+                      (settingsActivatingWsl() !== null ||
+                        (platform.os !== 'web' && activeSettingsRootId() === localRootId) ||
+                        Boolean(activeSettingsRoot()?.connected))
+                    }
+                    else={
+                      <View
+                        style={{
+                          flex: 1,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 8,
+                          padding: 24,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: fontSizes.body,
+                            fontWeight: fontWeights.medium,
+                            color: C.text,
+                          }}
+                        >
+                          {(() => {
+                            const target = activeSettingsRoot();
+                            return target
+                              ? target.kind === 'local'
+                                ? tr('This computer')
+                                : target.name
+                              : tr('Settings');
+                          })()}
+                        </Text>
+                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                          {(() => {
+                            const err = settingsPendingRuntime()?.updateError();
+                            if (err != null) {
+                              return renderText(
+                                errorText(err, 'Could not connect to the computer.'),
+                              );
+                            }
+                            const target = activeSettingsRoot();
+                            return target?.state === 'reconnecting'
+                              ? tr('Reconnecting…')
+                              : target?.connecting
+                                ? tr('Connecting…')
+                                : tr('Offline');
+                          })()}
+                        </Text>
+                        <If when={settingsPendingRuntime()?.updateError() != null}>
+                          <Button
+                            accessibilityLabel={tr('Retry')}
+                            onPress={() => settingsPendingRuntime()?.retryUpdates()}
+                            style={controlStyle()}
+                            hoverStyle={controlHoverStyle()}
+                            focusStyle={quietFocusStyle()}
+                            activeStyle={quietActiveStyle()}
+                          >
+                            <Text style={{ ...bodyTextStyle, color: C.accentText }}>
+                              {tr('Retry')}
+                            </Text>
+                          </Button>
+                        </If>
+                      </View>
+                    }
+                  >
+                    <SettingsSkeleton />
+                  </If>
+                </View>
+              }
+            >
+              <Each of={settingsOwner() ? [settingsOwner()!] : []} key={(item) => item.key}>
+                {(item) => {
+                  const ownerRuntime = item().runtime;
+                  const ownerScope = item().scope;
+                  return ownerRuntime.renderView(
+                    configuration.settings,
+                    settingsViewContract,
+                    {
+                      opened: settingsOpened,
+                      navigation: settingsNavigation,
+                      close: closeSettings,
+                      topChrome: () => !topChromeBar && showSettingsComputerSwitcher(),
+                      isLocalTarget: () => ownerScope === 'local',
+                      attach: (handle) => {
+                        settingsHandle.set(handle);
+                        return () => {
+                          if (settingsHandle() === handle) settingsHandle.set(null);
+                        };
+                      },
+                      ...(ownerScope === 'other'
+                        ? {}
+                        : {
+                            openStageUri: (uri: string) => {
+                              if (!uri.trim() || !alive || blocked()) return false;
+                              const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri.trim());
+                              if (!match || !ownerRuntime.stageForScheme(match[1].toLowerCase())) {
+                                return false;
+                              }
+                              void openMainStageUri(uri, { scope: ownerScope });
+                              return true;
+                            },
+                          }),
+                      get model() {
+                        return settingsModel();
+                      },
+                      get page() {
+                        return settingsPage();
+                      },
+                    },
+                    { loading: () => <SettingsSkeleton /> },
+                  );
+                }}
+              </Each>
+            </If>
+          </View>
         </WorkspaceSurface>
       </If>
       <If when={platform.idiom === 'terminal' && runtime.updateError() !== null}>
@@ -2444,6 +2887,14 @@ function App(
       >
         {(item) => <ScopedUi rootId={item().rootId} attach={attachScopedUi} report={reportRoots} />}
       </Each>
+      <Each
+        of={settingsMountedRemote() ? [settingsMountedRemote()!] : []}
+        key={(item) => `${item.rootId}:${item.admission}`}
+      >
+        {(item) => (
+          <ScopedUi rootId={item().rootId} attach={attachSettingsScopedUi} report={reportRoots} />
+        )}
+      </Each>
       <If when={connection()}>
         <ConnectComputer
           initial={connection()!}
@@ -2487,24 +2938,10 @@ function App(
           </DialogFooter>
         </ModalDialog>
       </If>
-      <If when={computersDialog()}>
-        <ModalDialog
-          size="form"
-          height={560}
-          dismissOnBackdrop
-          onCancel={() => computersDialog.set(false)}
-        >
-          <DialogHeader title={tr('All computers')} />
-          {fleetSidebar(true)}
-          <DialogFooter>
-            <InteractionAction label={tr('Close')} onPress={() => computersDialog.set(false)} />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
       <HostProvider value={appHost}>
         <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>
           {(choice) => {
-            const { root, instance } = choice();
+            const { root, targets, instance } = choice();
             return (
               <WorkspacePicker
                 instance={instance}
@@ -2514,18 +2951,29 @@ function App(
                   wslDistro: root.wslDistro,
                   query: rootClient(root.rootId).query,
                 }}
-                current={() =>
-                  picker()?.instance === instance &&
-                  !blocked() &&
-                  canWrite(root) &&
-                  !!roots().find(({ rootId }) => rootId === root.rootId)?.connected
-                }
+                targets={targets}
+                initialRootId={root.rootId}
+                current={() => picker()?.instance === instance && !blocked()}
                 close={(id) => {
                   if (picker()?.instance !== id) return false;
                   picker.set(null);
                   return true;
                 }}
-                create={(workspace) => createScoped(root, workspace)}
+                validateTarget={(chosenRootId) => {
+                  const dest = roots().find((r) => r.rootId === chosenRootId);
+                  if (!dest || !dest.connected || !canWrite(dest)) {
+                    return tr('Unavailable');
+                  }
+                  return null;
+                }}
+                create={(workspace, _label, chosenRootId) => {
+                  const dest = chosenRootId ? roots().find((r) => r.rootId === chosenRootId) : root;
+                  if (!dest) {
+                    reportRoots(new UiError('Could not open the conversation.'));
+                    return;
+                  }
+                  void createScoped(dest, workspace);
+                }}
               />
             );
           }}

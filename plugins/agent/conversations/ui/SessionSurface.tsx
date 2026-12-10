@@ -157,6 +157,7 @@ import type {
 } from '../../../../products/maka/workbench/app/composerCommands';
 import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
 import { promptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
+import { qualifiedSessionFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
 import {
   dispatchPinnedPromptTemplate,
   insertPromptTemplateDraft,
@@ -715,7 +716,9 @@ export function createConversationUi(
   let editor: ComposerFocusHandle | undefined;
   const composerSession = computed(() => {
     const owner = handle();
-    return owner && owner.sessionId === selected() ? projectComposerSession(owner, host) : null;
+    return owner && owner.sessionId === selected()
+      ? projectComposerSession(owner, host, () => shell()?.roomDirectory)
+      : null;
   });
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
@@ -1454,7 +1457,11 @@ export function createConversationUi(
     const confirmation = () => `${generation}/${pending()?.revision ?? 0}`;
     return {
       id: `pending/${generation}`,
-      completion: projectComposerCompletion(host, { kind: 'draft', workspace }),
+      completion: projectComposerCompletion(
+        host,
+        { kind: 'draft', workspace },
+        () => shell()?.roomDirectory,
+      ),
       draft: pendingText,
       workspace: pendingWorkspaceLabel,
       backend: pendingBackend,
@@ -2211,6 +2218,11 @@ export function createConversationUi(
     sourceSessionId = sessionId,
   ) => {
     if (!alive || selected() !== sessionId || overlay()) return;
+    const remote = qualifiedSessionFromLink(target);
+    if (remote) {
+      await shell()?.roomDirectory?.openAgent(remote.rootId, remote.sessionId);
+      return;
+    }
     try {
       await requireWorkspace().openLink(sessionId, target, restoreFocus, sourceSessionId);
     } catch (reason) {
@@ -2860,16 +2872,34 @@ export function createConversationUi(
       if (alive) switching.set(false);
     }
   };
+  const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
+  const effectiveFleet = () =>
+    navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  const ensureLocalSurface = async (): Promise<boolean> => {
+    const fleet = navigationFleet();
+    if (!fleet || fleet.localRootId === null || fleet.activeRootId() === fleet.localRootId) {
+      return true;
+    }
+    return Boolean(await shell()?.openSession(null));
+  };
+  const openLocalOverlay = (build: () => OverlayTarget) => {
+    void ensureLocalSurface().then((ready) => {
+      if (ready && alive) open(build());
+    });
+  };
   const openAutomations = (sessionFilter: string | null = null) => {
     if (side) return;
     const current = overlay();
     if (current?.kind === 'sessions') closeOverlay(current.instance);
-    if (automationsOpen()) {
-      if ((automationsView()?.sessionId ?? null) === sessionFilter) return;
-      withAutomationsLeave(() => automationsView.set({ sessionId: sessionFilter }));
-      return;
-    }
-    automationsView.set({ sessionId: sessionFilter });
+    void ensureLocalSurface().then((ready) => {
+      if (!ready || !alive) return;
+      if (automationsOpen()) {
+        if ((automationsView()?.sessionId ?? null) === sessionFilter) return;
+        withAutomationsLeave(() => automationsView.set({ sessionId: sessionFilter }));
+        return;
+      }
+      automationsView.set({ sessionId: sessionFilter });
+    });
   };
   let automationsLastSelected = selected();
   effect(() => {
@@ -2968,9 +2998,15 @@ export function createConversationUi(
     blocked: () => connectionLost() || recovering() || busy() || removingProject(),
     refresh: () => browsing.refresh(),
     expandProject: expandProjectGroup,
-    openPicker: () => open({ kind: 'workspaces', sessionId: selected(), purpose: 'project' }),
+    openPicker: () =>
+      openLocalOverlay(() => ({ kind: 'workspaces', sessionId: selected(), purpose: 'project' })),
     openRestore: ({ project, location }) =>
-      open({ kind: 'restore_project', sessionId: selected(), project, location }),
+      openLocalOverlay(() => ({
+        kind: 'restore_project',
+        sessionId: selected(),
+        project,
+        location,
+      })),
     notifyError: (message) =>
       toast.show({ id: 'workbench.add-project-error', tone: 'danger', message }),
     onSettled: () => void refreshControls().catch(() => {}),
@@ -2983,12 +3019,12 @@ export function createConversationUi(
     overlay()?.kind === 'remove_project';
   const openRenameProject = (project: AgentProject) => {
     if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
-    open({ kind: 'rename_project', sessionId: selected(), project });
+    openLocalOverlay(() => ({ kind: 'rename_project', sessionId: selected(), project }));
   };
   const startRemoveProject = (target: SidebarProjectRemoveTarget) => {
     if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
     if (target.kind !== 'project' || target.project.archived || target.knownSessionCount > 0) {
-      open({ kind: 'remove_project', sessionId: selected(), target });
+      openLocalOverlay(() => ({ kind: 'remove_project', sessionId: selected(), target }));
       return;
     }
     const project = target.project;
@@ -2998,7 +3034,12 @@ export function createConversationUi(
         const active = await listActiveGroupSessions(host, target);
         if (!alive) return;
         if (active.length > 0) {
-          open({ kind: 'remove_project', sessionId: selected(), target, initialSessions: active });
+          openLocalOverlay(() => ({
+            kind: 'remove_project',
+            sessionId: selected(),
+            target,
+            initialSessions: active,
+          }));
           return;
         }
         await archiveProject(host, project);
@@ -3146,7 +3187,11 @@ export function createConversationUi(
     onSelectBubble: (bubble) => stickyBubble.set(bubble),
     selectedRoot,
     settings: (sessionId) => invokeCommand({ id: 'settings', sessionId }),
-    search: (sessionId) => invokeCommand({ id: 'sessions', sessionId }),
+    search: () => {
+      void ensureLocalSurface().then((ready) => {
+        if (ready && alive) invokeCommand({ id: 'sessions', sessionId: selected() });
+      });
+    },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
     openBeside: (sessionId) => shell()?.openBeside?.(sessionId),
@@ -3609,13 +3654,15 @@ export function createConversationUi(
     sessionHandle,
     navigation(input: ConversationNavigationInput<JSX.Element>) {
       bind(input.shell);
+      const nextFleet = (input.fleet ?? input.shell.fleet) as WorkspaceBrowserProps['fleet'];
+      if (navigationFleet() !== nextFleet) navigationFleet.set(nextFleet);
       return (
         <WorkspaceBrowser
           {...browserProps}
           active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
           openRooms={input.openRooms}
           modeSwitch={input.modeSwitch}
-          openComputers={input.openComputers}
+          fleet={nextFleet}
         />
       );
     },
@@ -4602,6 +4649,7 @@ export function createConversationUi(
                       >
                         <WorkspaceBrowser
                           {...browserProps}
+                          fleet={effectiveFleet()}
                           close={() => closeOverlay(current.instance)}
                         />
                       </View>
@@ -4803,6 +4851,7 @@ export function createConversationUi(
 function projectComposerCompletion(
   host: Host,
   target: AgentCompletionTarget,
+  roomDirectory?: () => ConversationShell['roomDirectory'] | undefined,
 ): ComposerCompletionSource {
   return {
     files:
@@ -4815,11 +4864,33 @@ function projectComposerCompletion(
               ...(directory ? { directory } : {}),
             }),
     async sessions(query) {
-      const [rooms, conversations] = await Promise.all([
+      const directory = roomDirectory?.();
+      const currentRootId = directory?.rootId();
+      const peerRoots = directory
+        ? directory
+            .roots()
+            .filter(
+              (root) =>
+                root.rootId !== currentRootId && root.connected && root.endpoints.includes('agent'),
+            )
+        : [];
+      const [rooms, conversations, ...peerLists] = await Promise.all([
         searchSessions(host, 'room', query),
         searchSessions(host, 'agent', query),
+        ...peerRoots.map(async (root) => {
+          try {
+            const found = await directory!.searchAgents(root.rootId, query);
+            return found.map((session) => ({
+              ...session,
+              rootId: root.rootId,
+              rootName: root.name,
+            }));
+          } catch {
+            return [];
+          }
+        }),
       ]);
-      return [...rooms, ...conversations];
+      return [...rooms, ...conversations, ...peerLists.flat()];
     },
     async notes(query) {
       try {
@@ -4862,6 +4933,7 @@ function projectComposerCompletion(
 function projectComposerSession(
   owner: ConversationHandle,
   host: Host,
+  roomDirectory?: () => ConversationShell['roomDirectory'] | undefined,
 ): ComposerSession<JSX.Element> {
   return {
     sessionId: owner.sessionId,
@@ -4872,7 +4944,11 @@ function projectComposerSession(
     checkSend: owner.checkSend,
     dismissSend: owner.dismissSend,
     computerAccess: owner.computerAccess,
-    completion: projectComposerCompletion(host, { kind: 'session', sessionId: owner.sessionId }),
+    completion: projectComposerCompletion(
+      host,
+      { kind: 'session', sessionId: owner.sessionId },
+      roomDirectory,
+    ),
     checklist: {
       read: (offset, limit) =>
         host.query('agent', 'checklist', {

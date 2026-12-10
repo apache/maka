@@ -87,7 +87,7 @@ export type ComposerInputProps = {
   valueCount?: number;
   readOnly?: boolean;
   openSessionReferences?: boolean;
-  onOpenSessionReference?(event: { sessionId: string }): void;
+  onOpenSessionReference?(event: { sessionId: string; rootId?: string | null }): void;
   placeholder?: string;
   tokenColor?: string;
   tokenBackgroundColor?: string;

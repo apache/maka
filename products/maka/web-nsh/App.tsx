@@ -27,7 +27,7 @@ import { currentLocale, resolveUiLocale, tr } from '../workbench/app/locale';
 import { installWorkbenchLocaleCatalog } from '../workbench/app/localeCatalog';
 import { createPlugins } from '../workbench/app/plugins/registry';
 import { PluginInstances, renderContribution } from '../workbench/app/plugins/RuntimeView';
-import { SidebarNavRow } from '../workbench/app/RootSidebar';
+import { SidebarNavRow } from '../workbench/app/ComputerModals';
 import { SettingsButton } from '../workbench/app/SettingsPage';
 import { initializeSidebarPreferences } from '../workbench/app/sidebarPreferences';
 import {

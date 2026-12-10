@@ -926,12 +926,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               <StorageSettings
                 owner={storage}
                 runtime={runtime}
-                onOpenStageUri={(uri) => {
-                  if (openStageFromSettings) return openStageFromSettings(uri);
-                  const opened = runtime.openStageUri(uri);
-                  if (opened) closeSettings?.();
-                  return opened;
-                }}
+                onOpenStageUri={openStageFromSettings ?? undefined}
               />
             ),
           ),

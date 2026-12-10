@@ -203,12 +203,17 @@ export function noteInvocation(note: { id: string; title: string; uri?: string }
 }
 
 /** A session reference retains its title and stable ID in the message text. */
-export function sessionInvocation(session: Pick<AgentSession, 'id' | 'title' | 'kind'>): string {
+export function sessionInvocation(
+  session: Pick<AgentSession, 'id' | 'title' | 'kind'> & { readonly rootId?: string },
+): string {
   const label = (session.title || session.id)
     .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
     .replace(/[\\\]/]/g, '\\$&');
   const marker = session.kind === 'room' ? '#' : '@';
-  return `[${marker}${label}](maka://session/${session.id})`;
+  const target = session.rootId
+    ? `maka://root/${session.rootId}/session/${session.id}`
+    : `maka://session/${session.id}`;
+  return `[${marker}${label}](${target})`;
 }
 
 /**
@@ -218,7 +223,7 @@ export function sessionInvocation(session: Pick<AgentSession, 'id' | 'title' | '
 export function stripSessionReference(draft: string, sessionId: string): string {
   const id = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const reference = new RegExp(
-    `[ \\t]*\\[[@#](?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka://session/${id}\\)[ \\t]*`,
+    `[ \\t]*\\[[@#](?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka://(?:root/[a-f0-9]{64}/)?session/${id}\\)[ \\t]*`,
     'g',
   );
   return draft.replace(reference, (found, at: number) => {

@@ -543,24 +543,43 @@ export function NotesStorageView(props: {
                             </Text>
                             <Each of={asset().referencedBy} key={(ref) => ref.id}>
                               {(ref) => (
-                                <Button
-                                  focusStyle={quietFocusStyle()}
-                                  onPress={() => {
-                                    props.input.openStageUri?.(formatNoteUri(ref().id));
-                                  }}
-                                  style={{
-                                    paddingHorizontal: 8,
-                                    paddingVertical: 2,
-                                    borderRadius: radius(999),
-                                    borderWidth: 1,
-                                    borderColor: C.line,
-                                    backgroundColor: stateLayer('hover'),
-                                  }}
+                                <If
+                                  when={Boolean(props.input.openStageUri)}
+                                  else={
+                                    <View
+                                      style={{
+                                        paddingHorizontal: 8,
+                                        paddingVertical: 2,
+                                        borderRadius: radius(999),
+                                        borderWidth: 1,
+                                        borderColor: C.line,
+                                      }}
+                                    >
+                                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                                        {ref().title}
+                                      </Text>
+                                    </View>
+                                  }
                                 >
-                                  <Text style={{ ...captionTextStyle, color: C.accent }}>
-                                    {ref().title}
-                                  </Text>
-                                </Button>
+                                  <Button
+                                    focusStyle={quietFocusStyle()}
+                                    onPress={() => {
+                                      props.input.openStageUri?.(formatNoteUri(ref().id));
+                                    }}
+                                    style={{
+                                      paddingHorizontal: 8,
+                                      paddingVertical: 2,
+                                      borderRadius: radius(999),
+                                      borderWidth: 1,
+                                      borderColor: C.line,
+                                      backgroundColor: stateLayer('hover'),
+                                    }}
+                                  >
+                                    <Text style={{ ...captionTextStyle, color: C.accent }}>
+                                      {ref().title}
+                                    </Text>
+                                  </Button>
+                                </If>
                               )}
                             </Each>
                           </If>

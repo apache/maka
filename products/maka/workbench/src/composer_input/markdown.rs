@@ -284,7 +284,8 @@ impl<'tree> Reader<'_, '_, 'tree> {
 
     fn link(&mut self, owner: Range<usize>, text: Range<usize>, destination: &str) {
         // Session references already draw and navigate as native composer tokens.
-        if destination.starts_with("maka://session/")
+        if (destination.starts_with("maka://session/")
+            || (destination.starts_with("maka://root/") && destination.contains("/session/")))
             && self.source.source[text.clone()].starts_with(['@', '#'])
         {
             return;

@@ -169,6 +169,40 @@ impl Client {
         Self::open(target, epoch, anchor, Request::Connect).await
     }
 
+    /// Upgrade a local-owner IPC stream into a bidirectional co-located peer tunnel.
+    pub async fn attach_local_peer<S>(
+        stream: S,
+        epoch: Option<Uuid>,
+        root_id: String,
+        name: String,
+        initiator: bool,
+    ) -> Result<Channel>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    {
+        let (read, mut write) = tokio::io::split(stream);
+        wire::write(
+            &mut write,
+            &Opening {
+                version: VERSION,
+                epoch,
+                client_instance: None,
+                request: Request::AttachLocalPeer {
+                    root_id,
+                    name,
+                    initiator,
+                },
+            },
+        )
+        .await?;
+        write.flush().await.map_err(|error| error.to_string())?;
+        let mut reader = wire::Reader::new(read);
+        match reader.read::<Response>().await? {
+            Response::LocalPeerAttached => Ok(Box::new(tokio::io::join(reader.inner, write))),
+            _ => Err("Host co-located peer attachment response mismatch".into()),
+        }
+    }
+
     /// Open an anchor and subsequent calls as independent native binary streams.
     /// The opener uses an already authenticated transport, without HTTP or
     /// WebSocket framing. The remote Host derives the peer ID from that transport.

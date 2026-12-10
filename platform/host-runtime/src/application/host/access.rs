@@ -39,6 +39,7 @@ pub(super) enum Authority {
     Local,
     Remote { hash: String },
     AuthenticatedPeer { peer_id: PeerId },
+    CoLocatedRoot { root_id: String, generation: u64 },
 }
 impl Authority {
     pub(super) fn local(&self) -> Result<()> {
@@ -52,6 +53,7 @@ pub(super) enum Principal {
     Local,
     Credential(String),
     AuthenticatedPeer { id: PeerId, grant: PeerGrant },
+    CoLocatedRoot { root_id: String, generation: u64 },
 }
 /// Intended only for the importing client; never logged or formatted as Debug.
 #[derive(Serialize, Deserialize)]
@@ -98,6 +100,21 @@ impl Host {
     ) -> Result<Principal> {
         match authority {
             Authority::Local => Ok(Principal::Local),
+            Authority::CoLocatedRoot {
+                root_id,
+                generation,
+            } => {
+                if self.root_ingress_grant.is_none() {
+                    return Err("Cross-Root ingress is unavailable on this Host".into());
+                }
+                if !self.local_peers.is_current(root_id, *generation) {
+                    return Err("Co-located peer link is no longer active".into());
+                }
+                Ok(Principal::CoLocatedRoot {
+                    root_id: root_id.clone(),
+                    generation: *generation,
+                })
+            }
             Authority::AuthenticatedPeer { peer_id } => {
                 let grant = self
                     .peer_grant(peer_id)
@@ -137,6 +154,17 @@ impl Host {
                 session.revoke();
             }
         }
+    }
+
+    pub(super) async fn revoke_co_located_root(&self, root_id: &str, generation: u64) {
+        let _gate = self.access_gate.lock().await;
+        self.revoke_sessions(|principal| {
+            matches!(
+                principal,
+                Principal::CoLocatedRoot { root_id: id, generation: link_gen }
+                    if id == root_id && *link_gen == generation
+            )
+        });
     }
 
     /// Call under access_gate before publishing a different Host grant.

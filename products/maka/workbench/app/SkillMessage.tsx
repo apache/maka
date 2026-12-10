@@ -99,7 +99,16 @@ export function SkillMessage(props: {
                     onBlur={() => props.selection?.set('', `token:${group().offset}`)}
                     onOpenSessionReference={
                       props.openSession
-                        ? ({ sessionId }) => props.openSession?.(sessionId)
+                        ? ({ sessionId, rootId }) => {
+                            if (rootId) {
+                              void props.openLink(
+                                `maka://root/${rootId}/session/${sessionId}`,
+                                () => false,
+                              );
+                              return;
+                            }
+                            props.openSession?.(sessionId);
+                          }
                         : undefined
                     }
                     autoFocus={false}
