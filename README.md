@@ -54,7 +54,7 @@ On macOS, `just build` stages `Maka.app` alongside `maka`; on Windows, binaries 
 
 - **Supported distributions**: Ubuntu 24.04+, Debian 13+, Fedora 40+, and current rolling distributions (such as Arch Linux). Older enterprise distributions like Rocky Linux 9 / RHEL 9 ship older GLib/Pango/GTK4 headers and `bubblewrap` 0.6.3, which cannot build `maka-desktop-shell` or run the Linux sandbox.
 - **Desktop build dependencies**: Building the full desktop shell (`maka-desktop-shell`) requires development packages for **GLib**, **Pango (≥ 1.50)**, and **GTK4 (≥ 4.14)** (e.g. `libgtk-4-dev` on Debian/Ubuntu or `gtk4-devel` on Fedora, which pull in GLib and Pango headers), alongside the X11/Wayland/Fontconfig/FreeType/`libclang` libraries listed in [`scripts/rust/README.md`](scripts/rust/README.md).
-- **Sandbox runtime**: Managed command sandboxing ([`platform/sandbox/src/linux.rs`](platform/sandbox/src/linux.rs)) requires `bubblewrap` at `/usr/bin/bwrap` with `--disable-userns` support (`bubblewrap` 0.9.0+, 0.11+ recommended; Rocky Linux 9's 0.6.3 does not support `--disable-userns`).
+- **Sandbox runtime**: Managed command sandboxing ([`platform/sandbox/src/linux.rs`](platform/sandbox/src/linux.rs)) requires `bubblewrap` at `/usr/bin/bwrap` supporting `--disable-userns` (0.8.0+) and `--bind-fd` / `--ro-bind-fd` (upstream 0.10.0+, or distro backports such as Ubuntu 24.04's `0.9.0-1ubuntu0.1`+; 0.11+ recommended — check with `/usr/bin/bwrap --help`). Rocky Linux 9's 0.6.3 does not support `--disable-userns`.
 - **CLI-only build**: To build the CLI and Python worker without `maka-desktop-shell` (no GLib/Pango/GTK4 required) after `just setup`:
 
 ```sh

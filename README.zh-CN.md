@@ -54,7 +54,7 @@ macOS 构建会在 `maka` 同级目录生成 `Maka.app`，Windows 产物带 `.ex
 
 - **支持的发行版**：Ubuntu 24.04+、Debian 13+、Fedora 40+ 以及较新的滚动发行版（如 Arch Linux）。Rocky Linux 9 / RHEL 9 等较旧企业发行版自带的 GLib/Pango/GTK4 版本过低，且 `bubblewrap` 仍为 0.6.3，无法编译 `maka-desktop-shell` 或运行 Linux 沙箱。
 - **桌面端完整构建依赖**：编译 `maka-desktop-shell` 需要 **GLib**、**Pango（≥ 1.50）**、**GTK4（≥ 4.14）** 开发包（如 Debian/Ubuntu 的 `libgtk-4-dev` 或 Fedora 的 `gtk4-devel`，会自动带出 GLib 与 Pango 开发头文件），以及 [`scripts/rust/README.zh-CN.md`](scripts/rust/README.zh-CN.md) 中列出的 X11/Wayland/Fontconfig/FreeType/`libclang` 开发库。
-- **沙箱运行依赖**：受管命令沙箱（[`platform/sandbox/src/linux.rs`](platform/sandbox/src/linux.rs)）要求 `/usr/bin/bwrap`（`bubblewrap`）支持 `--disable-userns`（0.9.0+ 引入，推荐 0.11+；Rocky Linux 9 自带的 0.6.3 不支持该参数）。
+- **沙箱运行依赖**：受管命令沙箱（[`platform/sandbox/src/linux.rs`](platform/sandbox/src/linux.rs)）要求 `/usr/bin/bwrap`（`bubblewrap`）同时支持 `--disable-userns`（0.8.0+）和 `--bind-fd` / `--ro-bind-fd`（上游 0.10.0+，或发行版回补包如 Ubuntu 24.04 的 `0.9.0-1ubuntu0.1`+；推荐 0.11+，可用 `/usr/bin/bwrap --help` 核对）。Rocky Linux 9 自带的 0.6.3 不支持 `--disable-userns`。
 - **纯 CLI 编译（不编 `maka-desktop-shell`）**：执行 `just setup` 后，如不需要桌面壳层（无需 GLib/Pango/GTK4），可仅编译 CLI 与 Python worker：
 
 ```sh

@@ -35,7 +35,9 @@ project:
       - "apache-maka-*-incubating-src.tar.gz"
     # ATR's lightweight check matches gitignore rules against /<archive>/<root>/<path>,
     # while Apache RAT matches globs against <root>/<path> under the extracted archive.
-    # Paths mirror the reviewed non-ASF-header entries in scripts/asf-license-headers.mjs.
+    # Non-third-party paths mirror scripts/asf-license-headers.mjs; third-party/** is
+    # excluded at directory level in ATR while scripts/asf-license-headers.mjs enforces
+    # per-file upstream.json provenance on every PR and release build.
     source_excludes_lightweight:
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/third-party/**"
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/lib.rs"
@@ -74,10 +76,13 @@ project:
       - "apache-maka-*-incubating/plugins/agent/native/src/owner/memory/resolution-prompt.md"
       - "apache-maka-*-incubating/plugins/agent/tools/src/cell/python.md"
       - "apache-maka-*-incubating/skills/maka-generative-ui/**"
-      - "apache-maka-*-incubating/skills/maka-plugin-authoring/**"
+      - "apache-maka-*-incubating/skills/maka-plugin-authoring/SKILL.md"
+      - "apache-maka-*-incubating/skills/maka-plugin-authoring/references/**"
       - "apache-maka-*-incubating/skills/maka-theme/SKILL.md"
       - "apache-maka-*-incubating/platform/event-log/src/content/dict_v1.bin"
-      - "apache-maka-*-incubating/platform/network/tests/integration/fixtures/**"
+      - "apache-maka-*-incubating/platform/network/tests/integration/fixtures/ca.pem"
+      - "apache-maka-*-incubating/platform/network/tests/integration/fixtures/localhost.key"
+      - "apache-maka-*-incubating/platform/network/tests/integration/fixtures/localhost.pem"
       - "apache-maka-*-incubating/website/public/llms.txt"
       - "apache-maka-*-incubating/website/public/robots.txt"
       - "apache-maka-*-incubating/website/public/sitemap.xml"
