@@ -133,16 +133,15 @@ pub(crate) fn descendants_idle(
     session: &str,
     completion_owner: &str,
 ) -> Result<bool, StoreError> {
-    // Walk only this conversation's children through session_catalog_children.
-    // A waiting Run is still live; held input alone will not start a Run.
+    // SQLite needs the recursive row to drive the expression-index probe without affinity.
     let mut statement = c.prepare_cached(
         "WITH RECURSIVE tree(id) AS (
            SELECT ?2
            UNION
            SELECT s.id FROM tree t
-           JOIN session_control s ON json_extract(s.configuration,'$.parentSessionId')=t.id
-           JOIN session_creations r ON r.session_id=s.id AND r.ready=1 AND r.visible=1
-           WHERE s.archived=0
+           CROSS JOIN session_control s ON json_extract(s.configuration,'$.parentSessionId')=+t.id
+           CROSS JOIN session_creations r ON r.session_id=s.id AND r.ready=1 AND r.visible=1
+           WHERE s.archived=0 AND substr(s.id,1,length(?3))=?3
              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
          )
          SELECT t.id, (
@@ -150,16 +149,32 @@ pub(crate) fn descendants_idle(
            OR EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.owner=?1 AND q.session=t.id AND q.state='pending' AND q.lane<>'held')
          ) FROM tree t WHERE t.id<>?2",
     )?;
-    let mut rows = statement.query(params![serde_json::to_string(owner)?, session])?;
+    let owner = serde_json::to_string(owner)?;
+    let mut rows = statement.query(params![owner, session, completion_owner])?;
+    let mut descendants = std::collections::HashSet::<String>::new();
     while let Some(row) = rows.next()? {
         if row.get::<_, bool>(1)? {
             return Ok(false);
         }
-        if maka_event_log::root_store::completions::has_message_completions(
+        descendants.insert(row.get(0)?);
+    }
+    let mut held = c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_queue_items
+         WHERE session=? AND message=? AND owner=? AND state='pending' AND lane='held')",
+    )?;
+    for worker in &descendants {
+        if maka_event_log::root_store::completions::any_message_completion(
             c,
             completion_owner,
-            &row.get::<_, String>(0)?,
-            session,
+            worker,
+            |recipient, message| {
+                if recipient != session && !descendants.contains(recipient) {
+                    return Ok(false);
+                }
+                let held: bool =
+                    held.query_row(params![worker, message, owner], |row| row.get(0))?;
+                Ok(!held)
+            },
         )? {
             return Ok(false);
         }

@@ -19,8 +19,8 @@
 
 use maka_agent_facts::{
     durable::{
-        BackendSpec, Budget, Fact, FactId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, Terminal,
-        Trigger, UnixMillis,
+        BackendSpec, Budget, ExecutionIdentity, Fact, FactId, RunOrigin, RunOwner, RunSpec,
+        SCHEMA_VERSION, StopRequester, Terminal, Trigger, UnixMillis,
     },
     execution::{CollaborationMode, ModelBinding},
     input::{DeliveredMessage, MessageInput, RunInput},
@@ -255,7 +255,37 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
     let child = start("s_child");
     let child_run = child.run();
     let child_head = store.admit(child).await.unwrap().head;
-    let deep = start("s_grandchild");
+    let caller = ExecutionIdentity {
+        session_id: "s_child".into(),
+        turn_id: store.frontier(child_run).await.unwrap().spec.turn_id,
+        run_id: child_run,
+    };
+    let (spec, worker_input) = material(
+        &owner,
+        "s_grandchild",
+        Trigger::Message {
+            message_id: "worker-message".into(),
+        },
+    );
+    enqueue(
+        &store,
+        spec.clone(),
+        worker_input,
+        "worker-message",
+        (
+            Some(MessageOrigin::Session {
+                execution: caller.clone(),
+                hop_count: None,
+            }),
+            Placement::Followup,
+        ),
+    )
+    .await;
+    let deep = Admission::new(spec, UnixMillis(1000), vec![]).with_queue(Consume {
+        session: "s_grandchild".into(),
+        requests: vec![RequestId("worker-message".into())],
+        expected_revision: queue.revision("s_grandchild".into()).await.unwrap(),
+    });
     let deep_run = deep.run();
     let deep_head = store.admit(deep).await.unwrap().head;
     let goal = Admission::new(goal_spec, UnixMillis(1000), vec![input])
@@ -316,12 +346,16 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
         (None, Placement::Followup),
     )
     .await;
-    let consume = async |message: &str| {
-        let (revision, entry) = head().await.unwrap().unwrap();
+    let consume = async |session: &str, message: &str| {
+        let (revision, entry) = queue
+            .admittable_followup(owner.clone(), session.into(), "s_".into())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(entry.request.message_id, message);
         let admission =
             Admission::new(entry.request.spec, UnixMillis(1000), vec![]).with_queue(Consume {
-                session: "s_root".into(),
+                session: session.into(),
                 requests: vec![entry.request.id],
                 expected_revision: revision,
             });
@@ -330,9 +364,9 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
         settle(run, admitted.head).await;
         run
     };
-    let caller = consume("user-message").await;
+    consume("s_root", "user-message").await;
 
-    root.register_message_completion("s_", "s_grandchild", "worker-message", "s_root", json!({}))
+    root.register_message_completion("s_", "s_grandchild", "worker-message", "s_child", json!({}))
         .await
         .unwrap();
     settle(deep_run, deep_head).await;
@@ -347,19 +381,24 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
         "{error}"
     );
     let watch = root
-        .message_completions_for_recipient("s_", "s_grandchild", "s_root", None)
+        .message_completions_for_recipient("s_", "s_grandchild", "s_child", None)
         .await
         .unwrap()
         .pop()
         .unwrap();
     let (mut completion, input) = material(
         &owner,
-        "s_root",
+        "s_child",
         Trigger::Message {
             message_id: "completion".into(),
         },
     );
-    completion.permission_basis = store.frontier(caller).await.unwrap().spec.permission_basis;
+    completion.permission_basis = store
+        .frontier(child_run)
+        .await
+        .unwrap()
+        .spec
+        .permission_basis;
     enqueue(
         &store,
         completion,
@@ -370,17 +409,86 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
                 session_id: "s_grandchild".into(),
                 message_id: "worker-message".into(),
             }),
-            Placement::Completion { caller },
+            Placement::Completion { caller: child_run },
         ),
     )
     .await;
     root.settle_message_completion("s_", &watch.key, None)
         .await
         .unwrap();
-    consume("completion").await;
+    assert!(
+        head().await.unwrap().is_none(),
+        "the queued result can still wake the intermediate caller"
+    );
+    consume("s_child", "completion").await;
+
+    let active = start("s_grandchild");
+    let worker = active.run();
+    store.admit(active).await.unwrap();
+    let (held, input) = material(
+        &owner,
+        "s_grandchild",
+        Trigger::Message {
+            message_id: "held-message".into(),
+        },
+    );
+    enqueue(
+        &store,
+        held,
+        input,
+        "held-message",
+        (
+            Some(MessageOrigin::Session {
+                execution: caller,
+                hop_count: None,
+            }),
+            Placement::Followup,
+        ),
+    )
+    .await;
+    root.register_message_completion("s_", "s_grandchild", "held-message", "s_child", json!({}))
+        .await
+        .unwrap();
+    root.data_writer()
+        .unwrap()
+        .write(store.stop_run_statement(
+            worker,
+            FactId::new(),
+            UnixMillis(1002),
+            StopRequester::User,
+        ))
+        .await
+        .unwrap();
+    let claim = store.claim(worker).await.unwrap();
+    let stopped = store.frontier(worker).await.unwrap();
+    store
+        .append(
+            &claim,
+            (&stopped).into(),
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Cancelled,
+                    diagnostic: None,
+                },
+                UnixMillis(1003),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+    drop(claim);
+    assert_eq!(
+        queue.read("s_grandchild".into()).await.unwrap().entries[0].placement,
+        Placement::Held
+    );
+    assert!(
+        root.has_message_completions("s_", "s_grandchild", "s_child")
+            .await
+            .unwrap()
+    );
     assert!(
         head().await.unwrap().unwrap().1.request.message_id == "goal-message",
-        "the pending Goal becomes runnable even while an unrelated Run is active"
+        "neither a held message's watch nor an unrelated Run may wedge the Goal"
     );
     let run = goal.run();
     store.admit(goal).await.unwrap();
