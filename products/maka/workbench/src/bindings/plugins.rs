@@ -151,6 +151,22 @@ impl Packages {
         ))
     }
 
+    pub(super) fn resolve_remote_ui(&self, catalog: &mut UiCatalog) {
+        let state = self.0.lock().unwrap();
+        for instance in &mut catalog.instances {
+            if let Some(local) = state
+                .instances
+                .values()
+                .find(|local| local.package.id == instance.package.id)
+            {
+                instance
+                    .package
+                    .revision
+                    .clone_from(&local.package.revision);
+            }
+        }
+    }
+
     fn module(&self, id: &str) -> Option<Module> {
         self.0.lock().unwrap().modules.get(id).cloned()
     }
@@ -361,4 +377,89 @@ async fn fetch_package(
         return Err("Plugin package does not match its requested immutable identity".into());
     }
     Ok(package)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn sample_instance(instance: &str, package_id: &str, revision: &str) -> UiInstance {
+        UiInstance {
+            instance: InstanceId(vec![Uuid::new_v4()]),
+            path: vec![instance.to_owned()],
+            package: PackageRef {
+                id: package_id.to_owned(),
+                revision: revision.to_owned(),
+            },
+            presentation: Default::default(),
+            configuration: serde_json::Value::Null,
+            module: "ui/index.js".to_owned(),
+            definition_basis: format!("def-{instance}-{revision}"),
+            binding_basis: format!("bind-{instance}-{revision}"),
+            imports: BTreeMap::new(),
+            contributions: BTreeMap::new(),
+            desktop_capabilities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_remote_ui_maps_installed_packages_to_local_revision_only() {
+        let local_rev = format!("sha256-{}", "a".repeat(64));
+        let remote_rev = format!("sha256-{}", "b".repeat(64));
+        let unknown_rev = format!("sha256-{}", "c".repeat(64));
+
+        let desktop = Packages::default();
+        desktop.observe(UiCatalog {
+            source: DeploymentRef {
+                state_domain: "1".repeat(64),
+                deployment: Uuid::new_v4(),
+                revision: 1,
+            },
+            ui: None,
+            instances: vec![sample_instance(
+                "conversations",
+                "core.conversations",
+                &local_rev,
+            )],
+        });
+
+        let remote_source = DeploymentRef {
+            state_domain: "2".repeat(64),
+            deployment: Uuid::new_v4(),
+            revision: 9,
+        };
+        let mut remote_catalog = UiCatalog {
+            source: remote_source.clone(),
+            ui: None,
+            instances: vec![
+                sample_instance("conversations", "core.conversations", &remote_rev),
+                sample_instance("third-party", "community.remote-only", &unknown_rev),
+            ],
+        };
+
+        let remote_observed = Packages::default();
+        remote_observed.observe(remote_catalog.clone());
+        desktop.resolve_remote_ui(&mut remote_catalog);
+
+        // Matching package.id resolves to the local authorized module revision, while remote
+        // source and binding bases stay intact for bindUi against the remote Host.
+        let conv = &remote_catalog.instances[0];
+        assert_eq!(conv.package.revision, local_rev);
+        assert_eq!(
+            conv.definition_basis,
+            format!("def-conversations-{remote_rev}")
+        );
+        assert!(desktop.module(&module_id(&conv.package)).is_some());
+        let (bound_source, bound_meta) = remote_observed
+            .current_ui(&conv.instance)
+            .expect("remote instance observed");
+        assert_eq!(bound_source, remote_source);
+        assert_eq!(bound_meta.package.revision, remote_rev);
+
+        // Uninstalled remote-only package stays unmapped and is rejected by local Loader.
+        let third_party = &remote_catalog.instances[1];
+        assert_eq!(third_party.package.revision, unknown_rev);
+        assert!(desktop.module(&module_id(&third_party.package)).is_none());
+    }
 }

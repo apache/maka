@@ -79,7 +79,21 @@ impl Membership {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        Ok(Some(serde_json::from_slice(&data)?))
+        let mut membership: Self = serde_json::from_slice(&data)?;
+        let before = membership.relay_urls.len();
+        // Upgrade forward: strip legacy unroutable wildcard relay URLs (0.0.0.0 / ::) persisted
+        // before servers stopped advertising unspecified bind addresses so the first heartbeat
+        // succeeds and repopulates valid routes from the server.
+        membership
+            .relay_urls
+            .retain(|route| !is_unspecified_relay_route(route));
+        if membership.relay_urls.len() != before {
+            eprintln!(
+                "Stripped {} legacy wildcard relay URL(s) from saved maka-server.json; server heartbeat will repopulate canonical routes",
+                before - membership.relay_urls.len()
+            );
+        }
+        Ok(Some(membership))
     }
 
     pub(crate) fn client(&self) -> Result<MakaServerClient, HostError> {
@@ -468,4 +482,16 @@ impl Membership {
             config_sync_key: None,
         }
     }
+}
+
+fn is_unspecified_relay_route(route: &RelayEndpoint) -> bool {
+    reqwest::Url::parse(&route.url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_unspecified())
 }
