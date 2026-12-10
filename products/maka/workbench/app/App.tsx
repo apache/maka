@@ -275,16 +275,25 @@ function App(
   };
   const viewRuntime = () =>
     isLocal() ? runtime : scopedUi()?.rootId === rootId() ? scopedUi()!.runtime : null;
+  // Keyed on root + admission so switching between two ready runtimes (e.g. WSL back to local)
+  // always remounts NSH views instead of keeping the old runtime's view under an untracked <If>.
+  const activeViewOwner = computed<{
+    key: string;
+    rootId: string;
+    runtime: typeof runtime;
+  } | null>(() => {
+    const rt = viewRuntime();
+    if (!rt?.ready()) return null;
+    if (isLocal()) return { key: 'local', rootId: localRootId, runtime: rt };
+    const id = rootId();
+    const admission = mountedRemote()?.rootId === id ? mountedRemote()!.admission : id;
+    return { key: `${id}:${admission}`, rootId: id, runtime: rt };
+  });
   const attachScopedUi = (id: string, active: typeof runtime) => {
     const scoped = { rootId: id, runtime: active };
     scopedUi.set(scoped);
     return () => {
-      if (scopedUi() === scoped) {
-        scopedUi.set(null);
-        session.set(null);
-        preview.set(null);
-        roomWorkspace.set(null);
-      }
+      if (scopedUi() === scoped) scopedUi.set(null);
     };
   };
   const targetRootId = signal(saved?.targetRootId);
@@ -2444,33 +2453,43 @@ function App(
                   </If>
                 }
               >
-                <If when={viewRuntime()?.ready()} else={renderWebFallbackSidebar()}>
-                  {viewRuntime()?.renderView(
-                    configuration.navigation,
-                    conversationNavigationView,
-                    {
-                      shell,
-                      openRooms: () => void switchWorkspace('rooms'),
-                      modeSwitch,
-                      fleet,
-                    },
-                    { loading: () => renderWebFallbackSidebar() },
-                  )}
+                <If when={activeViewOwner() !== null} else={renderWebFallbackSidebar()}>
+                  <Each
+                    of={activeViewOwner() ? [activeViewOwner()!] : []}
+                    key={(owner) => owner.key}
+                  >
+                    {(owner) =>
+                      owner().runtime.renderView(
+                        configuration.navigation,
+                        conversationNavigationView,
+                        {
+                          shell,
+                          openRooms: () => void switchWorkspace('rooms'),
+                          modeSwitch,
+                          fleet,
+                        },
+                        { loading: () => renderWebFallbackSidebar() },
+                      )
+                    }
+                  </Each>
                 </If>
               </If>
             </View>
           )}
           preview={(docked) => (
-            <If when={viewRuntime()?.ready()}>
-              {viewRuntime()?.renderView(configuration.preview, conversationPreviewView, {
-                shell: platform.os !== 'web' && isLocal() ? localNavShell : shell,
-                surface: 'pane' as const,
-                docked,
-                attach(handle) {
-                  if (preview() !== handle) preview.set(handle);
-                },
-              })}
-            </If>
+            <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
+              {(owner) => {
+                const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
+                return owner().runtime.renderView(configuration.preview, conversationPreviewView, {
+                  shell: isLocalOwner ? localNavShell : shell,
+                  surface: 'pane' as const,
+                  docked,
+                  attach(handle) {
+                    if (preview() !== handle) preview.set(handle);
+                  },
+                });
+              }}
+            </Each>
           )}
         >
           <If when={currentReconnectingLive()}>
@@ -2501,22 +2520,37 @@ function App(
                     when={showEmptyRoot()}
                     else={
                       <If
-                        when={viewRuntime()?.ready()}
+                        when={activeViewOwner() !== null}
                         else={
                           selected() !== null || isLocal()
                             ? withFallbackHeader(<ConversationSkeleton />)
                             : emptyRootView()
                         }
                       >
-                        {viewRuntime()?.renderView(
-                          configuration.session,
-                          conversationSessionView,
-                          {
-                            shell: platform.os !== 'web' && isLocal() ? localNavShell : shell,
-                            attach: session.set,
-                          },
-                          { loading: () => withFallbackHeader(<ConversationSkeleton />) },
-                        )}
+                        <Each
+                          of={activeViewOwner() ? [activeViewOwner()!] : []}
+                          key={(owner) => owner.key}
+                        >
+                          {(owner) => {
+                            const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
+                            let attached: ConversationSessionHandle | null = null;
+                            cleanup(() => {
+                              if (attached && session() === attached) session.set(null);
+                            });
+                            return owner().runtime.renderView(
+                              configuration.session,
+                              conversationSessionView,
+                              {
+                                shell: isLocalOwner ? localNavShell : shell,
+                                attach(handle) {
+                                  attached = handle;
+                                  session.set(handle);
+                                },
+                              },
+                              { loading: () => withFallbackHeader(<ConversationSkeleton />) },
+                            );
+                          }}
+                        </Each>
                       </If>
                     }
                   >
@@ -2596,38 +2630,47 @@ function App(
           <If
             when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
             else={
-              <If when={viewRuntime()?.ready()} else={<ConversationSkeleton />}>
-                {(() => {
-                  const owner = viewRuntime();
-                  const root = rootId();
-                  const current = () => {
-                    const route = selection();
-                    return route.kind === 'room' && route.rootId === root ? route : null;
-                  };
-                  return owner?.renderView(configuration.rooms, roomWorkspaceView, {
-                    directory: roomDirectory,
-                    sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
-                    selectRoom: (id) => {
-                      const route = current();
-                      if (!alive || !route || viewRuntime() !== owner) return false;
-                      setSelection({ ...route, sessionId: id });
-                      return true;
-                    },
-                    agentSessionId: () => lastAgent()?.sessionId ?? null,
-                    active: () => workspaceMode() === 'rooms',
-                    visible: () => !settingsOpened() && workspaceMode() === 'rooms',
-                    blocked,
-                    sidebarExpanded,
-                    setSidebarExpanded: sidebarExpanded.set,
-                    openSession: (id) => void openSession(id),
-                    openSettings: () => shell.openSettings(),
-                    modeSwitch,
-                    flushSessionDraft,
-                    sessionRemoved,
-                    sessionChanged,
-                    attach: roomWorkspace.set,
-                  });
-                })()}
+              <If when={activeViewOwner() !== null} else={<ConversationSkeleton />}>
+                <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
+                  {(entry) => {
+                    const owner = entry().runtime;
+                    const root = entry().rootId;
+                    let attached: RoomWorkspaceHandle | null = null;
+                    cleanup(() => {
+                      if (attached && roomWorkspace() === attached) roomWorkspace.set(null);
+                    });
+                    const current = () => {
+                      const route = selection();
+                      return route.kind === 'room' && route.rootId === root ? route : null;
+                    };
+                    return owner.renderView(configuration.rooms, roomWorkspaceView, {
+                      directory: roomDirectory,
+                      sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
+                      selectRoom: (id) => {
+                        const route = current();
+                        if (!alive || !route || viewRuntime() !== owner) return false;
+                        setSelection({ ...route, sessionId: id });
+                        return true;
+                      },
+                      agentSessionId: () => lastAgent()?.sessionId ?? null,
+                      active: () => workspaceMode() === 'rooms',
+                      visible: () => !settingsOpened() && workspaceMode() === 'rooms',
+                      blocked,
+                      sidebarExpanded,
+                      setSidebarExpanded: sidebarExpanded.set,
+                      openSession: (id) => void openSession(id),
+                      openSettings: () => shell.openSettings(),
+                      modeSwitch,
+                      flushSessionDraft,
+                      sessionRemoved,
+                      sessionChanged,
+                      attach(handle) {
+                        attached = handle;
+                        roomWorkspace.set(handle);
+                      },
+                    });
+                  }}
+                </Each>
               </If>
             }
           >
@@ -2866,21 +2909,29 @@ function App(
         </View>
       </If>
 
-      <If when={viewRuntime()?.ready()}>
-        {viewRuntime()?.renderView(
-          configuration.preview,
-          conversationPreviewView,
-          {
-            shell,
-            surface: 'overlays' as const,
-            docked: false,
-            attach(handle) {
-              if (preview() !== handle) preview.set(handle);
+      <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
+        {(owner) => {
+          const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
+          let attached: ConversationPreviewHandle | null = null;
+          cleanup(() => {
+            if (attached && preview() === attached) preview.set(null);
+          });
+          return owner().runtime.renderView(
+            configuration.preview,
+            conversationPreviewView,
+            {
+              shell: isLocalOwner ? localNavShell : shell,
+              surface: 'overlays' as const,
+              docked: false,
+              attach(handle) {
+                attached = handle;
+                if (preview() !== handle) preview.set(handle);
+              },
             },
-          },
-          { loading: false },
-        )}
-      </If>
+            { loading: false },
+          );
+        }}
+      </Each>
       <Each
         of={mountedRemote() ? [mountedRemote()!] : []}
         key={(item) => `${item.rootId}:${item.admission}`}
