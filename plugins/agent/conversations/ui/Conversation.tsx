@@ -54,6 +54,7 @@ import type {
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { delayed } from '../../../../products/maka/workbench/app/delayed';
+import { isExpectedDisconnect } from '../../../../products/maka/workbench/app/expectedDisconnect';
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
 import {
   createText,
@@ -5699,7 +5700,8 @@ export function Conversation(props: ConversationProps) {
     queue: queueSession,
     interactions,
     executionWaitMessage,
-    reconnecting: () => transcriptStatus() === 'failed' && !props.connectionLost(),
+    reconnecting: () =>
+      transcriptStatus() === 'failed' && !props.connectionLost() && !isExpectedDisconnect(),
     reconnect: () => retryTranscript(sessionId),
     attachmentMetadataFailed,
     retryAttachmentMetadata: () => retryAttachmentMetadata(sessionId),

@@ -1700,6 +1700,7 @@ impl Controller {
             self.set_error(&message);
             return Err(message);
         }
+        crate::shell::emit_will_quit(&self.events);
         let _ = self.exit.send(());
         Ok(())
     }

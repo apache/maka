@@ -22,7 +22,7 @@
 
 use crate::{
     host::{self, Connection},
-    shell::{APP_ID, MIN_SIZE, Requests, SIZE, Shell, TITLE},
+    shell::{APP_ID, MIN_SIZE, Requests, SIZE, Shell, ShellEvents, TITLE, emit_will_quit},
     wsl_stdio,
 };
 use maka_workbench::reload::{Request, UiReload};
@@ -139,7 +139,7 @@ fn run(
     let attached = shell.attach(config);
     let reload_config = attached.clone();
     let (quit_tx, quit_rx) = watch::channel(false);
-    carry_out(requests, &runtime);
+    carry_out(requests, shell.events.clone(), &runtime);
     let reload_task = runtime.spawn(serve_reloads(reloading, reload_config, quit_rx));
     let result = run_app_with_config(
         attached,
@@ -213,7 +213,7 @@ fn window_options(shell: &Shell, property: nsh_platform_windows::PreclaimedInsta
     }
 }
 
-fn carry_out(requests: Requests, runtime: &Runtime) {
+fn carry_out(requests: Requests, events: ShellEvents, runtime: &Runtime) {
     let Requests {
         mut exits,
         mut folders,
@@ -222,6 +222,7 @@ fn carry_out(requests: Requests, runtime: &Runtime) {
     } = requests;
     runtime.spawn(async move {
         if exits.recv().await.is_some() {
+            emit_will_quit(&events);
             quit_app();
         }
     });

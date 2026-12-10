@@ -24,6 +24,7 @@ import {
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
 import { appearance } from '../../../../products/maka/workbench/app/appearance';
+import { isExpectedDisconnect } from '../../../../products/maka/workbench/app/expectedDisconnect';
 import {
   cleanup,
   untracked,
@@ -3892,7 +3893,7 @@ export function createConversationUi(
       });
 
       const shelfStatus = (): ComposerShelfStatus | null => {
-        if (connectionLost()) return null;
+        if (connectionLost() || isExpectedDisconnect()) return null;
         const current = handle();
         const retryMeta = current?.attachmentMetadataFailed()
           ? {

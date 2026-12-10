@@ -30,6 +30,7 @@ import {
   menuDetailTextStyle,
 } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
+import { isExpectedDisconnect } from './expectedDisconnect';
 import { errorText, message, renderText } from './text';
 import { toast } from './toastStore';
 import { tr } from './locale';
@@ -1757,6 +1758,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         when={
           rowIds().length > 0 &&
           !props.connectionLost() &&
+          !isExpectedDisconnect() &&
           Boolean(
             browser.error() ||
               browser.projectError() ||
@@ -1867,6 +1869,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             <If
               when={
                 !props.connectionLost() &&
+                !isExpectedDisconnect() &&
                 Boolean(
                   browser.error() ||
                     browser.projectError() ||

@@ -24,6 +24,16 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 pub(crate) const APP_ID: &str = "org.apache.maka.desktop";
+pub(crate) const WILL_QUIT_EVENT: &str = "desktop.willQuit";
+
+/// Shared slot holding the active workbench's HostChannel for shell-to-JS events.
+pub(crate) type ShellEvents = Arc<Mutex<Option<HostChannel>>>;
+
+pub(crate) fn emit_will_quit(events: &Mutex<Option<HostChannel>>) {
+    if let Some(channel) = events.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = channel.send(WILL_QUIT_EVENT, JsonValue::Bool(true));
+    }
+}
 pub(crate) const TITLE: &str = "Maka";
 /// The narrowest layout the workbench folds its sidebar for.
 pub(crate) const MIN_SIZE: (f32, f32) = (640., 480.);
@@ -57,7 +67,7 @@ pub(crate) struct Shell {
     text_size: tokio::sync::mpsc::UnboundedSender<f32>,
     font_weight: tokio::sync::mpsc::UnboundedSender<i16>,
     /// The loaded workbench's host channel for shell events.
-    pub(crate) events: Arc<Mutex<Option<HostChannel>>>,
+    pub(crate) events: ShellEvents,
     #[cfg(windows)]
     pub(crate) launcher_ctrl: Arc<std::sync::atomic::AtomicBool>,
     updater: Option<Arc<crate::updater::Controller>>,
@@ -114,7 +124,9 @@ impl Shell {
             .context
             .with(maka_workbench::Foreground(self.foreground.clone()));
         let exit = self.exit.clone();
+        let quit_events = Arc::clone(&self.events);
         config.host.handle("desktop.quit", move |_| {
+            emit_will_quit(&quit_events);
             let _ = exit.send(());
         });
         let folder = self.folder.clone();
@@ -310,8 +322,10 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_font_weight_offset;
+    use super::{WILL_QUIT_EVENT, emit_will_quit, parse_font_weight_offset};
+    use nsh_engine::HostChannel;
     use serde_json::json;
+    use std::sync::Mutex;
 
     #[test]
     fn parse_font_weight_offset_validates_integer_bounds() {
@@ -337,5 +351,21 @@ mod tests {
         assert_eq!(parse_font_weight_offset(&json!({ "offset": 100.5 })), None);
         assert_eq!(parse_font_weight_offset(&json!({ "offset": "100" })), None);
         assert_eq!(parse_font_weight_offset(&json!({})), None);
+    }
+
+    #[test]
+    fn emit_will_quit_is_safe_without_attached_channel() {
+        let events: Mutex<Option<HostChannel>> = Mutex::new(None);
+        emit_will_quit(&events);
+        assert!(events.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn emit_will_quit_sends_event_when_channel_attached() {
+        assert_eq!(WILL_QUIT_EVENT, "desktop.willQuit");
+        let channel = HostChannel::new();
+        let events = Mutex::new(Some(channel.clone()));
+        emit_will_quit(&events);
+        assert!(events.lock().unwrap().is_some());
     }
 }

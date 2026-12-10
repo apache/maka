@@ -38,6 +38,7 @@ import type {
   SettingsModelChoice,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host } from './host';
+import { isExpectedDisconnect } from './expectedDisconnect';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { createText, errorText, UiError, renderText, message } from './text';
 import {
@@ -1171,9 +1172,9 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
           </Text>
         </If>
       </Scroll>
-      <If when={Boolean(error() || watchError())}>
+      <If when={Boolean(error() || (!isExpectedDisconnect() && watchError()))}>
         <Text style={{ ...captionTextStyle, color: C.danger }}>
-          {renderText(error() || watchError())}
+          {renderText(error() || (isExpectedDisconnect() ? '' : watchError()))}
         </Text>
       </If>
       <If when={editing() && platform.idiom !== 'terminal'}>

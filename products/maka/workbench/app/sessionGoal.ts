@@ -28,6 +28,7 @@ import type { Control } from '../../../../plugins/agent/conversations/ui/Convers
 import type { Subscription } from './history';
 import type { Host } from './host';
 import type { SessionPermissions } from './sessionPermissions';
+import { isExpectedDisconnect } from './expectedDisconnect';
 import { createText, errorText, isObservationCancelled, UiError } from './text';
 import type { MessageKey } from './locale';
 
@@ -160,7 +161,7 @@ export function createSessionGoal(
   return {
     view,
     pending,
-    error: () => error() || connectionError(),
+    error: () => error() || (isExpectedDisconnect() ? '' : connectionError()),
     create: (objective, tokenBudget) =>
       change(async () => {
         const granted = await approval();

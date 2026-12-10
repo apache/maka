@@ -287,7 +287,7 @@ export function createAppUpdaterWithSignal(
     } catch (error) {
       const current = snapshot();
       const message = error instanceof Error ? error.message : String(error);
-      if (current && current.error !== message) {
+      if (current && (current.status === 'installing' || current.error !== message)) {
         snapshot.set({
           ...current,
           status: current.status === 'ready' ? 'ready' : 'error',
