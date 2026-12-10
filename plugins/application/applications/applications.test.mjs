@@ -229,3 +229,35 @@ test('application name helpers prefer localized display name and search both Chi
   assert.deepEqual(searchPaths('Safari'), ['/Applications/Safari.app']);
   assert.deepEqual(searchPaths('Ghostty'), ['/Applications/Ghostty.app']);
 });
+
+test('refreshes immediately when the wall clock moves backwards', async () => {
+  let clock = 10_000;
+  let items = [];
+  const calls = [];
+  const refresher = createApplicationListRefresher({
+    load() {
+      const pending = deferred();
+      calls.push(pending);
+      return pending.promise;
+    },
+    onData(next) {
+      items = next;
+    },
+    onError(error) {
+      throw error;
+    },
+    now: () => clock,
+  });
+
+  assert.equal(refresher.refresh(), true);
+  calls[0].resolve(['/Applications/Safari.app']);
+  await flushMicrotasks();
+  assert.deepEqual(items, ['/Applications/Safari.app']);
+
+  clock = 5_000;
+  assert.equal(refresher.refresh(), true);
+  assert.equal(calls.length, 2);
+  calls[1].resolve(['/Applications/Safari.app', '/Applications/NewApp.app']);
+  await flushMicrotasks();
+  assert.deepEqual(items, ['/Applications/Safari.app', '/Applications/NewApp.app']);
+});

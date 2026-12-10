@@ -130,6 +130,12 @@ struct ApplicationCollector {
     found: Vec<PathBuf>,
 }
 
+fn is_app_bundle(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+        && path.is_dir()
+}
+
 impl ApplicationCollector {
     fn collect(&mut self, directory: &Path, depth: u8) {
         let canonical_dir =
@@ -187,10 +193,18 @@ impl ApplicationCollector {
     }
 }
 
-fn collect_applications_in_roots(roots: &[(PathBuf, u8)]) -> Vec<PathBuf> {
+fn collect_applications_in_roots(
+    roots: &[(PathBuf, u8)],
+    standalone_apps: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut collector = ApplicationCollector::default();
     for (root, depth) in roots {
         collector.collect(root, *depth);
+    }
+    for app in standalone_apps {
+        if is_app_bundle(app) {
+            collector.record_app(app.clone());
+        }
     }
     collector.found
 }
@@ -198,11 +212,10 @@ fn collect_applications_in_roots(roots: &[(PathBuf, u8)]) -> Vec<PathBuf> {
 #[cfg(target_os = "macos")]
 fn normalize_display_name(raw: &str, file_name: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_suffix(".app")
-        .or_else(|| trimmed.strip_suffix(".APP"))
-        .unwrap_or(trimmed)
-        .trim();
+    let stripped = match trimmed.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("app") => stem.trim(),
+        _ => trimmed,
+    };
     (!stripped.is_empty() && stripped != file_name).then(|| stripped.to_string())
 }
 
@@ -272,10 +285,17 @@ fn localized_application_name_for_languages(
             bundle.pathForResource_ofType(Some(&info_plist), Some(&loctable_ext))
             && let Some(root) = read_plist_dictionary(Path::new(&loctable_path.to_string()))
         {
+            // Keep only locale dictionaries that actually carry a display name so metadata keys
+            // like LocProvenance are never fed to preferredLocalizationsFromArray_forPreferences.
             let keys: Vec<objc2::rc::Retained<NSString>> = root
                 .allKeys()
                 .iter()
-                .filter_map(|key| key.downcast::<NSString>().ok())
+                .filter_map(|key| {
+                    let loc = key.downcast::<NSString>().ok()?;
+                    let dict = root.objectForKey(&loc)?.downcast::<NSDictionary>().ok()?;
+                    bundle_name_from_dictionary(&dict)?;
+                    Some(loc)
+                })
                 .collect();
             if !keys.is_empty() {
                 let available = NSArray::from_retained_slice(&keys);
@@ -330,8 +350,6 @@ fn default_application_roots() -> Vec<(PathBuf, u8)> {
         PathBuf::from("/System/Library/CoreServices/Applications"),
         1,
     ));
-    // CoreServices holds Finder.app at top level plus deep internal helper bundles below it.
-    roots.push((PathBuf::from("/System/Library/CoreServices"), 0));
     roots.push((
         PathBuf::from("/System/Volumes/Preboot/Cryptexes/App/System/Applications"),
         1,
@@ -339,8 +357,17 @@ fn default_application_roots() -> Vec<(PathBuf, u8)> {
     roots
 }
 
-fn installed_applications_in_roots(roots: &[(PathBuf, u8)]) -> Vec<InstalledApplication> {
-    let paths = collect_applications_in_roots(roots);
+fn default_standalone_applications() -> Vec<PathBuf> {
+    // Include Finder.app explicitly instead of scanning /System/Library/CoreServices, whose top
+    // level contains 100+ background daemons (Dock, loginwindow, LSUIElement helpers).
+    vec![PathBuf::from("/System/Library/CoreServices/Finder.app")]
+}
+
+fn installed_applications_in_roots(
+    roots: &[(PathBuf, u8)],
+    standalone_apps: &[PathBuf],
+) -> Vec<InstalledApplication> {
+    let paths = collect_applications_in_roots(roots, standalone_apps);
     #[cfg(target_os = "macos")]
     {
         objc2::rc::autoreleasepool(|_| {
@@ -349,11 +376,13 @@ fn installed_applications_in_roots(roots: &[(PathBuf, u8)]) -> Vec<InstalledAppl
             paths
                 .into_iter()
                 .filter_map(|path| {
-                    let localized_name = localized_application_name_for_languages(
-                        &path,
-                        &preferred_languages,
-                        &file_manager,
-                    );
+                    let localized_name = objc2::rc::autoreleasepool(|_| {
+                        localized_application_name_for_languages(
+                            &path,
+                            &preferred_languages,
+                            &file_manager,
+                        )
+                    });
                     let path = path.into_os_string().into_string().ok()?;
                     Some(InstalledApplication {
                         path,
@@ -379,7 +408,13 @@ fn installed_applications_in_roots(roots: &[(PathBuf, u8)]) -> Vec<InstalledAppl
 }
 
 pub async fn installed_applications() -> Result<Vec<InstalledApplication>, String> {
-    blocking(|| installed_applications_in_roots(&default_application_roots())).await
+    blocking(|| {
+        installed_applications_in_roots(
+            &default_application_roots(),
+            &default_standalone_applications(),
+        )
+    })
+    .await
 }
 
 #[cfg(target_os = "macos")]
@@ -1036,7 +1071,7 @@ mod tests {
         fs::create_dir_all(root.join("Helpers/NestedHelper.app/Contents")).unwrap();
         fs::write(root.join("NotABundle.app"), b"plain file").unwrap();
 
-        let found = collect_applications_in_roots(&[(root.clone(), 0)]);
+        let found = collect_applications_in_roots(&[(root.clone(), 0)], &[]);
         assert_eq!(found, vec![root.join("Finder.app")]);
     }
 
@@ -1048,11 +1083,50 @@ mod tests {
         fs::create_dir_all(root.join("Utilities/Terminal.app")).unwrap();
         fs::create_dir_all(root.join("Utilities/Deep/Hidden.app")).unwrap();
 
-        let mut found = collect_applications_in_roots(&[(root.clone(), 1)]);
+        let mut found = collect_applications_in_roots(&[(root.clone(), 1)], &[]);
         found.sort();
         let mut expected = vec![root.join("Top.app"), root.join("Utilities/Terminal.app")];
         expected.sort();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn standalone_apps_include_finder_without_scanning_core_services_daemons() {
+        let temp = TempDir::new("core-services");
+        let core_services = temp.path().join("CoreServices");
+        let core_apps = core_services.join("Applications");
+        let finder = core_services.join("Finder.app");
+        let keychain = core_apps.join("Keychain Access.app");
+        fs::create_dir_all(finder.join("Contents")).unwrap();
+        fs::create_dir_all(core_services.join("Dock.app/Contents")).unwrap();
+        fs::create_dir_all(core_services.join("loginwindow.app/Contents")).unwrap();
+        fs::create_dir_all(keychain.join("Contents")).unwrap();
+
+        let mut found = collect_applications_in_roots(
+            &[(core_apps.clone(), 1)],
+            &[finder.clone(), core_services.join("Missing.app")],
+        );
+        found.sort();
+        let mut expected = vec![keychain, finder];
+        expected.sort();
+        assert_eq!(found, expected);
+
+        let default_roots = default_application_roots();
+        assert!(
+            !default_roots
+                .iter()
+                .any(|(path, _)| path == Path::new("/System/Library/CoreServices")),
+            "CoreServices root must not be scanned wholesale"
+        );
+        assert!(
+            default_roots
+                .iter()
+                .any(|(path, _)| path == Path::new("/System/Library/CoreServices/Applications"))
+        );
+        assert!(
+            default_standalone_applications()
+                .contains(&PathBuf::from("/System/Library/CoreServices/Finder.app"))
+        );
     }
 
     #[cfg(unix)]
@@ -1082,7 +1156,10 @@ mod tests {
         let nested_in_cryptex = cryptex.join("Extras/Extra.app");
         fs::create_dir_all(&nested_in_cryptex).unwrap();
 
-        let found = collect_applications_in_roots(&[(apps.clone(), 1), (cryptex.clone(), 1)]);
+        let found = collect_applications_in_roots(
+            &[(apps.clone(), 1), (cryptex.clone(), 1)],
+            std::slice::from_ref(&real_safari),
+        );
         assert_eq!(
             found
                 .iter()
@@ -1107,7 +1184,7 @@ mod tests {
         );
 
         // Deep scan across self/ancestor symlink cycles must terminate without duplicate entries.
-        let deep = collect_applications_in_roots(&[(apps.clone(), 4)]);
+        let deep = collect_applications_in_roots(&[(apps.clone(), 4)], &[]);
         assert_eq!(
             deep.iter()
                 .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Safari.app"))
@@ -1186,6 +1263,7 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+  <key>LocProvenance</key><string>synthetic-test</string>
   <key>zh_CN</key><dict><key>CFBundleDisplayName</key><string>日历</string></dict>
   <key>en</key><dict><key>CFBundleDisplayName</key><string>Calendar</string></dict>
 </dict></plist>"#,
@@ -1208,6 +1286,11 @@ mod tests {
             localized_application_name_for_languages(&plain_app, &zh, &fm),
             None
         );
+        assert_eq!(
+            normalize_display_name("Custom.App", "PlainTool"),
+            Some("Custom".to_string())
+        );
+        assert_eq!(normalize_display_name("PlainTool.App", "PlainTool"), None);
 
         // 4. Real macOS Finder.app resolves to 访达 under zh-Hans-CN regardless of runner locale.
         let finder = Path::new("/System/Library/CoreServices/Finder.app");

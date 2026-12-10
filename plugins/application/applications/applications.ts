@@ -72,7 +72,10 @@ export function createApplicationListRefresher<T>(
       const force = refreshOptions?.force === true;
       if (!force) {
         if (inFlightId !== null) return false;
-        if (lastSucceededAt !== null && now() - lastSucceededAt < ttlMs) return false;
+        if (lastSucceededAt !== null) {
+          const elapsed = now() - lastSucceededAt;
+          if (elapsed >= 0 && elapsed < ttlMs) return false;
+        }
       }
 
       const id = ++requestId;
@@ -90,8 +93,6 @@ export function createApplicationListRefresher<T>(
       void task.then(
         (data) => {
           if (inFlightId === id) inFlightId = null;
-          // Discard completions from unmounted views or superseded requests so stale scans
-          // cannot overwrite newer lists or reset the throttle timestamp.
           if (!alive || id !== requestId) return;
           lastSucceededAt = now();
           options.onData(data);
