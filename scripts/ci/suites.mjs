@@ -66,7 +66,6 @@ const nonWorkbenchProductInputs = productInputs.filter(
 );
 const distributionInputs = [
   'scripts/asf-source-release.mjs',
-  'scripts/rust/build-cli.mjs',
   'scripts/rust/build-v8.mjs',
   'scripts/rust/cargo.mjs',
   'scripts/rust/v8-source.json',
@@ -208,7 +207,12 @@ export const suites = {
   'native-build': {
     workspace: 'root',
     packages: ['maka-cli', 'maka-desktop-shell', 'maka-host-shell', 'maka-python-runtime'],
-    extraInputs: [...productInputs, ...skillInputs, ...distributionInputs],
+    extraInputs: [
+      ...productInputs,
+      ...skillInputs,
+      ...distributionInputs,
+      'scripts/rust/build-cli.mjs',
+    ],
   },
   contracts: {
     workspace: 'root',
@@ -452,6 +456,7 @@ export const suites = {
       '(binary_id(=maka-cli::blackbox) & (test(terminal_shell::) | test(remote_transport::)))',
     extraInputs: [
       ...distributionInputs,
+      'scripts/rust/build-cli.mjs',
       'scripts/rust/build-cli.test.mjs',
       'scripts/rust/run-cli.mjs',
       'scripts/rust/run-cli.test.mjs',
