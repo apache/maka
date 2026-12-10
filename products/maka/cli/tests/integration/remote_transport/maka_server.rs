@@ -820,10 +820,13 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
             .invite(admin, &invite_request(InviteRole::Host))
             .await
             .unwrap();
+        let unreachable = "https://127.0.0.1:1";
         let mut join = command();
         join.args([
             "host",
             "join",
+            unreachable,
+            "--alt-url",
             origin,
             "--token-stdin",
             "--cert-sha256",
@@ -864,6 +867,13 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         )
         .unwrap();
         assert_eq!(local_membership["peerId"], live_peer);
+        assert_eq!(local_membership["serverUrl"], origin.as_str());
+        assert!(
+            local_membership["serverUrls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(unreachable))
+        );
         let live_token = local_membership["hostToken"].as_str().unwrap();
 
         let retired = DeviceIdentity::generate().unwrap();

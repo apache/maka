@@ -86,6 +86,25 @@ impl SshOnboarding for DesktopSshOnboarding {
                 cmd
             };
 
+            let preflight = timeout(
+                Duration::from_secs(20),
+                command(&["sh", "-c", r#"set -eu
+test "$(uname -s)" = Linux || { echo 'SSH host must run Linux' >&2; exit 1; }
+if [ "$(loginctl show-user "$(id -u)" --property=Linger --value)" != yes ]; then
+    echo 'Persistent Maka Host requires lingering. Ask an administrator to run sudo loginctl enable-linger for your SSH account, then retry.' >&2
+    exit 1
+fi
+systemctl --user show-environment >/dev/null || {
+    echo 'Maka Host requires a running systemd user manager for your SSH account.' >&2
+    exit 1
+}
+"#]).kill_on_drop(true).output(),
+            )
+            .await
+            .map_err(|_| "Timed out checking the SSH host user service")?
+            .map_err(|error| format!("Check the SSH host user service: {error}"))?;
+            check_status("Check the SSH host user service", preflight)?;
+
             let (local_settings, network) =
                 bootstrap_snapshot::load_bootstrap_snapshot(&self.local_root).await?;
             let runtime = provision_ssh_runtime(
@@ -165,6 +184,9 @@ impl SshOnboarding for DesktopSshOnboarding {
                         &runtime.default_root,
                         "--token-stdin",
                     ];
+                    for url in &invite.server_urls {
+                        args.extend(["--alt-url", url]);
+                    }
                     if let Some(pin) = invite.cert_sha256.as_deref() {
                         args.extend(["--cert-sha256", pin]);
                     }

@@ -358,6 +358,9 @@ pub(super) struct MirrorSessionsArgs {
 #[derive(Args)]
 pub(super) struct HostJoin {
     server_url: String,
+    /// Additional Maka Server addresses (repeatable).
+    #[arg(long = "alt-url")]
+    server_urls: Vec<String>,
     /// Invitation token.
     #[arg(
         long,
@@ -1015,7 +1018,7 @@ impl HostJoin {
         let (trust, allow_insecure_http) = self.trust.read_server_trust().await?;
         let request = JoinServer {
             server_url: self.server_url,
-            server_urls: Vec::new(),
+            server_urls: self.server_urls,
             invite: match self.token {
                 Some(token) => token,
                 None => read_join_token().await?,
