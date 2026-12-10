@@ -1122,9 +1122,7 @@ export function ViewSegmentGroup(props: { children: JSX.Element }) {
         gap: 2,
         padding: 2,
         borderRadius: radius(8),
-        backgroundColor: C.surface,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
+        backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
       }}
     >
       {props.children}
@@ -1140,28 +1138,20 @@ export function ViewSegment(props: { label: string; selected: boolean; onPress: 
       accessibilityLabel={props.label}
       selected={props.selected}
       onPress={props.onPress}
+      surface={props.selected ? 'bare' : 'quiet'}
       style={{
         height: 24,
         paddingHorizontal: 9,
         borderRadius: radius(6),
         justifyContent: 'center',
-        backgroundColor: props.selected ? C.background : 'transparent',
-        ...(props.selected
-          ? {
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-            }
-          : {}),
+        ...(props.selected ? raisedControlStyle() : { backgroundColor: 'transparent' }),
       }}
-      hoverStyle={props.selected ? {} : quietHoverStyle()}
-      activeStyle={quietActiveStyle()}
-      focusStyle={quietFocusStyle()}
     >
       <Text
         style={{
           fontSize: 12,
           lineHeight: 16,
-          color: props.selected ? C.text : C.muted,
+          color: props.selected ? C.text : C.secondary,
           fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
         }}
       >
