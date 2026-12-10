@@ -10,6 +10,7 @@
   "channel-discord": "plugins/application/channel-discord",
   "channel-wechat": "plugins/application/channel-wechat",
   "channel-telegram": "plugins/application/channel-telegram",
+  "channel-feishu": "plugins/application/channel-feishu",
   "screenshot": "plugins/application/screenshot",
   "symbols": "plugins/application/symbols",
   "dictation": "plugins/application/dictation",
