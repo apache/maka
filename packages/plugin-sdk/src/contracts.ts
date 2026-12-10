@@ -42501,29 +42501,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['kind', 'fileKind'],
               },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'too_large',
-                  },
-                  totalBytes: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                    maximum: 9007199254740991,
-                  },
-                  maxBytes: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                    maximum: 9007199254740991,
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'totalBytes', 'maxBytes'],
-              },
             ],
             $defs: {
               AgentFileKind: {

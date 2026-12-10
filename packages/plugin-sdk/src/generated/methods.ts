@@ -5778,11 +5778,6 @@ export interface ServiceMethods {
         | {
             kind: 'unsupported';
             fileKind: Runtime.AgentFileKind;
-          }
-        | {
-            kind: 'too_large';
-            totalBytes: number;
-            maxBytes: number;
           };
     };
     readHistoryCheckpoint: {

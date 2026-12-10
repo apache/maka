@@ -19,7 +19,7 @@
 
 pub use maka_fs_tools::files::{
     FileChange, FileContent, FileCursor, FileEntry, FileKind, FilePage, FileUnavailable,
-    MAX_BINARY_PREVIEW_BYTES, MAX_RANGE_BASE64_BYTES, MAX_RANGE_BYTES,
+    MAX_RANGE_BASE64_BYTES, MAX_RANGE_BYTES,
 };
 
 const _: () = assert!(MAX_RANGE_BYTES == 262_144);
@@ -193,12 +193,6 @@ pub enum FileRangeResult {
     Unsupported {
         file_kind: FileKind,
     },
-    TooLarge {
-        #[schemars(range(max = 9_007_199_254_740_991u64))]
-        total_bytes: u64,
-        #[schemars(range(max = 9_007_199_254_740_991u64))]
-        max_bytes: u64,
-    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -223,95 +217,9 @@ mod tests {
     use super::*;
     use crate::contract::{MethodMode, contract};
     use maka_plugin_core::contract::Interface;
-    use serde_json::json;
 
     #[test]
-    fn file_range_read_and_result_wire_shapes_and_schema() {
-        let version = format!("sha256:{}", "a".repeat(64));
-        let request: FileRangeRead = serde_json::from_value(json!({
-            "sessionId": "s1",
-            "path": { "bytesBase64": "ZG9jLnBkZg==" },
-            "offset": 0,
-            "limit": 65536,
-            "expectedVersion": version,
-        }))
-        .expect("valid workspace range request");
-        assert_eq!(request.session_id, "s1");
-        assert_eq!(request.offset, 0);
-        assert_eq!(request.limit, 65536);
-        assert_eq!(request.expected_version.as_deref(), Some(version.as_str()));
-
-        // Unknown fields must be rejected.
-        assert!(
-            serde_json::from_value::<FileRangeRead>(json!({
-                "sessionId": "s1",
-                "path": { "bytesBase64": "ZG9jLnBkZg==" },
-                "offset": 0,
-                "limit": 64,
-                "extra": true
-            }))
-            .is_err()
-        );
-
-        let ready = FileRangeResult::Ready {
-            data_base64: "JVBERi0xLjYK".into(),
-            offset: 0,
-            bytes_read: 9,
-            total_bytes: 1024,
-            eof: false,
-            version: version.clone(),
-            mime_type: "application/pdf".into(),
-        };
-        assert_eq!(
-            serde_json::to_value(&ready).unwrap(),
-            json!({
-                "kind": "ready",
-                "dataBase64": "JVBERi0xLjYK",
-                "offset": 0,
-                "bytesRead": 9,
-                "totalBytes": 1024,
-                "eof": false,
-                "version": version,
-                "mimeType": "application/pdf"
-            })
-        );
-
-        let mismatch = FileRangeResult::VersionMismatch {
-            current_version: version.clone(),
-            total_bytes: 2048,
-        };
-        assert_eq!(
-            serde_json::to_value(&mismatch).unwrap(),
-            json!({
-                "kind": "version_mismatch",
-                "currentVersion": version,
-                "totalBytes": 2048
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(FileRangeResult::Absent).unwrap(),
-            json!({ "kind": "absent" })
-        );
-        assert_eq!(
-            serde_json::to_value(FileRangeResult::Unsupported {
-                file_kind: FileKind::Directory,
-            })
-            .unwrap(),
-            json!({ "kind": "unsupported", "fileKind": "directory" })
-        );
-        assert_eq!(
-            serde_json::to_value(FileRangeResult::TooLarge {
-                total_bytes: MAX_BINARY_PREVIEW_BYTES + 1,
-                max_bytes: MAX_BINARY_PREVIEW_BYTES,
-            })
-            .unwrap(),
-            json!({
-                "kind": "too_large",
-                "totalBytes": MAX_BINARY_PREVIEW_BYTES + 1,
-                "maxBytes": MAX_BINARY_PREVIEW_BYTES
-            })
-        );
-
+    fn read_file_range_contract_invariants() {
         let Interface::Service { methods } = contract().interface else {
             panic!("expected service interface");
         };

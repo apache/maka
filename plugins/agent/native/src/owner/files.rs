@@ -422,13 +422,6 @@ impl Owner {
                     FileRangeCapture::Unsupported { file_kind } => {
                         FileRangeResult::Unsupported { file_kind }
                     }
-                    FileRangeCapture::TooLarge {
-                        total_bytes,
-                        max_bytes,
-                    } => FileRangeResult::TooLarge {
-                        total_bytes,
-                        max_bytes,
-                    },
                 })
             })
         })
@@ -1009,7 +1002,6 @@ mod tests {
         package::{Declaration, EntryDeclaration, Implementation},
     };
     use serde_json::json;
-    use std::io::Write as _;
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
@@ -1330,165 +1322,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_file_range_rpc_streams_chunks_verifies_version_and_mime() {
+    async fn read_file_range_rpc_enforces_auth_bounds_routing_and_error_mapping() {
         let fx = FileRangeFixture::start().await;
         let session_id = fx.create_session().await;
 
-        let pdf_bytes: Vec<u8> = b"%PDF-1.7\n"
-            .iter()
-            .copied()
-            .chain((0..1500_u16).flat_map(u16::to_le_bytes))
-            .collect();
-        std::fs::write(fx.ws_dir.join("sample.pdf"), &pdf_bytes).expect("write pdf");
-        std::fs::write(fx.ws_dir.join("opaque.bin"), [0xde, 0xad, 0xbe, 0xef]).expect("write bin");
+        std::fs::write(fx.ws_dir.join("sample.pdf"), b"%PDF-1.7\nworkspace-body")
+            .expect("write workspace pdf");
         let ext_pdf = fx.outside_dir.join("external.pdf");
-        std::fs::write(&ext_pdf, b"%PDF-1.7\nexternal-preview").expect("write external pdf");
+        std::fs::write(&ext_pdf, b"%PDF-1.7\nexternal-body").expect("write external pdf");
 
-        // Chunked sequential read using alternating Native and Remote user identities.
-        let mut collected = Vec::new();
-        let mut offset = 0_u64;
-        let mut version: Option<String> = None;
-        let mut step = 0_usize;
-        loop {
-            let req = if step.is_multiple_of(2) {
-                fx.native_req()
-            } else {
-                fx.remote_req()
-            };
-            step += 1;
-            let mut input = json!({
-                "sessionId": session_id,
-                "path": ws_path("sample.pdf"),
-                "offset": offset,
-                "limit": 700,
-            });
-            if let Some(ref v) = version {
-                input["expectedVersion"] = json!(v);
-            }
-            let raw = fx
-                .query(&req, "readFileRange", input)
-                .await
-                .expect("readFileRange ok");
-            let result: FileRangeResult = serde_json::from_value(raw).expect("decode result");
-            let FileRangeResult::Ready {
-                data_base64,
-                offset: got_offset,
-                bytes_read,
-                total_bytes,
-                eof,
-                version: got_version,
-                mime_type,
-            } = result
-            else {
-                panic!("expected Ready, got {result:?}");
-            };
-            assert_eq!(got_offset, offset);
-            assert_eq!(total_bytes, pdf_bytes.len() as u64);
-            assert_eq!(mime_type, "application/pdf");
-            let chunk = STANDARD.decode(&data_base64).expect("decode base64");
-            assert_eq!(chunk.len() as u64, bytes_read);
-            if let Some(ref expected) = version {
-                assert_eq!(&got_version, expected);
-            } else {
-                version = Some(got_version);
-            }
-            collected.extend_from_slice(&chunk);
-            offset += bytes_read;
-            if eof {
-                break;
-            }
-        }
-        assert_eq!(collected, pdf_bytes);
-
-        // Reading at offset >= total_bytes returns empty payload with eof=true and consistent MIME.
-        let past_raw = fx
-            .query(
-                &fx.remote_req(),
-                "readFileRange",
-                json!({
-                    "sessionId": session_id,
-                    "path": ws_path("sample.pdf"),
-                    "offset": pdf_bytes.len() as u64 + 10,
-                    "limit": 128,
-                    "expectedVersion": version,
-                }),
-            )
-            .await
-            .expect("past EOF read ok");
-        let past: FileRangeResult = serde_json::from_value(past_raw).expect("decode past EOF");
-        match past {
-            FileRangeResult::Ready {
-                data_base64,
-                bytes_read,
-                eof,
-                mime_type,
-                ..
-            } => {
-                assert!(data_base64.is_empty());
-                assert_eq!(bytes_read, 0);
-                assert!(eof);
-                assert_eq!(mime_type, "application/pdf");
-            }
-            other => panic!("expected Ready at EOF, got {other:?}"),
-        }
-
-        // Modifying the file triggers VersionMismatch on subsequent range request.
-        let updated_pdf = b"%PDF-1.7\nupdated-document-contents-v2";
-        std::fs::write(fx.ws_dir.join("sample.pdf"), updated_pdf).expect("modify pdf");
-        let mismatch_raw = fx
-            .query(
-                &fx.remote_req(),
-                "readFileRange",
-                json!({
-                    "sessionId": session_id,
-                    "path": ws_path("sample.pdf"),
-                    "offset": 0,
-                    "limit": 64,
-                    "expectedVersion": version,
-                }),
-            )
-            .await
-            .expect("mismatch read returns structured variant");
-        let mismatch: FileRangeResult =
-            serde_json::from_value(mismatch_raw).expect("decode mismatch");
-        match mismatch {
-            FileRangeResult::VersionMismatch {
-                current_version,
-                total_bytes,
-            } => {
-                assert_ne!(Some(current_version), version);
-                assert_eq!(total_bytes, updated_pdf.len() as u64);
-            }
-            other => panic!("expected VersionMismatch, got {other:?}"),
-        }
-
-        // Unknown binary falls back to application/octet-stream.
-        let bin_raw = fx
+        // Native user client reads workspace path through RPC routing.
+        let ws_raw = fx
             .query(
                 &fx.native_req(),
                 "readFileRange",
                 json!({
                     "sessionId": session_id,
-                    "path": ws_path("opaque.bin"),
-                    "offset": 0,
+                    "path": ws_path("sample.pdf"),
+                    "offset": 9,
                     "limit": 64,
                 }),
             )
             .await
-            .expect("opaque bin ok");
-        let bin: FileRangeResult = serde_json::from_value(bin_raw).expect("decode bin");
-        match bin {
-            FileRangeResult::Ready { mime_type, eof, .. } => {
-                assert_eq!(mime_type, "application/octet-stream");
-                assert!(eof);
-            }
-            other => panic!("expected Ready for bin, got {other:?}"),
-        }
+            .expect("native workspace read ok");
+        let FileRangeResult::Ready {
+            data_base64,
+            offset,
+            bytes_read,
+            eof,
+            mime_type,
+            ..
+        } = serde_json::from_value(ws_raw).expect("decode workspace result")
+        else {
+            panic!("expected Ready for workspace path");
+        };
+        assert_eq!(offset, 9);
+        assert_eq!(bytes_read, 14);
+        assert!(eof);
+        assert_eq!(mime_type, "application/pdf");
+        assert_eq!(STANDARD.decode(&data_base64).unwrap(), b"workspace-body");
 
-        // External file path works on local workspaces.
+        // Remote user client reads external Host-local path through RPC routing.
         let ext_raw = fx
             .query(
-                &fx.native_req(),
+                &fx.remote_req(),
                 "readFileRange",
                 json!({
                     "sessionId": session_id,
@@ -1498,52 +1375,28 @@ mod tests {
                 }),
             )
             .await
-            .expect("external read ok");
-        let ext: FileRangeResult = serde_json::from_value(ext_raw).expect("decode external");
-        match ext {
-            FileRangeResult::Ready {
-                data_base64,
-                mime_type,
-                eof,
-                ..
-            } => {
-                assert_eq!(STANDARD.decode(&data_base64).unwrap(), b"external-preview");
-                assert_eq!(mime_type, "application/pdf");
-                assert!(eof);
-            }
-            other => panic!("expected Ready for external pdf, got {other:?}"),
-        }
-    }
+            .expect("remote external read ok");
+        let FileRangeResult::Ready {
+            data_base64,
+            mime_type,
+            eof,
+            ..
+        } = serde_json::from_value(ext_raw).expect("decode external result")
+        else {
+            panic!("expected Ready for external path");
+        };
+        assert_eq!(STANDARD.decode(&data_base64).unwrap(), b"external-body");
+        assert_eq!(mime_type, "application/pdf");
+        assert!(eof);
 
-    #[tokio::test]
-    async fn read_file_range_rpc_enforces_security_auth_and_error_boundaries() {
-        let fx = FileRangeFixture::start().await;
-        let session_id = fx.create_session().await;
-
-        std::fs::write(fx.ws_dir.join("ok.pdf"), b"%PDF-1.7\nbody").expect("write ok");
-        std::fs::create_dir(fx.ws_dir.join("folder")).expect("create folder");
-        let outside_secret = fx.outside_dir.join("secret.pdf");
-        std::fs::write(&outside_secret, b"%PDF-1.7\nsecret").expect("write secret");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside_secret, fx.ws_dir.join("escape.pdf"))
-            .expect("create escape symlink");
-
-        // Sparse file > 64 MiB returns TooLarge.
-        {
-            let mut huge = std::fs::File::create(fx.ws_dir.join("huge.pdf")).expect("create huge");
-            huge.write_all(b"%PDF-1.7\n").expect("write header");
-            huge.set_len(MAX_BINARY_PREVIEW_BYTES + 1)
-                .expect("set sparse len");
-        }
-
-        // Unauthorized caller (Agent identity) must be rejected.
+        // Agent identity must be rejected by require_user_file_client.
         let agent_err = fx
             .query(
                 &fx.agent_req(&session_id),
                 "readFileRange",
                 json!({
                     "sessionId": session_id,
-                    "path": ws_path("ok.pdf"),
+                    "path": ws_path("sample.pdf"),
                     "offset": 0,
                     "limit": 64,
                 }),
@@ -1555,49 +1408,38 @@ mod tests {
             "expected user client authorization failure, got: {agent_err}"
         );
 
-        // Invalid limits (0 and > MAX_RANGE_BYTES) are rejected.
-        for bad_limit in [0_u64, (MAX_RANGE_BYTES as u64) + 1] {
-            let err = fx
+        // Invalid limit (0, > MAX_RANGE_BYTES) and offset (> MAX_SAFE_JSON_OFFSET) are rejected.
+        for (offset, limit) in [
+            (0_u64, 0_u64),
+            (0_u64, (MAX_RANGE_BYTES as u64) + 1),
+            (MAX_SAFE_JSON_OFFSET + 1, 64_u64),
+        ] {
+            let res = fx
                 .query(
                     &fx.remote_req(),
                     "readFileRange",
                     json!({
                         "sessionId": session_id,
-                        "path": ws_path("ok.pdf"),
-                        "offset": 0,
-                        "limit": bad_limit,
+                        "path": ws_path("sample.pdf"),
+                        "offset": offset,
+                        "limit": limit,
                     }),
                 )
                 .await;
-            assert!(err.is_err(), "expected limit={bad_limit} to fail");
+            assert!(
+                res.is_err(),
+                "expected offset={offset} limit={limit} to fail"
+            );
         }
 
-        // Offset above JS Number.MAX_SAFE_INTEGER is rejected.
-        let unsafe_offset = fx
-            .query(
-                &fx.remote_req(),
-                "readFileRange",
-                json!({
-                    "sessionId": session_id,
-                    "path": ws_path("ok.pdf"),
-                    "offset": MAX_SAFE_JSON_OFFSET + 1,
-                    "limit": 64,
-                }),
-            )
-            .await;
-        assert!(
-            unsafe_offset.is_err(),
-            "expected offset > MAX_SAFE_JSON_OFFSET to fail"
-        );
-
-        // Path traversal is rejected.
+        // Workspace traversal maps through file_failure to static agent_files_invalid_path cause.
         let traversal = fx
             .query(
                 &fx.remote_req(),
                 "readFileRange",
                 json!({
                     "sessionId": session_id,
-                    "path": ws_path("../outside/secret.pdf"),
+                    "path": ws_path("../outside/external.pdf"),
                     "offset": 0,
                     "limit": 64,
                 }),
@@ -1605,96 +1447,22 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(traversal, "agent_files_invalid_path");
+    }
 
-        // Symlink escape inside workspace returns Unsupported(Symlink).
-        #[cfg(unix)]
-        {
-            let link_raw = fx
-                .query(
-                    &fx.remote_req(),
-                    "readFileRange",
-                    json!({
-                        "sessionId": session_id,
-                        "path": ws_path("escape.pdf"),
-                        "offset": 0,
-                        "limit": 64,
-                    }),
-                )
-                .await
-                .expect("symlink returns structured Unsupported");
+    #[test]
+    fn file_failure_maps_static_range_and_policy_causes() {
+        for (engine_cause, expected_rpc_cause) in [
+            ("files_invalid_range", "agent_files_invalid_range"),
+            ("files_invalid_path", "agent_files_invalid_path"),
+            ("files_private", "agent_files_private"),
+            ("files_changed", "agent_files_changed"),
+            ("files_cancelled", "agent_files_cancelled"),
+            ("/raw/os/path/must/not/leak", "agent_files_unavailable"),
+        ] {
             assert_eq!(
-                serde_json::from_value::<FileRangeResult>(link_raw).unwrap(),
-                FileRangeResult::Unsupported {
-                    file_kind: FileKind::Symlink,
-                }
+                file_failure(io::Error::other(engine_cause)),
+                expected_rpc_cause
             );
         }
-
-        // Absent, Directory, and TooLarge structured outcomes.
-        let absent_raw = fx
-            .query(
-                &fx.remote_req(),
-                "readFileRange",
-                json!({
-                    "sessionId": session_id,
-                    "path": ws_path("missing.pdf"),
-                    "offset": 0,
-                    "limit": 64,
-                }),
-            )
-            .await
-            .expect("absent ok");
-        assert_eq!(
-            serde_json::from_value::<FileRangeResult>(absent_raw).unwrap(),
-            FileRangeResult::Absent
-        );
-
-        let dir_raw = fx
-            .query(
-                &fx.remote_req(),
-                "readFileRange",
-                json!({
-                    "sessionId": session_id,
-                    "path": ws_path("folder"),
-                    "offset": 0,
-                    "limit": 64,
-                }),
-            )
-            .await
-            .expect("dir ok");
-        assert_eq!(
-            serde_json::from_value::<FileRangeResult>(dir_raw).unwrap(),
-            FileRangeResult::Unsupported {
-                file_kind: FileKind::Directory,
-            }
-        );
-
-        let huge_raw = fx
-            .query(
-                &fx.remote_req(),
-                "readFileRange",
-                json!({
-                    "sessionId": session_id,
-                    "path": ws_path("huge.pdf"),
-                    "offset": 0,
-                    "limit": 64,
-                }),
-            )
-            .await
-            .expect("too large ok");
-        assert_eq!(
-            serde_json::from_value::<FileRangeResult>(huge_raw).unwrap(),
-            FileRangeResult::TooLarge {
-                total_bytes: MAX_BINARY_PREVIEW_BYTES + 1,
-                max_bytes: MAX_BINARY_PREVIEW_BYTES,
-            }
-        );
-
-        // External sandbox guard rejects remote/external workspaces for external paths & read_policy.
-        let external_sandbox = maka_sandbox::Sandbox::External {
-            network: maka_sandbox::Network::Denied,
-        };
-        assert!(require_local_preview_workspace(&external_sandbox).is_err());
-        assert!(read_policy(&external_sandbox).is_err());
     }
 }

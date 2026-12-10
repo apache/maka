@@ -30,8 +30,6 @@ use std::io::{Read, Seek, SeekFrom};
 pub const MAX_RANGE_BYTES: usize = 256 * 1024;
 /// Exact maximum Base64 length for MAX_RANGE_BYTES raw bytes.
 pub const MAX_RANGE_BASE64_BYTES: usize = MAX_RANGE_BYTES.div_ceil(3) * 4;
-/// Hard ceiling for total file size supported by binary range preview (64 MiB).
-pub const MAX_BINARY_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 const MIME_SNIFF_BYTES: usize = 1024;
 const DEFAULT_BINARY_MIME: &str = "application/octet-stream";
 
@@ -58,10 +56,6 @@ pub enum FileRangeCapture {
     Unsupported {
         file_kind: FileKind,
     },
-    TooLarge {
-        total_bytes: u64,
-        max_bytes: u64,
-    },
 }
 
 enum ExternalTarget {
@@ -71,18 +65,6 @@ enum ExternalTarget {
 }
 
 impl Directory {
-    /// Read a bounded byte range relative to a captured workspace directory.
-    pub fn read_file_range(
-        &self,
-        path: &WorkspacePath,
-        offset: u64,
-        limit: usize,
-        expected_version: Option<&str>,
-        cancel: &AtomicBool,
-    ) -> io::Result<FileRangeCapture> {
-        expose(self.capture_file_range(path, offset, limit, expected_version, cancel, || {}))
-    }
-
     /// Read a bounded byte range under the workspace read policy and sandbox boundaries.
     pub fn read_permitted_file_range(
         &self,
@@ -167,13 +149,6 @@ impl Directory {
         }
 
         let total_bytes = before.len();
-        if total_bytes > MAX_BINARY_PREVIEW_BYTES {
-            return Ok(FileRangeCapture::TooLarge {
-                total_bytes,
-                max_bytes: MAX_BINARY_PREVIEW_BYTES,
-            });
-        }
-
         let version = self.file_range_version(&directory, path, &before)?;
         if expected_version.is_some_and(|expected| expected != version) {
             return Ok(FileRangeCapture::VersionMismatch {
@@ -239,12 +214,6 @@ impl Directory {
             return Ok(FileRangeCapture::Unsupported { file_kind: kind });
         }
         let total_bytes = current.len();
-        if total_bytes > MAX_BINARY_PREVIEW_BYTES {
-            return Ok(FileRangeCapture::TooLarge {
-                total_bytes,
-                max_bytes: MAX_BINARY_PREVIEW_BYTES,
-            });
-        }
         let current_version = self.file_range_version(directory, path, &current)?;
         if previous_version.is_some_and(|prev| prev == current_version) {
             return Err(error("files_changed"));
@@ -328,13 +297,6 @@ fn capture_external_file_range<F: FnOnce()>(
     }
 
     let total_bytes = before.len();
-    if total_bytes > MAX_BINARY_PREVIEW_BYTES {
-        return Ok(FileRangeCapture::TooLarge {
-            total_bytes,
-            max_bytes: MAX_BINARY_PREVIEW_BYTES,
-        });
-    }
-
     let version = external_file_range_version(&target_path, &before)?;
     if expected_version.is_some_and(|expected| expected != version) {
         return Ok(FileRangeCapture::VersionMismatch {
@@ -453,12 +415,6 @@ fn external_changed_outcome(
         });
     }
     let total_bytes = meta.len();
-    if total_bytes > MAX_BINARY_PREVIEW_BYTES {
-        return Ok(FileRangeCapture::TooLarge {
-            total_bytes,
-            max_bytes: MAX_BINARY_PREVIEW_BYTES,
-        });
-    }
     let current_version = external_file_range_version(&canonical_path, &meta)?;
     if previous_version.is_some_and(|prev| prev == current_version) {
         return Err(error("files_changed"));
@@ -841,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_limit_bounds_too_large_absent_unsupported_and_sparse_seek() {
+    fn enforces_limit_bounds_absent_unsupported_and_large_sparse_seek() {
         let temp = tempfile::tempdir().unwrap();
         let (workspace, dir) = open_test_dir(&temp);
         let cancel = AtomicBool::new(false);
@@ -874,43 +830,27 @@ mod tests {
             }
         );
 
-        // Sparse file larger than MAX_BINARY_PREVIEW_BYTES triggers TooLarge without buffering.
-        let huge_path = workspace.join("huge.pdf");
-        {
-            let mut f = fs::File::create(&huge_path).unwrap();
-            f.write_all(b"%PDF-1.7\n").unwrap();
-            f.set_len(MAX_BINARY_PREVIEW_BYTES + 1).unwrap();
-        }
-        let huge = WorkspacePath::from_path(Path::new("huge.pdf")).unwrap();
-        assert_eq!(
-            dir.read_permitted_file_range(&huge, 0, 64, None, None, &cancel)
-                .unwrap(),
-            FileRangeCapture::TooLarge {
-                total_bytes: MAX_BINARY_PREVIEW_BYTES + 1,
-                max_bytes: MAX_BINARY_PREVIEW_BYTES,
-            }
-        );
-
-        // Sparse 10 MiB PDF: reading at 8 MiB seeks directly and preserves application/pdf MIME.
+        // Large sparse 80 MiB PDF: seeking past 64 MiB reads only the slice without buffering.
         let sparse_path = workspace.join("sparse.pdf");
-        let marker_offset = 8 * 1024 * 1024_u64;
+        let marker_offset = 70 * 1024 * 1024_u64;
+        let sparse_total = 80 * 1024 * 1024_u64;
         {
             let mut f = fs::File::create(&sparse_path).unwrap();
             f.write_all(b"%PDF-1.7\n").unwrap();
             f.seek(SeekFrom::Start(marker_offset)).unwrap();
-            f.write_all(b"PAGE_MARKER_8MIB").unwrap();
-            f.set_len(10 * 1024 * 1024).unwrap();
+            f.write_all(b"PAGE_MARKER_70MB").unwrap();
+            f.set_len(sparse_total).unwrap();
         }
         let sparse = WorkspacePath::from_path(Path::new("sparse.pdf")).unwrap();
         let FileRangeCapture::Ready(slice) = dir
             .read_permitted_file_range(&sparse, marker_offset, 16, None, None, &cancel)
             .unwrap()
         else {
-            panic!("expected Ready for sparse PDF");
+            panic!("expected Ready for large sparse PDF");
         };
-        assert_eq!(slice.data, b"PAGE_MARKER_8MIB");
+        assert_eq!(slice.data, b"PAGE_MARKER_70MB");
         assert_eq!(slice.mime_type, "application/pdf");
-        assert_eq!(slice.total_bytes, 10 * 1024 * 1024);
+        assert_eq!(slice.total_bytes, sparse_total);
         assert!(!slice.eof);
     }
 
@@ -1097,21 +1037,6 @@ mod tests {
             assert_ne!(after_rename, current_version);
             assert_eq!(after_rename_total, renamed_bytes.len() as u64);
         }
-
-        // External file exceeding MAX_BINARY_PREVIEW_BYTES returns TooLarge.
-        let ext_huge = temp.path().join("external-huge.pdf");
-        {
-            let mut f = fs::File::create(&ext_huge).unwrap();
-            f.write_all(b"%PDF-1.7\n").unwrap();
-            f.set_len(MAX_BINARY_PREVIEW_BYTES + 1).unwrap();
-        }
-        assert_eq!(
-            Directory::read_external_file_range(&ext_huge, 0, 64, None, &cancel).unwrap(),
-            FileRangeCapture::TooLarge {
-                total_bytes: MAX_BINARY_PREVIEW_BYTES + 1,
-                max_bytes: MAX_BINARY_PREVIEW_BYTES,
-            }
-        );
 
         // Directory and absent paths.
         assert_eq!(
