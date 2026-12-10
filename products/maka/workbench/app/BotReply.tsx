@@ -35,6 +35,8 @@ import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
+  createMessageExporter,
+  isMessageExportSupported,
   MessageExportButton,
   MessageExportSubmenu,
   resolveBotExportMessages,
@@ -80,9 +82,12 @@ export function BotReply(props: {
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
           const segments = computed(() => splitSpecMarkdown(message().text));
-          const canExport = () => message().text.trim().length > 0;
-          const resolveBotExport = () =>
-            resolveBotExportMessages(message(), props.conversationTitle?.());
+          const hasText = () => message().text.trim().length > 0;
+          const canExport = () => isMessageExportSupported() && hasText();
+          const exporter = createMessageExporter(
+            () => resolveBotExportMessages(message(), props.conversationTitle?.()),
+            props.conversationTitle,
+          );
           return (
             <View class="group" style={{ width: '100%', gap: props.metrics ? 0 : 8 }}>
               <View style={{ gap: 16 }}>
@@ -233,10 +238,7 @@ export function BotReply(props: {
                               </Text>
                             </MenuItem>
                             <If when={canExport()}>
-                              <MessageExportSubmenu
-                                resolveMessages={resolveBotExport}
-                                conversationTitle={props.conversationTitle}
-                              />
+                              <MessageExportSubmenu exporter={exporter} />
                             </If>
                             <If when={!!props.quote && !!selection.current()?.trim()}>
                               <MenuItem
@@ -286,10 +288,7 @@ export function BotReply(props: {
                             </Text>
                           </MenuItem>
                           <If when={canExport()}>
-                            <MessageExportSubmenu
-                              resolveMessages={resolveBotExport}
-                              conversationTitle={props.conversationTitle}
-                            />
+                            <MessageExportSubmenu exporter={exporter} />
                           </If>
                         </ContextMenu>
                       </If>
@@ -317,7 +316,7 @@ export function BotReply(props: {
               <If
                 when={props.metrics}
                 else={
-                  <If when={canExport()}>
+                  <If when={hasText()}>
                     <View
                       class={
                         platform.idiom === 'terminal' || isTouchIdiom()
@@ -332,11 +331,9 @@ export function BotReply(props: {
                       }}
                     >
                       <LocalMessageCopy text={() => message().text} />
-                      <MessageExportButton
-                        compact
-                        resolveMessages={resolveBotExport}
-                        conversationTitle={props.conversationTitle}
-                      />
+                      <If when={canExport()}>
+                        <MessageExportButton compact exporter={exporter} />
+                      </If>
                     </View>
                   </If>
                 }
@@ -351,11 +348,7 @@ export function BotReply(props: {
                     copy={<LocalMessageCopy text={() => message().text} />}
                     extra={
                       <If when={canExport()}>
-                        <MessageExportButton
-                          compact
-                          resolveMessages={resolveBotExport}
-                          conversationTitle={props.conversationTitle}
-                        />
+                        <MessageExportButton compact exporter={exporter} />
                       </If>
                     }
                   />

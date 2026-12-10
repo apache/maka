@@ -234,7 +234,15 @@ test('sanitizeExportHref and sanitizeExportImgSrc block local paths, SSRF URLs, 
 
   assert.equal(sanitizeExportImgSrc('data:image/png;base64,AAAA'), 'data:image/png;base64,AAAA');
   assert.equal(sanitizeExportImgSrc('data:image/svg+xml;base64,PHN2Zz4='), null);
+  assert.equal(
+    sanitizeExportImgSrc('data:image/svg+xml;base64,PHN2Zz4=', { allowSvgDataUri: true }),
+    'data:image/svg+xml;base64,PHN2Zz4=',
+  );
   assert.equal(sanitizeExportImgSrc('https://attacker.example/pixel.png'), null);
+  assert.equal(
+    sanitizeExportImgSrc('https://example.org/banner.png', { allowHttp: true }),
+    'https://example.org/banner.png',
+  );
   assert.equal(sanitizeExportImgSrc('http://127.0.0.1:8080/internal.png'), null);
   assert.equal(sanitizeExportImgSrc('http://169.254.169.254/latest/meta-data/'), null);
   assert.equal(sanitizeExportImgSrc('/Users/victim/Desktop/secret.png'), null);
@@ -316,4 +324,35 @@ test('buildMessageExportHtml enforces strict data-only image CSP, blocks remote/
   assert.ok(darkHtml.includes('data-theme="dark"'));
   assert.ok(darkHtml.includes('color-scheme: dark'));
   assert.ok(darkHtml.includes('#161920'));
+});
+
+test('markdownToPlainText and buildSuggestedExportTitle preserve inline code identifiers and escapes', () => {
+  const md = [
+    'Use `__init__` with `a ** b ** c` and `fn[0](x)`.',
+    'Keep `a\\_b` and `$& $1 $$` and `` `__repr__` `` verbatim.',
+    'Wrap **bold `__init__` text** and [see `fn[0](x)`](https://example.com/docs).',
+    'Escapes: \\*not italic\\*, \\[not a link\\](https://example.com), \\\\*italic*.',
+  ].join('\n');
+
+  const plain = markdownToPlainText(md);
+  assert.equal(
+    plain,
+    [
+      'Use __init__ with a ** b ** c and fn[0](x).',
+      'Keep a\\_b and $& $1 $$ and `__repr__` verbatim.',
+      'Wrap bold __init__ text and see fn[0](x) (https://example.com/docs).',
+      'Escapes: *not italic*, [not a link](https://example.com), \\italic.',
+    ].join('\n'),
+  );
+
+  assert.equal(
+    buildSuggestedExportTitle([
+      {
+        role: 'assistant',
+        author: 'Assistant',
+        markdown: 'Fix `__init__` and `fn[0](x)` in `a ** b ** c`',
+      },
+    ]),
+    'Fix __init__ and fn[0](x) in a ** b ** c',
+  );
 });

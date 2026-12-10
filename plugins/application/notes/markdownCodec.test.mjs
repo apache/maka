@@ -761,6 +761,37 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
   assert.ok(html.includes('<table><thead><tr><th>Col A</th><th>Col B</th></tr></thead>'));
 });
 
+test('buildNoteExportHtml preserves uploaded SVG note assets and external HTTPS images in standalone HTML', () => {
+  const svgUri =
+    'note-asset://ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.svg';
+  const svgDataUri =
+    'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg==';
+  const md = [
+    '# Visual Notes',
+    '',
+    `![vector](${svgUri})`,
+    '',
+    '![remote](https://example.org/diagram.png)',
+    '',
+    '![bad-js](javascript:alert(1))',
+    '![bad-file](file:///etc/passwd)',
+    '![bad-data-html](data:text/html;base64,PHNjcmlwdD4=)',
+  ].join('\n');
+
+  assert.deepEqual(extractExportImageAssetUris(md), [svgUri]);
+
+  const html = buildNoteExportHtml({
+    markdown: md,
+    assetDataUris: new Map([[svgUri, svgDataUri]]),
+  });
+  assert.ok(html.includes(`src="${svgDataUri}"`), html);
+  assert.ok(html.includes('src="https://example.org/diagram.png"'), html);
+  assert.ok(!html.includes('img-src data:;'), html);
+  assert.ok(!html.includes('javascript:alert'), html);
+  assert.ok(!html.includes('file:///etc/passwd'), html);
+  assert.ok(!html.includes('data:text/html'), html);
+});
+
 test('findTextRangesInDoc locates exact ProseMirror offsets and countDocumentStats counts CJK + Latin words', () => {
   const doc = {
     type: 'doc',

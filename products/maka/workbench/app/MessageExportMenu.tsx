@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, platform, signal, Text, View } from 'nsh';
+import { cleanup, platform, signal, Text, View } from 'nsh';
 import { Menu, MenuItem, MenuSeparator, Submenu, TextView } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import type { BotTranscriptMessage } from './botTranscript';
@@ -58,6 +58,10 @@ import {
 } from './ui';
 
 export type MessageExportFormat = 'markdown' | 'text' | 'copy_image' | 'save_image';
+
+export function isMessageExportSupported(): boolean {
+  return platform.idiom !== 'terminal';
+}
 
 function triggerWebDownload(filename: string, content: string, mimeType: string): boolean {
   const g = globalThis as unknown as {
@@ -306,20 +310,27 @@ export function createMessageExporter(
               tone: 'info',
               message: tr('No supported browser found to render an image.'),
             });
-          } else if (res.dataUrl) {
-            await Clipboard.writeImage(res.dataUrl);
-            if (!alive) return;
+          } else if (res.copied) {
             toast.show({
               id: 'message.export',
-              tone: 'info',
-              message: tr('Copied message as image.'),
+              tone: res.truncated ? 'warning' : 'info',
+              message: res.truncated
+                ? tr(
+                    'Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.',
+                  )
+                : tr('Copied message as image.'),
             });
           }
         } else if (res.saved) {
           toast.show({
             id: 'message.export',
-            tone: 'info',
-            message: tr('Saved image to {path}', { path: res.path ?? '' }),
+            tone: res.truncated ? 'warning' : 'info',
+            message: res.truncated
+              ? tr(
+                  'Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.',
+                  { path: res.path ?? '' },
+                )
+              : tr('Saved image to {path}', { path: res.path ?? '' }),
           });
         } else if (res.openedFallback) {
           toast.show({
@@ -363,6 +374,8 @@ export function createMessageExporter(
   return { busy, run };
 }
 
+export type MessageExporter = ReturnType<typeof createMessageExporter>;
+
 function ExportMenuItems(props: {
   busy(): boolean;
   minWidth?: number;
@@ -394,51 +407,42 @@ function ExportMenuItems(props: {
       >
         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as plain text')}</Text>
       </MenuItem>
-      <If when={platform.idiom !== 'terminal'}>
-        <MenuSeparator style={menuSeparatorStyle()} />
-        <MenuItem
-          accessibilityLabel={tr('Copy as image')}
-          disabled={props.busy()}
-          onSelect={() => props.onSelect('copy_image')}
-          style={itemStyle}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
-          disabledStyle={controlDisabledStyle}
-        >
-          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy as image')}</Text>
-        </MenuItem>
-        <MenuItem
-          accessibilityLabel={tr('Save as image')}
-          disabled={props.busy()}
-          onSelect={() => props.onSelect('save_image')}
-          style={itemStyle}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
-          disabledStyle={controlDisabledStyle}
-        >
-          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Save as image')}</Text>
-        </MenuItem>
-      </If>
+      <MenuSeparator style={menuSeparatorStyle()} />
+      <MenuItem
+        accessibilityLabel={tr('Copy as image')}
+        disabled={props.busy()}
+        onSelect={() => props.onSelect('copy_image')}
+        style={itemStyle}
+        hoverStyle={menuRowHoverStyle()}
+        focusStyle={menuRowHoverStyle()}
+        disabledStyle={controlDisabledStyle}
+      >
+        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy as image')}</Text>
+      </MenuItem>
+      <MenuItem
+        accessibilityLabel={tr('Save as image')}
+        disabled={props.busy()}
+        onSelect={() => props.onSelect('save_image')}
+        style={itemStyle}
+        hoverStyle={menuRowHoverStyle()}
+        focusStyle={menuRowHoverStyle()}
+        disabledStyle={controlDisabledStyle}
+      >
+        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Save as image')}</Text>
+      </MenuItem>
     </>
   );
 }
 
-export function MessageExportSubmenu(props: {
-  resolveMessages: (
-    alive: () => boolean,
-  ) => Promise<ExportMessage[] | null> | ExportMessage[] | null;
-  conversationTitle?: () => string | undefined;
-  minWidth?: number;
-}) {
-  const exporter = createMessageExporter(props.resolveMessages, props.conversationTitle);
+export function MessageExportSubmenu(props: { exporter: MessageExporter; minWidth?: number }) {
   const minWidth = props.minWidth ?? 160;
   return (
     <Submenu
       offset={4}
-      disabled={exporter.busy()}
+      disabled={props.exporter.busy()}
       trigger={
         <View
-          accessibilityLabel={exporter.busy() ? tr('Exporting…') : tr('Export')}
+          accessibilityLabel={props.exporter.busy() ? tr('Exporting…') : tr('Export')}
           style={{
             ...menuRowStyle(),
             minWidth,
@@ -452,11 +456,9 @@ export function MessageExportSubmenu(props: {
           disabledStyle={controlDisabledStyle}
         >
           <Text style={{ ...captionTextStyle, color: C.text }}>
-            {exporter.busy() ? tr('Exporting…') : tr('Export')}
+            {props.exporter.busy() ? tr('Exporting…') : tr('Export')}
           </Text>
-          <If when={platform.idiom !== 'terminal'}>
-            <Icon name="right" size={14} color={C.muted} />
-          </If>
+          <Icon name="right" size={14} color={C.muted} />
         </View>
       }
       back={
@@ -476,21 +478,20 @@ export function MessageExportSubmenu(props: {
         </View>
       }
     >
-      <ExportMenuItems busy={exporter.busy} onSelect={(format) => void exporter.run(format)} />
+      <ExportMenuItems
+        busy={props.exporter.busy}
+        onSelect={(format) => void props.exporter.run(format)}
+      />
     </Submenu>
   );
 }
 
 export function MessageExportButton(props: {
+  exporter: MessageExporter;
   compact?: boolean;
   disabled?: boolean;
-  resolveMessages: (
-    alive: () => boolean,
-  ) => Promise<ExportMessage[] | null> | ExportMessage[] | null;
-  conversationTitle?: () => string | undefined;
 }) {
-  const exporter = createMessageExporter(props.resolveMessages, props.conversationTitle);
-  const label = () => (exporter.busy() ? tr('Exporting…') : tr('Export'));
+  const label = () => (props.exporter.busy() ? tr('Exporting…') : tr('Export'));
   return (
     <Menu
       offset={4}
@@ -500,7 +501,7 @@ export function MessageExportButton(props: {
         <Button
           accessibilityLabel={label()}
           tooltip={textTooltip(label)}
-          disabled={props.disabled || exporter.busy()}
+          disabled={props.disabled || props.exporter.busy()}
           style={{
             ...controlStyle(),
             ...interactiveTransition(),
@@ -513,13 +514,16 @@ export function MessageExportButton(props: {
             flexShrink: 0,
           }}
         >
-          <If when={exporter.busy()} else={<Icon name="download" color={C.muted} />}>
+          <If when={props.exporter.busy()} else={<Icon name="download" color={C.muted} />}>
             <LoadingIndicator size={14} color={C.muted} label={tr('Exporting…')} />
           </If>
         </Button>
       }
     >
-      <ExportMenuItems busy={exporter.busy} onSelect={(format) => void exporter.run(format)} />
+      <ExportMenuItems
+        busy={props.exporter.busy}
+        onSelect={(format) => void props.exporter.run(format)}
+      />
     </Menu>
   );
 }

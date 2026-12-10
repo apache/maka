@@ -256,10 +256,19 @@ pub(super) fn enforce_export_html_csp(
     Ok(out)
 }
 
-pub(super) fn headless_browser_args(profile_dir: &Path) -> Vec<OsString> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeadlessNetworkPolicy {
+    Isolated,
+    Standard,
+}
+
+pub(super) fn headless_browser_args(
+    profile_dir: &Path,
+    network: HeadlessNetworkPolicy,
+) -> Vec<OsString> {
     let mut profile_arg = OsString::from("--user-data-dir=");
     profile_arg.push(profile_dir.as_os_str());
-    vec![
+    let mut args = vec![
         OsString::from("--headless=new"),
         OsString::from("--disable-gpu"),
         OsString::from("--no-first-run"),
@@ -267,12 +276,15 @@ pub(super) fn headless_browser_args(profile_dir: &Path) -> Vec<OsString> {
         OsString::from("--disable-extensions"),
         OsString::from("--disable-background-networking"),
         OsString::from("--hide-scrollbars"),
+    ];
+    if network == HeadlessNetworkPolicy::Isolated {
         // Fail-closed process-level network isolation so untrusted HTML cannot reach remote or loopback hosts.
-        OsString::from("--host-resolver-rules=MAP * ~NOTFOUND"),
-        OsString::from("--proxy-server=http://127.0.0.1:0"),
-        OsString::from("--proxy-bypass-list=<-loopback>"),
-        profile_arg,
-    ]
+        args.push(OsString::from("--host-resolver-rules=MAP * ~NOTFOUND"));
+        args.push(OsString::from("--proxy-server=http://127.0.0.1:0"));
+        args.push(OsString::from("--proxy-bypass-list=<-loopback>"));
+    }
+    args.push(profile_arg);
+    args
 }
 
 fn find_first_existing(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -483,6 +495,48 @@ mod tests {
         let cleaned_space = sanitize_export_stem(&boundary_space, "maka-message");
         assert!(!cleaned_space.ends_with(' '));
         assert_eq!(cleaned_space.len(), 79);
+    }
+
+    #[test]
+    fn headless_browser_args_applies_network_isolation_only_when_requested() {
+        let profile = PathBuf::from("/tmp/maka-profile");
+        let isolated: Vec<String> =
+            headless_browser_args(&profile, HeadlessNetworkPolicy::Isolated)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(
+            isolated
+                .iter()
+                .any(|a| a == "--host-resolver-rules=MAP * ~NOTFOUND")
+        );
+        assert!(
+            isolated
+                .iter()
+                .any(|a| a == "--proxy-server=http://127.0.0.1:0")
+        );
+        assert!(
+            isolated
+                .iter()
+                .any(|a| a == "--proxy-bypass-list=<-loopback>")
+        );
+
+        let standard: Vec<String> =
+            headless_browser_args(&profile, HeadlessNetworkPolicy::Standard)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(
+            !standard
+                .iter()
+                .any(|a| a.starts_with("--host-resolver-rules="))
+        );
+        assert!(!standard.iter().any(|a| a.starts_with("--proxy-server=")));
+        assert!(
+            !standard
+                .iter()
+                .any(|a| a.starts_with("--proxy-bypass-list="))
+        );
     }
 
     #[test]

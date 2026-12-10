@@ -4330,5 +4330,7 @@
   "Saving as an image requires the desktop app — downloaded an HTML file instead.": "Das Speichern als Bild erfordert die Desktop-App — stattdessen wurde eine HTML-Datei heruntergeladen.",
   "Copying as an image requires the desktop app.": "Das Kopieren als Bild erfordert die Desktop-App.",
   "Could not export message.": "Nachricht konnte nicht exportiert werden.",
-  "Rendering image…": "Bild wird erstellt…"
+  "Rendering image…": "Bild wird erstellt…",
+  "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "Bild kopiert, aber der Inhalt wurde abgeschnitten, da die Nachricht zu lang ist. Exportieren Sie sie als Markdown für den vollständigen Inhalt.",
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Bild unter {path} gespeichert, aber der Inhalt wurde abgeschnitten, da die Nachricht zu lang ist. Exportieren Sie sie als Markdown für den vollständigen Inhalt."
 }

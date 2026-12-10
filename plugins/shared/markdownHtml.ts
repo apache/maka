@@ -28,6 +28,7 @@ export function escHtml(text: string): string {
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const SAFE_BITMAP_DATA_URI_RE =
   /^data:image\/(png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
+const SAFE_SVG_DATA_URI_RE = /^data:image\/svg\+xml;base64,[A-Za-z0-9+/=\s]+$/i;
 
 export function sanitizeExportHref(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
@@ -53,13 +54,19 @@ export function sanitizeExportHref(rawUrl: string): string | null {
   return null;
 }
 
+export interface ExportImagePolicy {
+  allowHttp?: boolean;
+  allowSvgDataUri?: boolean;
+}
+
 export function sanitizeExportImgSrc(
   rawUrl: string,
-  options: { allowHttp?: boolean } = {},
+  options: ExportImagePolicy = {},
 ): string | null {
   const trimmed = rawUrl.trim();
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
   if (SAFE_BITMAP_DATA_URI_RE.test(trimmed)) return trimmed;
+  if (options.allowSvgDataUri && SAFE_SVG_DATA_URI_RE.test(trimmed)) return trimmed;
   if (options.allowHttp && /^https?:\/\//i.test(trimmed)) {
     return trimmed;
   }
@@ -83,6 +90,7 @@ export interface InlineMarkdownOptions {
   onImageAssetUri?: (uri: string) => void;
   enableWikilinks?: boolean;
   allowHttpImages?: boolean;
+  allowSvgDataUris?: boolean;
 }
 
 export interface MarkdownHtmlOptions extends InlineMarkdownOptions {
@@ -114,7 +122,10 @@ export function renderInlineMarkdown(raw: string, options: InlineMarkdownOptions
       const rawUrl = (match[4] ?? '').trim();
       if (rawUrl.startsWith('note-asset://')) options.onImageAssetUri?.(rawUrl);
       const resolved = assets.get(rawUrl) ?? rawUrl;
-      const safeSrc = sanitizeExportImgSrc(resolved, { allowHttp: options.allowHttpImages });
+      const safeSrc = sanitizeExportImgSrc(resolved, {
+        allowHttp: options.allowHttpImages,
+        allowSvgDataUri: options.allowSvgDataUris,
+      });
       if (safeSrc) {
         out += `<img src="${escHtml(safeSrc)}" alt="${escHtml(alt)}" />`;
       } else {

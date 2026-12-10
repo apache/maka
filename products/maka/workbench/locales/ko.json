@@ -4330,5 +4330,7 @@
   "Saving as an image requires the desktop app — downloaded an HTML file instead.": "이미지로 저장하려면 데스크톱 앱이 필요합니다. 대신 HTML 파일을 다운로드했습니다.",
   "Copying as an image requires the desktop app.": "이미지로 복사하려면 데스크톱 앱이 필요합니다.",
   "Could not export message.": "메시지를 내보낼 수 없습니다.",
-  "Rendering image…": "이미지를 생성하는 중…"
+  "Rendering image…": "이미지를 생성하는 중…",
+  "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 복사했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요.",
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 {path}에 저장했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요."
 }

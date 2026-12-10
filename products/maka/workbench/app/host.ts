@@ -281,9 +281,9 @@ export function createHost(application: UiHost) {
                 saved?: boolean;
                 copied?: boolean;
                 path?: string;
-                dataUrl?: string;
                 openedFallback?: boolean;
                 browserUnavailable?: boolean;
+                truncated?: boolean;
                 mode?: string;
               }>;
             }

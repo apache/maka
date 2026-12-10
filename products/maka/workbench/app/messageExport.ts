@@ -256,10 +256,68 @@ export function sanitizeDownloadFilename(raw: string, fallback = 'maka-message')
   return cleaned;
 }
 
+const ESCAPABLE_MARKDOWN_CHAR = /^[\\`*_{}\[\]()#+\-.!|>~]$/;
+
 function stripInlineMarkdown(raw: string): string {
-  let text = raw;
-  // Unwrap inline code spans first so markers inside code are preserved verbatim.
-  text = text.replace(/`([^`]+)`/g, '$1');
+  let open = '\uE000';
+  let close = '\uE001';
+  while (raw.includes(open) || raw.includes(close)) {
+    open += '\uE000';
+    close += '\uE001';
+  }
+  const stashed: string[] = [];
+  const stash = (value: string): string => {
+    const idx = stashed.length;
+    stashed.push(value);
+    return `${open}${idx}${close}`;
+  };
+
+  let text = '';
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    if (ch === '\\' && i + 1 < raw.length && ESCAPABLE_MARKDOWN_CHAR.test(raw[i + 1]!)) {
+      text += stash(raw[i + 1]!);
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let tickLen = 1;
+      while (i + tickLen < raw.length && raw[i + tickLen] === '`') {
+        tickLen += 1;
+      }
+      let search = i + tickLen;
+      let closeIdx = -1;
+      while (search < raw.length) {
+        const nextTick = raw.indexOf('`', search);
+        if (nextTick === -1) break;
+        let runLen = 1;
+        while (nextTick + runLen < raw.length && raw[nextTick + runLen] === '`') {
+          runLen += 1;
+        }
+        if (runLen === tickLen) {
+          closeIdx = nextTick;
+          break;
+        }
+        search = nextTick + runLen;
+      }
+      if (closeIdx !== -1) {
+        let code = raw.slice(i + tickLen, closeIdx);
+        if (code.length >= 2 && code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code)) {
+          code = code.slice(1, -1);
+        }
+        text += stash(code);
+        i = closeIdx + tickLen;
+        continue;
+      }
+      text += raw.slice(i, i + tickLen);
+      i += tickLen;
+      continue;
+    }
+    text += ch;
+    i += 1;
+  }
+
   text = text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string, url: string) => {
     const cleanAlt = alt.trim();
     if (cleanAlt) return cleanAlt;
@@ -280,8 +338,10 @@ function stripInlineMarkdown(raw: string): string {
   text = text.replace(/~~(.+?)~~/g, '$1');
   text = text.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, '$1');
   text = text.replace(/(?<![\w\\])_(?!_)(.+?)(?<!_)_(?!\w)/g, '$1');
-  text = text.replace(/\\([\\`*_{}\[\]()#+\-.!|>~])/g, '$1');
-  return text;
+
+  if (stashed.length === 0) return text;
+  const restoreRe = new RegExp(`${open}(\\d+)${close}`, 'g');
+  return text.replace(restoreRe, (_m, index: string) => stashed[Number(index)] ?? '');
 }
 
 export function markdownToPlainText(markdown: string): string {

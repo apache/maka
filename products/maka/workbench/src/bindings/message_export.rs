@@ -18,9 +18,9 @@
  */
 
 use super::browser_export::{
-    TempDirGuard, create_private_file, enforce_export_html_csp, ensure_private_dir,
-    file_url_for_path, find_headless_browser, headless_browser_args, run_headless_command,
-    sanitize_export_stem, sweep_stale_export_previews,
+    HeadlessNetworkPolicy, TempDirGuard, create_private_file, enforce_export_html_csp,
+    ensure_private_dir, file_url_for_path, find_headless_browser, headless_browser_args,
+    run_headless_command, sanitize_export_stem, sweep_stale_export_previews,
 };
 use super::note_assets;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -43,11 +43,21 @@ const FALLBACK_EXPORT_HEIGHT_PX: u32 = 1200;
 const HEADLESS_RENDER_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_EXPORT_HTML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXPORT_TEXT_BYTES: usize = 32 * 1024 * 1024;
+// Raw PNG <= 32 MiB (~42.7 MiB Base64) stays below NSH's 48 MiB encoded clipboard cap.
 const MAX_RENDERED_PNG_BYTES: u64 = 32 * 1024 * 1024;
-// Keep raw PNG <= 16 MiB (~21.3 MiB Base64) so NSH's 256 MB JS VM and 48 MiB clipboard cap stay safe.
-const MAX_COPY_PNG_BYTES: usize = 16 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const HEIGHT_ATTR_PREFIX: &str = "data-maka-export-height=\"";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MeasuredHeight {
+    height_px: u32,
+    truncated: bool,
+}
+
+struct RenderedPng {
+    png_bytes: Vec<u8>,
+    truncated: bool,
+}
 
 fn is_valid_png(bytes: &[u8]) -> bool {
     bytes.len() >= 24 && bytes.starts_with(PNG_SIGNATURE)
@@ -64,16 +74,6 @@ fn validate_rendered_png_len(len: u64) -> Result<(), String> {
     if len == 0 || len > MAX_RENDERED_PNG_BYTES {
         return Err(
             "Rendered image exceeded the maximum supported size — export as Markdown instead."
-                .to_owned(),
-        );
-    }
-    Ok(())
-}
-
-fn validate_copy_png_len(len: usize) -> Result<(), String> {
-    if len > MAX_COPY_PNG_BYTES {
-        return Err(
-            "Rendered image is too large to copy to the clipboard — save as an image or export as Markdown instead."
                 .to_owned(),
         );
     }
@@ -106,7 +106,7 @@ fn prepare_measure_html(raw_html: &str, nonce: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn parse_measured_height(dom: &str) -> Option<u32> {
+fn parse_measured_height(dom: &str) -> Option<MeasuredHeight> {
     // Restrict attribute parsing to the root <html> start tag so body prose cannot spoof height.
     let lower = dom.to_ascii_lowercase();
     let html_start = lower.find("<html")?;
@@ -120,10 +120,46 @@ fn parse_measured_height(dom: &str) -> Option<u32> {
     if parsed == 0 {
         return None;
     }
-    Some(parsed.clamp(MIN_EXPORT_HEIGHT_PX, MAX_EXPORT_HEIGHT_PX))
+    Some(MeasuredHeight {
+        height_px: parsed.clamp(MIN_EXPORT_HEIGHT_PX, MAX_EXPORT_HEIGHT_PX),
+        truncated: parsed > MAX_EXPORT_HEIGHT_PX,
+    })
 }
 
-async fn render_html_to_png_bytes(browser: &Path, html: &str) -> Result<Vec<u8>, String> {
+fn build_pass1_args(profile_dir: &Path, measure_url: &str) -> Vec<OsString> {
+    let mut args = headless_browser_args(profile_dir, HeadlessNetworkPolicy::Isolated);
+    args.push(OsString::from(format!(
+        "--window-size={EXPORT_WIDTH_PX},100"
+    )));
+    args.push(OsString::from(format!(
+        "--force-device-scale-factor={EXPORT_SCALE_FACTOR}"
+    )));
+    args.push(OsString::from("--dump-dom"));
+    args.push(OsString::from(measure_url));
+    args
+}
+
+fn build_pass2_args(
+    profile_dir: &Path,
+    measured_height: u32,
+    png_path: &Path,
+    render_url: &str,
+) -> Vec<OsString> {
+    let mut screenshot_arg = OsString::from("--screenshot=");
+    screenshot_arg.push(png_path.as_os_str());
+    let mut args = headless_browser_args(profile_dir, HeadlessNetworkPolicy::Isolated);
+    args.push(OsString::from(format!(
+        "--window-size={EXPORT_WIDTH_PX},{measured_height}"
+    )));
+    args.push(OsString::from(format!(
+        "--force-device-scale-factor={EXPORT_SCALE_FACTOR}"
+    )));
+    args.push(screenshot_arg);
+    args.push(OsString::from(render_url));
+    args
+}
+
+async fn render_html_to_png_bytes(browser: &Path, html: &str) -> Result<RenderedPng, String> {
     let nonce = Uuid::now_v7().simple().to_string();
     let measure_html = prepare_measure_html(html, &nonce)?;
     let render_html = prepare_render_html(html)?;
@@ -163,12 +199,7 @@ async fn render_html_to_png_bytes(browser: &Path, html: &str) -> Result<Vec<u8>,
     let measure_url = file_url_for_path(&measure_path)?;
     let render_url = file_url_for_path(&render_path)?;
 
-    let mut pass1_args = headless_browser_args(&profile1);
-    pass1_args.push(OsString::from(format!(
-        "--window-size={EXPORT_WIDTH_PX},100"
-    )));
-    pass1_args.push(OsString::from("--dump-dom"));
-    pass1_args.push(OsString::from(&measure_url));
+    let pass1_args = build_pass1_args(&profile1, &measure_url);
 
     let pass1 = run_headless_command(
         browser,
@@ -179,10 +210,13 @@ async fn render_html_to_png_bytes(browser: &Path, html: &str) -> Result<Vec<u8>,
     )
     .await;
 
-    let measured_height = match pass1 {
+    let measured = match pass1 {
         Ok(out) if out.status.success() => {
             let dom = String::from_utf8_lossy(&out.stdout);
-            parse_measured_height(&dom).unwrap_or(FALLBACK_EXPORT_HEIGHT_PX)
+            parse_measured_height(&dom).unwrap_or(MeasuredHeight {
+                height_px: FALLBACK_EXPORT_HEIGHT_PX,
+                truncated: false,
+            })
         }
         Ok(out) => {
             guard.remove().await;
@@ -200,17 +234,7 @@ async fn render_html_to_png_bytes(browser: &Path, html: &str) -> Result<Vec<u8>,
         }
     };
 
-    let mut screenshot_arg = OsString::from("--screenshot=");
-    screenshot_arg.push(png_path.as_os_str());
-    let mut pass2_args = headless_browser_args(&profile2);
-    pass2_args.push(OsString::from(format!(
-        "--window-size={EXPORT_WIDTH_PX},{measured_height}"
-    )));
-    pass2_args.push(OsString::from(format!(
-        "--force-device-scale-factor={EXPORT_SCALE_FACTOR}"
-    )));
-    pass2_args.push(screenshot_arg);
-    pass2_args.push(OsString::from(&render_url));
+    let pass2_args = build_pass2_args(&profile2, measured.height_px, &png_path, &render_url);
 
     let pass2_res = run_headless_command(
         browser,
@@ -248,11 +272,14 @@ async fn render_html_to_png_bytes(browser: &Path, html: &str) -> Result<Vec<u8>,
 
     guard.remove().await;
 
-    let bytes = bytes_res?;
-    if !is_valid_png(&bytes) {
+    let png_bytes = bytes_res?;
+    if !is_valid_png(&png_bytes) {
         return Err("Rendered output was not a valid PNG image".to_owned());
     }
-    Ok(bytes)
+    Ok(RenderedPng {
+        png_bytes,
+        truncated: measured.truncated,
+    })
 }
 
 fn write_fallback_html(export_dir: &Path, html: &str) -> Result<PathBuf, String> {
@@ -266,16 +293,18 @@ fn write_fallback_html(export_dir: &Path, html: &str) -> Result<PathBuf, String>
     Ok(fallback_path)
 }
 
-async fn export_message_image_with_browser<F>(
+async fn export_message_image_with_browser<FOpen, FClip>(
     browser: Option<PathBuf>,
     mode: &str,
     suggested_title: &str,
     html: String,
     export_dir: PathBuf,
-    open_fallback: F,
+    open_fallback: FOpen,
+    set_clipboard_image: FClip,
 ) -> Result<Value, String>
 where
-    F: FnOnce(&Path) -> Result<(), String> + Send + 'static,
+    FOpen: FnOnce(&Path) -> Result<(), String> + Send + 'static,
+    FClip: FnOnce(String),
 {
     validate_html_size(&html)?;
     let is_copy = mode.eq_ignore_ascii_case("copy");
@@ -287,17 +316,20 @@ where
                 "mode": "unavailable",
             }));
         };
-        let png_bytes = render_html_to_png_bytes(&chrome, &html).await?;
-        validate_copy_png_len(png_bytes.len())?;
+        let rendered = render_html_to_png_bytes(&chrome, &html).await?;
         let data_url = tokio::task::spawn_blocking(move || {
-            format!("data:image/png;base64,{}", STANDARD.encode(png_bytes))
+            format!(
+                "data:image/png;base64,{}",
+                STANDARD.encode(rendered.png_bytes)
+            )
         })
         .await
         .map_err(|_| "Encode PNG data URL failed".to_owned())?;
+        set_clipboard_image(data_url);
         return Ok(json!({
-            "copied": false,
-            "dataUrl": data_url,
-            "mode": "png_data_url",
+            "copied": true,
+            "mode": "png",
+            "truncated": rendered.truncated,
         }));
     }
 
@@ -340,7 +372,8 @@ where
         return Ok(json!({ "saved": false }));
     };
 
-    let png_bytes = render_html_to_png_bytes(&chrome, &html).await?;
+    let rendered = render_html_to_png_bytes(&chrome, &html).await?;
+    let png_bytes = rendered.png_bytes;
     let out_path = target_path.clone();
     tokio::task::spawn_blocking(move || {
         fs::write(&out_path, &png_bytes).map_err(|e| format!("Write PNG image: {e}"))
@@ -352,6 +385,7 @@ where
         "saved": true,
         "path": target_path.to_string_lossy(),
         "mode": "png",
+        "truncated": rendered.truncated,
     }))
 }
 
@@ -408,9 +442,15 @@ pub(super) async fn export_message_image(
         .await
         .map_err(|_| "Probe local browser failed".to_owned())?;
     let export_dir = note_assets::cache_dir()?.join("exports");
-    export_message_image_with_browser(browser, &mode, &suggested_title, html, export_dir, |path| {
-        open::that(path).map_err(|e| format!("Open share card in browser: {e}"))
-    })
+    export_message_image_with_browser(
+        browser,
+        &mode,
+        &suggested_title,
+        html,
+        export_dir,
+        |path| open::that(path).map_err(|e| format!("Open share card in browser: {e}")),
+        nsh_core::element::set_clipboard_image,
+    )
     .await
 }
 
@@ -423,18 +463,41 @@ mod tests {
     };
 
     #[test]
-    fn parse_measured_height_scopes_to_html_tag_and_clamps() {
+    fn parse_measured_height_scopes_to_html_tag_clamps_and_reports_truncation() {
         assert_eq!(
             parse_measured_height(r#"<html data-maka-export-height="420"><body></body></html>"#),
-            Some(420)
+            Some(MeasuredHeight {
+                height_px: 420,
+                truncated: false,
+            })
         );
         assert_eq!(
             parse_measured_height(r#"<html data-maka-export-height="40"><body></body></html>"#),
-            Some(MIN_EXPORT_HEIGHT_PX)
+            Some(MeasuredHeight {
+                height_px: MIN_EXPORT_HEIGHT_PX,
+                truncated: false,
+            })
+        );
+        assert_eq!(
+            parse_measured_height(r#"<html data-maka-export-height="8000"><body></body></html>"#),
+            Some(MeasuredHeight {
+                height_px: MAX_EXPORT_HEIGHT_PX,
+                truncated: false,
+            })
+        );
+        assert_eq!(
+            parse_measured_height(r#"<html data-maka-export-height="8001"><body></body></html>"#),
+            Some(MeasuredHeight {
+                height_px: MAX_EXPORT_HEIGHT_PX,
+                truncated: true,
+            })
         );
         assert_eq!(
             parse_measured_height(r#"<html data-maka-export-height="99999"><body></body></html>"#),
-            Some(MAX_EXPORT_HEIGHT_PX)
+            Some(MeasuredHeight {
+                height_px: MAX_EXPORT_HEIGHT_PX,
+                truncated: true,
+            })
         );
         assert_eq!(
             parse_measured_height(r#"<html data-maka-export-height="0"><body></body></html>"#),
@@ -455,7 +518,37 @@ mod tests {
             parse_measured_height(
                 r#"<HTML lang="en" data-maka-export-height="310"><body>data-maka-export-height="8000"</body></HTML>"#
             ),
-            Some(310)
+            Some(MeasuredHeight {
+                height_px: 310,
+                truncated: false,
+            })
+        );
+    }
+
+    #[test]
+    fn pass1_and_pass2_args_share_scale_factor_and_network_isolation() {
+        let profile = PathBuf::from("/tmp/maka-profile");
+        let png = PathBuf::from("/tmp/card.png");
+        let pass1: Vec<String> = build_pass1_args(&profile, "file:///tmp/measure.html")
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let pass2: Vec<String> = build_pass2_args(&profile, 640, &png, "file:///tmp/render.html")
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let expected_scale = format!("--force-device-scale-factor={EXPORT_SCALE_FACTOR}");
+        assert!(pass1.iter().any(|a| a == &expected_scale));
+        assert!(pass2.iter().any(|a| a == &expected_scale));
+        assert!(
+            pass1
+                .iter()
+                .any(|a| a == "--host-resolver-rules=MAP * ~NOTFOUND")
+        );
+        assert!(
+            pass2
+                .iter()
+                .any(|a| a == "--host-resolver-rules=MAP * ~NOTFOUND")
         );
     }
 
@@ -484,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn size_validators_enforce_html_png_and_copy_limits() {
+    fn size_validators_enforce_html_and_png_limits() {
         assert!(validate_html_size("<html></html>").is_ok());
         let oversized = "x".repeat(MAX_EXPORT_HTML_BYTES + 1);
         assert!(validate_html_size(&oversized).is_err());
@@ -492,9 +585,6 @@ mod tests {
         assert!(validate_rendered_png_len(0).is_err());
         assert!(validate_rendered_png_len(MAX_RENDERED_PNG_BYTES).is_ok());
         assert!(validate_rendered_png_len(MAX_RENDERED_PNG_BYTES + 1).is_err());
-
-        assert!(validate_copy_png_len(MAX_COPY_PNG_BYTES).is_ok());
-        assert!(validate_copy_png_len(MAX_COPY_PNG_BYTES + 1).is_err());
     }
 
     #[tokio::test]
@@ -513,6 +603,7 @@ mod tests {
             sample_html.to_owned(),
             dir.clone(),
             |_| Ok(()),
+            |_| panic!("clipboard must not be written when browser is unavailable"),
         )
         .await
         .expect("copy without browser should succeed with structured response");
@@ -531,6 +622,7 @@ mod tests {
                 *opened_clone.lock().unwrap() = Some(path.to_path_buf());
                 Ok(())
             },
+            |_| panic!("clipboard must not be written in save mode"),
         )
         .await
         .expect("save without browser should degrade to fallback html");
@@ -574,10 +666,12 @@ html, body { margin: 0; padding: 0; width: 720px; background: #f3f4f6; }
 </body>
 </html>"#;
 
-        let png = render_html_to_png_bytes(&browser, tall_html)
+        let rendered = render_html_to_png_bytes(&browser, tall_html)
             .await
             .expect("headless browser should render valid 2x PNG");
-        assert!(is_valid_png(&png));
+        assert!(!rendered.truncated);
+        let png = &rendered.png_bytes;
+        assert!(is_valid_png(png));
 
         let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
         let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
@@ -586,6 +680,89 @@ html, body { margin: 0; padding: 0; width: 720px; background: #f3f4f6; }
             height > 4400,
             "expected full-height 2x PNG (>4400px), got {height}px"
         );
+    }
+
+    #[tokio::test]
+    async fn export_message_image_copy_writes_clipboard_directly_and_reports_truncation() {
+        let Some(browser) = find_headless_browser() else {
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("maka-msg-export-copy-{}", Uuid::now_v7().simple()));
+        let guard = TempDirGuard::create_private(dir.clone()).expect("create temp dir");
+
+        let card_html = |height_px: u32| {
+            format!(
+                r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+html, body {{ margin: 0; padding: 0; width: 720px; background: #fff; }}
+#export-root {{ width: 720px; display: flow-root; }}
+.body {{ height: {height_px}px; }}
+</style>
+</head>
+<body><div id="export-root"><div class="body">Card</div></div></body>
+</html>"#
+            )
+        };
+
+        let mut clipboard_normal = None;
+        let normal_res = export_message_image_with_browser(
+            Some(browser.clone()),
+            "copy",
+            "Normal",
+            card_html(400),
+            dir.clone(),
+            |_| Ok(()),
+            |uri| clipboard_normal = Some(uri),
+        )
+        .await
+        .expect("copy normal card");
+        assert_eq!(normal_res["copied"], json!(true));
+        assert_eq!(normal_res["mode"], json!("png"));
+        assert_eq!(normal_res["truncated"], json!(false));
+        assert!(normal_res.get("dataUrl").is_none());
+        let normal_uri = clipboard_normal.expect("clipboard image set");
+        let normal_png = STANDARD
+            .decode(
+                normal_uri
+                    .strip_prefix("data:image/png;base64,")
+                    .expect("png data url"),
+            )
+            .expect("valid base64");
+        assert!(is_valid_png(&normal_png));
+
+        let mut clipboard_tall = None;
+        let tall_res = export_message_image_with_browser(
+            Some(browser),
+            "copy",
+            "Oversized",
+            card_html(9200),
+            dir,
+            |_| Ok(()),
+            |uri| clipboard_tall = Some(uri),
+        )
+        .await
+        .expect("copy oversized card");
+        assert_eq!(tall_res["copied"], json!(true));
+        assert_eq!(tall_res["mode"], json!("png"));
+        assert_eq!(tall_res["truncated"], json!(true));
+        assert!(tall_res.get("dataUrl").is_none());
+        let tall_uri = clipboard_tall.expect("clipboard image set for tall card");
+        let tall_png = STANDARD
+            .decode(
+                tall_uri
+                    .strip_prefix("data:image/png;base64,")
+                    .expect("png data url"),
+            )
+            .expect("valid base64");
+        assert!(is_valid_png(&tall_png));
+        let height = u32::from_be_bytes([tall_png[20], tall_png[21], tall_png[22], tall_png[23]]);
+        assert_eq!(height, MAX_EXPORT_HEIGHT_PX * 2);
+
+        guard.remove().await;
     }
 
     #[tokio::test]
@@ -646,9 +823,10 @@ html, body {{ margin: 0; padding: 0; width: 720px; }}
 </html>"#
         );
 
-        let png = render_html_to_png_bytes(&browser, &html)
+        let rendered = render_html_to_png_bytes(&browser, &html)
             .await
             .expect("render with inline PNG and blocked loopback img");
+        let png = &rendered.png_bytes;
         stop.store(true, Ordering::Relaxed);
         let _ = server_thread.join();
 
@@ -657,7 +835,7 @@ html, body {{ margin: 0; padding: 0; width: 720px; }}
             0,
             "headless renderer must never contact loopback or remote HTTP hosts"
         );
-        assert!(is_valid_png(&png));
+        assert!(is_valid_png(png));
         let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
         let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
         assert_eq!(width, EXPORT_WIDTH_PX * 2);

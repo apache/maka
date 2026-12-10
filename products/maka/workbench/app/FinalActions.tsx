@@ -29,7 +29,13 @@ import { sameValue } from '../../../../plugins/shared/value';
 import { sameHistoryRow, type Row } from './history';
 import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import { MessageCopy } from './MessageCopy';
-import { MessageExportButton, resolveHistoryExportMessages } from './MessageExportMenu';
+import {
+  createMessageExporter,
+  isMessageExportSupported,
+  MessageExportButton,
+  resolveHistoryExportMessages,
+  type MessageExporter,
+} from './MessageExportMenu';
 import { MessageQuote } from './MessageQuote';
 import { forkTitle, type SessionAction } from './sessionLifecycle';
 import type { MessageMenu } from './messageMenu';
@@ -85,6 +91,7 @@ export function FinalActions(props: {
   side?: {
     ask(row: Row, passage: string | null): void;
   };
+  exporter?: MessageExporter;
   conversationTitle?: () => string | undefined;
 }) {
   const host = useHost();
@@ -185,8 +192,21 @@ export function FinalActions(props: {
       menu={props.menu}
     />
   );
+  const exporter =
+    props.exporter ??
+    createMessageExporter(
+      (current) =>
+        resolveHistoryExportMessages(host, props.row(), {
+          sessionId: props.sessionId,
+          ownerKey: props.ownerKey(),
+          through: props.through(),
+          conversationTitle: props.conversationTitle?.(),
+          current,
+        }),
+      props.conversationTitle,
+    );
   const canExport = () => {
-    if (target() === null) return false;
+    if (!isMessageExportSupported() || target() === null) return false;
     const current = props.row();
     return (
       current.text.trim().length > 0 ||
@@ -199,16 +219,7 @@ export function FinalActions(props: {
       <MessageExportButton
         compact={props.compact}
         disabled={target() === null}
-        conversationTitle={props.conversationTitle}
-        resolveMessages={(current) =>
-          resolveHistoryExportMessages(host, props.row(), {
-            sessionId: props.sessionId,
-            ownerKey: props.ownerKey(),
-            through: props.through(),
-            conversationTitle: props.conversationTitle?.(),
-            current,
-          })
-        }
+        exporter={exporter}
       />
     </If>
   );

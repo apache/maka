@@ -18,7 +18,7 @@
  */
 
 use super::browser_export::{
-    TempDirGuard, TempFileGuard, create_private_file, enforce_export_html_csp, ensure_private_dir,
+    HeadlessNetworkPolicy, TempDirGuard, TempFileGuard, create_private_file, ensure_private_dir,
     file_url_for_path, find_headless_browser, headless_browser_args, run_headless_command,
     sanitize_export_stem, sweep_stale_export_previews,
 };
@@ -665,14 +665,13 @@ pub(super) async fn export_note_document(
         .map_err(|_| "Probe local browser failed".to_owned())?;
     let export_dir = cache_dir()?.join("exports");
     let tmp_html = export_dir.join(format!("maka-export-{}.html", Uuid::now_v7().simple()));
-    let hardened_html = enforce_export_html_csp(&html, "")?;
     let tmp_write = tmp_html.clone();
     let export_dir_write = export_dir.clone();
     tokio::task::spawn_blocking(move || {
         ensure_private_dir(&export_dir_write)?;
         sweep_stale_export_previews(&export_dir_write);
         let mut f = create_private_file(&tmp_write)?;
-        f.write_all(hardened_html.as_bytes())
+        f.write_all(html.as_bytes())
             .map_err(|e| format!("Write temporary HTML: {e}"))
     })
     .await
@@ -690,7 +689,7 @@ pub(super) async fn export_note_document(
         let mut pdf_arg = OsString::from("--print-to-pdf=");
         pdf_arg.push(target_path.as_os_str());
         let url_arg = file_url_for_path(&tmp_html)?;
-        let mut args = headless_browser_args(&profile_dir);
+        let mut args = headless_browser_args(&profile_dir, HeadlessNetworkPolicy::Standard);
         args.push(OsString::from("--no-pdf-header-footer"));
         args.push(pdf_arg);
         args.push(OsString::from(url_arg));

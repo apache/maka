@@ -27,7 +27,12 @@ import { LoadingIndicator } from './Loading';
 import { DayDivider, NewDivider, type DayLabel } from './TimelineDividers';
 import { MarkdownBody } from './MarkdownBody';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
-import { MessageExportSubmenu, resolveRoomExportMessages } from './MessageExportMenu';
+import {
+  createMessageExporter,
+  isMessageExportSupported,
+  MessageExportSubmenu,
+  resolveRoomExportMessages,
+} from './MessageExportMenu';
 import { createMessageSelection } from './messageSelection';
 import { RoomDeliveryStrip } from './RoomPanels';
 import {
@@ -110,6 +115,18 @@ export function RoomMessageRow(props: {
   const pickerOpen = signal(false);
   const editComposing = signal(false);
   const selection = createMessageSelection();
+  const canExport = () =>
+    isMessageExportSupported() &&
+    (props.message().content.text.trim().length > 0 ||
+      props.message().content.attachments.length > 0);
+  const exporter = createMessageExporter(
+    () =>
+      resolveRoomExportMessages(props.message(), {
+        resolveSessionName: props.name,
+        roomTitle: props.roomTitle?.(),
+      }),
+    props.roomTitle,
+  );
   const highlight = createJumpHighlightValue();
   const enterStyle = useLiveMessageStyle(props.isLive());
   let lastHighlightTick = 0;
@@ -385,22 +402,8 @@ export function RoomMessageRow(props: {
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy message')}</Text>
           </MenuItem>
         </If>
-        <If
-          when={
-            props.message().content.text.trim().length > 0 ||
-            props.message().content.attachments.length > 0
-          }
-        >
-          <MessageExportSubmenu
-            minWidth={168}
-            conversationTitle={props.roomTitle}
-            resolveMessages={() =>
-              resolveRoomExportMessages(props.message(), {
-                resolveSessionName: props.name,
-                roomTitle: props.roomTitle?.(),
-              })
-            }
-          />
+        <If when={canExport()}>
+          <MessageExportSubmenu minWidth={168} exporter={exporter} />
         </If>
         <MenuItem
           accessibilityLabel={tr('Edit message')}

@@ -4330,5 +4330,7 @@
   "Saving as an image requires the desktop app — downloaded an HTML file instead.": "Для сохранения в виде изображения требуется настольное приложение — вместо этого загружен HTML-файл.",
   "Copying as an image requires the desktop app.": "Для копирования в виде изображения требуется настольное приложение.",
   "Could not export message.": "Не удалось экспортировать сообщение.",
-  "Rendering image…": "Создание изображения…"
+  "Rendering image…": "Создание изображения…",
+  "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "Изображение скопировано, но содержимое обрезано, так как сообщение слишком длинное. Для полного текста экспортируйте его в Markdown.",
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Изображение сохранено в {path}, но содержимое обрезано, так как сообщение слишком длинное. Для полного текста экспортируйте его в Markdown."
 }

@@ -98,6 +98,8 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
     renderMathSvg: options.renderMathSvg,
     onImageAssetUri: options.onImageAssetUri,
     enableWikilinks: true,
+    allowHttpImages: true,
+    allowSvgDataUris: true,
   };
 
   const renderedBody = renderMarkdownToHtml(body, {
@@ -146,7 +148,6 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;" />
   <title>${escHtml(title)}</title>
   <style>
     :root { color-scheme: light; }

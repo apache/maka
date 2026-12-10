@@ -6859,9 +6859,10 @@ export function Conversation(props: ConversationProps) {
                     )
                   : undefined
               }
-              finalActions={(row, ownerKey, menu, selection) => (
+              finalActions={(row, ownerKey, menu, selection, exporter) => (
                 <FinalActions
                   compact={props.compact}
+                  exporter={exporter}
                   conversationTitle={() => title() ?? undefined}
                   row={row}
                   ownerKey={ownerKey}

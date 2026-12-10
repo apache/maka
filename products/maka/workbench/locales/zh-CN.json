@@ -4330,5 +4330,7 @@
   "Saving as an image requires the desktop app — downloaded an HTML file instead.": "保存为图片需要使用桌面端应用，已改为下载 HTML 文件。",
   "Copying as an image requires the desktop app.": "复制为图片需要使用桌面端应用。",
   "Could not export message.": "无法导出消息。",
-  "Rendering image…": "正在生成图片…"
+  "Rendering image…": "正在生成图片…",
+  "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "已复制图片，但消息过长导致内容已截断，完整内容建议导出为 Markdown。",
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "已保存图片到 {path}，但消息过长导致内容已截断，完整内容建议导出为 Markdown。"
 }

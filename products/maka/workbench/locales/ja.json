@@ -4330,5 +4330,7 @@
   "Saving as an image requires the desktop app — downloaded an HTML file instead.": "画像として保存するにはデスクトップアプリが必要です。代わりに HTML ファイルをダウンロードしました。",
   "Copying as an image requires the desktop app.": "画像としてコピーするにはデスクトップアプリが必要です。",
   "Could not export message.": "メッセージをエクスポートできませんでした。",
-  "Rendering image…": "画像を生成しています…"
+  "Rendering image…": "画像を生成しています…",
+  "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "画像をコピーしましたが、メッセージが長すぎるため内容が切り詰められました。全文は Markdown でのエクスポートをおすすめします。",
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "{path} に画像を保存しましたが、メッセージが長すぎるため内容が切り詰められました。全文は Markdown でのエクスポートをおすすめします。"
 }
