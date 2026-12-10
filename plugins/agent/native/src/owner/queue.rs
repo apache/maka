@@ -69,6 +69,9 @@ impl Owner {
         let mut runs = self
             .store
             .subscribe_topic(maka_event_log::CommitTopic::RunScheduling);
+        let mut completions = self
+            .store
+            .subscribe_topic(maka_event_log::CommitTopic::MessageCompletions);
         let root = match self.store.owned_root() {
             Ok(root) => root,
             Err(_) => return,
@@ -101,6 +104,7 @@ impl Owner {
         loop {
             queue.borrow_and_update();
             runs.borrow_and_update();
+            completions.borrow_and_update();
             if self.stop.is_cancelled() {
                 return;
             }
@@ -190,6 +194,7 @@ impl Owner {
                 },
                 changed = queue.changed() => if changed.is_err() { return; },
                 changed = runs.changed() => if changed.is_err() { return; },
+                changed = completions.changed() => if changed.is_err() { return; },
                 _ = self.wake_notify.notified() => {},
                 _ = admission_waits.next(), if !admission_waits.is_empty() => {},
                 _ = deadline => {
@@ -293,10 +298,26 @@ impl Owner {
                 if !sessions.insert(session.clone()) || self.runs.state().await.busy(&session) {
                     continue;
                 }
-                let (ordered, goal) = match self.queue_admission(
-                    &session,
-                    matches!(ready.entry.request.spec.trigger, Trigger::Goal { .. }),
-                ) {
+                let entry = if matches!(ready.entry.request.spec.trigger, Trigger::Goal { .. }) {
+                    match self
+                        .durable
+                        .queue()
+                        .admittable_followup(self.run_owner(), session.clone(), self.prefix.clone())
+                        .await
+                    {
+                        Ok(Some((_, entry))) => entry,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            tracing::error!(%session, %error, "Goal queue readiness is unavailable");
+                            wake_failed = true;
+                            continue;
+                        }
+                    }
+                } else {
+                    ready.entry
+                };
+                let is_goal = matches!(entry.request.spec.trigger, Trigger::Goal { .. });
+                let (ordered, goal) = match self.queue_admission(&session, is_goal) {
                     Ok(guards) => guards,
                     Err(wait) => {
                         waits.push(wait);
@@ -305,7 +326,7 @@ impl Owner {
                 };
                 let owner = self.clone();
                 self.workers.spawn(async move {
-                    if let Err(error) = owner.admit_queued(&session, ready.entry.request.id, ordered, goal).await {
+                    if let Err(error) = owner.admit_queued(&session, entry.request.id, ordered, goal).await {
                         tracing::error!(%session, %error, "Original queued admission requires reconciliation");
                     }
                 });
@@ -386,16 +407,12 @@ impl Owner {
         if matches!(original.request.spec.trigger, Trigger::Goal { .. }) && goal.is_none() {
             return Err("agent_goal_admission_source_changed".into());
         }
-        let queue = self
+        let Some((queue_revision, entry)) = self
             .durable
             .queue()
-            .read(session.into())
+            .admittable_followup(self.run_owner(), session.into(), self.prefix.clone())
             .await
-            .map_err(|e| e.to_string())?;
-        let Some(entry) = queue
-            .entries
-            .iter()
-            .find(|entry| entry.placement.is_followup())
+            .map_err(|e| e.to_string())?
         else {
             return Ok(());
         };
@@ -472,7 +489,7 @@ impl Owner {
                         QueueCommand {
                             id: FactId::new(),
                             at,
-                            expected_revision: queue.revision,
+                            expected_revision: queue_revision,
                             edit: QueueEdit::Update {
                                 request: Box::new(queued.clone()),
                             },
@@ -493,7 +510,7 @@ impl Owner {
                     Err(error) => return Err(error.to_string()),
                 }
             } else {
-                queue.revision
+                queue_revision
             };
             let mut contents = Vec::new();
             let mut guard = guard;
@@ -550,10 +567,22 @@ impl Owner {
             if let Some(guard) = guard {
                 admission = admission.with_guard(guard);
             }
+            if goal.is_some() {
+                admission = admission.with_goal_completion_owner(self.prefix.clone());
+            }
             let run = admission.run();
             for retry in [false, true] {
                 let error = match state.admit(admission.clone()).await {
                     Ok(_) => return Ok(Some(run)),
+                    Err(error)
+                        if matches!(
+                            error.underlying(),
+                            maka_event_log::StoreError::SessionBusy
+                        ) =>
+                    {
+                        // The descendant's queue or Run transition will wake the scheduler.
+                        return Ok(None);
+                    }
                     Err(error)
                         if matches!(
                             error.underlying(),

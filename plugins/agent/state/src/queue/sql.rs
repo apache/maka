@@ -1226,6 +1226,34 @@ pub(crate) fn read(c: &Connection, session: &str, run: Option<RunId>) -> Result<
         entries,
     })
 }
+
+pub(super) fn admittable_followup(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+    completion_owner: &str,
+) -> Result<Option<(u64, QueueEntry)>, StoreError> {
+    let mut statement = c.prepare_cached(
+        "SELECT entry_json FROM agent_queue_items
+         WHERE session=?1 AND state='pending' AND lane='followup' ORDER BY position,request",
+    )?;
+    let mut rows = statement.query([session])?;
+    let mut goal = None;
+    while let Some(row) = rows.next()? {
+        let entry: QueueEntry = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        if !matches!(entry.request.spec.trigger, Trigger::Goal { .. }) {
+            return Ok(Some((revision(c, session)?, entry)));
+        }
+        goal.get_or_insert(entry);
+    }
+    // Completion delivery commits the followup before retiring its watch.
+    if let Some(goal) = goal
+        && crate::store::quiescence::descendants_idle(c, owner, session, completion_owner)?
+    {
+        return Ok(Some((revision(c, session)?, goal)));
+    }
+    Ok(None)
+}
 pub(super) fn entry(
     c: &Connection,
     session: &str,

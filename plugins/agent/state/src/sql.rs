@@ -1783,6 +1783,21 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         ));
     }
     if matches!(view.spec.origin, RunOrigin::Local) {
+        // A descendant may start between Goal dispatch and queue consumption.
+        if matches!(view.spec.trigger, Trigger::Goal { .. }) {
+            let completion_owner = admission
+                .goal_completion_owner
+                .as_deref()
+                .ok_or_else(|| invalid("Goal admission requires its completion scope"))?;
+            if !crate::store::quiescence::descendants_idle(
+                c,
+                &view.spec.owner,
+                &view.spec.session_id,
+                completion_owner,
+            )? {
+                return Err(StoreError::SessionBusy);
+            }
+        }
         // Late receipts and a successor admission share the same Root transaction.
         let prior: Option<String> = c.prepare_cached(
             "SELECT run FROM (SELECT run,terminal,cancelled_by_risk FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1)

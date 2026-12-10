@@ -252,6 +252,16 @@ impl QueueStore {
     pub async fn read(&self, session: String) -> Result<Queue, StoreError> {
         self.data.query(Read(session)).await
     }
+    pub async fn admittable_followup(
+        &self,
+        owner: RunOwner,
+        session: String,
+        completion_owner: String,
+    ) -> Result<Option<(u64, QueueEntry)>, StoreError> {
+        self.data
+            .query(ReadAdmittableFollowup(owner, session, completion_owner))
+            .await
+    }
     pub async fn entry(
         &self,
         session: String,
@@ -531,6 +541,14 @@ impl Statement for Rebuild {
         PreparedEnqueue::isolated_rejection(error)
     }
 }
+struct ReadAdmittableFollowup(RunOwner, String, String);
+impl Query for ReadAdmittableFollowup {
+    type Output = Option<(u64, QueueEntry)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::admittable_followup(c, &self.0, &self.1, &self.2)
+    }
+}
+
 struct ReadRevision(String);
 impl Query for ReadRevision {
     type Output = u64;

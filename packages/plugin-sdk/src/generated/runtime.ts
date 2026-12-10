@@ -8219,7 +8219,7 @@ export interface AgentSession {
   groupId?: string | null;
   hasUnread: boolean;
   /**
-   * Whether at least one direct unarchived child conversation is currently working.
+   * Whether an unarchived descendant conversation is currently working.
    */
   hasActiveChildren?: boolean;
   /**

@@ -28,7 +28,7 @@ use rusqlite::{OptionalExtension, params_from_iter, types::Value as SqlValue};
 use serde_json::Value;
 use std::sync::LazyLock;
 
-const BASE: &str = "WITH base AS (
+const BASE: &str = "WITH RECURSIVE base AS (
  SELECT s.id,s.revision,s.created_at,max(s.updated_at,COALESCE((SELECT MAX(at) FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0)),0),COALESCE((SELECT MAX(at) FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id),0)) AS updated_at,s.archived,s.configuration,
  b.id AS binding_id,b.workspace_json,b.permission_epoch,b.metadata_epoch,
  COALESCE(k.revision,0) AS control_revision,k.read_message,k.lineage,
@@ -105,10 +105,9 @@ static FILTER_SQL: LazyLock<String> = LazyLock::new(|| {
         roots_only_sql("selected.configuration", "selected.unpinned")
     )
 });
-// Active direct children that are actually running (not blocked on a pending interaction).
-// Driven by the small partial index `agent_catalog_runs_live_only`, so cost is O(live runs).
+// Start at working descendants, then walk up the visible conversation tree.
 const ACTIVE_PARENTS_CTE: &str = ", active_parents AS MATERIALIZED (
- SELECT DISTINCT json_extract(cs.configuration,'$.parentSessionId') AS parent_id
+ SELECT json_extract(cs.configuration,'$.parentSessionId') AS parent_id
  FROM agent_catalog_runs w INDEXED BY agent_catalog_runs_live_only
  JOIN session_control cs ON cs.id=w.session
  JOIN session_creations cr ON cr.session_id=cs.id AND cr.ready=1 AND cr.visible=1
@@ -118,6 +117,15 @@ const ACTIVE_PARENTS_CTE: &str = ", active_parents AS MATERIALIZED (
    AND json_extract(cs.configuration,'$.parentSessionId') IS NOT NULL
    AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=cs.id AND d.remove_session=1)
    AND NOT EXISTS(SELECT 1 FROM agent_interaction_pending p JOIN agent_interaction_requests q ON q.request=p.request WHERE p.session=cs.id AND q.run=w.run)
+ UNION
+ SELECT json_extract(p.configuration,'$.parentSessionId')
+ FROM active_parents a
+ JOIN session_control p ON p.id=a.parent_id
+ JOIN session_creations pr ON pr.session_id=p.id AND pr.ready=1 AND pr.visible=1
+ WHERE p.archived=0
+   AND p.id>=?2 AND p.id<?3 AND substr(p.id,1,length(?2))=?2
+   AND json_extract(p.configuration,'$.parentSessionId') IS NOT NULL
+   AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=p.id AND d.remove_session=1)
 )";
 const COLUMNS: &str = "id,revision,created_at,updated_at,archived,configuration,binding_id,workspace_json,permission_epoch,metadata_epoch,control_revision,read_message,lineage,has_unread,tail,message_at,preview,pending_since,run,terminal,stopped,run_blocked,run_unknown,run_cleanup,late_sequence,working,blocked,unknown_effects,cleanup_pending,late_evidence,index_gap,latest_schema,control_schema,source_run,source_unread,is_room,EXISTS(SELECT 1 FROM active_parents ap WHERE ap.parent_id=selected.id) AS has_active_children,(SELECT gm.group_id FROM agent_session_group_members gm WHERE gm.owner=?1 AND gm.session=selected.id) AS group_id";
 const SELECTION_PARAMS: usize = 17;
