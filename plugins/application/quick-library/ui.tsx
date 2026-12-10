@@ -33,6 +33,7 @@ import {
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { afterKeyword, search } from '../../shared/quick-search';
 import {
+  compactLinkPreview,
   expandSafeLink,
   isTemplate,
   librarySearchTerms,
@@ -127,11 +128,11 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
     const scoped = afterKeyword(query, command.keywords);
     const matches = search(own, query, command.keywords, (item) => librarySearchTerms(item), true);
     const rows = matches.map(({ item, match }): QuickItem => {
-      const engine = kind === 'link' && isTemplate(item);
+      const engine = isTemplate(item);
       return {
         id: item.id,
         title: item.name,
-        detail: preview(item.value),
+        detail: kind === 'link' ? compactLinkPreview(item.value) : preview(item.value),
         match,
         remembered: true,
         icon: command.icon,
@@ -154,7 +155,7 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
         rows.unshift({
           id: item.id,
           title: item.name + ': ' + text,
-          detail: preview(expanded),
+          detail: compactLinkPreview(expanded),
           icon: 'link',
           source: tr('Search engine'),
           action: tr('Open'),
@@ -171,7 +172,8 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
     entries: () => [entry(kind)],
     ...(kind === 'link'
       ? {
-          fallbacks: (query: string) => linkFallbacks(library.items() ?? [], query, open),
+          fallbacks: (query: string) =>
+            linkFallbacks(library.items() ?? [], query, open, linkKeywords()),
         }
       : {
           preview: (id: string) => {

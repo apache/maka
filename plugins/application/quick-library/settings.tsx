@@ -81,7 +81,7 @@ function Section(props: {
       title={section.title()}
       note={
         section.kind === 'link'
-          ? tr('Put {query} in a URL to fill it with the text typed after the name.')
+          ? tr('Put {query} in a URL to search after its name or directly from the quick launcher.')
           : undefined
       }
       trailing={
@@ -278,12 +278,7 @@ export function LibrarySettings(props: {
           {(section) => <Section section={section()} library={library} draft={draft} />}
         </Each>
         <If when={props.kind === 'link' && draft() === null && presets().length > 0}>
-          <SettingsSection
-            title={tr('Quick presets')}
-            note={tr(
-              'Add a search template to use directly from the quick launcher. You can edit or remove it anytime.',
-            )}
-          >
+          <SettingsSection title={tr('Quick presets')}>
             <View
               style={{
                 flexDirection: 'row',

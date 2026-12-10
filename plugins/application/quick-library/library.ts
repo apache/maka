@@ -18,6 +18,7 @@
  */
 
 import type { QuickFallback } from '../../../packages/plugin-sdk/src/workbench-views.js';
+import { afterKeyword } from '../../shared/quick-search.ts';
 
 export type LibraryKind = 'snippet' | 'link';
 export type LibraryItem = { id: string; kind: LibraryKind; name: string; value: string };
@@ -44,6 +45,7 @@ export const SEARCH_ENGINE_PRESETS: readonly SearchEnginePreset[] = [
 const MAX_NAME = 160;
 const MAX_CONTENT = 100_000;
 const MAX_URL = 4096;
+const MAX_PREVIEW = 120;
 const PLACEHOLDER = '{query}';
 
 /** The stored list, or an error: damaged data must not be overwritten as if it were empty. */
@@ -101,7 +103,11 @@ export function draftProblem(draft: LibraryDraft): DraftProblem | null {
   return draft.value.length > MAX_CONTENT ? 'The content is too long' : null;
 }
 
-export const compactLinkPreview = (url: string) => url.replace(/^https?:\/\/(?:www\.)?/i, '');
+export const compactLinkPreview = (url: string) =>
+  url
+    .replace(/^https?:\/\/(?:www\.)?/i, '')
+    .replace(/\s+/g, ' ')
+    .slice(0, MAX_PREVIEW);
 
 export function librarySearchTerms(item: LibraryItem): string[] {
   if (item.kind === 'link') {
@@ -149,12 +155,16 @@ export function linkFallbacks(
   items: readonly LibraryItem[],
   query: string,
   onOpen: (url: string) => void,
+  commandKeywords: readonly string[] = [],
 ): QuickFallback[] {
   const trimmed = query.trim();
   if (!trimmed) return [];
+  const scoped = commandKeywords.length > 0 ? afterKeyword(trimmed, commandKeywords) : null;
+  const directQuery = scoped ?? trimmed;
   const fallbacks: QuickFallback[] = [];
   for (const item of items) {
     if (!isTemplate(item)) continue;
+    if (afterKeyword(directQuery, [item.name])) continue;
     const expanded = expandSafeLink(item.value, trimmed);
     if (expanded === null) continue;
     fallbacks.push({

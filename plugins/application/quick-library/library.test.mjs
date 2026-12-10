@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   availableSearchPresets,
+  compactLinkPreview,
   expandSafeLink,
   linkFallbacks,
   normalizeTemplateUrl,
@@ -198,4 +199,62 @@ test('search engine presets deduplicate by normalized URL and immediately become
     availableSearchPresets(afterDelete).map((preset) => preset.name),
     ['Wikipedia'],
   );
+});
+
+test('linkFallbacks skips templates already matched by direct keyword search', () => {
+  const items = [
+    {
+      id: 'tpl-google',
+      kind: 'link',
+      name: 'Google',
+      value: 'https://www.google.com/search?q={query}',
+    },
+    {
+      id: 'tpl-github',
+      kind: 'link',
+      name: 'GitHub',
+      value: 'https://github.com/search?q={query}',
+    },
+  ];
+
+  assert.deepEqual(
+    linkFallbacks(items, 'Google rust', () => {}).map((fb) => fb.id),
+    ['tpl-github'],
+  );
+  assert.deepEqual(
+    linkFallbacks(items, '  google   rust async  ', () => {}).map((fb) => fb.id),
+    ['tpl-github'],
+  );
+  assert.deepEqual(
+    linkFallbacks(items, 'link Google rust', () => {}, ['link', 'links']).map((fb) => fb.id),
+    ['tpl-github'],
+  );
+  assert.deepEqual(
+    linkFallbacks(items, 'Google', () => {}).map((fb) => fb.id),
+    ['tpl-google', 'tpl-github'],
+  );
+});
+
+test('compactLinkPreview truncates long URL previews to 120 chars without truncating opened URLs', () => {
+  const longQuery = 'rust-async-'.repeat(20);
+  const template = 'https://www.google.com/search?q={query}';
+  const expanded = expandSafeLink(template, longQuery);
+  assert.ok(expanded !== null && expanded.length > 200);
+
+  const preview = compactLinkPreview(expanded);
+  assert.equal(preview.length, 120);
+  assert.ok(preview.startsWith('google.com/search?q='));
+
+  const opened = [];
+  const fallbacks = linkFallbacks(
+    [{ id: 'tpl-google', kind: 'link', name: 'Google', value: template }],
+    longQuery,
+    (url) => opened.push(url),
+  );
+  assert.equal(fallbacks.length, 1);
+  assert.equal(fallbacks[0].detail, preview);
+  assert.equal(fallbacks[0].detail?.length, 120);
+
+  fallbacks[0].run(longQuery);
+  assert.deepEqual(opened, [expanded]);
 });

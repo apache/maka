@@ -615,6 +615,8 @@ export function Launcher(props: {
         if (!getFallbacks) continue;
         sources.push({
           toolPath: toolStoragePath(attached.tool),
+          packageId: attached.tool.instance.package.id,
+          toolId: attached.tool.id,
           tool: attached,
           fallbacks: (value) => getFallbacks.call(attached.handle, value),
         });
