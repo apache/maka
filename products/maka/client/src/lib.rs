@@ -127,7 +127,7 @@ impl ServiceOwner {
         serde_json::json!({"kind":kind,"owner":self})
     }
 }
-const SETTINGS_METHODS: [&str; 11] = [
+const SETTINGS_METHODS: [&str; 12] = [
     "create",
     "update",
     "remove",
@@ -138,6 +138,7 @@ const SETTINGS_METHODS: [&str; 11] = [
     "setDefault",
     "updateAssistantPreferences",
     "updateNetwork",
+    "channelSave",
     "storageCleanup",
 ];
 fn settings_route(endpoint: &str, method: &str) -> bool {
@@ -784,7 +785,12 @@ impl Client {
             {
                 return Err("settings credential requires one UTF-8 secret resource".into());
             }
-        } else if endpoint == "settings" && method == "updateNetwork" {
+        } else if endpoint == "settings" && matches!(method, "updateNetwork" | "channelSave") {
+            let label = if method == "channelSave" {
+                "channel"
+            } else {
+                "network"
+            };
             match input.get("credential").and_then(Value::as_str) {
                 Some("replace") => {
                     if resources.len() != 1
@@ -798,14 +804,16 @@ impl Client {
                                 })
                         })
                     {
-                        return Err("settings network credential requires one nonempty UTF-8 secret resource".into());
+                        return Err(format!(
+                            "settings {label} credential requires one nonempty UTF-8 secret resource"
+                        ));
                     }
                 }
                 Some("keep" | "delete") if resources.is_empty() => {}
                 Some("keep" | "delete") => {
                     return Err("settings mutation does not accept resources".into());
                 }
-                _ => return Err("settings network credential action is invalid".into()),
+                _ => return Err(format!("settings {label} credential action is invalid")),
             }
         } else if endpoint == "decisions_api" && method == "credential" {
             match input.get("change").and_then(Value::as_str) {
