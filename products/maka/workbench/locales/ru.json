@@ -536,6 +536,7 @@
   "Click to insert · Alt/Shift-click to send": "Клик — вставить · Alt/Shift+клик — отправить",
   "Click to send · Alt/Shift-click to insert": "Клик — отправить · Alt/Shift+клик — вставить",
   "Click-to-activate native WebView card": "Нативная карточка WebView, активируемая по клику",
+  "Client devices": "Клиентские устройства",
   "Client only": "Только клиент",
   "Clipboard": "Буфер обмена",
   "Clipboard format": "Формат",
@@ -1538,6 +1539,7 @@
   "Host + Client (different servers)": "Хост + Клиент (разные серверы)",
   "Host Peer ID": "ID узла хоста",
   "Host a Server": "Запустить сервер",
+  "Host computers": "Компьютеры-хосты",
   "Host observed a different session.": "Хост получил состояние другой сессии.",
   "Host only": "Только хост",
   "Host returned an unexpected conversation action result.": "Хост вернул неожиданный результат действия диалога.",
@@ -1714,6 +1716,7 @@
   "Linked Pages": "Связанные страницы",
   "Linked checkout": "Связанная рабочая копия",
   "Linked pages & backlinks": "Связанные и обратные ссылки",
+  "Linked to Host: {name}": "Связано с хостом: {name}",
   "Links": "Ссылки",
   "List": "Список",
   "List notes": "Список заметок",
@@ -4351,5 +4354,11 @@
   "Could not export message.": "Не удалось экспортировать сообщение.",
   "Rendering image…": "Создание изображения…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "Изображение скопировано, но содержимое обрезано, так как сообщение слишком длинное. Для полного текста экспортируйте его в Markdown.",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Изображение сохранено в {path}, но содержимое обрезано, так как сообщение слишком длинное. Для полного текста экспортируйте его в Markdown."
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Изображение сохранено в {path}, но содержимое обрезано, так как сообщение слишком длинное. Для полного текста экспортируйте его в Markdown.",
+  "Reachable addresses": "Доступные адреса",
+  "Additional addresses (optional)": "Дополнительные адреса (необязательно)",
+  "Extra VPN IPs or domains bundled into invitations and certificates.": "Дополнительные VPN IP или домены для приглашений и сертификатов.",
+  "LAN": "LAN",
+  "VPN": "VPN",
+  "Public": "Публичный"
 }

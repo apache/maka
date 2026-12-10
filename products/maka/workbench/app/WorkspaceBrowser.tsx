@@ -169,7 +169,7 @@ export type WorkspaceBrowserProps = {
   /** Collapses the docked browser, from the toggle in its top row. */
   collapse(expectedSessionId: string | null): void;
   /** Resolves whether it opened; a side question opens as its card beside its conversation. */
-  selectSession(id: string, expectedSessionId: string | null): Promise<boolean>;
+  selectSession(id: string, expectedSessionId: string | null): Promise<boolean | 'superseded'>;
   create(
     workspace: BrowserWorkspace,
     expectedSessionId: string | null,
@@ -924,14 +924,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     if (!next.delete(key)) next.add(key);
     expanded.set(next);
   };
+  let selectSequence = 0;
   const select = async ({ id }: { id: string; origin: string | null }) => {
-    if (!alive || props.switching()) return;
+    if (!alive) return;
+    const sequence = ++selectSequence;
     const origin = props.selected();
     const bubble = nestedRows().has(id) ? (sessionsById().get(id) ?? null) : null;
-    const opened = await props.selectSession(id, origin);
-    if (alive && opened) props.onSelectBubble?.(bubble);
+    const result = await props.selectSession(id, origin);
+    if (!alive || sequence !== selectSequence || result === 'superseded') return;
+    if (result === true) props.onSelectBubble?.(bubble);
     // In Desktop docked mode the conversation stays visible and reports draft blocks directly.
-    if (alive && !opened && id !== origin && props.selected() === origin && !props.docked()) {
+    if (result === false && id !== origin && props.selected() === origin && !props.docked()) {
       toast.show({
         id: 'workbench.draft-not-ready',
         tone: 'warning',
@@ -949,7 +952,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     origin: string | null;
     action: SessionMenuAction;
   }) => {
-    if (!alive || props.switching()) return;
+    if (!alive) return;
     const latest = sessionsById().get(target.session.id);
     if (!latest) return;
     actions.set({
@@ -1144,7 +1147,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             id: 'rooms' as const,
             icon: 'rooms' as const,
             label: tr('Rooms'),
-            disabled: props.switching(),
+            disabled: false,
             open: () => {
               setMoreFeaturesOpen(false);
               props.openRooms?.();
@@ -1374,7 +1377,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   accessibilityLabel={tr('Open conversation {title}', {
                     title: worker().title || tr('Untitled conversation'),
                   })}
-                  disabled={props.switching()}
                   selected={!automationsSelected() && props.selected() === worker().id}
                   onPress={inputAction(select, { id: worker().id, origin: props.selected() })}
                   style={{
@@ -1477,7 +1479,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         <If when={showRoomsNav() && !roomsSwitch()}>
           <Button
             accessibilityLabel={tr('Rooms')}
-            disabled={props.switching()}
             onPress={() => props.openRooms?.()}
             style={{
               ...controlStyle(),
@@ -2972,7 +2973,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     </Text>
                   </If>
                   <ContextMenu
-                    disabled={!canOpenMenu() || props.switching()}
+                    disabled={!canOpenMenu()}
                     offset={4}
                     margin={8}
                     popupStyle={floatingStyle()}
@@ -3039,8 +3040,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   isBubble() ||
                                   browser.filter() !== 'all' ||
                                   props.connectionLost() ||
-                                  groupBusy() ||
-                                  props.switching(),
+                                  groupBusy(),
                               }),
                             )}
                             style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
@@ -3056,7 +3056,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       title: session()?.title || tr('Untitled conversation'),
                                     })
                               }
-                              disabled={props.switching() || !session()}
+                              disabled={!session()}
                               selected={highlightedId() === key()}
                               tooltip={
                                 platform.idiom === 'terminal'
@@ -3073,6 +3073,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               }
                               onPress={() => {
                                 if (isRemote()) {
+                                  selectSequence += 1;
                                   invalidateRemoteActionIntent();
                                   props.fleet?.openSession(entry()!.ref);
                                   return;
@@ -3354,7 +3355,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   accessibilityLabel={tr('Actions for {title}', {
                                     title: session()?.title || tr('Untitled conversation'),
                                   })}
-                                  disabled={props.switching() || !session()}
+                                  disabled={!session()}
                                   style={[
                                     {
                                       ...(platform.idiom === 'terminal'

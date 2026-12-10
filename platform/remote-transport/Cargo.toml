@@ -27,7 +27,7 @@ default = []
 host = ["dep:maka-host-runtime", "dep:tokio-util", "dep:tracing"]
 relay-server = [
     "iroh-relay/server", "dep:axum", "dep:flate2", "dep:futures-util", "dep:hyper", "dep:hyper-util",
-    "dep:maka-event-log", "dep:rcgen", "dep:reqwest", "dep:rusqlite",
+    "dep:maka-event-log", "dep:netdev", "dep:rcgen", "dep:reqwest", "dep:rusqlite", "dep:socket2",
     "dep:serde", "dep:serde_json", "dep:subtle", "dep:tempfile", "dep:tokio-util", "dep:tracing", "dep:uuid",
 ]
 
@@ -38,6 +38,8 @@ axum = { version = "=0.8.9", default-features = false, features = ["json"], opti
 hyper = { version = "1.13.0", features = ["server", "http1"], optional = true }
 hyper-util = { version = "0.1.21", features = ["service", "tokio"], optional = true }
 maka-event-log = { workspace = true, optional = true }
+netdev = { version = "0.48.1", optional = true }
+socket2 = { version = "0.6.5", optional = true }
 reqwest = { workspace = true, features = ["json"], optional = true }
 rusqlite = { workspace = true, features = ["fallible_uint"], optional = true }
 serde = { workspace = true, optional = true }
@@ -45,8 +47,8 @@ serde_json = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 hex.workspace = true
 httparse = "1.10.1"
-iroh = { version = "=1.5.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "portmapper", "unstable-net-report"] }
-iroh-relay = { version = "=1.5.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier"] }
+iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "portmapper", "unstable-net-report"] }
+iroh-relay = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier"] }
 maka-host-runtime = { workspace = true, optional = true }
 maka-remote-pairing.workspace = true
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"], optional = true }
@@ -66,7 +68,7 @@ x509-parser = { version = "0.18.1", default-features = false }
 
 # The optional sendmsg_x/recvmsg_x path is desktop-only, not an iOS app API.
 [target.'cfg(target_os = "macos")'.dependencies]
-iroh = { version = "=1.5.0", default-features = false, features = ["fast-apple-datapath"] }
+iroh = { version = "=1.6.0", default-features = false, features = ["fast-apple-datapath"] }
 
 [dev-dependencies]
 futures-util.workspace = true

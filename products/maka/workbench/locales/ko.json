@@ -536,6 +536,7 @@
   "Click to insert · Alt/Shift-click to send": "클릭하여 입력창에 삽입 · Alt/Shift+클릭으로 바로 전송",
   "Click to send · Alt/Shift-click to insert": "클릭하여 바로 전송 · Alt/Shift+클릭으로 입력창에 삽입",
   "Click-to-activate native WebView card": "클릭하여 활성화하는 네이티브 WebView 카드",
+  "Client devices": "클라이언트 기기",
   "Client only": "클라이언트만",
   "Clipboard": "클립보드",
   "Clipboard format": "형식",
@@ -1538,6 +1539,7 @@
   "Host + Client (different servers)": "호스트 + 클라이언트(서로 다른 서버)",
   "Host Peer ID": "호스트 피어 ID",
   "Host a Server": "서버 호스팅",
+  "Host computers": "호스트 컴퓨터",
   "Host observed a different session.": "Host가 다른 세션을 참조했습니다.",
   "Host only": "호스트 전용",
   "Host returned an unexpected conversation action result.": "Host가 예기치 않은 대화 작업 결과를 반환했습니다.",
@@ -1714,6 +1716,7 @@
   "Linked Pages": "연결된 페이지",
   "Linked checkout": "연결된 체크아웃",
   "Linked pages & backlinks": "연결된 페이지 및 백링크",
+  "Linked to Host: {name}": "연결된 호스트: {name}",
   "Links": "링크",
   "List": "목록",
   "List notes": "노트 목록",
@@ -4351,5 +4354,11 @@
   "Could not export message.": "메시지를 내보낼 수 없습니다.",
   "Rendering image…": "이미지를 생성하는 중…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 복사했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요.",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 {path}에 저장했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요."
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "이미지를 {path}에 저장했지만 메시지가 너무 길어 내용이 잘렸습니다. 전체 내용은 Markdown으로 내보내세요.",
+  "Reachable addresses": "연결 가능한 주소",
+  "Additional addresses (optional)": "추가 주소(선택)",
+  "Extra VPN IPs or domains bundled into invitations and certificates.": "초대 링크 및 인증서에 포함할 추가 VPN IP 또는 도메인입니다.",
+  "LAN": "LAN",
+  "VPN": "VPN",
+  "Public": "공인"
 }

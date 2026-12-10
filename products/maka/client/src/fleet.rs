@@ -245,6 +245,10 @@ fn apply_directory_if_current(
         let root = roots.entry(id.clone()).or_insert_with(|| Registration {
             name: host.display_name.clone(),
             server_peer: Some(host.peer_id.clone()),
+            server_online: host.online,
+            last_relay_urls: host.relay_urls.clone(),
+            dial_failures: 0,
+            next_dial_at: None,
             disconnected: if host.online {
                 DisconnectedState::Connecting
             } else {
@@ -254,22 +258,36 @@ fn apply_directory_if_current(
             endpoints: Vec::new(),
             connection: None,
         });
-        if (root.server_peer.as_ref() != Some(&host.peer_id) || !host.online)
+        let peer_changed = root.server_peer.as_ref() != Some(&host.peer_id);
+        let route_changed = peer_changed
+            || root.last_relay_urls != host.relay_urls
+            || (!root.server_online && host.online);
+        if (peer_changed || !host.online)
             && let Some(connection) = root.connection.take()
         {
             connection.stop.cancel();
         }
         root.name.clone_from(&host.display_name);
         root.server_peer = Some(host.peer_id.clone());
+        root.server_online = host.online;
+        root.last_relay_urls.clone_from(&host.relay_urls);
+        if route_changed {
+            root.dial_failures = 0;
+            root.next_dial_at = None;
+        }
         if !host.online {
             root.disconnected = DisconnectedState::Offline;
-        } else if root.connection.is_none()
-            && !matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until)
-        {
-            root.disconnected = DisconnectedState::Connecting;
-        }
-        if host.online && root.connection.is_none() {
-            to_dial.push((id, host.clone()));
+            root.dial_failures = 0;
+            root.next_dial_at = None;
+        } else if root.connection.is_none() {
+            let due = root.next_dial_at.is_none_or(|at| now >= at);
+            if due {
+                if !matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until)
+                {
+                    root.disconnected = DisconnectedState::Connecting;
+                }
+                to_dial.push((id, host.clone()));
+            }
         }
     }
     Ok(to_dial)
@@ -284,6 +302,10 @@ enum DisconnectedState {
 
 struct Registration {
     server_peer: Option<ServerPeerId>,
+    server_online: bool,
+    last_relay_urls: Vec<maka_remote_client::RelayEndpoint>,
+    dial_failures: u32,
+    next_dial_at: Option<Instant>,
     disconnected: DisconnectedState,
     last_error: Option<String>,
     name: String,
@@ -590,6 +612,22 @@ impl FleetClient {
         if self.shutdown.is_cancelled() {
             return Ok(());
         }
+        {
+            let mut roots = self.remotes.lock().unwrap();
+            for root in roots.values_mut() {
+                root.dial_failures = 0;
+                root.next_dial_at = None;
+            }
+        }
+        if let Ok(Some((server, _))) = self.active_server().await {
+            let _ = self
+                .shutdown
+                .run_until_cancelled(server.reprobe_fastest())
+                .await;
+        }
+        if self.shutdown.is_cancelled() {
+            return Ok(());
+        }
         self.refresh_directory().await
     }
 
@@ -646,6 +684,29 @@ impl FleetClient {
                 Ok(StdMutex::new(loaded))
             })
             .await
+    }
+
+    async fn current_external_connection(&self) -> Option<ServerConnection> {
+        let cell = self.server().await.ok()?;
+        cell.lock()
+            .unwrap()
+            .as_ref()
+            .map(|ext| ext.connection.clone())
+    }
+
+    async fn set_external_attachment(&self, attachment: Option<ExternalAttachment>) {
+        if let Some(cell) = self.server.get() {
+            *cell.lock().unwrap() = attachment;
+            return;
+        }
+        let mut pending = Some(attachment);
+        let cell = self
+            .server
+            .get_or_init(|| async { StdMutex::new(pending.take().unwrap()) })
+            .await;
+        if let Some(remaining) = pending {
+            *cell.lock().unwrap() = remaining;
+        }
     }
 
     async fn device_identity(&self) -> Result<DeviceIdentity> {
@@ -772,39 +833,47 @@ impl FleetClient {
     pub async fn enroll_server(&self, input: ServerEnrollment) -> Result<()> {
         let _update = self.server_update.lock().await;
         let identity = self.device_identity().await?;
-        let server = ServerConnection::enroll(&self.server_path(), &identity, input)
-            .await
-            .map_err(error)?;
+        let previous = self.current_external_connection().await;
+        let server =
+            ServerConnection::enroll(&self.server_path(), &identity, input, previous.as_ref())
+                .await
+                .map_err(error)?;
         self.clear_server_managed_remotes();
-        *self.server().await?.lock().unwrap() = Some(ExternalAttachment {
+        self.set_external_attachment(Some(ExternalAttachment {
             instance_id: Uuid::new_v4().to_string(),
             connection: server,
-        });
+        }))
+        .await;
         Ok(())
     }
 
     pub async fn adopt_server_membership(
         &self,
         server_url: String,
+        server_urls: Vec<String>,
         cert_sha256: Option<String>,
         device_token: String,
         allow_insecure_http: bool,
     ) -> Result<()> {
         let _update = self.server_update.lock().await;
+        let previous = self.current_external_connection().await;
         let server = ServerConnection::save_membership(
             &self.server_path(),
             &server_url,
+            server_urls,
             cert_sha256,
             device_token,
             allow_insecure_http,
+            previous.as_ref(),
         )
         .await
         .map_err(error)?;
         self.clear_server_managed_remotes();
-        *self.server().await?.lock().unwrap() = Some(ExternalAttachment {
+        self.set_external_attachment(Some(ExternalAttachment {
             instance_id: Uuid::new_v4().to_string(),
             connection: server,
-        });
+        }))
+        .await;
         Ok(())
     }
 
@@ -893,10 +962,11 @@ impl FleetClient {
 
     pub async fn leave_server(&self) -> Result<()> {
         let _update = self.server_update.lock().await;
-        ServerConnection::remove(&self.server_path())
+        let previous = self.current_external_connection().await;
+        ServerConnection::remove(&self.server_path(), previous.as_ref())
             .await
             .map_err(error)?;
-        *self.server().await?.lock().unwrap() = None;
+        self.set_external_attachment(None).await;
         if matches!(
             *self.ephemeral_server.lock().unwrap(),
             EphemeralState::Detached
@@ -913,7 +983,7 @@ impl FleetClient {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|ext| ext.connection.server_url().to_owned());
+            .map(|ext| ext.connection.server_url());
         let builtin_instance_id = match &*self.ephemeral_server.lock().unwrap() {
             EphemeralState::Attached(ephemeral) => Some(ephemeral.instance_id.clone()),
             EphemeralState::Detached
@@ -1072,6 +1142,8 @@ impl FleetClient {
                 }
                 Err(error) => {
                     let is_revoked = matches!(error, RemoteClientError::PeerAccessRevoked);
+                    let err_msg = error.to_string();
+                    let mut should_log = false;
                     if self.server_epoch.load(Ordering::Acquire) == expected_epoch {
                         let now = Instant::now();
                         let mut roots = self.remotes.lock().unwrap();
@@ -1079,7 +1151,12 @@ impl FleetClient {
                             && root.server_peer.as_ref() == Some(&expected_peer)
                             && root.connection.is_none()
                         {
-                            root.last_error = Some(error.to_string());
+                            should_log = root.last_error.as_deref() != Some(err_msg.as_str());
+                            root.last_error = Some(err_msg.clone());
+                            root.dial_failures = root.dial_failures.saturating_add(1);
+                            let shift = root.dial_failures.saturating_sub(1).min(3);
+                            let backoff = Duration::from_secs((5u64 << shift).min(30));
+                            root.next_dial_at = Some(now + backoff);
                             let in_grace = !is_revoked
                                 && matches!(root.disconnected, DisconnectedState::Reconnecting { until } if now < until);
                             if !in_grace {
@@ -1087,7 +1164,9 @@ impl FleetClient {
                             }
                         }
                     }
-                    eprintln!("Connect to Maka Server Root {id}: {error}");
+                    if should_log {
+                        tracing::warn!(root = %id, error = %err_msg, "Connect to Maka Server Root failed");
+                    }
                 }
             }
         }
@@ -1192,15 +1271,20 @@ impl FleetClient {
             return Ok(None);
         }
         self.require_remote(&root_id)?;
+        let prev = remotes.get(&root_id);
         let registration = Registration {
-            server_peer: remotes
-                .get(&root_id)
-                .and_then(|old| old.server_peer.clone()),
+            server_peer: prev.and_then(|old| old.server_peer.clone()),
+            server_online: prev.is_some_and(|old| old.server_online),
+            last_relay_urls: prev
+                .map(|old| old.last_relay_urls.clone())
+                .unwrap_or_default(),
+            dial_failures: 0,
+            next_dial_at: None,
             disconnected: DisconnectedState::Offline,
             last_error: None,
             name: name
                 .filter(|name| !name.trim().is_empty())
-                .or_else(|| remotes.get(&root_id).map(|root| root.name.clone()))
+                .or_else(|| prev.map(|root| root.name.clone()))
                 .unwrap_or_else(|| root_id.to_string()),
             endpoints: connection.endpoint_names(),
             connection: Some(root.clone()),

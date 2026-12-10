@@ -536,6 +536,7 @@
   "Click to insert · Alt/Shift-click to send": "Klicken zum Einfügen · Alt/Umschalt+Klick zum Senden",
   "Click to send · Alt/Shift-click to insert": "Klicken zum Senden · Alt/Umschalt+Klick zum Einfügen",
   "Click-to-activate native WebView card": "Per Klick aktivierbare native WebView-Karte",
+  "Client devices": "Clientgeräte",
   "Client only": "Nur Client",
   "Clipboard": "Zwischenablage",
   "Clipboard format": "Format",
@@ -1538,6 +1539,7 @@
   "Host + Client (different servers)": "Host + Client (verschiedene Server)",
   "Host Peer ID": "Host-Peer-ID",
   "Host a Server": "Server hosten",
+  "Host computers": "Host-Computer",
   "Host observed a different session.": "Der Host hat eine andere Sitzung beobachtet.",
   "Host only": "Nur Host",
   "Host returned an unexpected conversation action result.": "Der Host hat ein unerwartetes Ergebnis für die Unterhaltungsaktion zurückgegeben.",
@@ -1714,6 +1716,7 @@
   "Linked Pages": "Verknüpfte Seiten",
   "Linked checkout": "Verknüpfter Checkout",
   "Linked pages & backlinks": "Verknüpfte Seiten & Backlinks",
+  "Linked to Host: {name}": "Mit Host verknüpft: {name}",
   "Links": "Links",
   "List": "Liste",
   "List notes": "Notizen auflisten",
@@ -4351,5 +4354,11 @@
   "Could not export message.": "Nachricht konnte nicht exportiert werden.",
   "Rendering image…": "Bild wird erstellt…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "Bild kopiert, aber der Inhalt wurde abgeschnitten, da die Nachricht zu lang ist. Exportieren Sie sie als Markdown für den vollständigen Inhalt.",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Bild unter {path} gespeichert, aber der Inhalt wurde abgeschnitten, da die Nachricht zu lang ist. Exportieren Sie sie als Markdown für den vollständigen Inhalt."
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Bild unter {path} gespeichert, aber der Inhalt wurde abgeschnitten, da die Nachricht zu lang ist. Exportieren Sie sie als Markdown für den vollständigen Inhalt.",
+  "Reachable addresses": "Erreichbare Adressen",
+  "Additional addresses (optional)": "Zusätzliche Adressen (optional)",
+  "Extra VPN IPs or domains bundled into invitations and certificates.": "Zusätzliche VPN-IPs oder Domains für Einladungen und Zertifikate.",
+  "LAN": "LAN",
+  "VPN": "VPN",
+  "Public": "Öffentlich"
 }

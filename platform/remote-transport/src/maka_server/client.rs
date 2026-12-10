@@ -28,10 +28,14 @@ use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
-#[derive(Clone)]
-pub struct MakaServerClient {
+struct ActiveHttpClient {
     origin: Url,
     http: Client,
+}
+
+#[derive(Clone)]
+pub struct MakaServerClient {
+    active: Arc<std::sync::RwLock<ActiveHttpClient>>,
     allow_insecure_http: bool,
 }
 
@@ -50,7 +54,15 @@ pub(super) fn origin(input: &str) -> Result<Url> {
 
 pub(super) fn origin_with_policy(input: &str, allow_insecure_http: bool) -> Result<Url> {
     let url = Url::parse(input)?;
+    let unspecified_host = matches!(
+        url.host(),
+        Some(url::Host::Ipv4(ip)) if ip.is_unspecified()
+    ) || matches!(
+        url.host(),
+        Some(url::Host::Ipv6(ip)) if ip.is_unspecified()
+    );
     if url.host().is_none()
+        || unspecified_host
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -160,19 +172,38 @@ impl MakaServerClient {
             builder = builder.tls_backend_preconfigured(trust.client_config(&origin)?);
         }
         Ok(Self {
-            origin,
-            http: builder.build()?,
+            active: Arc::new(std::sync::RwLock::new(ActiveHttpClient {
+                origin,
+                http: builder.build()?,
+            })),
             allow_insecure_http,
         })
     }
 
-    pub fn server_url(&self) -> &str {
-        self.origin.as_str()
+    pub fn server_url(&self) -> String {
+        self.active.read().unwrap().origin.to_string()
+    }
+
+    /// Atomically switch this client (and every clone sharing it across sibling Host tasks)
+    /// to another validated client's origin and HTTP pool.
+    pub fn switch_endpoint(&self, next: &Self) {
+        let (origin, http) = {
+            let guard = next.active.read().unwrap();
+            (guard.origin.clone(), guard.http.clone())
+        };
+        let mut guard = self.active.write().unwrap();
+        guard.origin = origin;
+        guard.http = http;
+    }
+
+    fn snapshot_active(&self) -> (Url, Client) {
+        let guard = self.active.read().unwrap();
+        (guard.origin.clone(), guard.http.clone())
     }
 
     fn request(&self, method: Method, endpoint: &str) -> RequestBuilder {
-        self.http
-            .request(method, self.origin.join(endpoint).expect("static API path"))
+        let (origin, http) = self.snapshot_active();
+        http.request(method, origin.join(endpoint).expect("static API path"))
     }
 
     async fn send(request: RequestBuilder) -> Result<Response> {
@@ -226,15 +257,15 @@ impl MakaServerClient {
         since: Option<u64>,
     ) -> Result<Option<SharedConfigSnapshot>> {
         validate_bearer(token)?;
-        let mut url = self
-            .origin
+        let (origin, http) = self.snapshot_active();
+        let mut url = origin
             .join("/api/v1/config/latest")
             .expect("static API path");
         if let Some(since) = since {
             url.query_pairs_mut()
                 .append_pair("sinceRevision", &since.to_string());
         }
-        let response = Self::send(self.http.get(url).bearer_auth(token)).await?;
+        let response = Self::send(http.get(url).bearer_auth(token)).await?;
         if response.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(None);
         }
@@ -244,9 +275,10 @@ impl MakaServerClient {
     }
 
     pub fn supports_web_host_streams(&self) -> bool {
-        self.origin.scheme() == "https"
-            || (self.origin.scheme() == "http"
-                && (self.allow_insecure_http || is_loopback_host(&self.origin)))
+        let origin = self.active.read().unwrap().origin.clone();
+        origin.scheme() == "https"
+            || (origin.scheme() == "http"
+                && (self.allow_insecure_http || is_loopback_host(&origin)))
     }
 
     pub async fn web_host_control(&self, token: &str) -> Result<reqwest::Upgraded> {
@@ -560,14 +592,13 @@ impl MakaServerClient {
         request: &HostMirrorPauseRequest,
     ) -> Result<StorageActionResult> {
         validate_bearer(token)?;
-        let mut url = self.origin.clone();
+        let (mut url, http) = self.snapshot_active();
         url.path_segments_mut()
             .expect("validated origin")
             .pop_if_empty()
             .extend(["api", "v1", "storage", "hosts", root_id.as_str(), "pause"]);
         Self::json(
-            self.http
-                .post(url)
+            http.post(url)
                 .bearer_auth(token)
                 .timeout(Duration::from_secs(65))
                 .json(request),
@@ -582,7 +613,7 @@ impl MakaServerClient {
         compact: bool,
     ) -> Result<StorageActionResult> {
         validate_bearer(token)?;
-        let mut url = self.origin.clone();
+        let (mut url, http) = self.snapshot_active();
         url.path_segments_mut()
             .expect("validated origin")
             .pop_if_empty()
@@ -590,8 +621,7 @@ impl MakaServerClient {
         url.query_pairs_mut()
             .append_pair("compact", if compact { "true" } else { "false" });
         Self::json(
-            self.http
-                .delete(url)
+            http.delete(url)
                 .bearer_auth(token)
                 .timeout(Duration::from_secs(65)),
         )
@@ -660,7 +690,7 @@ impl MakaServerClient {
         params: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
     ) -> Result<RequestBuilder> {
         validate_bearer(token)?;
-        let mut url = self.origin.clone();
+        let (mut url, http) = self.snapshot_active();
         url.path_segments_mut()
             .expect("validated origin")
             .pop_if_empty()
@@ -671,8 +701,99 @@ impl MakaServerClient {
                 url.query_pairs_mut().append_pair(key, value);
             }
         }
-        Ok(self.http.get(url).bearer_auth(token))
+        Ok(http.get(url).bearer_auth(token))
     }
+}
+
+/// Deduplicate and normalize candidate Maka Server API origin URLs, keeping only valid
+/// origins permitted by `allow_insecure_http`.
+pub fn dedupe_server_urls(
+    primary: &str,
+    extras: &[String],
+    allow_insecure_http: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in std::iter::once(primary).chain(extras.iter().map(String::as_str)) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(url) = origin_with_policy(trimmed, allow_insecure_http) {
+            let canonical = url.to_string();
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+    }
+    out
+}
+
+/// Concurrently probe candidate Maka Server API origins (Happy Eyeballs) and return the
+/// first client that passes TLS verification and responds with `ok: true` on `/api/v1/health`.
+pub async fn race_reachable_server_client(
+    candidates: &[String],
+    trust: &TlsTrust,
+    allow_insecure_http: bool,
+) -> Result<(MakaServerClient, Health)> {
+    use futures_util::future::select_ok;
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+    let mut valid_clients = Vec::new();
+    let mut first_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+    let mut seen = Vec::new();
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match MakaServerClient::new_with_insecure_http(trimmed, trust.clone(), allow_insecure_http)
+        {
+            Ok(client) => {
+                let canonical = client.server_url();
+                if !seen.contains(&canonical) {
+                    seen.push(canonical);
+                    valid_clients.push(client);
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if valid_clients.is_empty() {
+        return Err(first_err.unwrap_or_else(|| "no valid Maka Server URLs to connect to".into()));
+    }
+    if valid_clients.len() == 1 {
+        let client = valid_clients.pop().unwrap();
+        let health = timeout(PROBE_TIMEOUT, client.health())
+            .await
+            .map_err(|_| "Maka Server health probe timed out")??;
+        if !health.ok {
+            return Err("Maka Server health check reported not ok".into());
+        }
+        return Ok((client, health));
+    }
+    let probes = valid_clients
+        .into_iter()
+        .map(|client| {
+            Box::pin(async move {
+                let health = timeout(PROBE_TIMEOUT, client.health()).await.map_err(
+                    |_| -> Box<dyn std::error::Error + Send + Sync> {
+                        "Maka Server health probe timed out".into()
+                    },
+                )??;
+                if !health.ok {
+                    return Err("Maka Server health check reported not ok".into());
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((client, health))
+            })
+        })
+        .collect::<Vec<_>>();
+    let (winner, _rest) = select_ok(probes).await?;
+    Ok(winner)
 }
 
 pub fn device_join_request(

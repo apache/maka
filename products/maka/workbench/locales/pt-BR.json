@@ -536,6 +536,7 @@
   "Click to insert · Alt/Shift-click to send": "Clique para inserir · Alt/Shift+clique para enviar",
   "Click to send · Alt/Shift-click to insert": "Clique para enviar · Alt/Shift+clique para inserir",
   "Click-to-activate native WebView card": "Cartão WebView nativo ativado por clique",
+  "Client devices": "Dispositivos clientes",
   "Client only": "Apenas cliente",
   "Clipboard": "Área de transferência",
   "Clipboard format": "Formato",
@@ -1538,6 +1539,7 @@
   "Host + Client (different servers)": "Host + Cliente (servidores diferentes)",
   "Host Peer ID": "ID do par do host",
   "Host a Server": "Hospedar servidor",
+  "Host computers": "Computadores host",
   "Host observed a different session.": "O Host observou uma sessão diferente.",
   "Host only": "Somente host",
   "Host returned an unexpected conversation action result.": "O Host retornou um resultado inesperado para a ação da conversa.",
@@ -1714,6 +1716,7 @@
   "Linked Pages": "Páginas vinculadas",
   "Linked checkout": "Checkout vinculado",
   "Linked pages & backlinks": "Páginas vinculadas e backlinks",
+  "Linked to Host: {name}": "Vinculado ao host: {name}",
   "Links": "Links",
   "List": "Lista",
   "List notes": "Listar notas",
@@ -4351,5 +4354,11 @@
   "Could not export message.": "Não foi possível exportar a mensagem.",
   "Rendering image…": "Gerando imagem…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "Imagem copiada, mas o conteúdo foi truncado porque a mensagem é longa demais. Exporte como Markdown para obter o conteúdo completo.",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Imagem salva em {path}, mas o conteúdo foi truncado porque a mensagem é longa demais. Exporte como Markdown para obter o conteúdo completo."
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "Imagem salva em {path}, mas o conteúdo foi truncado porque a mensagem é longa demais. Exporte como Markdown para obter o conteúdo completo.",
+  "Reachable addresses": "Endereços acessíveis",
+  "Additional addresses (optional)": "Endereços adicionais (opcional)",
+  "Extra VPN IPs or domains bundled into invitations and certificates.": "IPs de VPN ou domínios extras incluídos nos convites e certificados.",
+  "LAN": "LAN",
+  "VPN": "VPN",
+  "Public": "Público"
 }

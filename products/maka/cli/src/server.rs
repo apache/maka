@@ -494,9 +494,13 @@ impl ServerCommand {
                 let mut link = reqwest::Url::parse("maka://server/v1")?;
                 {
                     let mut query = link.query_pairs_mut();
-                    query
-                        .append_pair("url", &invite.server_url)
-                        .append_pair("invite", &invite.token);
+                    query.append_pair("url", &invite.server_url);
+                    for alt in &invite.server_urls {
+                        if alt != &invite.server_url {
+                            query.append_pair("alt", alt);
+                        }
+                    }
+                    query.append_pair("invite", &invite.token);
                     if let Some(pin) = admin_pin.as_ref().or(invite.cert_sha256.as_ref()) {
                         query.append_pair("pin", pin);
                     }
@@ -885,6 +889,7 @@ impl ServerUp {
             api_http: self.api_http,
             api_https: self.api_https,
             advertise_host: self.advertise_host,
+            extra_advertise_hosts: Vec::new(),
             credentials,
             publish_pin: self.self_signed,
             relay_auth_token: self.relay_auth_token,
@@ -1002,6 +1007,7 @@ impl HostJoin {
         let (trust, allow_insecure_http) = self.trust.read_server_trust().await?;
         let request = JoinServer {
             server_url: self.server_url,
+            server_urls: Vec::new(),
             invite: self.token,
             name: self.name,
             trust,

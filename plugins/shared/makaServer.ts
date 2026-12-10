@@ -56,6 +56,7 @@ export type ServerUiTheme<Element = unknown> = {
 
 export type ServerEnrollment = {
   serverUrl: string;
+  serverUrls?: string[];
   inviteToken: string;
   certSha256?: string;
   deviceName: string;
@@ -83,8 +84,16 @@ export function parseServerInviteLink(raw: string): ServerInvite {
   if (!serverUrl || !inviteToken) {
     throw new Error('Invalid Maka Server invitation link.');
   }
+  const serverUrls: string[] = [serverUrl];
+  for (const alt of params.getAll('alt')) {
+    const trimmed = alt.trim();
+    if (trimmed && !serverUrls.includes(trimmed)) {
+      serverUrls.push(trimmed);
+    }
+  }
   return {
     serverUrl,
+    ...(serverUrls.length > 1 ? { serverUrls } : {}),
     inviteToken,
     ...(certSha256 ? { certSha256 } : {}),
     ...(role ? { role } : {}),
