@@ -63,6 +63,17 @@ test('roomInlineSegments keeps mid-line list/operator punctuation inline after a
   }
 });
 
+test('roomInlineSegments keeps standalone exclamation marks inline while falling back for image syntax', () => {
+  for (const text of ['开!', 'ok!', 'Hello!']) {
+    assert.deepEqual(roomInlineSegments(text), [{ kind: 'text', text }]);
+  }
+  assert.deepEqual(roomInlineSegments('[@Agent](maka://session/s1) Hello!'), [
+    { kind: 'mention', label: '@Agent', target: 'maka://session/s1' },
+    { kind: 'text', text: ' Hello!' },
+  ]);
+  assert.equal(roomInlineSegments('![@Agent](maka://session/s1)'), null);
+});
+
 test('roomInlineSegments falls back to Markdown for multi-line, block-start, inline Markdown, or invalid tokens', () => {
   const fallbackCases = [
     '[@Agent](maka://session/s1)\nsecond line',

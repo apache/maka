@@ -4359,5 +4359,14 @@
   "Extra VPN IPs or domains bundled into invitations and certificates.": "IP de VPN o dominios adicionales incluidos en invitaciones y certificados.",
   "LAN": "LAN",
   "VPN": "VPN",
-  "Public": "Pública"
+  "Public": "Pública",
+  "Select messages": "Seleccionar mensajes",
+  "Select message": "Seleccionar mensaje",
+  "Deselect message": "Deseleccionar mensaje",
+  "Markdown": "Markdown",
+  "Plain text": "Texto plano",
+  "Copy image": "Copiar imagen",
+  "Save image": "Guardar imagen",
+  "messageExport.selectedCount": "{count, plural, =0 {Ningún mensaje seleccionado} one {# mensaje seleccionado} other {# mensajes seleccionados}}",
+  "messageExport.cardMessageCount": "{count, plural, one {# mensaje} other {# mensajes}}"
 }

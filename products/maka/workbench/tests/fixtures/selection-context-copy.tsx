@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, mount, signal, Text, View } from 'nsh';
+import {
+  cleanup,
+  effect,
+  keymap,
+  mount,
+  signal,
+  Text,
+  View,
+  type InputRef,
+  type ViewRef,
+} from 'nsh';
+import { Input } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
@@ -25,6 +36,26 @@ import { MessageRow } from '../../app/MessageRow';
 import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
+import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
+import { Button } from '../../app/ui';
+import {
+  exportMessageFromBotMessage,
+  exportMessageFromRoomMessage,
+  type ExportMessage,
+} from '../../app/messageExport';
+import {
+  botSelectionId,
+  countSelectedExportables,
+  historySelectionId,
+  isBotMessageExportable,
+  isHistoryRowExportable,
+  isRoomMessageExportable,
+  selectOrderedExportables,
+} from '../../app/messageExportSelectionCore';
+import {
+  createMessageBatchExportController,
+  MessageSelectionBar,
+} from '../../app/MessageSelectionBar';
 import { toast } from '../../app/toastStore';
 
 const ASSISTANT_TEXT =
@@ -80,6 +111,26 @@ mount(() => {
     subscribe: () => () => {},
     exportMessageText: async (format: 'md' | 'txt', _title: string, content: string) => {
       await waitTick();
+      const markers: [string, string][] = [
+        ['Alpha beta gamma', 'assistant'],
+        ['User first second', 'user'],
+        ['Room one two three', 'room_human'],
+        ['Agent', 'room_agent'],
+        ['Bot apple banana', 'bot'],
+      ];
+      const ordered = markers
+        .map(([needle, tag]) => ({ idx: content.indexOf(needle), tag }))
+        .filter((entry) => entry.idx >= 0)
+        .sort((a, b) => a.idx - b.idx)
+        .map((entry) => entry.tag);
+      if (format === 'txt' && ordered.length === 1 && ordered[0] === 'room_agent') {
+        exportState.set('batch:cancelled');
+        return { saved: false, mode: format };
+      }
+      if (ordered.length > 1) {
+        exportState.set(`batch:${format}:${ordered.join(',')}`);
+        return { saved: true, path: `/tmp/out.${format}`, mode: format };
+      }
       const firstBodyLine = content.includes('Alpha beta gamma')
         ? 'assistant'
         : content.includes('Room one two three')
@@ -92,6 +143,26 @@ mount(() => {
     },
     exportMessageImage: async (mode: 'save' | 'copy', _title: string, html: string) => {
       await waitTick();
+      const articleCount = (html.match(/<article class="msg /g) ?? []).length;
+      if (articleCount > 1) {
+        const markers: [string, string][] = [
+          ['Alpha beta gamma', 'assistant'],
+          ['User first second', 'user'],
+          ['Room one two three', 'room_human'],
+          ['mercury venus earth', 'room_agent'],
+          ['Bot apple banana', 'bot'],
+        ];
+        const ordered = markers
+          .map(([needle, tag]) => ({ idx: html.indexOf(needle), tag }))
+          .filter((entry) => entry.idx >= 0)
+          .sort((a, b) => a.idx - b.idx)
+          .map((entry) => entry.tag);
+        const truncated = html.includes('Bot apple banana');
+        exportState.set(`batch:image:${mode}:${ordered.join(',')}:truncated=${truncated}`);
+        return mode === 'copy'
+          ? { copied: true, mode: 'png', truncated }
+          : { saved: true, path: '/tmp/out.png', mode: 'png', truncated };
+      }
       const target = html.includes('Alpha beta gamma')
         ? 'assistant'
         : html.includes('Room one two three')
@@ -157,6 +228,57 @@ mount(() => {
     pinned: false,
   });
 
+  const roomDeletedMsg = (): AgentRoomMessage => ({
+    id: 'r3',
+    sequence: 3,
+    at: 3000,
+    deletedAt: 3100,
+    author: { kind: 'human' },
+    content: { text: 'Deleted room message', attachments: [] },
+    mentions: [],
+    deliveries: [],
+    reactions: [],
+    pinned: false,
+  });
+
+  const botMessages = [
+    {
+      sequence: 1,
+      messageId: 'b1',
+      index: 0,
+      at: 1000,
+      turnId: 't1',
+      text: BOT_TEXT,
+    },
+  ];
+
+  const activeSession = signal('s1');
+  const readingMode = signal<'chat' | 'trajectory'>('chat');
+  const primaryFocused = signal(false);
+  const siblingFocused = signal(false);
+  const siblingEscapes = signal(0);
+  const draft = signal('');
+  let primaryInput: InputRef | null = null;
+  let siblingButton: ViewRef | null = null;
+  type FixtureEntry =
+    | { kind: 'row'; id: string; row: ReturnType<typeof assistantRow> | ReturnType<typeof userRow> }
+    | { kind: 'room'; id: string; message: AgentRoomMessage }
+    | { kind: 'bot'; id: string; message: (typeof botMessages)[number] };
+  const orderedEntries = (): FixtureEntry[] => [
+    { kind: 'row', id: historySelectionId('a1'), row: assistantRow() },
+    { kind: 'row', id: historySelectionId('u1'), row: userRow() },
+    { kind: 'room', id: 'r1', message: roomHumanMsg() },
+    { kind: 'room', id: 'r2', message: roomAgentMsg() },
+    { kind: 'room', id: 'r3', message: roomDeletedMsg() },
+    { kind: 'bot', id: botSelectionId(1), message: botMessages[0]! },
+  ];
+  const isEntryExportable = (entry: FixtureEntry) =>
+    entry.kind === 'row'
+      ? isHistoryRowExportable(entry.row, { allowAssistant: true })
+      : entry.kind === 'room'
+        ? isRoomMessageExportable(entry.message)
+        : isBotMessageExportable(entry.message);
+
   const roomCallbacks = {
     sessionId: 'room1',
     through: () => 10,
@@ -189,63 +311,185 @@ mount(() => {
     onUserScroll: () => {},
   };
 
+  function FixtureContent() {
+    const batchExport = createMessageBatchExportController({
+      focused: primaryFocused,
+      canSelect: () => readingMode() === 'chat',
+      resetKey: activeSession,
+      countSelected: (selectedIds) =>
+        countSelectedExportables(
+          orderedEntries(),
+          selectedIds,
+          (entry) => entry.id,
+          isEntryExportable,
+        ),
+      resolveMessages: async (selectedIds, stillAlive) => {
+        const chosen = selectOrderedExportables(
+          orderedEntries(),
+          selectedIds,
+          (entry) => entry.id,
+          isEntryExportable,
+        );
+        if (chosen.length === 0) return null;
+        const resolved: ExportMessage[] = [];
+        for (const entry of chosen) {
+          if (!stillAlive()) return null;
+          if (entry.kind === 'row') {
+            const msg = await resolveHistoryRowExportMessage(host, entry.row, {
+              sessionId: 's1',
+              ownerKey: entry.row.key,
+              through: 10,
+              current: stillAlive,
+            });
+            if (!msg) return null;
+            resolved.push(msg);
+          } else if (entry.kind === 'room') {
+            resolved.push(
+              exportMessageFromRoomMessage(entry.message, {
+                resolveSessionName: () => 'Agent',
+                humanLabel: 'You',
+              }),
+            );
+          } else {
+            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Maka' }));
+          }
+        }
+        return resolved;
+      },
+      conversationTitle: () => 'Fixture Thread',
+    });
+
+    effect(() => {
+      if (siblingFocused()) {
+        return keymap.bind('escape', () => siblingEscapes.set(siblingEscapes() + 1), {
+          when: 'always',
+        });
+      }
+    });
+
+    return (
+      <View style={{ padding: 16, gap: 16, width: 700 }}>
+        <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
+        <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Button
+            accessibilityLabel="Switch session"
+            onPress={() => activeSession.set(activeSession() === 's1' ? 's2' : 's1')}
+          >
+            <Text>Switch session</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Switch view"
+            onPress={() => readingMode.set(readingMode() === 'chat' ? 'trajectory' : 'chat')}
+          >
+            <Text>Switch view</Text>
+          </Button>
+          <View
+            onFocusIn={() => siblingFocused.set(true)}
+            onFocusOut={() => siblingFocused.set(false)}
+          >
+            <Button
+              ref={(node) => {
+                siblingButton = node;
+              }}
+              accessibilityLabel="Focus sibling pane"
+              onPress={() => siblingButton?.focus()}
+            >
+              <Text>Focus sibling pane</Text>
+            </Button>
+          </View>
+        </View>
+        <View
+          onFocusIn={() => primaryFocused.set(true)}
+          onFocusOut={() => primaryFocused.set(false)}
+          style={{ gap: 16 }}
+        >
+          <MessageRow
+            item={assistantRow}
+            ownerKey={() => 'a1'}
+            sessionId="s1"
+            through={() => 10}
+            previewImage={() => {}}
+            openLink={async () => {}}
+            userScroll={() => {}}
+            toolMaxHeight={() => 400}
+            quoteMessage={() => true}
+            commentMessage={() => true}
+            multiSelect={batchExport.selection}
+            multiSelectId={() => historySelectionId('a1')}
+            finalActions={(row, ownerKey, menu, selection, exporter) => (
+              <FinalActions
+                row={row}
+                ownerKey={ownerKey}
+                sessionId="s1"
+                through={() => 10}
+                menu={menu}
+                selection={selection}
+                exporter={exporter}
+                quote={() => true}
+                comment={() => true}
+              />
+            )}
+          />
+          <MessageRow
+            item={userRow}
+            ownerKey={() => 'u1'}
+            sessionId="s1"
+            through={() => 10}
+            previewImage={() => {}}
+            openLink={async () => {}}
+            userScroll={() => {}}
+            toolMaxHeight={() => 400}
+            quoteMessage={() => true}
+            commentMessage={() => true}
+            multiSelect={batchExport.selection}
+            multiSelectId={() => historySelectionId('u1')}
+          />
+          <RoomMessageRow
+            {...roomCallbacks}
+            message={roomHumanMsg}
+            multiSelect={batchExport.selection}
+          />
+          <RoomMessageRow
+            {...roomCallbacks}
+            message={roomAgentMsg}
+            multiSelect={batchExport.selection}
+          />
+          <RoomMessageRow
+            {...roomCallbacks}
+            message={roomDeletedMsg}
+            multiSelect={batchExport.selection}
+          />
+          <BotReply
+            messages={() => botMessages}
+            userScroll={() => {}}
+            openLink={async () => {}}
+            quote={() => {}}
+            multiSelect={batchExport.selection}
+          />
+          <MessageSelectionBar controller={batchExport} />
+          <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+            <Button accessibilityLabel="Focus primary draft" onPress={() => primaryInput?.focus()}>
+              <Text>Focus primary draft</Text>
+            </Button>
+            <Input
+              ref={(node) => {
+                primaryInput = node;
+              }}
+              accessibilityLabel="Primary draft"
+              value={draft()}
+              onChange={({ value }) => draft.set(value)}
+              style={{ flex: 1, minHeight: 28 }}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
   return (
     <HostProvider value={host}>
-      <View style={{ padding: 16, gap: 20, width: 700 }}>
-        <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
-        <MessageRow
-          item={assistantRow}
-          sessionId="s1"
-          through={() => 10}
-          previewImage={() => {}}
-          openLink={async () => {}}
-          userScroll={() => {}}
-          toolMaxHeight={() => 400}
-          quoteMessage={() => true}
-          commentMessage={() => true}
-          finalActions={(row, ownerKey, menu, selection, exporter) => (
-            <FinalActions
-              row={row}
-              ownerKey={ownerKey}
-              sessionId="s1"
-              through={() => 10}
-              menu={menu}
-              selection={selection}
-              exporter={exporter}
-              quote={() => true}
-              comment={() => true}
-            />
-          )}
-        />
-        <MessageRow
-          item={userRow}
-          sessionId="s1"
-          through={() => 10}
-          previewImage={() => {}}
-          openLink={async () => {}}
-          userScroll={() => {}}
-          toolMaxHeight={() => 400}
-          quoteMessage={() => true}
-          commentMessage={() => true}
-        />
-        <RoomMessageRow {...roomCallbacks} message={roomHumanMsg} />
-        <RoomMessageRow {...roomCallbacks} message={roomAgentMsg} />
-        <BotReply
-          messages={() => [
-            {
-              sequence: 1,
-              messageId: 'b1',
-              index: 0,
-              at: 1000,
-              turnId: 't1',
-              text: BOT_TEXT,
-            },
-          ]}
-          userScroll={() => {}}
-          openLink={async () => {}}
-          quote={() => {}}
-        />
-      </View>
+      <FixtureContent />
     </HostProvider>
   );
 });

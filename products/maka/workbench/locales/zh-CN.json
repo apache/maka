@@ -4359,5 +4359,14 @@
   "Extra VPN IPs or domains bundled into invitations and certificates.": "打包进邀请链接和证书的额外 VPN IP 或域名。",
   "LAN": "局域网",
   "VPN": "VPN",
-  "Public": "公网"
+  "Public": "公网",
+  "Select messages": "选择多条消息",
+  "Select message": "选择消息",
+  "Deselect message": "取消选择消息",
+  "Markdown": "Markdown",
+  "Plain text": "纯文本",
+  "Copy image": "复制图片",
+  "Save image": "保存图片",
+  "messageExport.selectedCount": "{count, plural, =0 {未选择消息} other {已选择 # 条消息}}",
+  "messageExport.cardMessageCount": "{count, plural, other {# 条消息}}"
 }
