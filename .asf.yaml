@@ -22,6 +22,7 @@ project:
     key: maka
     committee: maka
     name: Apache Maka
+    description: "Apache Maka (Incubating) is a local-first, high-performance agent workspace that keeps a complete record of everything it did."
     homepage: https://maka.apache.org
     download_page: https://maka.apache.org/en/downloads/
     repositories:
@@ -32,6 +33,57 @@ project:
   policy:
     source_artifact_paths:
       - "apache-maka-*-incubating-src.tar.gz"
+    # ATR's lightweight check matches gitignore rules against /<archive>/<root>/<path>,
+    # while Apache RAT matches globs against <root>/<path> under the extracted archive.
+    # Paths mirror the reviewed non-ASF-header entries in scripts/asf-license-headers.mjs.
+    source_excludes_lightweight:
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/third-party/**"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/lib.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/parser.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/seek_sequence.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/text_file.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/update.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/products/maka/workbench/app/Icon.tsx"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/products/maka/workbench/app/lucide.ts"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/products/maka/workbench/app/materialSymbols.ts"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/products/maka/workbench/scripts/lucide.py"
+    source_excludes_rat:
+      - "apache-maka-*-incubating/third-party/**"
+      - "apache-maka-*-incubating/patches/*.patch"
+      - "apache-maka-*-incubating/platform/sandbox/src/seatbelt/base.sbpl"
+      - "apache-maka-*-incubating/platform/sandbox/src/seatbelt/network.sbpl"
+      - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/lib.rs"
+      - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/parser.rs"
+      - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/seek_sequence.rs"
+      - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/text_file.rs"
+      - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/update.rs"
+      - "apache-maka-*-incubating/products/maka/workbench/app/Icon.tsx"
+      - "apache-maka-*-incubating/products/maka/workbench/app/lucide.ts"
+      - "apache-maka-*-incubating/products/maka/workbench/app/materialSymbols.ts"
+      - "apache-maka-*-incubating/products/maka/workbench/scripts/lucide.py"
+      - "apache-maka-*-incubating/platform/computer-use/THIRD_PARTY_NOTICES"
+      - "apache-maka-*-incubating/products/maka/cli/DEPENDENCIES.rust.tsv"
+      - "apache-maka-*-incubating/products/maka/cli/THIRD_PARTY_NOTICES.txt"
+      - "apache-maka-*-incubating/products/maka/workbench/tests/fonts/OFL.txt"
+      - "apache-maka-*-incubating/scripts/rust/licenses/**"
+      - "apache-maka-*-incubating/Cargo.lock"
+      - "**/*.json"
+      - "apache-maka-*-incubating/platform/computer-use/locales/docs/api.*.md"
+      - "apache-maka-*-incubating/platform/computer-use/skills/maka-cua/SKILL.md"
+      - "apache-maka-*-incubating/plugins/agent/native/src/owner/memory/extraction-relations.md"
+      - "apache-maka-*-incubating/plugins/agent/native/src/owner/memory/resolution-prompt.md"
+      - "apache-maka-*-incubating/plugins/agent/tools/src/cell/python.md"
+      - "apache-maka-*-incubating/skills/maka-generative-ui/**"
+      - "apache-maka-*-incubating/skills/maka-plugin-authoring/**"
+      - "apache-maka-*-incubating/skills/maka-theme/SKILL.md"
+      - "apache-maka-*-incubating/platform/event-log/src/content/dict_v1.bin"
+      - "apache-maka-*-incubating/platform/network/tests/integration/fixtures/**"
+      - "apache-maka-*-incubating/website/public/llms.txt"
+      - "apache-maka-*-incubating/website/public/robots.txt"
+      - "apache-maka-*-incubating/website/public/sitemap.xml"
+      - "apache-maka-*-incubating/.git-blame-ignore-revs"
+      - "apache-maka-*-incubating/.gitattributes"
+      - "apache-maka-*-incubating/.mailmap"
     min_hours: 72
     vote_recipients:
       to: dev@maka.apache.org

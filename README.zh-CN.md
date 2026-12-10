@@ -50,6 +50,19 @@ target/release/maka desktop
 
 macOS 构建会在 `maka` 同级目录生成 `Maka.app`，Windows 产物带 `.exe` 后缀。终端与桌面壳层共用同一套 NSH 工作台并连接同一个 Host——关闭窗口只是断开前端，已接纳的后台任务会继续跑完。
 
+### Linux 说明
+
+- **支持的发行版**：Ubuntu 24.04+、Debian 13+、Fedora 40+ 以及较新的滚动发行版（如 Arch Linux）。Rocky Linux 9 / RHEL 9 等较旧企业发行版自带的 GLib/Pango/GTK4 版本过低，且 `bubblewrap` 仍为 0.6.3，无法编译 `maka-desktop-shell` 或运行 Linux 沙箱。
+- **桌面端完整构建依赖**：编译 `maka-desktop-shell` 需要 **GLib**、**Pango（≥ 1.50）**、**GTK4（≥ 4.14）** 开发包（如 Debian/Ubuntu 的 `libgtk-4-dev` 或 Fedora 的 `gtk4-devel`，会自动带出 GLib 与 Pango 开发头文件），以及 [`scripts/rust/README.zh-CN.md`](scripts/rust/README.zh-CN.md) 中列出的 X11/Wayland/Fontconfig/FreeType/`libclang` 开发库。
+- **沙箱运行依赖**：受管命令沙箱（[`platform/sandbox/src/linux.rs`](platform/sandbox/src/linux.rs)）要求 `/usr/bin/bwrap`（`bubblewrap`）支持 `--disable-userns`（0.9.0+ 引入，推荐 0.11+；Rocky Linux 9 自带的 0.6.3 不支持该参数）。
+- **纯 CLI 编译（不编 `maka-desktop-shell`）**：执行 `just setup` 后，如不需要桌面壳层（无需 GLib/Pango/GTK4），可仅编译 CLI 与 Python worker：
+
+```sh
+cargo build --release --locked -p maka-cli -p maka-python-runtime
+```
+
+无桌面环境的服务器可追加 `--no-default-features`，一并跳过依赖 X11 开发库的 Linux `native-desktop` Computer Use 特性。
+
 在 WSL 环境下，`just run` 默认不编译 Linux 本地 `native-desktop` 驱动，Computer Use 会桥接到宿主机 Windows 桌面。源码运行时需通过 `MAKA_CUA_WINDOWS_EXECUTABLE` 指定同版本 Windows `maka.exe` 的 WSL 绝对路径，详见 [Computer Use](platform/computer-use/README.zh-CN.md)。
 
 ## 目录结构
