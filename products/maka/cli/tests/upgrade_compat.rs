@@ -4597,6 +4597,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             let mut saw_layout_v3_request = false;
             let mut saw_historical_provenance = false;
             let mut saw_continuation_provenance = false;
+            let mut saw_continuation_source = false;
             for db in dbs {
                 let conn =
                     Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -4687,6 +4688,40 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                             )
                         });
                     saw_historical_provenance = true;
+                }
+                let mut input_stmt = conn
+                    .prepare(
+                        "SELECT r.run, maka_content_text(i.payload, i.encoding)
+                         FROM agent_run_specs r
+                         JOIN contents s ON s.id = r.spec_content_id
+                         JOIN contents i ON i.content_sha256 =
+                           json_extract(maka_content_text(s.payload, s.encoding), '$.input.digest')",
+                    )
+                    .unwrap();
+                let run_inputs: Vec<(String, String)> = input_stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                for (run, raw) in run_inputs {
+                    let input: Value = serde_json::from_str(&raw).unwrap();
+                    for source in input
+                        .get("source_messages")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        let decoded: maka_agent_facts::message::RootSourceMessage =
+                            serde_json::from_value(source.clone()).unwrap_or_else(|e| {
+                                panic!("run {run} RootSourceMessage must decode after upgrade: {e}: {source}")
+                            });
+                        assert!(
+                            !decoded.from_channel
+                                && serde_json::to_value(&decoded).unwrap().get("from_channel").is_none(),
+                            "run {run} non-channel RootSourceMessage must keep its persisted shape: {source}"
+                        );
+                        saw_continuation_source |= run == continuation_run_id;
+                    }
                 }
                 let mut stmt = conn
                     .prepare(
@@ -4789,6 +4824,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert!(
                 saw_historical_provenance,
                 "historical capsule must retain readable RequestContextEvidence provenance across upgrade"
+            );
+            assert!(
+                saw_continuation_source,
+                "post-upgrade continuation run {continuation_run_id} must record and decode its RootSourceMessage"
             );
             assert!(
                 saw_continuation_provenance,

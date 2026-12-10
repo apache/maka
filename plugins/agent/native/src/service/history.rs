@@ -1495,6 +1495,7 @@ mod readable_context_tail_tests {
                 submitted_placement: Placement::CurrentTurn,
                 disposition: MessageDisposition::TurnStarted,
                 submitted_intent: None,
+                from_channel: false,
             };
             let input = ContentBlob::json(&RunInput::Message {
                 content,

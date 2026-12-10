@@ -163,12 +163,6 @@ fn messages_prefix(session: &str) -> String {
 fn message_key(session: &str, sequence: u64) -> String {
     format!("{}{sequence:020}", messages_prefix(session))
 }
-fn channel_message_key(session: &str, message_id: &str) -> String {
-    format!(
-        "channel/{session}/message/{}",
-        hex::encode(Sha256::digest(message_id.as_bytes()))
-    )
-}
 
 mod publication;
 mod wake;
@@ -459,69 +453,6 @@ impl Bot {
                 Err(error) => return Err(storage(error)),
             }
         }
-    }
-    /// Record a message dispatched from an external IM channel before it enters the queue.
-    pub(super) async fn record_channel_message(
-        &self,
-        session: &str,
-        message_id: &str,
-    ) -> Result<(), StoreError> {
-        let key = channel_message_key(session, message_id);
-        loop {
-            let (revision, existing) = self.read::<serde_json::Value>(&key).await?;
-            if existing.is_some() {
-                return Ok(());
-            }
-            match self
-                .storage
-                .batch(vec![Mutation {
-                    key: key.clone(),
-                    expected_revision: revision,
-                    data: Data::Present(serde_json::json!({})),
-                }])
-                .await
-            {
-                Ok(_) => return Ok(()),
-                Err(StoreError::Conflict { .. }) => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    pub(super) async fn forget_channel_message(
-        &self,
-        session: &str,
-        message_id: &str,
-    ) -> Result<(), StoreError> {
-        let key = channel_message_key(session, message_id);
-        loop {
-            let Some(record) = self.storage.read(key.clone()).await? else {
-                return Ok(());
-            };
-            match self
-                .storage
-                .batch(vec![Mutation {
-                    key: key.clone(),
-                    expected_revision: Some(record.revision),
-                    data: Data::Deleted,
-                }])
-                .await
-            {
-                Ok(_) => return Ok(()),
-                Err(StoreError::Conflict { .. }) => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    pub(super) async fn is_channel_message(
-        &self,
-        session: &str,
-        message_id: &str,
-    ) -> Result<bool, StoreError> {
-        Ok(self
-            .storage
-            .read(channel_message_key(session, message_id))
-            .await?
-            .is_some())
     }
     /// Advance the read cursor; a stale acknowledgement leaves it where it is.
     async fn mark_read(&self, session: &str, through: u64) -> Result<(), StoreError> {
@@ -1163,24 +1094,6 @@ impl Owner {
         }
         self.bot.load().await.map_err(|error| error.to_string())?;
         Ok(self.bot.is(session))
-    }
-    pub(crate) async fn is_channel_message(
-        &self,
-        session: &str,
-        message_id: &str,
-    ) -> Result<bool, String> {
-        if self
-            .bot
-            .is_channel_message(session, message_id)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(true);
-        }
-        self.configuration
-            .channel_inbox_contains_message(session.to_owned(), message_id.to_owned())
-            .await
-            .map_err(|error| error.to_string())
     }
     pub(crate) async fn has_bot_history(&self, session: &str) -> Result<bool, String> {
         self.bot.is_or_was(session).await

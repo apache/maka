@@ -257,6 +257,7 @@ impl Owner {
                                 submitted_placement: Placement::CurrentTurn,
                                 disposition: MessageDisposition::TurnStarted,
                                 submitted_intent: None,
+                                from_channel: false,
                             };
                             self.enqueue_background(
                                 &session,

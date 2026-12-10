@@ -578,24 +578,7 @@ impl Owner {
                 execution: execution.clone(),
                 hop_count: self.caller_room_hop(execution, None).await?,
             }),
-            None => {
-                // Record channel provenance before enqueueing so Bot settings guards
-                // cannot race with post-send channel_inbox_submitted updates.
-                if self.is_bot_session(&input.session_id).await?
-                    && self
-                        .configuration
-                        .channel_inbox_contains_operation(operation.operation)
-                        .await
-                        .map_err(|error| error.to_string())?
-                {
-                    let message_id = maka_operation_id::message_id(key);
-                    self.bot
-                        .record_channel_message(&input.session_id, &message_id)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                }
-                None
-            }
+            None => None,
         };
         self.prepare_agent_send(input, message, origin, key, operation, parent)
             .await
@@ -742,6 +725,14 @@ impl Owner {
             }
             Err(error) => return Err(error.into()),
         };
+        let from_channel = origin.is_none()
+            && self.settings.bot
+            && self.bot.is(&id)
+            && self
+                .configuration
+                .channel_inbox_contains_operation(operation.operation)
+                .await
+                .map_err(|error| error.to_string())?;
         let initial_steering = active.is_some() && matches!(active_delivery, ActiveDelivery::Steer);
         if !initial_steering {
             self.check_pinned_model(&id, &basis)?;
@@ -891,6 +882,7 @@ impl Owner {
                     unprepared,
                     Some((message, required_tools)),
                     origin,
+                    from_channel,
                     key,
                     view,
                     &basis,
@@ -933,6 +925,7 @@ impl Owner {
                 MessageDisposition::TurnStarted
             },
             submitted_intent: None,
+            from_channel,
         };
         let message_id = source.message.message_id.clone();
         let (request, contents) = self

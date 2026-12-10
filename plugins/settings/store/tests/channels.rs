@@ -2600,7 +2600,7 @@ async fn inbound_reply_uses_reply_target_rotated_by_proactive_delivery() {
 }
 
 #[tokio::test]
-async fn channel_inbox_provenance_queries_track_operations_and_submitted_messages() {
+async fn channel_inbox_contains_operation_identifies_admitted_messages() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigurationStore::for_root(support::root(dir.path()))
         .await
@@ -2608,48 +2608,26 @@ async fn channel_inbox_provenance_queries_track_operations_and_submitted_message
     let dep = Uuid::new_v4();
     let ch = Uuid::new_v4();
     let inst = InstanceId(vec![Uuid::new_v4()]);
-
-    assert_eq!(
-        store
-            .save_channel(dep, save_req(ch, inst, 0, CredentialAction::Keep), None)
-            .await
-            .unwrap(),
-        Updated::Applied {
-            revision: 1,
-            generation: 1,
-        }
-    );
-    assert_eq!(
-        store
-            .pair_channel(dep, pair_req(ch, 1, PairingDecision::Approved))
-            .await
-            .unwrap(),
-        Updated::Applied {
-            revision: 2,
-            generation: 1,
-        }
-    );
-
-    let Admission::Accepted { sequence, .. } = store
-        .channel_admit(
-            dep,
-            PROVIDER_A.into(),
-            ch,
-            1,
-            msg("ext-prov-1", "change my language"),
-        )
+    store
+        .save_channel(dep, save_req(ch, inst, 0, CredentialAction::Keep), None)
         .await
-        .unwrap()
-    else {
-        panic!("expected accepted admission");
-    };
+        .unwrap();
+    store
+        .pair_channel(dep, pair_req(ch, 1, PairingDecision::Approved))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("ext-prov-1", "hi"))
+            .await
+            .unwrap(),
+        Admission::Accepted { .. }
+    ));
     let pending = store
         .channel_pending_inbox(dep, ch, 1)
         .await
         .unwrap()
         .expect("pending inbox");
-
-    // Operation is durably identifiable BEFORE channel_inbox_submitted records agent_message_id.
     assert!(
         store
             .channel_inbox_contains_operation(pending.operation_id)
@@ -2659,39 +2637,6 @@ async fn channel_inbox_provenance_queries_track_operations_and_submitted_message
     assert!(
         !store
             .channel_inbox_contains_operation(Uuid::new_v4())
-            .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .channel_inbox_contains_message("s-bot-1".into(), "msg-prov-1".into())
-            .await
-            .unwrap()
-    );
-
-    assert!(
-        store
-            .channel_inbox_submitted(
-                dep,
-                ch,
-                1,
-                sequence,
-                "s-bot-1".into(),
-                "msg-prov-1".into(),
-                0
-            )
-            .await
-            .unwrap()
-    );
-    assert!(
-        store
-            .channel_inbox_contains_message("s-bot-1".into(), "msg-prov-1".into())
-            .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .channel_inbox_contains_message("s-bot-1".into(), "msg-other".into())
             .await
             .unwrap()
     );

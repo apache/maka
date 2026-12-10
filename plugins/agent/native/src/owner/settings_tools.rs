@@ -569,11 +569,7 @@ async fn prepare_mutation_policy(
     for source in &source_messages {
         if let Some(origin) = &source.message.origin {
             provenances.push(TurnMessageProvenance::NonHuman(origin.clone()));
-        } else if is_bot
-            && owner
-                .is_channel_message(&spec.session_id, &source.message.message_id)
-                .await?
-        {
+        } else if source.from_channel {
             provenances.push(TurnMessageProvenance::Channel);
         } else {
             provenances.push(TurnMessageProvenance::LocalInteractiveHuman);
@@ -864,7 +860,7 @@ mod tests {
     use maka_capabilities::call::Identity;
     use maka_config::channels::{
         Admission, CredentialAction, FeedbackStage, Incoming, OutboxPullResult, Pair,
-        PairingDecision, Save, Updated,
+        PairingDecision, Remove, Save, Updated,
     };
     use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
     use maka_event_log::{
@@ -876,8 +872,8 @@ mod tests {
         host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
     };
     use maka_mock_ai::{
-        ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRole, TurnPlan,
-        Usage,
+        ControlPlaneConfig, FinishReason, MockAiBuilder, MockAiServer, ModelEntry,
+        NormalizedRequest, NormalizedRole, TurnPlan, Usage,
     };
     use maka_packages::Package;
     use maka_plugin_core::composition::InstanceId;
@@ -888,6 +884,7 @@ mod tests {
     };
     use maka_sandbox::Sandbox;
     use std::collections::BTreeMap;
+    use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -916,7 +913,6 @@ mod tests {
             network: maka_sandbox::Network::Allowed,
         };
 
-        // Ordinary sessions
         assert!(matches!(
             evaluate_workspace_policy(&ro_sandbox, WorkspaceAccess::DangerFullAccess, false),
             SettingsMutationPolicy::Denied(_)
@@ -938,7 +934,6 @@ mod tests {
             SettingsMutationPolicy::AllowDirect
         );
 
-        // MakaBot: ReadOnly is denied; DangerFullAccess STILL forces RequireApproval.
         assert!(matches!(
             evaluate_workspace_policy(&ro_sandbox, WorkspaceAccess::DangerFullAccess, true),
             SettingsMutationPolicy::Denied(_)
@@ -961,7 +956,6 @@ mod tests {
         };
         assert!(classify_run_entry(&RunOrigin::Local, &message_trigger, None).is_ok());
         assert!(classify_run_entry(&RunOrigin::Local, &message_trigger, Some("parent-1")).is_err());
-        // Continuation / CheckpointHandoff must be resolved to their root Run before entry approval.
         assert!(
             classify_run_entry(
                 &RunOrigin::Local,
@@ -1006,7 +1000,6 @@ mod tests {
             .is_err()
         );
 
-        // Turn message provenance classification: empty provenances fail closed.
         assert!(matches!(
             classify_turn_messages(&[], SettingsMutationPolicy::AllowDirect),
             SettingsMutationPolicy::Denied(_)
@@ -1023,7 +1016,6 @@ mod tests {
             SettingsMutationPolicy::AllowDirect
         );
 
-        // Lossless approval value formatting preserves long tails and newlines verbatim.
         let shared_prefix = "x".repeat(80);
         let before_long = Value::String(format!("{shared_prefix} original-tail"));
         let after_long = Value::String(format!("{shared_prefix} injected-tail"));
@@ -1089,7 +1081,6 @@ mod tests {
             ),
             SettingsMutationPolicy::Denied(reason) if reason == CHANNEL_DENIED_REASON
         ));
-        // Mixed non-human + IM channel still lacks local desktop confirmation -> Denied.
         assert!(matches!(
             classify_turn_messages(
                 &[
@@ -1102,8 +1093,6 @@ mod tests {
             ),
             SettingsMutationPolicy::Denied(_)
         ));
-        // Mixed worker/discovery notification + local interactive human -> forced RequireApproval
-        // (never AllowDirect, never falsely denied).
         assert_eq!(
             classify_turn_messages(
                 &[
@@ -1197,20 +1186,11 @@ mod tests {
         );
     }
 
-    fn test_pkg(id: &str, declaration: Declaration) -> Package {
-        let manifest = json!({
-            "schemaVersion": 1,
-            "id": id,
-            "displayName": id,
-            "description": "test",
-            "application": declaration,
-        });
-        let files = BTreeMap::from([(
-            "maka.extension.json".into(),
-            serde_json::to_vec(&manifest).expect("manifest json"),
-        )]);
-        Package::new(files).expect("test package")
-    }
+    type Policy = maka_agent_facts::configuration::policy::RuntimePolicySnapshot;
+
+    const MODEL: &str = "settings-fixture";
+    const AGENT_KEY: Uuid = Uuid::from_u128(0xB071);
+    const GATEWAY_KEY: Uuid = Uuid::from_u128(0x6A71);
 
     fn returned_result(
         reply: &maka_plugin_core::operation::OperationReply,
@@ -1234,224 +1214,184 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn settings_tools_boundary_approval_denial_full_access_and_child_rejection() {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let captured_tool_results: Arc<AsyncMutex<Vec<String>>> =
-                Arc::new(AsyncMutex::new(Vec::new()));
-            let calls = Arc::new(AtomicUsize::new(0));
-            let (full_step1_tx, full_step1_rx) = oneshot::channel::<()>();
-            let full_step1_tx = Arc::new(AsyncMutex::new(Some(full_step1_tx)));
-            let (full_steered_tx, full_steered_rx) = oneshot::channel::<()>();
-            let full_steered_rx = Arc::new(AsyncMutex::new(Some(full_steered_rx)));
-            let full_session_slot: Arc<AsyncMutex<Option<String>>> = Arc::new(AsyncMutex::new(None));
-            let mock = MockAiBuilder::new()
-                .control(ControlPlaneConfig {
-                    models: vec![ModelEntry::simple("settings-fixture")],
-                    ..Default::default()
-                })
-                .handler_async({
-                    let calls = calls.clone();
-                    let captured = captured_tool_results.clone();
-                    let full_step1_tx = full_step1_tx.clone();
-                    let full_steered_rx = full_steered_rx.clone();
-                    let full_session_slot = full_session_slot.clone();
-                    move |request, _ctx| {
-                        let calls = calls.clone();
-                        let captured = captured.clone();
-                        let full_step1_tx = full_step1_tx.clone();
-                        let full_steered_rx = full_steered_rx.clone();
-                        let full_session_slot = full_session_slot.clone();
-                        async move {
-                            let n = calls.fetch_add(1, Ordering::SeqCst);
-                            let last_tool = request
-                                .messages
-                                .last()
-                                .filter(|msg| msg.role == NormalizedRole::Tool)
-                                .map(|msg| msg.text.clone());
-                            let user_text = request
-                                .messages
-                                .iter()
-                                .rev()
-                                .find(|msg| msg.role == NormalizedRole::User)
-                                .map(|msg| msg.text.as_str())
-                                .unwrap_or("");
-                            let tools_after_last_user = request
-                                .messages
-                                .iter()
-                                .rposition(|msg| msg.role == NormalizedRole::User)
-                                .map(|pos| {
-                                    request.messages[pos + 1..]
-                                        .iter()
-                                        .filter(|msg| msg.role == NormalizedRole::Tool)
-                                        .count()
-                                })
-                                .unwrap_or(0);
-                            if let Some(result_text) = &last_tool {
-                                captured.lock().await.push(result_text.clone());
-                            }
-                            if user_text.contains("untrusted-session-steer") {
-                                // Step 2 (consumes MessageOrigin::Session steer, last msg is User):
-                                // run SettingsGet so Step 2 completes and becomes a historical step
-                                // omitted by sparse frontiers.
-                                if tools_after_last_user == 0 {
-                                    return Some(
-                                        TurnPlan::new()
-                                            .push_tool_call(
-                                                format!("get-hist-steer-{n}"),
-                                                GET,
-                                                json!({}),
-                                            )
-                                            .with_usage(Usage::new(25, 8))
-                                            .finish(FinishReason::ToolCalls),
-                                    );
-                                }
-                                // Step 3 (no steering of its own): attempt SettingsUpdate -> must require approval!
-                                if tools_after_last_user == 1 {
-                                    return Some(
-                                        TurnPlan::new()
-                                            .push_tool_call(
-                                                format!("upd-hist-steer-{n}"),
-                                                UPDATE,
-                                                json!({ "shell": { "titles": false } }),
-                                            )
-                                            .with_usage(Usage::new(25, 8))
-                                            .finish(FinishReason::ToolCalls),
-                                    );
-                                }
-                                return Some(
-                                    TurnPlan::new()
-                                        .push_text("done")
-                                        .with_usage(Usage::new(20, 8))
-                                        .finish(FinishReason::Stop),
-                                );
-                            }
-                            if let Some(result_text) = last_tool {
-                                if result_text.contains("\"revision\":0")
-                                    && result_text.contains("\"settings\"")
-                                {
-                                    return Some(
-                                        TurnPlan::new()
-                                            .push_tool_call(
-                                                format!("upd-approve-{n}"),
-                                                UPDATE,
-                                                json!({
-                                                    "expectedRevision": 0,
-                                                    "language": "ja"
-                                                }),
-                                            )
-                                            .with_usage(Usage::new(30, 10))
-                                            .finish(FinishReason::ToolCalls),
-                                    );
-                                }
-                                return Some(
-                                    TurnPlan::new()
-                                        .push_text("done")
-                                        .with_usage(Usage::new(20, 8))
-                                        .finish(FinishReason::Stop),
-                                );
-                            }
-                            let plan = if user_text.contains("approve-flow") {
-                                TurnPlan::new()
-                                    .push_tool_call(format!("get-{n}"), GET, json!({}))
-                                    .with_usage(Usage::new(25, 8))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if user_text.contains("deny-flow") {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("upd-deny-{n}"),
-                                        UPDATE,
-                                        json!({
-                                            "expectedRevision": 1,
-                                            "personalization": { "displayName": "Denied Name" }
-                                        }),
-                                    )
-                                    .with_usage(Usage::new(25, 8))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if user_text.contains("full-access-steered-flow") {
-                                if let Some(tx) = full_step1_tx.lock().await.take() {
-                                    let _ = tx.send(());
-                                }
-                                if let Some(rx) = full_steered_rx.lock().await.take() {
-                                    let _ = rx.await;
-                                }
-                                TurnPlan::new()
-                                    .push_tool_call(format!("get-full-s1-{n}"), GET, json!({}))
-                                    .with_usage(Usage::new(25, 8))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if user_text.contains("steer-parent-session") {
-                                let target = full_session_slot
-                                    .lock()
-                                    .await
-                                    .clone()
-                                    .expect("parent session id");
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("steer-parent-{n}"),
-                                        "SessionSend",
-                                        json!({
-                                            "sessionId": target,
-                                            "message": "untrusted-session-steer",
-                                            "delivery": "steer"
-                                        }),
-                                    )
-                                    .with_usage(Usage::new(25, 8))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if user_text.contains("full-access-flow") {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("upd-direct-{n}"),
-                                        UPDATE,
-                                        json!({
-                                            "expectedRevision": 2,
-                                            "memory": { "agentReadEnabled": true },
-                                            "compactionPrompt": "   "
-                                        }),
-                                    )
-                                    .with_usage(Usage::new(25, 8))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if user_text.contains("spawn-child") {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("spawn-{n}"),
-                                        "SessionCreate",
-                                        json!({
-                                            "title": "Child Worker",
-                                            "labels": [],
-                                            "tools": [GET, UPDATE, "SessionSend"]
-                                        }),
-                                    )
-                                    .with_usage(Usage::new(25, 8))
-                                    .finish(FinishReason::ToolCalls)
-                            } else {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("upd-child-{n}"),
-                                        UPDATE,
-                                        json!({
-                                            "shell": { "titles": false }
-                                        }),
-                                    )
-                                    .with_usage(Usage::new(25, 8))
-                                    .finish(FinishReason::ToolCalls)
-                            };
-                            Some(plan)
-                        }
-                    }
-                })
-                .start()
-                .await
-                .expect("start mock ai");
+    fn tool_call(id: String, name: &str, input: Value) -> Option<TurnPlan> {
+        Some(
+            TurnPlan::new()
+                .push_tool_call(id, name, input)
+                .with_usage(Usage::new(25, 8))
+                .finish(FinishReason::ToolCalls),
+        )
+    }
 
-            let dir = tempfile::tempdir().expect("tempdir");
-            let ws_dir = dir.path().join("ws");
-            std::fs::create_dir_all(&ws_dir).expect("create workspace dir");
+    fn reply(text: &str) -> Option<TurnPlan> {
+        Some(
+            TurnPlan::new()
+                .push_text(text)
+                .with_usage(Usage::new(20, 8))
+                .finish(FinishReason::Stop),
+        )
+    }
+
+    fn last_user(request: &NormalizedRequest) -> &str {
+        request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == NormalizedRole::User)
+            .map_or("", |message| message.text.as_str())
+    }
+
+    fn last_tool(request: &NormalizedRequest) -> Option<&str> {
+        request
+            .messages
+            .last()
+            .filter(|message| message.role == NormalizedRole::Tool)
+            .map(|message| message.text.as_str())
+    }
+
+    fn tools_after_last_user(request: &NormalizedRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .rev()
+            .take_while(|message| message.role != NormalizedRole::User)
+            .filter(|message| message.role == NormalizedRole::Tool)
+            .count()
+    }
+
+    #[derive(Default)]
+    struct Script {
+        calls: AtomicUsize,
+        outputs: AsyncMutex<Vec<String>>,
+        started: AsyncMutex<Option<oneshot::Sender<()>>>,
+        release: AsyncMutex<Option<oneshot::Receiver<()>>>,
+        target: AsyncMutex<Option<String>>,
+    }
+
+    impl Script {
+        fn new() -> (Arc<Self>, oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (started_tx, started_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let script = Self {
+                started: AsyncMutex::new(Some(started_tx)),
+                release: AsyncMutex::new(Some(release_rx)),
+                ..Default::default()
+            };
+            (Arc::new(script), started_rx, release_tx)
+        }
+
+        async fn pause(&self) {
+            if let Some(started) = self.started.lock().await.take() {
+                let _ = started.send(());
+            }
+            if let Some(release) = self.release.lock().await.take() {
+                let _ = release.await;
+            }
+        }
+
+        async fn count(&self, needle: &str) -> usize {
+            self.outputs
+                .lock()
+                .await
+                .iter()
+                .filter(|output| output.contains(needle))
+                .count()
+        }
+
+        async fn wait_for(&self, needle: &str) {
+            while self.count(needle).await == 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+
+    async fn mock_ai<F, Fut>(script: Arc<Script>, plan: F) -> MockAiServer
+    where
+        F: Fn(Arc<Script>, NormalizedRequest, usize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<TurnPlan>> + Send + 'static,
+    {
+        MockAiBuilder::new()
+            .control(ControlPlaneConfig {
+                models: vec![ModelEntry::simple(MODEL)],
+                ..Default::default()
+            })
+            .handler_async(move |request, _| {
+                let n = script.calls.fetch_add(1, Ordering::SeqCst);
+                let output = last_tool(&request).map(str::to_owned);
+                let script = script.clone();
+                let planned = plan(script.clone(), request, n);
+                async move {
+                    if let Some(output) = output {
+                        script.outputs.lock().await.push(output);
+                    }
+                    planned.await
+                }
+            })
+            .start()
+            .await
+            .expect("start mock ai")
+    }
+
+    fn package(id: &str, entry: EntryDeclaration) -> Package {
+        let manifest = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "displayName": id,
+            "description": "test",
+            "application": Declaration {
+                host: Some(entry),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        });
+        Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )]))
+        .expect("test package")
+    }
+
+    fn service_tool(name: &str, method: &str) -> Value {
+        serde_json::to_value(maka_agent_api::contract::ServiceTool {
+            nestable: false,
+            input: Default::default(),
+            presentation: None,
+            title: None,
+            result: maka_agent_api::contract::ToolResult::Json,
+            confirmation: maka_agent_api::contract::ToolConfirmation::Preapproved,
+            name: name.into(),
+            description: name.into(),
+            target: maka_plugin_core::contract::ServiceTarget::Export {
+                name: crate::EXPORT.into(),
+            },
+            method: method.into(),
+        })
+        .expect("service tool")
+    }
+
+    struct Boundary {
+        services: NativeServices,
+        _host: Arc<Host>,
+        config: Arc<ConfigurationStore>,
+        connection_id: String,
+        deployment: Uuid,
+        ws_path: String,
+        _mock: MockAiServer,
+        _temp: tempfile::TempDir,
+    }
+
+    impl Boundary {
+        async fn open(mock: MockAiServer, bot: bool) -> Self {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let ws_dir = temp.path().join("workspace");
+            std::fs::create_dir_all(&ws_dir).expect("workspace dir");
             let root = Arc::new(
                 RootOwner::create(
-                    &dir.path().join("root"),
+                    &temp.path().join("root"),
                     &RootNamespaces {
-                        ownership: dir.path().join("ownership"),
-                        control: dir.path().join("control"),
+                        ownership: temp.path().join("ownership"),
+                        control: temp.path().join("control"),
                     },
                 )
                 .expect("create root"),
@@ -1482,9 +1422,9 @@ mod tests {
                             "provider": provider,
                             "configuration": { "baseUrl": base },
                             "enabled": true,
-                            "enabledModelIds": ["settings-fixture"],
+                            "enabledModelIds": [MODEL],
                             "modelOverrides": {
-                                "settings-fixture": { "contextWindow": 128000, "codeMode": false }
+                                MODEL: { "contextWindow": 128000, "codeMode": false }
                             }
                         }
                     }))
@@ -1537,15 +1477,15 @@ mod tests {
                     .expect("complete login"),
                 LoginCompletion::Committed(_)
             ));
-            let catalog_rev = config.catalog().await.expect("catalog").revision;
+            let catalog_revision = config.catalog().await.expect("catalog").revision;
             assert!(matches!(
                 config
                     .set_default_target(
                         serde_json::from_value(json!({
-                            "expectedCatalogRevision": catalog_rev,
+                            "expectedCatalogRevision": catalog_revision,
                             "target": {
                                 "connectionId": connection.connection_id,
-                                "modelId": "settings-fixture"
+                                "modelId": MODEL
                             }
                         }))
                         .expect("default target"),
@@ -1558,7 +1498,7 @@ mod tests {
             let mut migrations = ROOT_MIGRATIONS.to_vec();
             migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
             let store = Arc::new(
-                RootStore::open(root.clone(), &migrations)
+                RootStore::open(root, &migrations)
                     .await
                     .expect("open root store"),
             );
@@ -1599,53 +1539,54 @@ mod tests {
                 )
                 .expect("insert gateway");
 
-            let agent_pkg = test_pkg(
+            let agent_pkg = package(
                 "test.agent",
-                Declaration {
-                    host: Some(EntryDeclaration {
-                        implementation: Implementation::Native {
-                            implementation: crate::IMPLEMENTATION.into(),
+                EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: crate::IMPLEMENTATION.into(),
+                    },
+                    configuration: crate::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        crate::EXPORT.into(),
+                        Export {
+                            contract: crate::contract(),
+                            availability: Availability::Required,
                         },
-                        configuration: crate::configuration_schema().into(),
-                        imports: BTreeMap::new(),
-                        exports: BTreeMap::from([(
-                            crate::EXPORT.into(),
-                            Export {
-                                contract: crate::contract(),
-                                availability: Availability::Required,
-                            },
-                        )]),
-                    }),
-                    hosts: BTreeMap::new(),
-                    ui: None,
-                    composition: None,
+                    )]),
                 },
             );
-            let gateway_pkg = test_pkg(
+            let gateway_pkg = package(
                 "test.gateway",
-                Declaration {
-                    host: Some(EntryDeclaration {
-                        implementation: Implementation::Native {
-                            implementation: "test.gateway".into(),
+                EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.gateway".into(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::from([(
+                        "agent".into(),
+                        Import {
+                            contract: crate::contract(),
+                            cardinality: Cardinality::One,
                         },
-                        configuration: json!({"type": "object"}).into(),
-                        imports: BTreeMap::from([(
-                            "agent".into(),
-                            Import {
-                                contract: crate::contract(),
-                                cardinality: Cardinality::One,
-                            },
-                        )]),
-                        exports: BTreeMap::new(),
-                    }),
-                    hosts: BTreeMap::new(),
-                    ui: None,
-                    composition: None,
+                    )]),
+                    exports: BTreeMap::new(),
                 },
             );
-
+            let mut values = json!({
+                "permissions": {
+                    "access": "danger_full_access",
+                    "requestPermissions": true
+                },
+                "tools": [
+                    service_tool("SessionCreate", "sessionCreate"),
+                    service_tool("SessionSend", "sessionSend")
+                ]
+            });
+            if bot {
+                values["bot"] = json!(true);
+            }
             let deployment = Uuid::new_v4();
-            let gateway_key = Uuid::from_u128(1);
             let source = store
                 .commit_application(
                     deployment,
@@ -1653,56 +1594,17 @@ mod tests {
                     serde_json::from_value(json!({
                         "instances": {
                             "agent": {
-                                "key": Uuid::from_u128(2),
+                                "key": AGENT_KEY,
                                 "package": { "source": "pinned", "package": agent_pkg.application_ref() },
                                 "usePackage": "host",
-                                "configuration": {
-                                    "values": {
-                                        "permissions": {
-                                            "access": "danger_full_access",
-                                            "requestPermissions": true
-                                        },
-                                        "tools": [
-                                            serde_json::to_value(maka_agent_api::contract::ServiceTool {
-                                                nestable: false,
-                                                input: Default::default(),
-                                                presentation: None,
-                                                title: None,
-                                                result: maka_agent_api::contract::ToolResult::Json,
-                                                confirmation: maka_agent_api::contract::ToolConfirmation::Preapproved,
-                                                name: "SessionCreate".into(),
-                                                description: "Create a child session.".into(),
-                                                target: maka_plugin_core::contract::ServiceTarget::Export {
-                                                    name: crate::EXPORT.into(),
-                                                },
-                                                method: "sessionCreate".into(),
-                                            })
-                                            .expect("SessionCreate tool"),
-                                            serde_json::to_value(maka_agent_api::contract::ServiceTool {
-                                                nestable: false,
-                                                input: Default::default(),
-                                                presentation: None,
-                                                title: None,
-                                                result: maka_agent_api::contract::ToolResult::Json,
-                                                confirmation: maka_agent_api::contract::ToolConfirmation::Preapproved,
-                                                name: "SessionSend".into(),
-                                                description: "Send a message to another session.".into(),
-                                                target: maka_plugin_core::contract::ServiceTarget::Export {
-                                                    name: crate::EXPORT.into(),
-                                                },
-                                                method: "sessionSend".into(),
-                                            })
-                                            .expect("SessionSend tool")
-                                        ]
-                                    }
-                                }
+                                "configuration": { "values": values }
                             },
                             "gateway": {
-                                "key": gateway_key,
+                                "key": GATEWAY_KEY,
                                 "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
                                 "usePackage": "host",
                                 "bindings": {
-                                    "agent": [{"kind": "instance", "path": ["agent"], "export": crate::EXPORT}]
+                                    "agent": [{ "kind": "instance", "path": ["agent"], "export": crate::EXPORT }]
                                 }
                             }
                         }
@@ -1713,22 +1615,16 @@ mod tests {
                 )
                 .await
                 .expect("commit application");
-
             let configuration = HostConfiguration::PublicHost {
                 endpoints: serde_json::from_value(json!({
                     "agent": {
-                        "consumer": [gateway_key],
+                        "consumer": [GATEWAY_KEY],
                         "import": "agent",
                         "grant": {
                             "methods": [
-                                "create",
-                                "sessionCreate",
-                                "send",
-                                "work",
-                                "workReadiness",
-                                "pendingInteractions",
-                                "interaction",
-                                "respond"
+                                "create", "sessionCreate", "openBot", "send", "work", "observe",
+                                "queue", "pendingInteractions", "interaction", "respond",
+                                "execution", "continueRun"
                             ],
                             "recovery": false
                         }
@@ -1744,8 +1640,7 @@ mod tests {
                 )
                 .await
                 .expect("select launch");
-
-            let _host = Host::open_with_options(
+            let host = Host::open_with_options(
                 store,
                 deployment,
                 native,
@@ -1758,211 +1653,289 @@ mod tests {
             )
             .await
             .expect("open host");
-            let services = rx.await.expect("gateway services");
+            Self {
+                services: rx.await.expect("gateway services"),
+                _host: host,
+                config,
+                connection_id: connection.connection_id,
+                deployment,
+                ws_path: ws_dir.to_string_lossy().into_owned(),
+                _mock: mock,
+                _temp: temp,
+            }
+        }
 
-            async fn query_agent(req: &NativeRequest, method: &str, input: Value) -> Value {
-                req.call("agent", 0, method.into(), input, Attachments::new())
-                    .expect("call")
-                    .await
-                    .expect("query response")
-            }
-            async fn mutate_agent(req: &NativeRequest, method: &str, input: Value) -> Value {
-                let reply = req
-                    .mutate(
-                        "agent",
-                        0,
-                        method.into(),
-                        input,
-                        Uuid::new_v4(),
-                        json!({}),
-                        Attachments::new(),
-                    )
-                    .expect("mutate")
-                    .await
-                    .expect("mutate response");
-                returned_result(&reply).expect("mutate result")
-            }
-            let user_req = || {
-                services
-                    .request(
-                        Identity::Remote {
-                            request_id: Uuid::new_v4(),
-                        },
-                        CancellationToken::new(),
-                    )
-                    .expect("user request")
-            };
-            async fn wait_done(services: &NativeServices, session_id: &str, message_id: &str) {
-                let req = services
-                    .request(
-                        Identity::Remote {
-                            request_id: Uuid::new_v4(),
-                        },
-                        CancellationToken::new(),
-                    )
-                    .expect("user request");
-                let target = json!({ "kind": "message", "messageId": message_id });
-                loop {
-                    let work = query_agent(
-                        &req,
-                        "work",
-                        json!({ "sessionId": session_id, "target": target }),
-                    )
-                    .await;
-                    if work["kind"] == "delivered" {
-                        let state = work["execution"]["state"]["kind"].as_str().unwrap_or("");
-                        if state == "completed" {
-                            break;
-                        }
-                        assert!(
-                            matches!(state, "admitted" | "running" | "waiting"),
-                            "unexpected run state: {work}"
-                        );
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-            async fn wait_pending_service_approval(
-                services: &NativeServices,
-                session_id: &str,
-            ) -> Value {
-                let req = services
-                    .request(
-                        Identity::Remote {
-                            request_id: Uuid::new_v4(),
-                        },
-                        CancellationToken::new(),
-                    )
-                    .expect("user request");
-                loop {
-                    let pending = query_agent(
-                        &req,
-                        "pendingInteractions",
-                        json!({ "sessionId": session_id }),
-                    )
-                    .await;
-                    if let Some(entry) = pending["entries"].as_array().and_then(|items| items.first())
-                    {
-                        return entry.clone();
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-            async fn create_ordinary(
-                services: &NativeServices,
-                ws_path: &str,
-                connection_id: &str,
-                title: &str,
-            ) -> String {
-                let req = services
-                    .request(
-                        Identity::Remote {
-                            request_id: Uuid::new_v4(),
-                        },
-                        CancellationToken::new(),
-                    )
-                    .expect("user request");
-                let created = mutate_agent(
-                    &req,
+        fn request(&self) -> NativeRequest {
+            self.services
+                .request(
+                    Identity::Remote {
+                        request_id: Uuid::new_v4(),
+                    },
+                    CancellationToken::new(),
+                )
+                .expect("user request")
+        }
+
+        async fn query(&self, method: &str, input: Value) -> Value {
+            self.request()
+                .call("agent", 0, method.into(), input, Attachments::new())
+                .expect("call")
+                .await
+                .expect("query response")
+        }
+
+        async fn mutate(&self, method: &str, input: Value) -> Value {
+            let reply = self
+                .request()
+                .mutate(
+                    "agent",
+                    0,
+                    method.into(),
+                    input,
+                    Uuid::new_v4(),
+                    json!({}),
+                    Attachments::new(),
+                )
+                .expect("mutate")
+                .await
+                .expect("mutate response");
+            returned_result(&reply).expect("mutate result")
+        }
+
+        async fn policy(&self) -> Policy {
+            self.config.runtime_policy().await.expect("runtime policy")
+        }
+
+        async fn create_session(&self, title: &str) -> String {
+            let created = self
+                .mutate(
                     "create",
                     json!({
                         "title": title,
                         "automaticTitle": false,
                         "labels": [],
                         "tools": [GET, UPDATE, "SessionCreate", "SessionSend"],
-                        "workspace": { "kind": "directory", "path": ws_path },
-                        "backend": {
-                            "kind": "model",
-                            "connectionId": connection_id,
-                            "modelId": "settings-fixture",
-                            "thinkingLevel": null
-                        }
+                        "workspace": { "kind": "directory", "path": self.ws_path },
+                        "backend": self.backend()
                     }),
                 )
                 .await;
-                assert_eq!(created["kind"], "created", "{created}");
-                created["session"]["id"]
-                    .as_str()
-                    .expect("session id")
-                    .to_owned()
+            assert_eq!(created["kind"], "created", "{created}");
+            created["session"]["id"]
+                .as_str()
+                .expect("session id")
+                .to_owned()
+        }
+
+        fn backend(&self) -> Value {
+            json!({
+                "kind": "model",
+                "connectionId": self.connection_id,
+                "modelId": MODEL,
+                "thinkingLevel": null
+            })
+        }
+
+        async fn send(&self, session: &str, message: Value) -> Value {
+            let mut input = json!({ "sessionId": session });
+            match message {
+                Value::String(_) => input["message"] = message,
+                Value::Object(fields) => input.as_object_mut().expect("send input").extend(fields),
+                other => panic!("unsupported send message: {other}"),
             }
+            let sent = self.mutate("send", input).await;
+            assert_eq!(sent["kind"], "queued", "{sent}");
+            sent
+        }
 
-            let ws_path = ws_dir.to_string_lossy().into_owned();
-            let connection_id = connection.connection_id.clone();
+        async fn approval(&self, session: &str) -> (String, String) {
+            loop {
+                let pending = self
+                    .query("pendingInteractions", json!({ "sessionId": session }))
+                    .await;
+                if let Some(entry) = pending["entries"].as_array().and_then(|e| e.first()) {
+                    assert_eq!(entry["kind"], "service_approval", "{entry}");
+                    let request_id = entry["requestId"].as_str().expect("request id").to_owned();
+                    let detail = self
+                        .query(
+                            "interaction",
+                            json!({ "sessionId": session, "requestId": request_id }),
+                        )
+                        .await;
+                    assert_eq!(detail["request"]["toolName"], UPDATE, "{detail}");
+                    assert_eq!(detail["request"]["service"], "settings", "{detail}");
+                    let method = detail["request"]["method"].as_str().expect("method");
+                    return (request_id, method.to_owned());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
 
-            // 1. WorkspaceWrite: SettingsGet -> SettingsUpdate triggers real ServiceApproval -> Allow commits.
-            let session_ww =
-                create_ordinary(&services, &ws_path, &connection_id, "Settings Approval").await;
-            let msg1 = mutate_agent(
-                &user_req(),
-                "send",
-                json!({ "sessionId": session_ww, "message": "approve-flow" }),
+        async fn respond(&self, session: &str, request_id: &str, decision: &str) {
+            let recorded = self
+                .mutate(
+                    "respond",
+                    json!({
+                        "sessionId": session,
+                        "requestId": request_id,
+                        "answer": { "kind": "service_approval", "decision": decision }
+                    }),
+                )
+                .await;
+            assert_eq!(recorded["kind"], "recorded", "{recorded}");
+        }
+
+        async fn decide(&self, session: &str, decision: &str) -> String {
+            let (request_id, method) = self.approval(session).await;
+            self.respond(session, &request_id, decision).await;
+            method
+        }
+
+        async fn wait_done(&self, session: &str, sent: &Value) {
+            let target = json!({ "kind": "message", "messageId": sent["messageId"] });
+            loop {
+                let work = self
+                    .query("work", json!({ "sessionId": session, "target": target }))
+                    .await;
+                if work["kind"] == "delivered" {
+                    let state = work["execution"]["state"]["kind"].as_str().unwrap_or("");
+                    if state == "completed" {
+                        return;
+                    }
+                    assert!(
+                        matches!(state, "admitted" | "running" | "waiting"),
+                        "unexpected run state: {work}"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        async fn wait_idle(&self, session: &str) {
+            loop {
+                let observed = self.query("observe", json!({ "sessionId": session })).await;
+                let queue = self.query("queue", json!({ "sessionId": session })).await;
+                let queued = queue["entries"]
+                    .as_array()
+                    .is_some_and(|entries| !entries.is_empty());
+                if observed["run"].is_null() && !queued {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+
+    async fn ordinary_plan(
+        script: Arc<Script>,
+        request: NormalizedRequest,
+        n: usize,
+    ) -> Option<TurnPlan> {
+        let user = last_user(&request);
+        if user.contains("untrusted-session-steer") {
+            return match tools_after_last_user(&request) {
+                0 => tool_call(format!("get-hist-steer-{n}"), GET, json!({})),
+                1 => tool_call(
+                    format!("upd-hist-steer-{n}"),
+                    UPDATE,
+                    json!({ "shell": { "titles": false } }),
+                ),
+                _ => reply("done"),
+            };
+        }
+        if let Some(output) = last_tool(&request) {
+            if output.contains("\"revision\":0") && output.contains("\"settings\"") {
+                return tool_call(
+                    format!("upd-approve-{n}"),
+                    UPDATE,
+                    json!({ "expectedRevision": 0, "language": "ja" }),
+                );
+            }
+            return reply("done");
+        }
+        if user.contains("approve-flow") {
+            tool_call(format!("get-{n}"), GET, json!({}))
+        } else if user.contains("deny-flow") {
+            tool_call(
+                format!("upd-deny-{n}"),
+                UPDATE,
+                json!({
+                    "expectedRevision": 1,
+                    "personalization": { "displayName": "Denied Name" }
+                }),
             )
-            .await;
-            assert_eq!(msg1["kind"], "queued", "{msg1}");
-            let approval = wait_pending_service_approval(&services, &session_ww).await;
-            assert_eq!(approval["kind"], "service_approval");
-            let request_id = approval["requestId"].as_str().expect("request id").to_owned();
-            let detail = query_agent(
-                &user_req(),
-                "interaction",
-                json!({ "sessionId": session_ww, "requestId": request_id }),
+        } else if user.contains("full-access-steered-flow") {
+            script.pause().await;
+            tool_call(format!("get-full-s1-{n}"), GET, json!({}))
+        } else if user.contains("steer-parent-session") {
+            let target = script.target.lock().await.clone().expect("parent session");
+            tool_call(
+                format!("steer-parent-{n}"),
+                "SessionSend",
+                json!({
+                    "sessionId": target,
+                    "message": "untrusted-session-steer",
+                    "delivery": "steer"
+                }),
             )
-            .await;
-            assert_eq!(detail["request"]["toolName"], UPDATE);
-            assert_eq!(detail["request"]["service"], "settings");
-            assert!(
-                detail["request"]["method"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("language: \"auto\" -> \"ja\"")),
-                "expected diff summary in service approval method: {detail}"
+        } else if user.contains("full-access-flow") {
+            tool_call(
+                format!("upd-direct-{n}"),
+                UPDATE,
+                json!({
+                    "expectedRevision": 2,
+                    "memory": { "agentReadEnabled": true },
+                    "compactionPrompt": "   "
+                }),
+            )
+        } else if user.contains("spawn-child") {
+            tool_call(
+                format!("spawn-{n}"),
+                "SessionCreate",
+                json!({
+                    "title": "Child Worker",
+                    "labels": [],
+                    "tools": [GET, UPDATE, "SessionSend"]
+                }),
+            )
+        } else {
+            tool_call(
+                format!("upd-child-{n}"),
+                UPDATE,
+                json!({ "shell": { "titles": false } }),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_tools_boundary_approval_denial_full_access_and_child_rejection() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (script, started, release) = Script::new();
+            let fx = Boundary::open(mock_ai(script.clone(), ordinary_plan).await, false).await;
+
+            let session_ww = fx.create_session("Settings Approval").await;
+            let approve = fx.send(&session_ww, json!("approve-flow")).await;
+            let method = fx.decide(&session_ww, "allow").await;
+            assert!(method.contains(r#"language: "auto" -> "ja""#), "{method}");
+            fx.wait_done(&session_ww, &approve).await;
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 1);
+            assert_eq!(
+                policy.policy.language,
+                Some(LanguagePreference::from_locale("ja"))
             );
-            let approved = mutate_agent(
-                &user_req(),
-                "respond",
-                json!({
-                    "sessionId": session_ww,
-                    "requestId": request_id,
-                    "answer": { "kind": "service_approval", "decision": "allow" }
-                }),
-            )
-            .await;
-            assert_eq!(approved["kind"], "recorded", "{approved}");
-            wait_done(&services, &session_ww, msg1["messageId"].as_str().unwrap()).await;
-            let snap1 = config.runtime_policy().await.expect("policy after allow");
-            assert_eq!(snap1.revision, 1);
-            assert_eq!(snap1.policy.language, Some(LanguagePreference::from_locale("ja")));
 
-            // 2. WorkspaceWrite: SettingsUpdate -> user denies ServiceApproval -> policy unchanged.
-            let msg2 = mutate_agent(
-                &user_req(),
-                "send",
-                json!({ "sessionId": session_ww, "message": "deny-flow" }),
-            )
-            .await;
-            let approval2 = wait_pending_service_approval(&services, &session_ww).await;
-            let request_id2 = approval2["requestId"].as_str().expect("request id").to_owned();
-            let denied = mutate_agent(
-                &user_req(),
-                "respond",
-                json!({
-                    "sessionId": session_ww,
-                    "requestId": request_id2,
-                    "answer": { "kind": "service_approval", "decision": "deny" }
-                }),
-            )
-            .await;
-            assert_eq!(denied["kind"], "recorded", "{denied}");
-            wait_done(&services, &session_ww, msg2["messageId"].as_str().unwrap()).await;
-            let snap2 = config.runtime_policy().await.expect("policy after deny");
-            assert_eq!(snap2.revision, 1);
-            assert_eq!(snap2.policy.personalization.display_name, "");
+            let deny = fx.send(&session_ww, json!("deny-flow")).await;
+            fx.decide(&session_ww, "deny").await;
+            fx.wait_done(&session_ww, &deny).await;
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 1);
+            assert_eq!(policy.policy.personalization.display_name, "");
 
-            // 3. DangerFullAccess: direct update succeeds without approval (including memory.*).
             assert!(matches!(
-                config
+                fx.config
                     .set_chat_defaults(
-                        snap2.revision,
+                        policy.revision,
                         ChatDefaults {
                             sandbox_mode: SandboxMode::DangerFullAccess,
                         },
@@ -1971,407 +1944,169 @@ mod tests {
                     .expect("set chat defaults"),
                 RuntimePolicyMutationResult::Committed { revision: 2 }
             ));
-            let session_full =
-                create_ordinary(&services, &ws_path, &connection_id, "Settings Full Access").await;
-            let msg3 = mutate_agent(
-                &user_req(),
-                "send",
-                json!({ "sessionId": session_full, "message": "full-access-flow" }),
-            )
-            .await;
-            wait_done(&services, &session_full, msg3["messageId"].as_str().unwrap()).await;
-            let snap3 = config.runtime_policy().await.expect("policy after direct");
-            assert_eq!(snap3.revision, 3);
-            assert!(snap3.policy.memory.agent_read_enabled);
-            assert_eq!(snap3.policy.compaction_prompt, None);
+            let session_full = fx.create_session("Settings Full Access").await;
+            let direct = fx.send(&session_full, json!("full-access-flow")).await;
+            fx.wait_done(&session_full, &direct).await;
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 3);
+            assert!(policy.policy.memory.agent_read_enabled);
+            assert_eq!(policy.policy.compaction_prompt, None);
 
-            // 4. Child session (parent_session_id.is_some()) is denied with PolicyDenied.
-            let msg_spawn = mutate_agent(
-                &user_req(),
-                "send",
-                json!({ "sessionId": session_full, "message": "spawn-child" }),
-            )
-            .await;
-            wait_done(&services, &session_full, msg_spawn["messageId"].as_str().unwrap()).await;
-            let child_id = {
-                let outputs = captured_tool_results.lock().await;
-                outputs
-                    .iter()
-                    .rev()
-                    .find_map(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .and_then(|v| v["session"]["id"].as_str().map(str::to_owned))
-                    .expect("SessionCreate tool output must include child session id")
-            };
-            let msg4 = mutate_agent(
-                &user_req(),
-                "send",
-                json!({ "sessionId": child_id, "message": "child-flow" }),
-            )
-            .await;
-            wait_done(&services, &child_id, msg4["messageId"].as_str().unwrap()).await;
-            let snap4 = config.runtime_policy().await.expect("policy after child");
-            assert_eq!(snap4.revision, 3);
-            assert!(snap4.policy.shell.titles);
-            let tool_outputs = captured_tool_results.lock().await;
-            assert!(
-                tool_outputs
-                    .iter()
-                    .any(|output| output.contains("child or worker sessions")),
-                "expected child session PolicyDenied in tool outputs: {tool_outputs:?}"
-            );
-            drop(tool_outputs);
-
-            // 5. P0 regression guard: Ordinary DangerFullAccess session receiving a non-human
-            // MessageOrigin::Session steer in completed historical Step 2 must NOT AllowDirect in Step 3.
-            *full_session_slot.lock().await = Some(session_full.clone());
-            let msg5 = mutate_agent(
-                &user_req(),
-                "send",
-                json!({ "sessionId": session_full, "message": "full-access-steered-flow" }),
-            )
-            .await;
-            assert_eq!(msg5["kind"], "queued", "{msg5}");
-            full_step1_rx.await.expect("full-access step 1 started");
-            let child_steer = mutate_agent(
-                &user_req(),
-                "send",
-                json!({ "sessionId": child_id, "message": "steer-parent-session" }),
-            )
-            .await;
-            assert_eq!(child_steer["kind"], "queued", "{child_steer}");
-            wait_done(&services, &child_id, child_steer["messageId"].as_str().unwrap()).await;
-            let _ = full_steered_tx.send(());
-
-            // Must pop ServiceApproval (never AllowDirect!) even though Step 2 is historical.
-            let approval5 = wait_pending_service_approval(&services, &session_full).await;
-            assert_eq!(approval5["kind"], "service_approval");
-            let req5 = approval5["requestId"].as_str().expect("req5").to_owned();
-            let denied5 = mutate_agent(
-                &user_req(),
-                "respond",
-                json!({
-                    "sessionId": session_full,
-                    "requestId": req5,
-                    "answer": { "kind": "service_approval", "decision": "deny" }
-                }),
-            )
-            .await;
-            assert_eq!(denied5["kind"], "recorded", "{denied5}");
-            wait_done(&services, &session_full, msg5["messageId"].as_str().unwrap()).await;
-            let snap5 = config
-                .runtime_policy()
+            let spawn = fx.send(&session_full, json!("spawn-child")).await;
+            fx.wait_done(&session_full, &spawn).await;
+            let child = script
+                .outputs
+                .lock()
                 .await
-                .expect("policy after historical untrusted steer");
-            assert_eq!(snap5.revision, 3);
-            assert!(snap5.policy.shell.titles);
+                .iter()
+                .rev()
+                .find_map(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|output| output["session"]["id"].as_str().map(str::to_owned))
+                .expect("SessionCreate output must include child session id");
+            let child_turn = fx.send(&child, json!("child-flow")).await;
+            fx.wait_done(&child, &child_turn).await;
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 3);
+            assert!(policy.policy.shell.titles);
+            assert!(script.count("child or worker sessions").await > 0);
+
+            *script.target.lock().await = Some(session_full.clone());
+            let steered = fx
+                .send(&session_full, json!("full-access-steered-flow"))
+                .await;
+            started.await.expect("full-access step 1 started");
+            let steer = fx.send(&child, json!("steer-parent-session")).await;
+            fx.wait_done(&child, &steer).await;
+            let _ = release.send(());
+            fx.decide(&session_full, "deny").await;
+            fx.wait_done(&session_full, &steered).await;
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 3);
+            assert!(policy.policy.shell.titles);
         })
         .await
         .expect("settings tools boundary test timed out");
+    }
+
+    async fn bot_plan(
+        script: Arc<Script>,
+        request: NormalizedRequest,
+        n: usize,
+    ) -> Option<TurnPlan> {
+        use crate::owner::bot::{SEND_USER, SLEEP};
+        let user = last_user(&request);
+        if !request.tools.iter().any(|tool| tool.name == SEND_USER) {
+            return reply(if user.contains("unattended-worker-job") {
+                "UNATTENDED_WORKER_DONE"
+            } else {
+                "STEERED_WORKER_DONE"
+            });
+        }
+        let any_user = |needle: &str| {
+            request
+                .messages
+                .iter()
+                .any(|m| m.role == NormalizedRole::User && m.text.contains(needle))
+        };
+        let send_user = |text: &str| {
+            tool_call(
+                format!("call-su-{n}"),
+                SEND_USER,
+                json!({ "messageId": format!("su-{n}"), "messages": [{ "text": text }] }),
+            )
+        };
+        let sleep = || tool_call(format!("call-sleep-{n}"), SLEEP, json!({}));
+        let update = |language: &str| {
+            tool_call(
+                format!("call-upd-{n}"),
+                UPDATE,
+                json!({ "language": language }),
+            )
+        };
+
+        if user.contains("bot-steer-change-to-fr") {
+            return match tools_after_last_user(&request) {
+                0 => tool_call(format!("call-steer-get-{n}"), GET, json!({})),
+                1 => update("fr"),
+                _ => sleep(),
+            };
+        }
+        if let Some(output) = last_tool(&request) {
+            if let Ok(value) = serde_json::from_str::<Value>(output)
+                && let Some(worker) = value["session"]["id"].as_str()
+            {
+                let job = if user.contains("bot-spawn-unattended-worker") {
+                    "unattended-worker-job"
+                } else {
+                    "steered-worker-job"
+                };
+                return tool_call(
+                    format!("call-ssend-{n}"),
+                    "SessionSend",
+                    json!({ "sessionId": worker, "message": job }),
+                );
+            }
+            let delivered = (output.contains(r#""messageId""#)
+                && output.contains(r#""kind":"queued""#))
+                || output.contains("Sent ")
+                || output.contains("Already sent:");
+            if delivered || !any_user("channel-change-settings") {
+                return sleep();
+            }
+            if output.contains("messaging channels") {
+                return send_user("Please confirm settings changes in the Maka desktop app.");
+            }
+            return update("es");
+        }
+        if user.contains("bot-approve-full-access") {
+            tool_call(
+                format!("call-bot-upd-allow-{n}"),
+                UPDATE,
+                json!({ "language": "zh-CN", "shell": { "titles": false } }),
+            )
+        } else if user.contains("bot-deny-full-access") {
+            tool_call(
+                format!("call-bot-upd-deny-{n}"),
+                UPDATE,
+                json!({ "personalization": { "displayName": "Blocked" } }),
+            )
+        } else if user.contains("bot-spawn-unattended-worker") {
+            tool_call(
+                format!("call-bot-create-w1-{n}"),
+                "SessionCreate",
+                json!({ "title": "Worker 1: unattended" }),
+            )
+        } else if user.contains("bot-spawn-steered-worker") {
+            tool_call(
+                format!("call-bot-create-w2-{n}"),
+                "SessionCreate",
+                json!({ "title": "Worker 2: steered" }),
+            )
+        } else if user.contains("UNATTENDED_WORKER_DONE") {
+            update("de")
+        } else if user.contains("STEERED_WORKER_DONE") && !any_user("bot-steer-change-to-fr") {
+            script.pause().await;
+            send_user("Worker 2 finished.")
+        } else if any_user("channel-change-settings") {
+            let denied = request
+                .messages
+                .iter()
+                .any(|m| m.role == NormalizedRole::Tool && m.text.contains("messaging channels"));
+            update(if denied { "es" } else { "ko" })
+        } else {
+            sleep()
+        }
     }
 
     #[tokio::test]
     async fn bot_settings_update_requires_confirmation_even_in_full_access_and_guards_unattended_turns()
      {
         tokio::time::timeout(Duration::from_secs(45), async {
-            const TEST_CHANNEL_PROVIDER: &str = "community.channel.settings_boundary";
-
-            let captured_tool_results: Arc<AsyncMutex<Vec<String>>> =
-                Arc::new(AsyncMutex::new(Vec::new()));
-            let calls = Arc::new(AtomicUsize::new(0));
-            let (worker2_wakeup_tx, worker2_wakeup_rx) = oneshot::channel::<()>();
-            let worker2_wakeup_tx = Arc::new(AsyncMutex::new(Some(worker2_wakeup_tx)));
-            let (steer_sent_tx, steer_sent_rx) = oneshot::channel::<()>();
-            let steer_sent_rx = Arc::new(AsyncMutex::new(Some(steer_sent_rx)));
-
-            let mock = MockAiBuilder::new()
-                .control(ControlPlaneConfig {
-                    models: vec![ModelEntry::simple("settings-fixture")],
-                    ..Default::default()
-                })
-                .handler_async({
-                    let calls = calls.clone();
-                    let captured = captured_tool_results.clone();
-                    let worker2_wakeup_tx = worker2_wakeup_tx.clone();
-                    let steer_sent_rx = steer_sent_rx.clone();
-                    move |req, _ctx| {
-                        let calls = calls.clone();
-                        let captured = captured.clone();
-                        let worker2_wakeup_tx = worker2_wakeup_tx.clone();
-                        let steer_sent_rx = steer_sent_rx.clone();
-                        async move {
-                            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                            let last_user_text = req
-                                .messages
-                                .iter()
-                                .rev()
-                                .find(|m| m.role == NormalizedRole::User)
-                                .map(|m| m.text.as_str())
-                                .unwrap_or("");
-                            let last_tool_text = req
-                                .messages
-                                .iter()
-                                .rev()
-                                .find(|m| m.role == NormalizedRole::Tool)
-                                .map(|m| m.text.clone());
-                            let last_is_tool = req
-                                .messages
-                                .last()
-                                .is_some_and(|m| m.role == NormalizedRole::Tool);
-                            if last_is_tool && let Some(text) = &last_tool_text {
-                                captured.lock().await.push(text.clone());
-                            }
-                            let any_user_contains = |needle: &str| {
-                                req.messages
-                                    .iter()
-                                    .any(|m| m.role == NormalizedRole::User && m.text.contains(needle))
-                            };
-                            let is_bot_request = req
-                                .tools
-                                .iter()
-                                .any(|tool| tool.name == crate::owner::bot::SEND_USER);
-
-                            if !is_bot_request {
-                                let reply = if last_user_text.contains("unattended-worker-job") {
-                                    "UNATTENDED_WORKER_DONE"
-                                } else {
-                                    "STEERED_WORKER_DONE"
-                                };
-                                return Some(
-                                    TurnPlan::new()
-                                        .push_text(reply)
-                                        .with_usage(Usage::new(10, 5))
-                                        .finish(FinishReason::Stop),
-                                );
-                            }
-
-                            let send_user = |id: String, msg: &str| {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("call-su-{n}"),
-                                        crate::owner::bot::SEND_USER,
-                                        json!({
-                                            "messageId": id,
-                                            "messages": [{ "text": msg }]
-                                        }),
-                                    )
-                                    .with_usage(Usage::new(10, 5))
-                                    .finish(FinishReason::ToolCalls)
-                            };
-                            let sleep_turn = || {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("call-sleep-{n}"),
-                                        crate::owner::bot::SLEEP,
-                                        json!({}),
-                                    )
-                                    .with_usage(Usage::new(10, 5))
-                                    .finish(FinishReason::ToolCalls)
-                            };
-
-                            let tools_after_last_user = req
-                                .messages
-                                .iter()
-                                .rposition(|m| m.role == NormalizedRole::User)
-                                .map(|pos| {
-                                    req.messages[pos + 1..]
-                                        .iter()
-                                        .filter(|m| m.role == NormalizedRole::Tool)
-                                        .count()
-                                })
-                                .unwrap_or(0);
-
-                            if last_user_text.contains("bot-steer-change-to-fr") {
-                                if tools_after_last_user == 0 {
-                                    // Step 2 (consumes steering): call SettingsGet first so Step 2
-                                    // completes and becomes a historical step omitted by sparse frontiers.
-                                    return Some(
-                                        TurnPlan::new()
-                                            .push_tool_call(
-                                                format!("call-steer-get-{n}"),
-                                                GET,
-                                                json!({}),
-                                            )
-                                            .with_usage(Usage::new(10, 5))
-                                            .finish(FinishReason::ToolCalls),
-                                    );
-                                }
-                                if tools_after_last_user == 1 {
-                                    // Step 3 (after historical Step 2 consumed steering): call SettingsUpdate.
-                                    return Some(
-                                        TurnPlan::new()
-                                            .push_tool_call(
-                                                format!("call-steer-upd-{n}"),
-                                                UPDATE,
-                                                json!({ "language": "fr" }),
-                                            )
-                                            .with_usage(Usage::new(10, 5))
-                                            .finish(FinishReason::ToolCalls),
-                                    );
-                                }
-                                return Some(sleep_turn());
-                            }
-
-                            if last_is_tool {
-                                let tool_text = last_tool_text.as_deref().unwrap_or("");
-                                if let Ok(val) = serde_json::from_str::<Value>(tool_text)
-                                    && let Some(worker_id) = val["session"]["id"].as_str()
-                                {
-                                    let job = if last_user_text.contains("bot-spawn-unattended-worker") {
-                                        "unattended-worker-job"
-                                    } else {
-                                        "steered-worker-job"
-                                    };
-                                    return Some(
-                                        TurnPlan::new()
-                                            .push_tool_call(
-                                                format!("call-ssend-{n}"),
-                                                "SessionSend",
-                                                json!({ "sessionId": worker_id, "message": job }),
-                                            )
-                                            .with_usage(Usage::new(10, 5))
-                                            .finish(FinishReason::ToolCalls),
-                                    );
-                                }
-                                if tool_text.contains(r#""messageId""#) && tool_text.contains(r#""kind":"queued""#) {
-                                    return Some(sleep_turn());
-                                }
-                                if tool_text.contains("Sent ") || tool_text.contains("Already sent:") {
-                                    return Some(sleep_turn());
-                                }
-                                if any_user_contains("channel-change-settings") {
-                                    if tool_text.contains("messaging channels") {
-                                        return Some(send_user(
-                                            format!("chan-reply-{n}"),
-                                            "Please confirm settings changes in the Maka desktop app.",
-                                        ));
-                                    }
-                                    // Continuation after the previous IM channel run slept: attempt
-                                    // SettingsUpdate again so lineage enforcement is exercised.
-                                    return Some(
-                                        TurnPlan::new()
-                                            .push_tool_call(
-                                                format!("call-bot-chan-cont-upd-{n}"),
-                                                UPDATE,
-                                                json!({ "language": "es" }),
-                                            )
-                                            .with_usage(Usage::new(10, 5))
-                                            .finish(FinishReason::ToolCalls),
-                                    );
-                                }
-                                return Some(sleep_turn());
-                            }
-
-                            let plan = if last_user_text.contains("bot-approve-full-access") {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("call-bot-upd-allow-{n}"),
-                                        UPDATE,
-                                        json!({
-                                            "language": "zh-CN",
-                                            "shell": { "titles": false }
-                                        }),
-                                    )
-                                    .with_usage(Usage::new(10, 5))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if last_user_text.contains("bot-deny-full-access") {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("call-bot-upd-deny-{n}"),
-                                        UPDATE,
-                                        json!({
-                                            "personalization": { "displayName": "Blocked" }
-                                        }),
-                                    )
-                                    .with_usage(Usage::new(10, 5))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if last_user_text.contains("bot-spawn-unattended-worker") {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("call-bot-create-w1-{n}"),
-                                        "SessionCreate",
-                                        json!({ "title": "Worker 1: unattended" }),
-                                    )
-                                    .with_usage(Usage::new(10, 5))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if last_user_text.contains("bot-spawn-steered-worker") {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("call-bot-create-w2-{n}"),
-                                        "SessionCreate",
-                                        json!({ "title": "Worker 2: steered" }),
-                                    )
-                                    .with_usage(Usage::new(10, 5))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if last_user_text.contains("UNATTENDED_WORKER_DONE") {
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("call-bot-unattended-upd-{n}"),
-                                        UPDATE,
-                                        json!({ "language": "de" }),
-                                    )
-                                    .with_usage(Usage::new(10, 5))
-                                    .finish(FinishReason::ToolCalls)
-                            } else if last_user_text.contains("STEERED_WORKER_DONE")
-                                && !any_user_contains("bot-steer-change-to-fr")
-                            {
-                                if let Some(tx) = worker2_wakeup_tx.lock().await.take() {
-                                    let _ = tx.send(());
-                                }
-                                if let Some(rx) = steer_sent_rx.lock().await.take() {
-                                    let _ = rx.await;
-                                }
-                                send_user(format!("worker2-done-{n}"), "Worker 2 finished.")
-                            } else if any_user_contains("channel-change-settings") {
-                                // Both the initial IM channel turn and a subsequent Continuation turn
-                                // attempt SettingsUpdate; both must be denied without hanging.
-                                let lang = if req.messages.iter().any(|m| {
-                                    m.role == NormalizedRole::Tool
-                                        && m.text.contains("messaging channels")
-                                }) {
-                                    "es"
-                                } else {
-                                    "ko"
-                                };
-                                TurnPlan::new()
-                                    .push_tool_call(
-                                        format!("call-bot-chan-upd-{n}"),
-                                        UPDATE,
-                                        json!({ "language": lang }),
-                                    )
-                                    .with_usage(Usage::new(10, 5))
-                                    .finish(FinishReason::ToolCalls)
-                            } else {
-                                sleep_turn()
-                            };
-                            Some(plan)
-                        }
-                    }
-                })
-                .start()
-                .await
-                .expect("start mock ai");
-
-            let temp = tempfile::tempdir().expect("tempdir");
-            let ws_dir = temp.path().join("workspace");
-            std::fs::create_dir_all(&ws_dir).expect("workspace dir");
-            let root = Arc::new(
-                RootOwner::create(
-                    &temp.path().join("root"),
-                    &RootNamespaces {
-                        ownership: temp.path().join("ownership"),
-                        control: temp.path().join("control"),
-                    },
-                )
-                .expect("create root"),
-            );
-            let config = Arc::new(
-                ConfigurationStore::for_root(root.clone())
-                    .await
-                    .expect("open config"),
-            );
-            // Configure DangerFullAccess BEFORE opening Bot so Bot runs under DangerFullAccess.
+            const PROVIDER: &str = "community.channel.settings_boundary";
+            let (script, worker_woke, release_worker) = Script::new();
+            let fx = Boundary::open(mock_ai(script.clone(), bot_plan).await, true).await;
             assert!(matches!(
-                config
+                fx.config
                     .set_chat_defaults(
                         0,
                         ChatDefaults {
@@ -2382,590 +2117,91 @@ mod tests {
                     .expect("set full access defaults"),
                 RuntimePolicyMutationResult::Committed { revision: 1 }
             ));
-
-            let provider = json!({
-                "packageId": "maka.providers",
-                "entryId": "maka.providers",
-                "scope": "profile",
-                "name": "openai-compatible"
-            });
-            let base = mock.base_url();
-            let CatalogMutationResult::Committed {
-                connection: Some(connection),
-                ..
-            } = config
-                .create_connection(
-                    serde_json::from_value(json!({
-                        "expectedCatalogRevision": 0,
-                        "connection": {
-                            "slug": "bot-settings-boundary-fixture",
-                            "name": "Bot Settings Boundary Fixture",
-                            "provider": provider,
-                            "configuration": { "baseUrl": base },
-                            "enabled": true,
-                            "enabledModelIds": ["settings-fixture"],
-                            "modelOverrides": {
-                                "settings-fixture": { "contextWindow": 128000, "codeMode": false }
-                            }
-                        }
-                    }))
-                    .expect("connection input"),
+            let opened = fx
+                .mutate(
+                    "openBot",
+                    json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
                 )
-                .await
-                .expect("create connection")
-            else {
-                panic!("expected committed connection");
-            };
-            let LoginPreparation::Ready(login) = config
-                .prepare_oauth_login(
-                    serde_json::from_value(json!({
-                        "expectedCredential": null,
-                        "attemptId": Uuid::new_v4(),
-                        "target": {
-                            "kind": "existing",
-                            "expected": {
-                                "connectionId": connection.connection_id,
-                                "revision": connection.revision,
-                                "provider": provider,
-                                "slug": "bot-settings-boundary-fixture",
-                                "configuration": { "baseUrl": base }
-                            },
-                            "configuration": { "baseUrl": base }
-                        },
-                        "authentication": {
-                            "method": "api-key",
-                            "input": { "apiKey": "settings-test-key" }
-                        }
-                    }))
-                    .expect("login input"),
-                )
-                .await
-                .expect("prepare credential")
-            else {
-                panic!("expected ready login");
-            };
-            assert!(login.claim().await.expect("claim login"));
-            assert!(matches!(
-                login
-                    .complete(
-                        Credential {
-                            secret: "settings-test-key".into(),
-                            refresh_at: None,
-                        },
-                        1,
-                    )
-                    .await
-                    .expect("complete credential"),
-                LoginCompletion::Committed { .. }
-            ));
-            let catalog_rev = config.catalog().await.expect("catalog").revision;
-            assert!(matches!(
-                config
-                    .set_default_target(
-                        serde_json::from_value(json!({
-                            "expectedCatalogRevision": catalog_rev,
-                            "target": {
-                                "connectionId": connection.connection_id,
-                                "modelId": "settings-fixture"
-                            }
-                        }))
-                        .expect("default target"),
-                    )
-                    .await
-                    .expect("set default target"),
-                CatalogMutationResult::Committed { .. }
-            ));
-
-            let mut migrations = ROOT_MIGRATIONS.to_vec();
-            migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
-            let store = Arc::new(
-                RootStore::open(root.clone(), &migrations)
-                    .await
-                    .expect("open root store"),
-            );
-            let data = store.data_writer().expect("data writer");
-            let state = maka_agent_state::Store::new(
-                data.clone(),
-                maka_agent_state::DriverDomain::new(data).expect("driver domain"),
-            )
-            .expect("agent state");
-
-            let (tx, rx) = oneshot::channel::<NativeServices>();
-            let tx = Arc::new(AsyncMutex::new(Some(tx)));
-            let mut native = NativeRegistry::default();
-            crate::provide(
-                &mut native,
-                Arc::new(maka_providers::catalog::Catalog::new(
-                    maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
-                )),
-                state,
-                std::env::current_exe().expect("current exe"),
-            )
-            .expect("provide agent");
-            native
-                .insert(
-                    "test.bot.gateway".into(),
-                    Arc::new(move |ctx, _| {
-                        let tx = tx.clone();
-                        Box::pin(async move {
-                            if let Some(sender) = tx.lock().await.take() {
-                                let _ = sender.send(ctx.services());
-                            }
-                            NativeActivation {
-                                exports: Ok(BTreeMap::new()),
-                                owner: Arc::new(()),
-                            }
-                        })
-                    }),
-                )
-                .expect("insert gateway");
-
-            let agent_pkg = test_pkg(
-                "test.bot.agent",
-                Declaration {
-                    host: Some(EntryDeclaration {
-                        implementation: Implementation::Native {
-                            implementation: crate::IMPLEMENTATION.into(),
-                        },
-                        configuration: crate::configuration_schema().into(),
-                        imports: BTreeMap::new(),
-                        exports: BTreeMap::from([(
-                            crate::EXPORT.into(),
-                            Export {
-                                contract: crate::contract(),
-                                availability: Availability::Required,
-                            },
-                        )]),
-                    }),
-                    hosts: BTreeMap::new(),
-                    ui: None,
-                    composition: None,
-                },
-            );
-            let gateway_pkg = test_pkg(
-                "test.bot.gateway",
-                Declaration {
-                    host: Some(EntryDeclaration {
-                        implementation: Implementation::Native {
-                            implementation: "test.bot.gateway".into(),
-                        },
-                        configuration: json!({"type": "object"}).into(),
-                        imports: BTreeMap::from([(
-                            "agent".into(),
-                            Import {
-                                contract: crate::contract(),
-                                cardinality: Cardinality::One,
-                            },
-                        )]),
-                        exports: BTreeMap::new(),
-                    }),
-                    hosts: BTreeMap::new(),
-                    ui: None,
-                    composition: None,
-                },
-            );
-
-            let deployment = Uuid::new_v4();
-            let agent_key = Uuid::from_u128(0xB071);
-            let gateway_key = Uuid::from_u128(0x6A71);
-            let source = store
-                .commit_application(
-                    deployment,
-                    0,
-                    serde_json::from_value(json!({
-                        "instances": {
-                            "bot": {
-                                "key": agent_key,
-                                "package": { "source": "pinned", "package": agent_pkg.application_ref() },
-                                "usePackage": "host",
-                                "configuration": {
-                                    "values": {
-                                        "bot": true,
-                                        "permissions": {
-                                            "access": "danger_full_access",
-                                            "requestPermissions": true
-                                        },
-                                        "tools": [
-                                            serde_json::to_value(maka_agent_api::contract::ServiceTool {
-                                                nestable: false,
-                                                input: Default::default(),
-                                                presentation: None,
-                                                title: None,
-                                                result: maka_agent_api::contract::ToolResult::Json,
-                                                confirmation: maka_agent_api::contract::ToolConfirmation::Preapproved,
-                                                name: "SessionCreate".into(),
-                                                description: "Create a worker session.".into(),
-                                                target: maka_plugin_core::contract::ServiceTarget::Export {
-                                                    name: crate::EXPORT.into(),
-                                                },
-                                                method: "sessionCreate".into(),
-                                            })
-                                            .expect("SessionCreate tool"),
-                                            serde_json::to_value(maka_agent_api::contract::ServiceTool {
-                                                nestable: false,
-                                                input: Default::default(),
-                                                presentation: None,
-                                                title: None,
-                                                result: maka_agent_api::contract::ToolResult::Json,
-                                                confirmation: maka_agent_api::contract::ToolConfirmation::Preapproved,
-                                                name: "SessionSend".into(),
-                                                description: "Send a task to a worker session.".into(),
-                                                target: maka_plugin_core::contract::ServiceTarget::Export {
-                                                    name: crate::EXPORT.into(),
-                                                },
-                                                method: "sessionSend".into(),
-                                            })
-                                            .expect("SessionSend tool")
-                                        ]
-                                    }
-                                }
-                            },
-                            "gateway": {
-                                "key": gateway_key,
-                                "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
-                                "usePackage": "host",
-                                "bindings": {
-                                    "agent": [{ "kind": "instance", "path": ["bot"], "export": crate::EXPORT }]
-                                }
-                            }
-                        }
-                    }))
-                    .expect("application spec"),
-                    vec![],
-                    vec![agent_pkg, gateway_pkg],
-                )
-                .await
-                .expect("commit application");
-
-            let host_config = HostConfiguration::PublicHost {
-                endpoints: serde_json::from_value(json!({
-                    "agent": {
-                        "consumer": [gateway_key],
-                        "import": "agent",
-                        "grant": {
-                            "methods": [
-                                "openBot",
-                                "send",
-                                "observe",
-                                "queue",
-                                "pendingInteractions",
-                                "interaction",
-                                "respond",
-                                "sessionCreate",
-                                "botOutbox",
-                                "execution",
-                                "continueRun"
-                            ],
-                            "recovery": false
-                        }
-                    }
-                }))
-                .expect("endpoints"),
-                product_methods: Default::default(),
-            };
-            store
-                .select_committed_application_launch(
-                    source,
-                    serde_json::to_value(&host_config).expect("host config json"),
-                )
-                .await
-                .expect("select launch");
-
-            let _host = Host::open_with_options(
-                store.clone(),
-                deployment,
-                native,
-                None,
-                host_config,
-                Options {
-                    lifecycle_mode: LifecycleMode::Ephemeral,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("open host");
-
-            let services = rx.await.expect("gateway services");
-            let user_req = || -> NativeRequest {
-                services
-                    .request(
-                        Identity::Remote {
-                            request_id: Uuid::new_v4(),
-                        },
-                        CancellationToken::new(),
-                    )
-                    .expect("user request")
-            };
-            async fn mutate_agent(req: &NativeRequest, method: &str, input: Value) -> Value {
-                let reply = req
-                    .mutate(
-                        "agent",
-                        0,
-                        method.into(),
-                        input,
-                        Uuid::new_v4(),
-                        json!({}),
-                        Attachments::new(),
-                    )
-                    .expect("mutate")
-                    .await
-                    .expect("mutate response");
-                returned_result(&reply).expect("mutate result")
-            }
-            async fn query_agent(req: &NativeRequest, method: &str, input: Value) -> Value {
-                req.call("agent", 0, method.into(), input, Attachments::new())
-                    .expect("query")
-                    .await
-                    .expect("query result")
-            }
-            async fn wait_idle(services: &NativeServices, session_id: &str) {
-                loop {
-                    let req = services
-                        .request(
-                            Identity::Remote {
-                                request_id: Uuid::new_v4(),
-                            },
-                            CancellationToken::new(),
-                        )
-                        .expect("req");
-                    let obs = query_agent(&req, "observe", json!({ "sessionId": session_id })).await;
-                    let queue = query_agent(&req, "queue", json!({ "sessionId": session_id })).await;
-                    let running = !obs["run"].is_null();
-                    let queued = queue["entries"]
-                        .as_array()
-                        .is_some_and(|entries| !entries.is_empty());
-                    if !running && !queued {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            }
-            async fn wait_pending_service_approval(
-                services: &NativeServices,
-                session_id: &str,
-            ) -> Value {
-                loop {
-                    let req = services
-                        .request(
-                            Identity::Remote {
-                                request_id: Uuid::new_v4(),
-                            },
-                            CancellationToken::new(),
-                        )
-                        .expect("req");
-                    let pending = query_agent(
-                        &req,
-                        "pendingInteractions",
-                        json!({ "sessionId": session_id }),
-                    )
-                    .await;
-                    if let Some(entry) = pending["entries"]
-                        .as_array()
-                        .and_then(|entries| entries.first())
-                        .cloned()
-                    {
-                        return entry;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            }
-
-            let ws_path = ws_dir.to_string_lossy().into_owned();
-            let opened = mutate_agent(
-                &user_req(),
-                "openBot",
-                json!({
-                    "workspace": { "kind": "directory", "path": ws_path }
-                }),
-            )
-            .await;
+                .await;
             assert_eq!(opened["kind"], "opened", "{opened}");
-            let bot_id = opened["sessionId"]
+            let bot = opened["sessionId"]
                 .as_str()
                 .expect("bot session id")
                 .to_owned();
 
-            // A. MakaBot under DangerFullAccess: SettingsUpdate MUST still pop ServiceApproval card!
-            let msg_a = mutate_agent(
-                &user_req(),
-                "send",
-                json!({
-                    "sessionId": bot_id,
-                    "message": "bot-approve-full-access",
-                    "backend": {
-                        "kind": "model",
-                        "connectionId": connection.connection_id,
-                        "modelId": "settings-fixture",
-                        "thinkingLevel": null
-                    }
-                }),
+            fx.send(
+                &bot,
+                json!({ "message": "bot-approve-full-access", "backend": fx.backend() }),
             )
             .await;
-            assert_eq!(msg_a["kind"], "queued", "{msg_a}");
-            let approval_a = wait_pending_service_approval(&services, &bot_id).await;
-            assert_eq!(approval_a["kind"], "service_approval");
-            let req_a = approval_a["requestId"].as_str().expect("req id").to_owned();
-            let detail_a = query_agent(
-                &user_req(),
-                "interaction",
-                json!({ "sessionId": bot_id, "requestId": req_a }),
-            )
-            .await;
-            assert_eq!(detail_a["request"]["toolName"], UPDATE);
-            assert_eq!(detail_a["request"]["service"], "settings");
-            let method_a = detail_a["request"]["method"].as_str().unwrap_or("");
+            let (request_id, method) = fx.approval(&bot).await;
             assert!(
-                method_a.contains(r#"language: "auto" -> "zh-CN""#)
-                    && method_a.contains("shell.titles: true -> false"),
-                "expected multi-field diff in Bot approval card: {detail_a}"
+                method.contains(r#"language: "auto" -> "zh-CN""#)
+                    && method.contains("shell.titles: true -> false"),
+                "{method}"
             );
-            let before_allow = config.runtime_policy().await.expect("policy before allow");
-            assert_eq!(before_allow.revision, 1);
-            assert_eq!(before_allow.policy.language, None);
-            assert!(before_allow.policy.shell.titles);
-
-            let res_a = mutate_agent(
-                &user_req(),
-                "respond",
-                json!({
-                    "sessionId": bot_id,
-                    "requestId": req_a,
-                    "answer": { "kind": "service_approval", "decision": "allow" }
-                }),
-            )
-            .await;
-            assert_eq!(res_a["kind"], "recorded", "{res_a}");
-            wait_idle(&services, &bot_id).await;
-            let after_a = config.runtime_policy().await.expect("policy after allow");
-            assert_eq!(after_a.revision, 2);
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 1);
+            assert_eq!(policy.policy.language, None);
+            assert!(policy.policy.shell.titles);
+            fx.respond(&bot, &request_id, "allow").await;
+            fx.wait_idle(&bot).await;
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 2);
             assert_eq!(
-                after_a.policy.language,
+                policy.policy.language,
                 Some(LanguagePreference::from_locale("zh-CN"))
             );
-            assert!(!after_a.policy.shell.titles);
+            assert!(!policy.policy.shell.titles);
 
-            // B. MakaBot under DangerFullAccess: Deny leaves settings untouched.
-            let msg_b = mutate_agent(
-                &user_req(),
-                "send",
-                json!({ "sessionId": bot_id, "message": "bot-deny-full-access" }),
-            )
-            .await;
-            assert_eq!(msg_b["kind"], "queued", "{msg_b}");
-            let approval_b = wait_pending_service_approval(&services, &bot_id).await;
-            let req_b = approval_b["requestId"].as_str().expect("req id").to_owned();
-            let res_b = mutate_agent(
-                &user_req(),
-                "respond",
-                json!({
-                    "sessionId": bot_id,
-                    "requestId": req_b,
-                    "answer": { "kind": "service_approval", "decision": "deny" }
-                }),
-            )
-            .await;
-            assert_eq!(res_b["kind"], "recorded", "{res_b}");
-            wait_idle(&services, &bot_id).await;
-            let after_b = config.runtime_policy().await.expect("policy after deny");
-            assert_eq!(after_b.revision, 2);
-            assert_eq!(after_b.policy.personalization.display_name, "");
+            fx.send(&bot, json!("bot-deny-full-access")).await;
+            fx.decide(&bot, "deny").await;
+            fx.wait_idle(&bot).await;
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 2);
+            assert_eq!(policy.policy.personalization.display_name, "");
 
-            // C1. Pure unattended worker completion wakeup: SettingsUpdate is immediately PolicyDenied (never hangs).
-            let msg_c1 = mutate_agent(
-                &user_req(),
-                "send",
-                json!({ "sessionId": bot_id, "message": "bot-spawn-unattended-worker" }),
-            )
-            .await;
-            assert_eq!(msg_c1["kind"], "queued", "{msg_c1}");
-            loop {
-                let denied_seen = captured_tool_results
-                    .lock()
-                    .await
-                    .iter()
-                    .any(|output| output.contains("session completion notifications"));
-                if denied_seen {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            wait_idle(&services, &bot_id).await;
-            let after_c1 = config.runtime_policy().await.expect("policy after c1");
-            assert_eq!(after_c1.revision, 2);
+            fx.send(&bot, json!("bot-spawn-unattended-worker")).await;
+            script.wait_for("session completion notifications").await;
+            fx.wait_idle(&bot).await;
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 2);
             assert_eq!(
-                after_c1.policy.language,
+                policy.policy.language,
                 Some(LanguagePreference::from_locale("zh-CN"))
             );
 
-            // C2. Worker wakeup + local user steering message in same Bot turn:
-            // NOT falsely rejected; pops confirmation card and commits upon user approval.
-            let msg_c2 = mutate_agent(
-                &user_req(),
-                "send",
-                json!({ "sessionId": bot_id, "message": "bot-spawn-steered-worker" }),
+            fx.send(&bot, json!("bot-spawn-steered-worker")).await;
+            worker_woke.await.expect("worker wakeup started");
+            fx.send(
+                &bot,
+                json!({ "message": "bot-steer-change-to-fr", "delivery": "steer" }),
             )
             .await;
-            assert_eq!(msg_c2["kind"], "queued", "{msg_c2}");
-            worker2_wakeup_rx.await.expect("worker2 wakeup started");
-            let steer = mutate_agent(
-                &user_req(),
-                "send",
-                json!({
-                    "sessionId": bot_id,
-                    "message": "bot-steer-change-to-fr",
-                    "delivery": "steer"
-                }),
-            )
-            .await;
-            assert_eq!(steer["kind"], "queued", "{steer}");
-            let _ = steer_sent_tx.send(());
-
-            let approval_c2 = wait_pending_service_approval(&services, &bot_id).await;
-            let req_c2 = approval_c2["requestId"].as_str().expect("req id").to_owned();
-            let detail_c2 = query_agent(
-                &user_req(),
-                "interaction",
-                json!({ "sessionId": bot_id, "requestId": req_c2 }),
-            )
-            .await;
-            assert!(
-                detail_c2["request"]["method"]
-                    .as_str()
-                    .is_some_and(|m| m.contains(r#"language: "zh-CN" -> "fr""#)),
-                "expected steered diff in Bot approval card: {detail_c2}"
-            );
-            let res_c2 = mutate_agent(
-                &user_req(),
-                "respond",
-                json!({
-                    "sessionId": bot_id,
-                    "requestId": req_c2,
-                    "answer": { "kind": "service_approval", "decision": "allow" }
-                }),
-            )
-            .await;
-            assert_eq!(res_c2["kind"], "recorded", "{res_c2}");
-            wait_idle(&services, &bot_id).await;
-            let after_c2 = config.runtime_policy().await.expect("policy after c2");
-            assert_eq!(after_c2.revision, 3);
+            let _ = release_worker.send(());
+            let method = fx.decide(&bot, "allow").await;
+            assert!(method.contains(r#"language: "zh-CN" -> "fr""#), "{method}");
+            fx.wait_idle(&bot).await;
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 3);
             assert_eq!(
-                after_c2.policy.language,
+                policy.policy.language,
                 Some(LanguagePreference::from_locale("fr"))
             );
 
-            // D. Real IM channel message -> SettingsUpdate is immediately PolicyDenied (never hangs channel).
             let channel_id = Uuid::new_v4();
             let Updated::Applied {
-                revision: chan_rev,
+                revision: channel_revision,
                 generation,
-            } = config
+            } = fx
+                .config
                 .save_channel(
-                    deployment,
+                    fx.deployment,
                     Save {
                         id: channel_id,
                         expected_revision: 0,
-                        installation_id: InstanceId(vec![agent_key]),
-                        provider_package: TEST_CHANNEL_PROVIDER.into(),
+                        installation_id: InstanceId(vec![AGENT_KEY]),
+                        provider_package: PROVIDER.into(),
                         channel_kind: "settings.boundary".into(),
                         enabled: true,
                         config: json!({}),
@@ -2980,29 +2216,32 @@ mod tests {
             else {
                 panic!("expected applied channel save");
             };
-            assert!(matches!(
-                config
-                    .pair_channel(
-                        deployment,
-                        Pair {
-                            id: channel_id,
-                            expected_revision: chan_rev,
-                            conversation_id: "conv-settings".into(),
-                            sender_id: "user-im".into(),
-                            decision: PairingDecision::Approved,
-                            proactive_enabled: None,
-                        },
-                    )
-                    .await
-                    .expect("pair channel"),
-                Updated::Applied { .. }
-            ));
-            let Admission::Accepted {
-                sequence: chan_seq, ..
-            } = config
+            let Updated::Applied {
+                revision: paired_revision,
+                ..
+            } = fx
+                .config
+                .pair_channel(
+                    fx.deployment,
+                    Pair {
+                        id: channel_id,
+                        expected_revision: channel_revision,
+                        conversation_id: "conv-settings".into(),
+                        sender_id: "user-im".into(),
+                        decision: PairingDecision::Approved,
+                        proactive_enabled: None,
+                    },
+                )
+                .await
+                .expect("pair channel")
+            else {
+                panic!("expected applied channel pairing");
+            };
+            let Admission::Accepted { sequence, .. } = fx
+                .config
                 .channel_admit(
-                    deployment,
-                    TEST_CHANNEL_PROVIDER.into(),
+                    fx.deployment,
+                    PROVIDER.into(),
                     channel_id,
                     generation,
                     Incoming {
@@ -3014,22 +2253,16 @@ mod tests {
                     },
                 )
                 .await
-                .expect("admit channel msg")
+                .expect("admit channel message")
             else {
-                panic!("expected accepted channel msg");
+                panic!("expected accepted channel message");
             };
-
-            let mut watch = config.subscribe_changes().expect("config watch");
-            let (outbox_items, feedback) = loop {
+            let mut watch = fx.config.subscribe_changes().expect("config watch");
+            let items = loop {
                 watch.borrow_and_update();
-                let OutboxPullResult::Ready { items, feedback } = config
-                    .channel_outbox_pull(
-                        deployment,
-                        TEST_CHANNEL_PROVIDER.into(),
-                        channel_id,
-                        generation,
-                        20,
-                    )
+                let OutboxPullResult::Ready { items, feedback } = fx
+                    .config
+                    .channel_outbox_pull(fx.deployment, PROVIDER.into(), channel_id, generation, 20)
                     .await
                     .expect("pull channel outbox")
                 else {
@@ -3038,9 +2271,9 @@ mod tests {
                 if !items.is_empty()
                     && feedback
                         .iter()
-                        .any(|f| f.sequence == chan_seq && f.stage == FeedbackStage::Completed)
+                        .any(|f| f.sequence == sequence && f.stage == FeedbackStage::Completed)
                 {
-                    break (items, feedback);
+                    break items;
                 }
                 tokio::select! {
                     _ = watch.changed() => {}
@@ -3048,79 +2281,59 @@ mod tests {
                 }
             };
             assert!(
-                outbox_items
+                items
                     .iter()
                     .any(|item| item.text.contains("Maka desktop app")),
-                "expected IM reply guiding user to desktop app: {outbox_items:?}, feedback={feedback:?}"
+                "{items:?}"
             );
-            let tool_outputs = captured_tool_results.lock().await;
-            assert!(
-                tool_outputs
-                    .iter()
-                    .any(|output| output.contains("messaging channels")),
-                "expected messaging-channel PolicyDenied in tool outputs: {tool_outputs:?}"
-            );
-            let after_d = config.runtime_policy().await.expect("policy after im");
-            assert_eq!(after_d.revision, 3);
-            assert_eq!(
-                after_d.policy.language,
-                Some(LanguagePreference::from_locale("fr"))
-            );
-            drop(tool_outputs);
+            assert!(script.count("messaging channels").await >= 1);
+            assert_eq!(fx.policy().await.revision, 3);
 
-            // E. P0 regression guard: Continuing the finished IM channel Run (Trigger::Continuation)
-            // must trace lineage back to the IM root Run (even after the transient KV marker was pruned)
-            // and still return PolicyDenied without hanging or mutating settings.
-            wait_idle(&services, &bot_id).await;
-            let obs_d = query_agent(&user_req(), "observe", json!({ "sessionId": bot_id })).await;
-            let source_run_id = obs_d["latestRunId"]
-                .as_str()
-                .expect("latestRunId after IM channel turn")
-                .to_owned();
-            let exec_d = query_agent(
-                &user_req(),
-                "execution",
-                json!({ "sessionId": bot_id, "runId": source_run_id }),
-            )
-            .await;
-            let source_high_water = exec_d["execution"]["highWater"]
-                .as_u64()
-                .expect("execution highWater");
-            let continued = mutate_agent(
-                &user_req(),
-                "continueRun",
-                json!({
-                    "sessionId": bot_id,
-                    "sourceRunId": source_run_id,
-                    "sourceHighWater": source_high_water,
-                    "model": {
-                        "connectionId": connection.connection_id,
-                        "modelId": "settings-fixture",
-                        "serviceTier": null
-                    },
-                    "thinkingLevel": null
-                }),
-            )
-            .await;
+            fx.wait_idle(&bot).await;
+            assert!(matches!(
+                fx.config
+                    .remove_channel(
+                        fx.deployment,
+                        Remove {
+                            id: channel_id,
+                            expected_revision: paired_revision,
+                        },
+                    )
+                    .await
+                    .expect("remove channel"),
+                Updated::Applied { .. }
+            ));
+            let observed = fx.query("observe", json!({ "sessionId": bot })).await;
+            let source_run = observed["latestRunId"].as_str().expect("latestRunId");
+            let execution = fx
+                .query(
+                    "execution",
+                    json!({ "sessionId": bot, "runId": source_run }),
+                )
+                .await;
+            let continued = fx
+                .mutate(
+                    "continueRun",
+                    json!({
+                        "sessionId": bot,
+                        "sourceRunId": source_run,
+                        "sourceHighWater": execution["execution"]["highWater"],
+                        "model": {
+                            "connectionId": fx.connection_id,
+                            "modelId": MODEL,
+                            "serviceTier": null
+                        },
+                        "thinkingLevel": null
+                    }),
+                )
+                .await;
             assert_eq!(continued["kind"], "started", "{continued}");
-            wait_idle(&services, &bot_id).await;
-            let channel_denials = captured_tool_results
-                .lock()
-                .await
-                .iter()
-                .filter(|output| output.contains("messaging channels"))
-                .count();
-            assert!(
-                channel_denials >= 2,
-                "expected Continuation from IM channel run to also return PolicyDenied (saw {channel_denials} denials)"
-            );
-            let after_e = config
-                .runtime_policy()
-                .await
-                .expect("policy after im continuation");
-            assert_eq!(after_e.revision, 3);
+            fx.wait_idle(&bot).await;
+            assert!(script.count("messaging channels").await >= 2);
+            let policy = fx.policy().await;
+            assert_eq!(policy.revision, 3);
             assert_eq!(
-                after_e.policy.language,
+                policy.policy.language,
                 Some(LanguagePreference::from_locale("fr"))
             );
         })
