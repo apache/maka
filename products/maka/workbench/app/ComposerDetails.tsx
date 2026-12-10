@@ -67,10 +67,7 @@ export function ComposerDetails(props: {
   const session = props.session;
   const height = () => windowSize().height / 4;
   const goal = () => session.goal?.view()?.current;
-  const goalBusy = delayed(
-    () => goal()?.status === 'active' || !!goal()?.pending,
-    LOADING_DELAY_MS,
-  );
+  const goalPendingBusy = delayed(() => !!goal()?.pending, LOADING_DELAY_MS);
   const sendsBusy = delayed(() => session.sends().some((item) => item.busy), LOADING_DELAY_MS);
   const renderGoal = session.goal ? createGoalContent({ goal: session.goal }) : null;
   const todo = createChecklist(session.checklist, height, session.sessionId);
@@ -94,7 +91,7 @@ export function ComposerDetails(props: {
       shown: () => !!goal() && !goal()!.dismissed,
       mark: () => (
         <If
-          when={goalBusy()}
+          when={goal()?.status === 'active' || goalPendingBusy()}
           else={
             <Icon
               name={
