@@ -42,10 +42,8 @@ uuid.workspace = true
 embed-resource = "3.0"
 
 [target.'cfg(unix)'.dependencies]
-maka-process.workspace = true
-
-[target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
+maka-process.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux.workspace = true

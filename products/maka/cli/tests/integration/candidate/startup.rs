@@ -42,7 +42,7 @@ fn wsl_stdio_starts_host_with_the_login_shell_path() {
             .arg(maka_wsl_bridge::HELPER)
             .arg(&fixture.root)
             .env("SHELL", shell)
-            .env_remove("TERM")
+            .env("TERM", "xterm-256color")
             .env_remove("COLORTERM")
             .env_remove("MAKA_SKIP_SHELL_ENV")
             .env_remove("MAKA_PROFILE_TEST")

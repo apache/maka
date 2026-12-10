@@ -478,7 +478,14 @@ fn run_direct(explicit_root: Option<PathBuf>) -> Result<(), String> {
     };
     let root = std::path::absolute(&root).map_err(|error| error.to_string())?;
     #[cfg(unix)]
-    let login_path = maka_process::login_path::resolve();
+    let login_path = if ["TERM", "COLORTERM"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        None
+    } else {
+        maka_process::login_path::resolve()
+    };
     // SAFETY: still single-threaded before Tokio or UI backend startup;
     // login_path::resolve runs synchronously without spawning threads.
     unsafe {
