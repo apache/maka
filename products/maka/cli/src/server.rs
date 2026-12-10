@@ -358,8 +358,16 @@ pub(super) struct MirrorSessionsArgs {
 #[derive(Args)]
 pub(super) struct HostJoin {
     server_url: String,
+    /// Invitation token.
+    #[arg(
+        long,
+        required_unless_present = "token_stdin",
+        conflicts_with = "token_stdin"
+    )]
+    token: Option<String>,
+    /// Read the invitation token from stdin until EOF.
     #[arg(long)]
-    token: String,
+    pub(super) token_stdin: bool,
     #[command(flatten)]
     root: crate::args::Root,
     #[arg(long)]
@@ -1008,7 +1016,10 @@ impl HostJoin {
         let request = JoinServer {
             server_url: self.server_url,
             server_urls: Vec::new(),
-            invite: self.token,
+            invite: match self.token {
+                Some(token) => token,
+                None => read_join_token().await?,
+            },
             name: self.name,
             trust,
             no_mirror: self.no_mirror,
@@ -1043,5 +1054,57 @@ impl HostJoin {
         };
         println!("{}", serde_json::to_string(&result)?);
         Ok(())
+    }
+}
+
+pub(super) async fn read_join_token() -> Result<String, HostError> {
+    use std::io::Read;
+
+    const MAX_BYTES: u64 = 4096;
+    tokio::task::spawn_blocking(|| {
+        let mut input = String::new();
+        std::io::stdin()
+            .lock()
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut input)?;
+        if input.len() as u64 > MAX_BYTES {
+            return Err("stdin invitation token exceeds 4096 bytes".into());
+        }
+        let token = input.trim();
+        if !maka_remote_pairing::valid_relay_bearer(token) {
+            return Err("stdin must contain one valid invitation token".into());
+        }
+        Ok(token.to_owned())
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{Parser, error::ErrorKind};
+
+    #[test]
+    fn host_join_requires_exactly_one_token_source() {
+        let args = [
+            "maka",
+            "host",
+            "join",
+            "https://example.com",
+            "--root",
+            "root",
+        ];
+        for (flags, error) in [
+            (&[][..], Some(ErrorKind::MissingRequiredArgument)),
+            (&["--token", "invite"], None),
+            (&["--token-stdin"], None),
+            (
+                &["--token", "invite", "--token-stdin"],
+                Some(ErrorKind::ArgumentConflict),
+            ),
+        ] {
+            let result =
+                crate::args::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied()));
+            assert_eq!(result.err().map(|error| error.kind()), error);
+        }
     }
 }

@@ -69,29 +69,11 @@ impl Connection {
         if let Some(cache) = maka_workbench::note_asset_cache_dir() {
             media_roots.push(cache);
         }
-        Ok(Self::mount(
-            client,
-            directory,
-            #[cfg(not(windows))]
-            endpoint,
-            #[cfg(not(windows))]
-            epoch,
-            runtime,
-            HostFilesystem::Native,
-            media_roots,
-        ))
-    }
-
-    fn mount(
-        client: maka_app_client::Client,
-        directory: PathBuf,
-        #[cfg(not(windows))] endpoint: PathBuf,
-        #[cfg(not(windows))] epoch: Uuid,
-        runtime: Handle,
-        filesystem: HostFilesystem,
-        media_roots: Vec<PathBuf>,
-    ) -> Self {
-        let bindings = Bindings::with_host_filesystem(client, runtime.clone(), filesystem);
+        let bindings =
+            Bindings::with_host_filesystem(client, runtime.clone(), HostFilesystem::Native);
+        bindings.attach_ssh_onboarding(std::sync::Arc::new(
+            crate::ssh_onboarding::DesktopSshOnboarding::new(root.canonical_path()),
+        ));
         let mut config = maka_workbench::configuration_with_media_roots(
             bindings.registry(None),
             runtime,
@@ -101,14 +83,14 @@ impl Connection {
         config.data_dir = Some(directory);
         config.assets = Some(bindings.assets());
         config.chunk_loader = Some(bindings.chunk_loader());
-        Self {
+        Ok(Self {
             bindings,
             config,
             #[cfg(not(windows))]
             endpoint,
             #[cfg(not(windows))]
             epoch,
-        }
+        })
     }
 }
 

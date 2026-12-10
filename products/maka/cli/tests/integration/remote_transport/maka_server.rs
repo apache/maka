@@ -779,6 +779,7 @@ fn local_options(path: &Path) -> MakaServerConfig {
 async fn running_host_joins_and_disconnects_a_revoked_host() {
     timeout(Duration::from_secs(75), async {
         use maka_remote_transport::maka_server::{HeartbeatRequest, RegisteredRootId};
+        use tokio::io::AsyncWriteExt;
 
         let sandbox = Sandbox::new().await.unwrap();
         let mut fixture = CandidateFixture::new(sandbox.root.clone());
@@ -816,13 +817,7 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         assert!(client.directory(admin).await.unwrap().hosts.is_empty());
 
         let invite = client
-            .invite(
-                admin,
-                &InviteRequest {
-                    max_uses: 2,
-                    ..invite_request(InviteRole::Host)
-                },
-            )
+            .invite(admin, &invite_request(InviteRole::Host))
             .await
             .unwrap();
         let mut join = command();
@@ -830,16 +825,34 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
             "host",
             "join",
             origin,
-            "--token",
-            &invite.token,
+            "--token-stdin",
             "--cert-sha256",
             &pin,
             "--name",
             "Live",
             "--root",
         ])
-        .arg(&sandbox.root);
-        let joined = output(join).await;
+        .arg(&sandbox.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+        let mut child = join.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{}\r\n", invite.token).as_bytes())
+            .await
+            .unwrap();
+        drop(stdin);
+        let result = child.wait_with_output().await.unwrap();
+        assert!(!String::from_utf8_lossy(&result.stdout).contains(&invite.token));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(&invite.token));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let joined: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(joined["rootId"], before.root_id);
         let after = Client::status(&socket, Some(before.epoch)).await.unwrap();
         assert_eq!((after.pid, after.epoch), (before.pid, before.epoch));
@@ -856,6 +869,10 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         let retired = DeviceIdentity::generate().unwrap();
         let retired_root: RegisteredRootId = "21".repeat(32).parse().unwrap();
         let retired_peer = retired.public_key().to_string();
+        let invite = client
+            .invite(admin, &invite_request(InviteRole::Host))
+            .await
+            .unwrap();
         let retired_membership = client
             .join_host(
                 &invite.token,

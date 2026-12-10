@@ -38,6 +38,7 @@ mod quick_tools;
 mod remote_access;
 mod resources;
 mod roots;
+mod ssh_onboarding;
 mod system_permission;
 mod terminal;
 mod terminal_grid;
@@ -47,6 +48,7 @@ mod uploads;
 pub use mutation::OriginalMutation;
 pub use permission_window::{PermissionGuide, SystemPermissionWindow};
 pub use roots::{ConnectRoot, RootConnectionState, RootInfo, RootKind, RootSubscription};
+pub use ssh_onboarding::{PreparedSshJoin, SshOnboarding, SshOnboardingInput, SshOnboardingServer};
 
 use maka_app_client::{
     Client, FleetClient, MirrorRequest, RootId, RootMutation, ServerEnrollment, Subscription,
@@ -59,7 +61,7 @@ use nsh_core::{JsonValue, element::System};
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, LazyLock, Mutex as StdMutex},
+    sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock},
 };
 use tokio::runtime::Handle;
 use tokio_util::task::TaskTracker;
@@ -169,7 +171,8 @@ pub struct Bindings {
 type RestartReply = tokio::sync::oneshot::Sender<Result<(), String>>;
 type RestartHandler = Box<dyn Fn(RestartReply) + Send + Sync>;
 struct Owner {
-    restart: std::sync::OnceLock<RestartHandler>,
+    restart: OnceLock<RestartHandler>,
+    ssh_onboarding: OnceLock<Arc<dyn SshOnboarding>>,
     fleet: FleetClient,
     filesystem: HostFilesystem,
     local_root_id: String,
@@ -349,12 +352,17 @@ impl Bindings {
                 reload: Default::default(),
                 staged_images: Default::default(),
                 restart: Default::default(),
+                ssh_onboarding: Default::default(),
                 guide: Default::default(),
                 desktop_owner: None,
                 initial_wsl_distro: StdMutex::new(None),
                 permission_windows: Default::default(),
             }),
         }
+    }
+
+    pub fn attach_ssh_onboarding(&self, provider: Arc<dyn SshOnboarding>) {
+        assert!(self.owner.ssh_onboarding.set(provider).is_ok());
     }
 
     pub fn attach_wsl_provider(
@@ -956,6 +964,22 @@ impl ApplicationHost {
             owner.clone(),
             async move { owner.fleet.mirror(request).await },
         )
+        .await
+    }
+
+    pub fn supports_ssh(&self) -> bool {
+        matches!(self.client, ApplicationClient::Root) && self.owner.ssh_onboarding.get().is_some()
+    }
+
+    pub async fn connect_ssh(
+        this: Instance<Self>,
+        input: SshOnboardingInput,
+    ) -> Result<(), String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            ssh_onboarding::connect(&owner, input).await
+        })
         .await
     }
 

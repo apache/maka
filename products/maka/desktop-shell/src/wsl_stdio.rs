@@ -27,10 +27,7 @@ use maka_host_runtime::{
     application::host::{Channel, Client as HostClient, OpenChannel, default_host_name, discovery},
     ipc,
 };
-use maka_wsl_bridge::{
-    HELPER, Ready,
-    bootstrap::{DefaultTargetSettings, StaticBootstrapSettings, StaticConnectionSettings},
-};
+use maka_wsl_bridge::{HELPER, Ready};
 use std::{fmt, io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -142,77 +139,6 @@ impl DesktopWslProvider {
             override_root,
         }
     }
-
-    async fn load_bootstrap_snapshot(
-        &self,
-    ) -> Result<(StaticBootstrapSettings, Option<maka_network::Policy>), String> {
-        let root = self.local_root.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
-            maka_config::bootstrap_export::read_static_bootstrap_readonly(&root)
-        })
-        .await
-        .map_err(|err| format!("read Windows Host configuration task failed: {err}"))?
-        .map_err(|err| format!("read Windows Host configuration failed: {err}"))?;
-
-        let policy = match snapshot.network {
-            Some(net) => Some(
-                maka_network::Policy::from_host_settings(&net.proxy, net.password.as_deref())
-                    .await
-                    .map_err(|err| format!("build Windows Host network proxy policy: {err}"))?,
-            ),
-            None => None,
-        };
-        let settings = convert_static_export(snapshot.settings);
-        Ok((settings, policy))
-    }
-}
-
-fn convert_static_export(
-    export: maka_config::bootstrap_export::StaticBootstrapExport,
-) -> StaticBootstrapSettings {
-    StaticBootstrapSettings {
-        network_proxy: export
-            .network_proxy
-            .and_then(|v| serde_json::to_value(v).ok()),
-        proxy_password: export.proxy_password,
-        connections: export.connections.map(|list| {
-            list.into_iter()
-                .map(|c| {
-                    let models: Vec<serde_json::Value> = c
-                        .models
-                        .into_iter()
-                        .filter_map(|m| serde_json::to_value(m).ok())
-                        .collect();
-                    let models_fetched_at = (!models.is_empty())
-                        .then_some(c.models_fetched_at)
-                        .flatten();
-                    StaticConnectionSettings {
-                        slug: c.slug,
-                        name: c.name,
-                        provider: c.provider,
-                        configuration: c.configuration,
-                        api_key: c.api_key,
-                        request_headers: c.request_headers,
-                        enabled: c.enabled,
-                        enabled_model_ids: c.enabled_model_ids,
-                        models,
-                        models_fetched_at,
-                        model_overrides: c
-                            .model_overrides
-                            .and_then(|m| serde_json::to_value(m).ok()),
-                        request_body_overlay: c.request_body_overlay,
-                    }
-                })
-                .collect()
-        }),
-        default_target: export.default_target.map(|t| DefaultTargetSettings {
-            slug: t.slug,
-            model_id: t.model_id,
-        }),
-        chat_defaults: export
-            .chat_defaults
-            .and_then(|v| serde_json::to_value(v).ok()),
-    }
 }
 
 impl WslProvider for DesktopWslProvider {
@@ -238,7 +164,8 @@ impl WslProvider for DesktopWslProvider {
     ) -> BoxFuture<'_, maka_app_client::Result<WslConnection>> {
         Box::pin(async move {
             on_progress(WslProgress::Probing);
-            let (static_settings, network_policy) = self.load_bootstrap_snapshot().await?;
+            let (static_settings, network_policy) =
+                crate::bootstrap_snapshot::load_bootstrap_snapshot(&self.local_root).await?;
 
             // Scope CLI launch overrides strictly to the distro they were launched for.
             let is_launch_target = self.override_distro.as_deref() == Some(distro.as_str());
