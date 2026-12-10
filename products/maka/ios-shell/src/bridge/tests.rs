@@ -91,6 +91,7 @@ async fn reserved_secret_fields_and_non_object_credential_inputs_fail_before_hos
         ("settings", "saveCredential"),
         ("settings", "saveUsageCredential"),
         ("settings", "updateNetwork"),
+        ("settings", "channelSave"),
     ] {
         let error = bridge
             .mutate(

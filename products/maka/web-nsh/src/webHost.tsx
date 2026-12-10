@@ -117,15 +117,16 @@ export function settingsSecretAttachments(
   if (endpoint === 'web' && method === 'saveKey') {
     required = true;
     error = 'web.saveKey requires a secret';
-  } else if (endpoint === 'settings' && method === 'updateNetwork') {
+  } else if (endpoint === 'settings' && (method === 'updateNetwork' || method === 'channelSave')) {
+    const label = method === 'channelSave' ? 'channel' : 'network';
     const credential =
       input && typeof input === 'object' ? (input as { credential?: unknown }).credential : null;
     if (credential === 'replace') {
       required = true;
     } else if (credential !== 'keep' && credential !== 'delete') {
-      throw new Error('settings network credential action is invalid');
+      throw new Error(`settings ${label} credential action is invalid`);
     }
-    error = 'settings.updateNetwork accepts a required secret only when replacing its credential';
+    error = `settings.${method} accepts a required secret only when replacing its credential`;
   } else if (
     (endpoint === 'settings' &&
       (method === 'saveCredential' || method === 'saveUsageCredential')) ||
