@@ -86,13 +86,16 @@ impl Catalog {
         let mut work = Vec::new();
         if refresh {
             for runtime in runtimes {
-                let source = self.sources.entry(runtime.clone()).or_insert_with(|| Source {
-                    checked: Instant::now() - Duration::from_secs(30),
-                    refreshing: false,
-                    last_failed: false,
-                    value: None,
-                    latest: None,
-                });
+                let source = self
+                    .sources
+                    .entry(runtime.clone())
+                    .or_insert_with(|| Source {
+                        checked: Instant::now() - Duration::from_secs(30),
+                        refreshing: false,
+                        last_failed: false,
+                        value: None,
+                        latest: None,
+                    });
                 if !source.refreshing && source.checked.elapsed() >= Duration::from_secs(30) {
                     source.refreshing = true;
                     work.push(runtime);
@@ -197,9 +200,9 @@ fn project_status_record(
             let usage_limits = discovered
                 .get("usageLimits")
                 .and_then(Value::as_bool)
-                .unwrap_or_else(|| {
-                    matches!(runtime, ExternalRuntime::Native(n) if n.reports_usage_limits())
-                });
+                .unwrap_or_else(
+                    || matches!(runtime, ExternalRuntime::Native(n) if n.reports_usage_limits()),
+                );
             let mut record = serde_json::json!({
                 "id": runtime.as_str(),
                 "name": display_name,

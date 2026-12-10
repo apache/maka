@@ -4311,20 +4311,5 @@
   "Initializing WSL environment…": "正在初始化 WSL 环境…",
   "Starting WSL Host…": "正在启动 WSL Host…",
   "Back to Windows": "返回 Windows",
-  "Could not connect to WSL.": "无法连接到 WSL。",
-  "Subtool": "子工具",
-  "Subcalls": "子调用",
-  "Compaction": "压缩",
-  "Timing": "计时",
-  "Overview": "概述",
-  "Raw": "原始",
-  "Throughput": "吞吐量",
-  "Generation": "生成",
-  "Turn {n}": "第 {n} 轮",
-  "Request #{n}": "请求 #{n}",
-  "Compaction #{n}": "压缩 #{n}",
-  "Use actual duration on timeline": "按实际耗时显示时间轴",
-  "Reset timeline zoom": "重置时间轴缩放",
-  "{count} records": "{count} 条记录",
-  "Token usage": "用量"
+  "Could not connect to WSL.": "无法连接到 WSL。"
 }

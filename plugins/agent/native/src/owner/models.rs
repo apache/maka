@@ -131,21 +131,21 @@ impl Owner {
                 .and_then(Value::as_str)
                 != Some("unauthenticated")
             {
-                let (source_name, label) =
-                    if let Ok(native) = runtime_id.parse::<maka_agent_api::executor::NativeRuntime>()
-                    {
-                        (
-                            format!("Native CLI · {}", native.name()),
-                            format!("{} · native default", native.name()),
-                        )
-                    } else {
-                        let name = runtime
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(runtime_id);
-                        (format!("ACP · {name}"), format!("{name} · default"))
-                    };
+                let (source_name, label) = if let Ok(native) =
+                    runtime_id.parse::<maka_agent_api::executor::NativeRuntime>()
+                {
+                    (
+                        format!("Native CLI · {}", native.name()),
+                        format!("{} · native default", native.name()),
+                    )
+                } else {
+                    let name = runtime
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(runtime_id);
+                    (format!("ACP · {name}"), format!("{name} · default"))
+                };
                 choices.push(ModelChoice {
                     provider_id: None,
                     service_tiers: Vec::new(),

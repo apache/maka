@@ -86,6 +86,14 @@ impl Observation {
             }
         }
     }
+    pub fn turn_started(&self) {
+        self.turn_active
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn turn_finished(&self) {
+        self.turn_active
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
     pub async fn closed(&self, outcome: Outcome) -> Result<(), Error> {
         self.binding.closed(outcome).await?;
         self.closed.cancel();
@@ -566,34 +574,36 @@ async fn execute_observed(
             )
             .await
         }
-        ExternalRuntime::Native(NativeRuntime::Codex) => match foreground_codex(config, cwd).await {
-            Err(error) => {
-                let error = if cancellation.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    error
-                };
-                fail_without_launch(&observation, owner, error).await
+        ExternalRuntime::Native(NativeRuntime::Codex) => {
+            match foreground_codex(config, cwd).await {
+                Err(error) => {
+                    let error = if cancellation.is_cancelled() {
+                        Error::Cancelled
+                    } else {
+                        error
+                    };
+                    fail_without_launch(&observation, owner, error).await
+                }
+                Ok(server) => {
+                    task_pipe(
+                        owner,
+                        observation.clone(),
+                        server,
+                        Transport::JsonLines,
+                        Some(bridge.clone()),
+                        cancellation.clone(),
+                        codex::Protocol {
+                            request: &request,
+                            journal: running,
+                            output,
+                            bridge,
+                            steering,
+                        },
+                    )
+                    .await
+                }
             }
-            Ok(server) => {
-                task_pipe(
-                    owner,
-                    observation.clone(),
-                    server,
-                    Transport::JsonLines,
-                    Some(bridge.clone()),
-                    cancellation.clone(),
-                    codex::Protocol {
-                        request: &request,
-                        journal: running,
-                        output,
-                        bridge,
-                        steering,
-                    },
-                )
-                .await
-            }
-        },
+        }
     };
     retained.close_admission();
     result

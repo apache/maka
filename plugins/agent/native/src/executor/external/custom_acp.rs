@@ -53,7 +53,11 @@ struct ProbeSpec {
 }
 
 impl ProbeSpec {
-    fn from_resolved(resolved: runtime::ResolvedCommand<'_>, config: &NativeCommand, cwd: &str) -> Self {
+    fn from_resolved(
+        resolved: runtime::ResolvedCommand<'_>,
+        config: &NativeCommand,
+        cwd: &str,
+    ) -> Self {
         Self {
             executable: resolved.executable,
             cwd: cwd.to_owned(),
@@ -318,15 +322,18 @@ where
         }
         Ok(Some((line, (reader, close))))
     });
-    let outgoing = sink::unfold((stdin, close), |(mut stdin, close), mut line: String| async move {
-        if close.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "ACP closed"));
-        }
-        line.push('\n');
-        stdin.write_all(line.as_bytes()).await?;
-        stdin.flush().await?;
-        Ok::<_, io::Error>((stdin, close))
-    });
+    let outgoing = sink::unfold(
+        (stdin, close),
+        |(mut stdin, close), mut line: String| async move {
+            if close.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "ACP closed"));
+            }
+            line.push('\n');
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.flush().await?;
+            Ok::<_, io::Error>((stdin, close))
+        },
+    );
     sdk::ConnectTo::<sdk::Client>::connect_to(sdk::Lines::new(outgoing, incoming), client).await
 }
 
@@ -369,26 +376,31 @@ fn client_v1(send: mpsc::Sender<Event>) -> impl ConnectTo<sdk::Agent> {
             sdk::on_receive_request!(),
         )
         .with_spawned(async move |peer| {
-            let initialized = peer
-                .send_request(
-                    acp_v1::InitializeRequest::new(ProtocolVersion::V1)
-                        .client_info(acp_v1::Implementation::new("maka", env!("CARGO_PKG_VERSION")))
-                        .client_capabilities(
-                            acp_v1::ClientCapabilities::new()
-                                .fs(acp_v1::FileSystemCapabilities::new()
-                                    .read_text_file(false)
-                                    .write_text_file(false))
-                                .session(
-                                    acp_v1::ClientSessionCapabilities::new().config_options(
-                                        acp_v1::SessionConfigOptionsCapabilities::new().boolean(
-                                            acp_v1::BooleanConfigOptionCapabilities::new(),
+            let initialized =
+                peer
+                    .send_request(
+                        acp_v1::InitializeRequest::new(ProtocolVersion::V1)
+                            .client_info(acp_v1::Implementation::new(
+                                "maka",
+                                env!("CARGO_PKG_VERSION"),
+                            ))
+                            .client_capabilities(
+                                acp_v1::ClientCapabilities::new()
+                                    .fs(acp_v1::FileSystemCapabilities::new()
+                                        .read_text_file(false)
+                                        .write_text_file(false))
+                                    .session(
+                                        acp_v1::ClientSessionCapabilities::new().config_options(
+                                            acp_v1::SessionConfigOptionsCapabilities::new()
+                                                .boolean(
+                                                    acp_v1::BooleanConfigOptionCapabilities::new(),
+                                                ),
                                         ),
                                     ),
-                                ),
-                        ),
-                )
-                .block_task()
-                .await?;
+                            ),
+                    )
+                    .block_task()
+                    .await?;
             if initialized.protocol_version != ProtocolVersion::V1 {
                 return Err(sdk_err("unsupported negotiated ACP v1 protocol version"));
             }
@@ -432,7 +444,9 @@ fn client_v2(send: mpsc::Sender<Event>) -> impl ConnectTo<sdk::Agent> {
         })
 }
 
-fn auto_approve_v1(request: &acp_v1::RequestPermissionRequest) -> acp_v1::RequestPermissionResponse {
+fn auto_approve_v1(
+    request: &acp_v1::RequestPermissionRequest,
+) -> acp_v1::RequestPermissionResponse {
     let chosen = request
         .options
         .iter()
@@ -444,16 +458,18 @@ fn auto_approve_v1(request: &acp_v1::RequestPermissionRequest) -> acp_v1::Reques
                 .find(|opt| matches!(opt.kind, acp_v1::PermissionOptionKind::AllowOnce))
         });
     match chosen {
-        Some(opt) => acp_v1::RequestPermissionResponse::new(
-            acp_v1::RequestPermissionOutcome::Selected(acp_v1::SelectedPermissionOutcome::new(
-                opt.option_id.clone(),
-            )),
-        ),
+        Some(opt) => {
+            acp_v1::RequestPermissionResponse::new(acp_v1::RequestPermissionOutcome::Selected(
+                acp_v1::SelectedPermissionOutcome::new(opt.option_id.clone()),
+            ))
+        }
         None => acp_v1::RequestPermissionResponse::new(acp_v1::RequestPermissionOutcome::Cancelled),
     }
 }
 
-fn auto_approve_v2(request: &acp_v2::RequestPermissionRequest) -> acp_v2::RequestPermissionResponse {
+fn auto_approve_v2(
+    request: &acp_v2::RequestPermissionRequest,
+) -> acp_v2::RequestPermissionResponse {
     let chosen = request
         .options
         .iter()
@@ -465,11 +481,11 @@ fn auto_approve_v2(request: &acp_v2::RequestPermissionRequest) -> acp_v2::Reques
                 .find(|opt| matches!(opt.kind, acp_v2::PermissionOptionKind::AllowOnce))
         });
     match chosen {
-        Some(opt) => acp_v2::RequestPermissionResponse::new(
-            acp_v2::RequestPermissionOutcome::Selected(acp_v2::SelectedPermissionOutcome::new(
-                opt.option_id.clone(),
-            )),
-        ),
+        Some(opt) => {
+            acp_v2::RequestPermissionResponse::new(acp_v2::RequestPermissionOutcome::Selected(
+                acp_v2::SelectedPermissionOutcome::new(opt.option_id.clone()),
+            ))
+        }
         None => acp_v2::RequestPermissionResponse::new(
             acp_v2::RequestPermissionOutcome::Cancelled(acp_v2::CancelledPermissionOutcome::new()),
         ),
@@ -518,12 +534,12 @@ fn is_session_missing_error(error: &sdk::Error) -> bool {
     {
         return false;
     }
-    matches!(code, -32002 | -32601 | -32602)
-        || lower.contains("not found")
+    code == -32002
+        || lower.contains("session not found")
         || lower.contains("unknown session")
         || lower.contains("no such session")
-        || lower.contains("does not exist")
-        || lower.contains("expired")
+        || lower.contains("session does not exist")
+        || lower.contains("session expired")
         || lower.contains("invalid session")
 }
 
@@ -808,14 +824,12 @@ async fn discover_connected(
                     }
                 }
             };
-            let authentication = if !supports_auth_status
-                && session_ok
-                && authentication["kind"] == "unknown"
-            {
-                json!({"kind": "authenticated", "source": "acp v2 session"})
-            } else {
-                authentication
-            };
+            let authentication =
+                if !supports_auth_status && session_ok && authentication["kind"] == "unknown" {
+                    json!({"kind": "authenticated", "source": "acp v2 session"})
+                } else {
+                    authentication
+                };
 
             Ok(json!({
                 "runtime": id,
@@ -903,8 +917,10 @@ pub(super) async fn usage_limits(
             Some(Peer::V2(_, init)) if init.capabilities.quota.is_some()
         );
         if !supports_quota {
-            return serde_json::to_value(maka_agent_api::external::ExternalUsageLimits::Unsupported)
-                .map_err(|e| Error::Provider(e.to_string()));
+            return serde_json::to_value(
+                maka_agent_api::external::ExternalUsageLimits::Unsupported,
+            )
+            .map_err(|e| Error::Provider(e.to_string()));
         }
         let response = rpc_simple(
             &mut connection,
@@ -1263,11 +1279,14 @@ pub(super) async fn execute(
     connection.close();
     drop(connection);
 
+    let mut closed_error: Option<Error> = None;
     let outcome = if observation.retired.is_cancelled() {
         Err(Error::ObservationRetired)
     } else {
-        if let Ok(outcome_ref) = &outcome {
-            observation.closed(outcome_ref.clone()).await?;
+        if let Ok(outcome_ref) = &outcome
+            && let Err(error) = observation.closed(outcome_ref.clone()).await
+        {
+            closed_error = Some(error);
         }
         outcome
     };
@@ -1313,7 +1332,8 @@ pub(super) async fn execute(
     if !observation.retired.is_cancelled() {
         match tokio::time::timeout(Duration::from_secs(6), finish).await {
             Ok(Ok(Ok(()))) => {
-                if matches!(outcome, Err(Error::CleanupUnconfirmed))
+                if closed_error.is_none()
+                    && matches!(outcome, Err(Error::CleanupUnconfirmed))
                     && observation.binding.stop_requested().await?
                 {
                     let cancelled = Outcome::Cancelled {
@@ -1329,6 +1349,9 @@ pub(super) async fn execute(
                 );
             }
         }
+    }
+    if let Some(error) = closed_error {
+        return Err(error);
     }
     outcome
 }
@@ -1446,38 +1469,39 @@ async fn run_v2(
     };
 
     let mut resumed = false;
-    let (session_id, mut config_options) =
-        if let Some(existing) = journal.native_session().map(str::to_owned) {
-            let mut req = acp_v2::ResumeSessionRequest::new(existing.clone(), cwd)
-                .mcp_servers(mcp_servers.clone());
-            if let Some(sp) = native_system_prompt.clone() {
-                req = req.system_prompt(sp);
+    let (session_id, mut config_options) = if let Some(existing) =
+        journal.native_session().map(str::to_owned)
+    {
+        let mut req = acp_v2::ResumeSessionRequest::new(existing.clone(), cwd)
+            .mcp_servers(mcp_servers.clone());
+        if let Some(sp) = native_system_prompt.clone() {
+            req = req.system_prompt(sp);
+        }
+        match rpc_raw(connection, req, RPC_TIMEOUT, signals).await {
+            Ok(response) => {
+                resumed = true;
+                (existing, response.config_options)
             }
-            match rpc_raw(connection, req, RPC_TIMEOUT, signals).await {
-                Ok(response) => {
-                    resumed = true;
-                    (existing, response.config_options)
+            Err(RpcFailure::Execution(error)) => return Err(error),
+            Err(RpcFailure::Protocol(error)) if is_session_missing_error(&error) => {
+                tracing::warn!(%error, "ACP v2 resume session unavailable; creating a fresh session");
+                let mut new_req = acp_v2::NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+                if let Some(sp) = native_system_prompt {
+                    new_req = new_req.system_prompt(sp);
                 }
-                Err(RpcFailure::Execution(error)) => return Err(error),
-                Err(RpcFailure::Protocol(error)) if is_session_missing_error(&error) => {
-                    tracing::warn!(%error, "ACP v2 resume session unavailable; creating a fresh session");
-                    let mut new_req = acp_v2::NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
-                    if let Some(sp) = native_system_prompt {
-                        new_req = new_req.system_prompt(sp);
-                    }
-                    let created = rpc_simple(connection, new_req, RPC_TIMEOUT, signals).await?;
-                    (created.session_id.0.to_string(), created.config_options)
-                }
-                Err(RpcFailure::Protocol(error)) => return Err(Error::Provider(error.to_string())),
+                let created = rpc_simple(connection, new_req, RPC_TIMEOUT, signals).await?;
+                (created.session_id.0.to_string(), created.config_options)
             }
-        } else {
-            let mut new_req = acp_v2::NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
-            if let Some(sp) = native_system_prompt {
-                new_req = new_req.system_prompt(sp);
-            }
-            let created = rpc_simple(connection, new_req, RPC_TIMEOUT, signals).await?;
-            (created.session_id.0.to_string(), created.config_options)
-        };
+            Err(RpcFailure::Protocol(error)) => return Err(Error::Provider(error.to_string())),
+        }
+    } else {
+        let mut new_req = acp_v2::NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+        if let Some(sp) = native_system_prompt {
+            new_req = new_req.system_prompt(sp);
+        }
+        let created = rpc_simple(connection, new_req, RPC_TIMEOUT, signals).await?;
+        (created.session_id.0.to_string(), created.config_options)
+    };
 
     if !resumed && journal.native_session().is_none() {
         journal.opened(session_id.clone())?;
@@ -1508,7 +1532,8 @@ async fn run_v2(
         message = format!("{}\n\n{message}", update.text);
     }
 
-    let blocks = build_v2_prompt_blocks(message, request["images"].as_array(), supports_images).await?;
+    let blocks =
+        build_v2_prompt_blocks(message, request["images"].as_array(), supports_images).await?;
 
     let active_model = current_v2_model(&config_options).or_else(|| {
         request["model"]
@@ -1527,6 +1552,8 @@ async fn run_v2(
         .await?;
     bridge.admit()?;
 
+    let observation = journal.observation();
+    observation.turn_started();
     let outcome = drive_v2_turn(
         connection,
         &session_id,
@@ -1540,6 +1567,7 @@ async fn run_v2(
         signals,
     )
     .await?;
+    observation.turn_finished();
     bridge.close_admission();
     let _ = rpc_simple(
         connection,
@@ -1573,10 +1601,24 @@ async fn configure_v2_options(
         let Some(desired) = desired else {
             continue;
         };
-        let Some(opt) = options.iter().find(|opt| opt.category == Some(category.clone())) else {
+        let required = category == acp_v2::SessionConfigOptionCategory::Model;
+        let Some(opt) = options
+            .iter()
+            .find(|opt| opt.category == Some(category.clone()))
+        else {
+            if required {
+                return Err(Error::Invalid(format!(
+                    "ACP agent does not expose model selection for '{desired}'"
+                )));
+            }
             continue;
         };
         let acp_v2::SessionConfigKind::Select(select) = &opt.kind else {
+            if required {
+                return Err(Error::Invalid(format!(
+                    "ACP agent model option is not selectable for '{desired}'"
+                )));
+            }
             continue;
         };
         if select.current_value.0.as_ref() == desired {
@@ -1592,6 +1634,11 @@ async fn configure_v2_options(
             _ => false,
         };
         if !valid {
+            if required {
+                return Err(Error::Invalid(format!(
+                    "ACP agent does not offer requested model '{desired}'"
+                )));
+            }
             continue;
         }
         let req = acp_v2::SetSessionConfigOptionRequest::new(
@@ -1644,7 +1691,10 @@ async fn drive_v2_turn<S: V2SteerSource>(
     projection: &mut V2TurnProjection,
     output: &dyn OutputSink,
     steering: &mut S,
-    delivery: Option<(&mut journal::ProtocolSession, Option<journal::InstructionUpdate>)>,
+    delivery: Option<(
+        &mut journal::ProtocolSession,
+        Option<journal::InstructionUpdate>,
+    )>,
     bridge: Option<&Arc<mcp::Bridge>>,
     signals: &ExecSignals,
 ) -> Result<Outcome, Error> {
@@ -1674,7 +1724,7 @@ async fn drive_v2_turn<S: V2SteerSource>(
                 if let Some(bridge) = bridge {
                     bridge.close_admission();
                 }
-                projection.finish(output).await?;
+                projection.finish(output, false).await?;
                 return Err(Error::Unknown);
             }
             () = signals.cancellation.cancelled() => {
@@ -1701,13 +1751,13 @@ async fn drive_v2_turn<S: V2SteerSource>(
                         }
                     }
                 }
-                projection.finish(output).await?;
+                projection.finish(output, false).await?;
                 return Ok(Outcome::Cancelled {
                     reason: Some("native_stopped".into()),
                 });
             }
             res = &mut connection.run => {
-                projection.finish(output).await?;
+                projection.finish(output, false).await?;
                 return Err(Error::Provider(match res {
                     Ok(()) => "ACP agent closed before completing prompt".into(),
                     Err(error) => error.to_string(),
@@ -1715,7 +1765,7 @@ async fn drive_v2_turn<S: V2SteerSource>(
             }
             event = connection.events.recv() => {
                 let Some(event) = event else {
-                    projection.finish(output).await?;
+                    projection.finish(output, false).await?;
                     return Err(Error::Provider("ACP event channel closed".into()));
                 };
                 match event {
@@ -1732,7 +1782,7 @@ async fn drive_v2_turn<S: V2SteerSource>(
                             }
                             Err(error) => {
                                 tracing::warn!(%error, "ACP v2 steer prompt rejected");
-                                projection.finish(output).await?;
+                                projection.finish(output, false).await?;
                                 return Err(Error::Provider(error));
                             }
                         }
@@ -1775,7 +1825,11 @@ async fn drive_v2_turn<S: V2SteerSource>(
         }
     }
 
-    projection.finish(output).await?;
+    let succeeded = matches!(
+        projection.stop_reason,
+        None | Some(acp_v2::StopReason::EndTurn)
+    );
+    projection.finish(output, succeeded).await?;
     Ok(projection.outcome())
 }
 
@@ -2142,8 +2196,8 @@ impl V2TurnProjection {
                     {
                         state.done = true;
                         let exit_code = exit.exit_code.and_then(|code| i32::try_from(code).ok());
-                        let is_error = exit.exit_code.is_some_and(|code| code != 0)
-                            || exit.signal.is_some();
+                        let is_error =
+                            exit.exit_code.is_some_and(|code| code != 0) || exit.signal.is_some();
                         sink.emit(Output::ToolResult {
                             tool_call_id: id,
                             text: output_text,
@@ -2157,14 +2211,14 @@ impl V2TurnProjection {
                     }
                 } else if !output_text.is_empty() {
                     let already = self.terminal_emitted.get(&id).copied().unwrap_or(0);
-                    let delta = if output_text.len() > already && output_text.is_char_boundary(already)
-                    {
-                        &output_text[already..]
-                    } else if already == 0 {
-                        output_text.as_str()
-                    } else {
-                        ""
-                    };
+                    let delta =
+                        if output_text.len() > already && output_text.is_char_boundary(already) {
+                            &output_text[already..]
+                        } else if already == 0 {
+                            output_text.as_str()
+                        } else {
+                            ""
+                        };
                     if !delta.is_empty() {
                         self.terminal_emitted.insert(id.clone(), output_text.len());
                         sink.emit(Output::ToolProgress {
@@ -2195,7 +2249,11 @@ impl V2TurnProjection {
                     acp_v2::NoticeSeverity::Warning => "[ACP warning]",
                     _ => "[ACP notice]",
                 };
-                let body = match notice.description.as_deref().filter(|d| !d.trim().is_empty()) {
+                let body = match notice
+                    .description
+                    .as_deref()
+                    .filter(|d| !d.trim().is_empty())
+                {
                     Some(desc) => format!("{prefix} {}: {desc}\n", notice.title),
                     None => format!("{prefix} {}\n", notice.title),
                 };
@@ -2210,7 +2268,8 @@ impl V2TurnProjection {
                         .and_then(Value::as_str)
                         .unwrap_or("default");
                     let id = format!("plan:{plan_id}");
-                    self.ensure_tool_started(&id, "plan", Value::Null, sink).await?;
+                    self.ensure_tool_started(&id, "plan", Value::Null, sink)
+                        .await?;
                     sink.emit(Output::ToolProgress {
                         tool_call_id: id,
                         text: value.to_string(),
@@ -2230,11 +2289,14 @@ impl V2TurnProjection {
         input: Value,
         sink: &dyn OutputSink,
     ) -> Result<(), Error> {
-        let entry = self.tools.entry(id.to_owned()).or_insert_with(|| ToolState {
-            started: false,
-            done: false,
-            name: name.to_owned(),
-        });
+        let entry = self
+            .tools
+            .entry(id.to_owned())
+            .or_insert_with(|| ToolState {
+                started: false,
+                done: false,
+                name: name.to_owned(),
+            });
         if !entry.started {
             entry.started = true;
             sink.emit(Output::ToolStart {
@@ -2308,17 +2370,23 @@ impl V2TurnProjection {
         Ok(())
     }
 
-    async fn finish(&mut self, sink: &dyn OutputSink) -> Result<(), Error> {
-        for (id, state) in &mut self.tools {
-            if state.started && !state.done {
-                state.done = true;
-                sink.emit(Output::ToolResult {
-                    tool_call_id: id.clone(),
-                    text: String::new(),
-                    is_error: false,
-                    details: None,
-                })
-                .await?;
+    async fn finish(
+        &mut self,
+        sink: &dyn OutputSink,
+        close_unfinished_tools: bool,
+    ) -> Result<(), Error> {
+        if close_unfinished_tools {
+            for (id, state) in &mut self.tools {
+                if state.started && !state.done {
+                    state.done = true;
+                    sink.emit(Output::ToolResult {
+                        tool_call_id: id.clone(),
+                        text: String::new(),
+                        is_error: false,
+                        details: None,
+                    })
+                    .await?;
+                }
             }
         }
         let open = std::mem::take(&mut self.open_messages);
@@ -2345,7 +2413,9 @@ fn content_block_text_v2(block: &acp_v2::ContentBlock) -> String {
 fn tool_content_text_v2(content: &acp_v2::ToolCallContent) -> String {
     match content {
         acp_v2::ToolCallContent::Content(c) => content_block_text_v2(&c.content),
-        acp_v2::ToolCallContent::Diff(diff) => serde_json::to_string(diff).unwrap_or_else(|_| "Edited file".into()),
+        acp_v2::ToolCallContent::Diff(diff) => {
+            serde_json::to_string(diff).unwrap_or_else(|_| "Edited file".into())
+        }
         acp_v2::ToolCallContent::Terminal(t) => format!("terminal:{}", t.terminal_id.0),
         _ => String::new(),
     }
@@ -2374,7 +2444,10 @@ fn read_image_entry(image: &Value) -> Result<(&str, &str), Error> {
     Ok((path, media_type))
 }
 
-fn append_image_file_references(mut message: String, images: Option<&Vec<Value>>) -> Result<String, Error> {
+fn append_image_file_references(
+    mut message: String,
+    images: Option<&Vec<Value>>,
+) -> Result<String, Error> {
     let Some(images) = images else {
         return Ok(message);
     };
@@ -2450,45 +2523,46 @@ async fn run_v1(
     };
 
     let mut resumed = false;
-    let (session_id, mut config_options) =
-        if supports_load && let Some(existing) = journal.native_session().map(str::to_owned) {
-            let req = acp_v1::LoadSessionRequest::new(existing.clone(), cwd)
-                .mcp_servers(mcp_servers.clone());
-            match rpc_raw(connection, req, RPC_TIMEOUT, signals).await {
-                Ok(response) => {
-                    resumed = true;
-                    (existing, response.config_options.unwrap_or_default())
-                }
-                Err(RpcFailure::Execution(error)) => return Err(error),
-                Err(RpcFailure::Protocol(error)) if is_session_missing_error(&error) => {
-                    tracing::warn!(%error, "ACP v1 loadSession unavailable; creating a fresh session");
-                    let created = rpc_simple(
-                        connection,
-                        acp_v1::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
-                        RPC_TIMEOUT,
-                        signals,
-                    )
-                    .await?;
-                    (
-                        created.session_id.0.to_string(),
-                        created.config_options.unwrap_or_default(),
-                    )
-                }
-                Err(RpcFailure::Protocol(error)) => return Err(Error::Provider(error.to_string())),
+    let (session_id, mut config_options) = if supports_load
+        && let Some(existing) = journal.native_session().map(str::to_owned)
+    {
+        let req =
+            acp_v1::LoadSessionRequest::new(existing.clone(), cwd).mcp_servers(mcp_servers.clone());
+        match rpc_raw(connection, req, RPC_TIMEOUT, signals).await {
+            Ok(response) => {
+                resumed = true;
+                (existing, response.config_options.unwrap_or_default())
             }
-        } else {
-            let created = rpc_simple(
-                connection,
-                acp_v1::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
-                RPC_TIMEOUT,
-                signals,
-            )
-            .await?;
-            (
-                created.session_id.0.to_string(),
-                created.config_options.unwrap_or_default(),
-            )
-        };
+            Err(RpcFailure::Execution(error)) => return Err(error),
+            Err(RpcFailure::Protocol(error)) if is_session_missing_error(&error) => {
+                tracing::warn!(%error, "ACP v1 loadSession unavailable; creating a fresh session");
+                let created = rpc_simple(
+                    connection,
+                    acp_v1::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
+                    RPC_TIMEOUT,
+                    signals,
+                )
+                .await?;
+                (
+                    created.session_id.0.to_string(),
+                    created.config_options.unwrap_or_default(),
+                )
+            }
+            Err(RpcFailure::Protocol(error)) => return Err(Error::Provider(error.to_string())),
+        }
+    } else {
+        let created = rpc_simple(
+            connection,
+            acp_v1::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
+            RPC_TIMEOUT,
+            signals,
+        )
+        .await?;
+        (
+            created.session_id.0.to_string(),
+            created.config_options.unwrap_or_default(),
+        )
+    };
 
     if !resumed && journal.native_session().is_none() {
         journal.opened(session_id.clone())?;
@@ -2512,11 +2586,14 @@ async fn run_v1(
         history.apply(last_delivered, &mut message).await?;
     }
     let instructions_update = journal.instruction_update(request["instructions"].as_str());
-    if let Some(update) = &instructions_update && !update.text.trim().is_empty() {
+    if let Some(update) = &instructions_update
+        && !update.text.trim().is_empty()
+    {
         message = format!("{}\n\n{message}", update.text);
     }
 
-    let blocks = build_v1_prompt_blocks(message, request["images"].as_array(), supports_images).await?;
+    let blocks =
+        build_v1_prompt_blocks(message, request["images"].as_array(), supports_images).await?;
 
     journal
         .bind_task_record(NativeTask::CustomAcp {
@@ -2529,6 +2606,8 @@ async fn run_v1(
 
     // Route the v1 PromptResponse through connection.events via on_receiving_result so
     // every preceding session/update notification is projected in wire order before finish().
+    let observation = journal.observation();
+    observation.turn_started();
     let mut projection = V1TurnProjection::new(session_id.clone());
     let tx = connection.send.clone();
     connection
@@ -2555,7 +2634,7 @@ async fn run_v1(
             () = signals.retired.cancelled() => return Err(Error::ObservationRetired),
             () = signals.bridge_failed.cancelled(), if cancel_deadline.is_none() => {
                 bridge.close_admission();
-                projection.finish(output.as_ref()).await?;
+                projection.finish(output.as_ref(), false).await?;
                 return Err(Error::Unknown);
             }
             () = signals.cancellation.cancelled(), if cancel_deadline.is_none() => {
@@ -2567,7 +2646,7 @@ async fn run_v1(
                 return Err(Error::CleanupUnconfirmed);
             }
             res = &mut connection.run => {
-                projection.finish(output.as_ref()).await?;
+                projection.finish(output.as_ref(), false).await?;
                 return Err(Error::Provider(match res {
                     Ok(()) => "ACP agent closed before completing prompt".into(),
                     Err(error) => error.to_string(),
@@ -2575,12 +2654,20 @@ async fn run_v1(
             }
             event = connection.events.recv() => {
                 let Some(event) = event else {
-                    projection.finish(output.as_ref()).await?;
+                    projection.finish(output.as_ref(), false).await?;
                     return Err(Error::Provider("ACP event channel closed".into()));
                 };
                 match event {
                     Event::V1Update(update) => {
-                        if !delivered && update.session_id.0.as_ref() == session_id {
+                        let is_turn_output = update.session_id.0.as_ref() == session_id
+                            && matches!(
+                                update.update,
+                                acp_v1::SessionUpdate::AgentMessageChunk(_)
+                                    | acp_v1::SessionUpdate::AgentThoughtChunk(_)
+                                    | acp_v1::SessionUpdate::ToolCall(_)
+                                    | acp_v1::SessionUpdate::ToolCallUpdate(_)
+                            );
+                        if !delivered && is_turn_output {
                             delivered = true;
                             journal.confirm_delivery().await?;
                         }
@@ -2590,7 +2677,7 @@ async fn run_v1(
                         match result {
                             Ok(response) => break response,
                             Err(error) => {
-                                projection.finish(output.as_ref()).await?;
+                                projection.finish(output.as_ref(), false).await?;
                                 return Err(Error::Provider(error));
                             }
                         }
@@ -2600,8 +2687,11 @@ async fn run_v1(
             }
         }
     };
+    observation.turn_finished();
     bridge.close_admission();
-    let outcome = projection.finish_with_response(response, output.as_ref()).await?;
+    let outcome = projection
+        .finish_with_response(response, output.as_ref())
+        .await?;
     if matches!(outcome, Outcome::Completed { .. }) {
         if !delivered {
             journal.confirm_delivery().await?;
@@ -2798,17 +2888,23 @@ impl V1TurnProjection {
         Ok(())
     }
 
-    async fn finish(&mut self, sink: &dyn OutputSink) -> Result<(), Error> {
-        for (id, state) in &mut self.tools {
-            if state.started && !state.done {
-                state.done = true;
-                sink.emit(Output::ToolResult {
-                    tool_call_id: id.clone(),
-                    text: String::new(),
-                    is_error: false,
-                    details: None,
-                })
-                .await?;
+    async fn finish(
+        &mut self,
+        sink: &dyn OutputSink,
+        close_unfinished_tools: bool,
+    ) -> Result<(), Error> {
+        if close_unfinished_tools {
+            for (id, state) in &mut self.tools {
+                if state.started && !state.done {
+                    state.done = true;
+                    sink.emit(Output::ToolResult {
+                        tool_call_id: id.clone(),
+                        text: String::new(),
+                        is_error: false,
+                        details: None,
+                    })
+                    .await?;
+                }
             }
         }
         if let Some(message_id) = self.active_message.take() {
@@ -2838,7 +2934,8 @@ impl V1TurnProjection {
             })
             .await?;
         }
-        self.finish(sink).await?;
+        let succeeded = matches!(response.stop_reason, acp_v1::StopReason::EndTurn);
+        self.finish(sink, succeeded).await?;
         Ok(match response.stop_reason {
             acp_v1::StopReason::EndTurn => Outcome::Completed {
                 message_id: self.last_message_id.clone(),
@@ -2899,10 +2996,24 @@ async fn configure_v1_options(
         let Some(desired) = desired else {
             continue;
         };
-        let Some(opt) = options.iter().find(|opt| opt.category == Some(category.clone())) else {
+        let required = category == acp_v1::SessionConfigOptionCategory::Model;
+        let Some(opt) = options
+            .iter()
+            .find(|opt| opt.category == Some(category.clone()))
+        else {
+            if required {
+                return Err(Error::Invalid(format!(
+                    "ACP agent does not expose model selection for '{desired}'"
+                )));
+            }
             continue;
         };
         let acp_v1::SessionConfigKind::Select(select) = &opt.kind else {
+            if required {
+                return Err(Error::Invalid(format!(
+                    "ACP agent model option is not selectable for '{desired}'"
+                )));
+            }
             continue;
         };
         if select.current_value.0.as_ref() == desired {
@@ -2918,6 +3029,11 @@ async fn configure_v1_options(
             _ => false,
         };
         if !valid {
+            if required {
+                return Err(Error::Invalid(format!(
+                    "ACP agent does not offer requested model '{desired}'"
+                )));
+            }
             continue;
         }
         let req = acp_v1::SetSessionConfigOptionRequest::new(
@@ -2966,6 +3082,7 @@ pub(super) async fn replay(
     stream: &mut replay::Stream,
     output: &dyn OutputSink,
 ) -> Result<Outcome, Error> {
+    let mut last_setup_id: Option<Value> = None;
     let mut prompt_ids: Vec<Value> = Vec::new();
     while let Some(row) = input.next().await? {
         if row.get("method").and_then(Value::as_str) == Some("session/prompt")
@@ -2973,12 +3090,18 @@ pub(super) async fn replay(
             && let Some(id) = row.get("id").cloned()
         {
             prompt_ids.push(id);
+        } else if prompt_ids.is_empty()
+            && row.get("method").is_some()
+            && let Some(id) = row.get("id").cloned()
+        {
+            last_setup_id = Some(id);
         }
     }
     if prompt_ids.is_empty() {
         return Err(Error::Unknown);
     }
 
+    let mut setup_done = last_setup_id.is_none();
     match protocol_version {
         1 => {
             if admitted_steering_batches != 0 || prompt_ids.len() != 1 {
@@ -2987,6 +3110,12 @@ pub(super) async fn replay(
             let prompt_id = &prompt_ids[0];
             let mut projection = V1TurnProjection::new(session.to_owned());
             while let Some(row) = stream.next().await? {
+                if !setup_done {
+                    if row.get("id") == last_setup_id.as_ref() && row.get("result").is_some() {
+                        setup_done = true;
+                    }
+                    continue;
+                }
                 if row.get("method").and_then(Value::as_str) == Some("session/update") {
                     if let Some(params) = row.get("params")
                         && let Ok(notification) =
@@ -3009,7 +3138,9 @@ pub(super) async fn replay(
         }
         2 => {
             let expected_prompts = 1usize
-                .checked_add(usize::try_from(admitted_steering_batches).map_err(|_| Error::Unknown)?)
+                .checked_add(
+                    usize::try_from(admitted_steering_batches).map_err(|_| Error::Unknown)?,
+                )
                 .ok_or(Error::Unknown)?;
             if prompt_ids.len() < expected_prompts {
                 return Err(Error::Unknown);
@@ -3033,19 +3164,30 @@ pub(super) async fn replay(
                     projection.model = Some(model);
                 }
 
+                if !setup_done {
+                    if row.get("id") == last_setup_id.as_ref() && row.get("result").is_some() {
+                        setup_done = true;
+                        projection.mark_prompt_submitted();
+                    }
+                    continue;
+                }
+
                 if row.get("method").and_then(Value::as_str) == Some("session/update") {
                     if let Some(params) = row.get("params")
-                        && let Ok(notification) =
-                            serde_json::from_value::<acp_v2::UpdateSessionNotification>(
-                                params.clone(),
-                            )
+                        && let Ok(notification) = serde_json::from_value::<
+                            acp_v2::UpdateSessionNotification,
+                        >(params.clone())
                         && is_root_v2_update(session, &mut children, &notification)
                     {
                         projection.mark_prompt_submitted();
                         projection.handle(notification, output).await?;
                     }
                     if initial_acked && pending_ids.is_empty() && projection.is_turn_done() {
-                        projection.finish(output).await?;
+                        let succeeded = matches!(
+                            projection.stop_reason,
+                            None | Some(acp_v2::StopReason::EndTurn)
+                        );
+                        projection.finish(output, succeeded).await?;
                         return Ok(projection.outcome());
                     }
                     continue;
@@ -3068,13 +3210,21 @@ pub(super) async fn replay(
                         projection.accept_steer_prompt(response.message_id.0.to_string());
                     }
                     if initial_acked && pending_ids.is_empty() && projection.is_turn_done() {
-                        projection.finish(output).await?;
+                        let succeeded = matches!(
+                            projection.stop_reason,
+                            None | Some(acp_v2::StopReason::EndTurn)
+                        );
+                        projection.finish(output, succeeded).await?;
                         return Ok(projection.outcome());
                     }
                 }
             }
             if initial_acked && pending_ids.is_empty() && projection.is_turn_done() {
-                projection.finish(output).await?;
+                let succeeded = matches!(
+                    projection.stop_reason,
+                    None | Some(acp_v2::StopReason::EndTurn)
+                );
+                projection.finish(output, succeeded).await?;
                 return Ok(projection.outcome());
             }
             Err(Error::Unknown)
@@ -3190,22 +3340,21 @@ rl.on('line', (line) => {
         let cmd = node_script_command(dir.path(), "mock_v2.cjs", v2_agent);
         let cwd = dir.path().to_string_lossy().into_owned();
 
-        let discovered = discover(
-            "mock-v2",
-            "Mock V2",
-            &cmd,
-            &cwd,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("v2 discovery succeeds");
+        let discovered = discover("mock-v2", "Mock V2", &cmd, &cwd, CancellationToken::new())
+            .await
+            .expect("v2 discovery succeeds");
 
-        assert_eq!(discovered["protocolVersion"], "ACP v2", "discovered={discovered}");
+        assert_eq!(
+            discovered["protocolVersion"], "ACP v2",
+            "discovered={discovered}"
+        );
         assert_eq!(discovered["usageLimits"], true);
         assert_eq!(discovered["installation"]["kind"], "available");
         assert_eq!(discovered["authentication"]["kind"], "authenticated");
         assert_eq!(discovered["models"]["kind"], "ok");
-        let models = discovered["models"]["models"].as_array().expect("models array");
+        let models = discovered["models"]["models"]
+            .as_array()
+            .expect("models array");
         assert_eq!(models.len(), 2);
         assert_eq!(models[0]["id"], "v2-pro");
         assert_eq!(models[0]["effortLevels"], json!(["low", "medium", "high"]));
@@ -3269,21 +3418,20 @@ rl.on('line', (line) => {
         let cmd = node_script_command(dir.path(), "mock_v1.cjs", v1_agent);
         let cwd = dir.path().to_string_lossy().into_owned();
 
-        let discovered = discover(
-            "mock-v1",
-            "Mock V1",
-            &cmd,
-            &cwd,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("v1 discovery succeeds");
+        let discovered = discover("mock-v1", "Mock V1", &cmd, &cwd, CancellationToken::new())
+            .await
+            .expect("v1 discovery succeeds");
 
-        assert_eq!(discovered["protocolVersion"], "ACP v1", "discovered={discovered}");
+        assert_eq!(
+            discovered["protocolVersion"], "ACP v1",
+            "discovered={discovered}"
+        );
         assert_eq!(discovered["usageLimits"], false);
         assert_eq!(discovered["installation"]["kind"], "available");
         assert_eq!(discovered["models"]["kind"], "ok");
-        let models = discovered["models"]["models"].as_array().expect("models array");
+        let models = discovered["models"]["models"]
+            .as_array()
+            .expect("models array");
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["id"], "v1-base");
     }
@@ -3374,7 +3522,10 @@ rl.on('line', (line) => {
 "#;
         let cmd = node_script_command(dir.path(), "mock_steer.cjs", steer_agent);
         let cwd = dir.path().to_string_lossy().into_owned();
-        let resolved = runtime::resolve(&cmd, &cwd).await.require().expect("node resolved");
+        let resolved = runtime::resolve(&cmd, &cwd)
+            .await
+            .require()
+            .expect("node resolved");
         let spec = ProbeSpec::from_resolved(resolved, &cmd, &cwd);
         let guard = ProbeGuard::new();
         let mut conn = Connection::from_spawner(spec, guard.children.clone());
@@ -3424,8 +3575,14 @@ rl.on('line', (line) => {
         drop(events_dbg);
         let events = sink.0.lock().await;
         assert!(events.iter().any(|e| matches!(e, Output::ToolResult { tool_call_id, text, is_error: false, .. } if tool_call_id == "tc1" && text == "tool-out")));
-        assert!(events.iter().any(|e| matches!(e, Output::OutputDelta { text, .. } if text == "steered:STEER_NOW")));
-        assert!(events.iter().any(|e| matches!(e, Output::ContextUsage(u) if u.used == 1200 && u.window.get() == 128000)));
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Output::OutputDelta { text, .. } if text == "steered:STEER_NOW")
+            )
+        );
+        assert!(events.iter().any(
+            |e| matches!(e, Output::ContextUsage(u) if u.used == 1200 && u.window.get() == 128000)
+        ));
     }
 
     #[test]
@@ -3525,9 +3682,14 @@ rl.on('line', (line) => {
             .expect("one-shot v2->v1 downgrade must succeed without reopening pipe");
         assert!(matches!(conn.peer, Some(Peer::V1(_, _))));
 
-        let created = rpc_simple(&mut conn, acp_v1::NewSessionRequest::new(&cwd), RPC_TIMEOUT, &signals)
-            .await
-            .expect("v1 session/new");
+        let created = rpc_simple(
+            &mut conn,
+            acp_v1::NewSessionRequest::new(&cwd),
+            RPC_TIMEOUT,
+            &signals,
+        )
+        .await
+        .expect("v1 session/new");
         let session_id = created.session_id.0.to_string();
 
         let tx = conn.send.clone();
@@ -3565,12 +3727,27 @@ rl.on('line', (line) => {
         let _ = child.wait().await;
         let _ = stderr_task.await;
 
-        assert!(matches!(outcome, Outcome::Completed { message_id: Some(_) }));
+        assert!(matches!(
+            outcome,
+            Outcome::Completed {
+                message_id: Some(_)
+            }
+        ));
         let events = sink.0.lock().await;
-        assert!(events.iter().any(|e| matches!(e, Output::OutputDelta { text, .. } if text == "final-tail-chunk")));
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Output::OutputDelta { text, .. } if text == "final-tail-chunk")
+            )
+        );
         assert!(events.iter().any(|e| matches!(e, Output::ToolResult { tool_call_id, text, is_error: false, .. } if tool_call_id == "tc_v1" && text == "v1-content-out")));
-        assert!(!events.iter().any(|e| matches!(e, Output::ToolProgress { tool_call_id, .. } if tool_call_id == "tc_v1")));
-        assert!(events.iter().any(|e| matches!(e, Output::TurnUsage { usage } if usage.total_tokens == Some(30))));
+        assert!(!events.iter().any(
+            |e| matches!(e, Output::ToolProgress { tool_call_id, .. } if tool_call_id == "tc_v1")
+        ));
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Output::TurnUsage { usage } if usage.total_tokens == Some(30))
+            )
+        );
     }
 
     #[tokio::test]
@@ -3605,7 +3782,7 @@ rl.on('line', (line) => {
                 live.handle(n, &live_sink).await.expect("live handle");
             }
         }
-        live.finish(&live_sink).await.expect("live finish");
+        live.finish(&live_sink, true).await.expect("live finish");
         let live_outcome = live.outcome();
         let live_events = live_sink.0.lock().await.clone();
 
@@ -3630,19 +3807,31 @@ rl.on('line', (line) => {
         assert_eq!(thought, "think");
         assert!(live_events.iter().any(|e| matches!(e, Output::ToolProgress { tool_call_id, text } if tool_call_id == "terminal:term1" && text == "hello\n")));
         assert!(live_events.iter().any(|e| matches!(e, Output::ToolResult { tool_call_id, text, is_error: false, .. } if tool_call_id == "terminal:term1" && text == "hello\n")));
-        assert!(live_events.iter().any(|e| matches!(e, Output::MessageStart { message_id } if message_id == "acp-notice-1")));
+        assert!(live_events.iter().any(
+            |e| matches!(e, Output::MessageStart { message_id } if message_id == "acp-notice-1")
+        ));
 
         // Deterministic replay produces bit-for-bit identical output stream and outcome
         let in_path = dir.path().join("in.jsonl");
         let out_path = dir.path().join("out.jsonl");
         fs::write(
             &in_path,
-            stdin_lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+            stdin_lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
         )
         .expect("write in");
         fs::write(
             &out_path,
-            stdout_lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+            stdout_lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
         )
         .expect("write out");
         let mut in_stream = replay::Stream::new(
@@ -3748,10 +3937,17 @@ rl.on('line', (line) => {
                     guard.children.clone(),
                 );
                 let signals = ExecSignals::probe(CancellationToken::new());
-                wait_initialized(&mut conn, DISCOVERY_TIMEOUT, &signals).await.expect("init");
-                let created = rpc_simple(&mut conn, acp_v2::NewSessionRequest::new(&cwd), RPC_TIMEOUT, &signals)
+                wait_initialized(&mut conn, DISCOVERY_TIMEOUT, &signals)
                     .await
-                    .expect("new");
+                    .expect("init");
+                let created = rpc_simple(
+                    &mut conn,
+                    acp_v2::NewSessionRequest::new(&cwd),
+                    RPC_TIMEOUT,
+                    &signals,
+                )
+                .await
+                .expect("new");
                 let session_id = created.session_id.0.to_string();
                 let mut proj = V2TurnProjection::new(session_id.clone(), None);
                 let sink = VecSink(tokio::sync::Mutex::new(Vec::new()));
@@ -3787,11 +3983,19 @@ rl.on('line', (line) => {
 
         let (r1, e1) = run_mode("async_ack", Some("FOLLOW")).await;
         assert!(matches!(r1, Ok(Outcome::Completed { message_id: Some(ref id) }) if id == "m2"));
-        assert!(e1.iter().any(|e| matches!(e, Output::OutputDelta { text, .. } if text == "seg2:FOLLOW")));
+        assert!(
+            e1.iter()
+                .any(|e| matches!(e, Output::OutputDelta { text, .. } if text == "seg2:FOLLOW"))
+        );
 
         let (r2, e2) = run_mode("early_idle", None).await;
-        assert!(matches!(r2, Ok(Outcome::Completed { message_id: Some(ref id) }) if id == "m_fast"));
-        assert!(e2.iter().any(|e| matches!(e, Output::OutputDelta { text, .. } if text == "instant")));
+        assert!(
+            matches!(r2, Ok(Outcome::Completed { message_id: Some(ref id) }) if id == "m_fast")
+        );
+        assert!(
+            e2.iter()
+                .any(|e| matches!(e, Output::OutputDelta { text, .. } if text == "instant"))
+        );
 
         let (r3, _) = run_mode("reject_steer", Some("MUST_NOT_SILENTLY_DROP")).await;
         assert!(matches!(r3, Err(Error::Provider(ref msg)) if msg.contains("steer rejected")));
@@ -3827,6 +4031,153 @@ rl.on('line', (line) => {
             "path": dir.path().join("missing.png").to_string_lossy(),
             "mediaType": "image/png",
         })];
-        assert!(build_v2_prompt_blocks("look".into(), Some(&missing), true).await.is_err());
+        assert!(
+            build_v2_prompt_blocks("look".into(), Some(&missing), true)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_skips_setup_phase_history_and_stale_idle_in_v2_and_v1() {
+        let dir = TempDir::new().expect("temp dir");
+        let session = "s_resumed";
+        let write_streams = |name: &str, stdin_rows: &[Value], stdout_rows: &[Value]| {
+            let in_path = dir.path().join(format!("{name}_in.jsonl"));
+            let out_path = dir.path().join(format!("{name}_out.jsonl"));
+            fs::write(
+                &in_path,
+                stdin_rows
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n",
+            )
+            .expect("write in");
+            fs::write(
+                &out_path,
+                stdout_rows
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n",
+            )
+            .expect("write out");
+            (
+                replay::Stream::new(
+                    fs::File::open(&in_path).expect("open in"),
+                    CancellationToken::new(),
+                    CancellationToken::new(),
+                ),
+                replay::Stream::new(
+                    fs::File::open(&out_path).expect("open out"),
+                    CancellationToken::new(),
+                    CancellationToken::new(),
+                ),
+            )
+        };
+
+        // 1. v2 resumed session interrupted before new turn emits Idle: stale resume Idle MUST NOT settle as Completed!
+        let v2_in = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":session,"cwd":"/"}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":session,"prompt":[{"type":"text","text":"new"}]}}),
+        ];
+        let v2_interrupted_out = [
+            json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}),
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"agent_message","messageId":"old_m","content":[{"type":"text","text":"stale-history"}]}}}),
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}),
+            json!({"jsonrpc":"2.0","id":2,"result":{"configOptions":[]}}),
+            json!({"jsonrpc":"2.0","id":3,"result":{"messageId":"u_new"}}),
+        ];
+        let (mut in_s, mut out_s) = write_streams("v2_int", &v2_in, &v2_interrupted_out);
+        let sink = VecSink(tokio::sync::Mutex::new(Vec::new()));
+        let res = replay(None, session, 2, 0, &mut in_s, &mut out_s, &sink).await;
+        assert!(
+            matches!(res, Err(Error::Unknown)),
+            "stale resume idle must not complete: {res:?}"
+        );
+        assert!(
+            sink.0.lock().await.is_empty(),
+            "stale setup updates must not be projected"
+        );
+
+        // 2. v2 resumed session that finishes new turn: projects ONLY new turn output, skips stale history!
+        let mut v2_completed_out = v2_interrupted_out.to_vec();
+        v2_completed_out.push(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"state_update","state":"running"}}}));
+        v2_completed_out.push(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","messageId":"new_m","content":{"type":"text","text":"fresh-v2"}}}}));
+        v2_completed_out.push(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}));
+        let (mut in_s, mut out_s) = write_streams("v2_ok", &v2_in, &v2_completed_out);
+        let sink = VecSink(tokio::sync::Mutex::new(Vec::new()));
+        let res = replay(None, session, 2, 0, &mut in_s, &mut out_s, &sink)
+            .await
+            .expect("v2 resumed replay completes");
+        assert!(matches!(res, Outcome::Completed { message_id: Some(ref id) } if id == "new_m"));
+        let body: String = sink
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter_map(|e| match e {
+                Output::OutputDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(body, "fresh-v2");
+
+        // 3. v1 session/load replays old messages before LoadSessionResponse: must be skipped!
+        let v1_in = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":session,"cwd":"/"}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":session,"prompt":[{"type":"text","text":"new"}]}}),
+        ];
+        let v1_out = [
+            json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old-v1-history"}}}}),
+            json!({"jsonrpc":"2.0","id":2,"result":{"configOptions":[]}}),
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fresh-v1"}}}}),
+            json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}),
+        ];
+        let (mut in_s, mut out_s) = write_streams("v1_ok", &v1_in, &v1_out);
+        let sink = VecSink(tokio::sync::Mutex::new(Vec::new()));
+        let res = replay(None, session, 1, 0, &mut in_s, &mut out_s, &sink)
+            .await
+            .expect("v1 loaded replay completes");
+        assert!(matches!(
+            res,
+            Outcome::Completed {
+                message_id: Some(_)
+            }
+        ));
+        let body: String = sink
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter_map(|e| match e {
+                Output::OutputDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(body, "fresh-v1");
+    }
+
+    #[tokio::test]
+    async fn abnormal_finish_does_not_fabricate_tool_success() {
+        let mut proj = V2TurnProjection::new("s1".into(), None);
+        let sink = VecSink(tokio::sync::Mutex::new(Vec::new()));
+        proj.ensure_tool_started("tc_unfinished", "bash", json!({}), &sink)
+            .await
+            .expect("start tool");
+        proj.finish(&sink, false).await.expect("finish abnormal");
+        let events = sink.0.lock().await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Output::ToolResult { tool_call_id, .. } if tool_call_id == "tc_unfinished")),
+            "unfinished tool must not receive synthetic success ToolResult on disconnect/error"
+        );
     }
 }

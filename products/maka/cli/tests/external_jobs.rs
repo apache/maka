@@ -4046,12 +4046,13 @@ rl.on('line', (line) => {
   } else if (method === 'session/new') {
     send({ jsonrpc: '2.0', id, result: { sessionId: 's_v2_live', configOptions: [] } });
   } else if (method === 'session/prompt') {
-    // Write >128 KiB to stderr to prove stderr draining does not deadlock the protocol.
-    process.stderr.write('diag-line\n'.repeat(16000));
-    send({ jsonrpc: '2.0', id, result: { messageId: 'u_v2_1' } });
-    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'running' } } });
-    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm_v2_1', content: { type: 'text', text: 'persistent-v2-ok' } } } });
-    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+    // Wait for >160 KiB stderr write flush before responding to prove active stderr draining.
+    process.stderr.write('diag-line\n'.repeat(16000), () => {
+      send({ jsonrpc: '2.0', id, result: { messageId: 'u_v2_1' } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'running' } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm_v2_1', content: { type: 'text', text: 'persistent-v2-ok' } } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+    });
   } else if (method === 'session/close') {
     send({ jsonrpc: '2.0', id, result: {} });
     // Intentionally stay alive after session/close (standard persistent stdio ACP server).

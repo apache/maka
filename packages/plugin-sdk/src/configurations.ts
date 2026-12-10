@@ -452,7 +452,7 @@ export const configurations = {
             type: 'string',
             minLength: 1,
             pattern:
-              '^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$',
+              '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
           },
           enabled: {
             type: 'boolean',
@@ -462,7 +462,7 @@ export const configurations = {
             type: 'string',
             minLength: 1,
             pattern:
-              '^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$',
+              '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
           },
           args: {
             type: 'array',
@@ -482,7 +482,7 @@ export const configurations = {
             propertyNames: {
               type: 'string',
               pattern:
-                '^[^=\\u0000-\\u001f\\u007f]*[^\\s=\\u0000-\\u001f\\u007f][^=\\u0000-\\u001f\\u007f]*$',
+                '^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$',
             },
           },
         },

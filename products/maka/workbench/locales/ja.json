@@ -4311,20 +4311,5 @@
   "Initializing WSL environment…": "WSL 環境を初期化しています…",
   "Starting WSL Host…": "WSL ホストを起動しています…",
   "Back to Windows": "Windows に戻る",
-  "Could not connect to WSL.": "WSL に接続できませんでした。",
-  "Subtool": "サブツール",
-  "Subcalls": "サブコール",
-  "Compaction": "圧縮",
-  "Timing": "タイミング",
-  "Overview": "概要",
-  "Raw": "生データ",
-  "Throughput": "スループット",
-  "Generation": "生成",
-  "Turn {n}": "ターン {n}",
-  "Request #{n}": "リクエスト #{n}",
-  "Compaction #{n}": "圧縮 #{n}",
-  "Use actual duration on timeline": "タイムラインを実際の所要時間で表示",
-  "Reset timeline zoom": "タイムラインのズームをリセット",
-  "{count} records": "{count} 件の記録",
-  "Token usage": "使用量"
+  "Could not connect to WSL.": "WSL に接続できませんでした。"
 }

@@ -208,10 +208,12 @@ impl Executors {
         match accepted.selection.settings.runtime.as_deref() {
             Some("codex" | "claude") => ActiveDelivery::Steer,
             Some("antigravity") => ActiveDelivery::InterruptResume,
-            Some(other) if owner.has_acp_runtime(other) => match owner.active_acp_protocol(run_id) {
-                Some(2) => ActiveDelivery::Steer,
-                _ => ActiveDelivery::InterruptResume,
-            },
+            Some(other) if owner.has_acp_runtime(other) => {
+                match owner.active_acp_protocol(run_id) {
+                    Some(2) => ActiveDelivery::Steer,
+                    _ => ActiveDelivery::InterruptResume,
+                }
+            }
             _ => ActiveDelivery::Queue,
         }
     }

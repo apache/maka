@@ -4311,20 +4311,5 @@
   "Initializing WSL environment…": "Inicializando ambiente WSL…",
   "Starting WSL Host…": "Iniciando host WSL…",
   "Back to Windows": "Voltar ao Windows",
-  "Could not connect to WSL.": "Não foi possível conectar ao WSL.",
-  "Subtool": "Subferramenta",
-  "Subcalls": "Subchamadas",
-  "Compaction": "Compactação",
-  "Timing": "Tempos",
-  "Overview": "Visão geral",
-  "Raw": "Bruto",
-  "Throughput": "Taxa",
-  "Generation": "Geração",
-  "Turn {n}": "Turno {n}",
-  "Request #{n}": "Solicitação #{n}",
-  "Compaction #{n}": "Compactação #{n}",
-  "Use actual duration on timeline": "Usar duração real na linha do tempo",
-  "Reset timeline zoom": "Redefinir zoom da linha do tempo",
-  "{count} records": "{count} registros",
-  "Token usage": "Uso"
+  "Could not connect to WSL.": "Não foi possível conectar ao WSL."
 }

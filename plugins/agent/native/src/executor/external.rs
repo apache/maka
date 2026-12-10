@@ -19,7 +19,9 @@
 
 use super::*;
 use catalog::Catalog;
-use maka_agent_api::executor::{ExternalConfiguration, ExternalRuntime, NativeCommand, NativeRuntime};
+use maka_agent_api::executor::{
+    ExternalConfiguration, ExternalRuntime, NativeCommand, NativeRuntime,
+};
 use maka_agent_ports::executor::RootSettlementOwner;
 use maka_agent_ports::executor::{Outcome, Request};
 use std::{
@@ -233,10 +235,6 @@ impl External {
                 names.insert(key, agent.name.clone());
             }
         }
-        let basis_commands: BTreeMap<&str, &NativeCommand> = commands
-            .iter()
-            .map(|(k, cmd)| (k.as_str(), cmd))
-            .collect();
         let root = persistence
             .store()
             .owned_root()
@@ -249,7 +247,7 @@ impl External {
                 persistence.source().deployment,
                 context.activation().instance(),
                 context.package(),
-                &basis_commands,
+                &commands,
             ))
             .map_err(|e| e.to_string())?,
         ));
@@ -488,12 +486,11 @@ impl External {
             .copied()
     }
     pub(super) fn require_runtime(&self, runtime: Option<&str>) -> Result<ExternalRuntime, Error> {
-        let runtime = ExternalRuntime::parse(
-            runtime.ok_or_else(|| {
+        let runtime =
+            ExternalRuntime::parse(runtime.ok_or_else(|| {
                 Error::Invalid("External agent requires a runtime selection".into())
-            })?,
-        )
-        .map_err(Error::Invalid)?;
+            })?)
+            .map_err(Error::Invalid)?;
         if !self.commands.contains_key(&runtime) {
             return Err(Error::Invalid(format!(
                 "External agent runtime is not enabled: {}",
@@ -1258,26 +1255,35 @@ impl Call {
             let bridge = owner
                 .bridge(&request, host_tools, material_root.join("mcp"))
                 .await?;
-            Ok((runtime, materials, journal, steering, bridge, deferred_history))
+            Ok((
+                runtime,
+                materials,
+                journal,
+                steering,
+                bridge,
+                deferred_history,
+            ))
         }
         .await;
-        let (runtime, mut materials, mut journal, mut steering, bridge, deferred_history) = match prepared {
-            Ok(prepared) => prepared,
-            Err(PrelaunchError::Rejected { code, message })
-                if !cancellation.is_cancelled()
-                    && !binding.observation_retired().is_cancelled() =>
-            {
-                return reject_prelaunch(isolated, binding, root_resources, code, message).await;
-            }
-            Err(PrelaunchError::Rejected { .. }) => {
-                seal_prelaunch(isolated, binding, root_resources).await?;
-                return Err(Error::ObservationRetired);
-            }
-            Err(PrelaunchError::Other(error)) => {
-                seal_prelaunch(isolated, binding, root_resources).await?;
-                return Err(error);
-            }
-        };
+        let (runtime, mut materials, mut journal, mut steering, bridge, deferred_history) =
+            match prepared {
+                Ok(prepared) => prepared,
+                Err(PrelaunchError::Rejected { code, message })
+                    if !cancellation.is_cancelled()
+                        && !binding.observation_retired().is_cancelled() =>
+                {
+                    return reject_prelaunch(isolated, binding, root_resources, code, message)
+                        .await;
+                }
+                Err(PrelaunchError::Rejected { .. }) => {
+                    seal_prelaunch(isolated, binding, root_resources).await?;
+                    return Err(Error::ObservationRetired);
+                }
+                Err(PrelaunchError::Other(error)) => {
+                    seal_prelaunch(isolated, binding, root_resources).await?;
+                    return Err(error);
+                }
+            };
         *root_bridge = Some(bridge.clone());
         let native_request = serde_json::json!({
             "kind":"execute", "runtime":request.settings.runtime, "cwd":cwd,

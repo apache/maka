@@ -450,7 +450,8 @@ export function createExternalAgentSettings(
     original: Basis,
     changes: SettingChange[],
     enabledRuntime?: string,
-  ) => {
+    preserveEditorOnConflict = false,
+  ): Promise<'committed' | 'conflict'> => {
     const result: ManagementResultForDeploymentRef = await operations.mutate(
       'management',
       'configureBatch',
@@ -461,13 +462,14 @@ export function createExternalAgentSettings(
     );
     if (result.status !== 'committed') {
       if (result.status === 'conflict') {
-        failBasis(changed());
-        return;
+        if (!preserveEditorOnConflict) failBasis(changed());
+        return 'conflict';
       }
       if (result.diagnostic) throw new UiError('Error: {detail}', { detail: result.diagnostic });
       throw new UiError('The Host rejected this service change. Reload and review it.');
     }
     void refreshDeployment(enabledRuntime);
+    return 'committed';
   };
   const save = (request: ExternalAgentAction, runtime: string, enabled: boolean) => {
     if (!current(request) || disabled()) return;
@@ -687,7 +689,27 @@ export function createExternalAgentSettings(
         },
       });
       try {
-        await commitChanges(original, changes, draft.enabled ? id : undefined);
+        const outcome = await commitChanges(
+          original,
+          changes,
+          draft.enabled ? id : undefined,
+          true,
+        );
+        if (outcome === 'conflict') {
+          try {
+            const latest = await observeBasis();
+            batch(() => {
+              configuration.set({ basis: latest, current: true });
+              view.set(view() + 1);
+              editor.set({ ...draft, basis: latest, error: changed().message });
+            });
+          } catch (refreshError) {
+            failBasis(
+              refreshError instanceof BasisMismatchError ? refreshError : changed(),
+            );
+          }
+          return;
+        }
         editor.set(null);
         view.set(view() + 1);
       } catch (error) {
