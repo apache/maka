@@ -1655,17 +1655,57 @@ async fn co_located_local_peer_supports_bidirectional_cross_root_without_server(
             "{history_a}"
         );
 
-        // Drive concurrent cross-root calls on the wire while dropping the bridge underneath
-        // them, then verify both Hosts clear the peer route and quit cleanly with zero leaks.
+        // Replace the live co-located link with a fresh generation while the first link is still
+        // active; generation 1 must wake/close cleanly and generation 2 must serve cross-root calls.
+        let ipc_a2 = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
+        let ipc_b2 = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
+        let (mut peer_a2, mut peer_b2) = tokio::try_join!(
+            Client::attach_local_peer(
+                ipc_a2,
+                Some(local_a.epoch()),
+                root_b.clone(),
+                "Ubuntu".into(),
+                true,
+            ),
+            Client::attach_local_peer(
+                ipc_b2,
+                Some(local_b.epoch()),
+                root_a.clone(),
+                "Windows".into(),
+                false,
+            ),
+        )
+        .unwrap();
+        let pump2 = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut peer_a2, &mut peer_b2).await;
+        });
+        let replaced_list = agent_call(
+            &local_a,
+            "sessionList",
+            json!({ "rootId": root_b, "kind": "room" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            replaced_list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == session_b),
+            "{replaced_list}"
+        );
+        pump.abort();
+        let _ = pump.await;
+
+        // Drop generation 2 while concurrent cross-root calls run, then verify both Hosts clear
+        // the peer route and quit cleanly with zero leaked Host sessions.
         let drop_bridge = async {
-            sleep(Duration::from_millis(10)).await;
-            pump.abort();
-            let _ = pump.await;
+            sleep(Duration::from_millis(5)).await;
+            pump2.abort();
+            let _ = pump2.await;
         };
         let _ = tokio::join!(
             agent_call(&local_a, "sessionList", json!({ "rootId": root_b })),
-            agent_call(&local_a, "sessionList", json!({ "rootId": root_b })),
-            agent_call(&local_b, "sessionList", json!({ "rootId": root_a })),
             agent_call(&local_b, "sessionList", json!({ "rootId": root_a })),
             drop_bridge,
         );

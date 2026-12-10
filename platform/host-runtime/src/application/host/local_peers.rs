@@ -260,14 +260,11 @@ impl LocalPeerRouter {
                         Event::Cancelled => break,
                     }
                 }
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    poll_fn(|cx| mux.poll_close(cx)),
-                )
-                .await;
             };
 
             drive.await;
+            // yamux 0.14 Connection::drop only closes and wakes active streams when dropped in
+            // State::Active; advancing into State::Closing via poll_close would skip drop_all_streams.
             drop(mux);
             link_cancel.cancel();
             self.remove_if_current(&root_id, generation);

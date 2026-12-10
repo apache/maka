@@ -1063,15 +1063,6 @@ export function createConversationUi(
         return;
       }
     }
-    const fleet = effectiveFleet();
-    if (
-      target.kind !== 'sessions' &&
-      fleet &&
-      fleet.localRootId !== null &&
-      fleet.activeRootId() !== fleet.localRootId
-    ) {
-      void shell()?.openSession(null);
-    }
     status.set('');
     browserFocus.set(target.kind === 'sessions');
     overlay.set({ ...target, instance: ++overlayInstance });
@@ -2884,20 +2875,31 @@ export function createConversationUi(
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
     navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  const ensureLocalSurface = async (): Promise<boolean> => {
+    const fleet = navigationFleet();
+    if (!fleet || fleet.localRootId === null || fleet.activeRootId() === fleet.localRootId) {
+      return true;
+    }
+    return Boolean(await shell()?.openSession(null));
+  };
+  const openLocalOverlay = (build: () => OverlayTarget) => {
+    void ensureLocalSurface().then((ready) => {
+      if (ready && alive) open(build());
+    });
+  };
   const openAutomations = (sessionFilter: string | null = null) => {
     if (side) return;
     const current = overlay();
     if (current?.kind === 'sessions') closeOverlay(current.instance);
-    const fleet = effectiveFleet();
-    if (fleet && fleet.localRootId !== null && fleet.activeRootId() !== fleet.localRootId) {
-      void shell()?.openSession(null);
-    }
-    if (automationsOpen()) {
-      if ((automationsView()?.sessionId ?? null) === sessionFilter) return;
-      withAutomationsLeave(() => automationsView.set({ sessionId: sessionFilter }));
-      return;
-    }
-    automationsView.set({ sessionId: sessionFilter });
+    void ensureLocalSurface().then((ready) => {
+      if (!ready || !alive) return;
+      if (automationsOpen()) {
+        if ((automationsView()?.sessionId ?? null) === sessionFilter) return;
+        withAutomationsLeave(() => automationsView.set({ sessionId: sessionFilter }));
+        return;
+      }
+      automationsView.set({ sessionId: sessionFilter });
+    });
   };
   let automationsLastSelected = selected();
   effect(() => {
@@ -2996,9 +2998,15 @@ export function createConversationUi(
     blocked: () => connectionLost() || recovering() || busy() || removingProject(),
     refresh: () => browsing.refresh(),
     expandProject: expandProjectGroup,
-    openPicker: () => open({ kind: 'workspaces', sessionId: selected(), purpose: 'project' }),
+    openPicker: () =>
+      openLocalOverlay(() => ({ kind: 'workspaces', sessionId: selected(), purpose: 'project' })),
     openRestore: ({ project, location }) =>
-      open({ kind: 'restore_project', sessionId: selected(), project, location }),
+      openLocalOverlay(() => ({
+        kind: 'restore_project',
+        sessionId: selected(),
+        project,
+        location,
+      })),
     notifyError: (message) =>
       toast.show({ id: 'workbench.add-project-error', tone: 'danger', message }),
     onSettled: () => void refreshControls().catch(() => {}),
@@ -3011,12 +3019,12 @@ export function createConversationUi(
     overlay()?.kind === 'remove_project';
   const openRenameProject = (project: AgentProject) => {
     if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
-    open({ kind: 'rename_project', sessionId: selected(), project });
+    openLocalOverlay(() => ({ kind: 'rename_project', sessionId: selected(), project }));
   };
   const startRemoveProject = (target: SidebarProjectRemoveTarget) => {
     if (!alive || connectionLost() || recovering() || busy() || projectActionBusy()) return;
     if (target.kind !== 'project' || target.project.archived || target.knownSessionCount > 0) {
-      open({ kind: 'remove_project', sessionId: selected(), target });
+      openLocalOverlay(() => ({ kind: 'remove_project', sessionId: selected(), target }));
       return;
     }
     const project = target.project;
@@ -3026,7 +3034,12 @@ export function createConversationUi(
         const active = await listActiveGroupSessions(host, target);
         if (!alive) return;
         if (active.length > 0) {
-          open({ kind: 'remove_project', sessionId: selected(), target, initialSessions: active });
+          openLocalOverlay(() => ({
+            kind: 'remove_project',
+            sessionId: selected(),
+            target,
+            initialSessions: active,
+          }));
           return;
         }
         await archiveProject(host, project);
