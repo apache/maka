@@ -1572,6 +1572,24 @@ mod tests {
             assert!(err.is_err(), "expected limit={bad_limit} to fail");
         }
 
+        // Offset above JS Number.MAX_SAFE_INTEGER is rejected.
+        let unsafe_offset = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("ok.pdf"),
+                    "offset": MAX_SAFE_JSON_OFFSET + 1,
+                    "limit": 64,
+                }),
+            )
+            .await;
+        assert!(
+            unsafe_offset.is_err(),
+            "expected offset > MAX_SAFE_JSON_OFFSET to fail"
+        );
+
         // Path traversal is rejected.
         let traversal = fx
             .query(

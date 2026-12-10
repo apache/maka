@@ -300,9 +300,20 @@ fn capture_external_file_range<F: FnOnce()>(
         ExternalTarget::Regular { canonical_path } => canonical_path,
     };
 
-    let mut file = match std::fs::File::open(&target_path) {
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let mut file = match open_options.open(&target_path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(FileRangeCapture::Absent),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return external_changed_outcome(path, None);
+        }
         Err(err) => return Err(err),
     };
     let before = file.metadata()?;
@@ -340,7 +351,7 @@ fn capture_external_file_range<F: FnOnce()>(
     let current_target = inspect_external_target(path)?;
     let path_unchanged = match &current_target {
         ExternalTarget::Regular { canonical_path } if canonical_path == &target_path => {
-            match std::fs::metadata(canonical_path) {
+            match std::fs::symlink_metadata(canonical_path) {
                 Ok(current_meta) => {
                     same_std_version(&before, &after) && same_std_version(&before, &current_meta)
                 }
@@ -422,11 +433,16 @@ fn external_changed_outcome(
         }
         ExternalTarget::Regular { canonical_path } => canonical_path,
     };
-    let meta = match std::fs::metadata(&canonical_path) {
+    let meta = match std::fs::symlink_metadata(&canonical_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(FileRangeCapture::Absent),
         Err(err) => return Err(err),
     };
+    if meta.file_type().is_symlink() {
+        return Ok(FileRangeCapture::Unsupported {
+            file_kind: FileKind::Symlink,
+        });
+    }
     if !meta.is_file() {
         return Ok(FileRangeCapture::Unsupported {
             file_kind: if meta.is_dir() {
@@ -784,13 +800,11 @@ mod tests {
         assert_ne!(current_version, first.version);
         assert_eq!(total_bytes, updated.len() as u64);
 
-        // Mid-read mutation: file is replaced after bytes are read but before post-read validation.
-        let atomic_replacement = b"%PDF-1.7\nreplaced-mid-read-v3-even-longer";
+        // Cross-platform mid-read mutation: overwrite in place while the read handle is open.
+        let in_place_replacement = b"%PDF-1.7\noverwritten-mid-read-v3-longer";
         let mid_read = dir
             .capture_file_range(&wp, 0, 16, Some(&current_version), &cancel, || {
-                let tmp = workspace.join("report.pdf.tmp");
-                fs::write(&tmp, atomic_replacement).unwrap();
-                fs::rename(&tmp, &file_path).unwrap();
+                fs::write(&file_path, in_place_replacement).unwrap();
             })
             .unwrap();
         let FileRangeCapture::VersionMismatch {
@@ -798,10 +812,32 @@ mod tests {
             total_bytes: after_total,
         } = mid_read
         else {
-            panic!("expected VersionMismatch on mid-read mutation, got {mid_read:?}");
+            panic!("expected VersionMismatch on mid-read in-place mutation, got {mid_read:?}");
         };
         assert_ne!(after_mid, current_version);
-        assert_eq!(after_total, atomic_replacement.len() as u64);
+        assert_eq!(after_total, in_place_replacement.len() as u64);
+
+        // Unix-only atomic rename replacement (inode swap) while the read handle is open.
+        #[cfg(unix)]
+        {
+            let atomic_replacement = b"%PDF-1.7\nreplaced-mid-read-v4-even-longer";
+            let mid_rename = dir
+                .capture_file_range(&wp, 0, 16, Some(&after_mid), &cancel, || {
+                    let tmp = workspace.join("report.pdf.tmp");
+                    fs::write(&tmp, atomic_replacement).unwrap();
+                    fs::rename(&tmp, &file_path).unwrap();
+                })
+                .unwrap();
+            let FileRangeCapture::VersionMismatch {
+                current_version: after_rename,
+                total_bytes: after_rename_total,
+            } = mid_rename
+            else {
+                panic!("expected VersionMismatch on mid-read rename, got {mid_rename:?}");
+            };
+            assert_ne!(after_rename, after_mid);
+            assert_eq!(after_rename_total, atomic_replacement.len() as u64);
+        }
     }
 
     #[test]
@@ -919,12 +955,7 @@ mod tests {
         {
             let outside_dir = temp.path().join("outside_dir");
             fs::create_dir(&outside_dir).unwrap();
-            fs::write(
-                outside_dir.join("nested.pdf"),
-                b"%PDF-1.7
-nested",
-            )
-            .unwrap();
+            fs::write(outside_dir.join("nested.pdf"), b"%PDF-1.7\nnested").unwrap();
             std::os::unix::fs::symlink(&outside_dir, workspace.join("linked_dir")).unwrap();
             let linked_nested =
                 WorkspacePath::from_path(Path::new("linked_dir/nested.pdf")).unwrap();
@@ -1022,13 +1053,11 @@ nested",
         assert_eq!(second.mime_type, "application/pdf");
         assert!(second.eof);
 
-        // Mid-read change triggers VersionMismatch.
-        let new_bytes = b"%PDF-1.7\nexternal-replaced-content-v2";
+        // Cross-platform mid-read change: overwrite in place while the read handle is open.
+        let new_bytes = b"%PDF-1.7\nexternal-overwritten-content-v2";
         let mid =
             capture_external_file_range(&ext_file, 0, 16, Some(&first.version), &cancel, || {
-                let tmp = temp.path().join("external.pdf.tmp");
-                fs::write(&tmp, new_bytes).unwrap();
-                fs::rename(&tmp, &ext_file).unwrap();
+                fs::write(&ext_file, new_bytes).unwrap();
             })
             .unwrap();
         let FileRangeCapture::VersionMismatch {
@@ -1041,15 +1070,39 @@ nested",
         assert_ne!(current_version, first.version);
         assert_eq!(total_bytes, new_bytes.len() as u64);
 
+        // Unix-only atomic rename replacement (inode swap) while the read handle is open.
+        #[cfg(unix)]
+        {
+            let renamed_bytes = b"%PDF-1.7\nexternal-renamed-content-v3-longer";
+            let mid_rename = capture_external_file_range(
+                &ext_file,
+                0,
+                16,
+                Some(&current_version),
+                &cancel,
+                || {
+                    let tmp = temp.path().join("external.pdf.tmp");
+                    fs::write(&tmp, renamed_bytes).unwrap();
+                    fs::rename(&tmp, &ext_file).unwrap();
+                },
+            )
+            .unwrap();
+            let FileRangeCapture::VersionMismatch {
+                current_version: after_rename,
+                total_bytes: after_rename_total,
+            } = mid_rename
+            else {
+                panic!("expected VersionMismatch on rename, got {mid_rename:?}");
+            };
+            assert_ne!(after_rename, current_version);
+            assert_eq!(after_rename_total, renamed_bytes.len() as u64);
+        }
+
         // External file exceeding MAX_BINARY_PREVIEW_BYTES returns TooLarge.
         let ext_huge = temp.path().join("external-huge.pdf");
         {
             let mut f = fs::File::create(&ext_huge).unwrap();
-            f.write_all(
-                b"%PDF-1.7
-",
-            )
-            .unwrap();
+            f.write_all(b"%PDF-1.7\n").unwrap();
             f.set_len(MAX_BINARY_PREVIEW_BYTES + 1).unwrap();
         }
         assert_eq!(
@@ -1077,6 +1130,54 @@ nested",
             )
             .unwrap(),
             FileRangeCapture::Absent
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_paths_do_not_block_and_return_unsupported_other() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (workspace, dir) = open_test_dir(&temp);
+        let cancel = AtomicBool::new(false);
+
+        let make_fifo = |path: &Path| {
+            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+        };
+
+        // Workspace FIFO must never block and must return Unsupported(Other).
+        let ws_fifo = workspace.join("stream.fifo");
+        make_fifo(&ws_fifo);
+        let ws_fifo_path = WorkspacePath::from_path(Path::new("stream.fifo")).unwrap();
+        assert_eq!(
+            dir.read_permitted_file_range(&ws_fifo_path, 0, 64, None, None, &cancel)
+                .unwrap(),
+            FileRangeCapture::Unsupported {
+                file_kind: FileKind::Other,
+            }
+        );
+
+        // External FIFO (direct and via symlink) must never block and must return Unsupported(Other).
+        let ext_fifo = temp.path().join("external.fifo");
+        make_fifo(&ext_fifo);
+        assert_eq!(
+            Directory::read_external_file_range(&ext_fifo, 0, 64, None, &cancel).unwrap(),
+            FileRangeCapture::Unsupported {
+                file_kind: FileKind::Other,
+            }
+        );
+
+        let ext_fifo_link = temp.path().join("external-link.fifo");
+        std::os::unix::fs::symlink(&ext_fifo, &ext_fifo_link).unwrap();
+        assert_eq!(
+            Directory::read_external_file_range(&ext_fifo_link, 0, 64, None, &cancel).unwrap(),
+            FileRangeCapture::Unsupported {
+                file_kind: FileKind::Other,
+            }
         );
     }
 }
