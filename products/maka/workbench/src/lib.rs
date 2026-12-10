@@ -239,4 +239,144 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[nsh_core::element::class]
+    struct ExportTestHost;
+
+    #[nsh_core::element::class]
+    impl ExportTestHost {
+        #[getter]
+        pub fn system_locale(&self) -> String {
+            "en".into()
+        }
+
+        #[getter]
+        pub fn root_id(&self) -> String {
+            "local".into()
+        }
+    }
+
+    fn start_selection_context_fixture(idiom: nsh_core::platform::Idiom) -> nsh_testing::Headless {
+        use nsh_core::{
+            Size,
+            element::Instance,
+            platform::{Environment, Os},
+            prelude::px,
+        };
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut registry = crate::bindings::ui_registry();
+        registry.value("host", || Instance::new(ExportTestHost));
+        let sets = vec![nsh_base::registry(), registry];
+        let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry: manifest_dir
+                .join("tests/fixtures/selection-context-copy.tsx")
+                .canonicalize()
+                .unwrap(),
+            minify: false,
+            split: false,
+            ui_sets: sets
+                .iter()
+                .flat_map(nsh_core::element::Registry::sets)
+                .map(Into::into)
+                .collect(),
+            asset_root_from: Some(manifest_dir.join("../../..")),
+            ..Default::default()
+        })
+        .unwrap();
+        nsh_testing::Headless::start(nsh_engine::EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            environment: Environment {
+                os: Os::MacOs,
+                idiom,
+                ..Environment::default()
+            },
+            ui_sets: sets,
+            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn context_menu_export_submenu_completes_after_popup_unmount_across_chat_room_and_bot() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:export-state:idle|toast:none").unwrap();
+
+        // Standard MessageRow: right-click submenu triggers async readOriginal + exportMessageText
+        // even after ContextMenu immediately unmounts on MenuItem select.
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Export as Markdown]").unwrap();
+        app.press("role:menuitem[Export as Markdown]").unwrap();
+        app.wait_for(
+            "text:export-state:text:md:assistant|toast:info:Exported Markdown to /tmp/out.md",
+        )
+        .unwrap();
+
+        // RoomMessageRow (context-menu only entrypoint): copy as image completes after popup closes.
+        app.right_click("text:/Room one two three/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Copy as image]").unwrap();
+        app.press("role:menuitem[Copy as image]").unwrap();
+        app.wait_for(
+            "text:export-state:image:copy:room:truncated=false|toast:info:Copied message as image.",
+        )
+        .unwrap();
+
+        // BotReply: truncated copy & save image exports both surface warning toasts.
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Copy as image]").unwrap();
+        app.press("role:menuitem[Copy as image]").unwrap();
+        app.wait_for(
+            "text:export-state:image:copy:bot:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
+        )
+        .unwrap();
+
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        app.wait_for("role:menuitem[Save as image]").unwrap();
+        app.press("role:menuitem[Save as image]").unwrap();
+        app.wait_for(
+            "text:export-state:image:save:bot:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn terminal_idiom_hides_all_message_export_entrypoints() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Terminal);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        assert!(
+            !app.screen().matches("role:button[Export]").unwrap(),
+            "terminal UI must not render message export buttons"
+        );
+        assert!(
+            !app.screen().matches("role:menuitem[Export]").unwrap(),
+            "terminal UI must not expose message export menu items"
+        );
+
+        // Even if a context menu opens on Room or Bot messages in terminal mode, Export must stay absent.
+        app.right_click("text:/Room one two three/").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Export]").unwrap(),
+            "terminal Room context menu must not expose Export"
+        );
+        app.press_key("escape").unwrap();
+
+        app.right_click("text:/Bot apple banana/").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Export]").unwrap(),
+            "terminal Bot context menu must not expose Export"
+        );
+    }
 }

@@ -17,6 +17,11 @@
  * under the License.
  */
 
+use super::browser_export::{
+    HeadlessNetworkPolicy, TempDirGuard, TempFileGuard, create_private_file, ensure_private_dir,
+    file_url_for_path, find_headless_browser, headless_browser_args, run_headless_command,
+    sanitize_export_stem, sweep_stale_export_previews,
+};
 use super::{require_contract, resources};
 use base64::Engine as _;
 use maka_app_client::Client;
@@ -133,12 +138,6 @@ fn validate_asset_id(id: &str) -> Result<(), String> {
         return Err(format!("Invalid note asset id: {id}"));
     }
     Ok(())
-}
-
-fn file_url_for_path(path: &Path) -> Result<String, String> {
-    url::Url::from_file_path(path)
-        .map(String::from)
-        .map_err(|()| format!("Invalid local file URL path: {}", path.display()))
 }
 
 /// Ensures temporary cache files are closed and removed off the async executor
@@ -500,37 +499,6 @@ pub(crate) fn cache_dir() -> Result<PathBuf, String> {
     Err("User cache directory unavailable".into())
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder
-            .create(dir)
-            .map_err(|e| format!("Create asset cache dir: {e}"))?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("Secure asset cache dir: {e}"))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir).map_err(|e| format!("Create asset cache dir: {e}"))?;
-    }
-    Ok(())
-}
-
-fn create_private_file(path: &Path) -> Result<fs::File, String> {
-    let mut opts = fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-        .map_err(|e| format!("Create cached asset temp file: {e}"))
-}
-
 /// Stream a content-addressed Note asset from any Host (local or remote) into
 /// a local user-private immutable cache file and return its native `file://` URL for media playback.
 pub(super) async fn materialize_note_asset(
@@ -647,115 +615,6 @@ pub(super) async fn materialize_note_asset(
     file_url_for_path(&final_path)
 }
 
-fn find_headless_browser() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
-        for p in [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        ] {
-            candidates.push(PathBuf::from(p));
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        for p in [
-            "/usr/bin/google-chrome",
-            "/usr/bin/google-chrome-stable",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/usr/bin/microsoft-edge",
-        ] {
-            candidates.push(PathBuf::from(p));
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-            if let Some(root) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-                let base = PathBuf::from(root);
-                candidates.push(
-                    base.join("Google")
-                        .join("Chrome")
-                        .join("Application")
-                        .join("chrome.exe"),
-                );
-                candidates.push(
-                    base.join("Microsoft")
-                        .join("Edge")
-                        .join("Application")
-                        .join("msedge.exe"),
-                );
-            }
-        }
-    }
-    candidates.into_iter().find(|path| path.is_file())
-}
-
-struct TempFileGuard(Option<PathBuf>);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn sweep_stale_export_previews(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(60 * 60))
-        .unwrap_or(std::time::UNIX_EPOCH);
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("html") {
-            continue;
-        }
-        if let Ok(meta) = fs::metadata(&path)
-            && meta.is_file()
-            && meta.modified().is_ok_and(|m| m < cutoff)
-        {
-            let _ = fs::remove_file(&path);
-        }
-    }
-}
-
-fn sanitize_export_stem(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|c| {
-            if c == '/'
-                || c == '\\'
-                || c == ':'
-                || c == '*'
-                || c == '?'
-                || c == '"'
-                || c == '<'
-                || c == '>'
-                || c == '|'
-                || c.is_control()
-            {
-                '-'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        "note".to_owned()
-    } else {
-        trimmed.chars().take(80).collect()
-    }
-}
-
 /// Export a compiled self-contained Note HTML document as either `.html` or `.pdf`
 /// using the native OS Save dialog.
 pub(super) async fn export_note_document(
@@ -764,8 +623,10 @@ pub(super) async fn export_note_document(
     html: String,
 ) -> Result<Value, String> {
     use nsh_core::file_dialog::{FileFilter, SaveDialog};
+    use std::ffi::OsString;
+    use std::time::Duration;
 
-    let stem = sanitize_export_stem(&suggested_title);
+    let stem = sanitize_export_stem(&suggested_title, "note");
     let is_pdf = format.eq_ignore_ascii_case("pdf");
     let ext = if is_pdf { "pdf" } else { "html" };
     let filter_name = if is_pdf {
@@ -799,7 +660,9 @@ pub(super) async fn export_note_document(
         }));
     }
 
-    let browser = find_headless_browser();
+    let browser = tokio::task::spawn_blocking(find_headless_browser)
+        .await
+        .map_err(|_| "Probe local browser failed".to_owned())?;
     let export_dir = cache_dir()?.join("exports");
     let tmp_html = export_dir.join(format!("maka-export-{}.html", Uuid::now_v7().simple()));
     let tmp_write = tmp_html.clone();
@@ -815,21 +678,32 @@ pub(super) async fn export_note_document(
     .map_err(|_| "Prepare PDF export failed".to_owned())??;
 
     if let Some(chrome) = browser {
-        let _cleanup = TempFileGuard(Some(tmp_html.clone()));
-        let pdf_arg = format!("--print-to-pdf={}", target_path.to_string_lossy());
+        let _cleanup = TempFileGuard::new(tmp_html.clone());
+        let profile_dir =
+            std::env::temp_dir().join(format!("maka-note-pdf-{}", Uuid::now_v7().simple()));
+        let profile_create = profile_dir.clone();
+        let profile_guard =
+            tokio::task::spawn_blocking(move || TempDirGuard::create_private(profile_create))
+                .await
+                .map_err(|_| "Prepare PDF renderer profile failed".to_owned())??;
+        let mut pdf_arg = OsString::from("--print-to-pdf=");
+        pdf_arg.push(target_path.as_os_str());
         let url_arg = file_url_for_path(&tmp_html)?;
-        let status = tokio::process::Command::new(&chrome)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--no-pdf-header-footer",
-                &pdf_arg,
-                &url_arg,
-            ])
-            .status()
-            .await
-            .map_err(|e| format!("Run headless PDF renderer: {e}"))?;
-        if !status.success() {
+        let mut args = headless_browser_args(&profile_dir, HeadlessNetworkPolicy::Standard);
+        args.push(OsString::from("--no-pdf-header-footer"));
+        args.push(pdf_arg);
+        args.push(OsString::from(url_arg));
+        let out = run_headless_command(
+            &chrome,
+            &args,
+            Duration::from_secs(30),
+            false,
+            "headless PDF renderer",
+        )
+        .await;
+        profile_guard.remove().await;
+        let out = out?;
+        if !out.status.success() {
             return Err("PDF rendering failed".into());
         }
         return Ok(json!({
@@ -839,9 +713,16 @@ pub(super) async fn export_note_document(
         }));
     }
 
-    // Fallback when no headless Chromium/Edge binary is installed: open print-ready HTML in default browser.
-    if let Err(err) = open::that(&tmp_html) {
-        let _ = fs::remove_file(&tmp_html);
+    let open_path = tmp_html.clone();
+    let open_res = tokio::task::spawn_blocking(move || open::that(&open_path))
+        .await
+        .map_err(|_| "Open print preview task failed".to_owned())?;
+    if let Err(err) = open_res {
+        let remove_path = tmp_html.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = fs::remove_file(remove_path);
+        })
+        .await;
         return Err(format!("Open print preview in browser: {err}"));
     }
     Ok(json!({

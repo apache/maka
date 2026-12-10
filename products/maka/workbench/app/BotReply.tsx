@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, Text, View } from 'nsh';
+import { cleanup, computed, platform, Text, View } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MarkdownImageView } from './MarkdownImage';
@@ -34,6 +34,13 @@ export { BotWorking } from './BotWorking';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
+import {
+  createMessageExporter,
+  isMessageExportSupported,
+  MessageExportButton,
+  MessageExportSubmenu,
+  resolveBotExportMessages,
+} from './MessageExportMenu';
 import { createMessageSelection } from './messageSelection';
 import {
   Button,
@@ -41,6 +48,7 @@ import {
   captionTextStyle,
   chatBodyTextStyle,
   floatingStyle,
+  isTouchIdiom,
   menuRowHoverStyle,
   menuRowStyle,
   stateLayer,
@@ -59,6 +67,7 @@ export function BotReply(props: {
   openInvestigation?(sessionId: string): void;
   /** The worker whose finished run this reply reports, when the Turn was started by one. */
   worker?: { title: () => string; exists: () => boolean; open(): void };
+  conversationTitle?: () => string | undefined;
 }) {
   const recordLabel = () => {
     const title = props.worker?.title().trim() ?? '';
@@ -73,11 +82,14 @@ export function BotReply(props: {
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
           const segments = computed(() => splitSpecMarkdown(message().text));
+          const hasText = () => message().text.trim().length > 0;
+          const canExport = () => isMessageExportSupported() && hasText();
+          const exporter = createMessageExporter(
+            () => resolveBotExportMessages(message(), props.conversationTitle?.()),
+            props.conversationTitle,
+          );
           return (
-            <View
-              class={props.metrics ? 'group' : undefined}
-              style={{ width: '100%', gap: props.metrics ? 0 : 16 }}
-            >
+            <View class="group" style={{ width: '100%', gap: props.metrics ? 0 : 8 }}>
               <View style={{ gap: 16 }}>
                 <If when={!!message().discovery}>
                   <Text style={{ ...captionTextStyle, color: C.muted }}>
@@ -225,6 +237,9 @@ export function BotReply(props: {
                                 {tr('Copy message')}
                               </Text>
                             </MenuItem>
+                            <If when={canExport()}>
+                              <MessageExportSubmenu exporter={exporter} />
+                            </If>
                             <If when={!!props.quote && !!selection.current()?.trim()}>
                               <MenuItem
                                 accessibilityLabel={tr('Quote selection')}
@@ -244,14 +259,38 @@ export function BotReply(props: {
                           </ContextMenu>
                         }
                       >
-                        <SpecView
-                          source={() => {
-                            const current = seg();
-                            return current.kind === 'spec' ? current.source : '';
-                          }}
-                          sessionId={props.sessionId}
-                          openLink={props.openLink}
-                        />
+                        <ContextMenu
+                          offset={4}
+                          margin={8}
+                          popupStyle={floatingStyle()}
+                          trigger={
+                            <View>
+                              <SpecView
+                                source={() => {
+                                  const current = seg();
+                                  return current.kind === 'spec' ? current.source : '';
+                                }}
+                                sessionId={props.sessionId}
+                                openLink={props.openLink}
+                              />
+                            </View>
+                          }
+                        >
+                          <MenuItem
+                            accessibilityLabel={tr('Copy message')}
+                            onSelect={() => copyText(message().text)}
+                            style={{ ...menuRowStyle(), minWidth: 160 }}
+                            hoverStyle={menuRowHoverStyle()}
+                            focusStyle={menuRowHoverStyle()}
+                          >
+                            <Text style={{ ...captionTextStyle, color: C.text }}>
+                              {tr('Copy message')}
+                            </Text>
+                          </MenuItem>
+                          <If when={canExport()}>
+                            <MessageExportSubmenu exporter={exporter} />
+                          </If>
+                        </ContextMenu>
                       </If>
                     );
                   }}
@@ -274,7 +313,31 @@ export function BotReply(props: {
                   </Button>
                 </If>
               </View>
-              <If when={props.metrics}>
+              <If
+                when={props.metrics}
+                else={
+                  <If when={hasText()}>
+                    <View
+                      class={
+                        platform.idiom === 'terminal' || isTouchIdiom()
+                          ? undefined
+                          : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                      }
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                        marginLeft: compactCopyInset,
+                      }}
+                    >
+                      <LocalMessageCopy text={() => message().text} />
+                      <If when={canExport()}>
+                        <MessageExportButton compact exporter={exporter} />
+                      </If>
+                    </View>
+                  </If>
+                }
+              >
                 <View
                   class="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
                   style={{ marginLeft: compactCopyInset }}
@@ -283,6 +346,11 @@ export function BotReply(props: {
                     at={message().at}
                     metrics={() => props.metrics!(message().at)}
                     copy={<LocalMessageCopy text={() => message().text} />}
+                    extra={
+                      <If when={canExport()}>
+                        <MessageExportButton compact exporter={exporter} />
+                      </If>
+                    }
                   />
                 </View>
               </If>

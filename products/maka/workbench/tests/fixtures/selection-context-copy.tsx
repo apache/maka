@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { mount, View } from 'nsh';
+import { cleanup, mount, signal, Text, View } from 'nsh';
 import type { AgentRoomMessage } from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
@@ -25,6 +25,7 @@ import { MessageRow } from '../../app/MessageRow';
 import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
+import { toast } from '../../app/toastStore';
 
 const ASSISTANT_TEXT =
   'Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron';
@@ -38,10 +39,72 @@ const BOT_TEXT =
 
 mount(() => {
   installWorkbenchLocaleCatalog();
+  toast.clear({ includePersistent: true });
+  const exportState = signal('idle');
+  const toastState = signal('none');
+  const unsubToast = toast.subscribe(() => {
+    const records = toast.snapshot();
+    const latest = records[records.length - 1];
+    toastState.set(latest ? `${latest.tone}:${latest.message}` : 'none');
+  });
+  cleanup(unsubToast);
+
+  const waitTick = () => new Promise<void>((resolve) => setTimeout(resolve, 15));
+
   const host = {
-    query: async () => ({ text: ASSISTANT_TEXT }),
+    query: async (_endpoint: string, method: string, input: Record<string, unknown>) => {
+      if (method === 'source') {
+        await waitTick();
+        const source = input.source as {
+          position?: { kind: 'live'; sequence: number; fact: string; itemIndex: number };
+        };
+        const isUser = source?.position?.sequence === 2;
+        const text = isUser ? USER_TEXT : ASSISTANT_TEXT;
+        return {
+          kind: 'ready',
+          through: input.through,
+          source: {
+            position: source.position,
+            field: 'body',
+            role: isUser ? 'user' : 'assistant',
+            format: 'text',
+            offset: 0,
+            totalBytes: new TextEncoder().encode(text).byteLength,
+            text,
+          },
+        };
+      }
+      return { text: ASSISTANT_TEXT };
+    },
     command: async () => ({}),
     subscribe: () => () => {},
+    exportMessageText: async (format: 'md' | 'txt', _title: string, content: string) => {
+      await waitTick();
+      const firstBodyLine = content.includes('Alpha beta gamma')
+        ? 'assistant'
+        : content.includes('Room one two three')
+          ? 'room'
+          : content.includes('Bot apple banana')
+            ? 'bot'
+            : 'other';
+      exportState.set(`text:${format}:${firstBodyLine}`);
+      return { saved: true, path: `/tmp/out.${format}`, mode: format };
+    },
+    exportMessageImage: async (mode: 'save' | 'copy', _title: string, html: string) => {
+      await waitTick();
+      const target = html.includes('Alpha beta gamma')
+        ? 'assistant'
+        : html.includes('Room one two three')
+          ? 'room'
+          : html.includes('Bot apple banana')
+            ? 'bot'
+            : 'other';
+      const truncated = target === 'bot';
+      exportState.set(`image:${mode}:${target}:truncated=${truncated}`);
+      return mode === 'copy'
+        ? { copied: true, mode: 'png', truncated }
+        : { saved: true, path: '/tmp/out.png', mode: 'png', truncated };
+    },
   } as unknown as Host;
 
   const assistantRow = () => ({
@@ -129,6 +192,7 @@ mount(() => {
   return (
     <HostProvider value={host}>
       <View style={{ padding: 16, gap: 20, width: 700 }}>
+        <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
         <MessageRow
           item={assistantRow}
           sessionId="s1"
@@ -139,7 +203,7 @@ mount(() => {
           toolMaxHeight={() => 400}
           quoteMessage={() => true}
           commentMessage={() => true}
-          finalActions={(row, ownerKey, menu, selection) => (
+          finalActions={(row, ownerKey, menu, selection, exporter) => (
             <FinalActions
               row={row}
               ownerKey={ownerKey}
@@ -147,6 +211,7 @@ mount(() => {
               through={() => 10}
               menu={menu}
               selection={selection}
+              exporter={exporter}
               quote={() => true}
               comment={() => true}
             />

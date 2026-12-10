@@ -206,6 +206,12 @@ export function createHost(application: UiHost) {
   const hasExportNoteDocument =
     typeof (nativeHost as unknown as { exportNoteDocument?: unknown }).exportNoteDocument ===
     'function';
+  const hasExportMessageText =
+    typeof (nativeHost as unknown as { exportMessageText?: unknown }).exportMessageText ===
+    'function';
+  const hasExportMessageImage =
+    typeof (nativeHost as unknown as { exportMessageImage?: unknown }).exportMessageImage ===
+    'function';
 
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
@@ -246,6 +252,42 @@ export function createHost(application: UiHost) {
               }>;
             }
           ).exportNoteDocument(format, suggestedTitle, html)
+      : undefined,
+    exportMessageText: hasExportMessageText
+      ? (format: 'md' | 'txt', suggestedTitle: string, content: string) =>
+          (
+            nativeHost as unknown as {
+              exportMessageText(
+                format: 'md' | 'txt',
+                suggestedTitle: string,
+                content: string,
+              ): Promise<{
+                saved: boolean;
+                path?: string;
+                mode?: string;
+              }>;
+            }
+          ).exportMessageText(format, suggestedTitle, content)
+      : undefined,
+    exportMessageImage: hasExportMessageImage
+      ? (mode: 'save' | 'copy', suggestedTitle: string, html: string) =>
+          (
+            nativeHost as unknown as {
+              exportMessageImage(
+                mode: 'save' | 'copy',
+                suggestedTitle: string,
+                html: string,
+              ): Promise<{
+                saved?: boolean;
+                copied?: boolean;
+                path?: string;
+                openedFallback?: boolean;
+                browserUnavailable?: boolean;
+                truncated?: boolean;
+                mode?: string;
+              }>;
+            }
+          ).exportMessageImage(mode, suggestedTitle, html)
       : undefined,
     markdownSource,
     revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>

@@ -2194,6 +2194,7 @@ export function RoomTimeline(props: {
                 return (
                   <RoomMessageRow
                     sessionId={props.sessionId}
+                    roomTitle={props.title}
                     through={throughSignal}
                     message={message}
                     isFirst={() => index() === 0}
