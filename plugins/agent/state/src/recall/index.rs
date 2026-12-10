@@ -316,7 +316,12 @@ impl FtsSink<'_> {
         Ok(())
     }
 
-    fn pack_run(&mut self, c: &Connection, namespace_id: i64, run: String) -> Result<(), StoreError> {
+    fn pack_run(
+        &mut self,
+        c: &Connection,
+        namespace_id: i64,
+        run: String,
+    ) -> Result<(), StoreError> {
         match self {
             Self::Immediate => {
                 let _ = super::blocks::pack_terminated_run(c, namespace_id, &run)?;
@@ -1650,9 +1655,9 @@ pub(crate) fn resolve_body_ref(
             .query_row(params![ns_id, ref_sequence], |r| r.get(0))
             .optional()?
             .ok_or_else(|| invalid("body_ref target row missing; explicit rebuild required"))?;
-        let slice = full.get(start..end).ok_or_else(|| {
-            invalid("body_ref slice length mismatch; explicit rebuild required")
-        })?;
+        let slice = full
+            .get(start..end)
+            .ok_or_else(|| invalid("body_ref slice length mismatch; explicit rebuild required"))?;
         if slice.len() != len {
             return Err(invalid(
                 "body_ref slice length mismatch; explicit rebuild required",
@@ -2112,7 +2117,10 @@ pub(crate) fn slice_sealed_external_segment(
 
 fn encode_recall_inline(raw: &str) -> Result<(Vec<u8>, i64), StoreError> {
     if raw.len() < maka_event_log::content::DICT_MIN_BYTES {
-        return Ok((raw.as_bytes().to_vec(), maka_event_log::content::ENCODING_RAW));
+        return Ok((
+            raw.as_bytes().to_vec(),
+            maka_event_log::content::ENCODING_RAW,
+        ));
     }
     let encoded = maka_event_log::content::encode(raw.as_bytes())?;
     Ok((encoded.payload.into_owned(), encoded.encoding))
@@ -2136,14 +2144,12 @@ pub(super) fn populate_all_fts_terms(c: &Connection) -> Result<(), StoreError> {
                 | FunctionFlags::SQLITE_INNOCUOUS,
             |ctx| {
                 let enc = ctx.get::<i64>(1)?;
-                let body =
-                    maka_event_log::content::decode_inline_text(ctx.get_raw(0), enc).map_err(
-                        |err| {
-                            rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(
-                                err.to_string(),
-                            )))
-                        },
-                    )?;
+                let body = maka_event_log::content::decode_inline_text(ctx.get_raw(0), enc)
+                    .map_err(|err| {
+                        rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(
+                            err.to_string(),
+                        )))
+                    })?;
                 let folded = fold(&body);
                 Ok(terms::grams(&folded))
             },
@@ -2552,7 +2558,8 @@ fn project(
                 } else {
                     seal_live_external_segments(c, spec, fact.run, None, None, layout, &mut fts)?;
                     if layout == MessageLayout::Current
-                        && let Some(ns_id) = crate::namespace::find_owner_id(c, &spec.owner, &spec.session_id)?
+                        && let Some(ns_id) =
+                            crate::namespace::find_owner_id(c, &spec.owner, &spec.session_id)?
                     {
                         fts.pack_run(c, ns_id.as_i64(), fact.run.to_string())?;
                     }

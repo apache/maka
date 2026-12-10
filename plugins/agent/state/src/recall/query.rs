@@ -26,16 +26,15 @@ const COLUMNS: &str = "d.message,d.sequence,d.ordinal,d.run,d.turn,d.at,d.role,m
 pub(super) fn read_message(c: &Connection, row: &rusqlite::Row<'_>) -> Result<Message, StoreError> {
     let get = |i| -> Result<String, StoreError> { Ok(row.get(i)?) };
     let sequence = unsigned(row.get(1)?)?;
-    let (mut body, references_json, fields_json) =
-        if let (Some(block_id), Some(block_slot)) = (
-            row.get::<_, Option<i64>>(17)?,
-            row.get::<_, Option<i64>>(18)?,
-        ) {
-            let slot = blocks::load_slot(c, block_id, block_slot)?;
-            (slot.body, slot.references_json, slot.fields_json)
-        } else {
-            (row.get(7)?, get(9)?, get(10)?)
-        };
+    let (mut body, references_json, fields_json) = if let (Some(block_id), Some(block_slot)) = (
+        row.get::<_, Option<i64>>(17)?,
+        row.get::<_, Option<i64>>(18)?,
+    ) {
+        let slot = blocks::load_slot(c, block_id, block_slot)?;
+        (slot.body, slot.references_json, slot.fields_json)
+    } else {
+        (row.get(7)?, get(9)?, get(10)?)
+    };
     let fields: Vec<FieldSpan> = serde_json::from_str(&fields_json)?;
     let attachments = serde_json::from_str(&get(8)?)?;
     if let Some(ref_seq) = row.get::<_, Option<i64>>(13)? {
@@ -198,11 +197,16 @@ pub(crate) fn checked_source_range(
         let expected: Option<String> = match crate::namespace::find_id(c, &owner, &cut.session)? {
             Some(ns_id) => c
                 .query_row(
-                    "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
+                    "SELECT COALESCE(
+                        (SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2),
+                        (SELECT tail_prefix_digest FROM agent_session_archives WHERE namespace_id=?1 AND tail_sequence=?2)
+                     )",
                     params![ns_id, sequence],
-                    |r| crate::session_history::read_prefix_digest(r, 0),
-                )
-                .optional()?,
+                    |r| match r.get_ref(0)? {
+                        rusqlite::types::ValueRef::Null => Ok(None),
+                        other => crate::session_history::decode_prefix_digest(other).map(Some),
+                    },
+                )?,
             None => None,
         };
         if expected.as_ref() != Some(&digest) {
@@ -700,6 +704,7 @@ fn search_inner(
                AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
                AND rh.digest <> COALESCE(
                  (SELECT CASE WHEN typeof(h.prefix_digest)='blob' THEN 'sha256:' || lower(hex(h.prefix_digest)) ELSE h.prefix_digest END FROM agent_session_history h WHERE h.namespace_id=ns.id AND h.sequence=rh.sequence),
+                 (SELECT 'sha256:' || lower(hex(a.tail_prefix_digest)) FROM agent_session_archives a WHERE a.namespace_id=ns.id AND a.tail_sequence=rh.sequence),
                  ''
                )",
         )?;

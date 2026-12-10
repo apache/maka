@@ -394,10 +394,35 @@ fn load_visible_sessions(conn: &Connection) -> Result<Vec<RawSession>, StoreErro
     Ok(raw_sessions)
 }
 
+fn load_cold_archive_bytes(conn: &Connection) -> Result<HashMap<String, u64>, StoreError> {
+    let mut map = HashMap::new();
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_session_archives')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(map);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT session, COALESCE(SUM(compressed_bytes), 0) FROM agent_session_archives GROUP BY session",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let session: String = row.get(0)?;
+        let bytes = u64::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0);
+        if bytes > 0 {
+            map.insert(session, bytes);
+        }
+    }
+    Ok(map)
+}
+
 fn assemble_session_entries(
     raw_sessions: Vec<RawSession>,
     working_sessions: &HashSet<String>,
     accounting: &HashMap<String, SessionAccountingEntry>,
+    archive_bytes: &HashMap<String, u64>,
 ) -> Vec<SessionStorageEntry> {
     let mut sessions = Vec::with_capacity(raw_sessions.len());
     for raw in raw_sessions {
@@ -427,6 +452,7 @@ fn assemble_session_entries(
         };
         let working = working_sessions.contains(&raw.id);
         let acc = accounting.get(&raw.id);
+        let archived_extra = archive_bytes.get(&raw.id).copied().unwrap_or(0);
         sessions.push(SessionStorageEntry {
             session_id: raw.id,
             revision: raw.revision,
@@ -441,8 +467,12 @@ fn assemble_session_entries(
             updated_at_ms: raw.updated_at,
             artifact_count: acc.map_or(0, |a| a.artifact_count),
             artifact_bytes: acc.map_or(0, |a| a.artifact_bytes),
-            referenced_bytes: acc.map_or(0, |a| a.referenced_bytes),
-            reclaimable_bytes: acc.map_or(0, |a| a.reclaimable_bytes),
+            referenced_bytes: acc
+                .map_or(0, |a| a.referenced_bytes)
+                .saturating_add(archived_extra),
+            reclaimable_bytes: acc
+                .map_or(0, |a| a.reclaimable_bytes)
+                .saturating_add(archived_extra),
         });
     }
     sessions.sort_by(|a, b| {
@@ -1104,8 +1134,14 @@ impl Query for InspectAgentStorageFull {
 
         let (session_accounting, totals) =
             finalize_chunked_ledger(&ledger, &sessions, &artifact_counts, &imported_flags);
-        let session_entries =
-            assemble_session_entries(raw_sessions, &working_sessions, &session_accounting);
+        let archive_bytes = load_cold_archive_bytes(conn)?;
+        let archive_total: u64 = archive_bytes.values().copied().sum();
+        let session_entries = assemble_session_entries(
+            raw_sessions,
+            &working_sessions,
+            &session_accounting,
+            &archive_bytes,
+        );
         let memory_entry_count: u64 = conn.query_row(
             "SELECT COUNT(*) FROM agent_memory_versions WHERE disposition = 'current'",
             [],
@@ -1115,7 +1151,9 @@ impl Query for InspectAgentStorageFull {
 
         let summary = AgentStorageSummary {
             sessions: session_entries,
-            total_session_unique_bytes: totals.total_session_unique_bytes,
+            total_session_unique_bytes: totals
+                .total_session_unique_bytes
+                .saturating_add(archive_total),
             shared_content_bytes: totals.shared_content_bytes,
             artifact_unique_bytes: totals.artifact_unique_bytes,
             imported_snapshot_unique_bytes: totals.imported_snapshot_unique_bytes,
@@ -1547,8 +1585,14 @@ impl Query for RefreshAgentStorageDelta {
 
         let working_sessions = load_working_sessions(conn)?;
         let raw_sessions = load_visible_sessions(conn)?;
-        let session_entries =
-            assemble_session_entries(raw_sessions, &working_sessions, &tracker.session_accounting);
+        let archive_bytes = load_cold_archive_bytes(conn)?;
+        let archive_total: u64 = archive_bytes.values().copied().sum();
+        let session_entries = assemble_session_entries(
+            raw_sessions,
+            &working_sessions,
+            &tracker.session_accounting,
+            &archive_bytes,
+        );
         let memory_entry_count: u64 = conn.query_row(
             "SELECT COUNT(*) FROM agent_memory_versions WHERE disposition = 'current'",
             [],
@@ -1558,7 +1602,10 @@ impl Query for RefreshAgentStorageDelta {
 
         let summary = AgentStorageSummary {
             sessions: session_entries,
-            total_session_unique_bytes: tracker.totals.total_session_unique_bytes,
+            total_session_unique_bytes: tracker
+                .totals
+                .total_session_unique_bytes
+                .saturating_add(archive_total),
             shared_content_bytes: tracker.totals.shared_content_bytes,
             artifact_unique_bytes: tracker.totals.artifact_unique_bytes,
             imported_snapshot_unique_bytes: tracker.totals.imported_snapshot_unique_bytes,

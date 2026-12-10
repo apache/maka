@@ -1836,6 +1836,29 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "v90 agent_usage_calls.origin_json decode invariant violated on {rel}"
                 );
             }
+            if has_runs > 0 && versions.contains(&92) {
+                let has_archives_table: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_session_archives')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    has_archives_table,
+                    "v92 must create agent_session_archives on {rel}"
+                );
+                let fk_violations: i64 = conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .query_map([], |_| Ok(()))
+                    .unwrap()
+                    .count() as i64;
+                assert_eq!(
+                    fk_violations, 0,
+                    "v92 foreign key integrity violated on {rel}"
+                );
+            }
             if has_runs > 0 && versions.contains(&64) {
                 let views: &[&str] = if versions.contains(&71) {
                     &["agent_history_tool_metadata_source"]

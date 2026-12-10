@@ -21,6 +21,7 @@
 //! This crate does not choose a next action, schedule work, or recreate live grants.
 pub mod artifacts;
 pub mod cells;
+pub mod cold_archive;
 pub mod computer;
 pub mod cross_root;
 pub mod diagnostics;
@@ -584,6 +585,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         sql: include_str!("../migrations/0090_normalize_runtime_storage.sql"),
         configure: Some(maka_event_log::content::register_sql_functions),
         data: Some(migrate_v90::migrate_normalize_runtime_storage),
+    },
+    maka_event_log::migration::Migration {
+        version: 92,
+        description: "add cold session archives and decouple catalog/recall message sequence FKs",
+        sql: include_str!("../migrations/0092_cold_session_archives.sql"),
+        configure: None,
+        data: None,
     },
 ];
 

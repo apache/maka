@@ -104,8 +104,8 @@ fn tag_for(compressed: &[u8]) -> u32 {
 
 pub(crate) fn encode_slots(slots: &[BlockSlot]) -> Result<(i64, Option<i64>, Vec<u8>), StoreError> {
     let mut raw = Vec::new();
-    let count = u32::try_from(slots.len())
-        .map_err(|_| invalid("recall block slot count exceeds u32"))?;
+    let count =
+        u32::try_from(slots.len()).map_err(|_| invalid("recall block slot count exceeds u32"))?;
     raw.extend_from_slice(&count.to_le_bytes());
     for slot in slots {
         for s in [&slot.body, &slot.fields_json, &slot.references_json] {
@@ -199,7 +199,9 @@ pub(crate) fn load_slot(
             .ok_or_else(|| invalid("recall block slot out of bounds"));
     }
     let (encoding, logical_bytes, payload): (i64, Option<i64>, Vec<u8>) = c
-        .prepare_cached("SELECT encoding, logical_bytes, payload FROM agent_recall_blocks WHERE id = ?1")?
+        .prepare_cached(
+            "SELECT encoding, logical_bytes, payload FROM agent_recall_blocks WHERE id = ?1",
+        )?
         .query_row([block_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?
         .ok_or_else(|| invalid("recall block missing"))?;

@@ -100,7 +100,7 @@ pub(crate) fn run(c: &Connection) -> Result<(), StoreError> {
         r#"CREATE TABLE "agent_recall_messages_v89" (
              id INTEGER PRIMARY KEY,
              namespace_id INTEGER NOT NULL REFERENCES agent_namespaces(id),
-             sequence INTEGER NOT NULL REFERENCES agent_facts(sequence),
+             sequence INTEGER NOT NULL,
              ordinal INTEGER NOT NULL,
              run TEXT NOT NULL REFERENCES agent_run_specs(run),
              turn TEXT NOT NULL,

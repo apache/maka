@@ -161,9 +161,8 @@ pub(crate) fn reclaim_for_run(
                   AND h.kind NOT IN ('step_prepared', 'proactive_summary_prepared')
             )",
     )?;
-    let mut del_hist_ref = c.prepare_cached(
-        "DELETE FROM agent_history_content_refs WHERE run=?1 AND content_id=?2",
-    )?;
+    let mut del_hist_ref =
+        c.prepare_cached("DELETE FROM agent_history_content_refs WHERE run=?1 AND content_id=?2")?;
     let mut del_pin =
         c.prepare_cached("DELETE FROM agent_content_pins WHERE run=?1 AND content_id=?2")?;
     let mut enqueue_release =

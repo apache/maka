@@ -1779,6 +1779,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'image_generation';
       value: ImageGenerationPolicy;
+    }
+  | {
+      kind: 'storage_lifecycle';
+      value: StorageLifecyclePolicy;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -7207,6 +7211,7 @@ export interface SettingsAssistantPreferences {
   imageGeneration: ImageGenerationPolicy;
   imageGenerationChoices: SettingsImageGenerationChoice[];
   imageGenerationResolved?: SettingsImageGenerationChoice | null;
+  storageLifecycle: StorageLifecyclePolicy;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7244,6 +7249,12 @@ export interface SettingsImageGenerationChoice {
   connectionName: string;
   modelId: string;
   label: string;
+}
+export interface StorageLifecyclePolicy {
+  coldArchiveAfterDays?: number | null;
+  archiveExplicitlyArchived?: boolean;
+  pruneStaleTracesAfterDays?: number | null;
+  pruneMinBlobBytes?: number;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;

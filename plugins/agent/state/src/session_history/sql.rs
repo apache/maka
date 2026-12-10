@@ -60,14 +60,14 @@ fn scope_key(history: &HistoryNamespace) -> Result<String, StoreError> {
     }
     encode(&history.owner)
 }
-pub(super) fn seed(owner: &RunOwner, session: &str) -> Result<String, StoreError> {
+pub(crate) fn seed(owner: &RunOwner, session: &str) -> Result<String, StoreError> {
     Ok(content_digest(&serde_json::to_vec(&(
         "maka.session-history.v1",
         owner,
         session,
     ))?))
 }
-pub(super) fn chain(previous: &str, sequence: u64, digest: &str) -> Result<String, StoreError> {
+pub(crate) fn chain(previous: &str, sequence: u64, digest: &str) -> Result<String, StoreError> {
     Ok(content_digest(&serde_json::to_vec(&(
         "maka.session-history.fact.v1",
         previous,
@@ -245,9 +245,8 @@ fn run_fact_through(
     }
     // Revisions are contiguous and their canonical sequences increase.
     // Old cuts must not scan an arbitrarily long future tail of this Run.
-    let mut point = c.prepare_cached(
-        "SELECT sequence FROM agent_facts WHERE run=? AND revision=?",
-    )?;
+    let mut point =
+        c.prepare_cached("SELECT sequence FROM agent_facts WHERE run=? AND revision=?")?;
     let (mut low, mut high, mut selected) = (1, revision, None);
     while low <= high {
         let middle = low + (high - low) / 2;
@@ -1985,7 +1984,9 @@ pub(crate) fn capture_at(
              JOIN agent_facts admission ON admission.run=f.run AND admission.revision=1
              WHERE n.id=? AND h.sequence=? AND admission.sequence=h.admission_sequence",
         )?
-        .query_row(params![ns_id, bind_u64(through)?], |r| read_prefix_digest(r, 0))
+        .query_row(params![ns_id, bind_u64(through)?], |r| {
+            read_prefix_digest(r, 0)
+        })
         .optional()?
         .ok_or_else(|| invalid("history cut is not an exact boundary in this namespace"))?
     };

@@ -196,6 +196,7 @@ const SESSION_RELEASES: &[Step] = &[
         "DELETE FROM agent_recall_external_segments
          WHERE namespace_id=(SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2)",
     ),
+    Step::OwnerSession("DELETE FROM agent_session_archives WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_catalog_sessions WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_catalog_controls WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_session_group_members WHERE owner=?1 AND session=?2"),

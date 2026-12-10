@@ -3932,6 +3932,12 @@ export type SettingsStorageCleanupInput_SettingsStorageCleanupAction =
   | {
       kind: 'remove_orphan_plugin_dir';
       dirName: string;
+    }
+  | {
+      kind: 'apply_storage_lifecycle';
+      policy?: SettingsStorageCleanupInput_StorageLifecyclePolicy | null;
+      dryRun?: boolean;
+      maxSessions?: number | null;
     };
 export type SettingsStorageCleanupInput_SettingsStorageSafeTarget =
   | 'database'
@@ -6797,6 +6803,7 @@ export interface ServiceMethods {
         imageGeneration: SettingsAssistantPreferencesOutput_ImageGenerationPolicy;
         imageGenerationChoices: SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice[];
         imageGenerationResolved: SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
+        storageLifecycle: SettingsAssistantPreferencesOutput_StorageLifecyclePolicy;
       };
     };
     catalogModels: {
@@ -7362,6 +7369,7 @@ export interface ServiceMethods {
         imageGeneration: SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy;
         imageGenerationChoices: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice[];
         imageGenerationResolved: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
+        storageLifecycle: SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy;
       };
     };
   };
@@ -10748,6 +10756,12 @@ export interface SettingsAssistantPreferencesOutput_SettingsImageGenerationChoic
   modelId: string;
   label: string;
 }
+export interface SettingsAssistantPreferencesOutput_StorageLifecyclePolicy {
+  coldArchiveAfterDays: number | null;
+  archiveExplicitlyArchived: boolean;
+  pruneStaleTracesAfterDays: number | null;
+  pruneMinBlobBytes: number;
+}
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;
   label: string;
@@ -10812,6 +10826,12 @@ export interface SettingsStorageCheckpointsOutput_SettingsStorageCheckpointSessi
   reclaimableBytes: number;
   latestModifiedAtMs: number | null;
   active: boolean;
+}
+export interface SettingsStorageCleanupInput_StorageLifecyclePolicy {
+  coldArchiveAfterDays?: number | null;
+  archiveExplicitlyArchived?: boolean;
+  pruneStaleTracesAfterDays?: number | null;
+  pruneMinBlobBytes?: number;
 }
 export interface SettingsStorageOverviewOutput_SettingsStorageCategory {
   id: SettingsStorageOverviewOutput_SettingsStorageCategoryId;
@@ -11220,6 +11240,12 @@ export interface SettingsWatchAssistantPreferencesOutput_SettingsImageGeneration
   connectionName: string;
   modelId: string;
   label: string;
+}
+export interface SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy {
+  coldArchiveAfterDays: number | null;
+  archiveExplicitlyArchived: boolean;
+  pruneStaleTracesAfterDays: number | null;
+  pruneMinBlobBytes: number;
 }
 export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   id: number;

@@ -66,6 +66,8 @@ pub struct RuntimePolicy {
     pub prompt_templates: Vec<PromptTemplate>,
     #[serde(default, skip_serializing_if = "ImageGenerationPolicy::is_auto")]
     pub image_generation: ImageGenerationPolicy,
+    #[serde(default, skip_serializing_if = "StorageLifecyclePolicy::is_default")]
+    pub storage_lifecycle: StorageLifecyclePolicy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +123,7 @@ impl Default for RuntimePolicy {
             decisions: DecisionPolicy::default(),
             prompt_templates: Vec::new(),
             image_generation: ImageGenerationPolicy::Auto,
+            storage_lifecycle: StorageLifecyclePolicy::default(),
         }
     }
 }
@@ -151,6 +154,7 @@ pub enum RuntimePolicyMutation {
     SetDecisions { value: DecisionPolicy },
     SetPromptTemplates { value: Vec<PromptTemplate> },
     SetImageGeneration { value: ImageGenerationPolicy },
+    SetStorageLifecycle { value: StorageLifecyclePolicy },
     PatchAgentSettings { value: AgentSettingsPatch },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

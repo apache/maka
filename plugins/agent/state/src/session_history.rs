@@ -42,7 +42,8 @@ pub use continuation::ContinuationSource;
 pub(crate) use continuation::admit_continuation;
 pub use sql::decode_prefix_digest;
 pub(crate) use sql::{
-    HistoryBatchCursor, index_new_fact, index_queue, index_retained_known, read_prefix_digest,
+    HistoryBatchCursor, chain as prefix_chain, encode_prefix_digest, index_new_fact, index_queue,
+    index_retained_known, read_prefix_digest, seed as prefix_seed,
 };
 pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
@@ -354,6 +355,16 @@ impl SessionHistory {
         }
     }
 
+    pub(crate) async fn ensure_thawed(&self) -> Result<(), StoreError> {
+        let _ = crate::cold_archive::ensure_thawed(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn resolve_tool_result(
         &self,
         cut: &HistoryCut,
@@ -373,6 +384,7 @@ impl SessionHistory {
         cut: &HistoryCut,
         sequences: Vec<u64>,
     ) -> Result<std::collections::BTreeMap<u64, HistoryItem>, StoreError> {
+        self.ensure_thawed().await?;
         self.data
             .query(WindowItems(self.namespace.clone(), cut.clone(), sequences))
             .await
@@ -391,10 +403,12 @@ impl SessionHistory {
             .await
     }
     pub async fn capture(&self) -> Result<HistoryCut, StoreError> {
+        self.ensure_thawed().await?;
         self.data.query(Capture(self.clone(), None)).await
     }
     /// Current pending requests and the latest original Run share one read snapshot.
     pub async fn live_observation(&self) -> Result<LiveObservation, StoreError> {
+        self.ensure_thawed().await?;
         self.data.query(ReadLiveObservation(self.clone())).await
     }
     /// Ordinary next-message context ends before this Run's original admission,
@@ -419,6 +433,7 @@ impl SessionHistory {
             .await
     }
     pub async fn capture_at(&self, through: u64) -> Result<HistoryCut, StoreError> {
+        self.ensure_thawed().await?;
         self.data.query(CaptureAt(self.clone(), through)).await
     }
     pub async fn fact_sequence(
@@ -427,6 +442,7 @@ impl SessionHistory {
         run: RunId,
         fact: FactId,
     ) -> Result<Option<u64>, StoreError> {
+        self.ensure_thawed().await?;
         self.data
             .query(FactSequence(self.clone(), cut.clone(), run, fact))
             .await
@@ -436,6 +452,7 @@ impl SessionHistory {
         cut: &HistoryCut,
         sequence: u64,
     ) -> Result<Option<HistoryItem>, StoreError> {
+        self.ensure_thawed().await?;
         self.data
             .query(Item(self.clone(), cut.clone(), sequence))
             .await
@@ -516,6 +533,7 @@ impl SessionHistory {
             .await
     }
     pub async fn capture_before(&self, run: RunId) -> Result<HistoryCut, StoreError> {
+        self.ensure_thawed().await?;
         self.data.query(Capture(self.clone(), Some(run))).await
     }
     pub async fn page(
@@ -524,11 +542,13 @@ impl SessionHistory {
         after_sequence: u64,
         limit: u32,
     ) -> Result<HistoryPage, StoreError> {
+        self.ensure_thawed().await?;
         self.data
             .query(Page(self.clone(), cut.clone(), after_sequence, limit))
             .await
     }
     pub async fn run_source(&self, run: RunId) -> Result<RunSource, StoreError> {
+        self.ensure_thawed().await?;
         self.data.query(Source(self.clone(), run)).await
     }
     pub async fn request(

@@ -1031,7 +1031,8 @@ fn compressed_projection_rows<T: DeserializeOwned>(
             result.push(decode(row)?);
         }
     } else if keys.is_empty() {
-        let query = format!("SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND pending=1");
+        let query =
+            format!("SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND pending=1");
         let mut statement = c.prepare_cached(&query)?;
         let mut rows = statement.query(params![run_str])?;
         while let Some(row) = rows.next()? {
@@ -1856,6 +1857,8 @@ pub(crate) fn fact(
     .transpose()
 }
 pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, bool), StoreError> {
+    let admit_owner = serde_json::to_string(&admission.spec.owner)?;
+    crate::cold_archive::ensure_thawed_in_tx(c, &admit_owner, &admission.spec.session_id)?;
     let blob = ContentBlob::json(&admission.spec)?;
     let expected = Fact::RunAdmitted {
         spec: blob.reference.clone(),

@@ -361,6 +361,10 @@
       "plugins/agent/state/migrations/0090_normalize_runtime_storage.sql": {
         "version": 90,
         "sha384": "b8997cd36572b368034ae34decc4ed356da15be24486faa3c1aa6d49cc817df688cbc9f01163fc387f8c2e8b2724db31"
+      },
+      "plugins/agent/state/migrations/0092_cold_session_archives.sql": {
+        "version": 92,
+        "sha384": "88d1a2723b1e5eb5dda551ca3d9a67108946ffac8bdd2ed995ab5b1ace8d8b3f0e9b7bb25af5875986976578b1fa0a98"
       }
     },
     "checkpoint-repository": {

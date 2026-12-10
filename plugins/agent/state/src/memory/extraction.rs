@@ -381,8 +381,8 @@ impl Guard {
             } else {
                 row.get(3)?
             };
-            let end = usize::try_from(end_i64)
-                .map_err(|_| invalid("invalid memory display span"))?;
+            let end =
+                usize::try_from(end_i64).map_err(|_| invalid("invalid memory display span"))?;
             if end > max_text_bytes {
                 page.excluded_sequences.push(unsigned(row.get(4)?)?);
                 continue;

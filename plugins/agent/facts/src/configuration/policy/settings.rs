@@ -123,6 +123,83 @@ impl ImageGenerationPolicy {
     }
 }
 
+pub const DEFAULT_COLD_ARCHIVE_AFTER_DAYS: u32 = 14;
+pub const DEFAULT_PRUNE_STALE_TRACES_AFTER_DAYS: u32 = 90;
+pub const DEFAULT_PRUNE_MIN_BLOB_BYTES: u64 = 4096;
+pub const MAX_STORAGE_LIFECYCLE_DAYS: u32 = 3650;
+pub const MIN_PRUNE_BLOB_BYTES: u64 = 256;
+pub const MAX_PRUNE_BLOB_BYTES: u64 = 100 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "StorageLifecyclePolicy")]
+pub struct StorageLifecyclePolicy {
+    #[serde(default = "default_cold_archive_after_days")]
+    pub cold_archive_after_days: Option<u32>,
+    #[serde(default = "default_archive_explicitly_archived")]
+    pub archive_explicitly_archived: bool,
+    #[serde(default = "default_prune_stale_traces_after_days")]
+    pub prune_stale_traces_after_days: Option<u32>,
+    #[serde(default = "default_prune_min_blob_bytes")]
+    pub prune_min_blob_bytes: u64,
+}
+
+fn default_cold_archive_after_days() -> Option<u32> {
+    Some(DEFAULT_COLD_ARCHIVE_AFTER_DAYS)
+}
+
+fn default_archive_explicitly_archived() -> bool {
+    true
+}
+
+fn default_prune_stale_traces_after_days() -> Option<u32> {
+    Some(DEFAULT_PRUNE_STALE_TRACES_AFTER_DAYS)
+}
+
+fn default_prune_min_blob_bytes() -> u64 {
+    DEFAULT_PRUNE_MIN_BLOB_BYTES
+}
+
+impl Default for StorageLifecyclePolicy {
+    fn default() -> Self {
+        Self {
+            cold_archive_after_days: Some(DEFAULT_COLD_ARCHIVE_AFTER_DAYS),
+            archive_explicitly_archived: true,
+            prune_stale_traces_after_days: Some(DEFAULT_PRUNE_STALE_TRACES_AFTER_DAYS),
+            prune_min_blob_bytes: DEFAULT_PRUNE_MIN_BLOB_BYTES,
+        }
+    }
+}
+
+impl StorageLifecyclePolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(days) = self.cold_archive_after_days
+            && !(1..=MAX_STORAGE_LIFECYCLE_DAYS).contains(&days)
+        {
+            return Err(format!(
+                "storageLifecycle.coldArchiveAfterDays must be within 1..={MAX_STORAGE_LIFECYCLE_DAYS}"
+            ));
+        }
+        if let Some(days) = self.prune_stale_traces_after_days
+            && !(1..=MAX_STORAGE_LIFECYCLE_DAYS).contains(&days)
+        {
+            return Err(format!(
+                "storageLifecycle.pruneStaleTracesAfterDays must be within 1..={MAX_STORAGE_LIFECYCLE_DAYS}"
+            ));
+        }
+        if !(MIN_PRUNE_BLOB_BYTES..=MAX_PRUNE_BLOB_BYTES).contains(&self.prune_min_blob_bytes) {
+            return Err(format!(
+                "storageLifecycle.pruneMinBlobBytes must be within {MIN_PRUNE_BLOB_BYTES}..={MAX_PRUNE_BLOB_BYTES}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "PromptTemplate")]

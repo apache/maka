@@ -64,6 +64,7 @@ pub struct Preferences {
     pub image_generation: maka_agent_facts::configuration::policy::ImageGenerationPolicy,
     pub image_generation_choices: Vec<ImageGenerationChoice>,
     pub image_generation_resolved: Option<ImageGenerationChoice>,
+    pub storage_lifecycle: maka_agent_facts::configuration::policy::StorageLifecyclePolicy,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -115,6 +116,9 @@ pub enum Mutation {
     },
     ImageGeneration {
         value: maka_agent_facts::configuration::policy::ImageGenerationPolicy,
+    },
+    StorageLifecycle {
+        value: maka_agent_facts::configuration::policy::StorageLifecyclePolicy,
     },
 }
 #[derive(Serialize, JsonSchema)]
@@ -199,6 +203,7 @@ async fn read_preferences(
         image_generation: snapshot.policy.image_generation,
         image_generation_choices,
         image_generation_resolved,
+        storage_lifecycle: snapshot.policy.storage_lifecycle,
     })
 }
 
@@ -350,6 +355,11 @@ pub(crate) async fn update(
         Mutation::ImageGeneration { value } => {
             store
                 .set_image_generation(input.expected_revision, value)
+                .await
+        }
+        Mutation::StorageLifecycle { value } => {
+            store
+                .set_storage_lifecycle(input.expected_revision, value)
                 .await
         }
     };

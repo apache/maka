@@ -83191,6 +83191,9 @@ export const contracts: {
                   },
                 ],
               },
+              storageLifecycle: {
+                $ref: '#/$defs/StorageLifecyclePolicy',
+              },
             },
             additionalProperties: false,
             required: [
@@ -83212,6 +83215,7 @@ export const contracts: {
               'imageGeneration',
               'imageGenerationChoices',
               'imageGenerationResolved',
+              'storageLifecycle',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -83418,6 +83422,40 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['connectionId', 'connectionName', 'modelId', 'label'],
+              },
+              StorageLifecyclePolicy: {
+                type: 'object',
+                properties: {
+                  coldArchiveAfterDays: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                    default: 14,
+                  },
+                  archiveExplicitlyArchived: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                  pruneStaleTracesAfterDays: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                    default: 90,
+                  },
+                  pruneMinBlobBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 4096,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'coldArchiveAfterDays',
+                  'archiveExplicitlyArchived',
+                  'pruneStaleTracesAfterDays',
+                  'pruneMinBlobBytes',
+                ],
               },
             },
           },
@@ -88635,6 +88673,38 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'dirName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'apply_storage_lifecycle',
+                      },
+                      policy: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/StorageLifecyclePolicy',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        default: null,
+                      },
+                      dryRun: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                      maxSessions: {
+                        type: ['integer', 'null'],
+                        format: 'uint',
+                        minimum: 0,
+                        default: null,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
                 ],
               },
               SettingsStorageSafeTarget: {
@@ -88646,6 +88716,34 @@ export const contracts: {
                   'clean_worktrees',
                   'orphan_plugin_data',
                 ],
+              },
+              StorageLifecyclePolicy: {
+                type: 'object',
+                properties: {
+                  coldArchiveAfterDays: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                    default: 14,
+                  },
+                  archiveExplicitlyArchived: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                  pruneStaleTracesAfterDays: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                    default: 90,
+                  },
+                  pruneMinBlobBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 4096,
+                  },
+                },
+                additionalProperties: false,
               },
             },
           },
@@ -89928,6 +90026,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'value'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'storage_lifecycle',
+                      },
+                      value: {
+                        $ref: '#/$defs/StorageLifecyclePolicy',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
                 ],
               },
               MessagePredictionSettings: {
@@ -90107,6 +90219,34 @@ export const contracts: {
                     required: ['mode', 'connectionId', 'modelId'],
                   },
                 ],
+              },
+              StorageLifecyclePolicy: {
+                type: 'object',
+                properties: {
+                  coldArchiveAfterDays: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                    default: 14,
+                  },
+                  archiveExplicitlyArchived: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                  pruneStaleTracesAfterDays: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                    default: 90,
+                  },
+                  pruneMinBlobBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 4096,
+                  },
+                },
+                additionalProperties: false,
               },
             },
           },
@@ -92728,6 +92868,9 @@ export const contracts: {
                   },
                 ],
               },
+              storageLifecycle: {
+                $ref: '#/$defs/StorageLifecyclePolicy',
+              },
             },
             additionalProperties: false,
             required: [
@@ -92749,6 +92892,7 @@ export const contracts: {
               'imageGeneration',
               'imageGenerationChoices',
               'imageGenerationResolved',
+              'storageLifecycle',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -92955,6 +93099,40 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['connectionId', 'connectionName', 'modelId', 'label'],
+              },
+              StorageLifecyclePolicy: {
+                type: 'object',
+                properties: {
+                  coldArchiveAfterDays: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                    default: 14,
+                  },
+                  archiveExplicitlyArchived: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                  pruneStaleTracesAfterDays: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                    default: 90,
+                  },
+                  pruneMinBlobBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    default: 4096,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'coldArchiveAfterDays',
+                  'archiveExplicitlyArchived',
+                  'pruneStaleTracesAfterDays',
+                  'pruneMinBlobBytes',
+                ],
               },
             },
           },

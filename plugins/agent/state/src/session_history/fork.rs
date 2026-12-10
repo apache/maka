@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 
 impl SessionHistory {
     pub async fn fork_cut(&self, position: ForkPosition) -> Result<HistoryCut, StoreError> {
+        self.ensure_thawed().await?;
         self.data
             .query(ForkCut(self.namespace.clone(), position))
             .await

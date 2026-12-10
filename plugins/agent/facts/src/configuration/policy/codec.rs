@@ -38,6 +38,13 @@ pub fn normalize_mutation(mut input: Value) -> Result<RuntimePolicyMutationInput
                     }
                 }
             }
+            Some("set_storage_lifecycle") => {
+                if let Some(value) = operation.get_mut("value") {
+                    integer_field(value, "coldArchiveAfterDays");
+                    integer_field(value, "pruneStaleTracesAfterDays");
+                    integer_field(value, "pruneMinBlobBytes");
+                }
+            }
             _ => {}
         }
     }
@@ -61,6 +68,11 @@ pub fn decode_canonical_snapshot(mut input: Value) -> Result<RuntimePolicySnapsh
             for item in items {
                 integer_field(item, "updatedAt");
             }
+        }
+        if let Some(value) = policy.get_mut("storageLifecycle") {
+            integer_field(value, "coldArchiveAfterDays");
+            integer_field(value, "pruneStaleTracesAfterDays");
+            integer_field(value, "pruneMinBlobBytes");
         }
     }
     let mut snapshot: RuntimePolicySnapshot =
@@ -94,6 +106,7 @@ fn normalize_policy(policy: &mut RuntimePolicy) -> Result<(), String> {
     external_agents(&policy.external_agents)?;
     prompt_templates(&mut policy.prompt_templates)?;
     image_generation(&policy.image_generation)?;
+    policy.storage_lifecycle.validate()?;
     Ok(())
 }
 
@@ -104,6 +117,7 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         RuntimePolicyMutation::SetExternalAgents { value } => external_agents(value),
         RuntimePolicyMutation::SetPromptTemplates { value } => prompt_templates(value),
         RuntimePolicyMutation::SetImageGeneration { value } => image_generation(value),
+        RuntimePolicyMutation::SetStorageLifecycle { value } => value.validate(),
         RuntimePolicyMutation::SetPersonalization { .. }
         | RuntimePolicyMutation::PatchAgentSettings { .. }
         | RuntimePolicyMutation::SetMemory { .. }
