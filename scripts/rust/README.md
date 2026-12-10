@@ -27,6 +27,7 @@ Scripts under `scripts/rust/` and `scripts/ci/` manage native cross-platform pac
 
 - **macOS** — Xcode 26+ and `libclang` (required by SQLite preupdate-hook bindgen). Run `just setup-dev-signing` once to create a local `Maka Local Dev` code-signing certificate so rebuilds preserve macOS Screen Recording, Accessibility, and Microphone grants (or set `MAKA_CODESIGN_IDENTITY`).
 - **Linux** — GLib, X11/XCB, `xkbcommon`, Wayland, Fontconfig, FreeType dev headers, `libclang`, `cargo-zigbuild`, and Zig (exact versions match [`.github/workflows/nightly.yml`](../../.github/workflows/nightly.yml)).
+- **Windows** — Visual Studio Build Tools (MSVC), Git for Windows (`sh` on `PATH`), and LLVM (`clang` with `wasm32` target support on `PATH` and `libclang`, e.g. `LIBCLANG_PATH=C:\Program Files\LLVM\bin`, required when `maka-server-web` builds the embedded NSH Web bundle and for `bindgen`).
 - **V8 cache** — Release builds pull pinned V8 archives (with LGPL glibc math disabled) from [`v8-prebuilts.json`](v8-prebuilts.json) into `target/v8` (`$CARGO_TARGET_DIR/v8`) and verify SHA-256 digests. A missing pin falls back to a full V8 source build (requires Python, Git, Clang/libclang 19+, and significant disk/CPU).
 
 ## Dependency and notice inventories
