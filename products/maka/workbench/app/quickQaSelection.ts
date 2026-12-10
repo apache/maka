@@ -44,17 +44,39 @@ export function normalizeQuickQaQuote(
   raw: string,
   maxChars = MAX_QUICK_QA_QUOTE_CHARS,
 ): QuickQaQuote | null {
-  const normalized = raw.replace(/\r\n?/g, '\n').trim();
-  if (!normalized) return null;
-  const limit = Math.max(1, Math.floor(maxChars));
-  const chars = Array.from(normalized);
-  if (chars.length <= limit) {
-    return { text: normalized, truncated: false, originalLength: chars.length };
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const limit = Number.isFinite(maxChars)
+    ? Math.max(1, Math.floor(maxChars))
+    : MAX_QUICK_QA_QUOTE_CHARS;
+
+  let text = '';
+  let count = 0;
+  let truncated = false;
+  let i = 0;
+  while (i < trimmed.length) {
+    const code = trimmed.codePointAt(i)!;
+    let ch: string;
+    if (code === 0x0d) {
+      i += trimmed.charCodeAt(i + 1) === 0x0a ? 2 : 1;
+      ch = '\n';
+    } else {
+      const width = code > 0xffff ? 2 : 1;
+      ch = trimmed.slice(i, i + width);
+      i += width;
+    }
+    count += 1;
+    if (count <= limit) {
+      text += ch;
+    } else {
+      truncated = true;
+    }
   }
+
   return {
-    text: chars.slice(0, limit).join('').trimEnd(),
-    truncated: true,
-    originalLength: chars.length,
+    text: truncated ? text.trimEnd() : text,
+    truncated,
+    originalLength: count,
   };
 }
 
@@ -62,13 +84,37 @@ export function previewQuickQaQuote(
   quote: Pick<QuickQaQuote, 'text'> | string,
   maxChars = QUICK_QA_QUOTE_PREVIEW_CHARS,
 ): string {
-  const text = typeof quote === 'string' ? quote : quote.text;
-  const collapsed = text.replace(/\s+/g, ' ').trim();
-  if (!collapsed) return '';
-  const limit = Math.max(1, Math.floor(maxChars));
-  const chars = Array.from(collapsed);
-  if (chars.length <= limit) return collapsed;
-  return chars.slice(0, limit).join('').trimEnd() + '…';
+  const raw = typeof quote === 'string' ? quote : quote.text;
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const limit = Number.isFinite(maxChars)
+    ? Math.max(1, Math.floor(maxChars))
+    : QUICK_QA_QUOTE_PREVIEW_CHARS;
+
+  let text = '';
+  let count = 0;
+  let pendingSpace = false;
+  let i = 0;
+  while (i < trimmed.length) {
+    const code = trimmed.codePointAt(i)!;
+    const width = code > 0xffff ? 2 : 1;
+    const ch = trimmed.slice(i, i + width);
+    i += width;
+    if (/\s/.test(ch)) {
+      pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace) {
+      if (count >= limit) return text.trimEnd() + '…';
+      text += ' ';
+      count += 1;
+      pendingSpace = false;
+    }
+    if (count >= limit) return text.trimEnd() + '…';
+    text += ch;
+    count += 1;
+  }
+  return text;
 }
 
 export function formatQuickQaPrompt(

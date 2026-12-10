@@ -25,7 +25,8 @@ import { platform, reduceMotion } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { createMessageMenu, type MessageMenu } from './messageMenu';
 import { createMessageSelection, type MessageSelection } from './messageSelection';
-import { normalizeQuickQaQuote, quickQaSelection } from './quickQaSelection';
+import { isQuickQaSelectionAvailable } from './quickQaAvailability';
+import { quickQaSelection } from './quickQaSelection';
 import type { SideMark } from './sideQuestions';
 import type { MessageSenders } from './messageSenders';
 import { Icon } from './Icon';
@@ -636,14 +637,6 @@ export function MessageRow({
             <Text style={{ ...captionTextStyle, color: C.text }}>{props.label}</Text>
           </MenuItem>
         );
-        const quickQaAvailable = signal(
-          platform.idiom !== 'terminal' && !localQuickReply && quickQaSelection.isAvailable(),
-        );
-        if (platform.idiom !== 'terminal' && !localQuickReply) {
-          cleanup(
-            quickQaSelection.subscribe(() => quickQaAvailable.set(quickQaSelection.isAvailable())),
-          );
-        }
         // The passage selected as the menu opened; the selection may go as it opens.
         const copySelection = () => {
           const passage = selection.current();
@@ -652,9 +645,9 @@ export function MessageRow({
             : null;
         };
         const askQuickQa = () => {
-          if (!quickQaAvailable()) return null;
+          if (localQuickReply || !isQuickQaSelectionAvailable()) return null;
           const passage = selection.current();
-          if (!passage || !normalizeQuickQaQuote(passage)) return null;
+          if (!passage || !/\S/.test(passage)) return null;
           return () => {
             if (quickQaSelection.open(passage)) selection.clear();
           };

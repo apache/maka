@@ -258,26 +258,79 @@ mount(() => {
   const activeSession = signal('s1');
   const readingMode = signal<'chat' | 'trajectory'>('chat');
   const quickQaEnabled = signal(true);
-  const quickQaOpen = signal(false);
-  const pendingQuote = signal<QuickQaQuote | null>(null);
+  let nextQuickQaPanelId = 0;
+  let nextQuickQaQuoteId = 0;
+  const quickQaPanel = signal<{ id: number; quoteId: number } | null>(null);
+  const pendingQuoteState = signal<{ id: number; quote: QuickQaQuote } | null>(null);
+  const pendingQuote = () => pendingQuoteState()?.quote ?? null;
+  const clearPendingQuote = (expectedId?: number) => {
+    const current = pendingQuoteState();
+    if (!current) return;
+    if (expectedId !== undefined && current.id !== expectedId) return;
+    pendingQuoteState.set(null);
+  };
   const lastSamplePrompt = signal('none');
+  const staleCancelled = signal(false);
+  const completedThreadIds = signal<string[]>([]);
+  let releaseSlowStream: (() => void) | null = null;
   const quickQuestion = createQuickQuestion(
     async () => 'bot-session',
     async (input) => {
       const payload = input as { messages?: Array<{ role: string; content: string }> };
       const last = payload.messages?.at(-1)?.content ?? '';
       lastSamplePrompt.set(last.replace(/\n/g, '|'));
+      const isSlow = last.includes('Slow question');
       let step = 0;
       return {
-        cancel() {},
+        cancel() {
+          if (isSlow) staleCancelled.set(true);
+        },
         async next() {
           await waitTick();
+          if (isSlow) {
+            if (step === 0) {
+              step = 1;
+              return { kind: 'progress', value: { text: 'Stale streaming partial…' } };
+            }
+            if (step === 1) {
+              step = 2;
+              await new Promise<void>((resolve) => {
+                releaseSlowStream = resolve;
+              });
+              return { kind: 'progress', value: { text: ' STALE_RESURRECTED' } };
+            }
+            if (step === 2) {
+              step = 3;
+              return {
+                kind: 'finished',
+                reply: {
+                  receipt: {
+                    kind: 'returned',
+                    result: {
+                      kind: 'success',
+                      value: {
+                        modelId: 'test-model',
+                        text: 'Stale streaming partial… STALE_RESURRECTED',
+                        usage: { inputTokens: 10, outputTokens: 8 },
+                        durationMs: 25,
+                      },
+                    },
+                  },
+                },
+              };
+            }
+            return null;
+          }
           if (step === 0) {
             step = 1;
             return { kind: 'progress', value: { text: 'Quick answer: **concise** explanation.' } };
           }
           if (step === 1) {
             step = 2;
+            const currentId = quickQuestion.thread()?.id;
+            if (currentId && !completedThreadIds().includes(currentId)) {
+              completedThreadIds.set([...completedThreadIds(), currentId]);
+            }
             return {
               kind: 'finished',
               reply: {
@@ -418,11 +471,10 @@ mount(() => {
       if (!quickQaEnabled()) return;
       return quickQaSelection.register({
         open(quote) {
-          if (quickQuestion.running()) quickQuestion.stop();
-          quickQuestion.thread.set(null);
-          quickQuestion.error.set('');
-          pendingQuote.set(quote);
-          quickQaOpen.set(true);
+          quickQuestion.reset();
+          const quoteId = ++nextQuickQaQuoteId;
+          pendingQuoteState.set({ id: quoteId, quote });
+          quickQaPanel.set({ id: ++nextQuickQaPanelId, quoteId });
           return true;
         },
       });
@@ -433,7 +485,7 @@ mount(() => {
         <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
-          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaOpen()}|quote=${pendingQuote()?.text ?? 'none'}|prompt=${lastSamplePrompt()}`}</Text>
+          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|quote=${pendingQuote()?.text ?? 'none'}|staleCancelled=${staleCancelled()}|turns=${quickQuestion.thread()?.turns.length ?? 0}|prompt=${lastSamplePrompt()}`}</Text>
         </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Button
@@ -454,12 +506,22 @@ mount(() => {
               const next = !quickQaEnabled();
               quickQaEnabled.set(next);
               if (!next) {
-                quickQaOpen.set(false);
-                pendingQuote.set(null);
+                quickQaPanel.set(null);
+                clearPendingQuote();
               }
             }}
           >
             <Text>Toggle Quick Q&A</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Release stale stream"
+            onPress={() => {
+              const release = releaseSlowStream;
+              releaseSlowStream = null;
+              release?.();
+            }}
+          >
+            <Text>Release stale stream</Text>
           </Button>
           <View
             onFocusIn={() => siblingFocused.set(true)}
@@ -476,21 +538,27 @@ mount(() => {
             </Button>
           </View>
         </View>
-        <If when={quickQaOpen()}>
-          <View style={{ borderWidth: 1, borderRadius: 12 }}>
-            <QuickQuestionPanel
-              question={quickQuestion}
-              pendingQuote={pendingQuote}
-              clearPendingQuote={() => pendingQuote.set(null)}
-              promoting={() => false}
-              promote={() => {}}
-              back={() => {
-                pendingQuote.set(null);
-                quickQaOpen.set(false);
-              }}
-            />
-          </View>
-        </If>
+        <Each of={quickQaPanel() ? [quickQaPanel()!] : []} key={(panel) => String(panel.id)}>
+          {(panel) => {
+            const quoteId = panel().quoteId;
+            cleanup(() => clearPendingQuote(quoteId));
+            return (
+              <View style={{ borderWidth: 1, borderRadius: 12 }}>
+                <QuickQuestionPanel
+                  question={quickQuestion}
+                  pendingQuote={pendingQuote}
+                  clearPendingQuote={() => clearPendingQuote()}
+                  promoting={() => false}
+                  promote={() => {}}
+                  back={() => {
+                    clearPendingQuote(quoteId);
+                    quickQaPanel.set(null);
+                  }}
+                />
+              </View>
+            );
+          }}
+        </Each>
         <View
           onFocusIn={() => primaryFocused.set(true)}
           onFocusOut={() => primaryFocused.set(false)}

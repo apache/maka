@@ -55,6 +55,19 @@ test('normalizeQuickQaQuote trims long text by Unicode code points without split
     truncated: true,
     originalLength: 12,
   });
+
+  // Non-finite maxChars falls back safely to default cap instead of producing an empty quote.
+  for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const res = normalizeQuickQaQuote('hello world', invalid);
+    assert.deepEqual(res, { text: 'hello world', truncated: false, originalLength: 11 });
+    assert.equal(previewQuickQaQuote('hello world', invalid), 'hello world');
+  }
+  assert.deepEqual(normalizeQuickQaQuote('abc', 0), {
+    text: 'a',
+    truncated: true,
+    originalLength: 3,
+  });
+  assert.equal(previewQuickQaQuote('abc', -5), 'a…');
 });
 
 test('previewQuickQaQuote collapses whitespace and truncates cleanly', () => {

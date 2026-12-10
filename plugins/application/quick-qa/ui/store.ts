@@ -94,11 +94,12 @@ export function createQuickQuestion(
   const thread = signal<QuickThread | null>(null);
   const running = signal(false);
   const error = signal('');
+  let runId = 0;
   let active: UiMutation | undefined;
   let stopped = false;
-  let scope = '';
   const prefix = async () => QUICK_HISTORY_PREFIX + (await openBot()) + '.';
-  const save = (value: QuickThread) => Storage.setItem(scope + value.id, JSON.stringify(value));
+  const save = (runScope: string, value: QuickThread) =>
+    Storage.setItem(runScope + value.id, JSON.stringify(value));
   const list = async (): Promise<QuickThread[]> => {
     const root = await prefix();
     const keys = (await Storage.keys()).filter((key) => key.startsWith(root));
@@ -108,6 +109,16 @@ export function createQuickQuestion(
   const stop = () => {
     stopped = true;
     active?.cancel();
+  };
+  const reset = () => {
+    runId += 1;
+    stopped = true;
+    const previous = active;
+    active = undefined;
+    previous?.cancel();
+    running.set(false);
+    thread.set(null);
+    error.set('');
   };
   cleanup(stop);
   const ask = async (
@@ -129,8 +140,10 @@ export function createQuickQuestion(
     const turnQuote: QuickThreadQuote | undefined = quote
       ? { text: quote.text, ...(quote.truncated ? { truncated: true } : {}) }
       : undefined;
+    const run = ++runId;
+    const isCurrent = () => run === runId;
+    let runScope = '';
     error.set('');
-    scope = '';
     running.set(true);
     stopped = false;
     const askedAt = Date.now();
@@ -145,9 +158,10 @@ export function createQuickQuestion(
     thread.set(value);
     try {
       const sessionId = await openBot();
-      scope = QUICK_HISTORY_PREFIX + sessionId + '.';
-      await save(value);
-      if (stopped) return;
+      if (!isCurrent()) return;
+      runScope = QUICK_HISTORY_PREFIX + sessionId + '.';
+      await save(runScope, value);
+      if (!isCurrent() || stopped) return;
       if (!beginSample) throw Error(tr('Quick question failed.'));
       const messages: { role: 'user' | 'assistant'; content: string }[] = [];
       for (const turn of previous) {
@@ -158,17 +172,26 @@ export function createQuickQuestion(
         if (turn.answer) messages.push({ role: 'assistant', content: turn.answer });
       }
       messages.push({ role: 'user', content: formatQuickQaPrompt(question, turnQuote ?? null) });
-      active = await beginSample({
+      const mutation = await beginSample({
         system: "Answer the user's question directly and concisely in their language.",
         sessionId,
         messages,
         thinkingLevel: 'least',
         maxTokens: 2048,
       });
-      if (stopped) active.cancel();
+      if (!isCurrent()) {
+        mutation.cancel();
+        return;
+      }
+      active = mutation;
+      if (stopped) mutation.cancel();
       let answer = '';
       for (;;) {
-        const event = await active.next();
+        const event = await mutation.next();
+        if (!isCurrent()) {
+          mutation.cancel();
+          return;
+        }
         if (!event || event.kind === 'not_dispatched') throw Error(tr('Quick question failed.'));
         if (
           event.kind === 'progress' &&
@@ -214,15 +237,19 @@ export function createQuickQuestion(
         }
       }
     } catch (cause) {
-      if (!stopped) error.set(String(cause));
+      if (isCurrent() && !stopped) error.set(String(cause));
     } finally {
       try {
-        if (scope) await save(value);
+        if (runScope && (isCurrent() || value.turns.some((turn) => turn.answer.length > 0))) {
+          await save(runScope, value);
+        }
       } catch (cause) {
-        error.set(String(cause));
+        if (isCurrent()) error.set(String(cause));
       }
-      active = undefined;
-      running.set(false);
+      if (isCurrent()) {
+        active = undefined;
+        running.set(false);
+      }
     }
   };
   return {
@@ -231,6 +258,7 @@ export function createQuickQuestion(
     error,
     ask,
     stop,
+    reset,
     list,
     async remove(id: string) {
       await Storage.removeItem((await prefix()) + id);

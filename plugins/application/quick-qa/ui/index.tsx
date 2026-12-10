@@ -71,13 +71,23 @@ function QuickQaTool(props: {
   });
 
   const openFromSelection = (quote: QuickQaQuote): boolean => {
-    if (store.question.running()) store.question.stop();
-    store.question.thread.set(null);
-    store.question.error.set('');
+    store.question.reset();
     const quoteId = store.setPendingQuote(quote);
-    input.openPanel('question', {
+    const opened = input.openPanel('question', {
       params: { fromSelection: true, quoteId } satisfies PanelParams,
     });
+    if (opened === false) {
+      store.clearPendingQuote(quoteId);
+      return false;
+    }
+    if (opened && typeof (opened as Promise<boolean>).then === 'function') {
+      void (opened as Promise<boolean>).then(
+        (ok) => {
+          if (!ok) store.clearPendingQuote(quoteId);
+        },
+        () => store.clearPendingQuote(quoteId),
+      );
+    }
     return true;
   };
   cleanup(quickQaSelection.register({ open: openFromSelection }));
@@ -192,6 +202,7 @@ function QuickQaPanelView(props: {
   const fromHistory = params?.fromHistory === true;
   const fromSelection = params?.fromSelection === true;
   const quoteId = params?.quoteId;
+  if (!fromSelection) props.store.clearPendingQuote();
   effect(() => {
     props.panelOpen.set(true);
     cleanup(() => {

@@ -1679,7 +1679,8 @@ export function QuickLauncher(
       untracked(() => leave());
     }
   });
-  type Panel = { tool: UiContributionRef; viewId: string; params?: unknown };
+  type Panel = { id: number; tool: UiContributionRef; viewId: string; params?: unknown };
+  let panelGeneration = 0;
   const panel = signal<Panel | null>(null);
   const back = () => panel.set(null);
   // Drop open tool panels or settings pages if their tool is disabled or reloaded away.
@@ -1764,19 +1765,18 @@ export function QuickLauncher(
     target: UiContributionRef,
     viewId: string,
     options?: QuickPanelOptions,
-  ) => {
-    void openQuickToolPanel(
+  ): boolean | Promise<boolean> =>
+    openQuickToolPanel(
       target,
       viewId,
       {
         ...surfaceHost,
         canOpen: (current, id) =>
           quick.enabled() && hasActiveTool(current) && hasPanelContribution(current, id),
-        setPanel: (next) => panel.set(next),
+        setPanel: (next) => panel.set({ ...next, id: ++panelGeneration }),
       },
       options,
     );
-  };
   const openToolSession = async (
     target: UiContributionRef,
     sessionId: string,
@@ -1847,6 +1847,7 @@ export function QuickLauncher(
         params={current.params}
         back={back}
         close={() => {
+          back();
           void props.close();
         }}
         enter={(id, text) =>
@@ -2059,7 +2060,9 @@ export function QuickLauncher(
                   />
                 }
               >
-                {renderPanel(panel()!)}
+                <Each of={panel() ? [panel()!] : []} key={(current) => String(current.id)}>
+                  {(current) => renderPanel(current())}
+                </Each>
               </If>
             }
           >

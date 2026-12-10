@@ -36,7 +36,8 @@ import {
 import { isRoomMessageExportable } from './messageExportSelectionCore';
 import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
 import { createMessageSelection } from './messageSelection';
-import { normalizeQuickQaQuote, quickQaSelection } from './quickQaSelection';
+import { isQuickQaSelectionAvailable } from './quickQaAvailability';
+import { quickQaSelection } from './quickQaSelection';
 import { RoomDeliveryStrip } from './RoomPanels';
 import {
   defaultDoubleClickReaction,
@@ -119,10 +120,6 @@ export function RoomMessageRow(props: {
   const pickerOpen = signal(false);
   const editComposing = signal(false);
   const selection = createMessageSelection();
-  const quickQaAvailable = signal(platform.idiom !== 'terminal' && quickQaSelection.isAvailable());
-  if (platform.idiom !== 'terminal') {
-    cleanup(quickQaSelection.subscribe(() => quickQaAvailable.set(quickQaSelection.isAvailable())));
-  }
   const canExport = () =>
     isMessageExportSupported() &&
     isRoomMessageExportable(props.message(), { sending: props.sending });
@@ -347,9 +344,9 @@ export function RoomMessageRow(props: {
   };
 
   const askQuickQa = () => {
-    if (!quickQaAvailable()) return null;
+    if (!isQuickQaSelectionAvailable()) return null;
     const passage = selection.current();
-    if (!passage || !normalizeQuickQaQuote(passage)) return null;
+    if (!passage || !/\S/.test(passage)) return null;
     return () => {
       if (quickQaSelection.open(passage)) selection.clear();
     };

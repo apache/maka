@@ -365,18 +365,39 @@ mod tests {
             "terminal UI must not expose message export menu items"
         );
 
-        // Even if a context menu opens on Room or Bot messages in terminal mode, Export must stay absent.
+        // Even if text is selected and a context menu opens on Room or Bot messages in terminal mode,
+        // Export and Quick Q&A must stay absent.
+        app.drag(
+            "text:/Room one two three/",
+            nsh_core::Point::new(nsh_core::prelude::px(120.0), nsh_core::prelude::px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
         app.right_click("text:/Room one two three/").unwrap();
         assert!(
             !app.screen().matches("role:menuitem[Export]").unwrap(),
             "terminal Room context menu must not expose Export"
         );
+        assert!(
+            !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
+            "terminal Room context menu must not expose Quick Q&A even with text selected"
+        );
         app.press_key("escape").unwrap();
 
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(nsh_core::prelude::px(120.0), nsh_core::prelude::px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
         app.right_click("text:/Bot apple banana/").unwrap();
         assert!(
             !app.screen().matches("role:menuitem[Export]").unwrap(),
             "terminal Bot context menu must not expose Export"
+        );
+        assert!(
+            !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
+            "terminal Bot context menu must not expose Quick Q&A even with text selected"
         );
         assert!(
             !app.screen()
@@ -388,10 +409,6 @@ mod tests {
             !app.screen().matches("role:button[Select message]").unwrap(),
             "terminal UI must not expose message selection checkboxes"
         );
-        assert!(
-            !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
-            "terminal UI must not expose Quick Q&A context menu item"
-        );
     }
 
     #[test]
@@ -401,8 +418,10 @@ mod tests {
         app.wait_for("text:/Alpha beta gamma/").unwrap();
         app.wait_for("text:/Room one two three/").unwrap();
         app.wait_for("text:/Bot apple banana/").unwrap();
-        app.wait_for("text:quick-qa:enabled=true|open=false|quote=none|prompt=none")
-            .unwrap();
+        app.wait_for(
+            "text:quick-qa:enabled=true|open=false|quote=none|staleCancelled=false|turns=0|prompt=none",
+        )
+        .unwrap();
 
         // Without a text selection, Quick Q&A must not appear in context menus.
         app.right_click("text:/Alpha beta gamma/").unwrap();
@@ -436,12 +455,16 @@ mod tests {
 
         // Clearing the quote removes the context banner; Escape closes the panel.
         app.press("role:button[Remove quote]").unwrap();
-        app.wait_for("text:quick-qa:enabled=true|open=true|quote=none|prompt=none")
-            .unwrap();
+        app.wait_for(
+            "text:quick-qa:enabled=true|open=true|quote=none|staleCancelled=false|turns=0|prompt=none",
+        )
+        .unwrap();
         assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
         app.press_key("escape").unwrap();
-        app.wait_for("text:quick-qa:enabled=true|open=false|quote=none|prompt=none")
-            .unwrap();
+        app.wait_for(
+            "text:quick-qa:enabled=true|open=false|quote=none|staleCancelled=false|turns=0|prompt=none",
+        )
+        .unwrap();
 
         // Selecting text in RoomMessageRow opens Quick Q&A, submits with quoted context, clears quote, and streams answer.
         app.drag(
@@ -503,6 +526,95 @@ mod tests {
         assert!(
             !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
             "Quick Q&A must hide when the quick-qa tool is disabled"
+        );
+    }
+
+    #[test]
+    fn selection_quick_qa_handles_consecutive_quote_replacement_and_mid_stream_retrigger() {
+        use nsh_core::prelude::px;
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        // 1. Consecutive selection replacement before submit must remount the panel, clear unsent draft,
+        // and replace pendingQuote cleanly without stale cleanup wiping the newer quote.
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+        app.type_text("text:Ask about the selected text…", "unsent draft")
+            .unwrap();
+        app.wait_for("text:unsent draft").unwrap();
+
+        app.drag(
+            "text:/Room one two three/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Room one two three/").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+        app.wait_for("text:Ask about the selected text…").unwrap();
+        assert!(
+            !app.screen().matches("text:unsent draft").unwrap(),
+            "re-opening Quick Q&A with a new selection must reset unsent draft"
+        );
+        assert!(
+            app.screen()
+                .matches("text:/quick-qa:enabled=true\\|open=true\\|quote=[^|]*(Room|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)/")
+                .unwrap(),
+            "newer selection must replace the pending quote intact"
+        );
+
+        // 2. Retriggering Quick Q&A mid-stream cancels the stale run, prevents stale chunks/finished
+        // events from resurrecting, and lets the fresh selection submit immediately in a new thread.
+        app.type_text("text:Ask about the selected text…", "Slow question")
+            .unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:/Stale streaming partial/").unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+        app.wait_for("text:/staleCancelled=true\\|turns=0/")
+            .unwrap();
+
+        // Force the superseded stream to emit late progress + finished events: it must not resurrect.
+        app.press("role:button[Release stale stream]").unwrap();
+        app.type_text("text:Ask about the selected text…", "Fresh question?")
+            .unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:/Quick answer:/").unwrap();
+        app.wait_for("text:Fresh question?").unwrap();
+        assert!(
+            !app.screen().matches("text:/STALE_RESURRECTED/").unwrap(),
+            "late events from a cancelled quick-qa run must never overwrite the new thread"
+        );
+        assert!(
+            !app.screen()
+                .matches("text:/Stale streaming partial/")
+                .unwrap(),
+            "cancelled quick-qa turn must not remain in the fresh thread"
+        );
+        assert!(
+            app.screen().matches("text:/turns=1/").unwrap(),
+            "fresh question must start a clean single-turn thread"
         );
     }
 
