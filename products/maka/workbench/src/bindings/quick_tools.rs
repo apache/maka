@@ -21,6 +21,7 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nsh_core::prelude::*;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -54,6 +55,12 @@ pub struct ClipboardChange {
 pub struct StartMenuApplication {
     pub id: String,
     pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
+pub struct InstalledApplication {
+    pub path: String,
+    pub localized_name: Option<String>,
 }
 
 #[derive(Clone, JsObject)]
@@ -114,40 +121,265 @@ async fn blocking<T: Send + 'static>(
         .map_err(|error| format!("Host task failed: {error}"))
 }
 
-fn collect_applications(directory: &Path, depth: u8, found: &mut Vec<PathBuf>) {
-    // Not every root exists on every machine, and an unreadable folder holds nothing to offer.
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for path in entries.flatten().map(|entry| entry.path()) {
-        if path.extension().is_some_and(|extension| extension == "app") {
-            found.push(path);
-        } else if depth > 0 && path.is_dir() {
-            collect_applications(&path, depth - 1, found);
+#[derive(Default)]
+struct ApplicationCollector {
+    visited_dirs: HashMap<PathBuf, u8>,
+    seen_canonical: HashSet<PathBuf>,
+    #[cfg(unix)]
+    seen_identities: HashSet<(u64, u64)>,
+    found: Vec<PathBuf>,
+}
+
+impl ApplicationCollector {
+    fn collect(&mut self, directory: &Path, depth: u8) {
+        let canonical_dir =
+            std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+        // Track the deepest remaining scan per canonical folder so symlink cycles
+        // cannot loop while a shallower symlink visit cannot shadow a deeper root scan.
+        if self
+            .visited_dirs
+            .get(&canonical_dir)
+            .is_some_and(|&seen_depth| seen_depth >= depth)
+        {
+            return;
         }
+        self.visited_dirs.insert(canonical_dir, depth);
+
+        // Not every root exists on every machine, and an unreadable folder holds nothing to offer.
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        // Record direct .app bundles before recursing so top-level entries always win deduplication
+        // over symlinked subdirectories regardless of filesystem iteration order.
+        let mut subdirs = Vec::new();
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+            {
+                if path.is_dir() {
+                    self.record_app(path);
+                }
+            } else if depth > 0 && path.is_dir() {
+                subdirs.push(path);
+            }
+        }
+        for subdir in subdirs {
+            self.collect(&subdir, depth - 1);
+        }
+    }
+
+    fn record_app(&mut self, path: PathBuf) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !self.seen_canonical.insert(canonical) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::metadata(&path)
+                && !self.seen_identities.insert((meta.dev(), meta.ino()))
+            {
+                return;
+            }
+        }
+        self.found.push(path);
     }
 }
 
-pub async fn installed_applications() -> Result<Vec<String>, String> {
-    blocking(|| {
-        let mut found = Vec::new();
-        let home = std::env::home_dir().map(|home| home.join("Applications"));
-        for root in [
-            Some(PathBuf::from("/Applications")),
-            Some(PathBuf::from("/System/Applications")),
-            home,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            collect_applications(&root, 1, &mut found);
+fn collect_applications_in_roots(roots: &[(PathBuf, u8)]) -> Vec<PathBuf> {
+    let mut collector = ApplicationCollector::default();
+    for (root, depth) in roots {
+        collector.collect(root, *depth);
+    }
+    collector.found
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_display_name(raw: &str, file_name: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_suffix(".app")
+        .or_else(|| trimmed.strip_suffix(".APP"))
+        .unwrap_or(trimmed)
+        .trim();
+    (!stripped.is_empty() && stripped != file_name).then(|| stripped.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn read_plist_dictionary(
+    path: &Path,
+) -> Option<objc2::rc::Retained<objc2_foundation::NSDictionary>> {
+    use objc2_foundation::{
+        NSData, NSDictionary, NSPropertyListMutabilityOptions, NSPropertyListSerialization,
+    };
+
+    let bytes = std::fs::read(path).ok()?;
+    let data = NSData::with_bytes(&bytes);
+    // SAFETY: passing null for the optional format out-parameter is permitted by Foundation.
+    let plist = unsafe {
+        NSPropertyListSerialization::propertyListWithData_options_format_error(
+            &data,
+            NSPropertyListMutabilityOptions::Immutable,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok()?;
+    plist.downcast::<NSDictionary>().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_name_from_dictionary(dict: &objc2_foundation::NSDictionary) -> Option<String> {
+    use objc2_foundation::NSString;
+
+    for key in ["CFBundleDisplayName", "CFBundleName"] {
+        let Some(value) = dict.objectForKey(&NSString::from_str(key)) else {
+            continue;
+        };
+        if let Some(text) = value.downcast_ref::<NSString>() {
+            let trimmed = text.to_string();
+            let trimmed = trimmed.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
-        found
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn localized_application_name_for_languages(
+    path: &Path,
+    preferred_languages: &objc2_foundation::NSArray<objc2_foundation::NSString>,
+    file_manager: &objc2_foundation::NSFileManager,
+) -> Option<String> {
+    use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSString};
+
+    let path_str = path.to_str()?;
+    let file_name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let ns_path = NSString::from_str(path_str);
+
+    // Resolve against the user's preferred languages directly: NSFileManager::displayNameAtPath
+    // intersects with the host process's own bundle localizations and falls back to English
+    // when the host process does not declare the user's system language.
+    if let Some(bundle) = NSBundle::bundleWithPath(&ns_path) {
+        let info_plist = NSString::from_str("InfoPlist");
+        let loctable_ext = NSString::from_str("loctable");
+        if let Some(loctable_path) =
+            bundle.pathForResource_ofType(Some(&info_plist), Some(&loctable_ext))
+            && let Some(root) = read_plist_dictionary(Path::new(&loctable_path.to_string()))
+        {
+            let keys: Vec<objc2::rc::Retained<NSString>> = root
+                .allKeys()
+                .iter()
+                .filter_map(|key| key.downcast::<NSString>().ok())
+                .collect();
+            if !keys.is_empty() {
+                let available = NSArray::from_retained_slice(&keys);
+                let matched = NSBundle::preferredLocalizationsFromArray_forPreferences(
+                    &available,
+                    Some(preferred_languages),
+                );
+                for loc in matched.iter() {
+                    if let Some(entry) = root.objectForKey(&loc)
+                        && let Some(dict) = entry.downcast_ref::<NSDictionary>()
+                        && let Some(name) = bundle_name_from_dictionary(dict)
+                    {
+                        return normalize_display_name(&name, file_name);
+                    }
+                }
+            }
+        }
+
+        let localizations = bundle.localizations();
+        let matched = NSBundle::preferredLocalizationsFromArray_forPreferences(
+            &localizations,
+            Some(preferred_languages),
+        );
+        let strings_ext = NSString::from_str("strings");
+        for loc in matched.iter() {
+            if let Some(strings_path) = bundle.pathForResource_ofType_inDirectory_forLocalization(
+                Some(&info_plist),
+                Some(&strings_ext),
+                None,
+                Some(&loc),
+            ) && let Some(dict) = read_plist_dictionary(Path::new(&strings_path.to_string()))
+                && let Some(name) = bundle_name_from_dictionary(&dict)
+            {
+                return normalize_display_name(&name, file_name);
+            }
+        }
+    }
+
+    let display = file_manager.displayNameAtPath(&ns_path).to_string();
+    normalize_display_name(&display, file_name)
+}
+
+fn default_application_roots() -> Vec<(PathBuf, u8)> {
+    let mut roots = vec![
+        (PathBuf::from("/Applications"), 1),
+        (PathBuf::from("/System/Applications"), 1),
+    ];
+    if let Some(home) = std::env::home_dir() {
+        roots.push((home.join("Applications"), 1));
+    }
+    roots.push((
+        PathBuf::from("/System/Library/CoreServices/Applications"),
+        1,
+    ));
+    // CoreServices holds Finder.app at top level plus deep internal helper bundles below it.
+    roots.push((PathBuf::from("/System/Library/CoreServices"), 0));
+    roots.push((
+        PathBuf::from("/System/Volumes/Preboot/Cryptexes/App/System/Applications"),
+        1,
+    ));
+    roots
+}
+
+fn installed_applications_in_roots(roots: &[(PathBuf, u8)]) -> Vec<InstalledApplication> {
+    let paths = collect_applications_in_roots(roots);
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| {
+            let preferred_languages = objc2_foundation::NSLocale::preferredLanguages();
+            let file_manager = objc2_foundation::NSFileManager::defaultManager();
+            paths
+                .into_iter()
+                .filter_map(|path| {
+                    let localized_name = localized_application_name_for_languages(
+                        &path,
+                        &preferred_languages,
+                        &file_manager,
+                    );
+                    let path = path.into_os_string().into_string().ok()?;
+                    Some(InstalledApplication {
+                        path,
+                        localized_name,
+                    })
+                })
+                .collect()
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        paths
             .into_iter()
-            .filter_map(|path| path.into_os_string().into_string().ok())
+            .filter_map(|path| {
+                let path = path.into_os_string().into_string().ok()?;
+                Some(InstalledApplication {
+                    path,
+                    localized_name: None,
+                })
+            })
             .collect()
-    })
-    .await
+    }
+}
+
+pub async fn installed_applications() -> Result<Vec<InstalledApplication>, String> {
+    blocking(|| installed_applications_in_roots(&default_application_roots())).await
 }
 
 #[cfg(target_os = "macos")]
@@ -761,5 +993,229 @@ pub async fn application_action(path: String, pid: i32, action: String) -> Resul
     {
         let _ = (path, pid, action);
         Err("Application actions require macOS".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "maka-quick-tools-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn depth_zero_scans_only_top_level_app_bundles() {
+        let temp = TempDir::new("depth-zero");
+        let root = temp.path().join("CoreServices");
+        fs::create_dir_all(root.join("Finder.app/Contents")).unwrap();
+        fs::create_dir_all(root.join("Helpers/NestedHelper.app/Contents")).unwrap();
+        fs::write(root.join("NotABundle.app"), b"plain file").unwrap();
+
+        let found = collect_applications_in_roots(&[(root.clone(), 0)]);
+        assert_eq!(found, vec![root.join("Finder.app")]);
+    }
+
+    #[test]
+    fn depth_one_scans_immediate_subdirectories_only() {
+        let temp = TempDir::new("depth-one");
+        let root = temp.path().join("Applications");
+        fs::create_dir_all(root.join("Top.app")).unwrap();
+        fs::create_dir_all(root.join("Utilities/Terminal.app")).unwrap();
+        fs::create_dir_all(root.join("Utilities/Deep/Hidden.app")).unwrap();
+
+        let mut found = collect_applications_in_roots(&[(root.clone(), 1)]);
+        found.sort();
+        let mut expected = vec![root.join("Top.app"), root.join("Utilities/Terminal.app")];
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deduplicates_symlinked_apps_across_roots_and_guards_directory_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("symlinks");
+        let apps = temp.path().join("Applications");
+        let cryptex = temp.path().join("Cryptex/Applications");
+        let real_safari = cryptex.join("Safari.app");
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&real_safari).unwrap();
+
+        let safari_link = apps.join("Safari.app");
+        symlink(&real_safari, &safari_link).unwrap();
+        symlink(temp.path().join("Missing.app"), apps.join("Broken.app")).unwrap();
+
+        // Directory symlink cycle: Applications/Sub/Loop -> Applications and Sub -> Sub.
+        let sub = apps.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        symlink(&apps, sub.join("Loop")).unwrap();
+        symlink(&sub, sub.join("Self")).unwrap();
+
+        // Also point another subfolder to cryptex at depth 0, then scan cryptex at depth 1.
+        symlink(&cryptex, apps.join("CryptexLink")).unwrap();
+        let nested_in_cryptex = cryptex.join("Extras/Extra.app");
+        fs::create_dir_all(&nested_in_cryptex).unwrap();
+
+        let found = collect_applications_in_roots(&[(apps.clone(), 1), (cryptex.clone(), 1)]);
+        assert_eq!(
+            found
+                .iter()
+                .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Safari.app"))
+                .count(),
+            1,
+            "Safari symlink and canonical Cryptex target must deduplicate to a single entry"
+        );
+        assert!(
+            found.contains(&safari_link),
+            "higher-priority Applications path should win over Cryptex path"
+        );
+        assert!(
+            found.contains(&nested_in_cryptex),
+            "deeper root scan must still traverse subdirectories even after a shallower symlink visit"
+        );
+        assert!(
+            !found
+                .iter()
+                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("Broken.app")),
+            "broken .app symlinks must be skipped"
+        );
+
+        // Deep scan across self/ancestor symlink cycles must terminate without duplicate entries.
+        let deep = collect_applications_in_roots(&[(apps.clone(), 4)]);
+        assert_eq!(
+            deep.iter()
+                .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Safari.app"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            deep.iter()
+                .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Extra.app"))
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extracts_localized_names_from_strings_loctable_and_system_finder() {
+        use objc2_foundation::{NSArray, NSFileManager, NSString};
+
+        let temp = TempDir::new("localized");
+        let fm = NSFileManager::defaultManager();
+        let zh = NSArray::from_retained_slice(&[NSString::from_str("zh-Hans-CN")]);
+        let en = NSArray::from_retained_slice(&[NSString::from_str("en-US")]);
+
+        // 1. Legacy .lproj/InfoPlist.strings bundle (like WeChat.app).
+        let strings_app = temp.path().join("WeChat.app");
+        fs::create_dir_all(strings_app.join("Contents/Resources/zh-Hans.lproj")).unwrap();
+        fs::create_dir_all(strings_app.join("Contents/Resources/en.lproj")).unwrap();
+        fs::write(
+            strings_app.join("Contents/Info.plist"),
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.wechat</string>
+  <key>CFBundleName</key><string>WeChat</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        fs::write(
+            strings_app.join("Contents/Resources/zh-Hans.lproj/InfoPlist.strings"),
+            r#""CFBundleDisplayName" = "微信";
+"#,
+        )
+        .unwrap();
+        fs::write(
+            strings_app.join("Contents/Resources/en.lproj/InfoPlist.strings"),
+            r#""CFBundleDisplayName" = "WeChat";
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            localized_application_name_for_languages(&strings_app, &zh, &fm),
+            Some("微信".to_string())
+        );
+        assert_eq!(
+            localized_application_name_for_languages(&strings_app, &en, &fm),
+            None
+        );
+
+        // 2. Modern InfoPlist.loctable bundle (like Calendar.app / Finder.app).
+        let loctable_app = temp.path().join("Calendar.app");
+        fs::create_dir_all(loctable_app.join("Contents/Resources/Base.lproj")).unwrap();
+        fs::write(
+            loctable_app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.calendar</string>
+  <key>CFBundleName</key><string>Calendar</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        fs::write(
+            loctable_app.join("Contents/Resources/InfoPlist.loctable"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>zh_CN</key><dict><key>CFBundleDisplayName</key><string>日历</string></dict>
+  <key>en</key><dict><key>CFBundleDisplayName</key><string>Calendar</string></dict>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            localized_application_name_for_languages(&loctable_app, &zh, &fm),
+            Some("日历".to_string())
+        );
+        assert_eq!(
+            localized_application_name_for_languages(&loctable_app, &en, &fm),
+            None
+        );
+
+        // 3. Unlocalized synthetic bundle returns None.
+        let plain_app = temp.path().join("PlainTool.app");
+        fs::create_dir_all(plain_app.join("Contents")).unwrap();
+        assert_eq!(
+            localized_application_name_for_languages(&plain_app, &zh, &fm),
+            None
+        );
+
+        // 4. Real macOS Finder.app resolves to 访达 under zh-Hans-CN regardless of runner locale.
+        let finder = Path::new("/System/Library/CoreServices/Finder.app");
+        if finder.is_dir() {
+            assert_eq!(
+                localized_application_name_for_languages(finder, &zh, &fm),
+                Some("访达".to_string())
+            );
+        }
     }
 }

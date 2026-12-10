@@ -1179,7 +1179,9 @@ impl ApplicationHost {
         execute(owner, community::inspect(repo, locale)).await
     }
 
-    pub async fn installed_applications(this: Instance<Self>) -> Result<Vec<String>, String> {
+    pub async fn installed_applications(
+        this: Instance<Self>,
+    ) -> Result<Vec<quick_tools::InstalledApplication>, String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, quick_tools::installed_applications()).await
