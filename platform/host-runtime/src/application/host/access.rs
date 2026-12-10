@@ -107,6 +107,9 @@ impl Host {
                 if self.root_ingress_grant.is_none() {
                     return Err("Cross-Root ingress is unavailable on this Host".into());
                 }
+                if !self.local_peers.is_current(root_id, *generation) {
+                    return Err("Co-located peer link is no longer active".into());
+                }
                 Ok(Principal::CoLocatedRoot {
                     root_id: root_id.clone(),
                     generation: *generation,
@@ -153,7 +156,8 @@ impl Host {
         }
     }
 
-    pub(super) fn revoke_co_located_root(&self, root_id: &str, generation: u64) {
+    pub(super) async fn revoke_co_located_root(&self, root_id: &str, generation: u64) {
+        let _gate = self.access_gate.lock().await;
         self.revoke_sessions(|principal| {
             matches!(
                 principal,

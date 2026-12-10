@@ -279,3 +279,119 @@ test('mergeMultiComputerSidebar merges shared repos across local and WSL and hon
   assert.equal(wslFiltered.groups.length, 2);
   assert.equal(wslFiltered.groups[0].headerComputer?.name, 'Ubuntu');
 });
+
+test('merging shared repo preserves parent and bubbled child adjacency', () => {
+  const parent = makeSession('p1', { updatedAt: 100 });
+  const child = makeSession('c1', { updatedAt: 300 });
+  const remote = makeSession('r1', {
+    updatedAt: 200,
+    workspace: { path: '/home/dev/maka', projectId: null },
+  });
+
+  const localGroups = [
+    {
+      key: 'path:/code/maka',
+      name: 'maka',
+      path: '/code/maka',
+      project: null,
+      customGroup: null,
+      pinned: false,
+      nested: new Set(['c1']),
+      sessions: ['p1', 'c1'],
+    },
+  ];
+
+  const remoteRow = {
+    ref: { rootId: 'root-wsl', sessionId: 'r1', kind: 'agent' },
+    session: remote,
+    mirrored: false,
+  };
+
+  const merged = mergeMultiComputerSidebar({
+    localRootId: 'root-local',
+    roots: [localRoot, wslRoot],
+    localGroups,
+    localSessionsById: new Map([
+      ['p1', parent],
+      ['c1', child],
+    ]),
+    localWorkspaceLabel: () => 'maka',
+    remoteRows: [remoteRow],
+    remoteProjectGroups: [
+      {
+        key: 'repo:github.com/apache/maka',
+        name: 'maka',
+        checkouts: [{ rootId: 'root-wsl', path: '/home/dev/maka', projectId: null }],
+        sessions: [remoteRow],
+      },
+    ],
+    repoIdentity: () => 'github.com/apache/maka',
+    computerFilter: null,
+    sortMode: 'project',
+    filter: 'all',
+  });
+
+  assert.equal(merged.groups.length, 1);
+  assert.deepEqual(merged.groups[0].sessions, [remoteRowKey(remoteRow.ref), 'p1', 'c1']);
+  assert.ok(merged.groups[0].nested.has('c1'));
+});
+
+test('Web Groups sort mode preserves active Host custom groups', () => {
+  const s1 = makeSession('s1', { updatedAt: 200, groupId: 'g1' });
+  const s2 = makeSession('s2', { updatedAt: 100 });
+  const r1 = {
+    ref: { rootId: 'root-wsl', sessionId: 's1', kind: 'agent' },
+    session: s1,
+    mirrored: false,
+  };
+  const r2 = {
+    ref: { rootId: 'root-wsl', sessionId: 's2', kind: 'agent' },
+    session: s2,
+    mirrored: false,
+  };
+
+  const merged = mergeMultiComputerSidebar({
+    localRootId: null,
+    activeRootId: 'root-wsl',
+    roots: [wslRoot],
+    localGroups: [
+      {
+        key: 'custom:g1',
+        name: 'Infra',
+        path: null,
+        project: null,
+        customGroup: { id: 'g1', name: 'Infra' },
+        pinned: false,
+        nested: new Set(),
+        sessions: ['s1'],
+      },
+      {
+        key: 'ungrouped',
+        name: 'Ungrouped',
+        path: null,
+        project: null,
+        customGroup: null,
+        pinned: false,
+        nested: new Set(),
+        sessions: ['s2'],
+      },
+    ],
+    localSessionsById: new Map([
+      ['s1', s1],
+      ['s2', s2],
+    ]),
+    localWorkspaceLabel: () => 'maka',
+    remoteRows: [r1, r2],
+    remoteProjectGroups: [],
+    repoIdentity: () => null,
+    computerFilter: null,
+    sortMode: 'group',
+    filter: 'all',
+  });
+
+  assert.equal(merged.groups.length, 2);
+  assert.equal(merged.groups[0].key, 'custom:g1');
+  assert.deepEqual(merged.groups[0].sessions, [remoteRowKey(r1.ref)]);
+  assert.equal(merged.groups[1].key, 'ungrouped');
+  assert.deepEqual(merged.groups[1].sessions, [remoteRowKey(r2.ref)]);
+});

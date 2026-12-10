@@ -84,6 +84,7 @@ export function createRootCatalog(
   checkConnections: () => void,
 ) {
   const filter = signal<AgentSessionFilter>('all');
+  const computerFilter = signal<string | null>(null);
   const extent = signal(PAGE_SIZE);
   const change = signal(0);
   const restart = signal(0);
@@ -447,8 +448,12 @@ export function createRootCatalog(
 
   const merged = computed(() => {
     change();
-    const loading = [...sources.values()].some((read) => !read.window && !read.catalogError);
-    const ready = [...sources.values()].flatMap(({ root, window, catalogError }) =>
+    const scopedRoot = computerFilter();
+    const activeSources = [...sources.values()].filter(
+      (read) => scopedRoot === null || read.root.rootId === scopedRoot,
+    );
+    const loading = activeSources.some((read) => !read.window && !read.catalogError);
+    const ready = activeSources.flatMap(({ root, window, catalogError }) =>
       window
         ? [
             {
@@ -543,6 +548,12 @@ export function createRootCatalog(
       if (next !== filter()) {
         extent.set(PAGE_SIZE);
         filter.set(next);
+      }
+    },
+    setComputerFilter(next: string | null) {
+      if (next !== computerFilter()) {
+        extent.set(PAGE_SIZE);
+        computerFilter.set(next);
       }
     },
     more() {

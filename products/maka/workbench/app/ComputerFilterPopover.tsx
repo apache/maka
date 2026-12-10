@@ -50,6 +50,7 @@ import {
 
 export type WorkspaceBrowserFleet = {
   localRootId: string | null;
+  activeRootId(): string | null;
   roots(): readonly RootInfo[];
   wslEnvs(): readonly WslEnvironmentInfo[];
   selectedRef(): ScopedSessionRef | null;

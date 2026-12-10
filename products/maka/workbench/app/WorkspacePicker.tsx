@@ -101,6 +101,7 @@ export function WorkspacePicker(props: {
   };
   targets?: readonly WorkspacePickerTarget[];
   initialRootId?: string;
+  validateTarget?(rootId: string): string | null;
 }) {
   const host = useHost();
   const selectedTargetId = signal<string | null>(
@@ -239,6 +240,13 @@ export function WorkspacePicker(props: {
     const targetRootId = props.targets
       ? (activeTarget() as WorkspacePickerTarget | undefined)?.rootId
       : undefined;
+    if (targetRootId && props.validateTarget) {
+      const invalid = props.validateTarget(targetRootId);
+      if (invalid) {
+        error.set(invalid);
+        return;
+      }
+    }
     if (props.close(props.instance))
       void props.create({ kind: 'directory', path: directory.path }, directory.path, targetRootId);
   };
@@ -260,6 +268,13 @@ export function WorkspacePicker(props: {
         const targetRootId = props.targets
           ? (currentTarget as WorkspacePickerTarget | undefined)?.rootId
           : undefined;
+        if (targetRootId && props.validateTarget) {
+          const invalid = props.validateTarget(targetRootId);
+          if (invalid) {
+            error.set(invalid);
+            return;
+          }
+        }
         if (props.close(props.instance))
           void props.create({ kind: 'directory', path }, path, targetRootId);
       } catch (reason) {

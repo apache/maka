@@ -166,6 +166,7 @@ export type UnifiedSidebarGroup = ConversationGroup<BrowserProject> & {
 
 export type MergeMultiComputerInput = {
   localRootId: string | null;
+  activeRootId?: string | null;
   roots: readonly RootInfo[];
   localGroups: readonly (ConversationGroup<BrowserProject> & { name: string })[];
   localSessionsById: ReadonlyMap<string, AgentSession>;
@@ -190,6 +191,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
 } {
   const {
     localRootId,
+    activeRootId = localRootId,
     roots,
     localGroups,
     localSessionsById,
@@ -285,6 +287,30 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
       return (sb?.updatedAt ?? 0) - (sa?.updatedAt ?? 0);
     });
 
+  const mergeKeepingNested = (
+    orderedKeys: readonly string[],
+    nested: ReadonlySet<string>,
+    extraKeys: readonly string[],
+  ): string[] => {
+    const blocks: string[][] = [];
+    for (const key of orderedKeys) {
+      if (nested.has(key) && blocks.length > 0) {
+        blocks[blocks.length - 1]!.push(key);
+      } else {
+        blocks.push([key]);
+      }
+    }
+    for (const key of extraKeys) {
+      blocks.push([key]);
+    }
+    blocks.sort((a, b) => {
+      const sa = entriesByKey.get(a[0]!)?.session;
+      const sb = entriesByKey.get(b[0]!)?.session;
+      return (sb?.updatedAt ?? 0) - (sa?.updatedAt ?? 0);
+    });
+    return blocks.flat();
+  };
+
   // Collect pinned keys across included computers (when filter === 'all').
   const remotePinnedKeys: string[] = [];
   if (filter === 'all') {
@@ -297,13 +323,13 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
     const localPinned = includeLocal ? (localGroups.find((g) => g.pinned)?.sessions ?? []) : [];
     const pinnedSessions = sortKeysByUpdatedDesc([...localPinned, ...remotePinnedKeys]);
 
-    const localRegular = includeLocal
-      ? localGroups.filter((g) => !g.pinned).flatMap((g) => g.sessions)
-      : [];
+    const localRegularGroups = includeLocal ? localGroups.filter((g) => !g.pinned) : [];
+    const localRegular = localRegularGroups.flatMap((g) => g.sessions);
+    const localRegularNested = new Set(localRegularGroups.flatMap((g) => [...g.nested]));
     const remoteRegular = filteredRemoteRows
       .filter((row) => filter !== 'all' || !row.session.pinned)
       .map((row) => remoteRowKey(row.ref));
-    const regularSessions = sortKeysByUpdatedDesc([...localRegular, ...remoteRegular]);
+    const regularSessions = mergeKeepingNested(localRegular, localRegularNested, remoteRegular);
 
     const groups: UnifiedSidebarGroup[] = [];
     if (pinnedSessions.length > 0 && filter === 'all') {
@@ -329,7 +355,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         project: null,
         customGroup: null,
         pinned: false,
-        nested: new Set(),
+        nested: localRegularNested,
         sessions: regularSessions,
         checkouts: [],
         headerComputer: null,
@@ -358,6 +384,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         remoteOnly: false,
       });
     }
+    const groupedRemoteKeys = new Set<string>();
     if (includeLocal) {
       for (const g of localGroups) {
         if (g.pinned) continue;
@@ -369,14 +396,47 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
           remoteOnly: false,
         });
       }
+    } else if (
+      localRootId === null &&
+      activeRootId &&
+      (computerFilter === null || computerFilter === activeRootId)
+    ) {
+      // On Web there is no localRootId, so localGroups carries the active Host's custom groups.
+      for (const g of localGroups) {
+        if (g.pinned || g.key === 'ungrouped') continue;
+        const mappedSessions: string[] = [];
+        const mappedNested = new Set<string>();
+        for (const id of g.sessions) {
+          const rKey = remoteRowKey({ rootId: activeRootId, sessionId: id });
+          if (!entriesByKey.has(rKey)) continue;
+          mappedSessions.push(rKey);
+          groupedRemoteKeys.add(rKey);
+          if (g.nested.has(id)) mappedNested.add(rKey);
+        }
+        groups.push({
+          ...g,
+          sessions: mappedSessions,
+          nested: mappedNested,
+          checkouts: [],
+          headerComputer: null,
+          remoteOnly: false,
+        });
+      }
     }
-    const localUngrouped = includeLocal
-      ? (localGroups.find((g) => g.key === 'ungrouped')?.sessions ?? [])
-      : [];
+    const localUngroupedGroup = includeLocal
+      ? localGroups.find((g) => g.key === 'ungrouped')
+      : undefined;
+    const localUngrouped = localUngroupedGroup?.sessions ?? [];
+    const localUngroupedNested = localUngroupedGroup?.nested ?? new Set<string>();
     const remoteRegular = filteredRemoteRows
       .filter((row) => !row.session.pinned)
-      .map((row) => remoteRowKey(row.ref));
-    const ungroupedSessions = sortKeysByUpdatedDesc([...localUngrouped, ...remoteRegular]);
+      .map((row) => remoteRowKey(row.ref))
+      .filter((key) => !groupedRemoteKeys.has(key));
+    const ungroupedSessions = mergeKeepingNested(
+      localUngrouped,
+      localUngroupedNested,
+      remoteRegular,
+    );
     if (
       ungroupedSessions.length > 0 ||
       (includeLocal && localGroups.some((g) => g.key === 'ungrouped'))
@@ -388,7 +448,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         project: null,
         customGroup: null,
         pinned: false,
-        nested: new Set(),
+        nested: new Set(localUngroupedNested),
         sessions: ungroupedSessions,
         checkouts: [],
         headerComputer: null,
@@ -475,7 +535,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
           existing.checkouts.push(c);
         }
       }
-      existing.sessions = sortKeysByUpdatedDesc([...existing.sessions, ...remoteSessionKeys]);
+      existing.sessions = mergeKeepingNested(existing.sessions, existing.nested, remoteSessionKeys);
     } else {
       const standalone: UnifiedSidebarGroup = {
         key: `remote-project:${remoteGroup.key}`,

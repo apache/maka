@@ -667,6 +667,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const useFleetData = hasMultipleComputers() || fleet.localRootId === null;
     const merged = mergeMultiComputerSidebar({
       localRootId: fleet.localRootId,
+      activeRootId: fleet.activeRootId(),
       roots: fleet.roots(),
       localGroups: localGroups(),
       localSessionsById: sessionsById(),
@@ -989,8 +990,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   // Automatically load additional pages driven by visible-row progress and active paging
   // demand (scroll-to-end or underfilled viewport) so large collapsed/capped projects never
   // stall NSH List's onLoadMore on an unchanged row count.
+  effect(() => {
+    const fleet = props.fleet;
+    if (!fleet) return;
+    fleet.catalog.setFilter(browser.filter());
+    fleet.catalog.setComputerFilter(fleet.computerFilter());
+  });
   const endRequest = signal<AutoLoadRequest<string> | null>(null);
-  const pagingContextKey = () => `${browser.scope()}:${browser.filter()}`;
+  const useFleetPaging = () =>
+    Boolean(props.fleet) && (hasMultipleComputers() || props.fleet?.localRootId === null);
+  const pagingContextKey = () =>
+    `${browser.scope()}:${browser.filter()}:${props.fleet?.computerFilter() ?? ''}`;
   const loadMore = () => {
     if (!choosingWorkspace()) {
       endRequest.set({
@@ -998,20 +1008,20 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         contextKey: pagingContextKey(),
         pagesWithoutProgress: 0,
       });
-      if (hasMultipleComputers() || props.fleet?.localRootId === null) {
-        props.fleet?.catalog.more();
-      }
     }
   };
   effect(() => {
     const requested = endRequest();
+    const fleetMerged = useFleetPaging() ? props.fleet!.catalog.merged() : null;
+    const fleetHasMore = Boolean(fleetMerged?.hasMore);
+    const fleetLoading = Boolean(fleetMerged?.loading || fleetMerged?.waitingFor !== null);
     const step = evaluateAutoLoad({
       request: requested,
       contextKey: pagingContextKey(),
       visibleRows: rowIds().length,
       viewportRows: Math.ceil(viewportHeight() / rowHeight()),
-      hasMore: browser.hasMore(),
-      loading: browser.loading(),
+      hasMore: browser.hasMore() || fleetHasMore,
+      loading: browser.loading() || fleetLoading,
       blocked: choosingWorkspace() || Boolean(browser.error()) || browser.waitingForRevision(),
     });
     if (step.kind === 'clear') {
@@ -1023,17 +1033,27 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       return;
     }
     if (step.kind === 'fetch' && requested) {
-      void browser.loadMore().then((result) => {
-        if (!alive || endRequest() !== requested) return;
-        if (result === 'complete') {
-          endRequest.set(null);
-        } else if (result === 'advanced') {
-          endRequest.set({
-            ...requested,
-            pagesWithoutProgress: requested.pagesWithoutProgress + 1,
-          });
-        }
-      });
+      const fetchLocal = browser.hasMore();
+      const fetchFleet = fleetHasMore && props.fleet !== undefined;
+      if (fetchFleet) props.fleet!.catalog.more();
+      if (fetchLocal) {
+        void browser.loadMore().then((result) => {
+          if (!alive || endRequest() !== requested) return;
+          if (result === 'complete' && !fetchFleet) {
+            endRequest.set(null);
+          } else if (result === 'advanced') {
+            endRequest.set({
+              ...requested,
+              pagesWithoutProgress: requested.pagesWithoutProgress + 1,
+            });
+          }
+        });
+      } else if (fetchFleet) {
+        endRequest.set({
+          ...requested,
+          pagesWithoutProgress: requested.pagesWithoutProgress + 1,
+        });
+      }
     }
   });
   const createWorkspace = ({
@@ -1650,7 +1670,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               </If>
             </Button>
           </If>
-          <If when={hasMultipleComputers() && props.fleet !== undefined}>
+          <If
+            when={
+              props.fleet !== undefined &&
+              (hasMultipleComputers() ||
+                props.fleet.localRootId === null ||
+                props.fleet.computerFilter() !== null)
+            }
+          >
             <ComputerFilterPopover fleet={props.fleet!} />
           </If>
           <ConversationSortSwitch
@@ -2377,7 +2404,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       maybeMore: browser.hasMore(),
                     };
                   }
-                  const seed = current.sessions[0];
+                  const seed = current.sessions.find((id) => !isRemoteRowKey(id));
                   if (current.key.startsWith('path:') && current.path !== null && seed) {
                     return {
                       kind: 'path',
@@ -2622,10 +2649,19 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             {(checkout) => {
                               const root = () =>
                                 props.fleet?.roots().find((r) => r.rootId === checkout().rootId);
-                              const label = () =>
-                                root()?.kind === 'local'
-                                  ? tr('This computer')
-                                  : (root()?.name ?? checkout().rootId);
+                              const label = () => {
+                                const base =
+                                  root()?.kind === 'local'
+                                    ? tr('This computer')
+                                    : (root()?.name ?? checkout().rootId);
+                                const sameRootCount = connectedCheckouts().filter(
+                                  (c) => c.rootId === checkout().rootId,
+                                ).length;
+                                if (sameRootCount <= 1) return base;
+                                const segments = checkout().path.split(/[\\/]/).filter(Boolean);
+                                const tail = segments.slice(-2).join('/') || checkout().path;
+                                return `${base} · ${tail}`;
+                              };
                               return (
                                 <MenuItem
                                   onSelect={() => {
@@ -2694,12 +2730,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       }
                       onCreate={() => {
                         const target = workspace();
-                        if (!target) return;
-                        createWorkspace({
-                          workspace: target,
-                          origin: props.selected(),
-                          label: group().project?.path ?? group().name,
-                        });
+                        if (target) {
+                          createWorkspace({
+                            workspace: target,
+                            origin: props.selected(),
+                            label: group().project?.path ?? group().name,
+                          });
+                          return;
+                        }
+                        const remoteCheckout = connectedCheckouts()[0];
+                        if (remoteCheckout) {
+                          props.fleet?.newConversationOn(remoteCheckout.rootId, remoteCheckout);
+                        }
                       }}
                       onMarkRead={() => {
                         const targets = groupUnread();
@@ -2740,10 +2782,27 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               const menuItems = () => {
                 if (isRemote()) {
                   const remoteEntry = entry()!;
+                  const canMoveWebActive =
+                    props.fleet?.localRootId === null &&
+                    remoteEntry.ref.rootId === props.fleet.activeRootId() &&
+                    !remoteEntry.session.archived &&
+                    !nestedRows().has(key());
                   return (
                     <SessionMenuItems
                       session={sessionActionTarget(remoteEntry.session)}
                       select={(action) => openRemoteSessionAction(remoteEntry, action)}
+                      onMoveToGroup={
+                        canMoveWebActive && platform.idiom !== 'terminal'
+                          ? () =>
+                              groupDialog.set({
+                                kind: 'move',
+                                sessionId: remoteEntry.session.id,
+                                currentGroupId:
+                                  sessionsById().get(remoteEntry.session.id)?.groupId ?? null,
+                              })
+                          : undefined
+                      }
+                      groupActionDisabled={props.connectionLost() || groupBusy()}
                     />
                   );
                 }

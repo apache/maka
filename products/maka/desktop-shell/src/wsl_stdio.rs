@@ -467,7 +467,11 @@ async fn bind_colocated_peer(
     distro: &str,
     wsl_opener: &maka_wsl_bridge::Opener,
 ) -> Result<(Channel, Channel), String> {
-    let win_discovery = discovery::read(windows_root)?;
+    let read_root = windows_root.clone();
+    let win_discovery = tokio::task::spawn_blocking(move || discovery::read(&read_root))
+        .await
+        .map_err(|error| format!("join Windows Host discovery read: {error}"))?
+        .map_err(|error| format!("read Windows Host discovery: {error}"))?;
     if win_discovery.root_id == wsl_root_id {
         return Err("Windows and WSL resolved to the same Root ID".into());
     }

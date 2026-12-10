@@ -470,6 +470,7 @@ function App(
     alive = false;
     navigationGeneration++;
   });
+  const rootsLoaded = signal(false);
   let rootsRead = 0;
   const refreshRoots = async () => {
     const read = ++rootsRead;
@@ -482,6 +483,11 @@ function App(
     if (live.size !== loads.size) writeLoads.set(live);
     const previous = roots();
     if (JSON.stringify(previous) !== JSON.stringify(found)) roots.set(found);
+    if (!rootsLoaded()) rootsLoaded.set(true);
+    const filtered = untracked(computerFilter);
+    if (filtered !== null && !found.some((root) => root.rootId === filtered)) {
+      computerFilter.set(null);
+    }
     if (found.length > 0 && !found.some((root) => root.kind === 'local')) {
       const current = untracked(selection);
       if (current.rootId === localRootId) {
@@ -1307,19 +1313,23 @@ function App(
       return false;
     }
   };
-  const openSession = async (id: string | null): Promise<boolean> => {
+  const openSessionOn = async (targetRoot: string, id: string | null): Promise<boolean> => {
     const generation = ++navigationGeneration;
-    const root = rootId();
     const current = () => alive && !blocked() && navigationGeneration === generation;
     try {
       const kind =
         id === null
           ? 'agent'
-          : session()
+          : targetRoot === rootId() && session()
             ? await session()!.kind(id)
-            : (await rootClient(root).query('agent', 'observe', { sessionId: id })).session.kind;
-      if (!current() || !(await switchSelection({ rootId: root, sessionId: id, kind }, current)))
+            : (await rootClient(targetRoot).query('agent', 'observe', { sessionId: id })).session
+                .kind;
+      if (
+        !current() ||
+        !(await switchSelection({ rootId: targetRoot, sessionId: id, kind }, current))
+      )
         return false;
+      if (current() && target()?.rootId !== targetRoot) chooseTarget(targetRoot);
       if (kind !== 'room' || !id || roomWorkspace()) return current();
       return new Promise<boolean>((resolve) => pendingRoom.set({ id, resolve }));
     } catch (reason) {
@@ -1327,6 +1337,7 @@ function App(
       return false;
     }
   };
+  const openSession = (id: string | null): Promise<boolean> => openSessionOn(rootId(), id);
   const openScoped = async (ref: ScopedSessionRef) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
@@ -1664,10 +1675,29 @@ function App(
     async observeSession(rootId, sessionId) {
       return (await rootClient(rootId).query('agent', 'observe', { sessionId })).session;
     },
-    openAgent: (rootId, sessionId) => openScoped({ rootId, sessionId, kind: 'agent' }),
+    async openAgent(targetRootId, sessionId) {
+      const found = roots().find((root) => root.rootId === targetRootId);
+      if (!found) {
+        reportRoots(new UiError('Could not open the conversation.'));
+        return false;
+      }
+      let kind: AgentSessionKind = 'agent';
+      if (found.connected && found.endpoints.includes('agent')) {
+        try {
+          kind = (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session
+            .kind;
+        } catch {
+          kind = 'agent';
+        }
+      }
+      return openScoped({ rootId: targetRootId, sessionId, kind });
+    },
   };
   const shell: ConversationShell = {
     roomDirectory,
+    get fleet() {
+      return fleet;
+    },
     sessionId: selected,
     visible: () => workspaceMode() === 'conversations' && !settingsOpened(),
     paneVisible: conversationPaneVisible,
@@ -1725,6 +1755,31 @@ function App(
     flushSessionDraft,
     sessionRemoved,
     sessionChanged,
+  };
+  const localNavShell: ConversationShell = {
+    ...shell,
+    get fleet() {
+      return fleet;
+    },
+    sessionId: () => (isLocal() ? selected() : null),
+    connectionLost: () => runtime.updateError() != null,
+    openSession: (id) => openSessionOn(localRootId, id),
+    get openBeside() {
+      return isLocal() && platform.idiom !== 'terminal' && sideRoom() > 0 ? openBeside : undefined;
+    },
+    ...(platform.idiom === 'terminal'
+      ? {}
+      : {
+          besideSessionIds: () => {
+            if (!isLocal()) return [];
+            const card = sideCard()?.pane()?.id();
+            return card ? [...besides(), card] : besides();
+          },
+          askBeside,
+          openSideQuestion: (sessionId, parent) =>
+            isLocal() ? openSideQuestion(sessionId, parent) : openSessionOn(localRootId, sessionId),
+          sideQuestionId: () => (isLocal() ? (sideCard()?.pane()?.id() ?? null) : null),
+        }),
   };
   cleanup(
     registerDesktopLeaseSystemPermissionsOpener(() => {
@@ -1964,6 +2019,7 @@ function App(
     );
   const fleet: WorkspaceBrowserFleet = {
     localRootId: platform.os === 'web' ? null : localRootId,
+    activeRootId: rootId,
     roots,
     wslEnvs,
     selectedRef: scopedSelection,
@@ -1988,7 +2044,7 @@ function App(
     activateWsl: (distro) => {
       void selectWslEnvironment(distro);
     },
-    connectComputer: () => showConnect(),
+    ...(platform.os === 'web' ? {} : { connectComputer: () => showConnect() }),
     openRemoteSettings: () => {
       const webHost = nativeHost as { openServerConsole?: () => boolean };
       if (webHost.openServerConsole?.()) return;
@@ -2014,9 +2070,10 @@ function App(
       }
     },
   };
+  const webEmptyFilter = signal<'all' | 'archived' | 'needs_you'>('all');
   const webEmptyBrowsing = {
     scope: () => ({ kind: 'all' as const }),
-    filter: () => 'all' as const,
+    filter: webEmptyFilter,
     sessions: () => [],
     groupedSessions: () => [],
     needsYouCount: () => 0,
@@ -2030,7 +2087,7 @@ function App(
     error: () => '',
     projectError: () => '',
     setScope: () => {},
-    setFilter: () => {},
+    setFilter: (next: 'all' | 'archived' | 'needs_you') => webEmptyFilter.set(next),
     setGroupedSessionsActive: () => {},
     loadMore: async () => 'complete' as const,
     refresh: async () => rootCatalog.refresh(),
@@ -2167,7 +2224,7 @@ function App(
                       configuration.navigation,
                       conversationNavigationView,
                       {
-                        shell,
+                        shell: localNavShell,
                         openRooms: () => void switchWorkspace('rooms'),
                         modeSwitch,
                         fleet,
@@ -2196,7 +2253,7 @@ function App(
           preview={(docked) => (
             <If when={viewRuntime()?.ready()}>
               {viewRuntime()?.renderView(configuration.preview, conversationPreviewView, {
-                shell,
+                shell: platform.os !== 'web' && isLocal() ? localNavShell : shell,
                 surface: 'pane' as const,
                 docked,
                 attach(handle) {
@@ -2245,7 +2302,7 @@ function App(
                           configuration.session,
                           conversationSessionView,
                           {
-                            shell,
+                            shell: platform.os !== 'web' && isLocal() ? localNavShell : shell,
                             attach: session.set,
                           },
                           { loading: () => withFallbackHeader(<ConversationSkeleton />) },
@@ -2533,10 +2590,19 @@ function App(
                   picker.set(null);
                   return true;
                 }}
+                validateTarget={(chosenRootId) => {
+                  const dest = roots().find((r) => r.rootId === chosenRootId);
+                  if (!dest || !dest.connected || !canWrite(dest)) {
+                    return tr('Unavailable');
+                  }
+                  return null;
+                }}
                 create={(workspace, _label, chosenRootId) => {
-                  const dest =
-                    (chosenRootId ? roots().find((r) => r.rootId === chosenRootId) : undefined) ??
-                    root;
+                  const dest = chosenRootId ? roots().find((r) => r.rootId === chosenRootId) : root;
+                  if (!dest) {
+                    reportRoots(new UiError('Could not open the conversation.'));
+                    return;
+                  }
                   void createScoped(dest, workspace);
                 }}
               />

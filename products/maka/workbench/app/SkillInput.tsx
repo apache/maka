@@ -41,7 +41,7 @@ type Props = {
   onSelectionChange?(event: Selection): void;
   onCaretMove?(event: CaretEvent): void;
   onSubmit?(event: { text: string }): void;
-  onOpenSessionReference?(event: { sessionId: string }): void;
+  onOpenSessionReference?(event: { sessionId: string; rootId?: string | null }): void;
   onPaste?(event: ComposerPaste): void;
   onFocus?(): void;
   onBlur?(): void;

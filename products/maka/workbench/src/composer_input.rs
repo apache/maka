@@ -211,6 +211,7 @@ pub(crate) struct ComposerKey {
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
 pub(crate) struct ComposerSessionReference {
     pub session_id: String,
+    pub root_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Event)]
@@ -336,8 +337,10 @@ impl NodeView for ReferenceView {
             .when(!is_session, |chip| chip.child(icon))
             .child(text(label.clone()).line_height(TOKEN_LINE_HEIGHT));
         let chip = if is_session && props.read_only.get() && props.open_session_references.get() {
-            let (_, id) = model::session_reference(node.attrs()["source"].as_str().unwrap());
+            let (_, root_id, id) =
+                model::session_reference(node.attrs()["source"].as_str().unwrap());
             let session_id = id.to_owned();
+            let root_id = root_id.map(str::to_owned);
             let cx = self.1;
             chip.cursor(Cursor::Pointer)
                 .role(AccessibilityRole::Link)
@@ -346,6 +349,7 @@ impl NodeView for ReferenceView {
                     cx.emit(ComposerInputEvent::OpenSessionReference(
                         ComposerSessionReference {
                             session_id: session_id.clone(),
+                            root_id: root_id.clone(),
                         },
                     ));
                 })

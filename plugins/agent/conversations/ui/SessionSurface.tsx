@@ -2872,10 +2872,17 @@ export function createConversationUi(
       if (alive) switching.set(false);
     }
   };
+  const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
+  const effectiveFleet = () =>
+    navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
   const openAutomations = (sessionFilter: string | null = null) => {
     if (side) return;
     const current = overlay();
     if (current?.kind === 'sessions') closeOverlay(current.instance);
+    const fleet = effectiveFleet();
+    if (fleet && fleet.localRootId !== null && fleet.activeRootId() !== fleet.localRootId) {
+      void shell()?.openSession(null);
+    }
     if (automationsOpen()) {
       if ((automationsView()?.sessionId ?? null) === sessionFilter) return;
       withAutomationsLeave(() => automationsView.set({ sessionId: sessionFilter }));
@@ -3621,13 +3628,15 @@ export function createConversationUi(
     sessionHandle,
     navigation(input: ConversationNavigationInput<JSX.Element>) {
       bind(input.shell);
+      const nextFleet = (input.fleet ?? input.shell.fleet) as WorkspaceBrowserProps['fleet'];
+      if (navigationFleet() !== nextFleet) navigationFleet.set(nextFleet);
       return (
         <WorkspaceBrowser
           {...browserProps}
           active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
           openRooms={input.openRooms}
           modeSwitch={input.modeSwitch}
-          fleet={input.fleet as WorkspaceBrowserProps['fleet']}
+          fleet={nextFleet}
         />
       );
     },
@@ -4614,6 +4623,7 @@ export function createConversationUi(
                       >
                         <WorkspaceBrowser
                           {...browserProps}
+                          fleet={effectiveFleet()}
                           close={() => closeOverlay(current.instance)}
                         />
                       </View>

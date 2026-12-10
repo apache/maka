@@ -81,6 +81,8 @@ export interface ConversationShell {
   sessionRemoved?(sessionId: string): Promise<boolean>;
   /** Refreshes whichever pane currently holds `sessionId` after a committed metadata change. */
   sessionChanged?(sessionId: string): Promise<void>;
+  /** Unified multi-computer fleet controller shared with docked and overlay sidebars. */
+  fleet?: unknown;
 }
 
 /** A side question that is not asked yet. Its conversation is created when it is. */

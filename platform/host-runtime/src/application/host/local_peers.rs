@@ -143,6 +143,14 @@ impl LocalPeerRouter {
         (generation, previous)
     }
 
+    pub(super) fn is_current(&self, root_id: &str, generation: u64) -> bool {
+        self.links
+            .read()
+            .unwrap()
+            .get(root_id)
+            .is_some_and(|entry| entry.generation == generation)
+    }
+
     fn remove_if_current(&self, root_id: &str, generation: u64) {
         let mut links = self.links.write().unwrap();
         if links
@@ -171,7 +179,8 @@ impl LocalPeerRouter {
                 self.insert_link(root_id.clone(), name, open_tx, link_cancel.clone());
             if let Some(previous) = previous {
                 previous.cancel.cancel();
-                host.revoke_co_located_root(&root_id, previous.generation);
+                host.revoke_co_located_root(&root_id, previous.generation)
+                    .await;
             }
 
             let mode = if initiator {
@@ -234,34 +243,36 @@ impl LocalPeerRouter {
                         Event::Inbound(Some(Ok(stream))) => {
                             let host = host.clone();
                             let root_id = root_id.clone();
-                            let cancel = link_cancel.clone();
                             inbound_tasks.spawn(async move {
-                                tokio::select! {
-                                    biased;
-                                    () = host.accept_closed.cancelled() => {}
-                                    () = cancel.cancelled() => {}
-                                    _ = Box::pin(host.channel(
-                                        stream.compat(),
-                                        Authority::CoLocatedRoot {
-                                            root_id,
-                                            generation,
-                                        },
-                                    )) => {}
-                                }
+                                // Never cancel host.channel mid-flight on link teardown: revocation
+                                // and mux EOF drive the anchor to exit so transport.close() and
+                                // Host.sessions removal always execute.
+                                let _ = Box::pin(host.channel(
+                                    stream.compat(),
+                                    Authority::CoLocatedRoot {
+                                        root_id,
+                                        generation,
+                                    },
+                                ))
+                                .await;
                             });
                         }
                         Event::Cancelled => break,
                     }
                 }
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    poll_fn(|cx| mux.poll_close(cx)),
+                )
+                .await;
             };
 
             drive.await;
             link_cancel.cancel();
             self.remove_if_current(&root_id, generation);
-            host.revoke_co_located_root(&root_id, generation);
+            host.revoke_co_located_root(&root_id, generation).await;
             drop(open_rx);
             drop(opening);
-            inbound_tasks.abort_all();
             while inbound_tasks.join_next().await.is_some() {}
         })
     }

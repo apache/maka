@@ -1406,7 +1406,10 @@ impl Host {
                 // Give a reading peer the reason before closing the anchor,
                 // but an unreading peer must not hold up session cleanup.
                 let mut output = Some(output);
-                let is_peer = matches!(authority, Authority::AuthenticatedPeer { .. });
+                let is_peer = matches!(
+                    authority,
+                    Authority::AuthenticatedPeer { .. } | Authority::CoLocatedRoot { .. }
+                );
                 let peer_half_close = matches!(result, Ok(AnchorExit::PeerEof));
                 let drop_peer_output = is_peer
                     && (session.revoked.load(Ordering::Acquire)
