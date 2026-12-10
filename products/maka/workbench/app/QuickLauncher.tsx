@@ -1984,8 +1984,13 @@ export function QuickLauncher(
   cleanup(
     registerQuickToolsShortcutReconciler((next) => {
       const attachedKeys = new Set(untracked(quick.entries).map((item) => item.key));
+      const enabledTools = untracked(() => quick.tools().filter(quick.toolEnabled));
+      const allAttached =
+        untracked(quick.ready) && untracked(quick.attached).length >= enabledTools.length;
       const commandTargets = Object.entries(next.commands ?? {}).flatMap(([key, choice]) =>
-        choice?.shortcut && (attachedKeys.size === 0 || attachedKeys.has(key))
+        choice?.shortcut &&
+        !untracked(() => commands.disabled(key)) &&
+        (!allAttached || attachedKeys.has(key))
           ? [{ key, shortcut: choice.shortcut }]
           : [],
       );
@@ -1999,14 +2004,25 @@ export function QuickLauncher(
     void shortcutCoordinator.clearAll();
   });
   // Only a change of the shortcuts themselves registers them again.
-  const bound = computed(() =>
-    (quick.enabled() ? quick.entries() : [])
+  const bound = computed(() => {
+    if (!quick.enabled()) return '';
+    const enabledTools = quick.tools().filter(quick.toolEnabled);
+    const allAttached = quick.ready() && quick.attached().length >= enabledTools.length;
+    if (!allAttached) {
+      // Keep non-disabled shortcuts registered while newly enabled tool views are still mounting.
+      return commands
+        .boundShortcuts()
+        .map(({ key, shortcut }) => `${shortcut}\t${key}`)
+        .join('\n');
+    }
+    return quick
+      .entries()
       .flatMap(({ key }) => {
         const shortcut = commands.choice(key)?.shortcut;
         return shortcut ? [`${shortcut}\t${key}`] : [];
       })
-      .join('\n'),
-  );
+      .join('\n');
+  });
   effect(() => {
     if (!quick.enabled() && untracked(props.opened)) {
       void props.close();

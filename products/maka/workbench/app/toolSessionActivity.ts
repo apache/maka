@@ -291,16 +291,13 @@ function interaction(value: unknown): ToolSection[] | null {
   const answers = Array.isArray(outcome?.answers) ? outcome.answers : [];
   const permissionRequest = record(request.request);
   const application = record(request.display)?.name ?? request.application;
-  const quickToolsStatus = record(outcome?.result)?.status;
   const state = !outcome
     ? 'Waiting for input'
     : outcome.kind === 'closure'
       ? 'Request closed'
-      : decision === 'deny' || quickToolsStatus === 'rejected'
+      : decision === 'deny'
         ? 'Denied'
-        : approvalDecision(outcome.decision) ||
-            outcome.kind === 'system_permission_granted' ||
-            quickToolsStatus === 'applied'
+        : approvalDecision(outcome.decision) || outcome.kind === 'system_permission_granted'
           ? 'Allowed'
           : 'Response recorded';
   return [

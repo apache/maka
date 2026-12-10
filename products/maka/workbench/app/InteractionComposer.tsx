@@ -73,7 +73,7 @@ import { ComputerAppRequest } from './ComputerAppRequest';
 import { SystemPermissionRequest } from './SystemPermissionRequest';
 import { computerAppOptions } from './interaction-computer-app';
 import { formatQuickToolsApprovalRows, parseSettingsApprovalChanges } from './settingsApprovalDiff';
-import { getQuickToolsAgentBridge } from './quickToolsSettingsBus';
+import { getQuickToolsAgentBridge, subscribeQuickToolsAgentBridge } from './quickToolsSettingsBus';
 import {
   formSubmission,
   initialForm,
@@ -186,17 +186,10 @@ export function interactionOutcomeSummary(outcome: InteractionOutcome): UiText {
       ? uiMessage('Capability allowed')
       : uiMessage('Capability denied');
   if (outcome.kind === 'system_permission_granted') return uiMessage('System permissions granted');
-  if (outcome.kind === 'quick_tools_settings_result') {
-    const result = outcome.result;
-    if (result.status === 'applied') return uiMessage('Quick tools settings updated');
-    if (result.status === 'conflict')
-      return uiMessage('Not applied · Quick tools settings changed locally before confirmation');
-    if (result.status === 'shortcut_failed')
-      return uiMessage('Not applied · Could not register shortcut ({shortcut})', {
-        shortcut: result.failures.map((item) => keymap.label(item.shortcut)).join(', '),
-      });
-    return uiMessage('Quick tools changes declined');
-  }
+  if (outcome.kind === 'quick_tools_settings_decision')
+    return outcome.decision === 'allow'
+      ? uiMessage('Quick tools changes approved')
+      : uiMessage('Quick tools changes declined');
   if (outcome.kind === 'computer_app_decision')
     return outcome.decision === 'deny'
       ? uiMessage('Application access denied')
@@ -303,22 +296,29 @@ export function InteractionComposer({
     const current = request();
     return current?.kind === 'system_permission' ? current : null;
   };
+  const quickToolsBridge = signal(getQuickToolsAgentBridge());
+  cleanup(subscribeQuickToolsAgentBridge((next) => quickToolsBridge.set(next)));
   const quickToolsRequest = () => {
     const current = request();
     return current?.kind === 'quick_tools_settings' ? current : null;
   };
-  const quickToolsCanApplyHere = () => {
+  const quickToolsTargetState = (): 'ready' | 'reconnecting' | 'disconnected' | 'other_client' => {
     const current = quickToolsRequest();
-    if (!current) return false;
-    const bridge = getQuickToolsAgentBridge();
-    return Boolean(bridge && bridge.clientId === current.clientId);
+    if (!current) return 'other_client';
+    const bridge = quickToolsBridge();
+    if (!bridge) return 'other_client';
+    if (bridge.clientId !== current.clientId) return 'disconnected';
+    return bridge.connected ? 'ready' : 'reconnecting';
   };
+  const quickToolsCanApplyHere = () => quickToolsTargetState() === 'ready';
   const quickToolsChanges = computed(() => {
     const current = quickToolsRequest();
     if (!current) return null;
+    const bridge = quickToolsBridge();
     return formatQuickToolsApprovalRows(current.changes, {
       translate: (key, values) => tr(key as Parameters<typeof tr>[0], values),
       formatShortcut: (value) => keymap.label(value),
+      resolveCommandTitle: bridge ? (key) => bridge.resolveCommandTitle(key) : undefined,
     });
   });
   // A cancel answer has a kind of its own; it applies to its request kind.
@@ -652,46 +652,13 @@ export function InteractionComposer({
       return { kind: 'client_capability', decision: 'allow' };
     } else if (current.kind === 'computer_app') {
       return { kind: 'computer_app', decision: 'session' };
+    } else if (current.kind === 'quick_tools_settings') {
+      return quickToolsCanApplyHere() ? { kind: 'quick_tools_settings', decision: 'allow' } : null;
     }
     return null;
   };
-  const confirmQuickTools = async () => {
-    const current = quickToolsRequest();
-    if (!current || blocked()) return;
-    const bridge = getQuickToolsAgentBridge();
-    if (!bridge || bridge.clientId !== current.clientId) {
-      error.set(
-        uiMessage('Confirm this change in the Maka desktop app where quick tools are running.'),
-      );
-      return;
-    }
-    phase.set('responding');
-    error.set('');
-    let answerResult;
-    try {
-      answerResult = await bridge.applyFromConfirmation(current);
-    } catch (reason) {
-      if (alive) {
-        error.set(errorText(reason, 'Could not submit the answer.'));
-        phase.set('idle');
-      }
-      return;
-    }
-    if (!alive) return;
-    phase.set('idle');
-    await respond({ kind: 'quick_tools_settings', result: answerResult });
-  };
-  const confirmQuickToolsRendered = (owner: InteractionOwner & { requestJSON: string | null }) => {
-    if (!ownsAction(owner) || blocked()) return;
-    if (owner.requestJSON !== responseIdentity()) return;
-    void confirmQuickTools();
-  };
   const submit = () => {
     if (blocked()) return;
-    if (quickToolsRequest()) {
-      if (quickToolsCanApplyHere()) void confirmQuickTools();
-      return;
-    }
     if (request()?.kind === 'question' && !questionReady()) {
       error.set(uiMessage('Answer every question or explicitly choose Skip.'));
       return;
@@ -712,8 +679,7 @@ export function InteractionComposer({
     if (kind === 'client_capability' && computerCapability(capabilityRequest()!))
       return { kind, decision: 'deny' };
     if (kind === 'computer_app') return { kind, decision: 'deny' };
-    if (kind === 'quick_tools_settings')
-      return { kind: 'quick_tools_settings', result: { status: 'rejected' } };
+    if (kind === 'quick_tools_settings') return { kind: 'quick_tools_settings', decision: 'deny' };
     return null;
   };
   const deny = () => {
@@ -1288,12 +1254,12 @@ export function InteractionComposer({
                               <If when={item().swatchBefore}>
                                 <View
                                   style={{
-                                    width: 10,
-                                    height: 10,
+                                    width: 12,
+                                    height: 12,
                                     borderRadius: radius(999),
                                     backgroundColor: item().swatchBefore,
-                                    borderWidth: lineWidth(),
-                                    borderColor: C.line,
+                                    borderWidth: 1,
+                                    borderColor: C.secondary,
                                   }}
                                 />
                               </If>
@@ -1314,12 +1280,12 @@ export function InteractionComposer({
                               <If when={item().swatchAfter}>
                                 <View
                                   style={{
-                                    width: 10,
-                                    height: 10,
+                                    width: 12,
+                                    height: 12,
                                     borderRadius: radius(999),
                                     backgroundColor: item().swatchAfter,
-                                    borderWidth: lineWidth(),
-                                    borderColor: C.line,
+                                    borderWidth: 1,
+                                    borderColor: C.secondary,
                                   }}
                                 />
                               </If>
@@ -1349,11 +1315,17 @@ export function InteractionComposer({
                       color: quickToolsCanApplyHere() ? C.secondary : C.warning,
                     }}
                   >
-                    {quickToolsCanApplyHere()
+                    {quickToolsTargetState() === 'ready'
                       ? tr('These changes will be saved locally on this device after you confirm.')
-                      : tr(
-                          'Confirm this change in the Maka desktop app where quick tools are running.',
-                        )}
+                      : quickToolsTargetState() === 'reconnecting'
+                        ? tr('Waiting for the desktop app to reconnect…')
+                        : quickToolsTargetState() === 'disconnected'
+                          ? tr(
+                              'The desktop session for this request is no longer connected. Decline this request and try again.',
+                            )
+                          : tr(
+                              'Confirm this change in the Maka desktop app where quick tools are running.',
+                            )}
                   </Text>
                 </If>
                 <If when={request()?.kind === 'client_capability'}>
@@ -1511,11 +1483,7 @@ export function InteractionComposer({
                 tooltip={shortcut(tr('Apply changes'), 'mod+enter')}
                 label={busy() ? tr('Recording answer…') : tr('Apply changes')}
                 disabled={blocked() || !quickToolsCanApplyHere()}
-                onPress={inputAction(confirmQuickToolsRendered, {
-                  sessionId,
-                  requestId,
-                  requestJSON: responseIdentity(),
-                })}
+                onPress={answerBinding(submissionAnswer())}
               />
             </If>
             <If

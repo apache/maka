@@ -20,10 +20,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  getQuickToolsAgentBridge,
   notifyQuickToolsLocalChange,
   publishQuickToolsExternalApply,
+  registerQuickToolsAgentBridge,
+  subscribeQuickToolsAgentBridge,
   subscribeQuickToolsExternalApply,
   subscribeQuickToolsLocalChange,
+  updateQuickToolsAgentBridge,
 } from '../app/quickToolsSettingsBus.ts';
 import {
   applyQuickToolsSettingsLocally,
@@ -91,7 +95,7 @@ test('whitelist validation enforces platform shortcuts and rejects excluded fiel
     { screenshot: { size: 'xl' } },
     { launcherShortcut: 'cmd+q' },
     { commands: { 'clip/tool/cb': { shortcut: 'shift+a' } } },
-    { commands: { 'clip/tool/cb': { alias: 'two words' } } },
+    { commands: { 'clip/tool/cb': { alias: 'two word' } } },
     { commands: { 'clip/tool/cb': { alias: 'a'.repeat(33) } } },
   ]) {
     let rev = 1;
@@ -332,4 +336,125 @@ test('bus suppresses local-change echoes during external Agent apply', () => {
     stopExternal();
     stopLocal();
   }
+});
+
+test('alias validation accepts aliases containing s and rejects whitespace/control chars without s', async () => {
+  const storage = memoryStorage();
+  let before = await readQuickToolsPreferences(storage, 'macos');
+  let revision = 1;
+
+  for (const validAlias of ['shot', 'snip', 'search']) {
+    const applied = await applyQuickToolsSettingsLocally({
+      storage,
+      platform: 'macos',
+      getRevision: () => revision,
+      advanceRevision: () => ++revision,
+      expectedRevision: revision,
+      expectedBefore: before,
+      patch: { commands: { 'screenshot-ui/tool/capture': { alias: validAlias } } },
+      changes: [
+        {
+          field: 'commands.screenshot-ui/tool/capture.alias',
+          before: before.commands['screenshot-ui/tool/capture']?.alias ?? null,
+          after: validAlias,
+        },
+      ],
+    });
+    assert.equal(applied.status, 'applied');
+    assert.equal(applied.settings.commands['screenshot-ui/tool/capture']?.alias, validAlias);
+    before = applied.settings;
+  }
+
+  for (const invalidAlias of ['two word', 'tab\tkey', 'ab\u0007c', 'ab\nc']) {
+    await assert.rejects(() =>
+      applyQuickToolsSettingsLocally({
+        storage,
+        platform: 'macos',
+        getRevision: () => revision,
+        advanceRevision: () => ++revision,
+        expectedRevision: revision,
+        expectedBefore: before,
+        patch: { commands: { 'screenshot-ui/tool/capture': { alias: invalidAlias } } },
+        changes: [],
+      }),
+    );
+  }
+});
+
+test('rollback reports status when restoring a previous shortcut fails and awaits async onApplied', async () => {
+  const registered = new Map();
+  let registerCallsForAltSpace = 0;
+  const flakyAdapter = {
+    async register(shortcut, onPress) {
+      if (shortcut === 'cmd+shift+k') return false;
+      if (shortcut === 'alt+space') {
+        registerCallsForAltSpace += 1;
+        if (registerCallsForAltSpace > 1) return false;
+      }
+      registered.set(shortcut, onPress);
+      return true;
+    },
+    unregister(shortcut) {
+      registered.delete(shortcut);
+    },
+  };
+  const coordinator = createShortcutCoordinator(flakyAdapter);
+  const statuses = [];
+  const noop = () => {};
+  await coordinator.sync([
+    { shortcut: 'alt+space', field: 'launcherShortcut', ownerId: 'launcher', onPress: noop },
+  ]);
+  const failures = await coordinator.applyTransactional(
+    [{ shortcut: 'cmd+shift+k', field: 'launcherShortcut', ownerId: 'launcher', onPress: noop }],
+    (shortcut, problem) => statuses.push([shortcut, problem]),
+  );
+  assert.equal(failures.length, 1);
+  assert.deepEqual(statuses, [['alt+space', 'Taken by another app']]);
+
+  const storage = memoryStorage();
+  const before = await readQuickToolsPreferences(storage, 'macos');
+  let revision = 1;
+  let pushed = false;
+  const res = await applyQuickToolsSettingsLocally({
+    storage,
+    platform: 'macos',
+    getRevision: () => revision,
+    advanceRevision: () => ++revision,
+    expectedRevision: 1,
+    expectedBefore: before,
+    patch: { toolsEnabled: true },
+    changes: [{ field: 'toolsEnabled', before: false, after: true }],
+    onApplied: async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      pushed = true;
+    },
+  });
+  assert.equal(res.status, 'applied');
+  assert.equal(pushed, true);
+});
+
+test('agent bridge subscription reacts to register, update, and cleanup', () => {
+  const states = [];
+  const stopSub = subscribeQuickToolsAgentBridge((bridge) => {
+    states.push(bridge ? `${bridge.clientId}:${bridge.connected}` : null);
+  });
+  const stopBridge = registerQuickToolsAgentBridge({
+    clientId: 'desktop-macos-1',
+    platform: 'macos',
+    connected: false,
+    resolveCommandTitle: () => undefined,
+  });
+  try {
+    updateQuickToolsAgentBridge({
+      clientId: 'desktop-macos-1',
+      platform: 'macos',
+      connected: true,
+      resolveCommandTitle: (key) => (key === 'clip' ? 'Clipboard History' : undefined),
+    });
+    assert.equal(getQuickToolsAgentBridge()?.resolveCommandTitle('clip'), 'Clipboard History');
+  } finally {
+    stopBridge();
+    stopSub();
+  }
+  assert.deepEqual(states, ['desktop-macos-1:false', 'desktop-macos-1:true', null]);
 });

@@ -18,17 +18,36 @@
  */
 
 import type {
-  InteractionRequest,
+  AgentQuickToolsApplyResultInput_ClipboardHistoryLimit as ClipboardHistoryLimit,
+  AgentQuickToolsApplyResultInput_QuickCommandChoice as QuickCommandChoice,
+  AgentQuickToolsApplyResultInput_QuickToolsPreferences as QuickToolsPreferences,
+  AgentQuickToolsApplyResultInput_QuickToolsScreenshotPreferences as QuickToolsScreenshotPreferences,
+  AgentQuickToolsApplyResultInput_QuickToolsSettingsAnswer as QuickToolsSettingsAnswer,
+  AgentQuickToolsApplyResultInput_QuickToolsShortcutFailure as QuickToolsShortcutFailure,
+  AgentQuickToolsApplyResultInput_ScreenshotInkColor as ScreenshotInkColor,
+  AgentQuickToolsApplyResultInput_ScreenshotInkSize as ScreenshotInkSize,
+  AgentQuickToolsConnectOutput_QuickCommandChoicePatch as QuickCommandChoicePatch,
+  AgentQuickToolsConnectOutput_QuickToolsPreferencesPatch as QuickToolsPreferencesPatch,
+} from '../../../../packages/plugin-sdk/src/generated/methods';
+import type {
   QuickToolsPlatform,
-  QuickToolsPreferences,
-  QuickToolsSettingsAnswer,
-  QuickToolsShortcutFailure,
+  QuickToolsPreferenceChange,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 
-export type QuickToolsSettingsRequest = Extract<
-  InteractionRequest,
-  { kind: 'quick_tools_settings' }
->;
+export type {
+  ClipboardHistoryLimit,
+  QuickCommandChoice,
+  QuickCommandChoicePatch,
+  QuickToolsPlatform,
+  QuickToolsPreferenceChange,
+  QuickToolsPreferences,
+  QuickToolsPreferencesPatch,
+  QuickToolsScreenshotPreferences,
+  QuickToolsSettingsAnswer,
+  QuickToolsShortcutFailure,
+  ScreenshotInkColor,
+  ScreenshotInkSize,
+};
 
 export type QuickToolsLocalField =
   | 'toolsEnabled'
@@ -45,21 +64,24 @@ export type QuickToolsShortcutReconciler = (
 export interface QuickToolsAgentBridge {
   readonly clientId: string;
   readonly platform: QuickToolsPlatform;
-  applyFromConfirmation(request: QuickToolsSettingsRequest): Promise<QuickToolsSettingsAnswer>;
+  readonly connected: boolean;
+  resolveCommandTitle(entryKey: string): string | undefined;
 }
 
 type LocalChangeListener = (field: QuickToolsLocalField) => void;
 type ExternalApplyListener = (settings: QuickToolsPreferences) => void;
+type AgentBridgeListener = (bridge: QuickToolsAgentBridge | null) => void;
 
 interface QuickToolsBusState {
   localChangeListeners: Set<LocalChangeListener>;
   externalApplyListeners: Set<ExternalApplyListener>;
+  agentBridgeListeners: Set<AgentBridgeListener>;
   shortcutReconciler: QuickToolsShortcutReconciler | null;
   agentBridge: QuickToolsAgentBridge | null;
   applyingExternal: number;
 }
 
-// Bundled UI plugins execute in the same JS runtime as the workbench but with separate
+// Bundled UI plugins execute in the same JS runtime as the workbench with separate
 // module instances; share the bus via a global symbol (matching app/locale.ts).
 const BUS_KEY = Symbol.for('maka.workbench.quickToolsSettingsBus');
 const globals = globalThis as Record<symbol, QuickToolsBusState | undefined>;
@@ -70,6 +92,7 @@ function state(): QuickToolsBusState {
     (globals[BUS_KEY] = {
       localChangeListeners: new Set(),
       externalApplyListeners: new Set(),
+      agentBridgeListeners: new Set(),
       shortcutReconciler: null,
       agentBridge: null,
       applyingExternal: 0,
@@ -77,7 +100,16 @@ function state(): QuickToolsBusState {
   );
 }
 
-/** Called by Settings UI owners whenever a user manually edits a whitelisted QuickTools field. */
+function emitAgentBridge(bus: QuickToolsBusState): void {
+  for (const listener of [...bus.agentBridgeListeners]) {
+    try {
+      listener(bus.agentBridge);
+    } catch {
+      // Isolate individual listener failures from bridge transitions.
+    }
+  }
+}
+
 export function notifyQuickToolsLocalChange(field: QuickToolsLocalField): void {
   const bus = state();
   if (bus.applyingExternal > 0) return;
@@ -98,9 +130,9 @@ export function subscribeQuickToolsLocalChange(listener: LocalChangeListener): (
   };
 }
 
-/** Called after an Agent apply writes Storage so mounted UI signals update immediately. */
 export function publishQuickToolsExternalApply(settings: QuickToolsPreferences): void {
   const bus = state();
+  // Guard against echoing agent-applied writes back as local user edits.
   bus.applyingExternal += 1;
   try {
     for (const listener of [...bus.externalApplyListeners]) {
@@ -142,13 +174,30 @@ export function getQuickToolsShortcutReconciler(): QuickToolsShortcutReconciler 
 export function registerQuickToolsAgentBridge(bridge: QuickToolsAgentBridge): () => void {
   const bus = state();
   bus.agentBridge = bridge;
+  emitAgentBridge(bus);
   return () => {
-    if (bus.agentBridge === bridge) {
+    if (bus.agentBridge?.clientId === bridge.clientId) {
       bus.agentBridge = null;
+      emitAgentBridge(bus);
     }
   };
 }
 
+export function updateQuickToolsAgentBridge(bridge: QuickToolsAgentBridge): void {
+  const bus = state();
+  if (bus.agentBridge?.clientId !== bridge.clientId) return;
+  bus.agentBridge = bridge;
+  emitAgentBridge(bus);
+}
+
 export function getQuickToolsAgentBridge(): QuickToolsAgentBridge | null {
   return state().agentBridge;
+}
+
+export function subscribeQuickToolsAgentBridge(listener: AgentBridgeListener): () => void {
+  const bus = state();
+  bus.agentBridgeListeners.add(listener);
+  return () => {
+    bus.agentBridgeListeners.delete(listener);
+  };
 }

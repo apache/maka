@@ -3805,7 +3805,7 @@ export type InteractionAnswer =
     }
   | {
       kind: 'quick_tools_settings';
-      result: QuickToolsSettingsAnswer;
+      decision: Decision;
     };
 export type Decision = 'allow' | 'deny';
 export type PermissionDecision =
@@ -3824,39 +3824,6 @@ export type PermissionDecision =
 export type PermissionScope = 'once' | 'run' | 'session';
 export type FormValue = string | number | boolean | string[];
 export type ComputerAppDecision = 'once' | 'session' | 'always' | 'deny';
-export type QuickToolsSettingsAnswer =
-  | {
-      status: 'applied';
-      revision: number;
-      settings: QuickToolsPreferences;
-      changes: QuickToolsPreferenceChange[];
-    }
-  | {
-      status: 'conflict';
-      expectedRevision: number;
-      actualRevision: number;
-      settings: QuickToolsPreferences;
-      conflictingFields?: string[];
-    }
-  | {
-      status: 'shortcut_failed';
-      revision: number;
-      settings: QuickToolsPreferences;
-      failures: QuickToolsShortcutFailure[];
-    }
-  | {
-      status: 'rejected';
-    };
-export type ClipboardHistoryLimit = 20 | 50 | 100 | 200;
-export type ScreenshotInkColor =
-  | '#FF3B30'
-  | '#FFCC00'
-  | '#34C759'
-  | '#2A8FFF'
-  | '#FFFFFF'
-  | '#1C1C1E';
-export type ScreenshotInkSize = 'small' | 'medium' | 'large';
-export type QuickToolsShortcutFailureReason = 'taken_by_another_app' | 'registration_failed';
 export type AgentInteractionResult =
   | {
       kind: 'recorded';
@@ -3945,8 +3912,6 @@ export type InteractionRequest =
       clientId: string;
       platform: QuickToolsPlatform;
       expectedRevision: number;
-      expectedBefore: QuickToolsPreferences;
-      patch: QuickToolsPreferencesPatch;
       changes: QuickToolsPreferenceChange[];
       summary: string;
     };
@@ -4083,7 +4048,6 @@ export type ComputerAppRisk = 'low' | 'high';
  */
 export type SystemPermissionGrant = 'accessibility' | 'screen_recording';
 export type QuickToolsPlatform = 'macos' | 'windows' | 'linux';
-export type NullableString = string | null;
 export type InteractionOutcome =
   | {
       kind: 'session_approval_decision';
@@ -4141,8 +4105,8 @@ export type InteractionOutcome =
       committedAt: number;
     }
   | {
-      kind: 'quick_tools_settings_result';
-      result: QuickToolsSettingsAnswer;
+      kind: 'quick_tools_settings_decision';
+      decision: Decision;
       committedAt: number;
     }
   | {
@@ -8790,36 +8754,6 @@ export interface AgentInteractionRespond {
   requestId: string;
   answer: InteractionAnswer;
 }
-export interface QuickToolsPreferences {
-  toolsEnabled: boolean;
-  launcherShortcut: string;
-  commands?: {
-    [k: string]: QuickCommandChoice | undefined;
-  };
-  clipboardHistoryLimit: ClipboardHistoryLimit;
-  quickQaSyncQuestions: boolean;
-  screenshot: QuickToolsScreenshotPreferences;
-}
-export interface QuickCommandChoice {
-  shortcut?: string | null;
-  alias?: string | null;
-}
-export interface QuickToolsScreenshotPreferences {
-  color: ScreenshotInkColor;
-  size: ScreenshotInkSize;
-  pictureBoxes: boolean;
-}
-export interface QuickToolsPreferenceChange {
-  field: string;
-  before: unknown;
-  after: unknown;
-}
-export interface QuickToolsShortcutFailure {
-  field: string;
-  shortcut: string;
-  reason: QuickToolsShortcutFailureReason;
-  detail?: string | null;
-}
 export interface InteractionRecord {
   execution: ExecutionIdentity;
   requestId: string;
@@ -8889,57 +8823,10 @@ export interface SystemPermissionApplicationLocation {
   fileUrl: string;
   stateDomain: string;
 }
-export interface QuickToolsPreferencesPatch {
-  /**
-   * Enable or disable desktop Quick Tools.
-   */
-  toolsEnabled?: boolean | null;
-  /**
-   * Global shortcut to open the quick launcher (e.g. "alt+space", "cmd+shift+space").
-   */
-  launcherShortcut?: string | null;
-  /**
-   * Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.
-   */
-  commands?: {
-    [k: string]: QuickCommandChoicePatch | undefined;
-  } | null;
-  /**
-   * Maximum entries kept by clipboard history (20, 50, 100, or 200).
-   */
-  clipboardHistoryLimit?: ClipboardHistoryLimit | null;
-  /**
-   * Sync quick Q&A questions into regular conversations.
-   */
-  quickQaSyncQuestions?: boolean | null;
-  /**
-   * Screenshot annotation and snapping style preferences (save folder is excluded).
-   */
-  screenshot?: QuickToolsScreenshotPreferencesPatch | null;
-}
-export interface QuickCommandChoicePatch {
-  /**
-   * Global shortcut for this command; pass null to clear.
-   */
-  shortcut?: NullableString;
-  /**
-   * Short lowercase alias for this command; pass null to clear.
-   */
-  alias?: NullableString;
-}
-export interface QuickToolsScreenshotPreferencesPatch {
-  /**
-   * Annotation ink color hex value.
-   */
-  color?: ScreenshotInkColor | null;
-  /**
-   * Annotation line width preset ("small", "medium", or "large").
-   */
-  size?: ScreenshotInkSize | null;
-  /**
-   * Whether screenshot snapping also detects boxes inside the picture.
-   */
-  pictureBoxes?: boolean | null;
+export interface QuickToolsPreferenceChange {
+  field: string;
+  before: unknown;
+  after: unknown;
 }
 export interface QuestionAsk {
   /**

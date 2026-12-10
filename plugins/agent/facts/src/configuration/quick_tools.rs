@@ -30,6 +30,9 @@ pub const MAX_ALIAS_LENGTH: usize = 32;
 pub const MAX_COMMANDS: usize = 256;
 pub const MAX_ENTRY_KEY_LENGTH: usize = 160;
 pub const MAX_CLIENT_ID_LENGTH: usize = 128;
+pub const MAX_COMMAND_TITLE_LENGTH: usize = 160;
+pub const MAX_COMMAND_KEYWORDS: usize = 32;
+pub const MAX_COMMAND_KEYWORD_LENGTH: usize = 64;
 
 const RESERVED_APPLE: &[&str] = &["cmd+q", "cmd+h", "cmd+alt+h", "cmd+m", "cmd+ctrl+f"];
 const RESERVED_OTHER: &[&str] = &["ctrl+q", "alt+f4", "f11"];
@@ -339,7 +342,6 @@ pub enum QuickToolsSettingsAnswer {
         settings: QuickToolsPreferences,
         failures: Vec<QuickToolsShortcutFailure>,
     },
-    Rejected {},
 }
 
 fn is_valid_key_token(token: &str) -> bool {
@@ -433,6 +435,40 @@ pub fn is_valid_client_id(client_id: &str) -> bool {
         && client_id.len() <= MAX_CLIENT_ID_LENGTH
         && !client_id.chars().any(char::is_control)
         && client_id.trim() == client_id
+}
+
+pub fn validate_command_catalog(commands: &[QuickToolCommandInfo]) -> Result<(), String> {
+    if commands.len() > MAX_COMMANDS {
+        return Err(format!(
+            "commands catalog exceeds maximum of {MAX_COMMANDS} entries"
+        ));
+    }
+    for info in commands {
+        if !is_valid_entry_key(&info.key) {
+            return Err(format!("invalid command entryKey {:?}", info.key));
+        }
+        let title = info.title.trim();
+        if title.is_empty()
+            || title.chars().count() > MAX_COMMAND_TITLE_LENGTH
+            || info.title.chars().any(char::is_control)
+        {
+            return Err(format!("invalid command title for {:?}", info.key));
+        }
+        if info.keywords.len() > MAX_COMMAND_KEYWORDS {
+            return Err(format!(
+                "command {:?} exceeds maximum of {MAX_COMMAND_KEYWORDS} keywords",
+                info.key
+            ));
+        }
+        for keyword in &info.keywords {
+            if keyword.chars().count() > MAX_COMMAND_KEYWORD_LENGTH
+                || keyword.chars().any(char::is_control)
+            {
+                return Err(format!("invalid keyword in command {:?}", info.key));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn normalize_alias(raw: &str) -> Result<Option<String>, String> {
@@ -561,6 +597,7 @@ impl QuickToolsPreferencesPatch {
                 }
                 let existing = next.commands.get(key).cloned().unwrap_or_default();
                 let mut updated = existing.clone();
+                let mut setting_value = false;
 
                 match &patch.shortcut {
                     Patch::Keep => {}
@@ -573,6 +610,7 @@ impl QuickToolsPreferencesPatch {
                                 "invalid shortcut {shortcut:?} for command {key:?}"
                             ));
                         }
+                        setting_value = true;
                         updated.shortcut = Some(shortcut.clone());
                     }
                 }
@@ -583,8 +621,21 @@ impl QuickToolsPreferencesPatch {
                         updated.alias = None;
                     }
                     Patch::Set(raw_alias) => {
-                        updated.alias = normalize_alias(raw_alias)?;
+                        let normalized = normalize_alias(raw_alias)?;
+                        if normalized.is_some() {
+                            setting_value = true;
+                        }
+                        updated.alias = normalized;
                     }
+                }
+
+                if setting_value
+                    && !known_commands.is_empty()
+                    && !known_commands.iter().any(|info| info.key == *key)
+                {
+                    return Err(format!(
+                        "unknown command entryKey {key:?}; call QuickToolsSettingsGet to inspect available commands"
+                    ));
                 }
 
                 if existing.shortcut != updated.shortcut {
@@ -670,11 +721,7 @@ impl QuickToolsPreferencesPatch {
         for (key, choice) in &next.commands {
             if let Some(alias) = &choice.alias
                 && let Some(holder) = known_commands.iter().find(|info| {
-                    info.key != *key
-                        && info
-                            .keywords
-                            .iter()
-                            .any(|kw| kw.eq_ignore_ascii_case(alias))
+                    info.key != *key && info.keywords.iter().any(|kw| kw.to_lowercase() == *alias)
                 })
             {
                 return Err(format!(
@@ -727,7 +774,6 @@ impl QuickToolsSettingsAnswer {
                 }
                 Ok(())
             }
-            Self::Rejected {} => Ok(()),
         }
     }
 
@@ -739,7 +785,6 @@ impl QuickToolsSettingsAnswer {
             | Self::ShortcutFailed { settings, .. } => settings
                 .validate(platform)
                 .map_err(|_| "Invalid quick tools settings"),
-            Self::Rejected {} => Ok(()),
         }
     }
 }
@@ -887,5 +932,83 @@ mod tests {
                 .as_deref(),
             Some("alt+space")
         );
+    }
+
+    #[test]
+    fn rejects_unknown_entry_key_on_set_but_allows_clearing_legacy_key() {
+        let known = vec![QuickToolCommandInfo {
+            key: "clipboard-history-ui/tool/clipboard".into(),
+            title: "Clipboard history".into(),
+            keywords: vec!["cb".into(), "剪贴板".into(), "Café".into()],
+        }];
+        let mut base = QuickToolsPreferences::default();
+        base.commands.insert(
+            "legacy/tool/old".into(),
+            QuickCommandChoice {
+                shortcut: Some("cmd+shift+9".into()),
+                alias: Some("old".into()),
+            },
+        );
+
+        let unknown_set: QuickToolsPreferencesPatch = serde_json::from_value(json!({
+            "commands": { "nonexistent/tool/x": { "alias": "foo" } }
+        }))
+        .expect("patch");
+        let err = unknown_set
+            .apply(&base, QuickToolsPlatform::Macos, &known)
+            .expect_err("unknown key must be rejected when setting");
+        assert!(err.contains("unknown command entryKey"), "{err}");
+
+        let legacy_clear: QuickToolsPreferencesPatch = serde_json::from_value(json!({
+            "commands": { "legacy/tool/old": { "shortcut": null, "alias": null } }
+        }))
+        .expect("clear patch");
+        let (cleared, changes) = legacy_clear
+            .apply(&base, QuickToolsPlatform::Macos, &known)
+            .expect("clearing legacy key allowed");
+        assert_eq!(changes.len(), 2);
+        assert!(!cleared.commands.contains_key("legacy/tool/old"));
+
+        // Unicode lowercase keyword collision check
+        let known_two = vec![
+            known[0].clone(),
+            QuickToolCommandInfo {
+                key: "screenshot-ui/tool/capture".into(),
+                title: "Screenshot".into(),
+                keywords: vec!["shot".into()],
+            },
+        ];
+        let unicode_collision: QuickToolsPreferencesPatch = serde_json::from_value(json!({
+            "commands": { "screenshot-ui/tool/capture": { "alias": "café" } }
+        }))
+        .expect("unicode patch");
+        assert!(
+            unicode_collision
+                .apply(
+                    &QuickToolsPreferences::default(),
+                    QuickToolsPlatform::Macos,
+                    &known_two
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validates_command_catalog_bounds() {
+        let too_many: Vec<_> = (0..=MAX_COMMANDS)
+            .map(|i| QuickToolCommandInfo {
+                key: format!("tool/cmd/{i}"),
+                title: format!("Cmd {i}"),
+                keywords: vec![],
+            })
+            .collect();
+        assert!(validate_command_catalog(&too_many).is_err());
+
+        let bad_title = vec![QuickToolCommandInfo {
+            key: "tool/cmd/1".into(),
+            title: "   ".into(),
+            keywords: vec![],
+        }];
+        assert!(validate_command_catalog(&bad_title).is_err());
     }
 }

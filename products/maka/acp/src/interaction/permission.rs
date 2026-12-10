@@ -290,11 +290,11 @@ pub(super) fn answer(
         },
         InteractionRequest::QuickToolsSettings { .. } => match response {
             None => InteractionAnswer::QuickToolsSettings {
-                result: maka_agent_facts::configuration::quick_tools::QuickToolsSettingsAnswer::Rejected {},
+                decision: Decision::Deny,
             },
             Some(selected) if selected.as_str() == "reject_once" => {
                 InteractionAnswer::QuickToolsSettings {
-                    result: maka_agent_facts::configuration::quick_tools::QuickToolsSettingsAnswer::Rejected {},
+                    decision: Decision::Deny,
                 }
             }
             Some(_) => {

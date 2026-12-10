@@ -291,9 +291,7 @@ impl InteractionRequest {
                 tool_use_id,
                 tool_name,
                 client_id,
-                platform,
                 expected_revision,
-                expected_before,
                 changes,
                 summary,
                 ..
@@ -309,9 +307,6 @@ impl InteractionRequest {
                 }
                 crate::configuration::validation::revision(*expected_revision, false)
                     .map_err(|_| "QuickToolsSettings expectedRevision is invalid")?;
-                expected_before
-                    .validate(*platform)
-                    .map_err(|_| "QuickToolsSettings expectedBefore is invalid")?;
                 if changes.is_empty() {
                     return Err("QuickToolsSettings interaction requires at least one change");
                 }
@@ -373,9 +368,7 @@ impl InteractionOutcome {
         if let Self::QuestionAnswer { answers, .. } = self {
             question::validate_answers(answers)?;
         }
-        if let Self::QuickToolsSettingsResult { result, .. } = self {
-            result.validate_shape()?;
-        }
+
         Ok(())
     }
 
@@ -409,9 +402,9 @@ impl InteractionOutcome {
                 Self::ComputerAppDecision { decision, .. },
             ) => decision.validate_for(*allow_always),
             (
-                InteractionRequest::QuickToolsSettings { platform, .. },
-                Self::QuickToolsSettingsResult { result, .. },
-            ) => result.validate_for_platform(*platform),
+                InteractionRequest::QuickToolsSettings { .. },
+                Self::QuickToolsSettingsDecision { .. },
+            ) => Ok(()),
             _ => Err("Interaction outcome does not match request"),
         }
     }
@@ -436,9 +429,7 @@ impl InteractionAnswer {
         if let Self::Question { answers } = self {
             question::validate_answers(answers)?;
         }
-        if let Self::QuickToolsSettings { result } = self {
-            result.validate_shape()?;
-        }
+
         Ok(())
     }
     pub fn validate_for_request(&self, request: &InteractionRequest) -> Result<(), &'static str> {
@@ -479,10 +470,9 @@ impl InteractionAnswer {
             | (Self::SystemPermissionCancel {}, InteractionRequest::SystemPermission { .. }) => {
                 Ok(())
             }
-            (
-                Self::QuickToolsSettings { result },
-                InteractionRequest::QuickToolsSettings { platform, .. },
-            ) => result.validate_for_platform(*platform),
+            (Self::QuickToolsSettings { .. }, InteractionRequest::QuickToolsSettings { .. }) => {
+                Ok(())
+            }
             _ => Err("Interaction answer does not match request"),
         }
     }

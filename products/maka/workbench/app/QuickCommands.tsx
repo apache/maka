@@ -82,6 +82,8 @@ export type Commands = {
   /** Why the choices could not be read or saved. */
   failure(): unknown;
   reserved(field: keyof CommandChoice, value: string): boolean;
+  disabled(key: string): boolean;
+  boundShortcuts(): readonly { key: string; shortcut: string }[];
   choice(key: string): CommandChoice | undefined;
   choose(key: string, patch: Partial<Record<keyof CommandChoice, string | null>>): void;
   /** The shortcut that opens the launcher, which no command may take. */
@@ -141,6 +143,15 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
       Object.entries(choices()).some(
         ([key, choice]) => choice[field] === value && disabledCommand(key),
       ),
+    disabled: disabledCommand,
+    boundShortcuts: () =>
+      Object.entries(choices())
+        .flatMap(([key, choice]) =>
+          typeof choice.shortcut === 'string' && !disabledCommand(key)
+            ? [{ key, shortcut: choice.shortcut }]
+            : [],
+        )
+        .sort((a, b) => a.key.localeCompare(b.key)),
     choice: (key) => choices()[key],
     choose(key, patch) {
       chosen = true;

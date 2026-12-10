@@ -90,6 +90,8 @@ mod runs;
 pub(crate) mod sample;
 mod scheduler;
 mod session_groups;
+#[cfg(test)]
+pub(in crate::owner) mod settings_test_support;
 pub(crate) mod settings_tools;
 pub(crate) mod setup;
 mod skills;

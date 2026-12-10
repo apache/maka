@@ -249,15 +249,13 @@ pub enum InteractionRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         application_location: Option<SystemPermissionApplicationLocation>,
     },
-    /// User confirmation and desktop-local CAS execution for whitelisted QuickTools settings.
+    /// User confirmation for whitelisted QuickTools desktop preference updates.
     QuickToolsSettings {
         tool_use_id: String,
         tool_name: String,
         client_id: String,
         platform: crate::configuration::quick_tools::QuickToolsPlatform,
         expected_revision: u64,
-        expected_before: crate::configuration::quick_tools::QuickToolsPreferences,
-        patch: crate::configuration::quick_tools::QuickToolsPreferencesPatch,
         changes: Vec<crate::configuration::quick_tools::QuickToolsPreferenceChange>,
         summary: String,
     },
@@ -298,7 +296,7 @@ pub enum InteractionAnswer {
     ComputerAppCancel {},
     SystemPermissionCancel {},
     QuickToolsSettings {
-        result: crate::configuration::quick_tools::QuickToolsSettingsAnswer,
+        decision: Decision,
     },
 }
 
@@ -341,8 +339,8 @@ pub enum InteractionOutcome {
     },
     /// Producer-committed once every requested system grant is present; no answer maps here.
     SystemPermissionGranted { committed_at: u64 },
-    QuickToolsSettingsResult {
-        result: crate::configuration::quick_tools::QuickToolsSettingsAnswer,
+    QuickToolsSettingsDecision {
+        decision: Decision,
         committed_at: u64,
     },
     Closure {
@@ -370,8 +368,8 @@ impl InteractionOutcome {
             } | Self::ComputerAppDecision {
                 decision: ComputerAppDecision::Deny,
                 ..
-            } | Self::QuickToolsSettingsResult {
-                result: crate::configuration::quick_tools::QuickToolsSettingsAnswer::Rejected {},
+            } | Self::QuickToolsSettingsDecision {
+                decision: Decision::Deny,
                 ..
             } | Self::Closure { .. }
         )
@@ -386,7 +384,7 @@ impl InteractionOutcome {
             | Self::ClientCapabilityDecision { committed_at, .. }
             | Self::ComputerAppDecision { committed_at, .. }
             | Self::SystemPermissionGranted { committed_at }
-            | Self::QuickToolsSettingsResult { committed_at, .. }
+            | Self::QuickToolsSettingsDecision { committed_at, .. }
             | Self::Closure { committed_at, .. } => *committed_at,
         }
     }
@@ -429,10 +427,12 @@ impl InteractionAnswer {
                 result,
                 committed_at,
             },
-            Self::QuickToolsSettings { result } => InteractionOutcome::QuickToolsSettingsResult {
-                result,
-                committed_at,
-            },
+            Self::QuickToolsSettings { decision } => {
+                InteractionOutcome::QuickToolsSettingsDecision {
+                    decision,
+                    committed_at,
+                }
+            }
         }
     }
 
@@ -483,8 +483,10 @@ impl InteractionAnswer {
                 left == right
             }
             (
-                Self::QuickToolsSettings { result: left },
-                InteractionOutcome::QuickToolsSettingsResult { result: right, .. },
+                Self::QuickToolsSettings { decision: left },
+                InteractionOutcome::QuickToolsSettingsDecision {
+                    decision: right, ..
+                },
             ) => left == right,
             _ => false,
         }

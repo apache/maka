@@ -170,8 +170,6 @@ fn request(v: &Value) -> Result<InteractionRequest> {
                     "clientId",
                     "platform",
                     "expectedRevision",
-                    "expectedBefore",
-                    "patch",
                     "changes",
                     "summary",
                 ],
@@ -182,8 +180,6 @@ fn request(v: &Value) -> Result<InteractionRequest> {
                 client_id: field(v, "clientId")?,
                 platform: field(v, "platform")?,
                 expected_revision: field(v, "expectedRevision")?,
-                expected_before: field(v, "expectedBefore")?,
-                patch: field(v, "patch")?,
                 changes: field(v, "changes")?,
                 summary: field(v, "summary")?,
             }
@@ -258,9 +254,9 @@ fn answer(v: &Value) -> Result<InteractionAnswer> {
             result: result(v, false)?,
         },
         Some("quick_tools_settings") => {
-            shape(v, &["kind", "result"])?;
+            shape(v, &["kind", "decision"])?;
             InteractionAnswer::QuickToolsSettings {
-                result: field(v, "result")?,
+                decision: field(v, "decision")?,
             }
         }
         _ => return Err("Unsupported answer kind"),
@@ -328,10 +324,10 @@ fn outcome(v: &Value) -> Result<InteractionOutcome> {
             result: result(v, true)?,
             committed_at,
         },
-        Some("quick_tools_settings_result") => {
-            shape(v, &["kind", "result", "committedAt"])?;
-            InteractionOutcome::QuickToolsSettingsResult {
-                result: field(v, "result")?,
+        Some("quick_tools_settings_decision") => {
+            shape(v, &["kind", "decision", "committedAt"])?;
+            InteractionOutcome::QuickToolsSettingsDecision {
+                decision: field(v, "decision")?,
                 committed_at,
             }
         }

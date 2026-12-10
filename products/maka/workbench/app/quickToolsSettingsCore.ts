@@ -30,7 +30,7 @@ import type {
   QuickToolsShortcutFailure,
   ScreenshotInkColor,
   ScreenshotInkSize,
-} from '../../../../packages/plugin-sdk/src/generated/runtime';
+} from './quickToolsSettingsBus.ts';
 import {
   MAX_ALIAS_LENGTH,
   migrateChoices,
@@ -410,8 +410,11 @@ function validateAndApplyPatch(
           if (trimmed === '') {
             delete updated.alias;
           } else {
-            if (/s/.test(trimmed)) {
+            if (/\s/.test(trimmed)) {
               throw new Error(`Alias for "${key}" must not contain whitespace.`);
+            }
+            if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+              throw new Error(`Alias for "${key}" must not contain control characters.`);
             }
             const normalized = trimmed.toLowerCase();
             if ([...normalized].length > MAX_ALIAS_LENGTH) {
@@ -589,10 +592,6 @@ export interface ShortcutBindingTarget {
   readonly onPress: () => void;
 }
 
-/**
- * Serialized global-shortcut coordinator shared by QuickLauncher and Agent CAS apply.
- * Supports transactional apply with full rollback to previous OS registrations on failure.
- */
 export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
   let active = new Map<string, ShortcutBindingTarget>();
   let queue: Promise<void> = Promise.resolve();
@@ -614,7 +613,6 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
       return new Map(active);
     },
 
-    /** Non-transactional sync used by reactive launcher startup/UI updates. */
     sync(
       desiredList: readonly ShortcutBindingTarget[],
       onStatus?: (
@@ -651,11 +649,6 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
       });
     },
 
-    /**
-     * Transactional shortcut update for Agent applies.
-     * Unregisters replaced shortcuts, registers new ones, and rolls back to the exact
-     * prior OS bindings if any shortcut fails registration.
-     */
     applyTransactional(
       desiredList: readonly ShortcutBindingTarget[],
       onStatus?: (
@@ -713,9 +706,13 @@ export function createShortcutCoordinator(adapter: GlobalShortcutAdapter) {
           for (const item of removed) {
             try {
               const ok = await adapter.register(item.shortcut, item.onPress);
-              if (ok) active.set(item.shortcut, item);
+              if (ok) {
+                active.set(item.shortcut, item);
+              } else {
+                onStatus?.(item.shortcut, 'Taken by another app');
+              }
             } catch {
-              // Best-effort restore of previous OS shortcut.
+              onStatus?.(item.shortcut, 'Could not register shortcut');
             }
           }
           // Restore status markers for prior bindings.
@@ -755,14 +752,10 @@ export interface LocalQuickToolsApplyParams {
   readonly reconcileShortcuts?: (
     next: QuickToolsPreferences,
   ) => Promise<QuickToolsShortcutFailure[]>;
-  readonly onApplied?: (next: QuickToolsPreferences, revision: number) => void;
-  readonly onConflict?: (current: QuickToolsPreferences, revision: number) => void;
+  readonly onApplied?: (next: QuickToolsPreferences, revision: number) => void | Promise<void>;
+  readonly onConflict?: (current: QuickToolsPreferences, revision: number) => void | Promise<void>;
 }
 
-/**
- * Performs desktop-local CAS verification, OS global shortcut registration with rollback,
- * and atomic nsh::Storage persistence for a QuickToolsSettingsUpdate.
- */
 export async function applyQuickToolsSettingsLocally(
   params: LocalQuickToolsApplyParams,
 ): Promise<QuickToolsSettingsAnswer> {
@@ -777,7 +770,7 @@ export async function applyQuickToolsSettingsLocally(
     params.changes,
   );
   if (conflict) {
-    params.onConflict?.(currentSettings, currentRevision);
+    await params.onConflict?.(currentSettings, currentRevision);
     return {
       status: 'conflict',
       expectedRevision: params.expectedRevision,
@@ -789,7 +782,7 @@ export async function applyQuickToolsSettingsLocally(
 
   const { next, changes } = validateAndApplyPatch(currentSettings, params.patch, params.platform);
   if (changes.length === 0) {
-    params.onConflict?.(currentSettings, currentRevision);
+    await params.onConflict?.(currentSettings, currentRevision);
     return {
       status: 'conflict',
       expectedRevision: params.expectedRevision,
@@ -830,7 +823,7 @@ export async function applyQuickToolsSettingsLocally(
   }
 
   const nextRevision = params.advanceRevision();
-  params.onApplied?.(next, nextRevision);
+  await params.onApplied?.(next, nextRevision);
   return {
     status: 'applied',
     revision: nextRevision,

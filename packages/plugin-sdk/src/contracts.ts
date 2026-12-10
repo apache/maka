@@ -27589,7 +27589,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'User confirmation and desktop-local CAS execution for whitelisted QuickTools settings.',
+                      'User confirmation for whitelisted QuickTools desktop preference updates.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -27613,12 +27613,6 @@ export const contracts: {
                         format: 'uint64',
                         minimum: 0,
                       },
-                      expectedBefore: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      patch: {
-                        $ref: '#/$defs/QuickToolsPreferencesPatch',
-                      },
                       changes: {
                         type: 'array',
                         items: {
@@ -27637,8 +27631,6 @@ export const contracts: {
                       'clientId',
                       'platform',
                       'expectedRevision',
-                      'expectedBefore',
-                      'patch',
                       'changes',
                       'summary',
                     ],
@@ -28426,181 +28418,6 @@ export const contracts: {
                 type: 'string',
                 enum: ['macos', 'windows', 'linux'],
               },
-              QuickToolsPreferences: {
-                type: 'object',
-                properties: {
-                  toolsEnabled: {
-                    type: 'boolean',
-                  },
-                  launcherShortcut: {
-                    type: 'string',
-                  },
-                  commands: {
-                    type: 'object',
-                    additionalProperties: {
-                      $ref: '#/$defs/QuickCommandChoice',
-                    },
-                    default: {},
-                  },
-                  clipboardHistoryLimit: {
-                    $ref: '#/$defs/ClipboardHistoryLimit',
-                  },
-                  quickQaSyncQuestions: {
-                    type: 'boolean',
-                  },
-                  screenshot: {
-                    $ref: '#/$defs/QuickToolsScreenshotPreferences',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'toolsEnabled',
-                  'launcherShortcut',
-                  'clipboardHistoryLimit',
-                  'quickQaSyncQuestions',
-                  'screenshot',
-                ],
-              },
-              QuickCommandChoice: {
-                type: 'object',
-                properties: {
-                  shortcut: {
-                    type: ['string', 'null'],
-                  },
-                  alias: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ClipboardHistoryLimit: {
-                type: 'integer',
-                enum: [20, 50, 100, 200],
-              },
-              QuickToolsScreenshotPreferences: {
-                type: 'object',
-                properties: {
-                  color: {
-                    $ref: '#/$defs/ScreenshotInkColor',
-                  },
-                  size: {
-                    $ref: '#/$defs/ScreenshotInkSize',
-                  },
-                  pictureBoxes: {
-                    type: 'boolean',
-                  },
-                },
-                additionalProperties: false,
-                required: ['color', 'size', 'pictureBoxes'],
-              },
-              ScreenshotInkColor: {
-                type: 'string',
-                enum: ['#FF3B30', '#FFCC00', '#34C759', '#2A8FFF', '#FFFFFF', '#1C1C1E'],
-              },
-              ScreenshotInkSize: {
-                type: 'string',
-                enum: ['small', 'medium', 'large'],
-              },
-              QuickToolsPreferencesPatch: {
-                type: 'object',
-                properties: {
-                  toolsEnabled: {
-                    description: 'Enable or disable desktop Quick Tools.',
-                    type: ['boolean', 'null'],
-                  },
-                  launcherShortcut: {
-                    description:
-                      'Global shortcut to open the quick launcher (e.g. "alt+space", "cmd+shift+space").',
-                    type: ['string', 'null'],
-                  },
-                  commands: {
-                    description:
-                      'Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.',
-                    type: ['object', 'null'],
-                    additionalProperties: {
-                      $ref: '#/$defs/QuickCommandChoicePatch',
-                    },
-                  },
-                  clipboardHistoryLimit: {
-                    description: 'Maximum entries kept by clipboard history (20, 50, 100, or 200).',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ClipboardHistoryLimit',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  quickQaSyncQuestions: {
-                    description: 'Sync quick Q&A questions into regular conversations.',
-                    type: ['boolean', 'null'],
-                  },
-                  screenshot: {
-                    description:
-                      'Screenshot annotation and snapping style preferences (save folder is excluded).',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/QuickToolsScreenshotPreferencesPatch',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                },
-                additionalProperties: false,
-              },
-              QuickCommandChoicePatch: {
-                type: 'object',
-                properties: {
-                  shortcut: {
-                    description: 'Global shortcut for this command; pass null to clear.',
-                    $ref: '#/$defs/Nullable_string',
-                  },
-                  alias: {
-                    description: 'Short lowercase alias for this command; pass null to clear.',
-                    $ref: '#/$defs/Nullable_string',
-                  },
-                },
-                additionalProperties: false,
-              },
-              Nullable_string: {
-                type: ['string', 'null'],
-              },
-              QuickToolsScreenshotPreferencesPatch: {
-                type: 'object',
-                properties: {
-                  color: {
-                    description: 'Annotation ink color hex value.',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ScreenshotInkColor',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  size: {
-                    description: 'Annotation line width preset ("small", "medium", or "large").',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ScreenshotInkSize',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  pictureBoxes: {
-                    description:
-                      'Whether screenshot snapping also detects boxes inside the picture.',
-                    type: ['boolean', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
               QuickToolsPreferenceChange: {
                 type: 'object',
                 properties: {
@@ -28809,10 +28626,10 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'quick_tools_settings_result',
+                        const: 'quick_tools_settings_decision',
                       },
-                      result: {
-                        $ref: '#/$defs/QuickToolsSettingsAnswer',
+                      decision: {
+                        $ref: '#/$defs/Decision',
                       },
                       committedAt: {
                         type: 'integer',
@@ -28821,7 +28638,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'result', 'committedAt'],
+                    required: ['kind', 'decision', 'committedAt'],
                   },
                   {
                     type: 'object',
@@ -28903,125 +28720,6 @@ export const contracts: {
               ComputerAppDecision: {
                 type: 'string',
                 enum: ['once', 'session', 'always', 'deny'],
-              },
-              QuickToolsSettingsAnswer: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'applied',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      changes: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsPreferenceChange',
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'revision', 'settings', 'changes'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'conflict',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      actualRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      conflictingFields: {
-                        type: 'array',
-                        items: {
-                          type: 'string',
-                        },
-                        default: [],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'expectedRevision', 'actualRevision', 'settings'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'shortcut_failed',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      failures: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsShortcutFailure',
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'revision', 'settings', 'failures'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'rejected',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status'],
-                  },
-                ],
-              },
-              QuickToolsShortcutFailure: {
-                type: 'object',
-                properties: {
-                  field: {
-                    type: 'string',
-                  },
-                  shortcut: {
-                    type: 'string',
-                  },
-                  reason: {
-                    $ref: '#/$defs/QuickToolsShortcutFailureReason',
-                  },
-                  detail: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-                required: ['field', 'shortcut', 'reason'],
-              },
-              QuickToolsShortcutFailureReason: {
-                type: 'string',
-                enum: ['taken_by_another_app', 'registration_failed'],
               },
               ClosureReason: {
                 type: 'string',
@@ -41898,17 +41596,6 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['status', 'revision', 'settings', 'failures'],
                   },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'rejected',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status'],
-                  },
                 ],
               },
               QuickToolsPreferences: {
@@ -45623,12 +45310,12 @@ export const contracts: {
                         type: 'string',
                         const: 'quick_tools_settings',
                       },
-                      result: {
-                        $ref: '#/$defs/QuickToolsSettingsAnswer',
+                      decision: {
+                        $ref: '#/$defs/Decision',
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'result'],
+                    required: ['kind', 'decision'],
                   },
                 ],
               },
@@ -45790,212 +45477,6 @@ export const contracts: {
               ComputerAppDecision: {
                 type: 'string',
                 enum: ['once', 'session', 'always', 'deny'],
-              },
-              QuickToolsSettingsAnswer: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'applied',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      changes: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsPreferenceChange',
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'revision', 'settings', 'changes'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'conflict',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      actualRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      conflictingFields: {
-                        type: 'array',
-                        items: {
-                          type: 'string',
-                        },
-                        default: [],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'expectedRevision', 'actualRevision', 'settings'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'shortcut_failed',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      failures: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsShortcutFailure',
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'revision', 'settings', 'failures'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'rejected',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status'],
-                  },
-                ],
-              },
-              QuickToolsPreferences: {
-                type: 'object',
-                properties: {
-                  toolsEnabled: {
-                    type: 'boolean',
-                  },
-                  launcherShortcut: {
-                    type: 'string',
-                  },
-                  commands: {
-                    type: 'object',
-                    additionalProperties: {
-                      $ref: '#/$defs/QuickCommandChoice',
-                    },
-                    default: {},
-                  },
-                  clipboardHistoryLimit: {
-                    $ref: '#/$defs/ClipboardHistoryLimit',
-                  },
-                  quickQaSyncQuestions: {
-                    type: 'boolean',
-                  },
-                  screenshot: {
-                    $ref: '#/$defs/QuickToolsScreenshotPreferences',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'toolsEnabled',
-                  'launcherShortcut',
-                  'clipboardHistoryLimit',
-                  'quickQaSyncQuestions',
-                  'screenshot',
-                ],
-              },
-              QuickCommandChoice: {
-                type: 'object',
-                properties: {
-                  shortcut: {
-                    type: ['string', 'null'],
-                  },
-                  alias: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ClipboardHistoryLimit: {
-                type: 'integer',
-                enum: [20, 50, 100, 200],
-              },
-              QuickToolsScreenshotPreferences: {
-                type: 'object',
-                properties: {
-                  color: {
-                    $ref: '#/$defs/ScreenshotInkColor',
-                  },
-                  size: {
-                    $ref: '#/$defs/ScreenshotInkSize',
-                  },
-                  pictureBoxes: {
-                    type: 'boolean',
-                  },
-                },
-                additionalProperties: false,
-                required: ['color', 'size', 'pictureBoxes'],
-              },
-              ScreenshotInkColor: {
-                type: 'string',
-                enum: ['#FF3B30', '#FFCC00', '#34C759', '#2A8FFF', '#FFFFFF', '#1C1C1E'],
-              },
-              ScreenshotInkSize: {
-                type: 'string',
-                enum: ['small', 'medium', 'large'],
-              },
-              QuickToolsPreferenceChange: {
-                type: 'object',
-                properties: {
-                  field: {
-                    type: 'string',
-                  },
-                  before: true,
-                  after: true,
-                },
-                additionalProperties: false,
-                required: ['field', 'before', 'after'],
-              },
-              QuickToolsShortcutFailure: {
-                type: 'object',
-                properties: {
-                  field: {
-                    type: 'string',
-                  },
-                  shortcut: {
-                    type: 'string',
-                  },
-                  reason: {
-                    $ref: '#/$defs/QuickToolsShortcutFailureReason',
-                  },
-                  detail: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-                required: ['field', 'shortcut', 'reason'],
-              },
-              QuickToolsShortcutFailureReason: {
-                type: 'string',
-                enum: ['taken_by_another_app', 'registration_failed'],
               },
             },
           },
@@ -46340,7 +45821,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'User confirmation and desktop-local CAS execution for whitelisted QuickTools settings.',
+                      'User confirmation for whitelisted QuickTools desktop preference updates.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -46364,12 +45845,6 @@ export const contracts: {
                         format: 'uint64',
                         minimum: 0,
                       },
-                      expectedBefore: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      patch: {
-                        $ref: '#/$defs/QuickToolsPreferencesPatch',
-                      },
                       changes: {
                         type: 'array',
                         items: {
@@ -46388,8 +45863,6 @@ export const contracts: {
                       'clientId',
                       'platform',
                       'expectedRevision',
-                      'expectedBefore',
-                      'patch',
                       'changes',
                       'summary',
                     ],
@@ -47177,181 +46650,6 @@ export const contracts: {
                 type: 'string',
                 enum: ['macos', 'windows', 'linux'],
               },
-              QuickToolsPreferences: {
-                type: 'object',
-                properties: {
-                  toolsEnabled: {
-                    type: 'boolean',
-                  },
-                  launcherShortcut: {
-                    type: 'string',
-                  },
-                  commands: {
-                    type: 'object',
-                    additionalProperties: {
-                      $ref: '#/$defs/QuickCommandChoice',
-                    },
-                    default: {},
-                  },
-                  clipboardHistoryLimit: {
-                    $ref: '#/$defs/ClipboardHistoryLimit',
-                  },
-                  quickQaSyncQuestions: {
-                    type: 'boolean',
-                  },
-                  screenshot: {
-                    $ref: '#/$defs/QuickToolsScreenshotPreferences',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'toolsEnabled',
-                  'launcherShortcut',
-                  'clipboardHistoryLimit',
-                  'quickQaSyncQuestions',
-                  'screenshot',
-                ],
-              },
-              QuickCommandChoice: {
-                type: 'object',
-                properties: {
-                  shortcut: {
-                    type: ['string', 'null'],
-                  },
-                  alias: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ClipboardHistoryLimit: {
-                type: 'integer',
-                enum: [20, 50, 100, 200],
-              },
-              QuickToolsScreenshotPreferences: {
-                type: 'object',
-                properties: {
-                  color: {
-                    $ref: '#/$defs/ScreenshotInkColor',
-                  },
-                  size: {
-                    $ref: '#/$defs/ScreenshotInkSize',
-                  },
-                  pictureBoxes: {
-                    type: 'boolean',
-                  },
-                },
-                additionalProperties: false,
-                required: ['color', 'size', 'pictureBoxes'],
-              },
-              ScreenshotInkColor: {
-                type: 'string',
-                enum: ['#FF3B30', '#FFCC00', '#34C759', '#2A8FFF', '#FFFFFF', '#1C1C1E'],
-              },
-              ScreenshotInkSize: {
-                type: 'string',
-                enum: ['small', 'medium', 'large'],
-              },
-              QuickToolsPreferencesPatch: {
-                type: 'object',
-                properties: {
-                  toolsEnabled: {
-                    description: 'Enable or disable desktop Quick Tools.',
-                    type: ['boolean', 'null'],
-                  },
-                  launcherShortcut: {
-                    description:
-                      'Global shortcut to open the quick launcher (e.g. "alt+space", "cmd+shift+space").',
-                    type: ['string', 'null'],
-                  },
-                  commands: {
-                    description:
-                      'Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.',
-                    type: ['object', 'null'],
-                    additionalProperties: {
-                      $ref: '#/$defs/QuickCommandChoicePatch',
-                    },
-                  },
-                  clipboardHistoryLimit: {
-                    description: 'Maximum entries kept by clipboard history (20, 50, 100, or 200).',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ClipboardHistoryLimit',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  quickQaSyncQuestions: {
-                    description: 'Sync quick Q&A questions into regular conversations.',
-                    type: ['boolean', 'null'],
-                  },
-                  screenshot: {
-                    description:
-                      'Screenshot annotation and snapping style preferences (save folder is excluded).',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/QuickToolsScreenshotPreferencesPatch',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                },
-                additionalProperties: false,
-              },
-              QuickCommandChoicePatch: {
-                type: 'object',
-                properties: {
-                  shortcut: {
-                    description: 'Global shortcut for this command; pass null to clear.',
-                    $ref: '#/$defs/Nullable_string',
-                  },
-                  alias: {
-                    description: 'Short lowercase alias for this command; pass null to clear.',
-                    $ref: '#/$defs/Nullable_string',
-                  },
-                },
-                additionalProperties: false,
-              },
-              Nullable_string: {
-                type: ['string', 'null'],
-              },
-              QuickToolsScreenshotPreferencesPatch: {
-                type: 'object',
-                properties: {
-                  color: {
-                    description: 'Annotation ink color hex value.',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ScreenshotInkColor',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  size: {
-                    description: 'Annotation line width preset ("small", "medium", or "large").',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ScreenshotInkSize',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  pictureBoxes: {
-                    description:
-                      'Whether screenshot snapping also detects boxes inside the picture.',
-                    type: ['boolean', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
               QuickToolsPreferenceChange: {
                 type: 'object',
                 properties: {
@@ -47560,10 +46858,10 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'quick_tools_settings_result',
+                        const: 'quick_tools_settings_decision',
                       },
-                      result: {
-                        $ref: '#/$defs/QuickToolsSettingsAnswer',
+                      decision: {
+                        $ref: '#/$defs/Decision',
                       },
                       committedAt: {
                         type: 'integer',
@@ -47572,7 +46870,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'result', 'committedAt'],
+                    required: ['kind', 'decision', 'committedAt'],
                   },
                   {
                     type: 'object',
@@ -47654,125 +46952,6 @@ export const contracts: {
               ComputerAppDecision: {
                 type: 'string',
                 enum: ['once', 'session', 'always', 'deny'],
-              },
-              QuickToolsSettingsAnswer: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'applied',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      changes: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsPreferenceChange',
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'revision', 'settings', 'changes'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'conflict',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      actualRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      conflictingFields: {
-                        type: 'array',
-                        items: {
-                          type: 'string',
-                        },
-                        default: [],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'expectedRevision', 'actualRevision', 'settings'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'shortcut_failed',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      failures: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsShortcutFailure',
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'revision', 'settings', 'failures'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'rejected',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status'],
-                  },
-                ],
-              },
-              QuickToolsShortcutFailure: {
-                type: 'object',
-                properties: {
-                  field: {
-                    type: 'string',
-                  },
-                  shortcut: {
-                    type: 'string',
-                  },
-                  reason: {
-                    $ref: '#/$defs/QuickToolsShortcutFailureReason',
-                  },
-                  detail: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-                required: ['field', 'shortcut', 'reason'],
-              },
-              QuickToolsShortcutFailureReason: {
-                type: 'string',
-                enum: ['taken_by_another_app', 'registration_failed'],
               },
               ClosureReason: {
                 type: 'string',
@@ -61883,7 +61062,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'User confirmation and desktop-local CAS execution for whitelisted QuickTools settings.',
+                      'User confirmation for whitelisted QuickTools desktop preference updates.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -61907,12 +61086,6 @@ export const contracts: {
                         format: 'uint64',
                         minimum: 0,
                       },
-                      expectedBefore: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      patch: {
-                        $ref: '#/$defs/QuickToolsPreferencesPatch',
-                      },
                       changes: {
                         type: 'array',
                         items: {
@@ -61931,8 +61104,6 @@ export const contracts: {
                       'clientId',
                       'platform',
                       'expectedRevision',
-                      'expectedBefore',
-                      'patch',
                       'changes',
                       'summary',
                     ],
@@ -62720,181 +61891,6 @@ export const contracts: {
                 type: 'string',
                 enum: ['macos', 'windows', 'linux'],
               },
-              QuickToolsPreferences: {
-                type: 'object',
-                properties: {
-                  toolsEnabled: {
-                    type: 'boolean',
-                  },
-                  launcherShortcut: {
-                    type: 'string',
-                  },
-                  commands: {
-                    type: 'object',
-                    additionalProperties: {
-                      $ref: '#/$defs/QuickCommandChoice',
-                    },
-                    default: {},
-                  },
-                  clipboardHistoryLimit: {
-                    $ref: '#/$defs/ClipboardHistoryLimit',
-                  },
-                  quickQaSyncQuestions: {
-                    type: 'boolean',
-                  },
-                  screenshot: {
-                    $ref: '#/$defs/QuickToolsScreenshotPreferences',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'toolsEnabled',
-                  'launcherShortcut',
-                  'clipboardHistoryLimit',
-                  'quickQaSyncQuestions',
-                  'screenshot',
-                ],
-              },
-              QuickCommandChoice: {
-                type: 'object',
-                properties: {
-                  shortcut: {
-                    type: ['string', 'null'],
-                  },
-                  alias: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ClipboardHistoryLimit: {
-                type: 'integer',
-                enum: [20, 50, 100, 200],
-              },
-              QuickToolsScreenshotPreferences: {
-                type: 'object',
-                properties: {
-                  color: {
-                    $ref: '#/$defs/ScreenshotInkColor',
-                  },
-                  size: {
-                    $ref: '#/$defs/ScreenshotInkSize',
-                  },
-                  pictureBoxes: {
-                    type: 'boolean',
-                  },
-                },
-                additionalProperties: false,
-                required: ['color', 'size', 'pictureBoxes'],
-              },
-              ScreenshotInkColor: {
-                type: 'string',
-                enum: ['#FF3B30', '#FFCC00', '#34C759', '#2A8FFF', '#FFFFFF', '#1C1C1E'],
-              },
-              ScreenshotInkSize: {
-                type: 'string',
-                enum: ['small', 'medium', 'large'],
-              },
-              QuickToolsPreferencesPatch: {
-                type: 'object',
-                properties: {
-                  toolsEnabled: {
-                    description: 'Enable or disable desktop Quick Tools.',
-                    type: ['boolean', 'null'],
-                  },
-                  launcherShortcut: {
-                    description:
-                      'Global shortcut to open the quick launcher (e.g. "alt+space", "cmd+shift+space").',
-                    type: ['string', 'null'],
-                  },
-                  commands: {
-                    description:
-                      'Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.',
-                    type: ['object', 'null'],
-                    additionalProperties: {
-                      $ref: '#/$defs/QuickCommandChoicePatch',
-                    },
-                  },
-                  clipboardHistoryLimit: {
-                    description: 'Maximum entries kept by clipboard history (20, 50, 100, or 200).',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ClipboardHistoryLimit',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  quickQaSyncQuestions: {
-                    description: 'Sync quick Q&A questions into regular conversations.',
-                    type: ['boolean', 'null'],
-                  },
-                  screenshot: {
-                    description:
-                      'Screenshot annotation and snapping style preferences (save folder is excluded).',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/QuickToolsScreenshotPreferencesPatch',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                },
-                additionalProperties: false,
-              },
-              QuickCommandChoicePatch: {
-                type: 'object',
-                properties: {
-                  shortcut: {
-                    description: 'Global shortcut for this command; pass null to clear.',
-                    $ref: '#/$defs/Nullable_string',
-                  },
-                  alias: {
-                    description: 'Short lowercase alias for this command; pass null to clear.',
-                    $ref: '#/$defs/Nullable_string',
-                  },
-                },
-                additionalProperties: false,
-              },
-              Nullable_string: {
-                type: ['string', 'null'],
-              },
-              QuickToolsScreenshotPreferencesPatch: {
-                type: 'object',
-                properties: {
-                  color: {
-                    description: 'Annotation ink color hex value.',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ScreenshotInkColor',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  size: {
-                    description: 'Annotation line width preset ("small", "medium", or "large").',
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ScreenshotInkSize',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  pictureBoxes: {
-                    description:
-                      'Whether screenshot snapping also detects boxes inside the picture.',
-                    type: ['boolean', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
               QuickToolsPreferenceChange: {
                 type: 'object',
                 properties: {
@@ -63103,10 +62099,10 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'quick_tools_settings_result',
+                        const: 'quick_tools_settings_decision',
                       },
-                      result: {
-                        $ref: '#/$defs/QuickToolsSettingsAnswer',
+                      decision: {
+                        $ref: '#/$defs/Decision',
                       },
                       committedAt: {
                         type: 'integer',
@@ -63115,7 +62111,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'result', 'committedAt'],
+                    required: ['kind', 'decision', 'committedAt'],
                   },
                   {
                     type: 'object',
@@ -63197,125 +62193,6 @@ export const contracts: {
               ComputerAppDecision: {
                 type: 'string',
                 enum: ['once', 'session', 'always', 'deny'],
-              },
-              QuickToolsSettingsAnswer: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'applied',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      changes: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsPreferenceChange',
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'revision', 'settings', 'changes'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'conflict',
-                      },
-                      expectedRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      actualRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      conflictingFields: {
-                        type: 'array',
-                        items: {
-                          type: 'string',
-                        },
-                        default: [],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'expectedRevision', 'actualRevision', 'settings'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'shortcut_failed',
-                      },
-                      revision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      settings: {
-                        $ref: '#/$defs/QuickToolsPreferences',
-                      },
-                      failures: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/QuickToolsShortcutFailure',
-                        },
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status', 'revision', 'settings', 'failures'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      status: {
-                        type: 'string',
-                        const: 'rejected',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['status'],
-                  },
-                ],
-              },
-              QuickToolsShortcutFailure: {
-                type: 'object',
-                properties: {
-                  field: {
-                    type: 'string',
-                  },
-                  shortcut: {
-                    type: 'string',
-                  },
-                  reason: {
-                    $ref: '#/$defs/QuickToolsShortcutFailureReason',
-                  },
-                  detail: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-                required: ['field', 'shortcut', 'reason'],
-              },
-              QuickToolsShortcutFailureReason: {
-                type: 'string',
-                enum: ['taken_by_another_app', 'registration_failed'],
               },
               ClosureReason: {
                 type: 'string',

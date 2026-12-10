@@ -17,27 +17,29 @@
  * under the License.
  */
 
-import { effect, platform, Storage } from 'nsh';
+import { effect, platform, Storage, untracked } from 'nsh';
 import type {
   QuickToolsPlatform,
+  QuickToolsPreferenceChange,
   QuickToolsPreferences,
+  QuickToolsPreferencesPatch,
   QuickToolsSettingsAnswer,
-} from '../../../../packages/plugin-sdk/src/generated/runtime';
+} from './quickToolsSettingsBus';
 import type { Host, Input } from './host';
-
-type QuickToolCommandInfo = NonNullable<Input<'agent', 'quickToolsSync'>['commands']>[number];
 import type { QuickTools } from './QuickTools';
 import {
   getQuickToolsShortcutReconciler,
   publishQuickToolsExternalApply,
   registerQuickToolsAgentBridge,
   subscribeQuickToolsLocalChange,
-  type QuickToolsSettingsRequest,
+  updateQuickToolsAgentBridge,
 } from './quickToolsSettingsBus';
 import {
   applyQuickToolsSettingsLocally,
   readQuickToolsPreferences,
 } from './quickToolsSettingsCore';
+
+type QuickToolCommandInfo = NonNullable<Input<'agent', 'quickToolsSync'>['commands']>[number];
 
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000] as const;
 
@@ -65,12 +67,6 @@ function collectCommands(quick: QuickTools): QuickToolCommandInfo[] {
   }));
 }
 
-/**
- * Starts desktop-only in-memory QuickTools snapshot synchronization with the local Host.
- * Keeps a connection-lifetime `quickToolsConnect` subscription so Host cleans up the
- * snapshot immediately when the desktop app disconnects, pushes updates on local UI writes,
- * and handles both confirmation-card CAS applies and direct applies identically.
- */
 export function startDesktopQuickToolsSync(host: Host, quick: QuickTools): () => void {
   const desktopPlatform = desktopQuickToolsPlatform();
   if (!desktopPlatform) return () => {};
@@ -92,6 +88,22 @@ export function startDesktopQuickToolsSync(host: Host, quick: QuickTools): () =>
     return run;
   };
 
+  const resolveCommandTitle = (entryKey: string): string | undefined =>
+    untracked(quick.entries).find((item) => item.key === entryKey)?.entry.title;
+
+  const currentBridge = () => ({
+    clientId,
+    platform: desktopPlatform,
+    connected,
+    resolveCommandTitle,
+  });
+
+  const publishConnectionState = (nextConnected: boolean) => {
+    if (connected === nextConnected) return;
+    connected = nextConnected;
+    updateQuickToolsAgentBridge(currentBridge());
+  };
+
   const pushSnapshot = async (settings?: QuickToolsPreferences, currentRevision?: number) => {
     if (!alive || !connected) return;
     try {
@@ -106,18 +118,18 @@ export function startDesktopQuickToolsSync(host: Host, quick: QuickTools): () =>
         commands: collectCommands(quick),
       });
     } catch {
-      // Next reconnect will push the latest snapshot.
+      // Next reconnect pushes the latest snapshot.
     }
   };
 
   const executeLocalApply = (
     expectedRevision: number,
     expectedBefore: QuickToolsPreferences,
-    patch: QuickToolsSettingsRequest['patch'],
-    changes: QuickToolsSettingsRequest['changes'],
+    patch: QuickToolsPreferencesPatch,
+    changes: readonly QuickToolsPreferenceChange[],
   ): Promise<QuickToolsSettingsAnswer> =>
-    serialize(async () => {
-      const result = await applyQuickToolsSettingsLocally({
+    serialize(async () =>
+      applyQuickToolsSettingsLocally({
         storage: Storage,
         platform: desktopPlatform,
         getRevision: () => revision,
@@ -130,28 +142,17 @@ export function startDesktopQuickToolsSync(host: Host, quick: QuickTools): () =>
         patch,
         changes,
         reconcileShortcuts: getQuickToolsShortcutReconciler() ?? undefined,
-        onApplied: (next, nextRevision) => {
+        onApplied: async (next, nextRevision) => {
           publishQuickToolsExternalApply(next);
-          void pushSnapshot(next, nextRevision);
+          await pushSnapshot(next, nextRevision);
         },
-        onConflict: (current, currentRevision) => {
-          void pushSnapshot(current, currentRevision);
+        onConflict: async (current, currentRevision) => {
+          await pushSnapshot(current, currentRevision);
         },
-      });
-      return result;
-    });
+      }),
+    );
 
-  const stopBridge = registerQuickToolsAgentBridge({
-    clientId,
-    platform: desktopPlatform,
-    applyFromConfirmation: (request) =>
-      executeLocalApply(
-        request.expectedRevision,
-        request.expectedBefore,
-        request.patch,
-        request.changes,
-      ),
-  });
+  const stopBridge = registerQuickToolsAgentBridge(currentBridge());
 
   const stopLocalListener = subscribeQuickToolsLocalChange(() => {
     void serialize(async () => {
@@ -161,8 +162,7 @@ export function startDesktopQuickToolsSync(host: Host, quick: QuickTools): () =>
     });
   });
 
-  // Push refreshed command catalog metadata when quick-tool plugins attach or detach,
-  // keeping the same revision so in-flight CAS confirmations are not invalidated.
+  // Keep the same revision on catalog metadata refreshes so pending CAS confirmations stay valid.
   let lastCommandsSignature = '';
   effect(() => {
     const signature = collectCommands(quick)
@@ -171,6 +171,7 @@ export function startDesktopQuickToolsSync(host: Host, quick: QuickTools): () =>
     if (signature === lastCommandsSignature) return;
     lastCommandsSignature = signature;
     if (connected) {
+      updateQuickToolsAgentBridge(currentBridge());
       void serialize(async () => {
         if (!alive || !connected) return;
         await pushSnapshot(undefined, revision);
@@ -201,8 +202,8 @@ export function startDesktopQuickToolsSync(host: Host, quick: QuickTools): () =>
               requestId: string;
               expectedRevision: number;
               expectedBefore: QuickToolsPreferences;
-              patch: QuickToolsSettingsRequest['patch'];
-              changes: QuickToolsSettingsRequest['changes'];
+              patch: QuickToolsPreferencesPatch;
+              changes: QuickToolsPreferenceChange[];
             }
           | null
         >;
@@ -223,7 +224,7 @@ export function startDesktopQuickToolsSync(host: Host, quick: QuickTools): () =>
           return;
         }
         activeStream = stream;
-        connected = true;
+        publishConnectionState(true);
         attempt = 0;
         for (;;) {
           const event = await stream.next();
@@ -244,14 +245,14 @@ export function startDesktopQuickToolsSync(host: Host, quick: QuickTools): () =>
                 });
               }
             } catch (reason) {
-              console.warn('QuickTools direct apply failed:', reason);
+              console.warn('QuickTools apply failed:', reason);
             }
           }
         }
       } catch {
         // Reconnect with bounded backoff while desktop workbench stays open.
       } finally {
-        connected = false;
+        publishConnectionState(false);
         if (stream) {
           if (activeStream === stream) activeStream = null;
           await stream.close().catch(() => {});
