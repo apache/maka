@@ -580,8 +580,17 @@ impl Owner {
             &self.client().describe("management").await?.contract,
         )?;
         let value = self.client().query("management", "readUi", input).await?;
-        self.plugins
-            .observe(serde_json::from_value(value.clone()).map_err(|error| error.to_string())?);
+        let mut catalog: maka_plugin_core::deployment::management::UiCatalog =
+            serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
+        self.plugins.observe(catalog.clone());
+        if let Some(desktop) = self
+            .desktop_owner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            desktop.plugins.resolve_remote_ui(&mut catalog);
+            return serde_json::to_value(catalog).map_err(|error| error.to_string());
+        }
         Ok(value)
     }
 
@@ -1179,7 +1188,9 @@ impl ApplicationHost {
         execute(owner, community::inspect(repo, locale)).await
     }
 
-    pub async fn installed_applications(this: Instance<Self>) -> Result<Vec<String>, String> {
+    pub async fn installed_applications(
+        this: Instance<Self>,
+    ) -> Result<Vec<quick_tools::InstalledApplication>, String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, quick_tools::installed_applications()).await

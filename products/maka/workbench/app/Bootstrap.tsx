@@ -38,10 +38,12 @@ import {
   setWorkbenchBootReady,
   subscribeWorkbenchBootReady,
 } from './bootRevealCore';
+import { appUpdater } from './appUpdater';
 import { nativeDesktop } from './nativeDesktop';
 
 function Bootstrap() {
   installWorkbenchLocaleCatalog();
+  appUpdater.init();
   nativeDesktop();
   const restored = signal(false);
   void initializeAppearance().then(() => restored.set(true));
@@ -52,6 +54,10 @@ function Bootstrap() {
   initializeComposerToolbar();
   initializeSidebarPreferences();
   const plugins = createPlugins();
+  const bootstrapUpdateError = () => {
+    const reason = plugins.runtime.updateError();
+    return reason !== null && !appUpdater.isInstalling() ? reason : null;
+  };
   const workbenchReady = signal(isWorkbenchBootReady());
   const unsubscribeBootReady = subscribeWorkbenchBootReady((ready) => workbenchReady.set(ready));
   cleanup(() => {
@@ -60,10 +66,9 @@ function Bootstrap() {
   });
   const overlayDismissed = signal(false);
   const bootError = () =>
-    plugins.runtime.updateError() !== null ||
+    bootstrapUpdateError() !== null ||
     (plugins.runtime.ready() && !plugins.rootContribution()) ||
     plugins.rootContribution()?.entry.state().kind === 'failed';
-
   return (
     <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
       <PluginInstances plugins={plugins} />
@@ -107,27 +112,23 @@ function Bootstrap() {
           }}
         >
           <If
-            when={
-              overlayDismissed() &&
-              plugins.runtime.updateError() === null &&
-              !plugins.runtime.ready()
-            }
+            when={overlayDismissed() && bootstrapUpdateError() === null && !plugins.runtime.ready()}
           >
             <BrandBootState delay={0} />
           </If>
-          <If when={plugins.runtime.updateError() !== null || plugins.runtime.ready()}>
+          <If when={bootstrapUpdateError() !== null || plugins.runtime.ready()}>
             <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.secondary }}>
-              {plugins.runtime.updateError() !== null
+              {bootstrapUpdateError() !== null
                 ? renderText(
                     errorText(
-                      plugins.runtime.updateError(),
+                      bootstrapUpdateError(),
                       'Could not load the workbench. Retry the connection.',
                     ),
                   )
                 : tr('This deployment has no root UI selected.')}
             </Text>
           </If>
-          <If when={plugins.runtime.updateError() !== null}>
+          <If when={bootstrapUpdateError() !== null}>
             <Button
               accessibilityLabel={tr('Retry')}
               onPress={plugins.runtime.retryUpdates}

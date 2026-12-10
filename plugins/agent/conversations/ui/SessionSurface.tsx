@@ -3892,7 +3892,7 @@ export function createConversationUi(
       });
 
       const shelfStatus = (): ComposerShelfStatus | null => {
-        if (connectionLost()) return null;
+        if (connectionLost() || appUpdater.isInstalling()) return null;
         const current = handle();
         const retryMeta = current?.attachmentMetadataFailed()
           ? {

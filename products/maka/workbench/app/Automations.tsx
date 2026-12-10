@@ -82,6 +82,7 @@ import {
 import { useHost } from './host';
 import { Icon, type IconName } from './Icon';
 import { LoadingIndicator } from './Loading';
+import { appUpdater } from './appUpdater';
 import { hasOpenModalSurface } from './ModalDialog';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { SettingsDiscard, SettingsSwitchControl } from './SettingsPage';
@@ -3368,7 +3369,7 @@ export function Automations(props: AutomationsProps) {
               </If>
             </View>
 
-            <If when={listError()}>
+            <If when={!appUpdater.isInstalling() && Boolean(listError())}>
               <Text
                 style={{
                   ...captionTextStyle,
@@ -3381,7 +3382,7 @@ export function Automations(props: AutomationsProps) {
               </Text>
             </If>
 
-            <If when={!listError() && listLoadMoreError()}>
+            <If when={!appUpdater.isInstalling() && !listError() && Boolean(listLoadMoreError())}>
               <View
                 style={{
                   flexDirection: 'row',

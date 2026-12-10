@@ -18,7 +18,10 @@
  */
 
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   canConfigureScheduledRestart,
   createAppUpdaterWithSignal,
@@ -240,4 +243,124 @@ test('createAppUpdaterWithSignal handles setPreferences, countdown, and cancelSc
   off();
   assert.ok(calls.some((c) => c.method === 'updater.setPreferences'));
   assert.ok(calls.some((c) => c.method === 'updater.cancelScheduledRestart'));
+});
+
+test('installAndRestart exits installing state on failure even if error message repeats', async () => {
+  let listener = null;
+  const serverState = makeSnapshot({ status: 'installing', error: 'swap failed' });
+
+  const updater = createAppUpdaterWithSignal(
+    {
+      call: async (method) => {
+        if (method === 'updater.state') return serverState;
+        if (method === 'updater.installAndRestart') {
+          throw new Error('swap failed');
+        }
+        return null;
+      },
+      on: (_event, cb) => {
+        listener = cb;
+        return () => {
+          listener = null;
+        };
+      },
+      openUrl: async () => {},
+    },
+    true,
+    makeSignal,
+  );
+
+  const off = updater.init();
+  await Promise.resolve();
+  assert.equal(updater.isInstalling(), true);
+
+  await updater.installAndRestart();
+  assert.equal(updater.isInstalling(), false);
+  assert.equal(updater.snapshot()?.status, 'error');
+  assert.equal(updater.snapshot()?.error, 'swap failed');
+
+  listener?.(makeSnapshot({ status: 'ready', error: null }));
+  assert.equal(updater.isInstalling(), false);
+  await updater.installAndRestart();
+  assert.equal(updater.snapshot()?.status, 'ready');
+  assert.equal(updater.snapshot()?.error, 'swap failed');
+
+  off();
+});
+
+test('appUpdater shares one globalThis singleton across independent bundles', async () => {
+  const key = Symbol.for('maka.appUpdater');
+  const previousUpdater = globalThis[key];
+  const previousNsh = globalThis.__makaAppUpdaterTestNsh;
+  let listener = null;
+
+  globalThis.__makaAppUpdaterTestNsh = {
+    signal: makeSignal,
+    openUrl: async () => {},
+    platform: { idiom: 'desktop', os: 'macos' },
+    host: {
+      call: async (method) =>
+        method === 'updater.state' ? makeSnapshot({ status: 'ready' }) : null,
+      on: (_event, cb) => {
+        listener = cb;
+        return () => {
+          listener = null;
+        };
+      },
+    },
+  };
+
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === 'nsh') return { url: 'maka-test:///nsh-updater', shortCircuit: true };
+      if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL) {
+        try {
+          return nextResolve(specifier, context);
+        } catch {
+          const base = new URL(specifier, context.parentURL);
+          const tsPath = fileURLToPath(base) + '.ts';
+          if (existsSync(tsPath)) return { url: pathToFileURL(tsPath).href, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === 'maka-test:///nsh-updater') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source:
+            'const api = globalThis.__makaAppUpdaterTestNsh; export const { host, openUrl, platform, signal } = api;',
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  delete globalThis[key];
+  try {
+    const bundleA = await import('../app/appUpdater.ts?bundle=bootstrap');
+    const bundleB = await import('../app/appUpdater.ts?bundle=workspace-files');
+
+    assert.equal(bundleA.appUpdater, bundleB.appUpdater);
+    assert.equal(globalThis[key], bundleA.appUpdater);
+
+    const off = bundleA.appUpdater.init();
+    await Promise.resolve();
+    assert.equal(bundleB.appUpdater.isInstalling(), false);
+
+    listener?.(makeSnapshot({ status: 'installing' }));
+    assert.equal(bundleB.appUpdater.snapshot()?.status, 'installing');
+    assert.equal(bundleB.appUpdater.isInstalling(), true);
+
+    listener?.(makeSnapshot({ status: 'ready' }));
+    assert.equal(bundleB.appUpdater.isInstalling(), false);
+    off();
+  } finally {
+    hooks.deregister();
+    if (previousUpdater === undefined) delete globalThis[key];
+    else globalThis[key] = previousUpdater;
+    if (previousNsh === undefined) delete globalThis.__makaAppUpdaterTestNsh;
+    else globalThis.__makaAppUpdaterTestNsh = previousNsh;
+  }
 });

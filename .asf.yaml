@@ -111,8 +111,8 @@ project:
       KEYS:
       {{KEYS_FILE}}
 
-      The official ASF release is the signed source archive above, built by
-      a GitHub Actions workflow and signed with a release key listed in KEYS.
+      The official ASF release is the signed source archive above, built from
+      the commit above and signed with a release key listed in KEYS.
       Convenience binaries are built and published only after the source
       release vote passes.
       {{FIRST_ROUND_THREAD}}

@@ -381,7 +381,7 @@ export const suites = {
     ],
     targetArgs: ['--lib', '--bin', 'maka-desktop-shell', '--test', 'open_directly'],
     filter:
-      'package(=maka-desktop-shell) | (package(=maka-workbench) & test(~bindings::app_icons::tests::))',
+      'package(=maka-desktop-shell) | (package(=maka-workbench) & (test(~bindings::app_icons::tests::) | test(~bindings::quick_tools::tests::)))',
     extraInputs: [...productInputs, 'products/maka/cli/src/application/command_line.rs'],
   },
   'windows-desktop': {

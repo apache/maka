@@ -589,36 +589,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
   host.instances.notes = node('notes', {});
   host.instances.gateway!.bindings!.notes = [local('notes', 'notes')];
   Object.assign(endpoints, {
-    notes: expose(
-      'gateway',
-      'notes',
-      [
-        'list',
-        'search',
-        'read',
-        'readAsset',
-        'readAssetChunk',
-        'resolveAsset',
-        'create',
-        'edit',
-        'patch',
-        'moveNote',
-        'moveFolder',
-        'createFolder',
-        'deleteFolder',
-        'delete',
-        'storeAsset',
-        'importAsset',
-        'beginAssetUpload',
-        'appendAssetChunk',
-        'finishAssetUpload',
-        'abortAssetUpload',
-        'listAssets',
-        'deleteAssets',
-        'watch',
-      ],
-      true,
-    ),
+    notes: expose('gateway', 'notes', Object.keys(contracts.notes.interface.methods), true),
   });
   host.instances.gateway!.bindings!.agent = [local('agent', 'agent')];
   if (computerMethods.length) {
@@ -650,7 +621,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
       decisions_api: expose(
         'gateway',
         'decisions_api',
-        ['snapshot', 'status', 'save', 'credential', 'evaluate'],
+        Object.keys(contracts.workspaceDecisionsApi.interface.methods),
         true,
       ),
     });

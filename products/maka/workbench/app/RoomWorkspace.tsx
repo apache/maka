@@ -35,6 +35,7 @@ import {
   type ScrollRef,
 } from 'nsh';
 import { MenuItem } from 'nsh/base';
+import { appUpdater } from './appUpdater';
 import type {
   AgentCreated,
   AgentRoomHistoryPage,
@@ -740,7 +741,11 @@ export function createRoomWorkspace(options: {
             style={{ flex: 1, minHeight: 0 }}
             contentStyle={{ gap: 2, paddingTop: 2 }}
           >
-            <If when={Boolean(browser.error()) && filteredRooms().length > 0}>
+            <If
+              when={
+                !appUpdater.isInstalling() && Boolean(browser.error()) && filteredRooms().length > 0
+              }
+            >
               <InlineCallout
                 surface="chrome"
                 tone="danger"
@@ -827,7 +832,12 @@ export function createRoomWorkspace(options: {
               </Button>
             </If>
             <If
-              when={Boolean(browser.error()) && filteredRooms().length === 0 && !browser.loading()}
+              when={
+                !appUpdater.isInstalling() &&
+                Boolean(browser.error()) &&
+                filteredRooms().length === 0 &&
+                !browser.loading()
+              }
             >
               <RegionEmptyError
                 compact
@@ -2403,7 +2413,7 @@ export function RoomTimeline(props: {
         members={members}
         waitingMembers={waitingMembers}
         promptHistory={promptHistory}
-        streamError={error}
+        streamError={() => (appUpdater.isInstalling() ? '' : error())}
         retryStream={() => {
           error.set('');
           if (streamBroken()) void start(true);

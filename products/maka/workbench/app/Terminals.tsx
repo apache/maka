@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { appUpdater } from './appUpdater';
 import { tr } from './locale';
 import { computed, inputAction, List, Scroll, signal, Text, View } from 'nsh';
 import type { ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
@@ -91,12 +92,19 @@ export function PersonalTerminals(props: {
           <StartTerminal model={model} iconOnly />
         </View>
       </If>
-      <If when={Boolean(model.error()) || (model.known() && model.pending().length > 0)}>
+      <If
+        when={
+          (!appUpdater.isInstalling() && Boolean(model.error())) ||
+          (model.known() && model.pending().length > 0)
+        }
+      >
         <InlineCallout
-          tone={model.error() ? 'danger' : 'info'}
-          message={model.error() || tr('Checking terminal command status…')}
+          tone={!appUpdater.isInstalling() && model.error() ? 'danger' : 'info'}
+          message={
+            (!appUpdater.isInstalling() && model.error()) || tr('Checking terminal command status…')
+          }
           action={
-            model.error()
+            !appUpdater.isInstalling() && model.error()
               ? { label: tr('Refresh'), onPress: inputAction(model.refresh, null) }
               : undefined
           }
@@ -150,7 +158,7 @@ export function AgentTerminals(props: {
   ]);
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 4 }}>
-      <If when={Boolean(props.model.error()) && items().length > 0}>
+      <If when={!appUpdater.isInstalling() && Boolean(props.model.error()) && items().length > 0}>
         <InlineCallout
           tone="danger"
           message={props.model.error()}
@@ -158,7 +166,7 @@ export function AgentTerminals(props: {
         />
       </If>
       <If
-        when={Boolean(props.model.error()) && items().length === 0}
+        when={!appUpdater.isInstalling() && Boolean(props.model.error()) && items().length === 0}
         else={
           <>
             <If when={items().length === 0 && !props.model.error()}>

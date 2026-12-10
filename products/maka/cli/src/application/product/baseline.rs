@@ -468,11 +468,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let root_path = dunce::canonicalize(workspace.path()).unwrap();
         let environment = Environment {
-            workspace: root_path.clone(),
-            roots: vec![DirectoryRootSpec {
-                label: "workspace".into(),
-                path: root_path,
-            }],
+            workspace: root_path,
             home: None,
             helper: helper().unwrap(),
             locale: "en".into(),
@@ -496,7 +492,7 @@ mod tests {
         legacy_meta.identities.remove("quick-notes");
         legacy_meta.identities.remove("quick-notes-ui");
         legacy_files.insert(METADATA.into(), serde_json::to_vec(&legacy_meta).unwrap());
-        let mut legacy_manifest: Value =
+        let mut legacy_manifest: serde_json::Value =
             serde_json::from_slice(legacy_files.get("maka.extension.json").unwrap()).unwrap();
         legacy_manifest["application"]["composition"]["children"]
             .as_object_mut()
