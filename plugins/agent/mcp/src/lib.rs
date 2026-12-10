@@ -23,6 +23,8 @@ mod http;
 mod owned;
 mod result;
 mod validation;
+#[cfg(windows)]
+mod windows;
 pub use maka_agent_facts::configuration::mcp::{
     ServerConfiguration, Transport as TransportConfiguration,
 };
@@ -416,9 +418,18 @@ async fn own(
                 pass_env,
             } => {
                 let setup = (|| {
-                    let executable = which::which(command)
-                        .map_err(|_| "MCP executable is unavailable".to_owned())?;
-                    let mut plan = maka_process::Command::new(executable, cwd);
+                    #[cfg(windows)]
+                    let mut plan = windows::build_stdio_command(command, args, cwd, env)?;
+                    #[cfg(not(windows))]
+                    let mut plan = {
+                        let executable = which::which(command)
+                            .map_err(|_| "MCP executable is unavailable".to_owned())?;
+                        let mut plan = maka_process::Command::new(executable, cwd);
+                        for arg in args {
+                            plan.arg(arg);
+                        }
+                        plan
+                    };
                     plan.env_clear();
                     // Basic executable lookup, home/cache and temporary paths only.
                     // Secrets and proxy URLs require explicit env/passEnv entries.
@@ -433,13 +444,22 @@ async fn own(
                         "TMPDIR",
                         "LANG",
                         "LC_ALL",
+                        #[cfg(windows)]
+                        "PATHEXT",
+                        #[cfg(windows)]
+                        "COMSPEC",
+                        #[cfg(windows)]
+                        "APPDATA",
+                        #[cfg(windows)]
+                        "LOCALAPPDATA",
+                        #[cfg(windows)]
+                        "SystemDrive",
+                        #[cfg(windows)]
+                        "ProgramData",
                     ] {
                         if let Some(value) = std::env::var_os(key) {
                             plan.env(key, value);
                         }
-                    }
-                    for arg in args {
-                        plan.arg(arg);
                     }
                     for (key, value) in env {
                         plan.env(key, value);
