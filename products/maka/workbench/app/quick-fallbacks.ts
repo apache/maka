@@ -322,6 +322,218 @@ export function resetFallbackPrefs(): FallbackPrefs {
   return DEFAULT_FALLBACK_PREFS;
 }
 
+export function sameFallbackPrefs(left: FallbackPrefs, right: FallbackPrefs): boolean {
+  return (
+    left.version === right.version &&
+    sameStringOrder(left.order, right.order) &&
+    sameStringOrder(left.disabled, right.disabled)
+  );
+}
+
+export interface FallbackPrefsStorage {
+  getItem(key: string): Promise<string | null>;
+  setItem(key: string, value: string): Promise<void>;
+}
+
+export type FallbackPrefsOp = (base: FallbackPrefs) => FallbackPrefs;
+
+export interface FallbackPrefsBridgeState {
+  prefs: FallbackPrefs;
+  hydrated: boolean;
+  loading: Promise<void> | null;
+  saving: Promise<void>;
+  failure: unknown;
+  writeToken: number;
+  hydrationEpoch: number;
+  pendingOps: FallbackPrefsOp[];
+  listeners: Set<() => void>;
+}
+
+export function createFallbackPrefsBridgeState(): FallbackPrefsBridgeState {
+  return {
+    prefs: DEFAULT_FALLBACK_PREFS,
+    hydrated: false,
+    loading: null,
+    saving: Promise.resolve(),
+    failure: null,
+    writeToken: 0,
+    hydrationEpoch: 0,
+    pendingOps: [],
+    listeners: new Set(),
+  };
+}
+
+export interface FallbackPrefsController {
+  readonly state: FallbackPrefsBridgeState;
+  hydrate(): Promise<void>;
+  subscribe(listener: () => void): () => void;
+  toggle(key: string): void;
+  setEnabled(key: string, enabled: boolean): void;
+  move(defaultKeys: readonly string[], key: string, direction: FallbackMoveDirection): void;
+  resetOrder(): void;
+  resetAll(): void;
+  whenIdle(): Promise<void>;
+}
+
+export function createFallbackPrefsController(
+  storage: FallbackPrefsStorage,
+  state: FallbackPrefsBridgeState = createFallbackPrefsBridgeState(),
+): FallbackPrefsController {
+  const emit = () => {
+    for (const listener of [...state.listeners]) {
+      try {
+        listener();
+      } catch {
+        // Isolate listener errors across bundle boundaries.
+      }
+    }
+  };
+
+  const enqueueWrite = (next: FallbackPrefs) => {
+    const token = ++state.writeToken;
+    const serialized = serializeFallbackPrefs(next);
+    state.saving = state.saving.then(async () => {
+      try {
+        await storage.setItem(FALLBACK_PREFS_STORAGE_KEY, serialized);
+        if (token === state.writeToken && state.failure !== null) {
+          state.failure = null;
+          emit();
+        }
+      } catch (reason) {
+        if (token === state.writeToken) {
+          state.failure = reason;
+          emit();
+        }
+      }
+    });
+  };
+
+  const hydrate = (): Promise<void> => {
+    if (state.hydrated) return Promise.resolve();
+    if (state.loading) return state.loading;
+    const epoch = state.hydrationEpoch;
+    const run = storage
+      .getItem(FALLBACK_PREFS_STORAGE_KEY)
+      .then((raw) => {
+        if (epoch !== state.hydrationEpoch) return;
+        const diskPrefs = parseFallbackPrefs(raw);
+        const queued = state.pendingOps.splice(0);
+        let next = diskPrefs;
+        for (const op of queued) {
+          next = op(next);
+        }
+        const prefsChanged = !sameFallbackPrefs(state.prefs, next);
+        const hadFailure = state.failure !== null;
+        state.hydrated = true;
+        state.loading = null;
+        state.prefs = next;
+        state.failure = null;
+        if (prefsChanged || hadFailure) emit();
+        if (!sameFallbackPrefs(diskPrefs, next)) {
+          enqueueWrite(next);
+        }
+      })
+      .catch((reason) => {
+        if (epoch !== state.hydrationEpoch) return;
+        state.loading = null;
+        state.pendingOps.length = 0;
+        state.failure = reason;
+        emit();
+      });
+    state.loading = run;
+    return run;
+  };
+
+  const applyOp = (op: FallbackPrefsOp) => {
+    if (!state.hydrated) {
+      state.pendingOps.push(op);
+      void hydrate();
+      return;
+    }
+    const next = op(state.prefs);
+    if (sameFallbackPrefs(state.prefs, next)) return;
+    state.prefs = next;
+    emit();
+    enqueueWrite(next);
+  };
+
+  return {
+    state,
+    hydrate,
+    subscribe(listener) {
+      state.listeners.add(listener);
+      return () => {
+        state.listeners.delete(listener);
+      };
+    },
+    toggle(key) {
+      applyOp((current) => ({
+        version: FALLBACK_PREFS_VERSION,
+        order: current.order,
+        disabled: toggleFallbackDisabled(current.disabled, key),
+      }));
+    },
+    setEnabled(key, enabled) {
+      applyOp((current) => ({
+        version: FALLBACK_PREFS_VERSION,
+        order: current.order,
+        disabled: toggleFallbackDisabled(current.disabled, key, enabled),
+      }));
+    },
+    move(defaultKeys, key, direction) {
+      const defaultsSnapshot = [...defaultKeys];
+      applyOp((current) => {
+        const visibleKeys = orderFallbackEntries(
+          defaultsSnapshot.map((prefKey) => ({ prefKey })),
+          current.order,
+        ).map((entry) => entry.prefKey);
+        const nextOrder = reorderVisibleFallbackKeys(
+          current.order,
+          visibleKeys,
+          defaultsSnapshot,
+          key,
+          direction,
+        );
+        return {
+          version: FALLBACK_PREFS_VERSION,
+          order: nextOrder,
+          disabled: current.disabled,
+        };
+      });
+    },
+    resetOrder() {
+      applyOp((current) => resetFallbackOrder(current));
+    },
+    resetAll() {
+      const wasHydrated = state.hydrated;
+      state.hydrationEpoch += 1;
+      state.pendingOps.length = 0;
+      state.hydrated = true;
+      state.loading = null;
+      if (
+        wasHydrated &&
+        sameFallbackPrefs(state.prefs, DEFAULT_FALLBACK_PREFS) &&
+        state.failure === null
+      ) {
+        return;
+      }
+      state.prefs = DEFAULT_FALLBACK_PREFS;
+      state.failure = null;
+      emit();
+      enqueueWrite(DEFAULT_FALLBACK_PREFS);
+    },
+    async whenIdle() {
+      for (;;) {
+        const pendingLoad = state.loading;
+        const pendingSave = state.saving;
+        if (pendingLoad) await pendingLoad;
+        await pendingSave;
+        if (state.loading === null && state.saving === pendingSave) return;
+      }
+    },
+  };
+}
+
 export function formatFallbackQuery(query: string): string {
   return query.replace(/\s+/gu, ' ').trim();
 }

@@ -23,6 +23,8 @@ import {
   applyFallbackPrefs,
   buildSearchSections,
   collectFallbacks,
+  createFallbackPrefsBridgeState,
+  createFallbackPrefsController,
   DEFAULT_FALLBACK_PREFS,
   FALLBACK_PREFS_STORAGE_KEY,
   fallbackKey,
@@ -469,4 +471,213 @@ test('moveFallbackItem, reorderVisibleFallbackKeys, toggleFallbackDisabled, and 
     { prefKey: 'a' },
     { prefKey: 'b' },
   ]);
+});
+
+test('reorderVisibleFallbackKeys steps past multiple ghost keys in a single move', () => {
+  const nextOrder = reorderVisibleFallbackKeys(
+    ['a', 'ghost1', 'ghost2', 'b', 'c'],
+    ['a', 'b', 'c'],
+    ['a', 'b', 'c'],
+    'b',
+    'up',
+  );
+  assert.deepEqual(nextOrder, ['b', 'a', 'c', 'ghost1', 'ghost2']);
+  assert.deepEqual(
+    orderFallbackEntries([{ prefKey: 'a' }, { prefKey: 'b' }, { prefKey: 'c' }], nextOrder).map(
+      (entry) => entry.prefKey,
+    ),
+    ['b', 'a', 'c'],
+  );
+});
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test('createFallbackPrefsController queues pre-hydration toggle and move onto disk prefs without clobbering', async () => {
+  const readGate = deferred();
+  const writes = [];
+  const storage = {
+    getItem: () => readGate.promise,
+    setItem: async (_key, value) => {
+      writes.push(value);
+    },
+  };
+
+  const shared = createFallbackPrefsBridgeState();
+  const settingsCtrl = createFallbackPrefsController(storage, shared);
+  const launcherCtrl = createFallbackPrefsController(storage, shared);
+
+  const launcherSnapshots = [];
+  launcherCtrl.subscribe(() => {
+    launcherSnapshots.push(launcherCtrl.state.prefs);
+  });
+
+  void settingsCtrl.hydrate();
+  // User toggles 'y' and moves 'b' up before disk hydration resolves.
+  // Disk already has order ['c', 'a', 'b'] and disabled ['x']; move must recompute visible order from disk prefs.
+  settingsCtrl.toggle('y');
+  settingsCtrl.move(['a', 'b', 'c'], 'b', 'up');
+
+  assert.equal(writes.length, 0);
+  assert.equal(settingsCtrl.state.hydrated, false);
+
+  readGate.resolve(
+    JSON.stringify({
+      version: 1,
+      order: ['c', 'a', 'b'],
+      disabled: ['x'],
+    }),
+  );
+  await settingsCtrl.whenIdle();
+
+  assert.equal(settingsCtrl.state.hydrated, true);
+  assert.deepEqual(settingsCtrl.state.prefs, {
+    version: 1,
+    order: ['c', 'b', 'a'],
+    disabled: ['x', 'y'],
+  });
+  assert.equal(writes.length, 1);
+  assert.deepEqual(JSON.parse(writes[0]), {
+    version: 1,
+    order: ['c', 'b', 'a'],
+    disabled: ['x', 'y'],
+  });
+  assert.deepEqual(launcherSnapshots.at(-1), settingsCtrl.state.prefs);
+});
+
+test('createFallbackPrefsController keeps hydrated false on read failure, refuses blind overwrite, and retries cleanly', async () => {
+  let failRead = true;
+  let diskValue = JSON.stringify({ version: 1, order: ['b', 'a'], disabled: ['x'] });
+  const writes = [];
+  const storage = {
+    getItem: async () => {
+      if (failRead) throw new Error('disk offline');
+      return diskValue;
+    },
+    setItem: async (_key, value) => {
+      writes.push(value);
+      diskValue = value;
+    },
+  };
+
+  const ctrl = createFallbackPrefsController(storage);
+  await ctrl.hydrate();
+  assert.equal(ctrl.state.hydrated, false);
+  assert.ok(ctrl.state.failure instanceof Error);
+
+  // Non-reset mutation while read keeps failing must retry hydration and never overwrite disk with empty defaults.
+  ctrl.toggle('y');
+  await ctrl.whenIdle();
+  assert.equal(ctrl.state.hydrated, false);
+  assert.equal(writes.length, 0);
+  assert.ok(ctrl.state.failure instanceof Error);
+
+  // Once disk recovers, retrying merges the new mutation onto the real disk prefs.
+  failRead = false;
+  ctrl.toggle('y');
+  await ctrl.whenIdle();
+  assert.equal(ctrl.state.hydrated, true);
+  assert.equal(ctrl.state.failure, null);
+  assert.deepEqual(ctrl.state.prefs, {
+    version: 1,
+    order: ['b', 'a'],
+    disabled: ['x', 'y'],
+  });
+  assert.equal(writes.length, 1);
+
+  // Explicit resetAll is allowed even when read fails persistently.
+  const brokenWrites = [];
+  const brokenCtrl = createFallbackPrefsController({
+    getItem: async () => {
+      throw new Error('corrupt storage');
+    },
+    setItem: async (_key, value) => {
+      brokenWrites.push(value);
+    },
+  });
+  await brokenCtrl.hydrate();
+  assert.equal(brokenCtrl.state.hydrated, false);
+  brokenCtrl.resetAll();
+  await brokenCtrl.whenIdle();
+  assert.equal(brokenCtrl.state.hydrated, true);
+  assert.equal(brokenCtrl.state.failure, null);
+  assert.deepEqual(brokenCtrl.state.prefs, DEFAULT_FALLBACK_PREFS);
+  assert.equal(brokenWrites.length, 1);
+  assert.deepEqual(JSON.parse(brokenWrites[0]), DEFAULT_FALLBACK_PREFS);
+});
+
+test('createFallbackPrefsController serializes writes, skips no-op edits, and guards failure state with writeToken', async () => {
+  const writeGates = [deferred(), deferred()];
+  const writeStarted = [deferred(), deferred()];
+  let activeWrites = 0;
+  let maxConcurrentWrites = 0;
+  const startedWrites = [];
+  const settledWrites = [];
+
+  const storage = {
+    getItem: async () => null,
+    setItem: async (_key, value) => {
+      const idx = startedWrites.length;
+      startedWrites.push(value);
+      writeStarted[idx].resolve();
+      activeWrites += 1;
+      maxConcurrentWrites = Math.max(maxConcurrentWrites, activeWrites);
+      try {
+        await writeGates[idx].promise;
+        settledWrites.push(value);
+      } finally {
+        activeWrites -= 1;
+      }
+    },
+  };
+
+  const ctrl = createFallbackPrefsController(storage);
+  await ctrl.hydrate();
+
+  let notifications = 0;
+  const failuresSeen = [];
+  ctrl.subscribe(() => {
+    notifications += 1;
+    failuresSeen.push(ctrl.state.failure);
+  });
+
+  // No-op operations must not emit or schedule writes.
+  ctrl.resetOrder();
+  ctrl.move(['a', 'b'], 'a', 'up');
+  ctrl.setEnabled('a', true);
+  assert.equal(notifications, 0);
+  assert.equal(startedWrites.length, 0);
+
+  // Two rapid writes: write #1 fails, write #2 succeeds.
+  // Strict serialization ensures write #2 only starts after write #1 settles; writeToken prevents stale failure flicker.
+  ctrl.toggle('a');
+  ctrl.toggle('b');
+  await writeStarted[0].promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(startedWrites.length, 1);
+  assert.equal(maxConcurrentWrites, 1);
+
+  writeGates[0].reject(new Error('transient io error'));
+  await writeStarted[1].promise;
+  assert.equal(startedWrites.length, 2);
+  assert.equal(maxConcurrentWrites, 1);
+
+  writeGates[1].resolve();
+  await ctrl.whenIdle();
+
+  assert.equal(ctrl.state.failure, null);
+  assert.ok(failuresSeen.every((entry) => entry === null));
+  assert.equal(settledWrites.length, 1);
+  assert.deepEqual(JSON.parse(settledWrites[0]), {
+    version: 1,
+    order: [],
+    disabled: ['a', 'b'],
+  });
 });

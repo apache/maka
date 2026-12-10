@@ -78,7 +78,6 @@ function Fixture() {
   const page: Parameters<typeof Launcher>[0]['page'] = signal(null);
   const triggered = signal('none');
   const storedRaw = signal('unread');
-  const view = signal<'settings' | 'launcher'>('launcher');
 
   const runtime = {
     settings: () => [],
@@ -177,18 +176,6 @@ function Fixture() {
   return (
     <View style={{ flex: 1 }}>
       <View style={{ flexDirection: 'row', gap: 8, padding: 8 }}>
-        <Button accessibilityLabel="Show settings" onPress={() => view.set('settings')}>
-          <Text>Show settings</Text>
-        </Button>
-        <Button
-          accessibilityLabel="Show launcher"
-          onPress={() => {
-            selection.set(null);
-            view.set('launcher');
-          }}
-        >
-          <Text>Show launcher</Text>
-        </Button>
         <Button accessibilityLabel="Clear triggered" onPress={() => triggered.set('none')}>
           <Text>Clear triggered</Text>
         </Button>
@@ -205,11 +192,11 @@ function Fixture() {
       </View>
       <Text>{`triggered:${triggered()}`}</Text>
       <Text>{`stored:${storedRaw()}`}</Text>
-      <View style={{ flex: 1, minHeight: 0 }}>
-        <If
-          when={view() === 'launcher'}
-          else={<QuickToolsSettings quick={quick} input={undefined} />}
-        >
+      <View style={{ flex: 1, minHeight: 0, flexDirection: 'row', gap: 16 }}>
+        <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+          <QuickToolsSettings quick={quick} input={undefined} />
+        </View>
+        <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
           <Launcher
             commandHeld={() => false}
             quick={quick}
@@ -238,7 +225,7 @@ function Fixture() {
               record: () => {},
             }}
           />
-        </If>
+        </View>
       </View>
     </View>
   );

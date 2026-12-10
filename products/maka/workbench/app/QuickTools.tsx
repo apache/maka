@@ -882,12 +882,7 @@ function FallbackCommandsSection(props: {
   quick: QuickTools;
   prefs(): FallbackPrefs;
   toggle(key: string): void;
-  move(
-    visibleKeys: readonly string[],
-    defaultKeys: readonly string[],
-    key: string,
-    direction: FallbackMoveDirection,
-  ): void;
+  move(defaultKeys: readonly string[], key: string, direction: FallbackMoveDirection): void;
   resetOrder(): void;
 }): JSX.Element {
   const defaultFallbacks = computed(() => collectAttachedRowFallbacks(props.quick.attached()));
@@ -895,7 +890,6 @@ function FallbackCommandsSection(props: {
   const orderedFallbacks = computed(() =>
     orderFallbackEntries(defaultFallbacks(), props.prefs().order),
   );
-  const orderedKeys = computed(() => orderedFallbacks().map((entry) => entry.prefKey));
   const disabledSet = computed(() => new Set(props.prefs().disabled));
   const canResetOrder = computed(() => hasCustomFallbackOrder(props.prefs(), defaultKeys()));
 
@@ -940,9 +934,7 @@ function FallbackCommandsSection(props: {
                       label={tr('Move {name} up', { name: entry().fallback.title })}
                       tooltip={tr('Move up')}
                       disabled={index() === 0}
-                      onPress={() =>
-                        props.move(orderedKeys(), defaultKeys(), entry().prefKey, 'up')
-                      }
+                      onPress={() => props.move(defaultKeys(), entry().prefKey, 'up')}
                     />
                     <IconButton
                       compact
@@ -950,9 +942,7 @@ function FallbackCommandsSection(props: {
                       label={tr('Move {name} down', { name: entry().fallback.title })}
                       tooltip={tr('Move down')}
                       disabled={index() === orderedFallbacks().length - 1}
-                      onPress={() =>
-                        props.move(orderedKeys(), defaultKeys(), entry().prefKey, 'down')
-                      }
+                      onPress={() => props.move(defaultKeys(), entry().prefKey, 'down')}
                     />
                     <View style={{ marginLeft: 6 }}>
                       <SettingsSwitchControl
