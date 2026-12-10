@@ -194,12 +194,13 @@ pub(super) async fn join_maka_server(
         .ok_or("Remote Access requires the desktop's local Host")?;
     drop(this);
     execute(owner.clone(), async move {
-        let clean_name = parsed
+        let display_name = parsed
             .display_name
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned);
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(default_host_name);
         if parsed.expose_as_host {
             let trust = match parsed
                 .cert_sha256
@@ -212,14 +213,14 @@ pub(super) async fn join_maka_server(
             };
             let companion = owner
                 .fleet
-                .prepare_companion_device_join(&parsed.invite_token, clean_name.clone())
+                .prepare_companion_device_join(&parsed.invite_token, Some(display_name.clone()))
                 .await?;
             let response = owner
                 .client()
                 .local_owner_control(Request::JoinServer(JoinServer {
                     server_url: parsed.server_url.clone(),
                     invite: parsed.invite_token.clone(),
-                    name: clean_name,
+                    name: Some(display_name),
                     trust,
                     no_mirror: parsed.no_mirror,
                     no_config_sync: parsed.no_config_sync,
@@ -256,7 +257,7 @@ pub(super) async fn join_maka_server(
                     server_url: parsed.server_url,
                     invite_token: parsed.invite_token,
                     cert_sha256: parsed.cert_sha256,
-                    device_name: clean_name.unwrap_or_else(default_host_name),
+                    device_name: display_name,
                     allow_insecure_http: parsed.allow_insecure_http,
                 })
                 .await?;
@@ -366,11 +367,7 @@ pub(super) async fn control(
         };
         let response = client.local_owner_control(request).await?;
         match response {
-            Response::RemoteAccessStatus(value) => {
-                let mut status = to_value(value?)?;
-                status["localComputerName"] = default_host_name().into();
-                Ok(status)
-            }
+            Response::RemoteAccessStatus(value) => to_value(value?),
             Response::RemoteAccessUpdated(value) => to_value(value?),
             Response::BuiltinServerStatus(value) | Response::BuiltinServerUpdated(value) => {
                 to_value(value?)

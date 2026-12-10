@@ -394,6 +394,7 @@ pub enum ConnectionStatus {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAccessStatus {
     pub config: RemoteAccessConfig,
+    pub local_computer_name: String,
     pub status: ConnectionStatus,
     pub peer_id: String,
     pub connected_relays: Vec<String>,
@@ -709,6 +710,7 @@ impl Host {
         };
         Ok(RemoteAccessStatus {
             config,
+            local_computer_name: super::default_host_name(),
             status,
             peer_id: self.device_identity().public_key().to_string(),
             connected_relays,
