@@ -34,7 +34,7 @@ pub(super) struct Catalog {
 }
 
 struct Source {
-    checked: Instant,
+    checked: Option<Instant>,
     refreshing: bool,
     last_failed: bool,
     value: Option<Value>,
@@ -52,7 +52,7 @@ impl Catalog {
 
     pub(super) fn invalidate(&mut self) {
         for source in self.sources.values_mut() {
-            source.checked = Instant::now() - Duration::from_secs(30);
+            source.checked = None;
         }
     }
 
@@ -90,13 +90,17 @@ impl Catalog {
                     .sources
                     .entry(runtime.clone())
                     .or_insert_with(|| Source {
-                        checked: Instant::now() - Duration::from_secs(30),
+                        checked: None,
                         refreshing: false,
                         last_failed: false,
                         value: None,
                         latest: None,
                     });
-                if !source.refreshing && source.checked.elapsed() >= Duration::from_secs(30) {
+                if !source.refreshing
+                    && source
+                        .checked
+                        .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(30))
+                {
                     source.refreshing = true;
                     work.push(runtime);
                 }
@@ -118,7 +122,7 @@ impl Catalog {
             return;
         };
         source.refreshing = false;
-        source.checked = Instant::now();
+        source.checked = Some(Instant::now());
         match result {
             Ok(value) => {
                 let failed = ["installation", "models"]
@@ -232,5 +236,35 @@ fn project_status_record(
             "authentication": {"kind": "unknown"},
             "models": {"kind": "error", "detail": "External runtime discovery did not complete"}
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_prepare_publish_and_invalidate_schedule_refreshes_without_clock_underflow() {
+        let mut catalog = Catalog::default();
+        let runtime = ExternalRuntime::Native(NativeRuntime::Codex);
+
+        let (generation, work) = catalog.prepare("cwd", [runtime.clone()].into_iter(), true);
+        assert_eq!(work, vec![runtime.clone()]);
+
+        catalog.publish(
+            generation,
+            runtime.clone(),
+            Ok(serde_json::json!({
+                "installation": {"kind": "available"},
+                "models": {"models": []},
+            })),
+        );
+
+        let (_, second) = catalog.prepare("cwd", [runtime.clone()].into_iter(), true);
+        assert!(second.is_empty());
+
+        catalog.invalidate();
+        let (_, refreshed) = catalog.prepare("cwd", [runtime.clone()].into_iter(), true);
+        assert_eq!(refreshed, vec![runtime]);
     }
 }
