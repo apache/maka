@@ -820,7 +820,7 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
             .invite(admin, &invite_request(InviteRole::Host))
             .await
             .unwrap();
-        let unreachable = "https://127.0.0.1:1";
+        let unreachable = "https://127.0.0.1:1/";
         let mut join = command();
         join.args([
             "host",
