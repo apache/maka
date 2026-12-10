@@ -127,7 +127,7 @@ struct ApplicationCollector {
     seen_canonical: HashSet<PathBuf>,
     #[cfg(unix)]
     seen_identities: HashSet<(u64, u64)>,
-    found: Vec<PathBuf>,
+    found: Vec<(PathBuf, PathBuf)>,
 }
 
 fn is_app_bundle(path: &Path) -> bool {
@@ -177,7 +177,7 @@ impl ApplicationCollector {
 
     fn record_app(&mut self, path: PathBuf) {
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !self.seen_canonical.insert(canonical) {
+        if !self.seen_canonical.insert(canonical.clone()) {
             return;
         }
         #[cfg(unix)]
@@ -189,14 +189,14 @@ impl ApplicationCollector {
                 return;
             }
         }
-        self.found.push(path);
+        self.found.push((path, canonical));
     }
 }
 
-fn collect_applications_in_roots(
+fn collect_applications_with_canonical(
     roots: &[(PathBuf, u8)],
     standalone_apps: &[PathBuf],
-) -> Vec<PathBuf> {
+) -> Vec<(PathBuf, PathBuf)> {
     let mut collector = ApplicationCollector::default();
     for (root, depth) in roots {
         collector.collect(root, *depth);
@@ -207,6 +207,17 @@ fn collect_applications_in_roots(
         }
     }
     collector.found
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn collect_applications_in_roots(
+    roots: &[(PathBuf, u8)],
+    standalone_apps: &[PathBuf],
+) -> Vec<PathBuf> {
+    collect_applications_with_canonical(roots, standalone_apps)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -261,81 +272,272 @@ fn bundle_name_from_dictionary(dict: &objc2_foundation::NSDictionary) -> Option<
 }
 
 #[cfg(target_os = "macos")]
-fn localized_application_name_for_languages(
-    path: &Path,
-    preferred_languages: &objc2_foundation::NSArray<objc2_foundation::NSString>,
-    file_manager: &objc2_foundation::NSFileManager,
-) -> Option<String> {
-    use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSString};
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
 
-    let path_str = path.to_str()?;
-    let file_name = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("");
-    let ns_path = NSString::from_str(path_str);
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalizedNameStamp {
+    resources_mtime: Option<std::time::SystemTime>,
+    loctable: Option<FileStamp>,
+    strings_path: Option<PathBuf>,
+    strings_stamp: Option<FileStamp>,
+    matched_lproj_mtimes: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+}
 
-    // Resolve against the user's preferred languages directly: NSFileManager::displayNameAtPath
-    // intersects with the host process's own bundle localizations and falls back to English
-    // when the host process does not declare the user's system language.
-    if let Some(bundle) = NSBundle::bundleWithPath(&ns_path) {
-        let info_plist = NSString::from_str("InfoPlist");
-        let loctable_ext = NSString::from_str("loctable");
-        if let Some(loctable_path) =
-            bundle.pathForResource_ofType(Some(&info_plist), Some(&loctable_ext))
-            && let Some(root) = read_plist_dictionary(Path::new(&loctable_path.to_string()))
-        {
-            // Keep only locale dictionaries that actually carry a display name so metadata keys
-            // like LocProvenance are never fed to preferredLocalizationsFromArray_forPreferences.
-            let keys: Vec<objc2::rc::Retained<NSString>> = root
-                .allKeys()
-                .iter()
-                .filter_map(|key| {
-                    let loc = key.downcast::<NSString>().ok()?;
-                    let dict = root.objectForKey(&loc)?.downcast::<NSDictionary>().ok()?;
-                    bundle_name_from_dictionary(&dict)?;
-                    Some(loc)
-                })
-                .collect();
-            if !keys.is_empty() {
-                let available = NSArray::from_retained_slice(&keys);
-                let matched = NSBundle::preferredLocalizationsFromArray_forPreferences(
-                    &available,
-                    Some(preferred_languages),
-                );
-                for loc in matched.iter() {
-                    if let Some(entry) = root.objectForKey(&loc)
-                        && let Some(dict) = entry.downcast_ref::<NSDictionary>()
-                        && let Some(name) = bundle_name_from_dictionary(dict)
-                    {
-                        return normalize_display_name(&name, file_name);
-                    }
-                }
-            }
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+struct CachedLocalizedName {
+    stamp: LocalizedNameStamp,
+    raw_name: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct LocalizedNameCache {
+    languages: Vec<String>,
+    entries: HashMap<PathBuf, CachedLocalizedName>,
+}
+
+#[cfg(target_os = "macos")]
+static LOCALIZED_NAME_CACHE: std::sync::LazyLock<std::sync::Mutex<LocalizedNameCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LocalizedNameCache::default()));
+
+#[cfg(target_os = "macos")]
+fn dir_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+}
+
+#[cfg(target_os = "macos")]
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+impl LocalizedNameStamp {
+    fn matches(&self, resources: &Path) -> bool {
+        if dir_mtime(resources) != self.resources_mtime {
+            return false;
         }
+        if file_stamp(&resources.join("InfoPlist.loctable")) != self.loctable {
+            return false;
+        }
+        if self.strings_path.as_deref().and_then(file_stamp) != self.strings_stamp {
+            return false;
+        }
+        self.matched_lproj_mtimes
+            .iter()
+            .all(|(dir, mtime)| dir_mtime(dir) == *mtime)
+    }
+}
 
-        let localizations = bundle.localizations();
-        let matched = NSBundle::preferredLocalizationsFromArray_forPreferences(
-            &localizations,
-            Some(preferred_languages),
-        );
-        let strings_ext = NSString::from_str("strings");
-        for loc in matched.iter() {
-            if let Some(strings_path) = bundle.pathForResource_ofType_inDirectory_forLocalization(
-                Some(&info_plist),
-                Some(&strings_ext),
-                None,
-                Some(&loc),
-            ) && let Some(dict) = read_plist_dictionary(Path::new(&strings_path.to_string()))
-                && let Some(name) = bundle_name_from_dictionary(&dict)
+#[cfg(target_os = "macos")]
+fn canonical_primary_language(tag: &str) -> Option<String> {
+    use objc2_foundation::{NSLocale, NSString};
+
+    let canonical =
+        NSLocale::canonicalLanguageIdentifierFromString(&NSString::from_str(tag)).to_string();
+    let primary = canonical
+        .split(['-', '_'])
+        .next()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())?;
+    if primary.eq_ignore_ascii_case("base") {
+        return None;
+    }
+    Some(primary.to_ascii_lowercase())
+}
+
+#[cfg(target_os = "macos")]
+fn preferred_primary_languages(
+    preferred_languages: &objc2_foundation::NSArray<objc2_foundation::NSString>,
+) -> HashSet<String> {
+    preferred_languages
+        .iter()
+        .filter_map(|lang| canonical_primary_language(&lang.to_string()))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn localization_matches_preferred(
+    localization: &str,
+    preferred_primaries: &HashSet<String>,
+) -> bool {
+    canonical_primary_language(localization)
+        .is_some_and(|primary| preferred_primaries.contains(&primary))
+}
+
+// Foundation's preferredLocalizationsFromArray_forPreferences falls back to available[0]
+// when no preferred language matches, so filter returned tags against preferred_primaries.
+#[cfg(target_os = "macos")]
+fn matching_preferred_localizations(
+    available: &[&str],
+    preferred_languages: &objc2_foundation::NSArray<objc2_foundation::NSString>,
+    preferred_primaries: &HashSet<String>,
+) -> Vec<String> {
+    use objc2_foundation::{NSArray, NSBundle, NSString};
+
+    if available.is_empty() {
+        return Vec::new();
+    }
+    let keys: Vec<objc2::rc::Retained<NSString>> = available
+        .iter()
+        .map(|loc| NSString::from_str(loc))
+        .collect();
+    let available = NSArray::from_retained_slice(&keys);
+    NSBundle::preferredLocalizationsFromArray_forPreferences(&available, Some(preferred_languages))
+        .iter()
+        .map(|loc| loc.to_string())
+        .filter(|loc| localization_matches_preferred(loc, preferred_primaries))
+        .collect()
+}
+
+// Read bundle resources directly from disk instead of NSBundle::bundleWithPath, which
+// caches NSBundle instances permanently per process and misses in-place bundle updates.
+#[cfg(target_os = "macos")]
+fn resolve_bundle_localized_name(
+    resources: &Path,
+    preferred_languages: &objc2_foundation::NSArray<objc2_foundation::NSString>,
+    preferred_primaries: &HashSet<String>,
+) -> CachedLocalizedName {
+    use objc2_foundation::{NSDictionary, NSString};
+
+    let resources_mtime = dir_mtime(resources);
+    let loctable_path = resources.join("InfoPlist.loctable");
+    let loctable = file_stamp(&loctable_path);
+
+    if loctable.is_some()
+        && let Some(root) = read_plist_dictionary(&loctable_path)
+    {
+        let mut locale_names: Vec<String> = root
+            .allKeys()
+            .iter()
+            .filter_map(|key| {
+                let loc = key.downcast::<NSString>().ok()?;
+                let dict = root.objectForKey(&loc)?.downcast::<NSDictionary>().ok()?;
+                bundle_name_from_dictionary(&dict)?;
+                Some(loc.to_string())
+            })
+            .collect();
+        locale_names.sort();
+        let available: Vec<&str> = locale_names.iter().map(String::as_str).collect();
+        for loc in
+            matching_preferred_localizations(&available, preferred_languages, preferred_primaries)
+        {
+            if let Some(entry) = root.objectForKey(&NSString::from_str(&loc))
+                && let Some(dict) = entry.downcast_ref::<NSDictionary>()
+                && let Some(name) = bundle_name_from_dictionary(dict)
             {
-                return normalize_display_name(&name, file_name);
+                return CachedLocalizedName {
+                    stamp: LocalizedNameStamp {
+                        resources_mtime,
+                        loctable,
+                        strings_path: None,
+                        strings_stamp: None,
+                        matched_lproj_mtimes: Vec::new(),
+                    },
+                    raw_name: Some(name),
+                };
             }
         }
     }
 
-    let display = file_manager.displayNameAtPath(&ns_path).to_string();
-    normalize_display_name(&display, file_name)
+    let mut lproj_strings: Vec<(String, PathBuf)> = Vec::new();
+    let mut matched_lproj_mtimes: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(resources) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lproj"))
+            {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&dir) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let Some(loc) = dir.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if localization_matches_preferred(loc, preferred_primaries) {
+                matched_lproj_mtimes.push((dir.clone(), meta.modified().ok()));
+            }
+            let strings_path = dir.join("InfoPlist.strings");
+            if strings_path.is_file() {
+                lproj_strings.push((loc.to_string(), strings_path));
+            }
+        }
+    }
+    lproj_strings.sort_by(|a, b| a.0.cmp(&b.0));
+    matched_lproj_mtimes.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let available: Vec<&str> = lproj_strings.iter().map(|(loc, _)| loc.as_str()).collect();
+    for loc in
+        matching_preferred_localizations(&available, preferred_languages, preferred_primaries)
+    {
+        if let Some((_, strings_path)) = lproj_strings.iter().find(|(name, _)| name == &loc)
+            && let Some(dict) = read_plist_dictionary(strings_path)
+            && let Some(name) = bundle_name_from_dictionary(&dict)
+        {
+            return CachedLocalizedName {
+                stamp: LocalizedNameStamp {
+                    resources_mtime,
+                    loctable,
+                    strings_path: Some(strings_path.clone()),
+                    strings_stamp: file_stamp(strings_path),
+                    matched_lproj_mtimes,
+                },
+                raw_name: Some(name),
+            };
+        }
+    }
+
+    CachedLocalizedName {
+        stamp: LocalizedNameStamp {
+            resources_mtime,
+            loctable,
+            strings_path: None,
+            strings_stamp: None,
+            matched_lproj_mtimes,
+        },
+        raw_name: None,
+    }
+}
+
+#[cfg(all(target_os = "macos", test))]
+fn localized_application_name_for_languages(
+    path: &Path,
+    preferred_languages: &objc2_foundation::NSArray<objc2_foundation::NSString>,
+) -> Option<String> {
+    let file_name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let preferred_primaries = preferred_primary_languages(preferred_languages);
+    let resolved = resolve_bundle_localized_name(
+        &path.join("Contents/Resources"),
+        preferred_languages,
+        &preferred_primaries,
+    );
+    resolved
+        .raw_name
+        .as_deref()
+        .and_then(|name| normalize_display_name(name, file_name))
 }
 
 fn default_application_roots() -> Vec<(PathBuf, u8)> {
@@ -363,38 +565,103 @@ fn default_standalone_applications() -> Vec<PathBuf> {
     vec![PathBuf::from("/System/Library/CoreServices/Finder.app")]
 }
 
-fn installed_applications_in_roots(
+#[cfg(target_os = "macos")]
+fn installed_applications_in_roots_cached(
     roots: &[(PathBuf, u8)],
     standalone_apps: &[PathBuf],
+    preferred_languages: &objc2_foundation::NSArray<objc2_foundation::NSString>,
+    cache: &std::sync::Mutex<LocalizedNameCache>,
 ) -> Vec<InstalledApplication> {
-    let paths = collect_applications_in_roots(roots, standalone_apps);
-    #[cfg(target_os = "macos")]
-    {
-        objc2::rc::autoreleasepool(|_| {
-            let preferred_languages = objc2_foundation::NSLocale::preferredLanguages();
-            let file_manager = objc2_foundation::NSFileManager::defaultManager();
-            paths
-                .into_iter()
-                .filter_map(|path| {
-                    let localized_name = objc2::rc::autoreleasepool(|_| {
-                        localized_application_name_for_languages(
-                            &path,
-                            &preferred_languages,
-                            &file_manager,
+    let apps = collect_applications_with_canonical(roots, standalone_apps);
+    let language_keys: Vec<String> = preferred_languages.iter().map(|l| l.to_string()).collect();
+
+    let cached_entries: Vec<Option<CachedLocalizedName>> = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.languages != language_keys {
+            guard.entries.clear();
+            guard.languages = language_keys.clone();
+        }
+        apps.iter()
+            .map(|(_, canonical)| guard.entries.get(canonical).cloned())
+            .collect()
+    };
+
+    let mut active_canonical = HashSet::with_capacity(apps.len());
+    let mut updated_entries: Vec<(PathBuf, CachedLocalizedName)> = Vec::new();
+    let mut results = Vec::with_capacity(apps.len());
+
+    objc2::rc::autoreleasepool(|_| {
+        let preferred_primaries = preferred_primary_languages(preferred_languages);
+        for ((path, canonical), cached) in apps.into_iter().zip(cached_entries) {
+            let resources = canonical.join("Contents/Resources");
+            let raw_name = match cached {
+                Some(entry) if entry.stamp.matches(&resources) => entry.raw_name,
+                _ => {
+                    let resolved = objc2::rc::autoreleasepool(|_| {
+                        resolve_bundle_localized_name(
+                            &resources,
+                            preferred_languages,
+                            &preferred_primaries,
                         )
                     });
-                    let path = path.into_os_string().into_string().ok()?;
-                    Some(InstalledApplication {
-                        path,
-                        localized_name,
-                    })
-                })
-                .collect()
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
+                    let raw = resolved.raw_name.clone();
+                    updated_entries.push((canonical.clone(), resolved));
+                    raw
+                }
+            };
+            active_canonical.insert(canonical);
+            let file_name = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("");
+            let localized_name = raw_name
+                .as_deref()
+                .and_then(|name| normalize_display_name(name, file_name));
+            if let Ok(path) = path.into_os_string().into_string() {
+                results.push(InstalledApplication {
+                    path,
+                    localized_name,
+                });
+            }
+        }
+    });
+
     {
-        paths
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.languages == language_keys {
+            for (canonical, entry) in updated_entries {
+                guard.entries.insert(canonical, entry);
+            }
+            guard
+                .entries
+                .retain(|path, _| active_canonical.contains(path));
+        }
+    }
+
+    results.sort_by(|a, b| a.path.cmp(&b.path));
+    results
+}
+
+pub async fn installed_applications() -> Result<Vec<InstalledApplication>, String> {
+    blocking(|| {
+        #[cfg(target_os = "macos")]
+        {
+            objc2::rc::autoreleasepool(|_| {
+                let preferred_languages = objc2_foundation::NSLocale::preferredLanguages();
+                installed_applications_in_roots_cached(
+                    &default_application_roots(),
+                    &default_standalone_applications(),
+                    &preferred_languages,
+                    &LOCALIZED_NAME_CACHE,
+                )
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut results: Vec<InstalledApplication> = collect_applications_in_roots(
+                &default_application_roots(),
+                &default_standalone_applications(),
+            )
             .into_iter()
             .filter_map(|path| {
                 let path = path.into_os_string().into_string().ok()?;
@@ -403,16 +670,10 @@ fn installed_applications_in_roots(
                     localized_name: None,
                 })
             })
-            .collect()
-    }
-}
-
-pub async fn installed_applications() -> Result<Vec<InstalledApplication>, String> {
-    blocking(|| {
-        installed_applications_in_roots(
-            &default_application_roots(),
-            &default_standalone_applications(),
-        )
+            .collect();
+            results.sort_by(|a, b| a.path.cmp(&b.path));
+            results
+        }
     })
     .await
 }
@@ -1202,27 +1463,16 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn extracts_localized_names_from_strings_loctable_and_system_finder() {
-        use objc2_foundation::{NSArray, NSFileManager, NSString};
+        use objc2_foundation::{NSArray, NSString};
 
         let temp = TempDir::new("localized");
-        let fm = NSFileManager::defaultManager();
         let zh = NSArray::from_retained_slice(&[NSString::from_str("zh-Hans-CN")]);
         let en = NSArray::from_retained_slice(&[NSString::from_str("en-US")]);
 
-        // 1. Legacy .lproj/InfoPlist.strings bundle (like WeChat.app).
+        // Legacy .lproj/InfoPlist.strings bundle (like WeChat.app).
         let strings_app = temp.path().join("WeChat.app");
         fs::create_dir_all(strings_app.join("Contents/Resources/zh-Hans.lproj")).unwrap();
         fs::create_dir_all(strings_app.join("Contents/Resources/en.lproj")).unwrap();
-        fs::write(
-            strings_app.join("Contents/Info.plist"),
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.example.wechat</string>
-  <key>CFBundleName</key><string>WeChat</string>
-</dict></plist>"#,
-        )
-        .unwrap();
         fs::write(
             strings_app.join("Contents/Resources/zh-Hans.lproj/InfoPlist.strings"),
             r#""CFBundleDisplayName" = "微信";
@@ -1237,27 +1487,17 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            localized_application_name_for_languages(&strings_app, &zh, &fm),
+            localized_application_name_for_languages(&strings_app, &zh),
             Some("微信".to_string())
         );
         assert_eq!(
-            localized_application_name_for_languages(&strings_app, &en, &fm),
+            localized_application_name_for_languages(&strings_app, &en),
             None
         );
 
-        // 2. Modern InfoPlist.loctable bundle (like Calendar.app / Finder.app).
+        // Modern InfoPlist.loctable bundle (like Calendar.app / Finder.app).
         let loctable_app = temp.path().join("Calendar.app");
         fs::create_dir_all(loctable_app.join("Contents/Resources/Base.lproj")).unwrap();
-        fs::write(
-            loctable_app.join("Contents/Info.plist"),
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.example.calendar</string>
-  <key>CFBundleName</key><string>Calendar</string>
-</dict></plist>"#,
-        )
-        .unwrap();
         fs::write(
             loctable_app.join("Contents/Resources/InfoPlist.loctable"),
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1271,19 +1511,18 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            localized_application_name_for_languages(&loctable_app, &zh, &fm),
+            localized_application_name_for_languages(&loctable_app, &zh),
             Some("日历".to_string())
         );
         assert_eq!(
-            localized_application_name_for_languages(&loctable_app, &en, &fm),
+            localized_application_name_for_languages(&loctable_app, &en),
             None
         );
 
-        // 3. Unlocalized synthetic bundle returns None.
         let plain_app = temp.path().join("PlainTool.app");
         fs::create_dir_all(plain_app.join("Contents")).unwrap();
         assert_eq!(
-            localized_application_name_for_languages(&plain_app, &zh, &fm),
+            localized_application_name_for_languages(&plain_app, &zh),
             None
         );
         assert_eq!(
@@ -1292,13 +1531,161 @@ mod tests {
         );
         assert_eq!(normalize_display_name("PlainTool.App", "PlainTool"), None);
 
-        // 4. Real macOS Finder.app resolves to 访达 under zh-Hans-CN regardless of runner locale.
         let finder = Path::new("/System/Library/CoreServices/Finder.app");
         if finder.is_dir() {
             assert_eq!(
-                localized_application_name_for_languages(finder, &zh, &fm),
+                localized_application_name_for_languages(finder, &zh),
                 Some("访达".to_string())
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unmatched_preferred_languages_return_none_instead_of_unrelated_fallback() {
+        use objc2_foundation::{NSArray, NSString};
+
+        let temp = TempDir::new("unmatched-locale");
+        let en = NSArray::from_retained_slice(&[NSString::from_str("en-US")]);
+        let zh = NSArray::from_retained_slice(&[NSString::from_str("zh-Hans-CN")]);
+
+        // InfoPlist.loctable with ["de", "fr", "zh-Hans"] under ["en-US"] must return None.
+        let loctable_eu = temp.path().join("EuroApp.app");
+        fs::create_dir_all(loctable_eu.join("Contents/Resources")).unwrap();
+        fs::write(
+            loctable_eu.join("Contents/Resources/InfoPlist.loctable"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>de</key><dict><key>CFBundleDisplayName</key><string>DeutschApp</string></dict>
+  <key>fr</key><dict><key>CFBundleDisplayName</key><string>FrancaisApp</string></dict>
+  <key>zh-Hans</key><dict><key>CFBundleDisplayName</key><string>中文应用</string></dict>
+</dict></plist>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            localized_application_name_for_languages(&loctable_eu, &en),
+            None
+        );
+        assert_eq!(
+            localized_application_name_for_languages(&loctable_eu, &zh),
+            Some("中文应用".to_string())
+        );
+
+        // InfoPlist.loctable with ["zh-Hans", "ja"] under ["en-US"] must return None.
+        let loctable_cjk = temp.path().join("CjkApp.app");
+        fs::create_dir_all(loctable_cjk.join("Contents/Resources")).unwrap();
+        fs::write(
+            loctable_cjk.join("Contents/Resources/InfoPlist.loctable"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>zh-Hans</key><dict><key>CFBundleDisplayName</key><string>汉字应用</string></dict>
+  <key>ja</key><dict><key>CFBundleDisplayName</key><string>日本語アプリ</string></dict>
+</dict></plist>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            localized_application_name_for_languages(&loctable_cjk, &en),
+            None
+        );
+
+        // .lproj/InfoPlist.strings with ["de", "fr", "zh-Hans"] and ["zh-Hans", "ja"] under ["en-US"].
+        let strings_eu = temp.path().join("EuroStrings.app");
+        for (loc, name) in [
+            ("de", "DeutschName"),
+            ("fr", "FrancaisName"),
+            ("zh-Hans", "中文名"),
+        ] {
+            fs::create_dir_all(strings_eu.join(format!("Contents/Resources/{loc}.lproj"))).unwrap();
+            fs::write(
+                strings_eu.join(format!("Contents/Resources/{loc}.lproj/InfoPlist.strings")),
+                format!(r#""CFBundleDisplayName" = "{name}";"#),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            localized_application_name_for_languages(&strings_eu, &en),
+            None
+        );
+        assert_eq!(
+            localized_application_name_for_languages(&strings_eu, &zh),
+            Some("中文名".to_string())
+        );
+
+        let strings_cjk = temp.path().join("CjkStrings.app");
+        for (loc, name) in [("zh-Hans", "中文工具"), ("ja", "日本語ツール")] {
+            fs::create_dir_all(strings_cjk.join(format!("Contents/Resources/{loc}.lproj")))
+                .unwrap();
+            fs::write(
+                strings_cjk.join(format!("Contents/Resources/{loc}.lproj/InfoPlist.strings")),
+                format!(r#""CFBundleDisplayName" = "{name}";"#),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            localized_application_name_for_languages(&strings_cjk, &en),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reflects_in_place_localization_updates_and_prunes_stale_cache_entries() {
+        use objc2_foundation::{NSArray, NSString};
+
+        let temp = TempDir::new("in-place-cache");
+        let root = temp.path().join("Applications");
+        let app = root.join("DynamicApp.app");
+        fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+
+        let zh = NSArray::from_retained_slice(&[NSString::from_str("zh-Hans-CN")]);
+        let cache = std::sync::Mutex::new(LocalizedNameCache::default());
+
+        // Initial scan has no localization.
+        let initial =
+            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &zh, &cache);
+        assert_eq!(
+            initial,
+            vec![InstalledApplication {
+                path: app.to_string_lossy().into_owned(),
+                localized_name: None,
+            }]
+        );
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+
+        // Adding .lproj/InfoPlist.strings in place must be observed immediately (no permanent NSBundle cache).
+        fs::create_dir_all(app.join("Contents/Resources/zh-Hans.lproj")).unwrap();
+        fs::write(
+            app.join("Contents/Resources/zh-Hans.lproj/InfoPlist.strings"),
+            r#""CFBundleDisplayName" = "动态应用";"#,
+        )
+        .unwrap();
+        let after_strings =
+            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &zh, &cache);
+        assert_eq!(after_strings[0].localized_name.as_deref(), Some("动态应用"));
+
+        // Adding InfoPlist.loctable in place must also be observed immediately.
+        fs::write(
+            app.join("Contents/Resources/InfoPlist.loctable"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>zh-Hans</key><dict><key>CFBundleDisplayName</key><string>动态应用新版</string></dict>
+</dict></plist>"#,
+        )
+        .unwrap();
+        let after_loctable =
+            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &zh, &cache);
+        assert_eq!(
+            after_loctable[0].localized_name.as_deref(),
+            Some("动态应用新版")
+        );
+
+        // Uninstalling the app must evict its stale entry from the cache.
+        fs::remove_dir_all(&app).unwrap();
+        let after_remove = installed_applications_in_roots_cached(&[(root, 1)], &[], &zh, &cache);
+        assert!(after_remove.is_empty());
+        assert!(cache.lock().unwrap().entries.is_empty());
     }
 }

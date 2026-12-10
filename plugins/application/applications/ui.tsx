@@ -30,26 +30,53 @@ import { localizedKeywords, tr } from '../../../products/maka/workbench/app/loca
 import { search } from '../../shared/quick-search';
 import {
   applicationDisplayName,
+  applicationListsEqual,
   applicationSearchTerms,
-  createApplicationListRefresher,
 } from './applications';
+
+const APPLICATION_REFRESH_TTL_MS = 15_000;
 
 const keywords = () =>
   localizedKeywords(['app', 'apps', 'Search applications'], 'launcher.keywords.applications');
 
-function useApplicationList<T>(input: QuickToolInput, load: () => Promise<readonly T[]>) {
+function useApplicationList<T>(
+  input: QuickToolInput,
+  load: () => Promise<readonly T[]>,
+  sameItem: (a: T, b: T) => boolean,
+) {
   const installed = signal<readonly T[]>([]);
-  const refresher = createApplicationListRefresher({
-    load,
-    onData: installed.set,
-    onError: input.report,
-  });
-  cleanup(() => refresher.dispose());
-  refresher.refresh();
-  effect(() => {
-    if (input.visible()) {
-      refresher.refresh();
+  let alive = true;
+  let inFlight = false;
+  let lastLoadedAt: number | null = null;
+
+  const refresh = () => {
+    if (!alive || inFlight) return;
+    if (lastLoadedAt !== null && performance.now() - lastLoadedAt < APPLICATION_REFRESH_TTL_MS) {
+      return;
     }
+    inFlight = true;
+    void load().then(
+      (next) => {
+        inFlight = false;
+        if (!alive) return;
+        lastLoadedAt = performance.now();
+        if (!applicationListsEqual(installed(), next, sameItem)) {
+          installed.set(next);
+        }
+      },
+      (error) => {
+        inFlight = false;
+        if (alive) input.report(error);
+      },
+    );
+  };
+
+  cleanup(() => {
+    alive = false;
+  });
+  refresh();
+  effect(() => {
+    if (input.visible()) refresh();
   });
   return installed;
 }
@@ -92,7 +119,11 @@ function runningActions(
 }
 
 function macItems(input: QuickToolInput, host: ApplicationHost) {
-  const installed = useApplicationList(input, () => host.installedApplications());
+  const installed = useApplicationList(
+    input,
+    () => host.installedApplications(),
+    (a, b) => a.path === b.path && (a.localizedName ?? null) === (b.localizedName ?? null),
+  );
   const iconOf = applicationIcons(host);
   return computed(() =>
     search(installed(), input.query(), keywords(), applicationSearchTerms, true).map(
@@ -136,7 +167,11 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
 }
 
 function windowsItems(input: QuickToolInput, host: ApplicationHost) {
-  const installed = useApplicationList(input, () => host.startMenuApplications());
+  const installed = useApplicationList(
+    input,
+    () => host.startMenuApplications(),
+    (a, b) => a.id === b.id && a.name === b.name,
+  );
   const iconOf = applicationIcons(host);
   return computed(() =>
     search(installed(), input.query(), keywords(), (app) => [app.name], true).map(

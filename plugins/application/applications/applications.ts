@@ -17,8 +17,6 @@
  * under the License.
  */
 
-export const APPLICATION_REFRESH_TTL_MS = 2_000;
-
 export interface InstalledApplicationEntry {
   readonly path: string;
   readonly localizedName?: string | null | undefined;
@@ -43,71 +41,14 @@ export function applicationSearchTerms(app: InstalledApplicationEntry): readonly
   return [localized, fileName];
 }
 
-export interface ApplicationListRefresherOptions<T> {
-  readonly load: () => Promise<T>;
-  readonly onData: (data: T) => void;
-  readonly onError: (error: unknown) => void;
-  readonly ttlMs?: number;
-  readonly now?: () => number;
-}
-
-export interface ApplicationListRefresher {
-  refresh(options?: { readonly force?: boolean }): boolean;
-  dispose(): void;
-}
-
-export function createApplicationListRefresher<T>(
-  options: ApplicationListRefresherOptions<T>,
-): ApplicationListRefresher {
-  const ttlMs = options.ttlMs ?? APPLICATION_REFRESH_TTL_MS;
-  const now = options.now ?? Date.now;
-  let alive = true;
-  let requestId = 0;
-  let inFlightId: number | null = null;
-  let lastSucceededAt: number | null = null;
-
-  return {
-    refresh(refreshOptions) {
-      if (!alive) return false;
-      const force = refreshOptions?.force === true;
-      if (!force) {
-        if (inFlightId !== null) return false;
-        if (lastSucceededAt !== null) {
-          const elapsed = now() - lastSucceededAt;
-          if (elapsed >= 0 && elapsed < ttlMs) return false;
-        }
-      }
-
-      const id = ++requestId;
-      inFlightId = id;
-
-      let task: Promise<T>;
-      try {
-        task = options.load();
-      } catch (error) {
-        if (inFlightId === id) inFlightId = null;
-        if (alive && id === requestId) options.onError(error);
-        return true;
-      }
-
-      void task.then(
-        (data) => {
-          if (inFlightId === id) inFlightId = null;
-          if (!alive || id !== requestId) return;
-          lastSucceededAt = now();
-          options.onData(data);
-        },
-        (error) => {
-          if (inFlightId === id) inFlightId = null;
-          if (!alive || id !== requestId) return;
-          options.onError(error);
-        },
-      );
-      return true;
-    },
-    dispose() {
-      alive = false;
-      inFlightId = null;
-    },
-  };
+export function applicationListsEqual<T>(
+  prev: readonly T[],
+  next: readonly T[],
+  sameItem: (a: T, b: T) => boolean,
+): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (!sameItem(prev[i], next[i])) return false;
+  }
+  return true;
 }
