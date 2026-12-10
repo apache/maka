@@ -20,7 +20,10 @@
 use super::store;
 use maka_event_log::root::{
     FileLease,
-    windows::{create_private_file, open_nofollow, publish_file, validate_private},
+    windows::{
+        create_private_directory, create_private_file, file_identity, open_nofollow,
+        validate_private,
+    },
 };
 use maka_sandbox::{
     account_home,
@@ -34,11 +37,16 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io,
-    os::windows::io::AsRawHandle,
+    mem::{offset_of, size_of},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
-use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_READ, FileRenameInfo,
+    GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle, VOLUME_NAME_GUID,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,7 +135,7 @@ impl Guards {
         let mut targets = Vec::new();
         let result = (|| {
             let (target, pin) = Target::pin_read(&root)?;
-            preflight(&pin, &rules)?;
+            let registry_volume = preflight(&pin, &rules)?;
             targets.push(target);
             pins.push(pin);
             if native {
@@ -137,7 +145,13 @@ impl Guards {
                 pin_writable_ancestors(policy, &root, &mut targets, &mut pins)?;
             }
             for rule in rules {
-                materialize(&root, &rule.path, rule.scope == Scope::Subtree, native)?;
+                materialize(
+                    &root,
+                    registry_volume,
+                    &rule.path,
+                    rule.scope == Scope::Subtree,
+                    native,
+                )?;
                 let (target, pin) = if native {
                     Target::pin_read(&rule.path)?
                 } else {
@@ -192,7 +206,13 @@ impl Guards {
     }
 }
 
-fn materialize(root: &Path, path: &Path, directory: bool, native: bool) -> io::Result<()> {
+fn materialize(
+    root: &Path,
+    registry_volume: Uuid,
+    path: &Path,
+    directory: bool,
+    native: bool,
+) -> io::Result<()> {
     match path.symlink_metadata() {
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -201,16 +221,33 @@ fn materialize(root: &Path, path: &Path, directory: bool, native: bool) -> io::R
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("guard has no parent"))?;
-    materialize(root, parent, true, native)?;
-    let (_identity, _parent) = if native {
+    materialize(root, registry_volume, parent, true, native)?;
+    let (_identity, parent_handle) = if native {
         Target::pin_read(parent)?
     } else {
         Target::pin(parent)?
     };
+    // Keep same-volume staging inside the PSEC-denied registry; cross-volume
+    // targets stage as a sibling in the pinned parent so no-replace rename stays
+    // atomic on one local volume without requiring volume-root write rights.
+    let staging_dir = if volume_identity(&parent_handle)? == registry_volume {
+        root
+    } else {
+        parent
+    };
+    stage_and_publish(root, staging_dir, path, directory)
+}
+
+fn stage_and_publish(
+    root: &Path,
+    staging_dir: &Path,
+    path: &Path,
+    directory: bool,
+) -> io::Result<()> {
     let id = Uuid::new_v4();
     let name = format!("guard-{id}");
     let pending = Pending {
-        source: root.join(format!(".maka-guard-{id}")),
+        source: staging_dir.join(format!(".maka-guard-{id}")),
         destination: path.to_owned(),
         directory,
     };
@@ -219,14 +256,130 @@ fn materialize(root: &Path, path: &Path, directory: bool, native: bool) -> io::R
     // After publication recovery follows only the durable object identity.
     store::publish(root, &format!("{name}.pending.json"), &pending)?;
     if directory {
-        maka_event_log::root::private_directory(&pending.source)?;
+        create_private_directory(&pending.source)?;
     } else {
         create_private_file(&pending.source)?.sync_all()?;
     }
-    let (target, file) = Target::capture(&pending.source)?;
+    let rename_handle = open_for_publish(&pending.source, directory)?;
+    let (target, captured) = Target::capture(&pending.source)?;
+    verify_same_object(&rename_handle, &captured)?;
+    drop(captured);
+    verify_unmodified_staging(&rename_handle, &pending.source, directory)?;
     store::publish(root, &format!("{name}.json"), &target)?;
-    drop(file);
-    publish_file(&pending.source, path)
+    match rename_handle_no_replace(&rename_handle, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            drop(rename_handle);
+            match target.remove_empty()? {
+                Removal::Removed | Removal::Preserved => remove_record(root, &name)?,
+                Removal::InUse => {}
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn open_for_publish(path: &Path, directory: bool) -> io::Result<File> {
+    let file = fs::OpenOptions::new()
+        .access_mode(DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    validate_private(&file)?;
+    if file.metadata()?.is_dir() != directory {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "guard staging object type changed before publication",
+        ));
+    }
+    Ok(file)
+}
+
+fn verify_same_object(first: &File, second: &File) -> io::Result<()> {
+    let a = file_identity(first)?;
+    let b = file_identity(second)?;
+    if a.volume != b.volume || a.index != b.index {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "guard staging object changed before publication",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_unmodified_staging(handle: &File, path: &Path, directory: bool) -> io::Result<()> {
+    if directory {
+        if fs::read_dir(path)?.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "guard staging directory was populated before publication",
+            ));
+        }
+    } else {
+        let id = file_identity(handle)?;
+        if handle.metadata()?.len() != 0 || id.links != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "guard staging file was modified before publication",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically publish the held staging handle to `target` without clobbering an
+/// existing entry, avoiding any path-reopen TOCTOU gap after `Target::capture`.
+fn rename_handle_no_replace(handle: &File, target: &Path) -> io::Result<()> {
+    let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Windows guard target path",
+        ));
+    }
+    let name_bytes = wide
+        .len()
+        .checked_mul(size_of::<u16>())
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guard target path too long"))?;
+    let header_size = offset_of!(FILE_RENAME_INFO, FileName);
+    let total_bytes = wide
+        .len()
+        .checked_add(1)
+        .and_then(|units| units.checked_mul(size_of::<u16>()))
+        .and_then(|bytes| header_size.checked_add(bytes))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guard target path too long"))?;
+    let info_size = u32::try_from(total_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "guard target path too long"))?;
+    let mut buffer = vec![0u64; total_bytes.div_ceil(size_of::<u64>())];
+    // SAFETY: `buffer` is 8-byte aligned (>= align_of::<FILE_RENAME_INFO>())
+    // and holds the fixed header plus the NUL-terminated UTF-16 target path.
+    unsafe {
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).Anonymous = FILE_RENAME_INFO_0 {
+            ReplaceIfExists: false,
+        };
+        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).FileNameLength = name_bytes;
+        let dst = buffer
+            .as_mut_ptr()
+            .cast::<u8>()
+            .add(header_size)
+            .cast::<u16>();
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        *dst.add(wide.len()) = 0;
+        if SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileRenameInfo,
+            buffer.as_ptr().cast(),
+            info_size,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 fn pin_writable_ancestors(
@@ -247,10 +400,10 @@ fn pin_writable_ancestors(
     Ok(())
 }
 
-/// Publishing a placeholder is an atomic, no-replace rename. Check the actual
-/// volume identity of every missing boundary's existing parent before creating
-/// any staging objects, rather than relying on drive letters or copy fallback.
-fn preflight(registry: &File, rules: &[&Rule]) -> io::Result<()> {
+/// Publishing a placeholder requires a local volume supporting persistent file
+/// IDs for crash recovery. Check every missing boundary's existing parent before
+/// creating any staging objects, rather than relying on drive letters.
+fn preflight(registry: &File, rules: &[&Rule]) -> io::Result<Uuid> {
     let registry_volume = volume_identity(registry)?;
     for rule in rules {
         match rule.path.symlink_metadata() {
@@ -268,12 +421,7 @@ fn preflight(registry: &File, rules: &[&Rule]) -> io::Result<()> {
                         ));
                     }
                     let (_, file) = Target::pin_read(parent)?;
-                    if volume_identity(&file)? != registry_volume {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "missing filesystem boundaries require atomic publication from the guard registry on the same volume",
-                        ));
-                    }
+                    let _ = volume_identity(&file)?;
                     break;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -281,7 +429,7 @@ fn preflight(registry: &File, rules: &[&Rule]) -> io::Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(registry_volume)
 }
 
 fn volume_identity(file: &File) -> io::Result<Uuid> {
@@ -557,5 +705,44 @@ mod tests {
             !root.join("missing").exists(),
             "last settlement must collect empty synthetic parents"
         );
+    }
+
+    #[test]
+    fn sibling_staging_publishes_recovers_and_preserves_existing_targets() {
+        let registry_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let registry_canonical = registry_dir.path().canonicalize().unwrap();
+        let workspace_canonical = workspace_dir.path().canonicalize().unwrap();
+        let registry =
+            Path::new(maka_fs_tools::workspace::project::host_path(&registry_canonical).unwrap())
+                .join("guards");
+        let workspace =
+            Path::new(maka_fs_tools::workspace::project::host_path(&workspace_canonical).unwrap());
+        maka_event_log::root::private_directory(&registry).unwrap();
+
+        let dir_target = workspace.join(".maka");
+        let file_target = workspace.join("sentinel.lock");
+        stage_and_publish(&registry, workspace, &dir_target, true).unwrap();
+        stage_and_publish(&registry, workspace, &file_target, false).unwrap();
+        assert!(dir_target.is_dir());
+        assert!(file_target.is_file());
+
+        // Racing against an existing user file must not clobber it or leak staging entries.
+        let existing = workspace.join("existing.txt");
+        fs::write(&existing, "user-data").unwrap();
+        stage_and_publish(&registry, workspace, &existing, false).unwrap();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "user-data");
+        assert!(fs::read_dir(workspace).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".maka-guard-")
+        }));
+
+        collect(&registry).unwrap();
+        assert!(!dir_target.exists());
+        assert!(!file_target.exists());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "user-data");
     }
 }
