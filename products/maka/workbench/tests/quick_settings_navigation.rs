@@ -590,3 +590,80 @@ fn launcher_places_fallbacks_after_regular_matches_and_clears_on_scope_or_empty_
     assert!(!app.shows("Ask Maka"));
     assert!(!app.shows("Quick question"));
 }
+
+#[test]
+fn composer_hero_keeps_position_when_missing_connection_arrives() {
+    for (viewport, os, with_chrome, expected_compact) in [
+        // Exact 640x480 minimum Windows/Linux window: compact() is false (height >= 480)
+        // while 74pt top chrome + header leaves 406pt for Composer.
+        (Size::new(px(640.0), px(480.0)), Os::Windows, true, "no"),
+        (Size::new(px(640.0), px(420.0)), Os::Windows, true, "yes"),
+        (Size::new(px(1200.0), px(800.0)), Os::MacOs, false, "no"),
+    ] {
+        let mut app = fixture_app_with(
+            "tests/fixtures/composer-hero.tsx",
+            viewport,
+            Environment {
+                os,
+                idiom: Idiom::Desktop,
+                ..Environment::default()
+            },
+            false,
+        );
+        app.wait_for(&format!("text:compact:{expected_compact}:chrome:off"))
+            .unwrap();
+        if with_chrome {
+            app.press_key("f3").unwrap();
+            app.wait_for(&format!("text:compact:{expected_compact}:chrome:on"))
+                .unwrap();
+        }
+        app.wait_for("id:composer-hero").unwrap();
+        let hero_before = app
+            .screen()
+            .layout("id:composer-hero")
+            .unwrap()
+            .expect("hero layout");
+        let composer_before = app
+            .screen()
+            .layout("label:Conversation composer")
+            .unwrap()
+            .expect("composer layout");
+
+        app.press_key("f2").unwrap();
+        app.wait_for("role:button[Add a model connection]").unwrap();
+
+        let hero_after = app
+            .screen()
+            .layout("id:composer-hero")
+            .unwrap()
+            .expect("hero layout after missing connection");
+        let composer_after = app
+            .screen()
+            .layout("label:Conversation composer")
+            .unwrap()
+            .expect("composer layout after missing connection");
+        let cta = app
+            .screen()
+            .layout("role:button[Add a model connection]")
+            .unwrap()
+            .expect("CTA layout");
+
+        assert_eq!(
+            hero_after.bounds, hero_before.bounds,
+            "hero moved at {viewport:?} ({os:?})"
+        );
+        assert_eq!(
+            composer_after.bounds, composer_before.bounds,
+            "composer moved at {viewport:?} ({os:?})"
+        );
+        assert!(!cta.hidden && !cta.clipped, "CTA clipped at {viewport:?}");
+        assert!(
+            cta.bounds.origin.y + cta.bounds.size.height <= viewport.height,
+            "CTA overflowed viewport {viewport:?}: {:?}",
+            cta.bounds
+        );
+
+        app.press("role:button[Add a model connection]").unwrap();
+        app.wait_for("text:settings:1").unwrap();
+    }
+}

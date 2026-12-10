@@ -85,7 +85,7 @@ type StorageKey =
 const UNDO_LIMIT = 50;
 type Initialization =
   | { kind: 'uninitialized'; pending: Set<StorageKey> }
-  | { kind: 'loading'; pending: Set<StorageKey> }
+  | { kind: 'loading'; pending: Set<StorageKey>; promise: Promise<void> }
   | { kind: 'ready' };
 type Persistence =
   | { kind: 'idle' }
@@ -345,9 +345,16 @@ function createAppearanceOwner() {
     whenIdle: () => (persistence.kind === 'saving' ? persistence.completion : Promise.resolve()),
     /** Reads the saved choices; settles once they are applied. */
     initialize(): Promise<void> {
-      if (initialization.kind !== 'uninitialized' || !ownTitleBar) return Promise.resolve();
-      initialization = { kind: 'loading', pending: initialization.pending };
-      return Promise.all([
+      if (!ownTitleBar) return Promise.resolve();
+      if (initialization.kind === 'loading') return initialization.promise;
+      if (initialization.kind === 'ready') return Promise.resolve();
+      const pending = initialization.pending;
+      let resolvePromise!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        resolvePromise = resolve;
+      });
+      initialization = { kind: 'loading', pending, promise };
+      void Promise.all([
         restore(THEME, (value) => {
           if (value === 'light' || value === 'dark' || value === 'system') {
             theme.set(value);
@@ -379,7 +386,9 @@ function createAppearanceOwner() {
         }),
       ]).then(() => {
         initialization = { kind: 'ready' };
+        resolvePromise();
       });
+      return promise;
     },
   };
 }
