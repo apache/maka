@@ -103,15 +103,30 @@ export const shapeLimits: Record<ShapeKey, [min: number, max: number]> = {
 export const shapeValue = (look: Look, key: ShapeKey) =>
   look.cssVars.theme[key] ?? defaultShape[key];
 
+/** How a look sets what rests on the panel apart when it has no shadow of its own: `lifted`
+ * draws the window's own elevation, `flat` its lines alone. */
+export type Depth = 'flat' | 'lifted';
+export const depths: Depth[] = ['flat', 'lifted'];
+
 export type Look = {
   /** The preset it started from. */
   base: LookId;
   cssVars: {
     light: LookColors;
     dark: LookColors;
-    theme: { 'font-sans'?: string } & LookShape;
+    theme: { 'font-sans'?: string; depth?: Depth } & LookShape;
   };
 };
+
+/** How `look` (null for the default look) raises what rests on the panel: with its own shadow,
+ * with the window's elevation, or not at all. */
+export type Elevation = 'own' | Depth;
+export const lookElevation = (look: Look | null): Elevation =>
+  !look
+    ? 'lifted'
+    : shapeValue(look, 'shadow-opacity') > 0
+      ? 'own'
+      : (look.cssVars.theme.depth ?? 'lifted');
 
 export type FontChoice = 'system' | 'serif' | 'mono' | 'geometric';
 export const fontChoices: FontChoice[] = ['system', 'serif', 'mono', 'geometric'];
@@ -133,7 +148,7 @@ const look = (
   light: LookColors,
   dark: LookColors,
   font?: Exclude<FontChoice, 'system'>,
-  shape: LookShape = {},
+  shape: LookShape & { depth?: Depth } = {},
 ): Look => ({
   base,
   cssVars: {
@@ -142,11 +157,12 @@ const look = (
     theme: { ...(font ? { 'font-sans': fontFamilies[font] } : {}), ...shape },
   },
 });
-/** The shadow starting points the editor offers, by name. */
-export const shadowPresets = {
-  soft: { 'shadow-y': 2, 'shadow-blur': 12, 'shadow-opacity': 0.08 },
-  hard: { 'shadow-x': 4, 'shadow-y': 4, 'shadow-opacity': 1 },
-} satisfies Record<string, LookShape>;
+/** The hard shadow the editor offers as a starting point. */
+export const hardShadow = {
+  'shadow-x': 4,
+  'shadow-y': 4,
+  'shadow-opacity': 1,
+} satisfies LookShape;
 
 /** Each preset's look; the default is the window's own colors, which `defaultLook` names. */
 export const presetLooks: Record<LookId, Look> = {
@@ -174,21 +190,21 @@ export const presetLooks: Record<LookId, Look> = {
     { background: '#ffffff', foreground: '#0a0a0a', primary: '#0a0a0a', border: '#e5e5e5' },
     { background: '#0a0a0a', foreground: '#ededed', primary: '#ededed', border: '#2a2a2a' },
     undefined,
-    { radius: 6 },
+    { radius: 6, depth: 'flat' },
   ),
   paper: look(
     'paper',
     { background: '#f6f1e5', foreground: '#23201c', primary: '#b5392a', border: '#d9d0bc' },
     { background: '#1d1b18', foreground: '#e9e2d2', primary: '#d4574a', border: '#3a362f' },
     'serif',
-    { radius: 2, 'letter-spacing': 0.5 },
+    { radius: 2, 'letter-spacing': 0.5, depth: 'flat' },
   ),
   morandi: look(
     'morandi',
     { background: '#f1efec', foreground: '#3f3d3b', primary: '#7d8f8a', border: '#ddd9d4' },
     { background: '#2b2a2c', foreground: '#e4e0dc', primary: '#a9bab5', border: '#454347' },
     undefined,
-    { radius: 12, ...shadowPresets.soft },
+    { radius: 12 },
   ),
   terminal: look(
     'terminal',
@@ -207,21 +223,21 @@ export const presetLooks: Record<LookId, Look> = {
       'shadow-color': '#7ce38b',
     },
     'mono',
-    { radius: 0, 'shadow-blur': 8, 'shadow-opacity': 0.25 },
+    { radius: 0, 'shadow-blur': 8, 'shadow-opacity': 0.25, depth: 'flat' },
   ),
   blueprint: look(
     'blueprint',
     { background: '#f7fafd', foreground: '#123a6b', primary: '#1f5fa8', border: '#9db7d6' },
     { background: '#123a6b', foreground: '#eaf2fb', primary: '#9fd3ff', border: '#5c86b8' },
     'mono',
-    { radius: 2, 'letter-spacing': 0.5 },
+    { radius: 2, 'letter-spacing': 0.5, depth: 'flat' },
   ),
   bauhaus: look(
     'bauhaus',
     { background: '#f4f1ea', foreground: '#111111', primary: '#d62b1f', border: '#111111' },
     { background: '#141414', foreground: '#f2efe8', primary: '#f2c12e', border: '#5a5a5a' },
     'geometric',
-    { radius: 0, 'border-width': 2, 'letter-spacing': 0.3 },
+    { radius: 0, 'border-width': 2, 'letter-spacing': 0.3, depth: 'flat' },
   ),
   brutalist: look(
     'brutalist',
@@ -242,7 +258,7 @@ export const presetLooks: Record<LookId, Look> = {
       'shadow-color': '#55555e',
     },
     undefined,
-    { radius: 6, 'border-width': 2, ...shadowPresets.hard },
+    { radius: 6, 'border-width': 2, ...hardShadow, depth: 'flat' },
   ),
 };
 
@@ -251,15 +267,16 @@ const optionalColors = [...derivedColors, 'shadow-color'] as const;
 const blockColorKeys = [...pickedColors, ...optionalColors];
 const sameColors = (a: LookColors, b: LookColors) => colorKeys.every((key) => a[key] === b[key]);
 const outlineKeys = shapeKeys.filter((key) => !key.startsWith('shadow-'));
-/** Whether two looks draw alike: the same colors, font, corners, lines and shadow, from whichever
- * preset. Shadows compare as drawn, so one at no opacity is none. */
+/** Whether two looks draw alike: the same colors, font, corners, lines, shadow and elevation, from
+ * whichever preset. Shadows compare as drawn, so one at no opacity is none. */
 export const sameAppearance = (a: Look, b: Look) =>
   sameColors(a.cssVars.light, b.cssVars.light) &&
   sameColors(a.cssVars.dark, b.cssVars.dark) &&
   a.cssVars.theme['font-sans'] === b.cssVars.theme['font-sans'] &&
   outlineKeys.every((key) => shapeValue(a, key) === shapeValue(b, key)) &&
   lookShadow(a, false) === lookShadow(b, false) &&
-  lookShadow(a, true) === lookShadow(b, true);
+  lookShadow(a, true) === lookShadow(b, true) &&
+  lookElevation(a) === lookElevation(b);
 /** Whether two looks, or the absence of one, are the same. */
 export const sameLook = (a: Look | null, b: Look | null) =>
   a === b || (!!a && !!b && a.base === b.base && sameAppearance(a, b));
@@ -298,6 +315,10 @@ export function readLook(value: unknown): Look | null {
   )
     return null;
   const font = saved.cssVars.theme?.['font-sans'];
+  // A look saved before depth was kept has its preset's.
+  const depth = depths.includes(saved.cssVars.theme?.depth as Depth)
+    ? saved.cssVars.theme.depth
+    : presetLooks[saved.base].cssVars.theme.depth;
   return {
     base: saved.base,
     cssVars: {
@@ -305,6 +326,7 @@ export function readLook(value: unknown): Look | null {
       dark: { ...saved.cssVars.dark },
       theme: {
         ...(typeof font === 'string' && font.trim() ? { 'font-sans': font } : {}),
+        ...(depth ? { depth } : {}),
         ...readShape(saved.cssVars.theme),
       },
     },
@@ -351,8 +373,9 @@ export function readThemeBlock(value: unknown): ThemeBlock | null {
   const theme: Record<string, unknown> = { ...preset.cssVars.theme };
   for (const [key, field] of Object.entries(fields ?? {})) {
     const limits = Object.hasOwn(shapeLimits, key) ? shapeLimits[key as ShapeKey] : undefined;
-    if (field === null && (key === 'font-sans' || limits)) delete theme[key];
+    if (field === null && (key === 'font-sans' || key === 'depth' || limits)) delete theme[key];
     else if (key === 'font-sans' && typeof field === 'string' && field.trim()) theme[key] = field;
+    else if (key === 'depth' && depths.includes(field as Depth)) theme[key] = field;
     else if (limits && typeof field === 'number' && field >= limits[0] && field <= limits[1])
       theme[key] = field;
     else ignored++;
@@ -515,6 +538,7 @@ export type LookTokens = {
   actionHover: string;
   onAction: string;
   brand: string;
+  highlight: string;
 };
 
 // A look's colors are never changed in place, so each set is derived once however many views
@@ -556,6 +580,9 @@ function deriveTokens(colors: LookColors): LookTokens {
     // A look leads with its ink, as the default does, and marks itself with its own accent.
     ...actionTokens(text, content),
     brand: accent,
+    // Light along a lifted surface's top edge: on a tinted background a tint of it, so the edge
+    // reads as lit rather than as a white line.
+    highlight: dark ? '#ffffff11' : mix(content, '#ffffff', 0.6),
   };
 }
 

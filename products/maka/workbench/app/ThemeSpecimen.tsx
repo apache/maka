@@ -20,7 +20,15 @@
 import { Text, View } from 'nsh';
 import { tr } from './locale';
 import type { Look } from './look';
-import { codeTextStyle, lookColors, lookShape, secondaryTextStyle, fontWeights } from './ui';
+import {
+  codeTextStyle,
+  fontWeights,
+  lookColors,
+  lookDepth,
+  lookShape,
+  PILL,
+  secondaryTextStyle,
+} from './ui';
 
 /** A piece of a conversation in a look, in the appearance in effect or the one `dark` names:
  * what the settings page has none of.
@@ -29,6 +37,7 @@ import { codeTextStyle, lookColors, lookShape, secondaryTextStyle, fontWeights }
 export function Specimen(props: { look(): Look | null; compact?: boolean; dark?: boolean }) {
   const C = lookColors(props.look, props.dark);
   const { radius, lineWidth, letterSpacing, raisedShadow } = lookShape(props.look, props.dark);
+  const { sheetElevation } = lookDepth(props.look, props.dark);
   const sampleTextStyle = () => ({
     ...secondaryTextStyle,
     fontFamily: props.look()?.cssVars.theme['font-sans'] ?? 'system-ui',
@@ -49,7 +58,7 @@ export function Specimen(props: { look(): Look | null; compact?: boolean; dark?:
           backgroundColor: C.sheet,
           borderWidth: lineWidth(),
           borderColor: C.lineSoft,
-          ...raisedShadow(),
+          ...sheetElevation(),
         }}
       >
         {line(tr('Can you check this function?'), C.text)}
@@ -83,7 +92,7 @@ export function Specimen(props: { look(): Look | null; compact?: boolean; dark?:
             borderWidth: lineWidth(),
             borderColor: C.line,
             backgroundColor: C.background,
-            ...raisedShadow(),
+            ...sheetElevation(),
           }}
         >
           {line(tr('Write a reply…'), C.muted)}
@@ -93,7 +102,7 @@ export function Specimen(props: { look(): Look | null; compact?: boolean; dark?:
             style={{
               paddingHorizontal: 12,
               paddingVertical: 6,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               backgroundColor: C.action,
               ...raisedShadow(),
             }}
@@ -105,7 +114,7 @@ export function Specimen(props: { look(): Look | null; compact?: boolean; dark?:
               style={{
                 paddingHorizontal: 12,
                 paddingVertical: 6,
-                borderRadius: radius(8),
+                borderRadius: radius(PILL),
                 borderWidth: lineWidth(),
                 borderColor: C.line,
               }}

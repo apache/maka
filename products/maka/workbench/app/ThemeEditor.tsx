@@ -41,6 +41,7 @@ import {
   fontChoice,
   fontChoices,
   fontFamilies,
+  lookElevation,
   lookIds,
   lookShadow,
   lookTokens,
@@ -52,11 +53,12 @@ import {
   readThemeBlock,
   sameLook,
   scaledRadius,
-  shadowPresets,
+  hardShadow,
   shapeLimits,
   shapeValue,
   unchanged,
   writeThemeBlock,
+  type Depth,
   type FontChoice,
   type Look,
   type LookColor,
@@ -232,7 +234,7 @@ export function ThemeEditor() {
       <SettingsSection title={tr('Shape')}>
         <ShapeRows picking={picking} />
       </SettingsSection>
-      <SettingsSection title={tr('Shadow')}>
+      <SettingsSection title={tr('Depth')}>
         <ShadowRows picking={picking} />
       </SettingsSection>
       <SettingsSection title={tr('Font')}>
@@ -775,7 +777,7 @@ function ShapeRows(props: { picking: Picking }) {
   );
 }
 
-type ShadowChoice = 'none' | 'soft' | 'hard' | 'custom';
+type ShadowChoice = Depth | 'hard' | 'custom';
 const shadowKeys: ShapeKey[] = [
   'shadow-x',
   'shadow-y',
@@ -784,19 +786,22 @@ const shadowKeys: ShapeKey[] = [
   'shadow-opacity',
 ];
 const shadowLabel = (choice: ShadowChoice) =>
-  ({ none: tr('None'), soft: tr('Soft'), hard: tr('Hard'), custom: tr('Custom') })[choice];
-/** The starting point a look's shadow is, or custom once changed from one. */
+  ({ flat: tr('Flat'), lifted: tr('Lifted'), hard: tr('Hard'), custom: tr('Custom') })[choice];
+/** How a look sets things apart: flat or lifted without a shadow of its own, else the starting
+ * point its shadow is, or custom once changed from it. */
 function shadowChoice(look: Look): ShadowChoice {
-  if (shapeValue(look, 'shadow-opacity') <= 0) return 'none';
-  const matches = (start: LookShape) =>
-    shadowKeys.every((key) => shapeValue(look, key) === (start[key] ?? 0));
-  return matches(shadowPresets.soft) ? 'soft' : matches(shadowPresets.hard) ? 'hard' : 'custom';
+  const elevation = lookElevation(look);
+  if (elevation !== 'own') return elevation;
+  const hard: LookShape = hardShadow;
+  return shadowKeys.every((key) => shapeValue(look, key) === (hard[key] ?? 0)) ? 'hard' : 'custom';
 }
-/** The shown look with its shadow started over: none, a soft one, or a hard one in the text's
+/** The shown look with its shadow started over: none, flat or lifted, or a hard one in the text's
  * color (a dark gray on a dark background). */
 function withShadow(choice: Exclude<ShadowChoice, 'custom'>): Look {
   const cleared = Object.fromEntries(shadowKeys.map((key) => [key, undefined]));
-  const look = withTheme({ ...cleared, ...(choice === 'none' ? {} : shadowPresets[choice]) });
+  const look = withTheme(
+    choice === 'hard' ? { ...cleared, ...hardShadow } : { ...cleared, depth: choice },
+  );
   const color = (colors: Look['cssVars']['light']) => {
     const { 'shadow-color': _, ...rest } = colors;
     if (choice !== 'hard') return rest;
@@ -822,11 +827,11 @@ function withShadowColor(value: string): Look {
 function ShadowRows(props: { picking: Picking }) {
   const choice = () => shadowChoice(appearance.shown());
   const choices = (): ShadowChoice[] =>
-    choice() === 'custom' ? ['none', 'soft', 'hard', 'custom'] : ['none', 'soft', 'hard'];
+    choice() === 'custom' ? ['flat', 'lifted', 'hard', 'custom'] : ['flat', 'lifted', 'hard'];
   return (
     <>
       <SettingsSelect
-        label={tr('Shadow')}
+        label={tr('Depth')}
         value={choice()}
         choices={choices().map((value) => ({ value, title: shadowLabel(value) }))}
         change={(value) => {
@@ -834,7 +839,7 @@ function ShadowRows(props: { picking: Picking }) {
             appearance.changeLook(withShadow(value as Exclude<ShadowChoice, 'custom'>), true);
         }}
       />
-      <If when={choice() !== 'none'}>
+      <If when={choice() === 'hard' || choice() === 'custom'}>
         <ShapeSlider
           label={tr('Horizontal offset')}
           shape="shadow-x"
