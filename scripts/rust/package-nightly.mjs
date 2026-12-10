@@ -940,47 +940,47 @@ export async function smokeTestBuiltBinaries({ binary, shell, worker }) {
   }
 }
 
-async function packageHeadlessLinux({ binary, archiveName, notices, output, repositoryRoot }) {
-  const stage = await mkdtemp(join(tmpdir(), 'maka-headless-stage-'));
-  try {
-    const dir = join(stage, 'maka');
-    await mkdir(dir);
-    const cli = join(dir, 'maka');
-    const worker = join(dir, 'maka-python-worker');
-    for (const [src, dst] of [
-      [binary, cli],
-      [join(dirname(binary), 'maka-python-worker'), worker],
-    ]) {
-      await copyFile(src, dst, constants.COPYFILE_FICLONE);
-      await chmod(dst, 0o755);
-      const { stdout } = await run('readelf', ['-d', dst], {
-        env: { ...process.env, LC_ALL: 'C' },
-      });
-      const needed = Array.from(
-        stdout.matchAll(/\(NEEDED\)[^\n]*\[([^\]]+)\]/gu),
-        ([, lib]) => lib,
-      );
-      console.log(`${dst} DT_NEEDED: ${needed.join(', ')}`);
-      const baseline =
-        /^(?:lib(?:c|m|pthread|rt|dl|util|resolv|gcc_s|stdc\+\+)|ld-linux-(?:x86-64|aarch64))\.so\.\d+$/u;
-      for (const soname of needed) {
-        if (!baseline.test(soname)) {
-          throw new Error(`Headless Linux runtime ${dst} requires ${soname}`);
-        }
+async function stageHeadlessLinux(binary, stage) {
+  const dir = join(stage, 'maka');
+  await mkdir(dir, { recursive: true });
+  // The desktop Cargo build uses the same output names in the shared target directory.
+  for (const [src, name] of [
+    [binary, 'maka'],
+    [join(dirname(binary), 'maka-python-worker'), 'maka-python-worker'],
+  ]) {
+    const dst = join(dir, name);
+    await copyFile(src, dst, constants.COPYFILE_FICLONE);
+    await chmod(dst, 0o755);
+  }
+}
+
+async function packageHeadlessLinux({ stage, archiveName, notices, output, repositoryRoot }) {
+  const dir = join(stage, 'maka');
+  const cli = join(dir, 'maka');
+  const worker = join(dir, 'maka-python-worker');
+  for (const dst of [cli, worker]) {
+    const { stdout } = await run('readelf', ['-d', dst], {
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+    const needed = Array.from(stdout.matchAll(/\(NEEDED\)[^\n]*\[([^\]]+)\]/gu), ([, lib]) => lib);
+    console.log(`${dst} DT_NEEDED: ${needed.join(', ')}`);
+    const baseline =
+      /^(?:lib(?:c|m|pthread|rt|dl|util|resolv|gcc_s|stdc\+\+)|ld-linux-(?:x86-64|aarch64))\.so\.\d+$/u;
+    for (const soname of needed) {
+      if (!baseline.test(soname)) {
+        throw new Error(`Headless Linux runtime ${dst} requires ${soname}`);
       }
     }
-    await copyLegal(repositoryRoot, notices, dir);
-    await run(cli, ['host', 'init', '--root', join(stage, 'root')], { timeout: 30_000 });
-    await run(cli, ['terminal-shell', '--help'], { timeout: 15_000 });
-    await smokeTestBuiltBinaries({ binary: cli, worker });
-    const outDir = resolve(output);
-    await mkdir(outDir, { recursive: true });
-    const archive = join(outDir, archiveName);
-    await run('tar', ['-czf', archive, '-C', stage, 'maka']);
-    return archive;
-  } finally {
-    await rm(stage, { recursive: true, force: true });
   }
+  await copyLegal(repositoryRoot, notices, dir);
+  await run(cli, ['host', 'init', '--root', join(stage, 'root')], { timeout: 30_000 });
+  await run(cli, ['terminal-shell', '--help'], { timeout: 15_000 });
+  await smokeTestBuiltBinaries({ binary: cli, worker });
+  const outDir = resolve(output);
+  await mkdir(outDir, { recursive: true });
+  const archive = join(outDir, archiveName);
+  await run('tar', ['-czf', archive, '-C', stage, 'maka']);
+  return archive;
 }
 
 async function assembleNotices(repositoryRoot, v8NoticesText, outPath) {
@@ -1069,19 +1069,36 @@ export async function buildAndPackageNightly({
     const noticesPath = join(stage, 'THIRD_PARTY_NOTICES.txt');
     await assembleNotices(repositoryRoot, v8.notices, noticesPath);
     let headlessArchive;
+    let binary;
     if (info.os === 'linux') {
-      const { binary } = await buildCli({ ...buildOptions, headless: true });
+      const headless = await buildCli({ ...buildOptions, headless: true });
+      const headlessStage = join(stage, 'headless');
+      await stageHeadlessLinux(headless.binary, headlessStage);
       const platform = `linux-${triple.split('-')[0]}-headless`;
-      headlessArchive = await packageHeadlessLinux({
-        binary,
-        archiveName: updaterArchiveMap(channel, version)[platform],
-        notices: noticesPath,
-        output,
-        repositoryRoot,
-      });
+      const [desktop, archive] = await Promise.allSettled([
+        buildCli(buildOptions),
+        packageHeadlessLinux({
+          stage: headlessStage,
+          archiveName: updaterArchiveMap(channel, version)[platform],
+          notices: noticesPath,
+          output,
+          repositoryRoot,
+        }),
+      ]);
+      if (desktop.status === 'rejected' && archive.status === 'rejected') {
+        throw new AggregateError(
+          [desktop.reason, archive.reason],
+          'Linux distribution build failed',
+        );
+      }
+      if (desktop.status === 'rejected') throw desktop.reason;
+      if (archive.status === 'rejected') throw archive.reason;
+      binary = desktop.value.binary;
+      headlessArchive = archive.value;
+    } else {
+      ({ binary } = await buildCli(buildOptions));
     }
 
-    const { binary } = await buildCli(buildOptions);
     const produced = await packageNightly({
       target,
       version,
