@@ -24,13 +24,22 @@ use maka_host_runtime::application::host::{
     protocol::{Request, Response},
     remote_access::{
         BuiltinServerBlockedReason, BuiltinServerConfig, BuiltinServerInviteRequest,
-        BuiltinServerInviteRole, BuiltinServerState, JoinServer, RemoteAccessUpdate, ServerTrust,
+        BuiltinServerInviteRole, BuiltinServerState, JoinServer, RemoteAccessStatus,
+        RemoteAccessUpdate, ServerTrust,
     },
 };
 use nsh_core::{JsonValue, prelude::Instance};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, to_value};
 use std::sync::Arc;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopRemoteAccessStatus {
+    #[serde(flatten)]
+    status: RemoteAccessStatus,
+    local_computer_name: String,
+}
 
 pub(super) enum Action {
     Status { invite_id: Option<String> },
@@ -367,7 +376,10 @@ pub(super) async fn control(
         };
         let response = client.local_owner_control(request).await?;
         match response {
-            Response::RemoteAccessStatus(value) => to_value(value?),
+            Response::RemoteAccessStatus(value) => to_value(DesktopRemoteAccessStatus {
+                status: value?,
+                local_computer_name: default_host_name(),
+            }),
             Response::RemoteAccessUpdated(value) => to_value(value?),
             Response::BuiltinServerStatus(value) | Response::BuiltinServerUpdated(value) => {
                 to_value(value?)
