@@ -53,8 +53,8 @@ import type {
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
+import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import { delayed } from '../../../../products/maka/workbench/app/delayed';
-import { isExpectedDisconnect } from '../../../../products/maka/workbench/app/expectedDisconnect';
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
 import {
   createText,
@@ -5833,7 +5833,7 @@ export function Conversation(props: ConversationProps) {
     interactions,
     executionWaitMessage,
     reconnecting: () =>
-      transcriptStatus() === 'failed' && !props.connectionLost() && !isExpectedDisconnect(),
+      transcriptStatus() === 'failed' && !props.connectionLost() && !appUpdater.isInstalling(),
     reconnect: () => retryTranscript(sessionId),
     attachmentMetadataFailed,
     retryAttachmentMetadata: () => retryAttachmentMetadata(sessionId),

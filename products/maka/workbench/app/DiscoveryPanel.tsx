@@ -37,8 +37,8 @@ import type {
   ThinkingLevel,
   SettingsModelChoice,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { appUpdater } from './appUpdater';
 import type { Host } from './host';
-import { isExpectedDisconnect } from './expectedDisconnect';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { createText, errorText, UiError, renderText, message } from './text';
 import {
@@ -1172,9 +1172,9 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
           </Text>
         </If>
       </Scroll>
-      <If when={Boolean(error() || (!isExpectedDisconnect() && watchError()))}>
+      <If when={Boolean(error() || (!appUpdater.isInstalling() && watchError()))}>
         <Text style={{ ...captionTextStyle, color: C.danger }}>
-          {renderText(error() || (isExpectedDisconnect() ? '' : watchError()))}
+          {renderText(error() || (appUpdater.isInstalling() ? '' : watchError()))}
         </Text>
       </If>
       <If when={editing() && platform.idiom !== 'terminal'}>

@@ -35,7 +35,7 @@ import {
   type ScrollRef,
 } from 'nsh';
 import { MenuItem } from 'nsh/base';
-import { isExpectedDisconnect } from './expectedDisconnect';
+import { appUpdater } from './appUpdater';
 import type {
   AgentCreated,
   AgentRoomHistoryPage,
@@ -741,7 +741,7 @@ export function createRoomWorkspace(options: {
           >
             <If
               when={
-                !isExpectedDisconnect() && Boolean(browser.error()) && filteredRooms().length > 0
+                !appUpdater.isInstalling() && Boolean(browser.error()) && filteredRooms().length > 0
               }
             >
               <InlineCallout
@@ -831,7 +831,7 @@ export function createRoomWorkspace(options: {
             </If>
             <If
               when={
-                !isExpectedDisconnect() &&
+                !appUpdater.isInstalling() &&
                 Boolean(browser.error()) &&
                 filteredRooms().length === 0 &&
                 !browser.loading()
@@ -2410,7 +2410,7 @@ export function RoomTimeline(props: {
         members={members}
         waitingMembers={waitingMembers}
         promptHistory={promptHistory}
-        streamError={() => (isExpectedDisconnect() ? '' : error())}
+        streamError={() => (appUpdater.isInstalling() ? '' : error())}
         retryStream={() => {
           error.set('');
           if (streamBroken()) void start(true);

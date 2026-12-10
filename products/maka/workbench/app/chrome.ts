@@ -20,10 +20,9 @@
 // The window around the workbench on a graphical desktop: the headers along
 // the top edge are its title bar, and the application menu holds the
 // workbench's commands. Terminals keep their own title and menus.
-import { cleanup, computed, effect, platform } from 'nsh';
+import { cleanup, computed, effect, host, platform } from 'nsh';
 import { currentWindow, isAvailable, Menu, type MenuItem, titleBar } from 'nsh/desktop';
 import { appUpdater } from './appUpdater';
-import { desktopQuit } from './expectedDisconnect';
 import { tr } from './locale';
 
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
@@ -214,7 +213,7 @@ export function applicationMenu(actions: MenuActions) {
     const quit = {
       label: tr('Quit Maka'),
       shortcut: 'mod+q',
-      onSelect: () => void desktopQuit.requestQuit(),
+      onSelect: () => host.post('desktop.quit'),
     };
     const updateItem = (): MenuItem | false => {
       switch (updateMenuState()) {

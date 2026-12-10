@@ -52,7 +52,7 @@ import {
 import { DesktopLeaseDialog } from './DesktopLeaseDialog';
 import { openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { LOADING_DELAY_MS, LoadingState } from './Loading';
-import { desktopQuit, isUnexpectedDisconnect } from './expectedDisconnect';
+import { appUpdater } from './appUpdater';
 import { nativeDesktop } from './nativeDesktop';
 
 function BrandBootState() {
@@ -102,7 +102,7 @@ function BrandBootState() {
 
 function Bootstrap() {
   installWorkbenchLocaleCatalog();
-  desktopQuit.init();
+  appUpdater.init();
   nativeDesktop();
   const restored = signal(false);
   void initializeAppearance().then(() => restored.set(true));
@@ -115,7 +115,7 @@ function Bootstrap() {
   const plugins = createPlugins();
   const bootstrapUpdateError = () => {
     const reason = plugins.runtime.updateError();
-    return isUnexpectedDisconnect(reason) ? reason : null;
+    return reason !== null && !appUpdater.isInstalling() ? reason : null;
   };
   return (
     <View style={{ flex: 1, minHeight: 0 }}>

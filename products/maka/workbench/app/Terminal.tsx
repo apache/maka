@@ -19,7 +19,7 @@
 
 import { FloatingNoticeCapsule, RegionEmptyError } from './Feedback';
 import { Button, radius, textTooltip, fontSizes, fontWeights } from './ui';
-import { isExpectedDisconnect } from './expectedDisconnect';
+import { appUpdater } from './appUpdater';
 import { errorText, renderText } from './text';
 import { toast } from './toastStore';
 import {
@@ -438,11 +438,11 @@ export function Terminal(props: { model: TerminalModel }) {
     model.entry().result.mode === 'pipes' ? pipes().length > 0 : model.version() > 0;
   const needsRetry = () => model.state() === 'failed' || model.control() === 'refused';
   const unreadable = () =>
-    !isExpectedDisconnect() &&
+    !appUpdater.isInstalling() &&
     !hasOutput() &&
     (model.state() === 'failed' || (Boolean(model.error()) && model.state() !== 'live'));
   const overlayMessage = () =>
-    isExpectedDisconnect()
+    appUpdater.isInstalling()
       ? ''
       : model.error() ||
         (model.state() === 'unavailable'

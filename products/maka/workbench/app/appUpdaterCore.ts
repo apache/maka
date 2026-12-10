@@ -346,6 +346,8 @@ export function createAppUpdaterWithSignal(
     return current.countdown ?? null;
   };
 
+  const isInstalling = () => snapshot()?.status === 'installing';
+
   const progressPercent = () => {
     const progress = snapshot()?.progress;
     if (!progress || !progress.total || progress.total <= 0) return null;
@@ -367,6 +369,7 @@ export function createAppUpdaterWithSignal(
     cancelScheduledRestart,
     openDownload,
     sidebarVisible,
+    isInstalling,
     progressPercent,
   };
 }

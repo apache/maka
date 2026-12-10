@@ -71,7 +71,6 @@ import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
 import { settingsValue } from './settingsOperations';
 import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
-import { desktopQuit, isExpectedDisconnect, isUnexpectedDisconnect } from './expectedDisconnect';
 import {
   createHostQuickToolsDeployment,
   createQuickTools,
@@ -198,7 +197,6 @@ function App(
   },
 ) {
   appUpdater.init();
-  desktopQuit.init();
   const { context, runtime } = props;
   const configuration = context.configuration as unknown as Configuration;
   const saved = context.restored as SavedRoot | null;
@@ -530,7 +528,7 @@ function App(
   };
   const settingsPendingError = () => {
     const err = settingsPendingRuntime()?.updateError() ?? null;
-    return isUnexpectedDisconnect(err) ? err : null;
+    return err !== null && !appUpdater.isInstalling() ? err : null;
   };
   const session = signal<ConversationSessionHandle | null>(null);
   windowTitle(() =>
@@ -1794,7 +1792,7 @@ function App(
     if (platform.idiom === 'terminal') return;
     currentLocale();
     const reason = runtime.updateError();
-    if (!isUnexpectedDisconnect(reason)) {
+    if (reason === null || appUpdater.isInstalling()) {
       toast.dismiss(CONNECTION_TOAST_ID);
       return;
     }
@@ -1993,7 +1991,7 @@ function App(
     paneVisible: conversationPaneVisible,
     blocked,
     connectionLost: () =>
-      !isExpectedDisconnect() &&
+      !appUpdater.isInstalling() &&
       (viewRuntime()?.updateError() != null || (!isLocal() && !currentRoot()?.connected)),
     openSession,
     openSettings(model, page) {
@@ -2157,7 +2155,7 @@ function App(
       visible: () => shell.visible() && sides().indexOf(pane) < sideRoom(),
       paneVisible: () => conversationPaneVisible() && sides().indexOf(pane) < sideRoom(),
       blocked,
-      connectionLost: () => isUnexpectedDisconnect(runtime.updateError()),
+      connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
       openSession: (id) => openSide(pane, id),
       openSettings: shell.openSettings,
       sidebarShown: () => true,
@@ -2349,7 +2347,7 @@ function App(
     ...shell,
     fleet,
     sessionId: () => (isLocal() ? selected() : null),
-    connectionLost: () => isUnexpectedDisconnect(runtime.updateError()),
+    connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
     openSession: (id) => openSessionOn(localRootId, id),
     get openBeside() {
       return isLocal() && platform.idiom !== 'terminal' && sideRoom() > 0 ? openBeside : undefined;
@@ -2969,7 +2967,13 @@ function App(
           </View>
         </WorkspaceSurface>
       </If>
-      <If when={platform.idiom === 'terminal' && isUnexpectedDisconnect(runtime.updateError())}>
+      <If
+        when={
+          platform.idiom === 'terminal' &&
+          runtime.updateError() !== null &&
+          !appUpdater.isInstalling()
+        }
+      >
         <View
           style={{
             flexDirection: 'row',

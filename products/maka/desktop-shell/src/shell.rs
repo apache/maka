@@ -24,16 +24,6 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 pub(crate) const APP_ID: &str = "org.apache.maka.desktop";
-pub(crate) const WILL_QUIT_EVENT: &str = "desktop.willQuit";
-
-/// Shared slot holding the active workbench's HostChannel for shell-to-JS events.
-pub(crate) type ShellEvents = Arc<Mutex<Option<HostChannel>>>;
-
-pub(crate) fn emit_will_quit(events: &Mutex<Option<HostChannel>>) {
-    if let Some(channel) = events.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let _ = channel.send(WILL_QUIT_EVENT, JsonValue::Bool(true));
-    }
-}
 pub(crate) const TITLE: &str = "Maka";
 /// The narrowest layout the workbench folds its sidebar for.
 pub(crate) const MIN_SIZE: (f32, f32) = (640., 480.);
@@ -67,7 +57,7 @@ pub(crate) struct Shell {
     text_size: tokio::sync::mpsc::UnboundedSender<f32>,
     font_weight: tokio::sync::mpsc::UnboundedSender<i16>,
     /// The loaded workbench's host channel for shell events.
-    pub(crate) events: ShellEvents,
+    pub(crate) events: Arc<Mutex<Option<HostChannel>>>,
     #[cfg(windows)]
     pub(crate) launcher_ctrl: Arc<std::sync::atomic::AtomicBool>,
     updater: Option<Arc<crate::updater::Controller>>,
@@ -124,14 +114,8 @@ impl Shell {
             .context
             .with(maka_workbench::Foreground(self.foreground.clone()));
         let exit = self.exit.clone();
-        let quit_events = Arc::clone(&self.events);
-        config.host.handle("desktop.quit", move |call| {
-            emit_will_quit(&quit_events);
-            if exit.send(()).is_ok() {
-                call.resolve(JsonValue::Null);
-            } else {
-                call.reject("the window is closing");
-            }
+        config.host.handle("desktop.quit", move |_| {
+            let _ = exit.send(());
         });
         let folder = self.folder.clone();
         config.host.handle("workspace.chooseFolder", move |call| {
@@ -326,72 +310,8 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Shell, WILL_QUIT_EVENT, emit_will_quit, parse_font_weight_offset};
-    use nsh_core::{ApproxTextEngine, JsonValue, MountBatch, MountItem, element::Root, prelude::*};
-    use nsh_engine::{App, Engine, EngineConfig, HostChannel, MountSink};
+    use super::parse_font_weight_offset;
     use serde_json::json;
-    use std::sync::{Mutex, mpsc};
-    use std::time::{Duration, Instant};
-    use tokio::sync::watch;
-
-    struct ChannelSink(mpsc::Sender<MountBatch>);
-
-    impl MountSink for ChannelSink {
-        fn submit(&self, batch: MountBatch) {
-            let _ = self.0.send(batch);
-        }
-    }
-
-    #[component]
-    fn WillQuitEventProbe() -> impl IntoElement {
-        let heard = signal(String::from("none"));
-        on_host_event(WILL_QUIT_EVENT, move |payload: &JsonValue| {
-            heard.set(payload.to_string());
-        });
-        view().child(text(move || format!("willQuit={}", heard.get())))
-    }
-
-    #[component]
-    fn DesktopQuitCallProbe() -> impl IntoElement {
-        let heard = signal(String::from("none"));
-        let call_result = signal(String::from("pending"));
-        on_host_event(WILL_QUIT_EVENT, move |payload: &JsonValue| {
-            heard.set(payload.to_string());
-        });
-        spawn(async move {
-            let outcome = match host_call("desktop.quit", JsonValue::Null).await {
-                Ok(value) => format!("ok:{value}"),
-                Err(error) => format!("err:{error}"),
-            };
-            call_result.set(outcome);
-        });
-        view().child(text(move || {
-            format!("willQuit={};call={}", heard.get(), call_result.get())
-        }))
-    }
-
-    fn wait_for_text(rx: &mpsc::Receiver<MountBatch>, expected: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut seen = Vec::new();
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(remaining) {
-                Ok(batch) => {
-                    for item in batch.items {
-                        if let MountItem::Text { text, .. } = item {
-                            let value = text.text.to_string();
-                            if value.contains(expected) {
-                                return;
-                            }
-                            seen.push(value);
-                        }
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        panic!("timed out waiting for {expected:?}; saw {seen:?}");
-    }
 
     #[test]
     fn parse_font_weight_offset_validates_integer_bounds() {
@@ -417,42 +337,5 @@ mod tests {
         assert_eq!(parse_font_weight_offset(&json!({ "offset": 100.5 })), None);
         assert_eq!(parse_font_weight_offset(&json!({ "offset": "100" })), None);
         assert_eq!(parse_font_weight_offset(&json!({})), None);
-    }
-
-    #[test]
-    fn emit_will_quit_is_safe_without_attached_channel() {
-        let events: Mutex<Option<HostChannel>> = Mutex::new(None);
-        emit_will_quit(&events);
-        assert!(events.lock().unwrap().is_none());
-    }
-
-    #[test]
-    fn emit_will_quit_delivers_event_and_payload_to_attached_app() {
-        assert_eq!(WILL_QUIT_EVENT, "desktop.willQuit");
-        let (_fg_tx, fg_rx) = watch::channel(true);
-        let (shell, _requests) = Shell::new(fg_rx);
-        let root =
-            Root::of::<WillQuitEventProbe>().capabilities_json(r#"{ "host": ["desktop.*"] }"#);
-        let config = shell.attach(EngineConfig::new(App::Rust(root)));
-        let (tx, rx) = mpsc::channel();
-        let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
-        wait_for_text(&rx, "willQuit=none");
-        emit_will_quit(&shell.events);
-        wait_for_text(&rx, "willQuit=true");
-        drop(engine);
-    }
-
-    #[test]
-    fn desktop_quit_handler_emits_will_quit_notifies_exits_and_resolves_call() {
-        let (_fg_tx, fg_rx) = watch::channel(true);
-        let (shell, mut requests) = Shell::new(fg_rx);
-        let root =
-            Root::of::<DesktopQuitCallProbe>().capabilities_json(r#"{ "host": ["desktop.*"] }"#);
-        let config = shell.attach(EngineConfig::new(App::Rust(root)));
-        let (tx, rx) = mpsc::channel();
-        let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
-        wait_for_text(&rx, "willQuit=true;call=ok:null");
-        assert_eq!(requests.exits.try_recv(), Ok(()));
-        drop(engine);
     }
 }

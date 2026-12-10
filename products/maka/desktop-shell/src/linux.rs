@@ -22,7 +22,7 @@
 use crate::{
     host::{self, Connection, Root},
     placement::Placement,
-    shell::{APP_ID, MIN_SIZE, Requests, SIZE, Shell, ShellEvents, TITLE, emit_will_quit},
+    shell::{APP_ID, MIN_SIZE, Requests, SIZE, Shell, TITLE},
 };
 use gtk::{gio, glib, prelude::*};
 use maka_workbench::{
@@ -121,7 +121,6 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
             placement,
             view: view.clone(),
             detach: closing.clone(),
-            events: shell.events.clone(),
         });
         restore_when_tray_lost(&window, &quit);
         let closing = quit.clone();
@@ -168,7 +167,6 @@ struct Quit {
     placement: Placement,
     view: Rc<AppView>,
     detach: Detach,
-    events: ShellEvents,
 }
 impl Quit {
     fn close_request(&self, window: &gtk::ApplicationWindow) -> glib::Propagation {
@@ -189,7 +187,6 @@ impl Quit {
         if self.residency.replace(Residency::Quitting) == Residency::Quitting {
             return;
         }
-        emit_will_quit(&self.events);
         self.detach.mark_quitting();
         let app = window
             .application()

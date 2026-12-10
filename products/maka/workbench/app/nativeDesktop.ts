@@ -20,7 +20,6 @@
 import { cleanup, effect, host, platform } from 'nsh';
 import { Application, currentWindow, isAvailable, Tray } from 'nsh/desktop';
 import { appearance } from './appearance';
-import { desktopQuit } from './expectedDisconnect';
 import { tr } from './locale';
 
 /** The Bootstrap owner outlives replaceable UI contributions. */
@@ -48,7 +47,7 @@ export function nativeDesktop() {
       menu: [
         { label: tr('Open Maka'), onSelect: () => main.focus() },
         { type: 'separator' },
-        { label: tr('Quit Maka'), onSelect: () => void desktopQuit.requestQuit() },
+        { label: tr('Quit Maka'), onSelect: () => host.post('desktop.quit') },
       ],
     });
   });

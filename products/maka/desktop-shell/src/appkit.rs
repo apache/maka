@@ -27,7 +27,7 @@ pub(crate) mod status_items;
 
 use crate::{
     host::{self, Connection, Root},
-    shell::{APP_ID, MIN_SIZE, Requests, SIZE, Shell, ShellEvents, TITLE, emit_will_quit},
+    shell::{APP_ID, MIN_SIZE, Requests, SIZE, Shell, TITLE},
 };
 use maka_workbench::{
     bindings::SystemPermissionWindow,
@@ -119,8 +119,7 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
             &flags_changed,
         )
     };
-    carry_out(requests, shell.events.clone(), &runtime);
-    let external_quit_events = shell.events.clone();
+    carry_out(requests, &runtime);
     shell.enable_permission_restart(&bindings);
     let (quit, quitting) = watch::channel(false);
     let following = runtime.spawn(follow(
@@ -150,7 +149,6 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         MainThreadMarker::new().expect("the desktop shell runs on AppKit's main thread"),
     );
     nsh_platform_macos::on_external_quit(MainThreadMarker::new().unwrap(), move |pid| {
-        emit_will_quit(&external_quit_events);
         if let Some(sender) =
             objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
                 .and_then(|app| app.bundleIdentifier())
@@ -409,7 +407,7 @@ async fn follow(
     }
 }
 
-fn carry_out(requests: Requests, events: ShellEvents, runtime: &Runtime) {
+fn carry_out(requests: Requests, runtime: &Runtime) {
     let Requests {
         mut exits,
         mut folders,
@@ -418,7 +416,6 @@ fn carry_out(requests: Requests, events: ShellEvents, runtime: &Runtime) {
     } = requests;
     runtime.spawn(async move {
         if exits.recv().await.is_some() {
-            emit_will_quit(&events);
             quit_app();
         }
     });
