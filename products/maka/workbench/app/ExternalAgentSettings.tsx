@@ -31,7 +31,6 @@ import {
   SettingsButton,
   SettingsConfirm,
   SettingsConsentCheck,
-  SettingsFields,
   SettingsFormFooter,
   SettingsInput,
   SettingsProblem,
@@ -175,26 +174,26 @@ export function ExternalAgentSection(props: {
                         : undefined
                     }
                     detail={
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                        <If
-                          when={
-                            runtime().enabled && owner.checking() && !owner.status(runtime().id)
-                          }
-                        >
-                          <InlineSkeletonLine width={148} label={tr('Checking external agents…')} />
-                        </If>
-                        <If when={runtime().kind === 'acp'}>
-                          <SettingsButton
-                            label={tr('Edit')}
-                            tone="quiet"
-                            disabled={owner.disabled()}
-                            onPress={inputAction(owner.openEditAcp, {
-                              ...owner.action(),
-                              runtime: runtime().id,
-                            })}
-                          />
-                        </If>
-                      </View>
+                      <If
+                        when={
+                          runtime().enabled && owner.checking() && !owner.status(runtime().id)
+                        }
+                      >
+                        <InlineSkeletonLine width={148} label={tr('Checking external agents…')} />
+                      </If>
+                    }
+                    trailing={
+                      <If when={runtime().kind === 'acp'}>
+                        <SettingsButton
+                          label={tr('Edit')}
+                          tone="quiet"
+                          disabled={owner.disabled()}
+                          onPress={inputAction(owner.openEditAcp, {
+                            ...owner.action(),
+                            runtime: runtime().id,
+                          })}
+                        />
+                      </If>
                     }
                     below={
                       <If when={supportsUsage()}>
@@ -275,30 +274,36 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
         <InlineCallout tone="danger" message={draft().error!} />
       </If>
       <SettingsSection title={tr('Agent command')}>
-        <SettingsFields>
-          <SettingsInput
-            label={tr('Name')}
-            value={draft().name}
-            placeholder={tr('ACP agent')}
-            autoFocus
-            disabled={owner.writeBlocked()}
-            change={(name) => owner.updateEditor({ name })}
-          />
-          <SettingsInput
-            label={tr('Executable')}
-            value={draft().executable}
-            placeholder="/path/to/agent"
-            disabled={owner.writeBlocked()}
-            change={(executable) => owner.updateEditor({ executable })}
-          />
-          <SettingsInput
-            label={tr('Arguments')}
-            value={draft().argsText}
-            placeholder="--acp"
-            disabled={owner.writeBlocked()}
-            change={(argsText) => owner.updateEditor({ argsText })}
-          />
-        </SettingsFields>
+        <SettingsInput
+          label={tr('Name')}
+          value={draft().name}
+          placeholder={tr('ACP agent')}
+          autoFocus
+          disabled={owner.writeBlocked()}
+          change={(name) => owner.updateEditor({ name })}
+        />
+        <SettingsInput
+          label={tr('Executable')}
+          value={draft().executable}
+          placeholder="/path/to/agent"
+          disabled={owner.writeBlocked()}
+          change={(executable) => owner.updateEditor({ executable })}
+        />
+        <SettingsInput
+          label={tr('Arguments')}
+          value={draft().argsText}
+          placeholder="--acp"
+          disabled={owner.writeBlocked()}
+          change={(argsText) => owner.updateEditor({ argsText })}
+        />
+        <SettingsSwitch
+          label={tr('Enabled')}
+          checked={draft().enabled}
+          disabled={owner.writeBlocked()}
+          onPress={() => owner.updateEditor({ enabled: !draft().enabled })}
+        />
+      </SettingsSection>
+      <SettingsSection title={tr('Environment variables')}>
         <SettingsTextArea
           label={tr('Environment variables')}
           value={draft().envText}
@@ -307,12 +312,6 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
           monospace
           disabled={owner.writeBlocked()}
           change={(envText) => owner.updateEditor({ envText })}
-        />
-        <SettingsSwitch
-          label={tr('Enabled')}
-          checked={draft().enabled}
-          disabled={owner.writeBlocked()}
-          onPress={() => owner.updateEditor({ enabled: !draft().enabled })}
         />
       </SettingsSection>
       <If when={needsConsent()}>
