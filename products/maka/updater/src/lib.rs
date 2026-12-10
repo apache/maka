@@ -22,6 +22,7 @@
 
 #[cfg(unix)]
 pub mod cli_path;
+pub mod ssh;
 pub mod wsl;
 
 use futures_util::StreamExt as _;
