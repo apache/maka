@@ -48,15 +48,3 @@ export function prepareComputerConnection(draft: ComputerConnection): ComputerCo
     ? { method: 'server', input: { rootId, endpoint, bearer, name } }
     : null;
 }
-
-export function sshRuntimeDependency(method: ConnectionMethod, error: string) {
-  if (method !== 'ssh') return undefined;
-  const library =
-    /error while loading shared libraries: ([-A-Za-z0-9._+]+): cannot open shared object file: No such file or directory/u.exec(
-      error,
-    )?.[1];
-  if (library) return { kind: 'library' as const, library };
-  if (/version ['`]GLIBC_[0-9]+(?:[.][0-9]+)+['`] not found/u.test(error)) {
-    return { kind: 'libc' as const };
-  }
-}

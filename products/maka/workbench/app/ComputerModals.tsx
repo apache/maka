@@ -28,7 +28,6 @@ import { SettingsConsentCheck } from './SettingsPage';
 import {
   defaultConnectionMethod,
   prepareComputerConnection,
-  sshRuntimeDependency,
   type ComputerConnection,
   type ConnectionMethod,
 } from './computerConnection';
@@ -320,14 +319,6 @@ export function ConnectComputer(props: {
   const name = signal('');
   const busy = signal(false);
   const failure = signal('');
-  const showDependencyHelp = signal(false);
-  const dependency = () => sshRuntimeDependency(method(), failure());
-  const failureText = () => {
-    const issue = dependency();
-    return issue?.kind === 'library'
-      ? tr('The SSH host is missing {library}.', { library: issue.library })
-      : failure();
-  };
   const request = () =>
     prepareComputerConnection(
       method() === 'ssh'
@@ -345,7 +336,6 @@ export function ConnectComputer(props: {
   const selectMethod = (next: ConnectionMethod) => {
     if (busy() || next === method()) return;
     failure.set('');
-    showDependencyHelp.set(false);
     method.set(next);
   };
 
@@ -373,7 +363,6 @@ export function ConnectComputer(props: {
     if (!input || busy()) return;
     busy.set(true);
     failure.set('');
-    showDependencyHelp.set(false);
     try {
       await props.connect(input);
       bearer.set('');
@@ -401,7 +390,7 @@ export function ConnectComputer(props: {
             onPress={() => selectMethod('ssh')}
           />
           <ViewSegment
-            label={tr('Maka Server')}
+            label={tr('Direct WebSocket')}
             selected={method() === 'server'}
             disabled={busy()}
             onPress={() => selectMethod('server')}
@@ -430,11 +419,6 @@ export function ConnectComputer(props: {
                 focusStyle={{ borderColor: C.accent }}
               />
             </View>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
-              {tr(
-                'First time connecting? Verify the host key with SSH in a terminal, and unlock your key in your SSH agent.',
-              )}
-            </Text>
             <SettingsConsentCheck
               label={tr('Copy local model configuration and API keys to this computer')}
               checked={copyModelConfig()}
@@ -505,36 +489,20 @@ export function ConnectComputer(props: {
             color: C.danger,
           }}
         >
-          {failureText()}
+          {failure()}
         </Text>
       </If>
-      <If when={dependency()}>
-        <If
-          when={showDependencyHelp()}
-          else={
-            <View style={{ alignItems: 'flex-start' }}>
-              <InteractionAction
-                label={tr('Installation help')}
-                onPress={() => showDependencyHelp.set(true)}
-              />
-            </View>
-          }
-        >
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>
-            {dependency()?.kind === 'libc'
-              ? tr(
-                  'Use a Linux host with the required glibc version, or upgrade the SSH host’s Linux distribution.',
-                )
-              : tr(
-                  'On the SSH host, install or update the system package that provides this library, then retry. Maka does not install system packages.',
-                )}
-          </Text>
-        </If>
+      <If when={method() === 'ssh' && failure().includes('Host key verification failed')}>
+        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+          {tr(
+            'First time connecting? Verify the host key with SSH in a terminal, and unlock your key in your SSH agent.',
+          )}
+        </Text>
       </If>
       <DialogFooter>
         <InteractionAction label={tr('Cancel')} disabled={busy()} onPress={props.close} />
         <InteractionAction
-          label={busy() ? tr('Connecting…') : dependency() ? tr('Retry') : tr('Connect computer')}
+          label={busy() ? tr('Connecting…') : tr('Connect computer')}
           primary
           disabled={request() === null || busy()}
           onPress={() => void connect()}

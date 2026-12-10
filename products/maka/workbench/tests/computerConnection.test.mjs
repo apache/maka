@@ -19,11 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  defaultConnectionMethod,
-  prepareComputerConnection,
-  sshRuntimeDependency,
-} from '../app/computerConnection.ts';
+import { defaultConnectionMethod, prepareComputerConnection } from '../app/computerConnection.ts';
 
 test('new connections default to SSH only where supported', () => {
   assert.equal(defaultConnectionMethod(true), 'ssh');
@@ -45,7 +41,7 @@ test('SSH submits an alias or login target and preserves the opt-in choice', () 
   );
 });
 
-test('manual Maka Server connection requires a Root ID, endpoint, and token', () => {
+test('direct WebSocket connection requires a Root ID, endpoint, and token', () => {
   const server = {
     rootId: ' paired-root ',
     endpoint: ' wss://box.example/ws ',
@@ -67,23 +63,4 @@ test('manual Maka Server connection requires a Root ID, endpoint, and token', ()
       name: 'Build box',
     },
   });
-});
-
-test('SSH package help distinguishes missing libraries and incompatible glibc', () => {
-  const loaderError =
-    '/home/dev/.maka/ssh-runtime/0.3.0/maka: error while loading shared libraries: libXi.so.6: cannot open shared object file: No such file or directory';
-  assert.deepEqual(sshRuntimeDependency('ssh', 'Host helper stderr: ' + loaderError), {
-    kind: 'library',
-    library: 'libXi.so.6',
-  });
-  assert.deepEqual(
-    sshRuntimeDependency(
-      'ssh',
-      "/lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39' not found (required by maka)",
-    ),
-    { kind: 'libc' },
-  );
-  assert.equal(sshRuntimeDependency('server', loaderError), undefined);
-  assert.equal(sshRuntimeDependency('ssh', 'Host key verification failed.'), undefined);
-  assert.equal(sshRuntimeDependency('ssh', 'No such file or directory'), undefined);
 });
