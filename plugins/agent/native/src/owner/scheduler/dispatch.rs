@@ -861,6 +861,7 @@ impl Owner {
                 MessageDisposition::Followup
             },
             submitted_intent: None,
+            from_channel: false,
         };
         self.enqueue_background(
             &session_id,

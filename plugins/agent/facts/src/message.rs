@@ -307,6 +307,9 @@ pub struct RootSourceMessage {
     pub submitted_placement: Placement,
     pub disposition: MessageDisposition,
     pub submitted_intent: Option<SubmittedTurnIntent>,
+    /// Admitted from an external messaging channel inbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_channel: bool,
 }
 
 /// A Session-owned editing view, not proof that the Session admitted this message.

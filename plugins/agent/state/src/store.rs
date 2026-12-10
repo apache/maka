@@ -957,6 +957,14 @@ impl Store {
     pub async fn find_run(&self, run: RunId) -> Result<Option<RunView>, StoreError> {
         self.data.query(FindRun(run)).await
     }
+    /// Read all recorded step request refs and external steering descriptor refs for a Run
+    /// in chronological order, including completed historical steps omitted by sparse frontiers.
+    pub async fn run_steering_refs(
+        &self,
+        run: RunId,
+    ) -> Result<crate::sql::RunSteeringRefs, StoreError> {
+        self.data.query(ReadRunSteeringRefs(run)).await
+    }
     /// Whether a tool outside `except` returned a result or an error in this Run,
     /// either as a direct call or inside a code cell. Calls made in the
     /// `current` model attempt do not count: that model has not seen their results.
@@ -2021,6 +2029,13 @@ impl Query for FindRun {
         } else {
             Ok(None)
         }
+    }
+}
+struct ReadRunSteeringRefs(RunId);
+impl Query for ReadRunSteeringRefs {
+    type Output = crate::sql::RunSteeringRefs;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::run_steering_refs(c, self.0)
     }
 }
 struct ReadFact {

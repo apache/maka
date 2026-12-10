@@ -58,6 +58,7 @@ fn message(id: &str, text: &str, disposition: MessageDisposition) -> (ContentBlo
         submitted_placement: Placement::CurrentTurn,
         disposition,
         submitted_intent: None,
+        from_channel: false,
     };
     let original = ContentBlob::json(&message).unwrap();
     let input = ContentBlob::json(&RunInput::Message {

@@ -1592,6 +1592,18 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn channel_inbox_contains_operation(&self, operation_id: Uuid) -> Result<bool> {
+        let operation_id = operation_id.to_string();
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_inbox WHERE operation_id = ?)",
+                [operation_id],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
     pub async fn channel_outbox_enqueue(
         &self,
         deployment: Uuid,
