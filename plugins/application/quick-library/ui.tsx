@@ -33,10 +33,12 @@ import {
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { afterKeyword, search } from '../../shared/quick-search';
 import {
-  expandLink,
-  librarySearchTerms,
+  expandSafeLink,
   isTemplate,
+  librarySearchTerms,
+  linkFallbacks,
   parseLibrary,
+  websiteUrl,
   type LibraryItem,
   type LibraryKind,
 } from './library';
@@ -105,6 +107,17 @@ function entry(kind: LibraryKind): QuickEntry {
 
 function LibraryTool(props: { input: QuickToolInput; library: Library; kind: LibraryKind }) {
   const { input, library, kind } = props;
+  const open = (url: string) => {
+    const safe = websiteUrl(url);
+    if (safe === null) {
+      input.report(new Error(tr('The link could not be opened')));
+      return;
+    }
+    void openUrl(safe).then(({ opened }) => {
+      if (opened) input.close();
+      else input.report(new Error(tr('The link could not be opened')));
+    }, input.report);
+  };
   const items = computed((): QuickItem[] => {
     const all = library.items();
     if (!all) return [];
@@ -113,11 +126,6 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
     const command = entry(kind);
     const scoped = afterKeyword(query, command.keywords);
     const matches = search(own, query, command.keywords, (item) => librarySearchTerms(item), true);
-    const open = (url: string) =>
-      void openUrl(url).then(({ opened }) => {
-        if (opened) input.close();
-        else input.report(new Error(tr('The link could not be opened')));
-      }, input.report);
     const rows = matches.map(({ item, match }): QuickItem => {
       const engine = kind === 'link' && isTemplate(item);
       return {
@@ -140,18 +148,20 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
     if (kind === 'link') {
       for (const item of own.filter(isTemplate)) {
         const text = afterKeyword(scoped ?? query, [item.name]);
-        if (text)
-          rows.unshift({
-            id: item.id,
-            title: item.name + ': ' + text,
-            detail: preview(expandLink(item.value, text)),
-            icon: 'link',
-            source: tr('Search engine'),
-            action: tr('Open'),
-            match: 0,
-            remembered: true,
-            run: () => open(expandLink(item.value, text)),
-          });
+        if (!text) continue;
+        const expanded = expandSafeLink(item.value, text);
+        if (expanded === null) continue;
+        rows.unshift({
+          id: item.id,
+          title: item.name + ': ' + text,
+          detail: preview(expanded),
+          icon: 'link',
+          source: tr('Search engine'),
+          action: tr('Open'),
+          match: 0,
+          remembered: true,
+          run: () => open(expanded),
+        });
       }
     }
     return rows;
@@ -159,14 +169,16 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
   input.attach({
     items,
     entries: () => [entry(kind)],
-    ...(kind === 'snippet'
+    ...(kind === 'link'
       ? {
+          fallbacks: (query: string) => linkFallbacks(library.items() ?? [], query, open),
+        }
+      : {
           preview: (id: string) => {
             const item = library.items()?.find((other) => other.id === id && other.kind === kind);
             return item ? { text: item.value, fields: [] } : undefined;
           },
-        }
-      : {}),
+        }),
   });
   return null;
 }

@@ -20,7 +20,7 @@
 import { randomUUID } from 'crypto';
 import { createSettingsDiscard } from '../../../products/maka/workbench/app/settingsDiscard';
 import type { SettingsPageInput } from '../../../packages/plugin-sdk/src/workbench-views';
-import { cleanup, computed, signal, Text, type JSX, type Signal } from 'nsh';
+import { cleanup, computed, signal, Text, View, type JSX, type Signal } from 'nsh';
 import {
   SettingsBody,
   SettingsDiscard,
@@ -28,17 +28,20 @@ import {
   SettingsProblem,
   SettingsRow,
   SettingsSection,
+  settingsInset,
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { SettingsField } from '../../../products/maka/workbench/app/SettingsField';
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { C, fontSizes } from '../../../products/maka/workbench/app/ui';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
 import {
-  websiteUrl,
+  availableSearchPresets,
   draftProblem,
+  websiteUrl,
   type LibraryDraft,
   type LibraryItem,
   type LibraryKind,
+  type SearchEnginePreset,
 } from './library';
 
 export type Library = {
@@ -199,6 +202,20 @@ export function LibrarySettings(props: {
     const current = draft();
     return current === null ? null : draftProblem(current);
   });
+  const presets = computed(() => {
+    if (props.kind !== 'link') return [];
+    const current = library.items();
+    return current === null ? [] : availableSearchPresets(current);
+  });
+  const addPreset = (preset: SearchEnginePreset) => {
+    const existing = library.items();
+    if (existing === null) return;
+    if (!availableSearchPresets(existing).some((candidate) => candidate.url === preset.url)) return;
+    library.save([
+      ...existing,
+      { id: randomUUID(), kind: 'link', name: preset.name, value: preset.url },
+    ]);
+  };
   const save = () => {
     const current = draft()!;
     const value = current.kind === 'link' ? websiteUrl(current.value) : current.value;
@@ -260,6 +277,35 @@ export function LibrarySettings(props: {
         >
           {(section) => <Section section={section()} library={library} draft={draft} />}
         </Each>
+        <If when={props.kind === 'link' && draft() === null && presets().length > 0}>
+          <SettingsSection
+            title={tr('Quick presets')}
+            note={tr(
+              'Add a search template to use directly from the quick launcher. You can edit or remove it anytime.',
+            )}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                gap: 8,
+                paddingHorizontal: settingsInset,
+                paddingVertical: 10,
+              }}
+            >
+              <Each of={presets()} key={(preset: SearchEnginePreset) => preset.url}>
+                {(preset) => (
+                  <SettingsButton
+                    icon="plus"
+                    label={preset().name}
+                    accessibilityLabel={tr('Add {name}', { name: preset().name })}
+                    onPress={() => addPreset(preset())}
+                  />
+                )}
+              </Each>
+            </View>
+          </SettingsSection>
+        </If>
       </SettingsBody>
       <If when={discard.asking()}>
         <SettingsDiscard
