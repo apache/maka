@@ -17,10 +17,7 @@
  * under the License.
  */
 
-import type {
-  QuickFallback,
-  QuickIcon,
-} from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import type { QuickFallback } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 
 export interface FallbackSource<Tool = unknown> {
   readonly toolPath: string;
@@ -73,27 +70,17 @@ export function normalizeFallbackDetail(detail: string | undefined): string | un
   return normalized.length > 0 ? normalized : undefined;
 }
 
-export function resolveFallbackIcon(
-  fallback: QuickFallback,
-  defaultIcon: () => QuickIcon | 'maka',
-): QuickIcon | 'maka' {
-  return fallback.icon ?? defaultIcon();
-}
-
 export function collectFallbacks<Tool>(
   sources: readonly FallbackSource<Tool>[],
   query: string,
-  scoped: boolean,
 ): CollectedFallbacks<Tool> {
-  const text = query.trim();
-  if (scoped || !text) return EMPTY_FALLBACKS;
   const seen = new Set<string>();
   const bar: ResolvedFallback<Tool>[] = [];
   const row: ResolvedFallback<Tool>[] = [];
   let modEnter: ResolvedFallback<Tool> | undefined;
 
   for (const source of sources) {
-    const provided = source.fallbacks?.(text);
+    const provided = source.fallbacks?.(query);
     if (!provided || provided.length === 0) continue;
     for (const fallback of provided) {
       const key = fallbackKey(source.toolPath, fallback.id);

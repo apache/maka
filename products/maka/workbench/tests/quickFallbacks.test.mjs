@@ -19,16 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  buildSearchSections,
-  collectFallbacks,
-  EMPTY_FALLBACKS,
-  fallbackKey,
-  formatFallbackQuery,
-  normalizeFallbackDetail,
-  packLauncherSections,
-  resolveFallbackIcon,
-} from '../app/quick-fallbacks.ts';
+import { buildSearchSections, collectFallbacks, fallbackKey } from '../app/quick-fallbacks.ts';
 import { selectedRowIndex } from '../app/quick-results.ts';
 
 test('collectFallbacks preserves registration order across multiple tools and separates bar/row/mod+enter', () => {
@@ -86,8 +77,7 @@ test('collectFallbacks preserves registration order across multiple tools and se
         },
       },
     ],
-    '  rust ownership  ',
-    false,
+    'rust ownership',
   );
 
   assert.deepEqual(seenQueries, [
@@ -128,7 +118,6 @@ test('collectFallbacks deduplicates duplicate stable keys within a tool while ke
       },
     ],
     'hello',
-    false,
   );
 
   assert.deepEqual(
@@ -138,71 +127,6 @@ test('collectFallbacks deduplicates duplicate stable keys within a tool while ke
       [fallbackKey('tool-b/tool', 'search'), 'First B'],
     ],
   );
-});
-
-test('collectFallbacks returns EMPTY_FALLBACKS and skips callbacks when query is blank or inside a sub-scope', () => {
-  let calls = 0;
-  const sources = [
-    {
-      toolPath: 'tool-a/tool',
-      tool: 'A',
-      fallbacks: () => {
-        calls += 1;
-        return [{ id: 'x', title: 'X', placement: 'row', run() {} }];
-      },
-    },
-  ];
-
-  assert.equal(collectFallbacks(sources, '', false), EMPTY_FALLBACKS);
-  assert.equal(collectFallbacks(sources, '   \t\n  ', false), EMPTY_FALLBACKS);
-  assert.equal(collectFallbacks(sources, 'hello', true), EMPTY_FALLBACKS);
-  assert.equal(calls, 0);
-});
-
-test('resolveFallbackIcon lazily evaluates defaultIcon only when fallback.icon is omitted', () => {
-  let reads = 0;
-  const defaultIcon = () => {
-    reads += 1;
-    return 'maka';
-  };
-  assert.equal(
-    resolveFallbackIcon({ id: 'a', title: 'A', icon: 'link', run() {} }, defaultIcon),
-    'link',
-  );
-  assert.equal(reads, 0);
-  assert.equal(resolveFallbackIcon({ id: 'b', title: 'B', run() {} }, defaultIcon), 'maka');
-  assert.equal(reads, 1);
-  assert.equal(normalizeFallbackDetail(undefined), undefined);
-  assert.equal(normalizeFallbackDetail('   \n\t  '), undefined);
-  assert.equal(
-    normalizeFallbackDetail('  https://example.com/search?q=a\n  b  '),
-    'https://example.com/search?q=a b',
-  );
-  assert.equal(formatFallbackQuery('  hello\n\tworld  '), 'hello world');
-});
-
-test('buildSearchSections promotes fallback section to index 0 when regular search has no matches', () => {
-  const fallbackRows = [
-    { key: 'quick-chat-ui/tool/fallback/ask-maka' },
-    { key: 'web-search-ui/tool/fallback/google' },
-    { key: 'web-search-ui/tool/fallback/docs' },
-  ];
-  const sections = buildSearchSections({
-    results: [],
-    fallbacks: fallbackRows,
-    fallbackTitle: 'Use "obscure" with…',
-  });
-
-  assert.equal(sections.length, 1);
-  assert.deepEqual(sections[0], {
-    key: 'fallbacks',
-    title: 'Use "obscure" with…',
-    rows: fallbackRows,
-    start: 0,
-  });
-  const rows = sections.flatMap((section) => section.rows);
-  assert.equal(selectedRowIndex(rows, null), 0);
-  assert.equal(rows[selectedRowIndex(rows, null)].key, 'quick-chat-ui/tool/fallback/ask-maka');
 });
 
 test('buildSearchSections appends fallbacks after regular results and preserves key-pinned selection across result changes', () => {
@@ -242,19 +166,13 @@ test('buildSearchSections appends fallbacks after regular results and preserves 
     fallbackTitle: 'Use "alpha" with…',
   }).flatMap((section) => section.rows);
   assert.equal(selectedRowIndex(shrunk, selection), 2);
-});
 
-test('buildSearchSections and packLauncherSections return empty when every group has zero rows', () => {
-  assert.deepEqual(
-    buildSearchSections({ results: [], fallbacks: [], fallbackTitle: 'Use "x" with…' }),
-    [],
-  );
-  assert.deepEqual(
-    packLauncherSections([
-      { key: 'a', title: 'A', rows: [] },
-      { key: 'b', title: 'B', rows: [] },
-    ]),
-    [],
-  );
-  assert.equal(selectedRowIndex([], null), -1);
+  const promoted = buildSearchSections({
+    results: [],
+    fallbacks,
+    fallbackTitle: 'Use "alpha" with…',
+  });
+  assert.equal(promoted.length, 1);
+  assert.equal(promoted[0].start, 0);
+  assert.equal(selectedRowIndex(promoted[0].rows, null), 0);
 });

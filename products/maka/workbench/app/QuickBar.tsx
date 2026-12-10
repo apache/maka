@@ -252,7 +252,7 @@ export function QuickFooter(props: {
       }}
     >
       <Text style={{ ...hint(), flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: 'ellipsis' }}>
-        {props.title}
+        {props.title === props.action ? '' : props.title}
       </Text>
       <If
         when={props.onAction}

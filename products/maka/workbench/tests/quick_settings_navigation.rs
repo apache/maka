@@ -521,6 +521,14 @@ fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter
     app.wait_for("text:selected:web-search-ui/tool/fallback/google")
         .unwrap();
     assert!(!app.shows("ui-2/"));
+    assert_eq!(
+        app.screen()
+            .texts()
+            .iter()
+            .filter(|&&t| t == "Search Google")
+            .count(),
+        2
+    );
     app.press_key("enter").unwrap();
     app.wait_for("text:triggered:google:zzzz-unmatched")
         .unwrap();

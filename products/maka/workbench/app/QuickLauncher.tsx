@@ -98,7 +98,6 @@ import {
   formatFallbackQuery,
   normalizeFallbackDetail,
   packLauncherSections,
-  resolveFallbackIcon,
   type CollectedFallbacks,
   type FallbackSource,
   type LauncherSection,
@@ -620,7 +619,7 @@ export function Launcher(props: {
           fallbacks: (value) => getFallbacks.call(attached.handle, value),
         });
       }
-      return collectFallbacks(sources, text, false);
+      return collectFallbacks(sources, text);
     },
   );
   const barFallbacks = computed(() => collectedFallbacks().bar);
@@ -628,10 +627,7 @@ export function Launcher(props: {
   const rowFallbacks = computed((): Row[] =>
     collectedFallbacks().row.map((entry) => ({
       key: entry.key,
-      icon: resolveFallbackIcon(
-        entry.fallback,
-        () => entry.tool.handle.entries()[0]?.icon ?? 'app',
-      ),
+      icon: entry.fallback.icon ?? entry.tool.handle.entries()[0]?.icon ?? 'app',
       title: entry.fallback.title,
       pluginName: quickPluginName(entry.tool.tool),
       detail: normalizeFallbackDetail(entry.fallback.detail),
