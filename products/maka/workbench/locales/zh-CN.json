@@ -4369,5 +4369,22 @@
   "Copy image": "复制图片",
   "Save image": "保存图片",
   "messageExport.selectedCount": "{count, plural, =0 {未选择消息} other {已选择 # 条消息}}",
-  "messageExport.cardMessageCount": "{count, plural, other {# 条消息}}"
+  "messageExport.cardMessageCount": "{count, plural, other {# 条消息}}",
+  "Black": "黑色",
+  "Blue": "蓝色",
+  "Clipboard history limit": "剪贴板历史保留条数",
+  "Command alias · {command}": "命令别名 · {command}",
+  "Command shortcut · {command}": "命令快捷键 · {command}",
+  "Green": "绿色",
+  "Quick launcher shortcut": "快捷启动器快捷键",
+  "Red": "红色",
+  "Review quick tools changes": "确认快捷工具设置变更",
+  "Screenshot line width": "截图标记线宽",
+  "Screenshot mark color": "截图标记颜色",
+  "Sync quick questions": "同步快捷提问",
+  "White": "白色",
+  "Yellow": "黄色",
+  "Waiting for the desktop app to reconnect…": "正在等待桌面端重新连接…",
+  "This request targets another desktop device.": "此请求针对另一台桌面设备。",
+  "This request targets a connected Maka desktop device.": "此请求针对已连接的 Maka 桌面设备。"
 }

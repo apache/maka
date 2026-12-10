@@ -1565,6 +1565,71 @@ export type AgentPublishCheckpointOutput_AgentCheckpointWorkspaceConsistency =
   | 'unverified';
 export type AgentPublishCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+export type AgentQuickToolsApplyResultInput_QuickToolsSettingsAnswer =
+  | {
+      status: 'applied';
+      revision: number;
+      settings: AgentQuickToolsApplyResultInput_QuickToolsPreferences;
+      changes: AgentQuickToolsApplyResultInput_QuickToolsPreferenceChange[];
+    }
+  | {
+      status: 'conflict';
+      expectedRevision: number;
+      actualRevision: number;
+      settings: AgentQuickToolsApplyResultInput_QuickToolsPreferences;
+      conflictingFields?: string[];
+    }
+  | {
+      status: 'shortcut_failed';
+      revision: number;
+      settings: AgentQuickToolsApplyResultInput_QuickToolsPreferences;
+      failures: AgentQuickToolsApplyResultInput_QuickToolsShortcutFailure[];
+    }
+  | {
+      status: 'failed';
+      message: string;
+    };
+export type AgentQuickToolsApplyResultInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsApplyResultInput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsApplyResultInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentQuickToolsApplyResultInput_QuickToolsShortcutFailureReason =
+  | 'taken_by_another_app'
+  | 'registration_failed';
+export type AgentQuickToolsConnectInput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
+export type AgentQuickToolsConnectInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsConnectInput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsConnectInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentQuickToolsConnectOutput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsConnectOutput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsConnectOutput_ScreenshotInkSize = 'small' | 'medium' | 'large';
+export type AgentQuickToolsSyncInput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
+export type AgentQuickToolsSyncInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
+export type AgentQuickToolsSyncInput_ScreenshotInkColor =
+  | '#FF3B30'
+  | '#FFCC00'
+  | '#34C759'
+  | '#2A8FFF'
+  | '#FFFFFF'
+  | '#1C1C1E';
+export type AgentQuickToolsSyncInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
 /**
  * A file selected for reading. Only workspace paths are accepted by editing APIs.
  */
@@ -5591,6 +5656,64 @@ export interface ServiceMethods {
       input: Runtime.AgentQueueMessage;
       output: Runtime.AgentQueueMessageResult;
     };
+    quickToolsApplyResult: {
+      mode: 'query';
+      /**
+       * Reports the local CAS + shortcut registration result for a direct apply event.
+       */
+      input: {
+        clientId: string;
+        requestId: string;
+        result: AgentQuickToolsApplyResultInput_QuickToolsSettingsAnswer;
+      };
+      output: {
+        accepted: boolean;
+      };
+    };
+    quickToolsConnect: {
+      mode: 'subscription';
+      /**
+       * Opens a desktop-client lifetime subscription that registers the client's in-memory
+       * QuickTools snapshot and receives direct apply commands when permitted.
+       */
+      input: {
+        clientId: string;
+        platform: AgentQuickToolsConnectInput_QuickToolsPlatform;
+        revision: number;
+        settings: AgentQuickToolsConnectInput_QuickToolsPreferences;
+        commands?: AgentQuickToolsConnectInput_QuickToolCommandInfo[];
+      };
+      output:
+        | {
+            kind: 'connected';
+            clientId: string;
+            revision: number;
+          }
+        | {
+            kind: 'apply';
+            requestId: string;
+            expectedRevision: number;
+            expectedBefore: AgentQuickToolsConnectOutput_QuickToolsPreferences;
+            changes: AgentQuickToolsConnectOutput_QuickToolsPreferenceChange[];
+          };
+    };
+    quickToolsSync: {
+      mode: 'query';
+      /**
+       * Refreshes the in-memory QuickTools snapshot for an already connected desktop client.
+       */
+      input: {
+        clientId: string;
+        platform: AgentQuickToolsSyncInput_QuickToolsPlatform;
+        revision: number;
+        settings: AgentQuickToolsSyncInput_QuickToolsPreferences;
+        commands?: AgentQuickToolsSyncInput_QuickToolCommandInfo[];
+      };
+      output: {
+        accepted: boolean;
+        revision: number;
+      };
+    };
     readFile: {
       mode: 'subscription';
       /**
@@ -9399,6 +9522,108 @@ export interface AgentPublishCheckpointOutput_AgentHistoryCheckpointObject {
 export interface AgentPublishCheckpointOutput_AgentCheckpointWorkspaceNotice {
   consistency: AgentPublishCheckpointOutput_AgentCheckpointWorkspaceConsistency;
   warning: AgentPublishCheckpointOutput_AgentCheckpointWorkspaceWarning;
+}
+export interface AgentQuickToolsApplyResultInput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsApplyResultInput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsApplyResultInput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsApplyResultInput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsApplyResultInput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsApplyResultInput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsApplyResultInput_ScreenshotInkColor;
+  size: AgentQuickToolsApplyResultInput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsApplyResultInput_QuickToolsPreferenceChange {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+export interface AgentQuickToolsApplyResultInput_QuickToolsShortcutFailure {
+  field: string;
+  shortcut: string;
+  reason: AgentQuickToolsApplyResultInput_QuickToolsShortcutFailureReason;
+  detail?: string | null;
+}
+export interface AgentQuickToolsConnectInput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsConnectInput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsConnectInput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsConnectInput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsConnectInput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsConnectInput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsConnectInput_ScreenshotInkColor;
+  size: AgentQuickToolsConnectInput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsConnectInput_QuickToolCommandInfo {
+  key: string;
+  title: string;
+  keywords?: string[];
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsConnectOutput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsConnectOutput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsConnectOutput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsConnectOutput_ScreenshotInkColor;
+  size: AgentQuickToolsConnectOutput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsConnectOutput_QuickToolsPreferenceChange {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+export interface AgentQuickToolsSyncInput_QuickToolsPreferences {
+  toolsEnabled: boolean;
+  launcherShortcut: string;
+  commands?: {
+    [k: string]: AgentQuickToolsSyncInput_QuickCommandChoice | undefined;
+  };
+  clipboardHistoryLimit: AgentQuickToolsSyncInput_ClipboardHistoryLimit;
+  quickQaSyncQuestions: boolean;
+  screenshot: AgentQuickToolsSyncInput_QuickToolsScreenshotPreferences;
+}
+export interface AgentQuickToolsSyncInput_QuickCommandChoice {
+  shortcut?: string | null;
+  alias?: string | null;
+}
+export interface AgentQuickToolsSyncInput_QuickToolsScreenshotPreferences {
+  color: AgentQuickToolsSyncInput_ScreenshotInkColor;
+  size: AgentQuickToolsSyncInput_ScreenshotInkSize;
+  pictureBoxes: boolean;
+}
+export interface AgentQuickToolsSyncInput_QuickToolCommandInfo {
+  key: string;
+  title: string;
+  keywords?: string[];
 }
 export interface AgentReadFileInput_WorkspacePath {
   bytesBase64: string;

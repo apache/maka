@@ -30,6 +30,10 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Output } from '../../../../products/maka/workbench/app/host';
 import { tr } from '../../../../products/maka/workbench/app/locale';
+import {
+  notifyQuickToolsLocalChange,
+  subscribeQuickToolsExternalApply,
+} from '../../../../products/maka/workbench/app/quickToolsSettingsBus';
 import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
 
 const SYNC_QUESTIONS_KEY = 'maka.quick-launcher.sync-questions';
@@ -236,11 +240,20 @@ export function createQuickQaStore(agent: UiService) {
     })
     .catch((reason) => syncFailure.set(reason));
 
+  const stopExternalSync = subscribeQuickToolsExternalApply((next) => {
+    syncChosen = true;
+    syncQuestions.set(next.quickQaSyncQuestions);
+  });
+  cleanup(stopExternalSync);
+
   const setSyncQuestions = (next: boolean) => {
     syncChosen = true;
     syncQuestions.set(next);
     saving = saving
-      .then(() => Storage.setItem(SYNC_QUESTIONS_KEY, String(next)))
+      .then(async () => {
+        await Storage.setItem(SYNC_QUESTIONS_KEY, String(next));
+        notifyQuickToolsLocalChange('quickQaSyncQuestions');
+      })
       .catch((reason) => syncFailure.set(reason));
   };
 

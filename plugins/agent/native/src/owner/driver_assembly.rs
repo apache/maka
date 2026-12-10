@@ -289,8 +289,15 @@ impl Owner {
         let live_tools =
             super::mcp::tools::bind_for_run(owner.clone(), access.clone(), &self.tools, live_tools)
                 .map_err(RunError::InvalidInput)?;
+        let live_tools = super::settings_tools::bind_for_run(
+            owner.clone(),
+            access.clone(),
+            &self.tools,
+            live_tools,
+        )
+        .map_err(RunError::InvalidInput)?;
         let live_tools =
-            super::settings_tools::bind_for_run(owner, access, &self.tools, live_tools)
+            super::quick_tools_tools::bind_for_run(owner, access, &self.tools, live_tools)
                 .map_err(RunError::InvalidInput)?;
         // Keep the admitted tool declarations across Host activations.
         let direct_only: std::collections::BTreeSet<_> =
