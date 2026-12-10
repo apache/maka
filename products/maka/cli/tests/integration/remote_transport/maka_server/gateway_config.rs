@@ -4264,12 +4264,13 @@ async fn multi_endpoint_enrollment_happy_eyeballs_and_roaming_failover() {
         &id1,
         ServerEnrollment {
             server_url: dead_url.clone(),
-            server_urls: vec![dead_url, live_url.clone()],
+            server_urls: vec![dead_url.clone(), live_url.clone()],
             invite_token: inv1.token,
             cert_sha256: None,
             device_name: "Roamer1".into(),
             allow_insecure_http: false,
         },
+        None,
     )
     .await
     .expect("Happy-Eyeballs enrollment must select the reachable fallback URL");
@@ -4312,18 +4313,20 @@ async fn multi_endpoint_enrollment_happy_eyeballs_and_roaming_failover() {
         .unwrap();
     let id2 = DeviceIdentity::generate().unwrap();
     let membership_path = dir.path().join("server2.json");
+    let conn2_token = MakaServerClient::new(&proxy_url, TlsTrust::System)
+        .unwrap()
+        .join_device(&inv2.token, &id2, "Roamer2".into())
+        .await
+        .unwrap()
+        .device_token;
     let conn2 = ServerConnection::save_membership(
         &membership_path,
         &proxy_url,
         vec![proxy_url.clone(), live_url.clone()],
         None,
-        MakaServerClient::new(&proxy_url, TlsTrust::System)
-            .unwrap()
-            .join_device(&inv2.token, &id2, "Roamer2".into())
-            .await
-            .unwrap()
-            .device_token,
+        conn2_token.clone(),
         false,
+        None,
     )
     .await
     .unwrap();
@@ -4347,15 +4350,155 @@ async fn multi_endpoint_enrollment_happy_eyeballs_and_roaming_failover() {
         .expect("persisted membership");
     assert_eq!(reloaded.server_url(), live_url);
 
-    // Disposed connection must never resurrect a removed membership file.
-    conn2.dispose().await;
-    ServerConnection::remove(&membership_path).await.unwrap();
-    conn2.persist_current().await.unwrap();
-    assert!(
-        !membership_path.exists(),
-        "disposed ServerConnection must not write back a deleted server.json"
-    );
+    // 3. Concurrent server switch race: an in-flight reprobe on old connection A
+    //    finishing AFTER connection B commits to the same path must never overwrite B.
+    let dir_b = tempfile::tempdir().unwrap();
+    let (server_b, ready_b) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir_b.path().to_path_buf(),
+        relay_http: Some("127.0.0.1:0".parse().unwrap()),
+        relay_https: None,
+        quic: None,
+        api_http: Some("127.0.0.1:0".parse().unwrap()),
+        api_https: None,
+        advertise_host: None,
+        extra_advertise_hosts: Vec::new(),
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: Default::default(),
+        web_origins: Vec::new(),
+        web_limits: Default::default(),
+        web_ui: None,
+        allow_insecure_http: false,
+    })
+    .await
+    .unwrap();
+    let server_b_url = ready_b.server_url.clone();
 
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_proxy_url = format!("http://{}/", slow_listener.local_addr().unwrap());
+    let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let accepted_tx = accepted.clone();
+    let release_rx = release.clone();
+    let slow_proxy_task = tokio::spawn(async move {
+        let mut released = false;
+        while let Ok((mut inbound, _)) = slow_listener.accept().await {
+            if !released {
+                accepted_tx.notify_one();
+                release_rx.notified().await;
+                released = true;
+            }
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(live_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
+    let switch_dir = tempfile::tempdir().unwrap();
+    let switch_path = switch_dir.path().join("maka-server.json");
+    let conn_a = ServerConnection::save_membership(
+        &switch_path,
+        &dead_url,
+        vec![dead_url.clone(), slow_proxy_url.clone()],
+        None,
+        conn2_token,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Start a stale read on A (e.g. ios.readMirror or Desktop reprobe) whose primary
+    // fails immediately and enters reprobe_fastest() against slow_proxy_url.
+    let stale_a = conn_a.clone();
+    let stale_task = tokio::spawn(async move { stale_a.directory().await });
+    tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+        .await
+        .expect("stale reprobe must reach slow_proxy_url");
+
+    // While A's reprobe is mid-flight, enroll on server B replacing A on the same file.
+    let inv_b = server_b
+        .inviter()
+        .create_invite(InviteRequest {
+            role: InviteRole::Device,
+            label: Some("SwitchedB".into()),
+            ttl_secs: 300,
+            max_uses: 1,
+            control: false,
+        })
+        .await
+        .unwrap();
+    let id_b = DeviceIdentity::generate().unwrap();
+    let conn_b = ServerConnection::enroll(
+        &switch_path,
+        &id_b,
+        ServerEnrollment {
+            server_url: server_b_url.clone(),
+            server_urls: vec![server_b_url.clone()],
+            invite_token: inv_b.token,
+            cert_sha256: None,
+            device_name: "SwitchedB".into(),
+            allow_insecure_http: false,
+        },
+        Some(&conn_a),
+    )
+    .await
+    .unwrap();
+
+    // Let A's reprobe finish AFTER B has committed.
+    release.notify_one();
+    assert!(
+        stale_task.await.unwrap().is_ok(),
+        "stale A read should still complete over slow_proxy_url"
+    );
+    slow_proxy_task.abort();
+
+    // Disk must still hold B, never reverted to A.
+    let reloaded_b = ServerConnection::load(&switch_path)
+        .await
+        .unwrap()
+        .expect("server B membership must persist");
+    assert_eq!(reloaded_b.server_url(), server_b_url);
+    assert!(reloaded_b.directory().await.is_ok());
+
+    // 4. Failed remove must not retire the live writer; subsequent remove succeeds cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let orig_mode = std::fs::metadata(switch_dir.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(switch_dir.path(), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let failed_remove = ServerConnection::remove(&switch_path, Some(&conn_b)).await;
+        std::fs::set_permissions(
+            switch_dir.path(),
+            std::fs::Permissions::from_mode(orig_mode),
+        )
+        .unwrap();
+        if failed_remove.is_err() {
+            assert!(
+                switch_path.exists(),
+                "failed remove must leave maka-server.json untouched"
+            );
+        }
+    }
+    ServerConnection::remove(&switch_path, Some(&conn_b))
+        .await
+        .unwrap();
+    assert!(!switch_path.exists());
+    ServerConnection::remove(&membership_path, Some(&conn2))
+        .await
+        .unwrap();
+    assert!(!membership_path.exists());
+
+    server_b.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
 }
 
@@ -4462,6 +4605,149 @@ async fn builtin_server_rejects_unspecified_hosts_and_bundles_multi_channel_invi
                 inv.invite_uri.contains("&alt=") || inv.invite_uri.contains("?alt="),
                 "multi-channel invite URI must bundle alt= parameters: {}",
                 inv.invite_uri
+            );
+        }
+
+        // Custom loopback (127.0.0.1 behind a reverse proxy) + Custom PEM with extra_hosts
+        // (matching Workbench save shape where advertise_host is cleared and moved into extra_hosts):
+        // must validate PEM SAN coverage and advertise the proxy domain instead of 127.0.0.1.
+        let pem_dir = tempfile::tempdir().unwrap();
+        let wrong_cert =
+            rcgen::generate_simple_self_signed(vec!["other.maka.test".to_owned()]).unwrap();
+        let wrong_cert_path = pem_dir.path().join("wrong-cert.pem");
+        let wrong_key_path = pem_dir.path().join("wrong-key.pem");
+        std::fs::write(&wrong_cert_path, wrong_cert.cert.pem()).unwrap();
+        std::fs::write(&wrong_key_path, wrong_cert.signing_key.serialize_pem()).unwrap();
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Custom,
+                    bind_ip: Some("127.0.0.1".into()),
+                    advertise_host: None,
+                    extra_hosts: vec!["proxy.maka.test".into()],
+                    tls_cert_path: Some(wrong_cert_path.display().to_string()),
+                    tls_key_path: Some(wrong_key_path.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "Custom loopback with mismatched PEM SAN must fail instead of falling back to 127.0.0.1"
+        );
+
+        let proxy_cert =
+            rcgen::generate_simple_self_signed(vec!["proxy.maka.test".to_owned()]).unwrap();
+        let proxy_cert_path = pem_dir.path().join("proxy-cert.pem");
+        let proxy_key_path = pem_dir.path().join("proxy-key.pem");
+        std::fs::write(&proxy_cert_path, proxy_cert.cert.pem()).unwrap();
+        std::fs::write(&proxy_key_path, proxy_cert.signing_key.serialize_pem()).unwrap();
+        let proxy_started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Custom,
+                bind_ip: Some("127.0.0.1".into()),
+                advertise_host: None,
+                extra_hosts: vec!["proxy.maka.test".into()],
+                tls_cert_path: Some(proxy_cert_path.display().to_string()),
+                tls_key_path: Some(proxy_key_path.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(proxy_started.state, BuiltinServerState::Running);
+        let expected_proxy_url = format!("https://proxy.maka.test:{api_port}/");
+        assert_eq!(
+            proxy_started.server_url.as_deref(),
+            Some(expected_proxy_url.as_str())
+        );
+        assert!(
+            proxy_started
+                .local_api_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("http://127.0.0.1:")),
+            "Custom loopback PEM must keep private loopback HTTP API for local host/client"
+        );
+        let proxy_inv = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Host,
+                label: Some("ProxyPeer".into()),
+                ttl_secs: 3600,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: proxy_started.instance_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(proxy_inv.server_url, expected_proxy_url);
+        assert_eq!(proxy_inv.server_urls, vec![expected_proxy_url]);
+
+        // Plaintext HTTP with Custom non-loopback bind IP + explicit VPN host must NOT
+        // auto-append the LAN bind IP into invites or reachable addresses.
+        if let Some(lan_ip) = maka_remote_transport::network::detect_reachable_addresses()
+            .into_iter()
+            .find_map(|addr| {
+                addr.host
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .filter(|ip| ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified())
+                    .map(|ip| ip.to_string())
+            })
+        {
+            let plain_vpn = Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Custom,
+                    bind_ip: Some(lan_ip.clone()),
+                    allow_insecure_http: true,
+                    advertise_host: None,
+                    extra_hosts: vec!["vpn.maka.internal".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(plain_vpn.state, BuiltinServerState::Running);
+            let expected_vpn_url = format!("http://vpn.maka.internal:{api_port}/");
+            assert_eq!(
+                plain_vpn.server_url.as_deref(),
+                Some(expected_vpn_url.as_str())
+            );
+            let vpn_inv = Client::builtin_server_invite(
+                socket,
+                epoch,
+                BuiltinServerInviteRequest {
+                    role: BuiltinServerInviteRole::Host,
+                    label: Some("VpnPeer".into()),
+                    ttl_secs: 3600,
+                    max_uses: 1,
+                    control: false,
+                    expected_instance_id: plain_vpn.instance_id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(vpn_inv.server_urls, vec![expected_vpn_url]);
+            assert!(
+                !vpn_inv.server_urls.iter().any(|u| u.contains(&lan_ip)),
+                "plaintext Custom bind must not leak LAN bind IP {lan_ip} alongside explicit VPN host: {:?}",
+                vpn_inv.server_urls
             );
         }
 

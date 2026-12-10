@@ -448,6 +448,7 @@ impl ServerConnection {
         path: &Path,
         identity: &DeviceIdentity,
         input: ServerEnrollment,
+        replacing: Option<&ServerConnection>,
     ) -> Result<Self, ServerReadError> {
         let raw_candidates = merge_raw_candidates(&input.server_url, &input.server_urls);
         let (client, server_urls) = if raw_candidates.len() > 1 {
@@ -487,6 +488,7 @@ impl ServerConnection {
             token,
             input.cert_sha256,
             input.allow_insecure_http,
+            replacing,
         )
         .await
     }
@@ -527,6 +529,7 @@ impl ServerConnection {
         cert_sha256: Option<String>,
         device_token: String,
         allow_insecure_http: bool,
+        replacing: Option<&ServerConnection>,
     ) -> Result<Self, ServerReadError> {
         let client = client(server_url, cert_sha256.as_deref(), allow_insecure_http)?;
         let urls = collect_valid_urls(
@@ -542,6 +545,7 @@ impl ServerConnection {
             device_token,
             cert_sha256,
             allow_insecure_http,
+            replacing,
         )
         .await
     }
@@ -553,6 +557,7 @@ impl ServerConnection {
         token: String,
         cert_sha256: Option<String>,
         allow_insecure_http: bool,
+        replacing: Option<&ServerConnection>,
     ) -> Result<Self, ServerReadError> {
         let membership = Membership {
             server_url: client.origin.to_string(),
@@ -561,7 +566,15 @@ impl ServerConnection {
             cert_sha256: cert_sha256.clone(),
             allow_insecure_http,
         };
+        let mut previous_guard = match replacing {
+            Some(old) => Some(old.persist_guard.lock().await),
+            None => None,
+        };
         write_membership_atomic(path.to_owned(), membership).await?;
+        if let Some(disposed) = previous_guard.as_mut() {
+            **disposed = true;
+        }
+        drop(previous_guard);
         Ok(Self {
             state: std::sync::Arc::new(std::sync::RwLock::new(ActiveServerState {
                 client,
@@ -575,18 +588,10 @@ impl ServerConnection {
         })
     }
 
-    /// Permanently retire this connection's permission to persist membership updates to disk.
-    /// Waits for any in-flight disk commit to finish before returning.
-    pub async fn dispose(&self) {
-        let mut disposed = self.persist_guard.lock().await;
-        *disposed = true;
-    }
-
-    /// Persist the current active endpoint and candidate list to disk unless disposed.
-    pub async fn persist_current(&self) -> Result<(), ServerReadError> {
+    async fn maybe_persist_current(&self) {
         let disposed = self.persist_guard.lock().await;
         if *disposed {
-            return Ok(());
+            return;
         }
         let snapshot = {
             let guard = self.state.read().unwrap();
@@ -604,13 +609,8 @@ impl ServerConnection {
             })
         };
         if let Some((path, membership)) = snapshot {
-            write_membership_atomic(path, membership).await?;
+            let _ = write_membership_atomic(path, membership).await;
         }
-        Ok(())
-    }
-
-    async fn maybe_persist_current(&self) {
-        let _ = self.persist_current().await;
     }
 
     async fn update_server_urls_from_health(&self, reported: &[String]) {
@@ -708,7 +708,14 @@ impl ServerConnection {
         }
     }
 
-    pub async fn remove(path: &Path) -> Result<(), ServerReadError> {
+    pub async fn remove(
+        path: &Path,
+        retiring: Option<&ServerConnection>,
+    ) -> Result<(), ServerReadError> {
+        let mut previous_guard = match retiring {
+            Some(old) => Some(old.persist_guard.lock().await),
+            None => None,
+        };
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -716,6 +723,9 @@ impl ServerConnection {
             Err(error) => Err(ServerReadError::Storage(error)),
         })
         .await??;
+        if let Some(disposed) = previous_guard.as_mut() {
+            **disposed = true;
+        }
         Ok(())
     }
 

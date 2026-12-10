@@ -36,7 +36,8 @@ use maka_remote_transport::{
         WebGatewayLimits,
     },
     network::{
-        ServerAddressKind, classify_ip, detect_reachable_addresses, validate_advertised_host,
+        DetectedHostAddress, ServerAddressKind, classify_ip, detect_reachable_addresses,
+        validate_advertised_host,
     },
     server::{RelayTls, StagedTlsCommit},
 };
@@ -518,74 +519,8 @@ pub(super) async fn start(
         Vec::new()
     };
 
-    // Build unified ordered reachable hosts: explicit user hosts first (preserving configured
-    // primary), then OS-detected LAN/VPN/public IPv4 & IPv6 addresses, deduplicated.
-    // Raw IPv6 literals are omitted in HTTPS mode while upstream iroh-relay rejects bracketed
-    // IPv6 ServerName values (DNS hostnames with IPv6 AAAA records work over the dual-stack
-    // listener, and plaintext HTTP mode supports raw IPv6 literals directly).
-    let mut host_entries: Vec<(String, BuiltinServerAddressKind)> = Vec::new();
-    let mut push_host = |raw: &str, default_kind: BuiltinServerAddressKind| {
-        let Ok(host) = validate_advertised_host(raw) else {
-            return;
-        };
-        if https && host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
-            return;
-        }
-        if !host_entries.iter().any(|(existing, _)| existing == &host) {
-            let kind = match host.parse::<IpAddr>() {
-                Ok(ip) => match classify_ip(ip, None) {
-                    ServerAddressKind::Lan => BuiltinServerAddressKind::Lan,
-                    ServerAddressKind::Vpn => BuiltinServerAddressKind::Vpn,
-                    ServerAddressKind::Public => BuiltinServerAddressKind::Public,
-                    ServerAddressKind::Custom => BuiltinServerAddressKind::Custom,
-                },
-                Err(_) => default_kind,
-            };
-            host_entries.push((host, kind));
-        }
-    };
-    if let Some(primary) = config.advertise_host.as_deref() {
-        push_host(primary, BuiltinServerAddressKind::Custom);
-    }
-    let has_explicit_hosts = config.advertise_host.is_some() || !config.extra_hosts.is_empty();
-    if !bind_ip.is_loopback() {
-        for extra in &config.extra_hosts {
-            push_host(extra, BuiltinServerAddressKind::Custom);
-        }
-        if bind_ip.is_unspecified() {
-            // In plaintext HTTP mode, respect explicit user-configured hosts (e.g. encrypted VPN
-            // IPs) instead of auto-appending unencrypted LAN NICs that could win endpoint races
-            // and carry Bearer tokens over plain LAN.
-            let should_auto_append_nics = https || !has_explicit_hosts;
-            if should_auto_append_nics {
-                for addr in &detected {
-                    if https && addr.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
-                        continue;
-                    }
-                    let kind = match addr.kind {
-                        ServerAddressKind::Lan => BuiltinServerAddressKind::Lan,
-                        ServerAddressKind::Vpn => BuiltinServerAddressKind::Vpn,
-                        ServerAddressKind::Public => BuiltinServerAddressKind::Public,
-                        ServerAddressKind::Custom => BuiltinServerAddressKind::Custom,
-                    };
-                    if !host_entries
-                        .iter()
-                        .any(|(existing, _)| existing == &addr.host)
-                    {
-                        host_entries.push((addr.host.clone(), kind));
-                    }
-                }
-            }
-            if host_entries.is_empty() {
-                host_entries.push((
-                    Ipv4Addr::LOCALHOST.to_string(),
-                    BuiltinServerAddressKind::Lan,
-                ));
-            }
-        } else {
-            push_host(&bind_ip.to_string(), BuiltinServerAddressKind::Lan);
-        }
-    }
+    let local_only = config.bind_mode == BuiltinServerBindMode::LocalOnly;
+    let mut host_entries = resolve_host_entries(&config, bind_ip, https, &detected);
 
     let (
         relay_http,
@@ -618,7 +553,7 @@ pub(super) async fn start(
                     .filter(|(host, _)| tls.leaf_covers_host(host))
                     .map(|(host, _)| host.clone())
                     .collect();
-                if !bind_ip.is_loopback() && covered.is_empty() {
+                if !local_only && covered.is_empty() {
                     return Err(
                             "Custom TLS certificate SANs do not cover any configured or detected server address"
                                 .into(),
@@ -689,7 +624,7 @@ pub(super) async fn start(
             active_sans,
         )
     } else {
-        let insecure = !bind_ip.is_loopback() && config.allow_insecure_http;
+        let insecure = !local_only && config.allow_insecure_http;
         (
             Some(SocketAddr::from((bind_ip, config.relay_port))),
             None,
@@ -706,12 +641,12 @@ pub(super) async fn start(
     if let Some(active_sans) = active_cert_sans.as_deref() {
         host_entries.retain(|(host, _)| active_sans.iter().any(|san| san == host));
     }
-    let advertise_host = if bind_ip.is_loopback() {
+    let advertise_host = if local_only {
         config.advertise_host.clone()
     } else {
         host_entries.first().map(|(h, _)| h.clone())
     };
-    let extra_advertise_hosts: Vec<String> = if bind_ip.is_loopback() {
+    let extra_advertise_hosts: Vec<String> = if local_only {
         Vec::new()
     } else {
         host_entries
@@ -1008,4 +943,119 @@ where
     file.persist(dir.join(filename)).map_err(|err| err.error)?;
     dir_sync(dir)?;
     Ok(())
+}
+
+// Build unified ordered reachable hosts: explicit user hosts first (preserving configured
+// primary), then derived NIC or custom bind addresses when permitted, deduplicated.
+// Raw IPv6 literals are omitted in HTTPS mode while upstream iroh-relay rejects bracketed
+// IPv6 ServerName values (DNS hostnames with IPv6 AAAA records work over the dual-stack
+// listener, and plaintext HTTP mode supports raw IPv6 literals directly).
+fn resolve_host_entries(
+    config: &BuiltinServerConfig,
+    bind_ip: IpAddr,
+    https: bool,
+    detected: &[DetectedHostAddress],
+) -> Vec<(String, BuiltinServerAddressKind)> {
+    let local_only = config.bind_mode == BuiltinServerBindMode::LocalOnly;
+    let mut host_entries: Vec<(String, BuiltinServerAddressKind)> = Vec::new();
+    let mut push_host = |raw: &str, default_kind: BuiltinServerAddressKind| {
+        let Ok(host) = validate_advertised_host(raw) else {
+            return;
+        };
+        if https && host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
+            return;
+        }
+        if !host_entries.iter().any(|(existing, _)| existing == &host) {
+            let kind = match host.parse::<IpAddr>() {
+                Ok(ip) => match classify_ip(ip, None) {
+                    ServerAddressKind::Lan => BuiltinServerAddressKind::Lan,
+                    ServerAddressKind::Vpn => BuiltinServerAddressKind::Vpn,
+                    ServerAddressKind::Public => BuiltinServerAddressKind::Public,
+                    ServerAddressKind::Custom => BuiltinServerAddressKind::Custom,
+                },
+                Err(_) => default_kind,
+            };
+            host_entries.push((host, kind));
+        }
+    };
+    if let Some(primary) = config.advertise_host.as_deref() {
+        push_host(primary, BuiltinServerAddressKind::Custom);
+    }
+    let has_explicit_hosts = config.advertise_host.is_some() || !config.extra_hosts.is_empty();
+    if !local_only {
+        for extra in &config.extra_hosts {
+            push_host(extra, BuiltinServerAddressKind::Custom);
+        }
+        // In plaintext HTTP mode, respect explicit user-configured hosts (e.g. encrypted VPN
+        // routes) instead of auto-appending derived NIC or bind IPs that could win endpoint
+        // races and carry Bearer tokens over plain LAN.
+        let should_append_derived_hosts = https || !has_explicit_hosts;
+        if bind_ip.is_unspecified() {
+            if should_append_derived_hosts {
+                for addr in detected {
+                    if https && addr.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
+                        continue;
+                    }
+                    let kind = match addr.kind {
+                        ServerAddressKind::Lan => BuiltinServerAddressKind::Lan,
+                        ServerAddressKind::Vpn => BuiltinServerAddressKind::Vpn,
+                        ServerAddressKind::Public => BuiltinServerAddressKind::Public,
+                        ServerAddressKind::Custom => BuiltinServerAddressKind::Custom,
+                    };
+                    if !host_entries
+                        .iter()
+                        .any(|(existing, _)| existing == &addr.host)
+                    {
+                        host_entries.push((addr.host.clone(), kind));
+                    }
+                }
+            }
+            if host_entries.is_empty() {
+                host_entries.push((
+                    Ipv4Addr::LOCALHOST.to_string(),
+                    BuiltinServerAddressKind::Lan,
+                ));
+            }
+        } else if should_append_derived_hosts && (!bind_ip.is_loopback() || !has_explicit_hosts) {
+            push_host(&bind_ip.to_string(), BuiltinServerAddressKind::Lan);
+        }
+    }
+    host_entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_custom_bind_does_not_append_lan_ip_when_explicit_hosts_exist() {
+        let mut config = BuiltinServerConfig::default();
+        config.bind_mode = BuiltinServerBindMode::Custom;
+        config.bind_ip = Some("192.168.1.50".into());
+        config.allow_insecure_http = true;
+        config.extra_hosts = vec!["vpn.maka.internal".into()];
+        let bind_ip: IpAddr = "192.168.1.50".parse().unwrap();
+
+        let entries = resolve_host_entries(&config, bind_ip, false, &[]);
+        let hosts: Vec<&str> = entries.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(hosts, vec!["vpn.maka.internal"]);
+
+        config.extra_hosts.clear();
+        let default_entries = resolve_host_entries(&config, bind_ip, false, &[]);
+        let default_hosts: Vec<&str> = default_entries.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(default_hosts, vec!["192.168.1.50"]);
+    }
+
+    #[test]
+    fn custom_loopback_preserves_explicit_extra_hosts_without_appending_loopback() {
+        let mut config = BuiltinServerConfig::default();
+        config.bind_mode = BuiltinServerBindMode::Custom;
+        config.bind_ip = Some("127.0.0.1".into());
+        config.extra_hosts = vec!["proxy.maka.example".into()];
+        let bind_ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let entries = resolve_host_entries(&config, bind_ip, true, &[]);
+        let hosts: Vec<&str> = entries.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(hosts, vec!["proxy.maka.example"]);
+    }
 }
