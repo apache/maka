@@ -123,7 +123,7 @@ export function SessionPermissionsSelect(props: {
               return session ? { session, permissions: session.permissions } : null;
             },
             select: ({ snapshot, change }) => {
-              const session = snapshot.session;
+              const session = owner.snapshot() ?? snapshot.session;
               if (!session) return;
               const settings =
                 change.kind === 'access'

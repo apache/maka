@@ -47,25 +47,30 @@ export function createSessionPermissions(host: Host, sessionId: string, control:
     if (alive && session.revision >= (snapshot()?.revision ?? -1)) snapshot.set(session);
   };
   const select = async ({ session, settings }: PermissionSelection) => {
-    if (
-      !alive ||
-      pending() ||
-      session.id !== sessionId ||
-      session.revision !== snapshot()?.revision
-    )
-      return;
+    if (!alive || pending() || session.id !== sessionId) return;
+    const current = snapshot() ?? session;
+    const merged: AgentWorkspacePermissions = {
+      access:
+        settings.access !== session.permissions.access
+          ? settings.access
+          : current.permissions.access,
+      requestPermissions:
+        settings.requestPermissions !== session.permissions.requestPermissions
+          ? settings.requestPermissions
+          : current.permissions.requestPermissions,
+    };
     error.set('');
     if (
-      settings.access === session.permissions.access &&
-      settings.requestPermissions === session.permissions.requestPermissions
+      merged.access === current.permissions.access &&
+      merged.requestPermissions === current.permissions.requestPermissions
     )
       return;
     const input: AgentMetadata = {
       sessionId,
-      expectedRevision: session.revision,
-      title: session.title,
-      labels: [...session.labels],
-      permissions: { settings, revokeGrants: false },
+      expectedRevision: current.revision,
+      title: current.title,
+      labels: [...current.labels],
+      permissions: { settings: merged, revokeGrants: false },
     };
     pending.set(true);
     try {

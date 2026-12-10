@@ -924,8 +924,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     if (!next.delete(key)) next.add(key);
     expanded.set(next);
   };
-  const select = async ({ id, origin }: { id: string; origin: string | null }) => {
-    if (!alive || props.selected() !== origin || props.switching()) return;
+  const select = async ({ id }: { id: string; origin: string | null }) => {
+    if (!alive || props.switching()) return;
+    const origin = props.selected();
     const bubble = nestedRows().has(id) ? (sessionsById().get(id) ?? null) : null;
     const opened = await props.selectSession(id, origin);
     if (alive && opened) props.onSelectBubble?.(bubble);
@@ -948,14 +949,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     origin: string | null;
     action: SessionMenuAction;
   }) => {
-    if (
-      alive &&
-      !props.switching() &&
-      props.selected() === target.origin &&
-      sessionsById().get(target.session.id)?.revision === target.session.revision
-    ) {
-      actions.set(target);
-    }
+    if (!alive || props.switching()) return;
+    const latest = sessionsById().get(target.session.id);
+    if (!latest) return;
+    actions.set({
+      ...target,
+      origin: props.selected(),
+      session: sessionActionTarget(latest),
+    });
   };
   const closeActions = () => {
     batch(() => {
@@ -3082,13 +3083,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 flex: 1,
                                 minWidth: 0,
                                 paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
-                                // Reserve proportional clearance ahead of the trailing timestamp lane
-                                // (inset 8pt from the row's right edge) across both in-app and OS
-                                // accessibility text scales so titles never shift or collide.
                                 paddingRight:
                                   platform.idiom === 'terminal' || isBubble()
                                     ? 8
-                                    : Math.max(16, Math.ceil(40 * fontScale()) - 24),
+                                    : Math.max(48, Math.ceil(40 * fontScale()) + 8),
                                 paddingVertical: isTwoLine() ? 4 : 0,
                                 justifyContent: 'center',
                                 gap: isTwoLine() ? 2 : 0,
@@ -3357,15 +3355,28 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                     title: session()?.title || tr('Untitled conversation'),
                                   })}
                                   disabled={props.switching() || !session()}
-                                  style={{
-                                    width: 32,
-                                    alignSelf: isTwoLine() ? 'flex-start' : 'stretch',
-                                    height: isTwoLine() ? 28 : undefined,
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                    borderRadius: radius(8),
-                                    opacity: actionsShown() ? 1 : 0,
-                                  }}
+                                  style={[
+                                    {
+                                      ...(platform.idiom === 'terminal'
+                                        ? {
+                                            width: 32,
+                                            alignSelf: isTwoLine() ? 'flex-start' : 'stretch',
+                                            height: isTwoLine() ? 28 : undefined,
+                                          }
+                                        : {
+                                            position: 'absolute',
+                                            right: 0,
+                                            top: 0,
+                                            width: 32,
+                                            ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
+                                          }),
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      borderRadius: radius(8),
+                                      opacity: actionsShown() ? 1 : 0,
+                                    },
+                                    { pointerEvents: actionsShown() ? 'auto' : 'none' },
+                                  ]}
                                   surface="subtle"
                                   // Closing the menu returns focus here, and a click elsewhere
                                   // keeps it, so the desktop shows focus as the icon alone.

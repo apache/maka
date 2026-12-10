@@ -5795,10 +5795,7 @@ export function Conversation(props: ConversationProps) {
       return group?.kind === 'process' ? group.turnKey : null;
     },
     async flushDraft() {
-      if (!draftReady()) {
-        notice.set(uiMessage('Wait for the saved draft before switching.'));
-        return false;
-      }
+      if (!draftReady()) return true;
       await flushDraft();
       // Edits can arrive while the saved draft is being flushed. Held edits
       // must survive until the send reserves them, before this view is disposed.

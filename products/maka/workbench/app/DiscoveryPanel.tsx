@@ -1202,7 +1202,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
           <SettingsButton
             label={tr('Delete')}
             tone="danger"
-            disabled={busy() || !!detail()?.pendingFire}
+            disabled={busy() || stale() || !!detail()?.pendingFire}
             onPress={() => void change('delete')}
           />
         </If>

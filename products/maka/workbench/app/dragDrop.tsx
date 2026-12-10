@@ -223,7 +223,10 @@ export function createDropSession<Item, TargetData>(options: DropSessionOptions<
     });
   };
 
+  let activeOwner: object | null = null;
+
   const cancel = () => {
+    activeOwner = null;
     invalidateScheduled = false;
     clearDwell();
     icon.set(undefined);
@@ -282,31 +285,39 @@ export function createDropSession<Item, TargetData>(options: DropSessionOptions<
   const draggableProps = (
     getItem: () => Item,
     getMeta: () => { label: string; icon?: IconName; disabled?: boolean },
-  ) => ({
-    onMoveShouldSetResponder: (_event: GestureResponderEvent, gesture: ResponderGestureState) =>
-      dragSupported() && !getMeta().disabled && Math.hypot(gesture.dx, gesture.dy) > DRAG_SLOP,
-    onResponderTerminationRequest: () => false,
-    onResponderGrant: (event: GestureResponderEvent) => {
-      const meta = getMeta();
-      if (meta.disabled) return false;
-      icon.set(meta.icon);
-      core.start(
-        getItem(),
-        meta.label,
-        { pageX: event.pageX, pageY: event.pageY },
-        measureAllTargets(),
-      );
-      return true;
-    },
-    onResponderMove: (event: GestureResponderEvent) => {
-      core.move({ pageX: event.pageX, pageY: event.pageY });
-    },
-    onResponderRelease: (event: GestureResponderEvent) => {
-      if (invalidateScheduled) invalidate();
-      core.release({ pageX: event.pageX, pageY: event.pageY });
-    },
-    onResponderTerminate: cancel,
-  });
+  ) => {
+    const owner = {};
+    cleanup(() => {
+      if (activeOwner === owner) cancel();
+    });
+    return {
+      onMoveShouldSetResponder: (_event: GestureResponderEvent, gesture: ResponderGestureState) =>
+        dragSupported() && !getMeta().disabled && Math.hypot(gesture.dx, gesture.dy) > DRAG_SLOP,
+      onResponderTerminationRequest: () => false,
+      onResponderGrant: (event: GestureResponderEvent) => {
+        const meta = getMeta();
+        if (meta.disabled) return false;
+        activeOwner = owner;
+        icon.set(meta.icon);
+        core.start(
+          getItem(),
+          meta.label,
+          { pageX: event.pageX, pageY: event.pageY },
+          measureAllTargets(),
+        );
+        return true;
+      },
+      onResponderMove: (event: GestureResponderEvent) => {
+        core.move({ pageX: event.pageX, pageY: event.pageY });
+      },
+      onResponderRelease: (event: GestureResponderEvent) => {
+        activeOwner = null;
+        if (invalidateScheduled) invalidate();
+        core.release({ pageX: event.pageX, pageY: event.pageY });
+      },
+      onResponderTerminate: cancel,
+    };
+  };
 
   return {
     state: () => state(),
@@ -408,10 +419,13 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   };
 
   const cancel = () => {
+    activeOwner = null;
     invalidateScheduled = false;
     icon.set(undefined);
     core.cancel();
   };
+
+  let activeOwner: object | null = null;
 
   effect(() => {
     if (state() !== null) {
@@ -452,36 +466,44 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   const draggableProps = (
     getId: () => Id,
     getMeta: () => { label: string; icon?: IconName; disabled?: boolean },
-  ) => ({
-    onMoveShouldSetResponder: (_event: GestureResponderEvent, gesture: ResponderGestureState) =>
-      dragSupported() && !getMeta().disabled && Math.hypot(gesture.dx, gesture.dy) > DRAG_SLOP,
-    onResponderTerminationRequest: () => false,
-    onResponderGrant: (event: GestureResponderEvent) => {
-      const meta = getMeta();
-      if (meta.disabled) return false;
-      const id = getId();
-      const order = options.getOrder();
-      const initialIndex = order.indexOf(id);
-      if (initialIndex < 0) return false;
-      icon.set(meta.icon);
-      core.start(
-        id,
-        meta.label,
-        initialIndex,
-        { pageX: event.pageX, pageY: event.pageY },
-        measureTrack(order),
-      );
-      return true;
-    },
-    onResponderMove: (event: GestureResponderEvent) => {
-      core.move({ pageX: event.pageX, pageY: event.pageY });
-    },
-    onResponderRelease: (event: GestureResponderEvent) => {
-      if (invalidateScheduled) invalidate();
-      core.release({ pageX: event.pageX, pageY: event.pageY });
-    },
-    onResponderTerminate: cancel,
-  });
+  ) => {
+    const owner = {};
+    cleanup(() => {
+      if (activeOwner === owner) cancel();
+    });
+    return {
+      onMoveShouldSetResponder: (_event: GestureResponderEvent, gesture: ResponderGestureState) =>
+        dragSupported() && !getMeta().disabled && Math.hypot(gesture.dx, gesture.dy) > DRAG_SLOP,
+      onResponderTerminationRequest: () => false,
+      onResponderGrant: (event: GestureResponderEvent) => {
+        const meta = getMeta();
+        if (meta.disabled) return false;
+        const id = getId();
+        const order = options.getOrder();
+        const initialIndex = order.indexOf(id);
+        if (initialIndex < 0) return false;
+        activeOwner = owner;
+        icon.set(meta.icon);
+        core.start(
+          id,
+          meta.label,
+          initialIndex,
+          { pageX: event.pageX, pageY: event.pageY },
+          measureTrack(order),
+        );
+        return true;
+      },
+      onResponderMove: (event: GestureResponderEvent) => {
+        core.move({ pageX: event.pageX, pageY: event.pageY });
+      },
+      onResponderRelease: (event: GestureResponderEvent) => {
+        activeOwner = null;
+        if (invalidateScheduled) invalidate();
+        core.release({ pageX: event.pageX, pageY: event.pageY });
+      },
+      onResponderTerminate: cancel,
+    };
+  };
 
   return {
     state: () => state(),

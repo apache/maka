@@ -212,6 +212,9 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     panel.setFloatingPanel(false);
     panel.setBecomesKeyOnlyIfNeeded(true);
     panel.setAcceptsMouseMovedEvents(true);
+    if view.state().props().pointer_events == nsh_core::PointerEvents::None {
+        panel.setIgnoresMouseEvents(true);
+    }
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::Transient
             | NSWindowCollectionBehavior::IgnoresCycle
@@ -304,6 +307,11 @@ fn place(popup: &Popup) {
     popup.host.setBoundsOrigin(area.origin);
     if !holds(&popup.host, &popup.view) {
         popup.host.addSubview(popup.view.ns());
+    }
+    if popup.view.state().props().pointer_events == nsh_core::PointerEvents::None
+        && !popup.panel.ignoresMouseEvents()
+    {
+        popup.panel.setIgnoresMouseEvents(true);
     }
 }
 
@@ -632,6 +640,9 @@ fn follow() {
 /// Whether `popup`'s panel takes the pointer at `at` (screen points): over
 /// its overlay's frame, not only its shadow.
 fn takes_pointer(popup: &Popup, at: NSPoint) -> bool {
+    if popup.view.state().props().pointer_events == nsh_core::PointerEvents::None {
+        return false;
+    }
     let p = popup
         .host
         .convertPoint_fromView(popup.panel.convertPointFromScreen(at), None);
@@ -688,6 +699,15 @@ fn pressed(window: Option<&NSWindow>, e: &NSEvent) {
         told.push((popup.surface, popup.root_id));
         press_beyond(popup.surface, popup.root_id);
     }
+}
+
+/// Whether `owner` or one of its open popup panels is currently the key window.
+pub(crate) fn owns_key_window(owner: &NSWindow) -> bool {
+    owner.isKeyWindow()
+        || OPEN.with_borrow(|o| {
+            o.iter()
+                .any(|p| &*p.owner == owner && p.panel.isKeyWindow())
+        })
 }
 
 pub(crate) fn resign_key_unfocused() {
@@ -763,7 +783,23 @@ define_class!(
             // SAFETY: NSWindow's own transition.
             let () = unsafe { msg_send![super(self), resignKeyWindow] };
             key_changed(self);
-            dispatch2::DispatchQueue::main().exec_async(resign_key_unfocused);
+            let panel_press = OPEN.with_borrow(|o| {
+                o.iter()
+                    .find(|p| is_panel(&p.panel, self))
+                    .and_then(|p| {
+                        let surface = Surface::with_key(p.surface)?;
+                        crate::input::pointer_id_for_root(&surface, p.root_id)
+                            .map(|pointer_id| (p.surface, p.root_id, pointer_id))
+                    })
+            });
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                resign_key_unfocused();
+                if let Some((key, root_id, pointer_id)) = panel_press
+                    && let Some(surface) = Surface::with_key(key)
+                {
+                    crate::input::cancel_resigned_pointer(&surface, root_id, pointer_id);
+                }
+            });
         }
     }
 );
