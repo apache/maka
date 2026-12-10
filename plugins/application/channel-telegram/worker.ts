@@ -795,7 +795,11 @@ export class TelegramAccountWorker {
     }
   }
 
-  private async sendChunkWithFallback(target: TelegramReplyTarget, text: string): Promise<void> {
+  private async sendChunkWithFallback(
+    target: TelegramReplyTarget,
+    text: string,
+    options?: { omitReplyTo?: boolean },
+  ): Promise<void> {
     const creds = this.credentials;
     if (!creds) {
       throw new TelegramProtocolError('invalid_token', 'missing Telegram bot credentials');
@@ -806,11 +810,15 @@ export class TelegramAccountWorker {
         this.apiBaseUrl,
         creds.token,
         'sendMessage',
-        buildSendMessageBody(target, text),
+        buildSendMessageBody(target, text, options),
         this.options.sendMessageTimeoutMs,
       );
     } catch (error) {
-      if (target.replyToMessageId !== undefined && isReplyNotFoundError(error)) {
+      if (
+        !options?.omitReplyTo &&
+        target.replyToMessageId !== undefined &&
+        isReplyNotFoundError(error)
+      ) {
         // Original replied message was deleted; resend cleanly to the same chat/topic.
         await callTelegramApi(
           this.http,
@@ -865,6 +873,7 @@ export class TelegramAccountWorker {
       return true;
     }
 
+    const allowReplyQuote = item.inboxSequence != null && item.chunkIndex === 0;
     const startChunk = Math.min(this.sentChunkProgress.get(item.id) ?? 0, chunks.length);
     for (let idx = startChunk; idx < chunks.length; idx += 1) {
       if (this.stopped || this.unauthorized) return false;
@@ -872,7 +881,9 @@ export class TelegramAccountWorker {
       let retriedRateLimit = false;
       while (true) {
         try {
-          await this.sendChunkWithFallback(target, chunk);
+          await this.sendChunkWithFallback(target, chunk, {
+            omitReplyTo: !allowReplyQuote || idx > 0,
+          });
           this.setOutboxProgress(item.id, idx + 1);
           break;
         } catch (error) {

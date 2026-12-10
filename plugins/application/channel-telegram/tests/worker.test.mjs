@@ -294,6 +294,7 @@ test('outbox delivery splits >4096 chars, honors 429 retry_after, falls back whe
       id: 1,
       accountId: ACCOUNT_ID,
       generation: 1,
+      inboxSequence: 10,
       botOutboxSequence: 1,
       chunkIndex: 0,
       conversationId: '1001',
@@ -421,6 +422,163 @@ test('outbox delivery splits >4096 chars, honors 429 retry_after, falls back whe
   assert.equal(acks[0].outcome, 'delivered');
   assert.equal(acks[1].outboxId, 2);
   assert.equal(acks[1].outcome, 'terminal_failure');
+  assert.equal(tracked.activeTimerCount(), 0);
+});
+
+test('proactive messages and follow-up chunks omit stale reply_to_message_id while keeping message_thread_id', async () => {
+  const tracked = createTrackedTimers();
+  const acks = [];
+  const sentBodies = [];
+  let pulledOnce = false;
+
+  const items = [
+    {
+      id: 10,
+      accountId: ACCOUNT_ID,
+      generation: 1,
+      // Proactive message: no inboxSequence.
+      botOutboxSequence: 1,
+      chunkIndex: 0,
+      conversationId: '-100777:topic:42',
+      senderId: '1001',
+      replyTarget: {
+        kind: 'telegram',
+        chatId: '-100777',
+        replyToMessageId: 999,
+        messageThreadId: 42,
+      },
+      text: 'Scheduled morning briefing',
+      attempts: 0,
+      updatedAt: 1,
+    },
+    {
+      id: 11,
+      accountId: ACCOUNT_ID,
+      generation: 1,
+      inboxSequence: 20,
+      botOutboxSequence: 2,
+      chunkIndex: 0,
+      conversationId: '-100777:topic:42',
+      senderId: '1001',
+      replyTarget: {
+        kind: 'telegram',
+        chatId: '-100777',
+        replyToMessageId: 888,
+        messageThreadId: 42,
+      },
+      text: 'R'.repeat(4096) + 'S'.repeat(100),
+      attempts: 0,
+      updatedAt: 2,
+    },
+    {
+      id: 12,
+      accountId: ACCOUNT_ID,
+      generation: 1,
+      inboxSequence: 20,
+      botOutboxSequence: 3,
+      chunkIndex: 1,
+      conversationId: '-100777:topic:42',
+      senderId: '1001',
+      replyTarget: {
+        kind: 'telegram',
+        chatId: '-100777',
+        replyToMessageId: 888,
+        messageThreadId: 42,
+      },
+      text: 'Pre-chunked continuation',
+      attempts: 0,
+      updatedAt: 3,
+    },
+  ];
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount()];
+    },
+    async readCredential() {
+      return {
+        kind: 'found',
+        generation: 1,
+        secret: protocolMod.serializeVaultCredential({ token: VALID_TOKEN }),
+      };
+    },
+    async reportStatus() {
+      return { kind: 'applied' };
+    },
+    async submitInbound() {
+      return { outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      if (!pulledOnce) {
+        pulledOnce = true;
+        return { kind: 'ready', items, feedback: [] };
+      }
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox(input) {
+      acks.push(input);
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  let stopPoll;
+  const holdPoll = new Promise((resolve) => {
+    stopPoll = resolve;
+  });
+
+  const http = {
+    async fetch(req) {
+      const method = req.url.split('/').pop();
+      const body = JSON.parse(req.body ?? '{}');
+      if (method === 'getMe') {
+        return okJson({
+          id: 999,
+          is_bot: true,
+          username: 'maka_proactive_bot',
+          first_name: 'Maka',
+        });
+      }
+      if (method === 'getUpdates') {
+        await holdPoll;
+        return okJson([]);
+      }
+      if (method === 'sendMessage') {
+        sentBodies.push(body);
+        return okJson({ message_id: 300 + sentBodies.length });
+      }
+      throw new Error(`unexpected method: ${method}`);
+    },
+  };
+
+  const coordinator = new workerMod.TelegramRuntimeCoordinator(runtime, http, {
+    timers: tracked.timers,
+    reconcileIntervalMs: 50,
+    outboxIdlePollMs: 10,
+  });
+
+  coordinator.start();
+  await waitFor(() => acks.length >= 3);
+  stopPoll();
+  await coordinator.cleanup();
+
+  assert.equal(sentBodies.length, 4);
+  // 1) Proactive message: no reply_to_message_id, preserves message_thread_id.
+  assert.equal(sentBodies[0].text, 'Scheduled morning briefing');
+  assert.equal('reply_to_message_id' in sentBodies[0], false);
+  assert.equal(sentBodies[0].message_thread_id, 42);
+  // 2) Normal reply chunk 0: quotes reply_to_message_id.
+  assert.equal(sentBodies[1].reply_to_message_id, 888);
+  assert.equal(sentBodies[1].message_thread_id, 42);
+  // 3) Normal reply local split chunk 1: omits reply_to_message_id.
+  assert.equal('reply_to_message_id' in sentBodies[2], false);
+  assert.equal(sentBodies[2].message_thread_id, 42);
+  // 4) Pre-chunked follow-up (chunkIndex: 1): omits reply_to_message_id.
+  assert.equal(sentBodies[3].text, 'Pre-chunked continuation');
+  assert.equal('reply_to_message_id' in sentBodies[3], false);
+  assert.equal(sentBodies[3].message_thread_id, 42);
   assert.equal(tracked.activeTimerCount(), 0);
 });
 

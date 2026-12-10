@@ -413,6 +413,43 @@ test('testFormConnection refuses to send saved Vault token to an unsaved differe
   }
 });
 
+test('generateUuid produces valid RFC 4122 v4 UUIDs even when crypto.randomUUID is unavailable', () => {
+  const uuidV4Re = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  assert.match(stateMod.generateUuid(), uuidV4Re);
+
+  const originalCrypto = globalThis.crypto;
+  Object.defineProperty(globalThis, 'crypto', {
+    value: {
+      getRandomValues(arr) {
+        for (let i = 0; i < arr.length; i += 1) arr[i] = (i * 37 + 11) & 0xff;
+        return arr;
+      },
+    },
+    configurable: true,
+  });
+  try {
+    assert.match(stateMod.generateUuid(), uuidV4Re);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', {
+      value: originalCrypto,
+      configurable: true,
+    });
+  }
+
+  Object.defineProperty(globalThis, 'crypto', {
+    value: undefined,
+    configurable: true,
+  });
+  try {
+    assert.match(stateMod.generateUuid(), uuidV4Re);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', {
+      value: originalCrypto,
+      configurable: true,
+    });
+  }
+});
+
 test('Settings discard guard blocks leaving with unsaved draft and while busy', async () => {
   const discardMod = await loadPluginModule(
     '../../../products/maka/workbench/app/settingsDiscard.ts',

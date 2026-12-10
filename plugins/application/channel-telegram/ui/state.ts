@@ -172,6 +172,24 @@ function toProbeStatus(result: TelegramBotProbeOutput): ProbeStatus {
   return { kind: 'error', messageKey: probeErrorKey(result.errorCode) };
 }
 
+export function generateUuid(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export function createTelegramSettingsStore(
   settings: UiService | undefined,
   telegram: UiService | undefined,
@@ -524,7 +542,7 @@ export function createTelegramSettingsStore(
       try {
         const saved = await saveChannel(
           {
-            id: globalThis.crypto.randomUUID(),
+            id: generateUuid(),
             expectedRevision: 0,
             installationId: installation.id,
             providerPackage: TELEGRAM_PACKAGE_ID,
