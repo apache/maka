@@ -301,7 +301,7 @@
   "Projects changed. Refresh and review before trying again.": "項目已變更。請重新整理並確認後再試。",
   "Protocol": "協議",
   "Proxy username": "代理用戶名稱",
-  "Put {query} in a URL to fill it with the text typed after the name.": "在網址內寫 {query}，會用名稱後面輸入的文字取代。",
+  "Put {query} in a URL to search after its name or directly from the quick launcher.": "在網址內寫 {query}，可在名稱後輸入搜尋，或在快速面板中直接搜尋。",
   "QUIC port": "QUIC 連接端口",
   "Queue change is invalid": "隊列變更無效",
   "Queue message": "加入訊息隊列",

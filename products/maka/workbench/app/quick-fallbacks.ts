@@ -21,8 +21,49 @@ import type { QuickFallback } from '../../../../packages/plugin-sdk/src/workbenc
 
 export interface FallbackSource<Tool = unknown> {
   readonly toolPath: string;
+  readonly packageId?: string | undefined;
+  readonly toolId?: string | undefined;
   readonly tool: Tool;
   readonly fallbacks?: ((query: string) => readonly QuickFallback[]) | undefined;
+}
+
+const DEFAULT_FALLBACK_PACKAGE_PRIORITY: Readonly<Record<string, number>> = {
+  'maka.quick-chat': 0,
+  'maka.quick-qa': 1,
+  'maka.quick-library': 2,
+};
+
+const DEFAULT_FALLBACK_OTHER_PRIORITY = Object.keys(DEFAULT_FALLBACK_PACKAGE_PRIORITY).length;
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function fallbackSourcePriority(source: FallbackSource<unknown>): number {
+  const pkg = source.packageId;
+  if (pkg !== undefined && Object.hasOwn(DEFAULT_FALLBACK_PACKAGE_PRIORITY, pkg)) {
+    return DEFAULT_FALLBACK_PACKAGE_PRIORITY[pkg]!;
+  }
+  return DEFAULT_FALLBACK_OTHER_PRIORITY;
+}
+
+export function sortFallbackSources<Tool>(
+  sources: readonly FallbackSource<Tool>[],
+): FallbackSource<Tool>[] {
+  return sources
+    .map((source, index) => ({ source, index }))
+    .sort((left, right) => {
+      const rankDiff = fallbackSourcePriority(left.source) - fallbackSourcePriority(right.source);
+      if (rankDiff !== 0) return rankDiff;
+      const pkgDiff = compareCodeUnits(left.source.packageId ?? '', right.source.packageId ?? '');
+      if (pkgDiff !== 0) return pkgDiff;
+      const toolDiff = compareCodeUnits(left.source.toolId ?? '', right.source.toolId ?? '');
+      if (toolDiff !== 0) return toolDiff;
+      const pathDiff = compareCodeUnits(left.source.toolPath, right.source.toolPath);
+      if (pathDiff !== 0) return pathDiff;
+      return left.index - right.index;
+    })
+    .map(({ source }) => source);
 }
 
 export interface ResolvedFallback<Tool = unknown> {
@@ -79,7 +120,7 @@ export function collectFallbacks<Tool>(
   const row: ResolvedFallback<Tool>[] = [];
   let modEnter: ResolvedFallback<Tool> | undefined;
 
-  for (const source of sources) {
+  for (const source of sortFallbackSources(sources)) {
     const provided = source.fallbacks?.(query);
     if (!provided || provided.length === 0) continue;
     for (const fallback of provided) {
