@@ -18,7 +18,7 @@
  */
 
 import { cleanup, effect, platform, signal, Text, View } from 'nsh';
-import { Popover } from 'nsh/base';
+import { Popover } from './Workbench';
 import { appUpdater } from './appUpdater';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
@@ -37,12 +37,9 @@ import {
   fontSizes,
   fontWeights,
 } from './ui';
-import { holdSidebarHover } from './Workbench';
-
 export function SidebarUpdateButton() {
   appUpdater.init();
   const open = signal(false);
-  holdSidebarHover(open);
   let alive = true;
   const setOpen = (next: boolean) => {
     if (!alive) return;

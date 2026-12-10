@@ -17,86 +17,91 @@
  * under the License.
  */
 
-import { mount, signal, Text, View } from 'nsh';
-import { Menu, MenuItem } from 'nsh/base';
-import { headerShowsSidebarToggle, inlineTitleBar, topChromeBar } from '../../app/chrome';
+import { effect, keymap, mount, Scroll, signal, Text, View } from 'nsh';
+import { MenuItem } from 'nsh/base';
+import {
+  createTopChromeSidebar,
+  headerShowsSidebarToggle,
+  inlineTitleBar,
+  topChromeBar,
+} from '../../app/chrome';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { Button, SidebarTitleRow, SidebarToggle } from '../../app/ui';
-import { createSidebarHover, holdSidebarHover, Workbench } from '../../app/Workbench';
+import { createSidebarHover, Input, Menu, Workbench } from '../../app/Workbench';
 
 installWorkbenchLocaleCatalog();
 
-function PeekActions() {
-  const open = signal(false);
-  holdSidebarHover(open);
-  return (
-    <Menu
-      onOpenChange={({ open: next }) => open.set(next)}
-      trigger={
-        <Button accessibilityLabel="Navigation actions">
-          <Text>Actions</Text>
-        </Button>
-      }
-    >
-      <MenuItem accessibilityLabel="Rename" onSelect={() => {}}>
-        <Text>Rename</Text>
-      </MenuItem>
-    </Menu>
-  );
-}
-
-/** Simulates a docked/hidden sibling workspace whose sidebar has an active hold condition. */
-function HiddenSiblingHoldProbe() {
-  holdSidebarHover(() => true);
-  return <Text>Hidden sibling</Text>;
-}
+const ROWS = Array.from({ length: 24 }, (_, index) => `Row ${index + 1}`);
 
 function SidebarHoverPeek() {
-  const expanded = signal(false);
-  const settingsOpen = signal(false);
-  const sidebarHover = createSidebarHover(() => !expanded() && !settingsOpen());
-  const toggleSidebar = () => {
-    sidebarHover?.close();
-    expanded.set(!expanded());
+  const mode = signal<'conversations' | 'rooms'>('conversations');
+  const convExpanded = signal(false);
+  const roomsExpanded = signal(false);
+  const query = signal('');
+  const scrollPos = signal(0);
+  let savedScrollY = 0;
+
+  const convHover = createSidebarHover(() => mode() === 'conversations' && !convExpanded());
+  const roomsHover = createSidebarHover(() => mode() === 'rooms' && !roomsExpanded());
+
+  const toggleConv = () => {
+    convHover?.close();
+    convExpanded.set(!convExpanded());
   };
-  const pinSidebar = () => {
-    sidebarHover?.close();
-    expanded.set(true);
+  const toggleRooms = () => {
+    roomsHover?.close();
+    roomsExpanded.set(!roomsExpanded());
   };
+  const pinConv = () => {
+    convHover?.close();
+    convExpanded.set(true);
+  };
+
+  const convTarget = {
+    shown: convExpanded,
+    toggle: toggleConv,
+    ...(convHover && { hover: convHover.hover }),
+  };
+  const roomsTarget = {
+    shown: roomsExpanded,
+    toggle: toggleRooms,
+    ...(roomsHover && { hover: roomsHover.hover }),
+  };
+  const topChromeSidebar = createTopChromeSidebar({
+    mode,
+    blocked: () => false,
+    conversations: () => convTarget,
+    rooms: () => roomsTarget,
+    fallback: convTarget,
+  });
+
+  effect(() =>
+    keymap.bind('f7', () => {
+      mode.set(mode() === 'conversations' ? 'rooms' : 'conversations');
+    }),
+  );
+
   const showHeaderToggle = () =>
-    headerShowsSidebarToggle({
-      navigationDocked: expanded(),
-      expanded: expanded(),
-    });
+    headerShowsSidebarToggle({ navigationDocked: convExpanded(), expanded: convExpanded() });
 
   return (
     <View style={{ flex: 1 }}>
       <If when={topChromeBar}>
         <View style={{ flexDirection: 'row', alignItems: 'center', height: 38, paddingLeft: 8 }}>
-          <If when={!settingsOpen()}>
-            <SidebarToggle
-              expanded={expanded()}
-              toggle={toggleSidebar}
-              hover={sidebarHover?.hover}
-            />
-          </If>
+          <SidebarToggle
+            expanded={topChromeSidebar.shown()}
+            toggle={topChromeSidebar.toggle}
+            hover={topChromeSidebar.hover}
+          />
+          <Text>mode:{mode()}</Text>
           <View style={{ flex: 1 }} />
         </View>
       </If>
 
-      <If when={settingsOpen()}>
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
-          <Text>Settings</Text>
-          <Button accessibilityLabel="Back from settings" onPress={() => settingsOpen.set(false)}>
-            <Text>Back</Text>
-          </Button>
-        </View>
-      </If>
-
-      <View style={{ flex: 1, display: settingsOpen() ? 'none' : 'flex' }}>
+      <View style={{ flex: 1, display: mode() === 'conversations' ? 'flex' : 'none' }}>
         <Workbench
-          sidebarHover={sidebarHover}
-          expanded={expanded}
+          sidebarHover={convHover}
+          expanded={convExpanded}
           previewShown={() => false}
           previewDialog={() => false}
           closePreview={() => {}}
@@ -107,16 +112,46 @@ function SidebarHoverPeek() {
             >
               <If when={inlineTitleBar}>
                 <SidebarTitleRow
-                  toggle={toggleSidebar}
-                  pin={peek ? pinSidebar : undefined}
-                  hover={sidebarHover?.hover}
+                  toggle={toggleConv}
+                  pin={peek ? pinConv : undefined}
+                  hover={convHover?.hover}
                 />
               </If>
               <Text>{peek ? 'Floating navigation' : 'Docked navigation'}</Text>
-              <PeekActions />
-              <Button accessibilityLabel="Open settings" onPress={() => settingsOpen.set(true)}>
-                <Text>Settings</Text>
-              </Button>
+              <Input
+                accessibilityLabel="Search rooms…"
+                placeholder="Search rooms…"
+                value={query()}
+                onChange={({ value }) => query.set(value)}
+                style={{ height: 32, borderWidth: 1, paddingHorizontal: 8 }}
+              />
+              <Menu
+                trigger={
+                  <Button accessibilityLabel="Navigation actions">
+                    <Text>Actions</Text>
+                  </Button>
+                }
+              >
+                <MenuItem accessibilityLabel="Rename" onSelect={() => {}}>
+                  <Text>Rename</Text>
+                </MenuItem>
+              </Menu>
+              <Scroll
+                testID="sidebar-scroll"
+                contentOffset={savedScrollY > 0 ? { y: savedScrollY } : undefined}
+                onScroll={({ offset }) => {
+                  savedScrollY = Math.round(offset.y);
+                  scrollPos.set(savedScrollY);
+                }}
+                style={{ flex: 1, minHeight: 0 }}
+                contentStyle={{ gap: 4 }}
+              >
+                {ROWS.map((row) => (
+                  <View style={{ height: 48, justifyContent: 'center' }}>
+                    <Text>{row}</Text>
+                  </View>
+                ))}
+              </Scroll>
             </View>
           )}
           preview={() => null}
@@ -132,34 +167,46 @@ function SidebarHoverPeek() {
             >
               <If when={showHeaderToggle()}>
                 <SidebarToggle
-                  expanded={expanded()}
-                  toggle={toggleSidebar}
-                  hover={sidebarHover?.hover}
+                  expanded={convExpanded()}
+                  toggle={toggleConv}
+                  hover={convHover?.hover}
                 />
               </If>
-              <View style={{ flex: 1 }} />
-              <Button accessibilityLabel="Away from the sidebar">
+              <Text>Conversation</Text>
+              <Text>query:{query()}</Text>
+              <Text>scroll:{scrollPos()}</Text>
+            </View>
+            <View
+              style={{ flex: 1, alignItems: 'flex-end', justifyContent: 'center', padding: 32 }}
+            >
+              <Button accessibilityLabel="Away from the sidebar" onPress={() => {}}>
                 <Text>Away</Text>
               </Button>
-            </View>
-            <View style={{ flex: 1, padding: 16 }}>
-              <Text>Conversation</Text>
             </View>
           </View>
         </Workbench>
       </View>
 
-      {/* Hidden docked sibling workspace (like Conversations hidden via display:none when viewing Rooms). */}
-      <View style={{ display: 'none' }}>
+      <View style={{ flex: 1, display: mode() === 'rooms' ? 'flex' : 'none' }}>
         <Workbench
-          expanded={() => true}
+          sidebarHover={roomsHover}
+          expanded={roomsExpanded}
           previewShown={() => false}
           previewDialog={() => false}
           closePreview={() => {}}
-          navigation={() => <HiddenSiblingHoldProbe />}
+          navigation={(peek) => (
+            <View style={{ flex: 1, padding: 12 }}>
+              <Text>{peek ? 'Floating rooms' : 'Docked rooms'}</Text>
+            </View>
+          )}
           preview={() => null}
         >
-          <Text>Sibling</Text>
+          <View style={{ flex: 1, alignItems: 'flex-end', justifyContent: 'center', padding: 32 }}>
+            <Text>Rooms pane</Text>
+            <Button accessibilityLabel="Away from rooms" onPress={() => {}}>
+              <Text>Away rooms</Text>
+            </Button>
+          </View>
         </Workbench>
       </View>
     </View>

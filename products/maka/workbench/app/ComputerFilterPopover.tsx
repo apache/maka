@@ -18,9 +18,8 @@
  */
 
 import { Text, View, platform, signal } from 'nsh';
-import { Popover } from 'nsh/base';
 import { wslStateCaption } from './ComputerModals';
-import { holdSidebarHover } from './Workbench';
+import { Popover } from './Workbench';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import type { RootCatalog } from './rootCatalog';
@@ -77,7 +76,6 @@ type ComputerRow =
 
 export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
   const open = signal(false);
-  holdSidebarHover(open);
 
   const items = (): ComputerRow[] => {
     const roots = props.fleet

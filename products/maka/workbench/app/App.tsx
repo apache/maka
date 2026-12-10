@@ -1969,7 +1969,9 @@ function App(
       (previewShown() && canDockPreview(sideCardBudget())) ||
       Math.min(sideRoom(), sides().length) > 0,
     showSidebar() {
-      if (!blocked()) sidebarExpanded.set(true);
+      if (blocked()) return;
+      sidebarHover?.close();
+      sidebarExpanded.set(true);
     },
     hideSidebar() {
       if (!blocked()) sidebarExpanded.set(false);
@@ -2013,7 +2015,10 @@ function App(
 
     fallback: {
       shown: conversationSidebarDocked,
-      toggle: () => sidebarExpanded.set(!sidebarExpanded()),
+      toggle: () => {
+        sidebarHover?.close();
+        sidebarExpanded.set(!sidebarExpanded());
+      },
       ...(sidebarHover && { hover: sidebarHover.hover }),
     },
   });
@@ -2426,10 +2431,7 @@ function App(
           <If when={!settingsOpened()}>
             <SidebarToggle
               expanded={topChromeSidebar.shown()}
-              toggle={() => {
-                sidebarHover?.close();
-                topChromeSidebar.toggle();
-              }}
+              toggle={topChromeSidebar.toggle}
               hover={sidebarHover ? topChromeSidebar.hover : undefined}
             />
           </If>

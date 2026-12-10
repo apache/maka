@@ -51,7 +51,7 @@ import {
   reduceMotion,
 } from 'nsh';
 import type { JSX, ListRef, Signal, ViewRef } from 'nsh';
-import { ContextMenu, Menu, MenuItem, Popover, Switch, Tab, Tabs } from 'nsh/base';
+import { MenuItem, Switch, Tab, Tabs } from 'nsh/base';
 import logo from './assets/maka.png';
 import { keymap } from 'nsh';
 import {
@@ -144,7 +144,7 @@ import {
 import { sessionStatusCaption } from './sessionStatus';
 import { inlineTitleBar, ownTitleBar, TITLE_BAR_HEIGHT, topChromeBar, windowDrag } from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
-import { holdSidebarHover } from './Workbench';
+import { ContextMenu, Menu, Popover, holdSidebarHover } from './Workbench';
 
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
@@ -152,7 +152,9 @@ export type WorkspaceBrowserProps = {
   fleet?: WorkspaceBrowserFleet | undefined;
   /** Present while the browser floats on hover over the collapsed sidebar: docks it. */
   pinSidebar?: (() => void) | undefined;
-  sidebarHover?: ((entered: boolean) => void) | undefined;
+  sidebarHover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
+  initialScrollY?: (() => number) | undefined;
+  onScrollYChange?: ((y: number) => void) | undefined;
   docked(): boolean;
   connectionLost(): boolean;
   browsing: Browsing;
@@ -817,11 +819,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     draggingGroupedSession.set(Boolean(active?.item.groupId));
   });
   holdSidebarHover(
-    () =>
-      moreFeaturesOpen() ||
-      addingProject() ||
-      Boolean(props.projectActionBusy?.()) ||
-      sessionDrop.state() !== null,
+    () => addingProject() || Boolean(props.projectActionBusy?.()) || sessionDrop.state() !== null,
   );
   const isDropTargetHovered = (id: string) => sessionDrop.hoveredTargetId() === id;
   const activeResolvedDropTarget = computed(() => {
@@ -1842,7 +1840,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           list = node;
           sessionDrop.registerClip('list')(node);
         }}
-        onScroll={() => sessionDrop.invalidate()}
+        contentOffset={
+          (props.initialScrollY?.() ?? 0) > 0 ? { y: props.initialScrollY!() } : undefined
+        }
+        onScroll={({ offset }) => {
+          props.onScrollYChange?.(offset.y);
+          sessionDrop.invalidate();
+        }}
         each={rowIds()}
         // The scrollbar floats over the list's trailing edge; reach into the
         // sidebar padding so it runs there, clear of the rows' times and buttons,
@@ -2257,8 +2261,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 }
                 if (initialGroup.customGroup) {
                   const customId = initialGroup.customGroup.id;
-                  const menuOpen = signal(false);
-                  holdSidebarHover(menuOpen);
                   const open = () => !collapsed().has(group().key);
                   const afterGroupsSection = () =>
                     rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
@@ -2344,7 +2346,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       offset={4}
                       margin={8}
                       popupStyle={floatingStyle()}
-                      onOpenChange={({ open: next }) => menuOpen.set(next)}
                       trigger={row}
                     >
                       <SessionGroupMenuItems
@@ -2391,9 +2392,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const projectRow = () => !pinned && showProjectsSection();
                 const hasHeaderComputer = () => projectRow() && group().headerComputer !== null;
                 const groupHeight = () => (pinned ? 28 : hasHeaderComputer() ? 46 : 32);
-                const menuOpen = signal(false);
-                const newConversationMenuOpen = signal(false);
-                holdSidebarHover(() => menuOpen() || newConversationMenuOpen());
                 const canCreate = () =>
                   browser.filter() === 'all' &&
                   (workspace() !== null || connectedCheckouts().length > 0);
@@ -2630,7 +2628,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           margin={8}
                           align="end"
                           popupStyle={floatingStyle()}
-                          onOpenChange={({ open: next }) => newConversationMenuOpen.set(next)}
                           trigger={
                             <Button
                               accessibilityLabel={tr('New conversation in {name}', {
@@ -2729,7 +2726,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     offset={4}
                     margin={8}
                     popupStyle={floatingStyle()}
-                    onOpenChange={({ open: next }) => menuOpen.set(next)}
                     trigger={row}
                   >
                     <ProjectMenuItems
@@ -2793,7 +2789,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               const hovered = signal(false);
               const focusedWithin = signal(false);
               const menuOpen = signal(false);
-              holdSidebarHover(menuOpen);
               const menuItems = () => {
                 if (isRemote()) {
                   const remoteEntry = entry()!;

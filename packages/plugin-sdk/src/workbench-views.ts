@@ -56,7 +56,7 @@ export interface ConversationShell {
   openSettings(model?: ModelSelection, page?: string): void;
   sidebarShown(): boolean;
   /** Drives the collapsed sidebar's hover-peek, where the shell floats one on the desktop. */
-  sidebarHover?(entered: boolean): void;
+  sidebarHover?(entered: boolean, unmounted?: boolean): void;
   sidebarDocked(): boolean;
   previewDocked(): boolean;
   showSidebar(): void;
@@ -104,7 +104,7 @@ export interface SidebarControl {
   /** Toggles the sidebar (docks/collapses when room allows, else toggles the floating drawer). */
   toggle(): void;
   /** Drives the collapsed sidebar's hover-peek, where the workspace floats one on the desktop. */
-  hover?(entered: boolean): void;
+  hover?(entered: boolean, unmounted?: boolean): void;
 }
 
 export interface ConversationSessionHandle {

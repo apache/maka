@@ -137,12 +137,13 @@ test('unmounting the floating overlay while hovered does not poison the next hov
   assert.deepEqual(changes, [true, false, true], 'the very next hover floats immediately');
 });
 
-test('inline title-bar collapse handoff clears waitForExit once the pointer moves outside', (t) => {
+test('inline title-bar collapse handoff clears waitForExit once the pointer moves outside', async (t) => {
   const { core, changes, shown, waitingForExit } = desktopPeek(t);
-  // Docked toggle hovered, clicked to collapse: unmount (renderEffect) runs before setAvailable (effect).
+  // Docked toggle hovered, clicked to collapse: unmount runs before setAvailable.
   core.hover(true);
-  core.triggerUnmounted();
+  core.hover(false, true);
   core.setAvailable(true);
+  await Promise.resolve();
   assert.equal(waitingForExit(), true);
 
   // Case 1: pointer stays on the newly-mounted Header toggle -> stays suppressed.
@@ -156,17 +157,25 @@ test('inline title-bar collapse handoff clears waitForExit once the pointer move
   core.hover(true);
   assert.equal(shown(), true);
 
-  // Case 2: dock again, collapse under pointer, then flick straight away without touching Header toggle.
+  // Case 2: dock again, collapse under pointer (setAvailable before unmount), then move straight away.
   core.setAvailable(false);
   core.hover(true);
   core.setAvailable(true);
-  core.triggerUnmounted();
+  core.hover(false, true);
   assert.equal(waitingForExit(), true);
 
   core.notePointerOutside();
   assert.equal(waitingForExit(), false);
   core.hover(true);
   assert.deepEqual(changes, [true, false, true], 'returning to the toggle floats on first hover');
+
+  // Case 3: docked toggle unmounts while hover-peek stays unavailable -> waitForExit clears on microtask.
+  core.setAvailable(false);
+  core.hover(true);
+  core.hover(false, true);
+  assert.equal(waitingForExit(), true);
+  await Promise.resolve();
+  assert.equal(waitingForExit(), false);
 });
 
 test('a menu, popover or dialog holds the floating sidebar open past the pointer', (t) => {
@@ -253,7 +262,7 @@ test('dispose cancels the pending close and ignores every later event', (t) => {
   assert.deepEqual(changes, [true]);
 });
 
-test('hold registry releases idempotently, never underflows, and rolls back on exception', () => {
+test('hold registry releases idempotently and never underflows', () => {
   const counts = [];
   const registry = createHoldRegistry((count) => counts.push(count));
   const cleanups = [];
@@ -272,33 +281,10 @@ test('hold registry releases idempotently, never underflows, and rolls back on e
   assert.equal(registry.size(), 0);
   assert.deepEqual(counts, [1, 2, 1, 0]);
 
-  let failOnce = true;
-  const throwingCounts = [];
-  const throwingRegistry = createHoldRegistry((count) => {
-    throwingCounts.push(count);
-    if (failOnce && count === 1) {
-      failOnce = false;
-      throw new Error('downstream effect failure');
-    }
-  });
-  let registeredCleanup;
-  assert.throws(
-    () =>
-      throwingRegistry.acquire((fn) => {
-        registeredCleanup = fn;
-      }),
-    /downstream effect failure/,
-  );
-  assert.equal(typeof registeredCleanup, 'function', 'cleanup is registered before mutation');
-  assert.equal(throwingRegistry.size(), 0, 'failed acquire never leaks a hold');
-  assert.deepEqual(throwingCounts, [1, 0]);
-  registeredCleanup();
-  assert.equal(throwingRegistry.size(), 0);
-
-  const releaseC = throwingRegistry.acquire();
-  assert.equal(throwingRegistry.size(), 1);
-  throwingRegistry.clear();
-  assert.equal(throwingRegistry.size(), 0);
+  const releaseC = registry.acquire();
+  assert.equal(registry.size(), 1);
+  registry.clear();
+  assert.equal(registry.size(), 0);
   releaseC();
-  assert.equal(throwingRegistry.size(), 0);
+  assert.equal(registry.size(), 0);
 });

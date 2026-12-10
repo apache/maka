@@ -25,18 +25,17 @@ export function supportsSidebarHoverPeek(idiom: string, ownTitleBar: boolean): b
 }
 
 export interface SidebarHoverCore {
-  /** The pointer entered or left the sidebar toggle trigger. */
-  hover(entered: boolean): void;
+  /** The pointer entered or left the sidebar toggle trigger; `unmounted` notes a hovered node
+   * removed without a real `onMouseLeave` (NSH skips leave events on unmounted nodes). */
+  hover(entered: boolean, unmounted?: boolean): void;
   /** The pointer entered or left the floating sidebar overlay itself. */
   hoverOverlay(entered: boolean): void;
-  /** The hovered toggle unmounted (NSH skips `onMouseLeave` on removed nodes). */
-  triggerUnmounted(): void;
   /** The pointer moved or left over the workbench; clears `waitForExit` once off the toggle. */
   notePointerOutside(): void;
   /** Whether the sidebar may float now: collapsed where it would dock, not compact, its pane visible. */
   setAvailable(available: boolean): void;
-  /** While a dialog, or a menu, popover or drag the floating sidebar started, is up: leaving does
-   * not close the floating sidebar and entering does not open it. */
+  /** While a dialog, or a menu, popover, focused input or drag the floating sidebar started, is up:
+   * leaving does not close the floating sidebar and entering does not open it. */
   setHeld(held: boolean): void;
   close(): void;
   dispose(): void;
@@ -48,33 +47,18 @@ export interface HoldRegistry {
   clear(): void;
 }
 
-/** Token-scoped hold set: idempotent release, bounded at zero, and rolls back if `onChange` throws. */
+/** Idempotent token-scoped hold set bounded at zero. */
 export function createHoldRegistry(onChange: (count: number) => void): HoldRegistry {
   const tokens = new Set<symbol>();
   return {
     acquire(onCleanup) {
       const token = Symbol();
-      let released = false;
       const release = () => {
-        if (released) return;
-        released = true;
         if (tokens.delete(token)) onChange(tokens.size);
       };
       onCleanup?.(release);
       tokens.add(token);
-      try {
-        onChange(tokens.size);
-      } catch (error) {
-        released = true;
-        if (tokens.delete(token)) {
-          try {
-            onChange(tokens.size);
-          } catch {
-            // Preserve the original error after rolling back the token.
-          }
-        }
-        throw error;
-      }
+      onChange(tokens.size);
       return release;
     },
     size: () => tokens.size,
@@ -127,10 +111,23 @@ export function createSidebarHoverCore(
     timer = setTimeout(close, SIDEBAR_HOVER_CLOSE_DELAY_MS);
   };
   return {
-    hover(entered) {
+    hover(entered, unmounted = false) {
       if (disposed) return;
       triggerInside = entered;
-      if (!entered) setWaitForExit(false);
+      if (!entered) {
+        if (unmounted) {
+          // A docked toggle unmounting right before `setAvailable(true)` in the same flush must
+          // still arm `waitForExit`; drop it on the microtask if hover-peek stayed unavailable.
+          if (!available) {
+            setWaitForExit(true);
+            queueMicrotask(() => {
+              if (!disposed && !available) setWaitForExit(false);
+            });
+          }
+        } else {
+          setWaitForExit(false);
+        }
+      }
       if (!available || waitForExit) return;
       if (entered) {
         cancel();
@@ -143,11 +140,6 @@ export function createSidebarHoverCore(
       if (!available) return;
       if (entered) cancel();
       else if (!held && !triggerInside) closeLater();
-    },
-    triggerUnmounted() {
-      if (disposed || !triggerInside) return;
-      triggerInside = false;
-      setWaitForExit(true);
     },
     notePointerOutside() {
       if (disposed || !waitForExit || inside()) return;

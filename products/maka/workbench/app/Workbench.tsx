@@ -26,12 +26,20 @@ import {
   keymap,
   safeArea,
   signal,
+  split,
   View,
   platform,
   windowSize,
   type JSX,
 } from 'nsh';
-import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
+import {
+  ContextMenu as BaseContextMenu,
+  Input as BaseInput,
+  Menu as BaseMenu,
+  Popover as BasePopover,
+  ResizablePanel,
+  ResizablePanelGroup,
+} from 'nsh/base';
 import { C, floatingElevation, lineWidth, radius } from './ui';
 import { tr } from './locale';
 import {
@@ -129,7 +137,7 @@ const sidebarHoverHoldContext = (): SidebarHoverHoldContext => {
 
 const sidebarHoverSupported = supportsSidebarHoverPeek(platform.idiom, ownTitleBar);
 
-/** Keeps the floating sidebar open while `active`: a menu, popover or drag it started reaches past it. */
+/** Keeps the floating sidebar open while `active`: e.g. a drag or native folder picker it started. */
 export function holdSidebarHover(active: () => boolean) {
   if (!sidebarHoverSupported) return;
   const acquire = sidebarHoverHoldContext()();
@@ -140,12 +148,83 @@ export function holdSidebarHover(active: () => boolean) {
   });
 }
 
+/** `Popover` that automatically holds a floating hover-peek sidebar open while open. */
+export function Popover(props: Parameters<typeof BasePopover>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BasePopover {...props} />;
+  const [own, rest] = split(props, ['onOpenChange']);
+  const open = signal(Boolean(rest.defaultOpen));
+  holdSidebarHover(() => rest.open ?? open());
+  return (
+    <BasePopover
+      {...rest}
+      onOpenChange={(event) => {
+        open.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+/** `Menu` that automatically holds a floating hover-peek sidebar open while open. */
+export function Menu(props: Parameters<typeof BaseMenu>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseMenu {...props} />;
+  const [own, rest] = split(props, ['onOpenChange']);
+  const open = signal(Boolean(rest.defaultOpen));
+  holdSidebarHover(() => rest.open ?? open());
+  return (
+    <BaseMenu
+      {...rest}
+      onOpenChange={(event) => {
+        open.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+/** `ContextMenu` that automatically holds a floating hover-peek sidebar open while open. */
+export function ContextMenu(props: Parameters<typeof BaseContextMenu>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseContextMenu {...props} />;
+  const [own, rest] = split(props, ['onOpenChange']);
+  const open = signal(false);
+  holdSidebarHover(() => rest.open ?? open());
+  return (
+    <BaseContextMenu
+      {...rest}
+      onOpenChange={(event) => {
+        open.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+/** `Input` that automatically holds a floating hover-peek sidebar open while focused. */
+export function Input(props: Parameters<typeof BaseInput>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseInput {...props} />;
+  const [own, rest] = split(props, ['onFocus', 'onBlur']);
+  const focused = signal(Boolean(rest.autoFocus));
+  holdSidebarHover(focused);
+  return (
+    <BaseInput
+      {...rest}
+      onFocus={() => {
+        focused.set(true);
+        own.onFocus?.();
+      }}
+      onBlur={() => {
+        focused.set(false);
+        own.onBlur?.();
+      }}
+    />
+  );
+}
+
 export type SidebarHover = {
   shown(): boolean;
   waitingForExit(): boolean;
-  hover(entered: boolean): void;
+  hover(entered: boolean, unmounted?: boolean): void;
   hoverOverlay(entered: boolean): void;
-  triggerUnmounted(): void;
   notePointerOutside(): void;
   acquireHold: SidebarHoverAcquireHold;
   close(): void;
@@ -174,7 +253,6 @@ export function createSidebarHover(available: () => boolean): SidebarHover | nul
     waitingForExit,
     hover: core.hover,
     hoverOverlay: core.hoverOverlay,
-    triggerUnmounted: core.triggerUnmounted,
     notePointerOutside: core.notePointerOutside,
     acquireHold: (onCleanup) => {
       holds.acquire(onCleanup);
@@ -336,14 +414,7 @@ export function Workbench(props: {
           onResize={({ size }) => preferredWidth.set(size)}
           style={{ minHeight: 0, backgroundColor: C.chrome }}
         >
-          <If when={browser()}>
-            {(() => {
-              if (inlineTitleBar && props.sidebarHover) {
-                cleanup(() => props.sidebarHover?.triggerUnmounted());
-              }
-              return props.navigation();
-            })()}
-          </If>
+          <If when={browser()}>{props.navigation()}</If>
         </ResizablePanel>
         {platform.idiom === 'terminal' ? (
           panes()

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use nsh_core::{
     Size,
@@ -54,7 +54,12 @@ impl QuickSettingsHost {
     }
 }
 
-fn fixture_app(fixture: &str) -> nsh_testing::Headless {
+fn fixture_app_with(
+    fixture: &str,
+    viewport: Size<nsh_core::Points>,
+    environment: Environment,
+    manual_clock: bool,
+) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(QuickSettingsHost));
@@ -72,17 +77,44 @@ fn fixture_app(fixture: &str) -> nsh_testing::Headless {
         ..Default::default()
     })
     .unwrap();
-    nsh_testing::Headless::start(nsh_engine::EngineConfig {
-        viewport: Size::new(px(720.0), px(720.0)),
-        environment: Environment {
+    let mut config = nsh_engine::EngineConfig {
+        viewport,
+        environment,
+        ui_sets: sets,
+        ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+    };
+    if manual_clock {
+        config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    }
+    nsh_testing::Headless::start(config).unwrap()
+}
+
+fn fixture_app(fixture: &str) -> nsh_testing::Headless {
+    fixture_app_with(
+        fixture,
+        Size::new(px(720.0), px(720.0)),
+        Environment {
             os: Os::MacOs,
             idiom: Idiom::Desktop,
             ..Environment::default()
         },
-        ui_sets: sets,
-        ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
-    })
-    .unwrap()
+        false,
+    )
+}
+
+fn sidebar_hover_app(os: Os) -> nsh_testing::Headless {
+    let mut app = fixture_app_with(
+        "tests/fixtures/sidebar-hover-peek.tsx",
+        Size::new(px(1280.0), px(720.0)),
+        Environment {
+            os,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    app.wait_for("text:Conversation").unwrap();
+    app
 }
 
 fn quick_settings_app() -> nsh_testing::Headless {
@@ -351,4 +383,112 @@ fn shared_journal_initial_pending_retries_after_transient_failure_and_reuses_inf
         "text:probe:failKnown=false failCalls=1 inFlightCalls=2 retryKnown=true knownCalls=2",
     )
     .unwrap();
+}
+
+const SIDEBAR_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(180);
+const SIDEBAR_FLOATING: &str = "text:Floating navigation";
+const SIDEBAR_DOCKED: &str = "text:Docked navigation";
+const SIDEBAR_TOGGLE_EXPAND: &str = "role:button[Expand session browser]";
+const SIDEBAR_TOGGLE_COLLAPSE: &str = "role:button[Collapse session browser]";
+const SIDEBAR_FLOATING_PIN: &str = "id:floating-navigation >> role:button[Expand session browser]";
+const SIDEBAR_AWAY: &str = "role:button[Away from the sidebar]";
+
+#[test]
+fn sidebar_hover_peek_macos_handoff_pin_scroll_and_clean_unmount() {
+    let mut app = sidebar_hover_app(Os::MacOs);
+    assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
+
+    app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for(SIDEBAR_FLOATING).unwrap();
+
+    // Scroll inside the floating sidebar, then Pin: the docked sidebar inherits the scroll offset.
+    app.scroll("id:sidebar-scroll", px(160.0)).unwrap();
+    app.wait_for("text:scroll:160").unwrap();
+    app.press(SIDEBAR_FLOATING_PIN).unwrap();
+    app.wait_for(SIDEBAR_DOCKED).unwrap();
+    assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
+    assert_eq!(app.screen().matches("text:scroll:160"), Ok(true));
+
+    // Collapsing while hovering the docked inline toggle unmounts it without onMouseLeave;
+    // the floating sidebar must not spring back until the pointer moves away first.
+    app.hover(SIDEBAR_TOGGLE_COLLAPSE).unwrap();
+    app.press(SIDEBAR_TOGGLE_COLLAPSE).unwrap();
+    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY * 3).unwrap();
+    assert_eq!(app.screen().matches(SIDEBAR_DOCKED), Ok(false));
+    assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
+
+    app.hover(SIDEBAR_AWAY).unwrap();
+    app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for(SIDEBAR_FLOATING).unwrap();
+
+    // Leaving closes after the delay and leaves no hidden focusable controls behind.
+    app.hover(SIDEBAR_AWAY).unwrap();
+    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY / 2).unwrap();
+    assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(true));
+    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY).unwrap();
+    assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
+    assert_eq!(
+        app.screen().matches("role:button[Navigation actions]"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn sidebar_hover_peek_auto_holds_menu_portal_and_search_input() {
+    for os in [Os::MacOs, Os::Windows] {
+        let mut app = sidebar_hover_app(os);
+        app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
+        app.wait_for(SIDEBAR_FLOATING).unwrap();
+
+        // Opening a Menu portal inside the floating sidebar holds it open past pointer exit.
+        app.press("role:button[Navigation actions]").unwrap();
+        app.wait_for("role:menuitem[Rename]").unwrap();
+        app.hover(SIDEBAR_AWAY).unwrap();
+        app.run_for(SIDEBAR_HOVER_CLOSE_DELAY * 3).unwrap();
+        assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(true), "{os:?}");
+
+        // Closing the menu releases the hold (including on Windows where focus returns to trigger).
+        app.press_key("escape").unwrap();
+        app.run_for(SIDEBAR_HOVER_CLOSE_DELAY * 2).unwrap();
+        assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false), "{os:?}");
+
+        // Typing into an Input inside the floating sidebar holds it open even when pointer drifts away.
+        app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
+        app.wait_for(SIDEBAR_FLOATING).unwrap();
+        app.type_text("text:Search rooms…", "ops").unwrap();
+        app.hover(SIDEBAR_AWAY).unwrap();
+        app.run_for(SIDEBAR_HOVER_CLOSE_DELAY * 3).unwrap();
+        assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(true), "{os:?}");
+        app.press_key("backspace").unwrap();
+        app.wait_for("text:query:op").unwrap();
+
+        // Blurring the input by clicking away releases the hold and closes after the delay.
+        app.press(SIDEBAR_AWAY).unwrap();
+        app.run_for(SIDEBAR_HOVER_CLOSE_DELAY * 2).unwrap();
+        assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false), "{os:?}");
+    }
+}
+
+#[test]
+fn sidebar_hover_peek_windows_top_chrome_mode_switch_releases_hover() {
+    let mut app = sidebar_hover_app(Os::Windows);
+    app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for(SIDEBAR_FLOATING).unwrap();
+
+    // Switching workspaceMode while the pointer rests on the top-chrome toggle must release the
+    // previous workspace's hover state so returning does not falsely arm waitForExit.
+    app.press_key("f7").unwrap();
+    app.wait_for("text:mode:rooms").unwrap();
+    assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
+
+    app.hover("role:button[Away from rooms]").unwrap();
+    app.press_key("f7").unwrap();
+    app.wait_for("text:mode:conversations").unwrap();
+
+    app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for(SIDEBAR_FLOATING).unwrap();
+
+    app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for(SIDEBAR_DOCKED).unwrap();
+    assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
 }

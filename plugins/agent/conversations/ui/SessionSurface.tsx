@@ -3131,11 +3131,16 @@ export function createConversationUi(
       : undefined;
     runMarkRead(botRow ? [...summary.sessions, botRow] : summary.sessions, summary.bot);
   };
+  let sidebarScrollY = 0;
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
     docked: navigationDocked,
     browsing,
     selected,
+    initialScrollY: () => sidebarScrollY,
+    onScrollYChange: (y) => {
+      sidebarScrollY = y;
+    },
     switching: () => switching() || busy(),
     focusRequest: browserFocus,
     focusHandled: () => browserFocus.set(false),

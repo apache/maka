@@ -1022,7 +1022,7 @@ export type BrowserHeader = {
   hidden: boolean;
   toggle(): void;
   /** Drives the collapsed sidebar's desktop hover-peek. */
-  sidebarHover?(entered: boolean): void;
+  sidebarHover?(entered: boolean, unmounted?: boolean): void;
   /** A pane beside another closes from its header instead of toggling the browser. */
   close?(): void;
 };
@@ -1031,7 +1031,7 @@ export type BrowserHeader = {
 export function SidebarTitleRow(props: {
   toggle(): void;
   pin?: (() => void) | undefined;
-  hover?: ((entered: boolean) => void) | undefined;
+  hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
 }) {
   return (
     <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
@@ -1041,7 +1041,6 @@ export function SidebarTitleRow(props: {
           expanded={!props.pin}
           toggle={props.pin ?? props.toggle}
           hover={props.pin ? undefined : props.hover}
-          preserveHoverOnUnmount={!props.pin}
         />
       </View>
     </TitleBar>
@@ -1052,8 +1051,7 @@ export function SidebarTitleRow(props: {
 export function SidebarToggle(props: {
   expanded: boolean;
   toggle(): void;
-  hover?: ((entered: boolean) => void) | undefined;
-  preserveHoverOnUnmount?: boolean;
+  hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
 }) {
   const label = () =>
     props.expanded ? tr('Collapse session browser') : tr('Expand session browser');
@@ -1063,11 +1061,11 @@ export function SidebarToggle(props: {
     hovered = entered;
     props.hover?.(entered);
   };
-  // NSH skips onMouseLeave when a hovered node is removed; release non-handoff toggles on unmount.
+  // NSH skips onMouseLeave when a hovered node is removed; notify the core so hover state stays true.
   cleanup(() => {
     if (!hovered) return;
     hovered = false;
-    if (!props.preserveHoverOnUnmount) props.hover?.(false);
+    props.hover?.(false, true);
   });
   return (
     <Button
