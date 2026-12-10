@@ -82,8 +82,10 @@ import {
   controlsLeft,
   controlsRight,
   createTopChromeSidebar,
+  inlineTitleBar,
   ownTitleBar,
   routeRootCreation,
+  TITLE_BAR_HEIGHT,
   TOP_CHROME_HEIGHT,
   topChromeBar,
   topChromeEdgePadding,
@@ -102,7 +104,8 @@ import {
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
-import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
+import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
+import { Icon } from './Icon';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
 import {
@@ -112,6 +115,7 @@ import {
   controlHoverStyle,
   controlStyle,
   ink,
+  lineWidth,
   quietActiveStyle,
   quietFocusStyle,
   radius,
@@ -130,7 +134,7 @@ import { createPlugins } from './plugins/registry';
 import { PluginInstances } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
-import type { WorkspaceBrowserFleet } from './ComputerFilterPopover';
+import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
@@ -173,7 +177,7 @@ type SavedRoot = {
   targetRootId?: string;
   sideSessionIds?: string[];
   sidebarExpanded: boolean;
-  settings: { model?: ModelSelection; page?: string } | null;
+  settings: { model?: ModelSelection; page?: string; rootId?: string | null } | null;
 };
 
 type Selection = { rootId: string; sessionId: string | null; kind: AgentSessionKind };
@@ -408,9 +412,64 @@ function App(
   });
   const settingsOpened = signal(saved?.settings !== null && saved?.settings !== undefined);
   const settingsMounted = signal(settingsOpened());
+  const settingsRootId = signal<string | null>(saved?.settings?.rootId ?? null);
+  const settingsActivatingWsl = signal<string | null>(null);
+  let settingsWslGen = 0;
+  const settingsScopedUi = signal<{ rootId: string; runtime: typeof runtime } | null>(null);
+  const attachSettingsScopedUi = (id: string, active: typeof runtime) => {
+    const scoped = { rootId: id, runtime: active };
+    settingsScopedUi.set(scoped);
+    return () => {
+      if (settingsScopedUi() === scoped) settingsScopedUi.set(null);
+    };
+  };
   const settingsModel = signal<ModelSelection | undefined>(saved?.settings?.model);
   const settingsPage = signal<string | undefined>(saved?.settings?.page);
   const settingsNavigation = signal(0);
+  const activeSettingsRootId = computed<string | null>(() => {
+    if (settingsPage() === 'system-permissions' && platform.os !== 'web') return localRootId;
+    const explicit = settingsRootId();
+    if (explicit) return explicit;
+    const cur = currentRoot();
+    if (cur?.connected) return cur.rootId;
+    if (platform.os !== 'web') return localRootId;
+    return roots().find((r) => r.connected)?.rootId ?? null;
+  });
+  const activeSettingsRoot = () => {
+    const id = activeSettingsRootId();
+    return id ? (roots().find((r) => r.rootId === id) ?? null) : null;
+  };
+  const settingsMountedRemote = computed<{ rootId: string; admission: string } | null>(() => {
+    if (!settingsOpened() || settingsActivatingWsl() !== null) return null;
+    const id = activeSettingsRootId();
+    if (!id || (platform.os !== 'web' && id === localRootId)) return null;
+    if (mountedRemote()?.rootId === id) return null;
+    const target = roots().find((r) => r.rootId === id);
+    if (!target?.connected) return null;
+    return { rootId: target.rootId, admission: target.admission ?? target.rootId };
+  });
+  const settingsOwner = computed<{
+    key: string;
+    runtime: typeof runtime;
+    scope: 'local' | 'current' | 'other';
+  } | null>(() => {
+    if (settingsActivatingWsl() !== null) return null;
+    const id = activeSettingsRootId();
+    if (!id) return null;
+    if (platform.os !== 'web' && id === localRootId) {
+      return { key: 'local', runtime, scope: 'local' };
+    }
+    const target = roots().find((r) => r.rootId === id);
+    if (!target?.connected) return null;
+    const admission = target.admission ?? target.rootId;
+    if (scopedUi()?.rootId === id) {
+      return { key: `${id}:${admission}`, runtime: scopedUi()!.runtime, scope: 'current' };
+    }
+    if (settingsScopedUi()?.rootId === id) {
+      return { key: `${id}:${admission}`, runtime: settingsScopedUi()!.runtime, scope: 'other' };
+    }
+    return null;
+  });
   const session = signal<ConversationSessionHandle | null>(null);
   windowTitle(() =>
     settingsOpened()
@@ -1698,6 +1757,89 @@ function App(
       return opened;
     },
   };
+  const defaultSettingsRootId = (page?: string): string | null => {
+    if (page === 'system-permissions' && platform.os !== 'web') return localRootId;
+    if (currentRoot()?.connected) return rootId();
+    if (platform.os !== 'web') return localRootId;
+    return roots().find((r) => r.connected)?.rootId ?? null;
+  };
+  const openSettingsFor = (targetId: string | null, model?: ModelSelection, page?: string) => {
+    if (!alive || blocked()) return;
+    const resolvedTarget =
+      page === 'system-permissions' && platform.os !== 'web' ? localRootId : targetId;
+    if (
+      settingsOpened() &&
+      resolvedTarget === activeSettingsRootId() &&
+      model === undefined &&
+      page === undefined
+    ) {
+      return;
+    }
+    cancelStageOpen();
+    navigationGeneration++;
+    settingsWslGen++;
+    batch(() => {
+      settingsActivatingWsl.set(null);
+      settingsRootId.set(resolvedTarget);
+      settingsModel.set(model);
+      settingsPage.set(page);
+      settingsNavigation.set(settingsNavigation() + 1);
+      if (!settingsMounted()) settingsMounted.set(true);
+      settingsOpened.set(true);
+    });
+  };
+  const closeSettings = () => {
+    if (!alive || blocked()) return;
+    navigationGeneration++;
+    settingsWslGen++;
+    batch(() => {
+      settingsOpened.set(false);
+      settingsActivatingWsl.set(null);
+      settingsRootId.set(null);
+    });
+    void discover();
+  };
+  const switchSettingsComputer = (nextRootId: string) => {
+    if (!alive || blocked()) return;
+    settingsWslGen++;
+    batch(() => {
+      settingsActivatingWsl.set(null);
+      settingsRootId.set(nextRootId);
+      settingsModel.set(undefined);
+      if (settingsPage() === 'system-permissions' && nextRootId !== localRootId) {
+        settingsPage.set(undefined);
+      }
+      settingsNavigation.set(settingsNavigation() + 1);
+    });
+  };
+  const activateWslForSettings = (distro: string) => {
+    if (!alive || blocked()) return;
+    const gen = ++settingsWslGen;
+    settingsActivatingWsl.set(distro);
+    void activateWsl(distro)
+      .then((confirmed) => {
+        if (!alive || settingsWslGen !== gen || !settingsOpened()) return;
+        replaceDistroRoot(distro, confirmed);
+        void refreshRoots().catch(reportRoots);
+        switchSettingsComputer(confirmed.rootId);
+      })
+      .catch((reason) => {
+        if (!alive || settingsWslGen !== gen) return;
+        settingsActivatingWsl.set(null);
+        toast.show({
+          tone: 'danger',
+          message: renderText(errorText(reason, 'Could not connect to WSL.')),
+        });
+      });
+  };
+  const showSettingsComputerSwitcher = () =>
+    hasMultiComputer() ||
+    (activeSettingsRootId() !== null &&
+      (platform.os === 'web' || activeSettingsRootId() !== localRootId));
+  effect(() => {
+    if (!settingsOpened() || settingsOwner() !== null) return;
+    cleanup(keymap.bind('escape', () => closeSettings(), { when: 'always' }));
+  });
   const shell: ConversationShell = {
     roomDirectory,
     get fleet() {
@@ -1711,17 +1853,7 @@ function App(
       viewRuntime()?.updateError() != null || (!isLocal() && !currentRoot()?.connected),
     openSession,
     openSettings(model, page) {
-      if (!alive || blocked()) return;
-      if (settingsOpened() && model === undefined && page === undefined) return;
-      cancelStageOpen();
-      navigationGeneration++;
-      batch(() => {
-        settingsModel.set(model);
-        settingsPage.set(page);
-        settingsNavigation.set(settingsNavigation() + 1);
-        if (!settingsMounted()) settingsMounted.set(true);
-        settingsOpened.set(true);
-      });
+      openSettingsFor(defaultSettingsRootId(page), model, page);
     },
     sidebarShown: sidebarExpanded,
     sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
@@ -2028,7 +2160,15 @@ function App(
     openRemoteSettings: () => {
       const webHost = nativeHost as { openServerConsole?: () => boolean };
       if (webHost.openServerConsole?.()) return;
-      shell.openSettings(undefined, 'remote-access');
+      openSettingsFor(
+        platform.os === 'web' ? defaultSettingsRootId('remote-access') : localRootId,
+        undefined,
+        'remote-access',
+      );
+    },
+    openSettingsOn: (root) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
+      openSettingsFor(root.rootId);
     },
     openRoomsOn: openRemoteRooms,
     openOfflineMirror: (root) => {
@@ -2128,7 +2268,9 @@ function App(
         targetRootId: targetRootId(),
         sideSessionIds: besides(),
         sidebarExpanded: sidebarExpanded(),
-        settings: settingsOpened() ? { model: settingsModel(), page: settingsPage() } : null,
+        settings: settingsOpened()
+          ? { model: settingsModel(), page: settingsPage(), rootId: settingsRootId() }
+          : null,
       };
     }),
   );
@@ -2172,6 +2314,16 @@ function App(
           </View>
           <If when={!settingsOpened()}>
             <SidebarToggle expanded={topChromeSidebar.shown()} toggle={topChromeSidebar.toggle} />
+          </If>
+          <If when={settingsOpened() && showSettingsComputerSwitcher()}>
+            <SettingsComputerSwitcher
+              roots={roots}
+              wslEnvs={wslEnvs}
+              activeRootId={activeSettingsRootId}
+              activatingDistro={settingsActivatingWsl}
+              onSelectRoot={switchSettingsComputer}
+              onActivateWsl={activateWslForSettings}
+            />
           </If>
           <View style={{ flex: 1, minWidth: 0 }} />
         </View>
@@ -2436,38 +2588,156 @@ function App(
       </If>
       <If when={settingsMounted()}>
         <WorkspaceSurface visible={settingsOpened}>
-          {(() => {
-            const ownerRuntime = settingsPage() === 'system-permissions' ? runtime : viewRuntime();
-            const ownerScope: 'local' | 'current' = ownerRuntime === runtime ? 'local' : 'current';
-            return ownerRuntime?.renderView(
-              configuration.settings,
-              settingsViewContract,
-              {
-                opened: settingsOpened,
-                navigation: settingsNavigation,
-                close: () => {
-                  if (!alive || blocked()) return;
-                  navigationGeneration++;
-                  settingsOpened.set(false);
-                  void discover();
-                },
-                openStageUri: (uri) => {
-                  if (!uri.trim() || !alive || blocked()) return false;
-                  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri.trim());
-                  if (!match || !ownerRuntime.stageForScheme(match[1].toLowerCase())) return false;
-                  void openMainStageUri(uri, { scope: ownerScope });
-                  return true;
-                },
-                get model() {
-                  return settingsModel();
-                },
-                get page() {
-                  return settingsPage();
-                },
-              },
-              { loading: false },
-            );
-          })()}
+          <If when={!topChromeBar && showSettingsComputerSwitcher()}>
+            <View
+              desktop={inlineTitleBar ? windowDrag : undefined}
+              style={{
+                height: inlineTitleBar ? TITLE_BAR_HEIGHT : 38,
+                flexShrink: 0,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                paddingLeft: inlineTitleBar ? controlsLeft(true) : 12,
+                paddingRight: 12,
+                backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+                borderBottomWidth: lineWidth(),
+                borderBottomColor: C.lineSoft,
+              }}
+            >
+              <SettingsComputerSwitcher
+                roots={roots}
+                wslEnvs={wslEnvs}
+                activeRootId={activeSettingsRootId}
+                activatingDistro={settingsActivatingWsl}
+                onSelectRoot={switchSettingsComputer}
+                onActivateWsl={activateWslForSettings}
+              />
+            </View>
+          </If>
+          <View style={{ flex: 1, minHeight: 0 }}>
+            <If
+              when={settingsOwner() !== null}
+              else={(() => {
+                const activating = settingsActivatingWsl();
+                const target = activeSettingsRoot();
+                const loading = activating !== null || Boolean(target?.connected);
+                const status = activating
+                  ? tr('Connecting…')
+                  : target?.state === 'reconnecting'
+                    ? tr('Reconnecting…')
+                    : target?.connecting
+                      ? tr('Connecting…')
+                      : tr('Offline');
+                return (
+                  <View
+                    style={{
+                      flex: 1,
+                      minHeight: 0,
+                      backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        paddingHorizontal: 12,
+                        paddingTop:
+                          topChromeBar || (!topChromeBar && showSettingsComputerSwitcher())
+                            ? 8
+                            : 12,
+                      }}
+                    >
+                      <Button
+                        surface="subtle"
+                        accessibilityLabel={tr('Back to app')}
+                        onPress={closeSettings}
+                        style={{
+                          ...controlStyle(),
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                          paddingHorizontal: 8,
+                          paddingVertical: 6,
+                          borderRadius: radius(8),
+                        }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon name="back" color={C.secondary} />
+                        <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                          {tr('Back to app')}
+                        </Text>
+                      </Button>
+                    </View>
+                    <If
+                      when={loading}
+                      else={
+                        <View
+                          style={{
+                            flex: 1,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: 6,
+                            padding: 24,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: fontSizes.body,
+                              fontWeight: fontWeights.medium,
+                              color: C.text,
+                            }}
+                          >
+                            {target
+                              ? target.kind === 'local'
+                                ? tr('This computer')
+                                : target.name
+                              : tr('Settings')}
+                          </Text>
+                          <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{status}</Text>
+                        </View>
+                      }
+                    >
+                      <SettingsSkeleton />
+                    </If>
+                  </View>
+                );
+              })()}
+            >
+              <Each of={settingsOwner() ? [settingsOwner()!] : []} key={(item) => item.key}>
+                {(item) => {
+                  const ownerRuntime = item().runtime;
+                  const ownerScope = item().scope;
+                  return ownerRuntime.renderView(
+                    configuration.settings,
+                    settingsViewContract,
+                    {
+                      opened: settingsOpened,
+                      navigation: settingsNavigation,
+                      close: closeSettings,
+                      openStageUri: (uri) => {
+                        if (ownerScope === 'other' || !uri.trim() || !alive || blocked()) {
+                          return false;
+                        }
+                        const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri.trim());
+                        if (!match || !ownerRuntime.stageForScheme(match[1].toLowerCase())) {
+                          return false;
+                        }
+                        void openMainStageUri(uri, { scope: ownerScope });
+                        return true;
+                      },
+                      get model() {
+                        return settingsModel();
+                      },
+                      get page() {
+                        return settingsPage();
+                      },
+                    },
+                    { loading: () => <SettingsSkeleton /> },
+                  );
+                }}
+              </Each>
+            </If>
+          </View>
         </WorkspaceSurface>
       </If>
       <If when={platform.idiom === 'terminal' && runtime.updateError() !== null}>
@@ -2528,6 +2798,14 @@ function App(
         key={(item) => `${item.rootId}:${item.admission}`}
       >
         {(item) => <ScopedUi rootId={item().rootId} attach={attachScopedUi} report={reportRoots} />}
+      </Each>
+      <Each
+        of={settingsMountedRemote() ? [settingsMountedRemote()!] : []}
+        key={(item) => `${item.rootId}:${item.admission}`}
+      >
+        {(item) => (
+          <ScopedUi rootId={item().rootId} attach={attachSettingsScopedUi} report={reportRoots} />
+        )}
       </Each>
       <If when={connection()}>
         <ConnectComputer

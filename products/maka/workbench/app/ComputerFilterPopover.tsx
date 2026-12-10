@@ -63,6 +63,7 @@ export type WorkspaceBrowserFleet = {
   activateWsl(distro: string): void;
   connectComputer?(): void;
   openRemoteSettings(): void;
+  openSettingsOn?(root: RootInfo): void;
   openRoomsOn?(root: RootInfo): void;
   openOfflineMirror(root: RootInfo): void;
   searchAcrossComputers?(): void;
@@ -321,6 +322,7 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
             root().connected &&
             root().endpoints.includes('agent') &&
             Boolean(props.fleet.openRoomsOn);
+          const canSettings = () => root().connected && Boolean(props.fleet.openSettingsOn);
           const statusLabel = () => {
             const r = root();
             if (r.connected) {
@@ -423,21 +425,48 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
                 </If>
               </Button>
               <If
-                when={canRooms() && (hovered() || isTouchIdiom() || platform.idiom === 'terminal')}
+                when={
+                  (canRooms() || canSettings()) &&
+                  (hovered() || isTouchIdiom() || platform.idiom === 'terminal')
+                }
               >
-                <View style={{ marginRight: 4, flexShrink: 0 }}>
-                  <IconButton
-                    compact
-                    icon="rooms"
-                    label={tr('{title} on {computer}', {
-                      title: tr('Rooms'),
-                      computer: root().name,
-                    })}
-                    onPress={() => {
-                      open.set(false);
-                      props.fleet.openRoomsOn?.(root());
-                    }}
-                  />
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 2,
+                    marginRight: 4,
+                    flexShrink: 0,
+                  }}
+                >
+                  <If when={canRooms()}>
+                    <IconButton
+                      compact
+                      icon="rooms"
+                      label={tr('{title} on {computer}', {
+                        title: tr('Rooms'),
+                        computer: root().name,
+                      })}
+                      onPress={() => {
+                        open.set(false);
+                        props.fleet.openRoomsOn?.(root());
+                      }}
+                    />
+                  </If>
+                  <If when={canSettings()}>
+                    <IconButton
+                      compact
+                      icon="settings"
+                      label={tr('{title} on {computer}', {
+                        title: tr('Settings'),
+                        computer: displayName(),
+                      })}
+                      onPress={() => {
+                        open.set(false);
+                        props.fleet.openSettingsOn?.(root());
+                      }}
+                    />
+                  </If>
                 </View>
               </If>
             </View>
@@ -524,6 +553,303 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
           {tr('Maka Server')}
         </Text>
       </Button>
+    </Popover>
+  );
+}
+
+export function SettingsComputerSwitcher(props: {
+  roots: () => readonly RootInfo[];
+  wslEnvs: () => readonly WslEnvironmentInfo[];
+  activeRootId: () => string | null;
+  activatingDistro: () => string | null;
+  onSelectRoot: (rootId: string) => void;
+  onActivateWsl: (distro: string) => void;
+}) {
+  const open = signal(false);
+
+  const items = (): ComputerRow[] => {
+    const roots = props.roots();
+    const connectedWslDistros = new Set(
+      roots.filter((r) => r.kind === 'wsl' && r.wslDistro).map((r) => r.wslDistro!),
+    );
+    const rows: ComputerRow[] = roots.map((root) => ({
+      kind: 'root',
+      key: `root:${root.rootId}`,
+      root,
+    }));
+    for (const env of props.wslEnvs()) {
+      if (!connectedWslDistros.has(env.distro)) {
+        rows.push({ kind: 'wsl-standby', key: `wsl:${env.distro}`, env });
+      }
+    }
+    return rows;
+  };
+
+  const activeRoot = () => {
+    const id = props.activeRootId();
+    return id ? (props.roots().find((r) => r.rootId === id) ?? null) : null;
+  };
+
+  const activeLabel = () => {
+    const activating = props.activatingDistro();
+    if (activating) return activating;
+    const root = activeRoot();
+    if (!root) return tr('Computers');
+    return root.kind === 'local' ? tr('This computer') : root.name;
+  };
+
+  const activeDotColor = () => {
+    if (props.activatingDistro()) return C.warning;
+    const root = activeRoot();
+    if (!root) return C.muted;
+    if (root.connected) return C.success;
+    return root.state === 'reconnecting' || root.connecting ? C.warning : C.muted;
+  };
+
+  const activeIcon = () => {
+    if (props.activatingDistro()) return 'terminal' as const;
+    const root = activeRoot();
+    if (root?.kind === 'wsl') return 'terminal' as const;
+    if (root?.kind === 'local') return 'app' as const;
+    return 'globe' as const;
+  };
+
+  return (
+    <Popover
+      open={open()}
+      onOpenChange={({ open: next }) => open.set(next)}
+      align="start"
+      offset={4}
+      margin={8}
+      popupStyle={{
+        ...floatingStyle(),
+        width: 260,
+        padding: 4,
+        gap: 2,
+      }}
+      trigger={
+        <Button
+          testID="settings-computer-switcher"
+          accessibilityLabel={tr('{title} on {computer}', {
+            title: tr('Settings'),
+            computer: activeLabel(),
+          })}
+          tooltip={textTooltip(() =>
+            tr('{title} on {computer}', {
+              title: tr('Settings'),
+              computer: activeLabel(),
+            }),
+          )}
+          selected={open()}
+          style={{
+            height: 26,
+            paddingHorizontal: 8,
+            maxWidth: 240,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            borderRadius: radius(8),
+            backgroundColor: stateLayer('hover'),
+          }}
+          selectedStyle={{ backgroundColor: stateLayer('selected') }}
+          surface="subtle"
+          focusStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <View
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: 3,
+              flexShrink: 0,
+              backgroundColor: activeDotColor(),
+            }}
+          />
+          <Icon name={activeIcon()} size={13} color={C.secondary} />
+          <Text
+            style={[
+              {
+                ...menuDetailTextStyle,
+                fontWeight: fontWeights.medium,
+                color: C.text,
+                flexShrink: 1,
+                minWidth: 0,
+              },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {activeLabel()}
+          </Text>
+          <Icon name="down" size={13} color={C.muted} />
+        </Button>
+      }
+    >
+      <Text
+        style={{
+          ...sectionHeaderTextStyle(),
+          paddingHorizontal: 8,
+          paddingTop: 4,
+          paddingBottom: 4,
+        }}
+      >
+        {tr('Computers')}
+      </Text>
+      <Each of={items()} key={(item) => item.key}>
+        {(item) => {
+          if (item().kind === 'wsl-standby') {
+            const env = () => (item() as Extract<ComputerRow, { kind: 'wsl-standby' }>).env;
+            const unsupported = () => env().wslVersion === 1;
+            const activating = () => props.activatingDistro() === env().distro;
+            const caption = () => (activating() ? tr('Connecting…') : wslStateCaption(env()));
+            const dotColor = () =>
+              env().state === 'error'
+                ? C.danger
+                : activating() || env().state === 'connecting' || env().state === 'reconnecting'
+                  ? C.warning
+                  : C.muted;
+            return (
+              <Button
+                accessibilityLabel={caption() ? `${env().distro} · ${caption()}` : env().distro}
+                disabled={unsupported() || activating()}
+                onPress={() => {
+                  open.set(false);
+                  props.onActivateWsl(env().distro);
+                }}
+                style={{
+                  height: 32,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(8),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                }}
+                surface="subtle"
+                focusStyle={quietFocusStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 3,
+                    flexShrink: 0,
+                    backgroundColor: dotColor(),
+                  }}
+                />
+                <Icon name="terminal" size={13} color={C.secondary} />
+                <Text
+                  style={[
+                    { flex: 1, minWidth: 0, fontSize: fontSizes.body, color: C.text },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {env().distro}
+                </Text>
+                <If when={caption().length > 0}>
+                  <Text
+                    style={[
+                      {
+                        ...menuDetailTextStyle,
+                        color: env().state === 'error' ? C.danger : C.muted,
+                        flexShrink: 0,
+                      },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {caption()}
+                  </Text>
+                </If>
+              </Button>
+            );
+          }
+
+          const root = () => (item() as Extract<ComputerRow, { kind: 'root' }>).root;
+          const isSelected = () =>
+            props.activatingDistro() === null && props.activeRootId() === root().rootId;
+          const reconnecting = () => !root().connected && root().state === 'reconnecting';
+          const connecting = () => !root().connected && root().connecting;
+          const statusLabel = () => {
+            const r = root();
+            if (r.connected) return null;
+            if (reconnecting()) return tr('Reconnecting…');
+            if (connecting()) return tr('Connecting…');
+            return tr('Offline');
+          };
+          const displayName = () => (root().kind === 'local' ? tr('This computer') : root().name);
+
+          return (
+            <Button
+              accessibilityLabel={displayName()}
+              selected={isSelected()}
+              disabled={!root().connected}
+              onPress={() => {
+                open.set(false);
+                if (!isSelected()) props.onSelectRoot(root().rootId);
+              }}
+              style={{
+                height: 32,
+                paddingHorizontal: 8,
+                borderRadius: radius(8),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                ...(isSelected() ? selectedRowStyle() : {}),
+              }}
+              surface="subtle"
+              focusStyle={quietFocusStyle()}
+              disabledStyle={controlDisabledStyle}
+            >
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  flexShrink: 0,
+                  backgroundColor: root().connected
+                    ? C.success
+                    : reconnecting() || connecting()
+                      ? C.warning
+                      : C.muted,
+                }}
+              />
+              <Icon
+                name={
+                  root().kind === 'wsl' ? 'terminal' : root().kind === 'local' ? 'app' : 'globe'
+                }
+                size={13}
+                color={root().connected ? C.secondary : C.muted}
+              />
+              <Text
+                style={[
+                  {
+                    flex: 1,
+                    minWidth: 0,
+                    fontSize: fontSizes.body,
+                    fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
+                    color: root().connected ? C.text : C.muted,
+                  },
+                  { numberOfLines: 1 },
+                ]}
+              >
+                {displayName()}
+              </Text>
+              <If when={statusLabel() !== null}>
+                <Text
+                  style={[
+                    { ...menuDetailTextStyle, color: C.muted, flexShrink: 0 },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {statusLabel()}
+                </Text>
+              </If>
+              <If when={isSelected()}>
+                <Icon name="check" size={14} color={C.accentText} />
+              </If>
+            </Button>
+          );
+        }}
+      </Each>
     </Popover>
   );
 }
