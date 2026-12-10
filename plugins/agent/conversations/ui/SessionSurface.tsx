@@ -3104,7 +3104,9 @@ export function createConversationUi(
     },
     close: closeSidebar,
     collapse: (sessionId) => toggleSidebar({ sessionId, expanded: true }),
-    sidebarHover: (entered) => shell()?.sidebarHover?.(entered),
+    get sidebarHover() {
+      return shell()?.sidebarHover;
+    },
     selectSession: selectBrowsed,
     changeSession: async (action, origin) => {
       if (action.kind === 'fork' && automationsOpen() && automationsLeaveGuard) {
@@ -3375,7 +3377,9 @@ export function createConversationUi(
           sessionId: selected(),
           expanded: sidebarShown(),
         }),
-      hover: (entered) => shell()?.sidebarHover?.(entered),
+      get hover() {
+        return shell()?.sidebarHover;
+      },
     },
     appendToDraft(text) {
       const owner = handle();

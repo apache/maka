@@ -1928,6 +1928,7 @@ function App(
     conversationSidebarDocked() || (isCompactViewport() && sidebarExpanded()) || computersDialog();
   const toggleFallbackSidebar = () => {
     if (blocked()) return;
+    sidebarHover?.close();
     if (canDockBrowser(previewShown(), sideCardBudget()) || isCompactViewport()) {
       sidebarExpanded.set(!sidebarExpanded());
     } else {
@@ -1947,7 +1948,11 @@ function App(
             flexShrink: 0,
           }}
         >
-          <SidebarToggle expanded={fallbackSidebarVisible()} toggle={toggleFallbackSidebar} />
+          <SidebarToggle
+            expanded={fallbackSidebarVisible()}
+            toggle={toggleFallbackSidebar}
+            hover={sidebarHover?.hover}
+          />
           <If when={Boolean(title)}>
             <Text
               style={[

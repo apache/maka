@@ -48,7 +48,9 @@ impl SidebarHoverHost {
 
 const CLOSE_DELAY: Duration = Duration::from_millis(180);
 const FLOATING: &str = "text:Floating navigation";
+const DOCKED: &str = "text:Docked navigation";
 const TOGGLE_EXPAND: &str = "role:button[Expand session browser]";
+const FLOATING_PIN: &str = "id:floating-navigation >> role:button[Expand session browser]";
 const TOGGLE_COLLAPSE: &str = "role:button[Collapse session browser]";
 const AWAY: &str = "role:button[Away from the sidebar]";
 
@@ -85,9 +87,17 @@ fn sidebar_hover_app(environment: Environment, width: f32) -> nsh_testing::Headl
     app
 }
 
-fn desktop() -> Environment {
+fn macos_desktop() -> Environment {
     Environment {
         os: Os::MacOs,
+        idiom: Idiom::Desktop,
+        ..Environment::default()
+    }
+}
+
+fn windows_desktop() -> Environment {
+    Environment {
+        os: Os::Windows,
         idiom: Idiom::Desktop,
         ..Environment::default()
     }
@@ -104,8 +114,8 @@ fn assert_never_floats(app: &mut nsh_testing::Headless) {
 }
 
 #[test]
-fn desktop_collapsed_sidebar_floats_on_hover_and_unmounts_after_the_pointer_leaves() {
-    let mut app = sidebar_hover_app(desktop(), 1280.0);
+fn macos_inline_title_bar_floats_on_hover_pins_and_unmounts_after_leaving() {
+    let mut app = sidebar_hover_app(macos_desktop(), 1280.0);
     assert_eq!(app.screen().matches(FLOATING), Ok(false));
 
     app.hover(TOGGLE_EXPAND).unwrap();
@@ -116,7 +126,7 @@ fn desktop_collapsed_sidebar_floats_on_hover_and_unmounts_after_the_pointer_leav
     assert_eq!(
         app.screen().matches(FLOATING),
         Ok(true),
-        "the toggle and the sidebar are one region"
+        "the toggle and the floating sidebar are one region"
     );
 
     app.hover(AWAY).unwrap();
@@ -133,22 +143,67 @@ fn desktop_collapsed_sidebar_floats_on_hover_and_unmounts_after_the_pointer_leav
         Ok(false),
         "the closed sidebar leaves nothing focusable behind"
     );
+
+    // Hover again and pin from the floating SidebarTitleRow toggle.
+    app.hover(TOGGLE_EXPAND).unwrap();
+    app.wait_for(FLOATING).unwrap();
+    app.press(FLOATING_PIN).unwrap();
+    app.wait_for(DOCKED).unwrap();
+    assert_eq!(app.screen().matches(FLOATING), Ok(false));
 }
 
 #[test]
-fn pressing_the_toggle_docks_and_collapsing_under_the_pointer_does_not_spring_back() {
-    let mut app = sidebar_hover_app(desktop(), 1280.0);
+fn macos_collapsing_docked_sidebar_suppresses_rebound_and_clears_when_moving_away() {
+    let mut app = sidebar_hover_app(macos_desktop(), 1280.0);
+
+    // Dock the sidebar via the floating pin toggle.
+    app.hover(TOGGLE_EXPAND).unwrap();
+    app.wait_for(FLOATING).unwrap();
+    app.press(FLOATING_PIN).unwrap();
+    app.wait_for(DOCKED).unwrap();
+
+    // Case 1: collapse from the docked SidebarTitleRow toggle, pointer stays over Header toggle.
+    app.hover(TOGGLE_COLLAPSE).unwrap();
+    app.press(TOGGLE_COLLAPSE).unwrap();
+    app.wait_for_gone(DOCKED, Duration::from_secs(1)).unwrap();
+    app.hover(TOGGLE_EXPAND).unwrap();
+    app.run_for(CLOSE_DELAY * 3).unwrap();
+    assert_eq!(
+        app.screen().matches(FLOATING),
+        Ok(false),
+        "the collapsing click stays collapsed while pointer rests on the replacement toggle"
+    );
+
+    app.hover(AWAY).unwrap();
+    app.hover(TOGGLE_EXPAND).unwrap();
+    app.wait_for(FLOATING).unwrap();
+
+    // Case 2: dock again, collapse from SidebarTitleRow, and flick straight away without ever
+    // hovering the newly-mounted Header toggle.
+    app.press(FLOATING_PIN).unwrap();
+    app.wait_for(DOCKED).unwrap();
+    app.hover(TOGGLE_COLLAPSE).unwrap();
+    app.press(TOGGLE_COLLAPSE).unwrap();
+    app.wait_for_gone(DOCKED, Duration::from_secs(1)).unwrap();
+
+    app.hover(AWAY).unwrap();
+    app.hover(TOGGLE_EXPAND).unwrap();
+    app.wait_for(FLOATING).unwrap();
+}
+
+#[test]
+fn windows_top_chrome_bar_floats_docks_and_suppresses_rebound() {
+    let mut app = sidebar_hover_app(windows_desktop(), 1280.0);
     app.hover(TOGGLE_EXPAND).unwrap();
     app.wait_for(FLOATING).unwrap();
 
     app.press(TOGGLE_EXPAND).unwrap();
-    app.wait_for("text:Docked navigation").unwrap();
+    app.wait_for(DOCKED).unwrap();
     assert_eq!(app.screen().matches(FLOATING), Ok(false));
 
     app.hover(TOGGLE_COLLAPSE).unwrap();
     app.press(TOGGLE_COLLAPSE).unwrap();
-    app.wait_for_gone("text:Docked navigation", Duration::from_secs(1))
-        .unwrap();
+    app.wait_for_gone(DOCKED, Duration::from_secs(1)).unwrap();
     app.hover(TOGGLE_EXPAND).unwrap();
     app.run_for(CLOSE_DELAY * 3).unwrap();
     assert_eq!(
@@ -163,8 +218,31 @@ fn pressing_the_toggle_docks_and_collapsing_under_the_pointer_does_not_spring_ba
 }
 
 #[test]
-fn an_open_menu_holds_the_floating_sidebar_until_it_closes() {
-    let mut app = sidebar_hover_app(desktop(), 1280.0);
+fn unmounting_floating_sidebar_from_inside_overlay_does_not_swallow_next_hover() {
+    let mut app = sidebar_hover_app(macos_desktop(), 1280.0);
+    app.hover(TOGGLE_EXPAND).unwrap();
+    app.wait_for(FLOATING).unwrap();
+
+    // Move inside the floating overlay and click Settings so the overlay unmounts under the pointer.
+    app.hover("role:button[Open settings]").unwrap();
+    app.press("role:button[Open settings]").unwrap();
+    app.wait_for("text:Settings").unwrap();
+    assert_eq!(app.screen().matches(FLOATING), Ok(false));
+
+    // Return from Settings with the pointer in the middle of the window, then hover the toggle once.
+    app.hover("role:button[Back from settings]").unwrap();
+    app.press("role:button[Back from settings]").unwrap();
+    app.wait_for("text:Conversation").unwrap();
+
+    app.hover(TOGGLE_EXPAND).unwrap();
+    app.wait_for(FLOATING).unwrap();
+}
+
+#[test]
+fn an_open_menu_holds_the_floating_sidebar_without_hidden_sibling_pollution() {
+    let mut app = sidebar_hover_app(macos_desktop(), 1280.0);
+    // The hidden docked sibling workbench holds holdSidebarHover(() => true); this workbench must
+    // still open on hover and close once its own menu closes.
     app.hover(TOGGLE_EXPAND).unwrap();
     app.wait_for(FLOATING).unwrap();
     app.hover("role:button[Navigation actions]").unwrap();
@@ -188,8 +266,39 @@ fn an_open_menu_holds_the_floating_sidebar_until_it_closes() {
 }
 
 #[test]
+fn desktop_web_never_floats_and_toggle_expands_directly() {
+    let mut app = sidebar_hover_app(
+        Environment {
+            os: Os::Web,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        1280.0,
+    );
+    assert_never_floats(&mut app);
+
+    // Without a floating overlay occluding the header button, clicking it docks the sidebar directly.
+    app.press(TOGGLE_EXPAND).unwrap();
+    app.wait_for(DOCKED).unwrap();
+    assert_eq!(app.screen().matches(FLOATING), Ok(false));
+}
+
+#[test]
+fn terminal_idiom_never_floats_the_sidebar() {
+    let mut app = sidebar_hover_app(
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Terminal,
+            ..Environment::default()
+        },
+        1280.0,
+    );
+    assert_never_floats(&mut app);
+}
+
+#[test]
 fn compact_desktop_window_never_floats_the_sidebar() {
-    let mut app = sidebar_hover_app(desktop(), 700.0);
+    let mut app = sidebar_hover_app(macos_desktop(), 700.0);
     assert_never_floats(&mut app);
 }
 

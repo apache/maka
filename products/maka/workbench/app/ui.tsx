@@ -22,6 +22,7 @@ import { Text, View } from 'nsh';
 import type { JSX, ViewRef, ViewStyle } from 'nsh';
 import { Button as BaseButton, Menu, MenuItem, TitleBar, Tooltip } from 'nsh/base';
 import {
+  cleanup,
   colorScheme,
   computed,
   keymap,
@@ -1040,6 +1041,7 @@ export function SidebarTitleRow(props: {
           expanded={!props.pin}
           toggle={props.pin ?? props.toggle}
           hover={props.pin ? undefined : props.hover}
+          preserveHoverOnUnmount={!props.pin}
         />
       </View>
     </TitleBar>
@@ -1051,15 +1053,28 @@ export function SidebarToggle(props: {
   expanded: boolean;
   toggle(): void;
   hover?: ((entered: boolean) => void) | undefined;
+  preserveHoverOnUnmount?: boolean;
 }) {
   const label = () =>
     props.expanded ? tr('Collapse session browser') : tr('Expand session browser');
+  let hovered = false;
+  const setHovered = (entered: boolean) => {
+    if (hovered === entered) return;
+    hovered = entered;
+    props.hover?.(entered);
+  };
+  // NSH skips onMouseLeave when a hovered node is removed; release non-handoff toggles on unmount.
+  cleanup(() => {
+    if (!hovered) return;
+    hovered = false;
+    if (!props.preserveHoverOnUnmount) props.hover?.(false);
+  });
   return (
     <Button
       class="group/sidebar-toggle"
       onPress={props.toggle}
-      onMouseEnter={props.hover && (() => props.hover?.(true))}
-      onMouseLeave={props.hover && (() => props.hover?.(false))}
+      onMouseEnter={props.hover ? () => setHovered(true) : undefined}
+      onMouseLeave={props.hover ? () => setHovered(false) : undefined}
       accessibilityLabel={label()}
       tooltip={textTooltip(label, 'bottom')}
       selected={props.expanded}

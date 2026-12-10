@@ -19,25 +19,35 @@
 
 import {
   cleanup,
+  context,
   effect,
   inputAction,
   keyboardFrame,
   keymap,
   safeArea,
   signal,
-  untracked,
   View,
   platform,
   windowSize,
   type JSX,
-  type Signal,
 } from 'nsh';
 import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
 import { C, floatingElevation, lineWidth, radius } from './ui';
 import { tr } from './locale';
-import { dialogTop, inlineTitleBar, PANEL_INSET, topChromeBar, windowDrag } from './chrome';
+import {
+  dialogTop,
+  inlineTitleBar,
+  ownTitleBar,
+  PANEL_INSET,
+  topChromeBar,
+  windowDrag,
+} from './chrome';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
-import { createSidebarHoverCore } from './sidebarHoverCore';
+import {
+  createHoldRegistry,
+  createSidebarHoverCore,
+  supportsSidebarHoverPeek,
+} from './sidebarHoverCore';
 
 const CELL = 8;
 const CENTER_DOCK_WIDTH = 72 * CELL;
@@ -97,40 +107,80 @@ export function createPreviewDialog(props: {
   return open;
 }
 
-const SIDEBAR_HOVER_HOLDS_KEY = Symbol.for('maka.workbench.sidebarHoverHolds');
-type GlobalWithSidebarHoverHolds = typeof globalThis & {
-  [SIDEBAR_HOVER_HOLDS_KEY]?: Signal<number>;
+type SidebarHoverAcquireHold = (onCleanup: (release: () => void) => void) => void;
+type SidebarHoverHoldContext = ReturnType<typeof context<SidebarHoverAcquireHold | null>>;
+const SIDEBAR_HOVER_HOLD_CONTEXTS_KEY = Symbol.for('maka.workbench.sidebarHoverHoldContexts');
+type GlobalWithSidebarHoverHoldContexts = typeof globalThis & {
+  [SIDEBAR_HOVER_HOLD_CONTEXTS_KEY]?: WeakMap<typeof context, SidebarHoverHoldContext>;
 };
-// Plugin views can load their own copy of this module, so the count lives on globalThis where a
-// menu in a plugin's sidebar and the Workbench that floats it both see it.
-const sidebarHoverHolds = (): Signal<number> => {
-  const host = globalThis as GlobalWithSidebarHoverHolds;
-  if (!host[SIDEBAR_HOVER_HOLDS_KEY]) host[SIDEBAR_HOVER_HOLDS_KEY] = signal(0);
-  return host[SIDEBAR_HOVER_HOLDS_KEY]!;
+// Plugin views can bundle their own copy of this module in the same NSH runtime, while separate
+// app instances/HMR create distinct `context` functions; keying by `context` shares one provider
+// across bundles without reusing a disposed instance's reactive graph.
+const sidebarHoverHoldContext = (): SidebarHoverHoldContext => {
+  const host = globalThis as GlobalWithSidebarHoverHoldContexts;
+  const contexts = (host[SIDEBAR_HOVER_HOLD_CONTEXTS_KEY] ??= new WeakMap());
+  let current = contexts.get(context);
+  if (!current) {
+    current = context<SidebarHoverAcquireHold | null>(null);
+    contexts.set(context, current);
+  }
+  return current;
 };
+
+const sidebarHoverSupported = supportsSidebarHoverPeek(platform.idiom, ownTitleBar);
 
 /** Keeps the floating sidebar open while `active`: a menu, popover or drag it started reaches past it. */
 export function holdSidebarHover(active: () => boolean) {
-  if (platform.idiom !== 'desktop') return;
+  if (!sidebarHoverSupported) return;
+  const acquire = sidebarHoverHoldContext()();
+  if (!acquire) return;
   effect(() => {
     if (!active()) return;
-    const holds = sidebarHoverHolds();
-    holds.set(untracked(holds) + 1);
-    return () => holds.set(untracked(holds) - 1);
+    acquire(cleanup);
   });
 }
 
-export type SidebarHover = { shown(): boolean; hover(entered: boolean): void; close(): void };
+export type SidebarHover = {
+  shown(): boolean;
+  waitingForExit(): boolean;
+  hover(entered: boolean): void;
+  hoverOverlay(entered: boolean): void;
+  triggerUnmounted(): void;
+  notePointerOutside(): void;
+  acquireHold: SidebarHoverAcquireHold;
+  close(): void;
+};
 
-/** The collapsed sidebar's hover-peek on the desktop; `null` on touch idioms and terminals. */
+/** The collapsed sidebar's hover-peek on native desktops; `null` on Web, touch idioms and terminals. */
 export function createSidebarHover(available: () => boolean): SidebarHover | null {
   const shown = signal(false);
-  const core = createSidebarHoverCore(platform.idiom, shown.set);
+  const waitingForExit = signal(false);
+  const core = createSidebarHoverCore(
+    { idiom: platform.idiom, ownTitleBar },
+    shown.set,
+    waitingForExit.set,
+  );
   if (!core) return null;
+  const holdCount = signal(0);
+  const holds = createHoldRegistry(holdCount.set);
   effect(() => core.setAvailable(available() && !isCompactViewport()));
-  effect(() => core.setHeld(sidebarHoverHolds()() > 0 || hasOpenModalSurface()));
-  cleanup(core.dispose);
-  return { shown, hover: core.hover, close: core.close };
+  effect(() => core.setHeld(holdCount() > 0 || hasOpenModalSurface()));
+  cleanup(() => {
+    holds.clear();
+    core.dispose();
+  });
+  return {
+    shown,
+    waitingForExit,
+    hover: core.hover,
+    hoverOverlay: core.hoverOverlay,
+    triggerUnmounted: core.triggerUnmounted,
+    notePointerOutside: core.notePointerOutside,
+    acquireHold: (onCleanup) => {
+      holds.acquire(onCleanup);
+    },
+    close: core.close,
+  };
 }
 
 export function Workbench(props: {
@@ -252,10 +302,15 @@ export function Workbench(props: {
     inset() * (browser() ? 1 : 2);
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
+  const SidebarHoverHoldProvider = sidebarHoverHoldContext().Provider;
   return (
     <View
       onFocusIn={() => focused.set(true)}
       onFocusOut={() => focused.set(false)}
+      onMouseMove={
+        props.sidebarHover?.waitingForExit() ? props.sidebarHover.notePointerOutside : undefined
+      }
+      onMouseLeave={props.sidebarHover ? props.sidebarHover.notePointerOutside : undefined}
       style={{
         flex: 1,
         flexDirection: 'row',
@@ -281,7 +336,14 @@ export function Workbench(props: {
           onResize={({ size }) => preferredWidth.set(size)}
           style={{ minHeight: 0, backgroundColor: C.chrome }}
         >
-          <If when={browser()}>{props.navigation()}</If>
+          <If when={browser()}>
+            {(() => {
+              if (inlineTitleBar && props.sidebarHover) {
+                cleanup(() => props.sidebarHover?.triggerUnmounted());
+              }
+              return props.navigation();
+            })()}
+          </If>
         </ResizablePanel>
         {platform.idiom === 'terminal' ? (
           panes()
@@ -364,24 +426,27 @@ export function Workbench(props: {
         </View>
       </If>
       <If when={props.sidebarHover?.shown() && !browser() && !fullscreen()}>
-        <View
-          onMouseEnter={() => props.sidebarHover?.hover(true)}
-          onMouseLeave={() => props.sidebarHover?.hover(false)}
-          style={{
-            position: 'absolute',
-            left: 0,
-            top: 0,
-            bottom: 0,
-            width: Math.min(preferredWidth(), available()),
-            backgroundColor: C.chrome,
-            borderRightWidth: lineWidth(),
-            borderRightColor: C.lineSoft,
-            boxShadow: floatingElevation(),
-            overflow: 'hidden',
-          }}
-        >
-          {props.navigation(true)}
-        </View>
+        <SidebarHoverHoldProvider value={props.sidebarHover!.acquireHold}>
+          <View
+            onMouseEnter={() => props.sidebarHover?.hoverOverlay(true)}
+            onMouseLeave={() => props.sidebarHover?.hoverOverlay(false)}
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              bottom: 0,
+              zIndex: 20,
+              width: Math.min(preferredWidth(), available()),
+              backgroundColor: C.chrome,
+              borderRightWidth: lineWidth(),
+              borderRightColor: C.lineSoft,
+              boxShadow: floatingElevation(),
+              overflow: 'hidden',
+            }}
+          >
+            {props.navigation(true)}
+          </View>
+        </SidebarHoverHoldProvider>
       </If>
       <If when={props.previewDialog()}>
         <WindowDialog
