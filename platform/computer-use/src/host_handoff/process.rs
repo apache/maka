@@ -49,6 +49,7 @@ pub(super) fn find(
         .process(own_pid)
         .and_then(|process| process.user_id())
         .ok_or_else(|| failed("cannot identify the supervisor's user"))?;
+    let canonical_executable = std::fs::canonicalize(executable).ok();
     let mut targets = Vec::new();
     let mut browsers = HashMap::new();
     for (pid, process) in system.processes() {
@@ -58,8 +59,7 @@ pub(super) fn find(
         let Some(actual) = process.exe() else {
             continue;
         };
-        if actual != executable && std::fs::canonicalize(actual).ok().as_deref() != Some(executable)
-        {
+        if !same_executable(actual, executable, canonical_executable.as_deref()) {
             continue;
         }
         if process.cmd().is_empty() {
@@ -213,6 +213,72 @@ fn stop_windows(host: &HostProcess) -> Result<(), ToolError> {
     }
 }
 
+fn same_executable(actual: &Path, expected: &Path, canonical_expected: Option<&Path>) -> bool {
+    if paths_match(actual, expected)
+        || canonical_expected.is_some_and(|canonical| paths_match(actual, canonical))
+    {
+        return true;
+    }
+    let Ok(canonical_actual) = std::fs::canonicalize(actual) else {
+        return false;
+    };
+    paths_match(&canonical_actual, expected)
+        || canonical_expected.is_some_and(|canonical| paths_match(&canonical_actual, canonical))
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        fn normalize(path: &Path) -> Option<String> {
+            let text = path.to_str()?;
+            let stripped = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{unc}")
+            } else {
+                text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
+            };
+            Some(stripped.to_lowercase())
+        }
+        if let (Some(left), Some(right)) = (normalize(left), normalize(right)) {
+            return left == right;
+        }
+    }
+    false
+}
+
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_executable_matches_verbatim_and_case_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("NativeHost.exe");
+        let other = dir.path().join("OtherHost.exe");
+        std::fs::write(&host, b"").unwrap();
+        std::fs::write(&other, b"").unwrap();
+
+        let canonical = std::fs::canonicalize(&host).unwrap();
+        #[cfg(windows)]
+        let plain = PathBuf::from(
+            canonical
+                .to_str()
+                .unwrap()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(canonical.to_str().unwrap())
+                .to_ascii_lowercase(),
+        );
+        #[cfg(not(windows))]
+        let plain = dir.path().join("NativeHost.exe");
+
+        assert!(same_executable(&canonical, &plain, Some(&canonical)));
+        assert!(same_executable(&plain, &canonical, Some(&canonical)));
+        assert!(!same_executable(&other, &plain, Some(&canonical)));
+    }
 }

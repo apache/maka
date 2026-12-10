@@ -123,7 +123,8 @@ pub(crate) fn bootstrap() -> Option<ExitCode> {
                 "origin is not allowed by the original host registration",
             ));
         }
-        let status = std::process::Command::new(&original.executable)
+        let mut command = std::process::Command::new(&original.executable);
+        command
             .args(std::env::args_os().skip(1))
             .current_dir(
                 original
@@ -133,9 +134,13 @@ pub(crate) fn bootstrap() -> Option<ExitCode> {
             )
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(failed)?;
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let status = command.status().map_err(failed)?;
         Ok(Some(if status.success() {
             ExitCode::SUCCESS
         } else {
