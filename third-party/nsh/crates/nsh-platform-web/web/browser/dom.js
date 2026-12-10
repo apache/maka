@@ -3,7 +3,7 @@
 const PLATFORM_PROPS = new Set(["ios", "android", "macos", "windows", "desktop", "web"]);
 
 export function createDom(invoke, values, reactive, live, wake) {
-  const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap();
+  const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap(), platformKeys = new WeakMap();
   let touches, measure, hot, platform, base;
   const prototype = Object.create(null);
   for (const name of ["focus", "blur", "clearSelection", "selectAll", "scrollTo", "zoomTo", "scrollToIndex", "scrollToEnd", "reveal", "reload", "goBack", "goForward", "stopLoading", "injectJavaScript", "postMessage", "insertText", "commitComposition", "sendInput", "load", "seek", "captureFrame"]) {
@@ -57,6 +57,10 @@ export function createDom(invoke, values, reactive, live, wake) {
   };
   const prop = (node, name, value) => {
     if (name === "children") return;
+    // A write of a name a platform prop set: the platform prop sets it
+    // again even when unchanged (`platformProps` marks its own writes fresh).
+    const shadowed = platformKeys.get(node);
+    if (shadowed?.has(name)) shadowed.set(name, true);
     if (touches?.isProp(name)) { touches.set(node,name,value,owners.get(node)); return; }
     if (name === "panActivation") touches?.gate(node,value);
     if (name === "ref") { ref(value, node); return; }
@@ -85,16 +89,25 @@ export function createDom(invoke, values, reactive, live, wake) {
   // The props of this platform's object (`web`, and `desktop` in the
   // desktop idiom) are set as the element's own, those its previous object
   // had and this one has not unset; the other platforms' are ignored, as
-  // QuickJS' renderer does (`platform_props` in nsh-js' `dom.rs`).
+  // QuickJS' renderer does (`platform_props` in nsh-js' `dom.rs`). An
+  // unchanged key is set again only when it is a followed `tooltip`
+  // function or a base prop of the same name wrote over it.
   const platformProps = (node, name, value) => {
     const previous = heldProps.get(node)?.get(name);
     hold(node, name, value);
     if (!(name === "desktop" ? platform?.desktop : name === platform?.os)) return;
-    const set = (key, value) => prop(node, name === "windows" ? `windows.${key}` : key, value);
+    let keys = platformKeys.get(node);
+    if (!keys) platformKeys.set(node, keys = new Map());
+    const old = previous !== null && typeof previous === "object" ? previous : {};
+    const set = (key, value) => {
+      const full = name === "windows" ? `windows.${key}` : key;
+      const same = Object.hasOwn(old, key) && old[key] === value;
+      if (same && keys.get(full) === false && !(key === "tooltip" && typeof value === "function")) return;
+      prop(node, full, value);
+      if (value === undefined) keys.delete(full); else keys.set(full, false);
+    };
     const next = value !== null && typeof value === "object" ? value : {};
-    if (previous !== null && typeof previous === "object") {
-      for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) set(key, undefined);
-    }
+    for (const key of Object.keys(old)) if (!Object.hasOwn(next, key)) set(key, undefined);
     for (const key of Object.keys(next)) set(key, next[key]);
   };
   const dynamic = (value, depth = 0) => typeof value === "function" || (depth < 64 && Array.isArray(value) && value.some(item => dynamic(item, depth + 1)));

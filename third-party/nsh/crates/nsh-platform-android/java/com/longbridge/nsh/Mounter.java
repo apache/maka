@@ -128,7 +128,7 @@ final class Mounter {
     /** A screen's options (`encode.rs` `screen_config`). */
     static final class ScreenOptions {
         String title, backTitle;
-        boolean shown = true, transparent, backVisible = true, gesture = true, preventBack;
+        boolean shown = true, transparent, backgroundOnScroll, backVisible = true, gesture = true, preventBack;
         int tint, background, titleColor, animation, left = -1, right = -1, titleView = -1;
         float headerHeight;
         /** `headerTitleAlign` "center". */
@@ -372,6 +372,8 @@ final class Mounter {
     private final java.util.LinkedHashSet<Integer> dirtyStacks = new java.util.LinkedHashSet<>();
     private final java.util.LinkedHashSet<Integer> dirtyScreens = new java.util.LinkedHashSet<>();
     private final java.util.LinkedHashSet<Integer> dirtyModals = new java.util.LinkedHashSet<>();
+    /** Screens following a content scroll view (`headerTransparent && headerBackgroundOnScroll`). */
+    private final java.util.LinkedHashSet<Integer> scrollFollowScreens = new java.util.LinkedHashSet<>();
     /** Stacks and shown modals, oldest first (the back button tries the newest). */
     private final java.util.ArrayList<StackBox> stacks = new java.util.ArrayList<>();
     private final java.util.ArrayList<ModalHost> shownModals = new java.util.ArrayList<>();
@@ -1247,6 +1249,8 @@ final class Mounter {
             selectableViews.remove(id);
         }
         screenOptions.remove(id);
+        scrollFollowScreens.remove(id);
+        if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).detachScroll();
         navShaders.delete(id);
         if (v instanceof Box) ((Box) v).dropShader();
         Animator running = layoutAnimators.get(id);
@@ -1259,6 +1263,7 @@ final class Mounter {
         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
         if (v instanceof ScrollBox) {
             ((ScrollBox) v).unmounted = true;
+            ((ScrollBox) v).headerScrollListener = null;
             unkeyScroll((ScrollBox) v);
         }
         if (v == focused) focused = null;
@@ -2182,8 +2187,8 @@ final class Mounter {
      * (where whatever else it shows changes).
      */
     View animating;
-    /** The views whose reports the frames held. */
-    private final java.util.ArrayList<View> moved = new java.util.ArrayList<>();
+    /** The views whose reports the frames held (insertion-ordered, O(1) dedup). */
+    private final java.util.LinkedHashSet<View> moved = new java.util.LinkedHashSet<>();
 
     /**
      * Whether a subtree change {@code source} reports is an animated frame's, held until
@@ -2191,14 +2196,14 @@ final class Mounter {
      */
     boolean holdsReport(View source) {
         if (animating == null) return false;
-        if (!moved.contains(source)) moved.add(source);
+        moved.add(source);
         return true;
     }
 
     /** Sends the subtree changes the animated frames held, which also clears them on the views. */
     void reportMoves() {
-        for (int i = 0; i < moved.size(); i++) {
-            View v = moved.get(i);
+        if (moved.isEmpty()) return;
+        for (View v : moved) {
             ViewParent parent = v.getParent();
             // Detached since: attaching it again cleared the pending change.
             if (parent != null && v.isAttachedToWindow()) {
@@ -2404,6 +2409,7 @@ final class Mounter {
         o.shown = b.getInt() != 0;
         b.getInt(); // large titles: iOS only
         o.transparent = b.getInt() != 0;
+        o.backgroundOnScroll = b.getInt() != 0;
         o.tint = b.getInt() != 0 ? b.getInt() : skip(b);
         o.background = b.getInt() != 0 ? b.getInt() : skip(b);
         o.titleColor = b.getInt() != 0 ? b.getInt() : skip(b);
@@ -2462,12 +2468,19 @@ final class Mounter {
             boolean canGoBack = index > 0;
             // The up arrow is named after the screen it leads back to.
             ScreenOptions below = canGoBack ? screenOptions.get(((StackBox) stack).screens.get(index - 1)) : null;
-            ((StackBox.ScreenBox) v).configure(this, o.title, o.shown, o.transparent, o.tint, o.background,
-                    o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation, o.left, o.right, o.titleView,
-                    o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack, below != null ? below.backTitle : null);
+            ((StackBox.ScreenBox) v).configure(this, o.title, o.shown, o.transparent, o.backgroundOnScroll,
+                    o.tint, o.background, o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation,
+                    o.left, o.right, o.titleView, o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack,
+                    below != null ? below.backTitle : null);
+            if (o.transparent && o.backgroundOnScroll) scrollFollowScreens.add(id);
+            else scrollFollowScreens.remove(id);
             reportScreenInsets(id, o);
         }
         dirtyScreens.clear();
+        for (int id : scrollFollowScreens) {
+            View v = views.get(id);
+            if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).followContentScroll();
+        }
         for (int id : dirtyModals) {
             ModalHost modal = modals.get(id);
             if (modal == null) continue;
@@ -2502,7 +2515,7 @@ final class Mounter {
 
     /** A screen's insets below its header, for `safeAreaInsets()`. */
     private void reportScreenInsets(int id, ScreenOptions o) {
-        float top = o.shown && !o.transparent ? 0 : host.safeTop();
+        float top = SafeInsets.screenTop(o.shown, o.transparent, o.headerHeight, host.safeTop());
         insets(id, top, host.safeRight(), host.safeBottom(), host.safeLeft());
     }
 

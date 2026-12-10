@@ -16,7 +16,7 @@ use crate::plot::{PlotContext, cell::is_dark, moves::Moves, series};
 pub(super) fn texts(
     rows: impl Fn() -> Rows + 'static,
     text: Prop<Option<RowText>>,
-) -> Signal<Option<Arc<[SharedString]>>> {
+) -> Memo<Option<Arc<[SharedString]>>> {
     series::texts(rows, move || text.get())
 }
 
@@ -24,9 +24,9 @@ pub(super) fn texts(
 #[derive(Clone)]
 pub(super) struct Labels {
     pub(super) moves: Moves<TreemapPose>,
-    pub(super) names: Signal<Option<Arc<[SharedString]>>>,
-    pub(super) values: Signal<Option<Arc<[SharedString]>>>,
-    pub(super) group_names: Signal<Option<Arc<[SharedString]>>>,
+    pub(super) names: Memo<Option<Arc<[SharedString]>>>,
+    pub(super) values: Memo<Option<Arc<[SharedString]>>>,
+    pub(super) group_names: Memo<Option<Arc<[SharedString]>>>,
     pub(super) placement: Prop<TreemapLabelPlacement>,
     pub(super) class: Prop<Option<SharedString>>,
     pub(super) style: Prop<TextPartStyle>,
@@ -121,7 +121,7 @@ pub(super) fn labels(labels: Labels) -> AnyElement {
         let Some((to, _)) = moves.shown() else {
             return Vec::new();
         };
-        let has = |texts: Signal<Option<Arc<[SharedString]>>>, row: usize| {
+        let has = |texts: Memo<Option<Arc<[SharedString]>>>, row: usize| {
             texts.with(|t| {
                 t.as_ref()
                     .is_some_and(|t| t.get(row).is_some_and(|t| !t.is_empty()))
@@ -211,7 +211,7 @@ fn label(labels: Labels, shown: Memo<Option<Shown>>, (row, group): Key) -> View 
             .reduce(|a, b| a.mul(&b))
     };
     let dark = move || spot.with(|s| s.as_ref().and_then(|s| s.color).is_some_and(is_dark));
-    let text_of = move |texts: Signal<Option<Arc<[SharedString]>>>| {
+    let text_of = move |texts: Memo<Option<Arc<[SharedString]>>>| {
         move || {
             texts
                 .with(|t| t.as_ref().and_then(|t| t.get(row).cloned()))

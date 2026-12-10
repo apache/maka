@@ -346,13 +346,14 @@ impl Shaders {
 
     /// Whether view `id` shows (or showed) a shader: its animated values are
     /// written here, never sent to Java.
+    #[cfg(test)]
     pub(crate) fn contains(&self, id: u32) -> bool {
         self.views.contains_key(&id)
     }
 
-    /// The views, to write their animated slots.
-    pub(crate) fn views_mut(&mut self) -> impl Iterator<Item = (u32, &mut ShaderView)> {
-        self.views.iter_mut().map(|(&id, view)| (id, view))
+    /// One shader view by id, to write its animated slots.
+    pub(crate) fn get_mut(&mut self, id: u32) -> Option<&mut ShaderView> {
+        self.views.get_mut(&id)
     }
 
     /// Whether a view has a frame to render or collect.

@@ -1162,7 +1162,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::Cancel,
         on::OVERLAY,
         "() => void",
-        "Escape or the Android back button, while this is the top overlay listening to it (it takes the key from the overlays below, the pages and `BackHandler`). A `Dialog` shown above takes the key first: this hears it once no dialog is above. Closing is the app's.",
+        "Escape or the Android back button, while this is the top overlay listening to it in its window (it takes the key from the overlays below, the pages and `BackHandler`; Escape pressed in another window goes to that window's). A `Dialog` shown above takes the key first: this hears it once no dialog is above. Closing is the app's.",
     ),
     (
         EventKind::DetentChange,

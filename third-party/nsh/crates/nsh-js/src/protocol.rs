@@ -1591,6 +1591,44 @@ mod decode_bench {
         });
     }
 
+    /// `n` arcs, each with an animated value of its own as its radius (a
+    /// plot's dots, each dimming or appearing on its own), decoded: the
+    /// cost of finding each value's slot as the drawing grows.
+    #[test]
+    #[ignore]
+    fn bench_canvas_decode_animated_slots() {
+        let rt = Runtime::new().unwrap();
+        let cx = Context::full(&rt).unwrap();
+        cx.with(|cx| {
+            for n in [1_000, 10_000, 40_000] {
+                // beginPath, arc(x, y, radius, 0, 2π), fill.
+                let list: Array = cx
+                    .eval(format!(
+                        "(() => {{ const out = []; for (let i = 0; i < {n}; i++) {{ out.push(7, 12, i, \
+                         i, {{ __av: i + 1 }}, 0, 6.28, false, 18, null, 'nonzero'); }} return out; }})()"
+                    ))
+                    .unwrap();
+                let reads = super::Reads::new();
+                let len = super::length(&list).unwrap();
+                let runs = if n > 10_000 { 3 } else { 10 };
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..runs {
+                    let t = std::time::Instant::now();
+                    let records = super::JsList {
+                        array: list.clone(),
+                        len,
+                        reads: &reads,
+                    };
+                    let drawing = nsh_core::js::canvas::decode(&records, 0, len as usize).unwrap();
+                    assert_eq!(drawing.slots.len(), n);
+                    std::hint::black_box(drawing);
+                    best = best.min(t.elapsed());
+                }
+                eprintln!("decode {n} arcs, an animated value each: best {best:?}");
+            }
+        });
+    }
+
     /// Style `value`'s entries and the text of their keys and string values,
     /// read as the decoder read them before: `String` keys, each looked up
     /// by a scan, string values copied. The bytes read.

@@ -47,20 +47,33 @@ pub(crate) fn check_source(
     check(&parsed.program, source, theme)
 }
 
+/// An unknown class of an app's module ([`unknown_classes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnknownClassAt {
+    /// The module, relative to the app's directory, with `/` separators.
+    pub file: String,
+    /// 1-based line.
+    pub line: usize,
+    /// 1-based column.
+    pub column: usize,
+    /// The class as written.
+    pub class: String,
+}
+
 /// The unknown classes of the TSX and JSX modules under `root` (the
 /// entry's directory), checked against the theme of the app in `dir` (its
-/// app directory), as `path:line:column: unknown class` lines with paths
-/// relative to `dir`: what a build warns of, for `nsh check`, which
-/// bundles nothing. Directories that are not the app's code
-/// (`node_modules`, `target`, hidden ones such as `.nsh`, another app's,
-/// with an `nsh.json` of its own) are skipped; a module that does not
-/// parse is left to the type check.
-pub fn unknown_class_warnings(dir: &Path, root: &Path) -> Result<Vec<String>, crate::BundleError> {
+/// app directory), with paths relative to `dir`: what a build warns of,
+/// for `nsh check`, which bundles nothing. Directories that are not the
+/// app's code (`node_modules`, `target`, hidden ones such as `.nsh`,
+/// another app's, with an `nsh.json` of its own) are skipped; a module
+/// that does not parse is left to the type check.
+pub fn unknown_classes(dir: &Path, root: &Path) -> Result<Vec<UnknownClassAt>, crate::BundleError> {
     let theme = crate::bundle::class_theme(dir)?;
     let mut files = Vec::new();
     jsx_files(root, &mut files);
     files.sort();
-    let mut warnings = Vec::new();
+    let mut found = Vec::new();
     for path in files {
         let Ok(source) = crate::app_dir::read(&path) else {
             continue;
@@ -76,13 +89,28 @@ pub fn unknown_class_warnings(dir: &Path, root: &Path) -> Result<Vec<String>, cr
         let rel = path.strip_prefix(dir).unwrap_or(&path);
         let rel = rel.to_string_lossy().replace('\\', "/");
         for u in check(&parsed.program, &source, &theme) {
-            warnings.push(format!(
-                "{rel}:{}:{}: unknown class `{}`",
-                u.line, u.column, u.class
-            ));
+            found.push(UnknownClassAt {
+                file: rel.clone(),
+                line: u.line,
+                column: u.column,
+                class: u.class,
+            });
         }
     }
-    Ok(warnings)
+    Ok(found)
+}
+
+/// [`unknown_classes`] as `path:line:column: unknown class` lines.
+pub fn unknown_class_warnings(dir: &Path, root: &Path) -> Result<Vec<String>, crate::BundleError> {
+    Ok(unknown_classes(dir, root)?
+        .into_iter()
+        .map(|u| {
+            format!(
+                "{}:{}:{}: unknown class `{}`",
+                u.file, u.line, u.column, u.class
+            )
+        })
+        .collect())
 }
 
 /// The `.tsx` and `.jsx` files under `dir`, but in `node_modules`,

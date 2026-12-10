@@ -955,6 +955,7 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
             draft.set(Some(text.to_owned()));
             if let Some((space, channel)) = untracked(pair)
                 && let Ok(v) = text.trim().parse::<f64>()
+                && v.is_finite()
             {
                 picker.set(picker.now().with_channel(space, channel, v));
             }

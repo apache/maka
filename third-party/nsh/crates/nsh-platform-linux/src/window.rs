@@ -727,7 +727,10 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     let resized = view.downgrade();
     view.on_resize(move |width, height| {
         if let (Some(surface), Some(view)) = (weak.upgrade(), resized.upgrade()) {
-            resize(&surface, &view, width, height);
+            if resize(&surface, &view, width, height) {
+                let size = Size::new(Points(width), Points(height));
+                surface.await_layout(id, size, view.frame_clock());
+            }
             pass_pointer(&surface, id);
             state_changed(&surface, id);
         }
@@ -905,17 +908,17 @@ pub(crate) fn set_quitting() {
 }
 
 /// The window's root view was given `width` × `height`: the core lays the
-/// root out at that size.
-fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) {
+/// root out at that size. Whether that is a new size.
+fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) -> bool {
     let id = view.id();
     let size = Size::new(Points(width), Points(height));
     {
         let mut windows = surface.windows.borrow_mut();
         let Some(w) = windows.get_mut(&id) else {
-            return;
+            return false;
         };
         if w.reported == Some(size) {
-            return;
+            return false;
         }
         w.reported = Some(size);
     }
@@ -924,14 +927,12 @@ fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) {
         view.queue_allocate();
     }
     surface.control(|c| c.set_root_size(id, size, EdgeInsets::default()));
-    // This frame shows the root at the new size: with its layout, not the
-    // old one until the engine's answer makes the next frame.
-    surface.answer_resize(view.frame_clock());
     // The primary window's size is the app's `windowSize()`.
     crate::system::window_environment(surface);
     // The dialogs shown in it follow.
     crate::navigation::resize_modals(surface);
     crate::system::root_resized(view, width, height);
+    true
 }
 
 /// A batch was mounted: the windows whose first frame it holds show.

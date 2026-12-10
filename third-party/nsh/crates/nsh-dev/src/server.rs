@@ -1,3 +1,5 @@
+use crate::range::no_delay;
+use axum::serve::ListenerExt;
 use std::{
     io,
     net::SocketAddr,
@@ -287,7 +289,7 @@ impl DevServer {
             // `/attach` takes only this machine's connections.
             .into_make_service_with_connect_info::<SocketAddr>();
         runtime.spawn(async move {
-            if let Err(err) = axum::serve(listener, app).await {
+            if let Err(err) = axum::serve(listener.tap_io(no_delay), app).await {
                 log::error!("dev server stopped: {err}");
             }
         });

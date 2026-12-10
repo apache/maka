@@ -38,7 +38,7 @@ impl Animator {
         // animations running while a scroll view is tracking.
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
         Self {
-            graph: Graph::default(),
+            graph: Graph::new_tracked(),
             finished: Vec::new(),
             link,
             running: false,
@@ -71,6 +71,11 @@ impl Animator {
 
     pub(crate) fn eval(&self, node: NodeId) -> AnimationValue {
         self.graph.eval(node)
+    }
+
+    /// Moves graph node ids invalidated since the last call into `out`.
+    pub(crate) fn drain_dirty(&mut self, out: &mut Vec<NodeId>) {
+        self.graph.drain_dirty(out);
     }
 
     /// Advances to the display link's target time. Returns true if values

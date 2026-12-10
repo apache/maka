@@ -649,9 +649,11 @@ pub(crate) fn show_dialog(
         );
         alert.addAction(&action);
     }
-    if let Some(popover) = alert.popoverPresentationController() {
-        // iPad and Mac: an action sheet is a popover; anchor it at the
-        // bottom center of the surface, without an arrow.
+    // iPad and Mac: an action sheet is a popover; anchor it at the bottom
+    // center of the surface, without an arrow. Not on iPhone: since iOS 26
+    // an iPhone sheet has a popover controller too, and once it has a source
+    // it is drawn as a popover from it, without its cancel action.
+    if !phone && let Some(popover) = alert.popoverPresentationController() {
         let bounds = view.bounds();
         popover.setSourceView(Some(view));
         popover.setSourceRect(CGRect::new(
@@ -723,7 +725,11 @@ pub(crate) fn dialog_point(
         .downcast::<UIAlertController>()
         .map_err(|_| "no dialog is shown")?;
     let Some(text) = button else {
-        if alert.popoverPresentationController().is_some() {
+        // Only an anchored sheet is a popover (`show_dialog`).
+        if alert
+            .popoverPresentationController()
+            .is_some_and(|popover| popover.sourceView().is_some())
+        {
             return Ok((2.0, 2.0));
         }
         return Err("the dialog can only be answered with a button".into());

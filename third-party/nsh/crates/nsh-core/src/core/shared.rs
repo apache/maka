@@ -299,7 +299,9 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             // Its frames in the batch give way to the move: it starts at
-            // its pair's at once, then moves to its own.
+            // its pair's at once, then moves to its own, and the batch's
+            // layout animation resumes after it.
+            let before = self.current_layout_animation();
             self.mount
                 .retain(|m| !matches!(m, MountItem::Frame { id: f, .. } if *f == id));
             self.mount.extend([
@@ -310,7 +312,7 @@ impl<M: TextEngine> Core<M> {
                     ..LayoutAnimation::default()
                 }),
                 MountItem::Frame { id, frame: target },
-                MountItem::LayoutAnimation(LayoutAnimation::default()),
+                MountItem::LayoutAnimation(before),
             ]);
             // The window area it crosses: from its pair's frame to its own
             // (through its parent's scroll offset and zoom).
@@ -519,15 +521,7 @@ impl<M: TextEngine> Core<M> {
             _ => true,
         });
         // The layout animation the batch ends with goes on after it.
-        let before = self
-            .mount
-            .iter()
-            .rev()
-            .find_map(|m| match m {
-                MountItem::LayoutAnimation(a) => Some(*a),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let before = self.current_layout_animation();
         // It moves onto the new bounds (an update) as it fades (a delete).
         let fade = LayoutAnimation {
             update: Some(transition),
@@ -558,6 +552,18 @@ impl<M: TextEngine> Core<M> {
             MountItem::LayoutAnimation(before),
         ]);
         fading
+    }
+
+    /// The layout animation currently active at the end of `self.mount`.
+    fn current_layout_animation(&self) -> LayoutAnimation {
+        self.mount
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                MountItem::LayoutAnimation(a) => Some(*a),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     /// The view a page `screen` zooms from (`ios={{ zoomTransition }}`):

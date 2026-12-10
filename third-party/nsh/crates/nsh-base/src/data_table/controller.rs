@@ -887,7 +887,6 @@ impl Dt {
         };
         if changed {
             self.bump_data();
-            self.update_tab_edges();
             if report {
                 self.cx
                     .emit(DataTableEvent::SelectionChange(to_public(next)));
@@ -963,7 +962,7 @@ impl Dt {
     fn tab_nav<'a>(&self, columns: &'a [usize]) -> Nav<'a> {
         Nav {
             selectable: untracked(|| self.selectable_kinds()),
-            rows: self.row_count(),
+            rows: untracked(|| self.row_count()),
             columns,
             page: 1,
             wrap: self.props.loop_selection.get_untracked(),
@@ -1060,6 +1059,20 @@ impl Dt {
 
     fn bind_keys(&self) {
         let dt = self.clone();
+        // Keep `tab_edges` up to date whenever rows, columns, selection or
+        // `cellSelectable` change while focused, without rebinding keys
+        // unless an edge flips.
+        effect(move || {
+            if !dt.focused.get() {
+                return;
+            }
+            dt.props.cell_selectable.get();
+            dt.row_count();
+            dt.layout_rev.get();
+            dt.data_rev.get();
+            untracked(|| dt.update_tab_edges());
+        });
+        let dt = self.clone();
         // Tab moves between the cells everywhere, a terminal included, as
         // a spreadsheet's does (along the row, then on to the next), when
         // cells select; past the last cell, before the first, and when cells
@@ -1070,7 +1083,6 @@ impl Dt {
             if !dt.focused.get() {
                 return;
             }
-            let _ = dt.props.cell_selectable.get();
             untracked(|| dt.update_tab_edges());
             let (tab_end, tab_start) = dt.tab_edges.get();
             let moves = [

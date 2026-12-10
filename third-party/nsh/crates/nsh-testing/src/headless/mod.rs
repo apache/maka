@@ -692,6 +692,8 @@ impl Headless {
         screen.set_viewport(viewport);
         if let Some(bar) = system_bar {
             screen.set_system_bar(bar);
+        } else {
+            screen.set_native_header(false);
         }
         if windows.is_some() {
             // The app host's root is not a user window.

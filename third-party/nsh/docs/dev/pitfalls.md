@@ -161,6 +161,11 @@ Things that were found the hard way. Read the section of the area you change bef
   methods are looked up at run time and are safe to guard by version; constants are not. `input.rs` looks the iOS 17
   text content types up with `dlsym` and leaves `textContentType` unset without them. To check a binary, compare
   `dyld_info -imports` with the exports of the oldest runtime.
+- **UIKit reverses a menu that opens upward**: by default (`preferredMenuElementOrder` `.automatic`) the first item
+  sits next to where the menu comes from, so a menu above its trigger lists the items, and each inline section's,
+  bottom to top. Every object that shows one of the app's menus (a `UIButton`, a `UIBarButtonItem`, a context menu's
+  configuration) gets a fixed order through `keep_item_order` (`system_menu_button.rs`), as `items` promise their
+  order. The setting is iOS 16's; iOS 15 keeps UIKit's order.
 - **An input's `pointerEvents` is UIKit's, not `NshView`'s**: inputs are a plain container around a text view, with no
   `hitTest:` of NSH's, so `none` / `box-none` turn the container's user interaction off (`set_view_props`); it can still
   become the first responder and take typed text. Without it a hidden input (the `Editor`'s sink at its caret) takes

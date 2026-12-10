@@ -266,6 +266,10 @@ impl AndroidNative {
 }
 
 impl Native for AndroidNative {
+    fn native_header(&self) -> bool {
+        true
+    }
+
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         let b = self.floats("bounds", "(Lcom/longbridge/nsh/NshView;I)[F", Some(id))?;
         let d = self.density;

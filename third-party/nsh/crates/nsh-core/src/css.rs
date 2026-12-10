@@ -780,7 +780,8 @@ fn interpolation_at(arg: &str) -> Option<usize> {
             ')' => depth -= 1,
             _ if depth == 0
                 && arg[i..].get(..3).is_some_and(|w| {
-                    w[..2].eq_ignore_ascii_case("in") && w.ends_with(char::is_whitespace)
+                    w.as_bytes()[..2].eq_ignore_ascii_case(b"in")
+                        && w.ends_with(char::is_whitespace)
                 })
                 && (i == 0 || arg[..i].ends_with(char::is_whitespace)) =>
             {
@@ -1716,6 +1717,19 @@ mod tests {
         let g = gradient("conic-gradient(from 90deg, red, blue, red)").unwrap();
         assert_eq!(g.stops.len(), 3);
         assert!(gradient("linear-gradient(red)").unwrap().stops.len() == 2);
+    }
+
+    #[test]
+    fn gradient_non_ascii() {
+        // A character that ends the three bytes read for `in ` is no
+        // keyword: the value is rejected, not a panic.
+        for css in [
+            "linear-gradient(90deg，red, blue)",
+            "linear-gradient(€, red, blue)",
+            "radial-gradient(aé, red, blue)",
+        ] {
+            assert_eq!(gradient(css), None, "{css}");
+        }
     }
 
     #[test]

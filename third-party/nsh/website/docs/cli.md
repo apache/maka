@@ -175,7 +175,7 @@ The report includes local `.tsx`, `.ts`, `.jsx` and `.js` modules loaded by the 
 ## nsh check
 
 ```sh
-nsh check [ENTRY] [--tsc <TSC>] [-- <TSC ARGS>...]
+nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 ```
 
 Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) has each crate checked first with `cargo check --all-targets` in the crate's directory, its tests included; Cargo's errors make it exit with a non-zero code. A Rust app (`"root"`) is then checked as far as it has TypeScript: with a `tsconfig.json` (the one `nsh init --template rust` writes for `App.test.tsx`) its test files are type checked too. The TypeScript check refreshes `.nsh/types` and `.nsh/tsconfig.json`, then runs `tsc -p <app directory> --noEmit` with the app's `tsconfig.json`. It uses TypeScript 7, the native compiler, which needs no Node: the first run downloads it from the npm registry (about 9 MB), checks it against the checksum NSH records, and keeps it in NSH's cache (`~/Library/Caches/nsh` on macOS, `~/.cache/nsh` on Linux, `%LOCALAPPDATA%\nsh` on Windows, or `NSH_CACHE`). Type errors make it exit with a non-zero code. It warns when `tsconfig.json` does not extend `./.nsh/tsconfig.json`, where NSH keeps its TypeScript settings ([Project structure](./project-structure.md#tsconfigjson-and-nshtypes)).
@@ -183,9 +183,41 @@ Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) ha
 | Flag | Description |
 |---|---|
 | `--tsc <TSC>` | Run this `tsc` instead (also `NSH_TSC`), for example one from `node_modules` or a copy for machines without network. |
+| `--format <FORMAT>` | `human` (default) or `json`: prints everything the check finds as one JSON document on stdout, for agents and CI ([below](#json-output)). |
 | `-- <TSC ARGS>` | Passed on to `tsc`, e.g. `nsh check -- --pretty false`. |
 
 If the compiler download stalls, `nsh check` reports the URL and the timeout.
+
+### JSON output
+
+`nsh check --format json` prints one JSON document on stdout and keeps its progress lines on stderr. It lists the type errors, the warnings of NSH's own source checks (unknown Tailwind classes, locale files, `capabilities.fs` roots, keys of `nsh.json`) and, when something stops the check (no `tsconfig.json`, a crate that does not compile), that error. Files are relative to `root`, the app's directory. The exit code is non-zero when `errors` is.
+
+```json
+{
+  "version": 1,
+  "ok": false,
+  "root": "/Users/me/my-app",
+  "errors": 1,
+  "warnings": 1,
+  "diagnostics": [
+    { "code": "TS2322", "severity": "error", "source": "tsc", "file": "App.tsx", "line": 3, "column": 7, "message": "Type 'number' is not assignable to type 'string'." },
+    { "code": "nsh-unknown-class", "severity": "warning", "source": "nsh", "file": "App.tsx", "line": 12, "column": 18, "message": "unknown class `not-a-class`" }
+  ]
+}
+```
+
+| Code | Source | Severity | Meaning |
+|---|---|---|---|
+| `TS<number>` | `tsc` | error or warning | A TypeScript diagnostic, with its file, line and column. |
+| `tsc` | `tsc` | error | `tsc` failed without a diagnostic of its own; the message holds its output. |
+| `nsh-unknown-class` | `nsh` | warning | A class in `class`, `classList` or `contentContainerClass` that Tailwind and the app's theme do not define. |
+| `nsh-locale` | `nsh` | warning | A key missing from a locale, or a `%{name}` placeholder that differs between locales. |
+| `nsh-fs-root` | `nsh` | warning | A `capabilities.fs` root that grants nothing on some platform. |
+| `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` does not extend `./.nsh/tsconfig.json`. |
+| `nsh-warning` | `nsh` | warning | Another warning, such as a key of `nsh.json` that NSH ignores. |
+| `nsh-error` | `nsh` | error | What stopped the check, with the details below it (Cargo's errors for a crate that does not compile). |
+
+Codes and fields stay stable across releases; new codes and fields may be added.
 
 NSH-generated files stay under `.nsh/`: declarations, runner sources, and default build/package outputs in
 `.nsh/out/`. Cargo keeps its normal `target/` cache and existing `CARGO_TARGET_DIR` behavior; NSH does not

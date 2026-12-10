@@ -578,7 +578,7 @@ fn the_module_formats_money() {
 - 你的主题叠加在默认主题之上，只需列出要修改的部分。`light` 设置而 `dark` 省略的值在两种外观中都使用。
 - 值按 CSS 的写法书写。颜色可以是任意 CSS 颜色（`#7c3aed`、`rgb(…)`、`hsl(…)`、`oklch(…)`、`white`）、
   `color-mix(in oklab, var(--primary) 80%, white)`，或同一外观的另一个令牌 `var(--primary)`（可带后备值：`var(--brand, #7c3aed)`）。
-  数值和长度使用 `rem`（16 点）、`px`（点）、纯数字、`var(--radius)`（可带后备值：`var(--radius-sm, 4px)`），或使用 `+`、`-`、`*`、`/` 的 `calc()`（例如 `calc(var(--radius) - 4px)`）。字体是字体族列表：使用其中第一个非通用的字体族，第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。
+  数值和长度使用 `rem`（16 点）、`px`（点）、纯数字、`var(--radius)`（可带后备值：`var(--radius-sm, 4px)`），或使用 `+`、`-`、`*`、`/` 和比较函数 `min()`、`max()`、`clamp()` 的 `calc()`（例如 `calc(var(--radius) - 4px)`，或减到零为止的 `max(var(--radius) - 8px, 0px)`）。`font-*` 名称是字体，`font-weight-*` 除外：它和 Tailwind 4 一样是数值（`"font-weight-medium": "500"`）。字体是字体族列表：使用其中第一个非通用的字体族，第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。
 - **应用自己的令牌。** 其他任何名称都是应用的令牌，就像 Tailwind `@theme` 中的变量：上例的 `"up"` 在 Rust 中是 `theme().color("up")`，
   在类名中是 `bg-up` / `text-up/70`，在 TSX 中是 `token("up")`（[主题 token](./tailwind.md#主题-token)）。数值如 `"radius-card": "14px"`
   是 `theme().number("radius-card")` 和 `rounded-(--radius-card)`。

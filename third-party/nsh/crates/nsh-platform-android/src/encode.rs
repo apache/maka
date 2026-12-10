@@ -1493,6 +1493,7 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
     e.bool(c.header_visible);
     e.bool(c.large_title);
     e.bool(c.header_transparent);
+    e.bool(c.header_background_on_scroll);
     opt_color(e, c.tint_color);
     opt_color(e, c.background_color);
     opt_color(e, c.title_color);

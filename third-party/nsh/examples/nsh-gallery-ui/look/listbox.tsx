@@ -503,7 +503,7 @@ export function CalendarItem(props: CalendarItemProps) {
   if (kind === "monthToggle" || kind === "yearToggle") {
     // A month's title in a calendar of several takes no press: the month and its year, over the month. One month's
     // toggles are as wide as their words and grow alike with the arrows (`grow`), the month's name at the end of
-    // its share and the year at the start of its: the two meet a word space apart, and "November 2026" is centered
+    // its share and the year at the start of its: the two sit 8pt apart, and "November 2026" is centered
     // between the arrows however wide the popup is.
     const title = kind === "monthToggle" && (props.months ?? 1) > 1;
     return (
@@ -511,7 +511,7 @@ export function CalendarItem(props: CalendarItemProps) {
         class="text-foreground group-selected:text-brand"
         style={{
           minWidth: title ? 6 * cell + monthGap / 2 : undefined,
-          paddingHorizontal: title ? 0 : 2,
+          paddingHorizontal: title ? 0 : 4,
           textAlign: title ? "center" : kind === "monthToggle" ? "right" : "left",
           fontSize: controlSize.label,
           fontWeight: "500",

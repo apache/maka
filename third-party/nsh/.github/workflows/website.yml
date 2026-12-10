@@ -148,6 +148,9 @@ jobs:
       - name: Test clicks with no pointer in a browser
         run: node --test crates/nsh-platform-web/web/click-browser.test.mjs
 
+      - name: Test sharedBounds layout animation and restacking with iframes in a browser
+        run: node --test crates/nsh-platform-web/web/shared-bounds-browser.test.mjs
+
       - name: Test Tab wrapping inside a modal in a browser
         run: node --test crates/nsh-platform-web/web/modal-tab-browser.test.mjs
 

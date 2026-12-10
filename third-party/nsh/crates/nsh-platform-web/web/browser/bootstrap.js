@@ -3528,7 +3528,7 @@
 		"web"
 	]);
 	function createDom(invoke, values, reactive, live, wake) {
-		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap();
+		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap(), platformKeys = /* @__PURE__ */ new WeakMap();
 		let touches, measure, hot, platform, base;
 		const prototype = Object.create(null);
 		for (const name of [
@@ -3652,6 +3652,8 @@
 		};
 		const prop = (node, name, value) => {
 			if (name === "children") return;
+			const shadowed = platformKeys.get(node);
+			if (shadowed?.has(name)) shadowed.set(name, true);
 			if (touches?.isProp(name)) {
 				touches.set(node, name, value, owners.get(node));
 				return;
@@ -3699,11 +3701,18 @@
 			const previous = heldProps.get(node)?.get(name);
 			hold(node, name, value);
 			if (!(name === "desktop" ? platform?.desktop : name === platform?.os)) return;
-			const set = (key, value) => prop(node, name === "windows" ? `windows.${key}` : key, value);
+			let keys = platformKeys.get(node);
+			if (!keys) platformKeys.set(node, keys = /* @__PURE__ */ new Map());
+			const old = previous !== null && typeof previous === "object" ? previous : {};
+			const set = (key, value) => {
+				const full = name === "windows" ? `windows.${key}` : key;
+				if (Object.hasOwn(old, key) && old[key] === value && keys.get(full) === false && !(key === "tooltip" && typeof value === "function")) return;
+				prop(node, full, value);
+				if (value === void 0) keys.delete(full);
+				else keys.set(full, false);
+			};
 			const next = value !== null && typeof value === "object" ? value : {};
-			if (previous !== null && typeof previous === "object") {
-				for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) set(key, void 0);
-			}
+			for (const key of Object.keys(old)) if (!Object.hasOwn(next, key)) set(key, void 0);
 			for (const key of Object.keys(next)) set(key, next[key]);
 		};
 		const dynamic = (value, depth = 0) => typeof value === "function" || depth < 64 && Array.isArray(value) && value.some((item) => dynamic(item, depth + 1));

@@ -2977,6 +2977,18 @@ static PREFIXES: &[(&str, Handler)] = &[
         one(sets(K::TransformOrigin, o))
     }),
     // Transitions.
+    ("transition", |_, v, neg| {
+        if neg {
+            return None;
+        }
+        let a = arbitrary(v)?;
+        let props = crate::style::transition_properties(&a)?;
+        if props.0 == 0 {
+            part(Part::TransitionNone)
+        } else {
+            part(Part::TransitionProps(props.0))
+        }
+    }),
     ("duration", |_, v, _| part(Part::Duration(millis(v)?))),
     ("delay", |_, v, _| part(Part::Delay(millis(v)?))),
     ("ease", |t, v, _| {
@@ -2997,7 +3009,7 @@ static PREFIXES: &[(&str, Handler)] = &[
             None => {
                 let a = arbitrary(v)?;
                 let args = a.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
-                let n: Vec<f32> = args.split(',').filter_map(css::number).collect();
+                let n: Vec<f32> = args.split(',').map(css::number).collect::<Option<_>>()?;
                 let [a, b, c, d] = n.as_slice() else {
                     return None;
                 };

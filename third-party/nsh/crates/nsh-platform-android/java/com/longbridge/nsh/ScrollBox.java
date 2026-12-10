@@ -131,6 +131,8 @@ final class ScrollBox extends FrameLayout implements Node {
     boolean unmounted;
     /** Hear every offset and content size change. */
     final java.util.List<NshScrollListener> hostListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** A transparent navigation header following this scroll view (`headerBackgroundOnScroll`). */
+    java.util.function.IntConsumer headerScrollListener;
     /** A smooth scroll of the host's may still be running. */
     private boolean hostAnimating;
 
@@ -226,6 +228,7 @@ final class ScrollBox extends FrameLayout implements Node {
             removeCallbacks(settled);
             postDelayed(settled, 120);
             if (x != ox || y != oy) for (NshScrollListener l : hostListeners) l.onScroll(x, y, x - ox, y - oy);
+            if (y != oy && headerScrollListener != null) headerScrollListener.accept(y);
         });
         addView(scroller, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         // Built again after this view was placed (its axis changed): Box.place

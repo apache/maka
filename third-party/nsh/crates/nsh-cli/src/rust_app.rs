@@ -2474,8 +2474,8 @@ fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String>
     let mut version = semver::Version::parse(version).ok()?;
     version.pre = semver::Prerelease::EMPTY;
     // A requirement that rejects this nsh but accepts a later release of it
-    // (a patch or a minor up, same major) is one `nsh update` fixes from
-    // here; the rest need the dependencies rolled back.
+    // (a patch or a minor up, same major) is one upgrading this nsh fixes
+    // (`nsh upgrade`); the rest need the dependencies raised.
     let newer = |parsed: &semver::VersionReq| {
         let mut candidate = version.clone();
         candidate.patch += 1;
@@ -2520,7 +2520,12 @@ fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String>
         version.minor
     );
     if updateable {
-        message.push_str("\nor update this nsh to that release (`nsh update`)");
+        message.push_str("\nor upgrade this nsh to that release (`nsh upgrade`)");
+    } else {
+        message.push_str(&format!(
+            "\nrun `nsh update` to raise your own crates to nsh {}.{}; other crates need a release of their own for it",
+            version.major, version.minor
+        ));
     }
     Some(message)
 }
@@ -2978,7 +2983,7 @@ pub(crate) const OWN_NSHM: &[&str] = &["nsh-extra"];
 
 /// nsh's crates an app's crate may depend on ([`Nsh::of`]; built against a
 /// checkout, `[patch.crates-io]` sends them to it).
-const NSH_CRATES: &[&str] = &[
+pub(crate) const NSH_CRATES: &[&str] = &[
     "nsh-macros",
     "nsh-core",
     "nsh-base",
@@ -10945,7 +10950,7 @@ mod stale_nsh_core_tests {
     }
 
     #[test]
-    fn an_nsh_behind_the_dependencies_points_at_nsh_update() {
+    fn an_nsh_behind_the_dependencies_points_at_nsh_upgrade() {
         let metadata = serde_json::json!({ "packages": [
             { "name": "app", "version": "0.1.0", "dependencies": [
                 { "name": "nsh-core", "req": "^0.8.1", "kind": null }
@@ -10953,10 +10958,10 @@ mod stale_nsh_core_tests {
         ]});
         let message = stale_nsh_core(&metadata, "0.8.0").unwrap();
         assert!(message.contains("requires nsh-core ^0.8.1"), "{message}");
-        assert!(message.contains("`nsh update`"), "{message}");
+        assert!(message.contains("`nsh upgrade`"), "{message}");
 
-        // A requirement this nsh is ahead of needs the dependencies rolled
-        // back, not a CLI update.
+        // A requirement this nsh is ahead of needs the dependencies raised
+        // (`nsh update`), not a CLI upgrade.
         let behind = serde_json::json!({ "packages": [
             { "name": "app", "version": "0.1.0", "dependencies": [
                 { "name": "nsh-core", "req": "^0.7", "kind": null }
@@ -10964,6 +10969,7 @@ mod stale_nsh_core_tests {
         ]});
         let message = stale_nsh_core(&behind, "0.8.0").unwrap();
         assert!(message.contains("requires nsh-core ^0.7"), "{message}");
-        assert!(!message.contains("`nsh update`"), "{message}");
+        assert!(!message.contains("`nsh upgrade`"), "{message}");
+        assert!(message.contains("`nsh update`"), "{message}");
     }
 }

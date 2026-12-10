@@ -192,4 +192,21 @@ mod tests {
             t.clear();
         });
     }
+
+    #[test]
+    fn a_deadline_no_instant_holds_is_skipped() {
+        let rt = Runtime::new().unwrap();
+        let cx = Context::full(&rt).unwrap();
+        cx.with(|ctx| {
+            let f = Function::new(ctx.clone(), || {}).unwrap();
+            let mut t = Timers::default();
+            // No clock holds an `Instant` this far from now. Which JS delays
+            // get here depends on the platform: `setTimeout(f, 1e22)` does
+            // on Linux and macOS, and is queued on Windows.
+            let id = t.add(Persistent::save(&ctx, f), Duration::MAX, false);
+            assert!(id > 0);
+            assert!(t.timers.is_empty());
+            assert_eq!(t.next_deadline(), None);
+        });
+    }
 }

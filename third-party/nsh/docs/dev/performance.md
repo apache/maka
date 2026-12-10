@@ -382,6 +382,15 @@ examples/counter/App.tsx --trace` (debug, seven alternating runs): 56 ops, 50 mo
 and back: 1,040 ops and 915 mount items both, its commits 5,298–6,112 µs (median 5,877) before and 5,266–6,180 µs
 (median 5,858) after.
 
+Remembered page origins (`core/measure.rs`, 2026-12-09, macOS arm64, release, against `340f32387`): `Core::measure`
+(`ref.measure()`, passed presses and hovers, overlay anchors, caret and selection `pageBounds`) walked up every
+ancestor of the view and again to the root for `in_tree`, for each call. The nodes now remember each node's way to
+its page (an offset and the zoom scale) for an epoch that every mutable borrow of the node slab and every native
+header change moves on, so a measurement reads its parent's and the first one under an ancestor pays for the walk.
+Release `nsh-core` benches, medians: `bench_measure_list_row` 14 / 23 → 4 / 4 ns (settled / in flight), the new
+`bench_measure_deep_tree` (200 leaves under 40 nested views, starting cold each round) 49.1 → 2.3 µs. `nsh test
+examples/counter/App.tsx --trace` (debug): 56 ops, 50 mount items and 15 nodes, as before; the commit 585 µs.
+
 The home of an app's declared windows appears at once (`nsh-js` `window.rs`, 2026-12-04, macOS arm64, release, against
 `a935597e0`): a TSX app root that declares `<Window>` scenes keeps the implicit first window's
 node, unopened, in the app root as their home. It is a `modal` node with a dialog's default `animation` (`slide`), so
@@ -1583,6 +1592,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   Decoding that drawing in the core (`nsh_core::js::canvas::decode`, from the QuickJS array) takes ~0.52–0.57ms
   (`cargo test --release -p nsh-js --lib bench_canvas_decode -- --ignored --nocapture`), as the hand-written decoder
   it replaced did (0.57ms).
+  A drawing whose marks each read an animated value of their own (`bench_canvas_decode_animated_slots`: 1 000 /
+  10 000 / 40 000 arcs, a radius each, same command) decodes in ~0.12 / 1.1 / 4.7–5.1ms (Apple M6, 2026-12-09), linear
+  in the values read; before slots were indexed it took 0.22 / 12 / 180ms.
+  Recording the same through `Painter` (`cargo test --release -p nsh-core --lib bench_painter_animated_slots -- --ignored
+  --nocapture`: 1 000 / 10 000 / 40 000 animated values, each read twice) takes ~13µs / 0.15 / 0.65ms (0.25 / 22 /
+  355ms before).
   The native context records into a Rust list (`nsh-js` `canvas.rs`): the same 17 500 calls take ~1.0–1.1ms
   (~1.7ms in the former JS runtime, measured A/B), and 12 of them plus decoding one commit 21–22ms (61ms).
 - Retained SVG paths (`examples/bench/CanvasPaths.tsx`): QuickJS keeps the source of `Path2D(svg)` and parses it on
@@ -2004,6 +2019,28 @@ frames / commits (mean, p95, max, the share over one refresh), the engine's busy
 first frames and commits are cold and not counted. Without a monitor nothing is timed (one `Option` per wake-up and
 per frame). Other platforms need only call `record_work` / `vsync` / `record_latency` where the macOS surface does and
 draw a panel.
+
+Commit phases and cache counters (`core/phases.rs`, `WorkCounts`, `perf.rs`, 2026-12-09, macOS arm64, against
+`340f32387`): `CommitTiming::layout` is split by phase (`CommitTiming::phases`, `nsh_core::CommitPhases`: `apply`,
+`components`, `flush`, `layout`, `cull`, `lists`, `text`, `commands`, `mount`), so a slow commit says where its
+time went. The core cuts each commit into consecutive laps (`Core::lap`), so the phases add up to its time; the text
+engine's typesetting is timed where it runs (mostly inside layout) and moved to `text`; the engine times the ops it
+applies. The phases are timed only while a monitor or `--trace` reads them (`Core::set_phase_timing`), otherwise a
+lap is one branch. `WorkCounts` also counts cache hits beside the misses it had (`layout_cache_hits`,
+`text_cache_hits`), the class styles resolved or taken from `resolved_styles` (`style_cache_misses`,
+`style_cache_hits`) and the list cells handed out to bind (`list_binds`), an add each, always on. `CommitTiming::work`
+holds a wake-up's counts and `PerfSnapshot` gives each phase's distribution (`phases`) and the window's counts (`work`).
+`--trace` prints two lines after each `commit:` line:
+
+```text
+perf commit: 56 ops, 559µs (list js 6µs), 50 mount items, 15 nodes
+perf phases: apply 274µs, components 12µs, flush 71µs, layout 154µs, cull 0µs, lists 2µs, text 27µs, commands 3µs, mount 0µs
+perf work: layouts 39 computed / 7 cached, texts 10 measured / 18 cached, class styles 0 resolved / 0 cached, 0 list cells bound
+```
+
+`printf 'await app.press("+1");\n' | nsh test examples/counter/App.tsx --trace` (debug, three runs) keeps 56 ops,
+50 mount items and 15 nodes, then 10 ops and 7 mount items for the press; the phases cover all but 15–25 µs of each
+commit (the engine's own work between the core's calls).
 
 - macOS (release, Apple silicon, 1200×800 window, 120 Hz ProMotion screen; `nsh-macos-host --fps --trace` with
   scripted input (the then `--script` steps), two alternating runs of each; main-thread ms per shown frame as p50 / p95). The display link delivers
@@ -2464,6 +2501,18 @@ drawn every frame and 40 rows updated each second) resumes at the same CPU after
 bytes are the GPU driver's writable image sections (`nvwgf2umx.dll`, `nvgpucomp64.dll`), which any Direct3D device
 brings; the app's own private regions are about 22 MB committed. The TSX build of the same app (`nsh package
 examples/tasks --target windows`) reads 15.8 MB private working set shown, QuickJS included.
+
+## Plot data updates
+
+A data update records each mark's canvas once, in the pass that reads the new rows; with `motion.update` once more
+when the domain's move ends. `a_data_update_records_each_mark_once` (`crates/nsh-base/tests/base/plot.rs`) holds
+that for a grid, an area and a line over rows that grow by one and move the y domain on each update. Before, each
+canvas recorded twice per update, four times with `motion.update`.
+
+`cargo test --release -p nsh-base --test base bench_plot_update -- --ignored --nocapture` times the update turn
+(the press that swaps the rows, the commits and the layout events after it) of the same plot over 10,000 rows with
+a y axis, 100 updates, Mac mini (Apple Silicon): median 1.105 → 0.713 ms, 6 → 3 drawings per update; with
+`motion.update` 1.081 → 0.617 ms, 6.03 → 3 drawings. Mount items per update: 60.6 → 60.6, 76.9 → 76.1.
 
 ## Cross-platform baseline sampler (`bench.py`)
 

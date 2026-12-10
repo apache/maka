@@ -36,7 +36,9 @@ pub enum WindowKind {
     Panel,
     /// A launcher, a tray popover, a command palette: no frame, floats on
     /// every workspace, closed by Escape and when it loses the focus, not
-    /// in the taskbar.
+    /// in the taskbar. On macOS it takes the focus without activating the
+    /// app, as Spotlight does, so it also shows over another app's full
+    /// screen space.
     Popup,
     /// A HUD, captions, annotations: transparent, lets the pointer through,
     /// never takes the focus, above everything on every workspace. Needs

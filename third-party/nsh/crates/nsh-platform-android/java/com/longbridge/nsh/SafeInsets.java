@@ -63,6 +63,21 @@ final class SafeInsets {
     }
 
     /**
+     * Top safe-area inset (dp) reported to a navigation screen's content:
+     * {@code 0} below an opaque header (the core already placed the content
+     * under it), the header's height under a transparent header (status bar
+     * plus bar, so {@code env(safe-area-inset-top)} keeps foreground content
+     * clear of the bar while backgrounds reach behind it), or the surface's
+     * top safe area when no header is shown.
+     */
+    static float screenTop(boolean headerVisible, boolean headerTransparent,
+            float headerHeight, float safeTop) {
+        if (!headerVisible) return safeTop;
+        if (!headerTransparent) return 0;
+        return headerHeight > 0 ? headerHeight : safeTop;
+    }
+
+    /**
      * Resolves safe-area insets from {@code insets} (px: top, right, bottom, left).
      * Returns zeros when {@code insets} is null.
      */

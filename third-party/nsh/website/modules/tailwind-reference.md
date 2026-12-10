@@ -398,7 +398,7 @@ Transform utilities compose like CSS: `translate-*`, `rotate-*` and `scale-*` se
 | Class | Sets |
 |---|---|
 | `transition` | colors, opacity, shadow and transform; 150 ms, `cubic-bezier(0.4, 0, 0.2, 1)` |
-| `transition-all`, `transition-colors`, `transition-opacity`, `transition-shadow`, `transition-transform` | the animated properties |
+| `transition-all`, `transition-colors`, `transition-opacity`, `transition-shadow`, `transition-transform`, `transition-[…]` | the animated properties (`transition-[transform,box-shadow]`) |
 | `transition-none` | no transition |
 | `duration-<ms>`, `duration-[<time>]` | `transitionDuration`: `duration-300`, `duration-[0.4s]` |
 | `delay-<ms>`, `delay-[<time>]` | `transitionDelay` |

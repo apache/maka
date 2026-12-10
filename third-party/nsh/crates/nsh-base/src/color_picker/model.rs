@@ -250,8 +250,12 @@ impl Model {
         }
     }
 
-    /// The color with `channel` of `space` set to `v` (held to its range).
+    /// The color with `channel` of `space` set to `v` (held to its range;
+    /// non-finite values are ignored).
     pub(crate) fn with_channel(&self, space: ColorSpace, channel: ColorChannel, v: f64) -> Self {
+        if !v.is_finite() {
+            return *self;
+        }
         let v = v.clamp(spec(space, channel).min, spec(space, channel).max);
         match index(space, channel) {
             Some(i) => {
@@ -390,23 +394,28 @@ pub(crate) fn parse(text: &str) -> Option<ParsedColor> {
     if matches!(text.len(), 3 | 4 | 6 | 8) && text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Color::parse(&format!("#{text}")).map(|c| ParsedColor::Css(c.into()));
     }
-    let args = text.strip_prefix("hsb(")?.strip_suffix(')')?;
+    let args = text
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("hsb("))
+        .and_then(|_| text.get(4..))?
+        .strip_suffix(')')?;
     let (channels, alpha) = match args.split_once('/') {
         Some((channels, alpha)) => (channels, Some(alpha.trim())),
         None => (args, None),
     };
+    let finite = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite());
     let mut parts = channels
         .split([' ', ','])
         .filter(|p| !p.is_empty())
-        .map(|p| p.trim_end_matches('%').parse::<f64>().ok());
+        .map(|p| finite(p.trim_end_matches('%')));
     let triple = [parts.next()??, parts.next()??, parts.next()??];
     if parts.next().is_some() {
         return None;
     }
     let alpha = match alpha {
         Some(a) => match a.strip_suffix('%') {
-            Some(percent) => percent.parse::<f64>().ok()? / 100.0,
-            None => a.parse::<f64>().ok()?,
+            Some(percent) => finite(percent)? / 100.0,
+            None => finite(a)?,
         },
         None => 1.0,
     };
@@ -700,6 +709,68 @@ mod tests {
         );
         for text in ["", "#12", "nope", "hsb(1 2)", "hsb(1 2 3 4)"] {
             assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn parse_hsb_is_case_insensitive_and_rejects_non_finite() {
+        let green = hex("#00ff00").packed();
+        for text in [
+            "hsb(120 100% 100%)",
+            "HSB(120 100% 100%)",
+            "Hsb(120 100% 100%)",
+            " hSb(120, 100%, 100%) ",
+        ] {
+            let m = parse(text).unwrap().apply(&Model::default());
+            assert_eq!(m.packed(), green, "{text}");
+        }
+
+        let half = parse("HSB(120, 50%, 80% / 50%)").unwrap();
+        assert_eq!(half, parse("Hsb(120 50% 80% / 0.5)").unwrap());
+        assert_eq!(half, ParsedColor::Hsb([120.0, 50.0, 80.0], 0.5));
+        assert_eq!(
+            parse("HSB(-30 50% 50%)"),
+            Some(ParsedColor::Hsb([330.0, 50.0, 50.0], 1.0))
+        );
+
+        for text in [
+            "hsb(NaN 50% 50%)",
+            "HSB(nan 50% 50%)",
+            "hsb(120 inf 50%)",
+            "hsb(120 inf% 50%)",
+            "hsb(120 -inf 50%)",
+            "hsb(120 -inf% 50%)",
+            "hsb(120 50% infinity%)",
+            "hsb(120 50% -infinity%)",
+            "hsb(120 50% 50% / NaN)",
+            "hsb(120 50% 50% / NaN%)",
+            "hsb(120 50% 50% / inf)",
+            "hsb(120 50% 50% / -inf)",
+            "hsb(120 50% 50% / inf%)",
+            "hsb(120 50% 50% / -inf%)",
+            "hsb(120 50% 50% / infinity)",
+            "hsb(120 50% 50% / -infinity%)",
+            "hsb(1e309 50% 50%)",
+            // Non-ASCII prefix must not panic on byte slicing at offset 4.
+            "€€(120 50% 50%)",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+
+        let blue = hex("#2563eb");
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                blue.with_channel(ColorSpace::Hsb, ColorChannel::Hue, bad),
+                blue
+            );
+            assert_eq!(
+                blue.with_channel(ColorSpace::Oklch, ColorChannel::Lightness, bad),
+                blue
+            );
+            assert_eq!(
+                blue.with_channel(ColorSpace::Rgb, ColorChannel::Alpha, bad),
+                blue
+            );
         }
     }
 

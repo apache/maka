@@ -319,50 +319,47 @@ pub struct TreemapProps {
 }
 
 /// The value texts `label` gives the nodes of `rows` of values `values`,
-/// once known: in the next JS turn for the app's function.
+/// once known: at once for a Rust function, in the next JS turn for the
+/// app's function.
 fn value_texts(
     rows: impl Fn() -> Rows + 'static,
     values: Memo<Option<Arc<[f64]>>>,
     label: impl Fn() -> Option<TreemapValueLabel> + 'static,
-) -> Signal<Option<Arc<[SharedString]>>> {
-    let out = signal(None::<Arc<[SharedString]>>);
-    // A newer run wins over the answers of an older one.
-    let generation = stored(0u64);
-    effect(move || {
-        let (rows, values, label) = (rows(), values.get(), label());
-        let run = generation.get() + 1;
-        generation.replace(run);
-        let value = |i: usize| {
-            values
-                .as_ref()
-                .and_then(|v| v.get(i).copied())
-                .unwrap_or(0.0)
-        };
-        match label {
-            None => out.set(None),
-            Some(TreemapValueLabel::Rust(f)) => {
-                out.set(Some((0..rows.len()).map(|i| f(i, value(i))).collect()))
+) -> Memo<Option<Arc<[SharedString]>>> {
+    let value = |values: &Option<Arc<[f64]>>, i: usize| {
+        values
+            .as_ref()
+            .and_then(|v| v.get(i).copied())
+            .unwrap_or(0.0)
+    };
+    series::read_rows(
+        rows,
+        move || label().map(|label| (label, values.get())),
+        move |(label, values), rows| match label {
+            TreemapValueLabel::Rust(f) => {
+                Some((0..rows.len()).map(|i| f(i, value(values, i))).collect())
             }
-            Some(TreemapValueLabel::Js(f)) => {
-                let answers: Vec<_> = (0..rows.len())
+            TreemapValueLabel::Js(_) => None,
+        },
+        move |(label, values), rows| {
+            let answers: Vec<_> = match label {
+                TreemapValueLabel::Js(f) => (0..rows.len())
                     .filter_map(|i| {
                         rows.row(i)
-                            .map(|row| f.call_async((row, value(i), i as u32)))
+                            .map(|row| f.call_async((row, value(&values, i), i as u32)))
                     })
-                    .collect();
-                spawn(async move {
-                    let mut texts = Vec::with_capacity(answers.len());
-                    for answer in answers {
-                        texts.push(answer.await.unwrap_or_default());
-                    }
-                    if generation.get() == run {
-                        out.set(Some(texts.into()));
-                    }
-                });
+                    .collect(),
+                TreemapValueLabel::Rust(_) => Vec::new(),
+            };
+            async move {
+                let mut texts = Vec::with_capacity(answers.len());
+                for answer in answers {
+                    texts.push(answer.await.unwrap_or_default());
+                }
+                texts.into()
             }
-        }
-    });
-    out
+        },
+    )
 }
 
 /// A canvas's key: a part (groups or leaves), a level and classes.

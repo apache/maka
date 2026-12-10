@@ -65,12 +65,30 @@ use crate::{
     canvas::{
         CanvasFont, CanvasGradient, CanvasImage, CanvasOp, CanvasTextAlign, CanvasTextBaseline,
         Composite, Drawing, FillRule, GradientShape, LineCap, LineJoin, Num, Paint, Path, PathOp,
-        ViewPaint, parse_svg_path,
+        SlotIndex, ViewPaint, parse_svg_path,
     },
     element::TsTypes,
     geometry::{Bounds, Percentage, Points, Radians, ScaledPixels, point, size},
     style::{Color, FontVariant},
 };
+
+/// A drawing being decoded, with what finds the slots of the animated
+/// values it reads: what reading [`CanvasOp`]'s and [`PathOp`]'s arguments
+/// needs. Runtime plumbing of [`decode`], not an app-facing API.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct Recording {
+    drawing: Drawing,
+    slots: SlotIndex,
+}
+
+impl Recording {
+    /// The slot of animated value `node` (`None`: past the most a drawing
+    /// reads).
+    fn slot(&mut self, node: crate::animation::NodeId) -> Option<u16> {
+        self.slots.slot(&mut self.drawing.slots, node)
+    }
+}
 
 /// Reads drawing `list[start..end]` (what a `draw` callback recorded).
 pub fn decode<L: HostList<Item: HostInput>>(
@@ -78,7 +96,7 @@ pub fn decode<L: HostList<Item: HostInput>>(
     start: usize,
     end: usize,
 ) -> Result<Drawing, OpsError> {
-    let mut drawing = Drawing::default();
+    let mut rec = Recording::default();
     let mut r = OpReader::new(list, start, end);
     while r.more() {
         let code = r.code()?;
@@ -91,7 +109,7 @@ pub fn decode<L: HostList<Item: HostInput>>(
                 .is_some_and(|s| crate::css::is_current_color(&s))
         {
             r.arg()?;
-            let at = drawing.ops.len() as u32;
+            let at = rec.drawing.ops.len() as u32;
             let (op, view) = if code == CV_FILL_STYLE {
                 (
                     CanvasOp::FillStyle(Paint::Color(Color::BLACK)),
@@ -103,35 +121,38 @@ pub fn decode<L: HostList<Item: HostInput>>(
                     ViewPaint::StrokeCurrentColor,
                 )
             };
-            drawing.ops.push(op);
-            drawing.view_paints.push((at, view));
+            rec.drawing.ops.push(op);
+            rec.drawing.view_paints.push((at, view));
             continue;
         }
-        match CanvasOp::decode(code, &mut r, &mut drawing)? {
-            Some(Some(op)) => drawing.ops.push(op),
+        match CanvasOp::decode(code, &mut r, &mut rec)? {
+            Some(Some(op)) => rec.drawing.ops.push(op),
             Some(None) => {}
             None => return Err(OpsError::Unknown(code)),
         }
     }
-    Ok(drawing)
+    Ok(rec.drawing)
 }
 
 /// A constant, or an animated value the canvas reads while it draws (a slot
-/// of the drawing); anything else is 0.
-impl OpArg<Drawing> for Num {
+/// of the drawing); anything else (an animated value past the most a
+/// drawing reads among them) is 0.
+impl OpArg<Recording> for Num {
     #[inline]
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
-        drawing: &mut Drawing,
+        rec: &mut Recording,
     ) -> Result<Option<Self>, OpsError> {
         let v = r.arg()?;
         if let Some(n) = v.as_number() {
             return Ok(Some(Num::Const(n as f32)));
         }
-        Ok(Some(match v.animated_node() {
-            Some(node) => Num::Slot(drawing.slot(node)),
-            None => Num::Const(0.0),
-        }))
+        Ok(Some(
+            match v.animated_node().and_then(|node| rec.slot(node)) {
+                Some(slot) => Num::Slot(slot),
+                None => Num::Const(0.0),
+            },
+        ))
     }
 
     fn ts(_: &mut TsTypes) -> String {
@@ -140,10 +161,10 @@ impl OpArg<Drawing> for Num {
 }
 
 /// A `Path2D`'s recorded list, or (anything else) the current path.
-impl OpArg<Drawing> for Option<Path> {
+impl OpArg<Recording> for Option<Path> {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
-        drawing: &mut Drawing,
+        rec: &mut Recording,
     ) -> Result<Option<Self>, OpsError> {
         let Some(list) = r.arg()?.as_list() else {
             return Ok(Some(None));
@@ -168,7 +189,7 @@ impl OpArg<Drawing> for Option<Path> {
                 }
                 continue;
             }
-            match PathOp::decode(code, &mut path, drawing)? {
+            match PathOp::decode(code, &mut path, rec)? {
                 Some(Some(op)) => ops.push(op),
                 Some(None) => {}
                 None => return Err(OpsError::Misplaced(code)),
@@ -184,18 +205,22 @@ impl OpArg<Drawing> for Option<Path> {
 
 /// A color, an animated value interpolating colors, or a gradient
 /// (`[kind, ...geometry, [offset, color, ...]]`); anything else drops the
-/// operation.
-impl OpArg<Drawing> for Paint {
+/// operation. An animated value past the most a drawing reads is
+/// transparent.
+impl OpArg<Recording> for Paint {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
-        drawing: &mut Drawing,
+        rec: &mut Recording,
     ) -> Result<Option<Self>, OpsError> {
         let v = r.arg()?;
         if let Some(s) = v.as_string() {
             return Ok(Color::parse(&s).map(Paint::Color));
         }
         if let Some(node) = v.animated_node() {
-            return Ok(Some(Paint::Slot(drawing.slot(node))));
+            return Ok(Some(
+                rec.slot(node)
+                    .map_or(Paint::Color(Color::TRANSPARENT), Paint::Slot),
+            ));
         }
         let Some(list) = v.as_list() else {
             return Ok(None);
@@ -258,10 +283,10 @@ impl OpArg<Drawing> for Paint {
 }
 
 /// A URL or `asset:/` URI; without one the operation is dropped.
-impl OpArg<Drawing> for CanvasImage {
+impl OpArg<Recording> for CanvasImage {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
-        _: &mut Drawing,
+        _: &mut Recording,
     ) -> Result<Option<Self>, OpsError> {
         let uri = r.arg()?.as_string().unwrap_or_default();
         Ok((!uri.is_empty()).then(|| CanvasImage { uri: uri.into() }))
@@ -273,10 +298,10 @@ impl OpArg<Drawing> for CanvasImage {
 }
 
 /// `drawImage`'s source rectangle `[sx, sy, sw, sh]`, or the whole image.
-impl OpArg<Drawing> for Option<Bounds<ScaledPixels>> {
+impl OpArg<Recording> for Option<Bounds<ScaledPixels>> {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
-        _: &mut Drawing,
+        _: &mut Recording,
     ) -> Result<Option<Self>, OpsError> {
         let Some(v) = r.arg()?.as_list() else {
             return Ok(Some(None));
@@ -365,7 +390,7 @@ named!(
 /// ignored, as in canvas; an odd count is repeated.
 pub(crate) fn line_dash<L: HostList<Item: HostInput>>(
     r: &mut OpReader<'_, L>,
-    _: &mut Drawing,
+    _: &mut Recording,
 ) -> Result<Option<CanvasOp>, OpsError> {
     let mut dash: Vec<f32> = match r.arg()?.as_list() {
         Some(v) => (0..v.len())

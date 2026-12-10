@@ -678,12 +678,12 @@ pub fn Sankey(props: SankeyProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let node_classes = row_classes(move || plot.rows.get(), move || node_class.get());
     let link_classes = row_classes(link_rows, move || link_class.get().map(|c| c.0));
     let background_classes = row_classes(link_rows, move || background_class.get().map(|c| c.0));
-    let class_of = |classes: Signal<Option<Shared<[SharedString]>>>, i: usize| {
+    let class_of = |classes: Memo<Option<Shared<[SharedString]>>>, i: usize| {
         move || classes.with(|c| c.as_ref().and_then(|c| c.get(i).cloned()))
     };
     // A link's classes: those of its place in `links` now.
     let links_by_key = computed(move || graph.with(|g| g.as_deref().map(link_index)));
-    let link_class_of = move |classes: Signal<Option<Shared<[SharedString]>>>, key: LinkKey| {
+    let link_class_of = move |classes: Memo<Option<Shared<[SharedString]>>>, key: LinkKey| {
         move || {
             let at = links_by_key.with(|index| find(index.as_deref()?, key))?;
             let i = graph.with(|g| g.as_ref()?.links.get(at).map(|l| l.index))?;

@@ -1149,6 +1149,41 @@ impl HotModule {
     }
 }
 
+/// A hot module's CommonJS interop with the native modules it imports,
+/// as an ES module's: their default import is the module's own default
+/// object (`process.env` reads its getter).
+///
+/// Rolldown wraps `require` of a module in a `"type": "module"` package in
+/// node mode (`__toESM(x, 1)`), whose default is the whole namespace: the
+/// natives are real ES modules (`HotBundle::script` marks them
+/// `__esModule`), so the flag goes, padded to the same length so that the
+/// module's source map still holds.
+fn native_default_interop(code: &str, native: impl Fn(&str) -> bool) -> String {
+    let mut out = code.to_owned();
+    for line in code.lines() {
+        let line = line.trim_start();
+        let Some(rest) = ["let ", "var ", "const "]
+            .iter()
+            .find_map(|k| line.strip_prefix(k))
+        else {
+            continue;
+        };
+        let Some((name, rest)) = rest.split_once(" = require(\"") else {
+            continue;
+        };
+        let Some(spec) = rest.strip_suffix("\");") else {
+            continue;
+        };
+        if native(spec) {
+            out = out.replace(
+                &format!("__toESM({name}, 1)"),
+                &format!("__toESM({name})   "),
+            );
+        }
+    }
+    out
+}
+
 /// What a rebuild means for a running development bundle.
 #[derive(Debug, Clone)]
 pub enum HotPatch {
@@ -1407,6 +1442,10 @@ pub async fn bundle_hot_async(
                 crate::hot::AWAIT_END
             )));
         }
+        let code = {
+            let natives = natives.lock().expect("natives lock");
+            native_default_interop(&code, |spec| natives.contains(spec))
+        };
         let deps = chunk.imports.iter().map(|i| i.to_string());
         imports.insert(
             id.clone(),
@@ -1658,6 +1697,41 @@ mod tests {
         let eager = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
         assert!(matches!(eager.patch(&bundle), HotPatch::Reload));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hot_bundles_give_native_default_imports_in_esm_packages() {
+        let dir = app("hot-esm-package");
+        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import process, { platform } from 'process';\n\
+             import { Buffer } from 'buffer';\n\
+             console.log(process.env, platform, () => import('buffer'), Buffer);",
+        )
+        .unwrap();
+        let bundle = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        let (code, _) = bundle.script();
+        assert!(
+            code.contains("let process = require(\"process\")"),
+            "{code}"
+        );
+        assert!(!code.contains(", 1)"), "{code}");
+        assert!(code.contains("__toESM(process)   "), "{code}");
+        assert!(code.contains("import(\"buffer\")"), "{code}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_default_interop_leaves_app_modules_in_node_mode() {
+        let code = "let process = require(\"process\");\n\
+                    process = require_runtime.__toESM(process, 1);\n\
+                    let lib = require(\"./lib.js\");\n\
+                    lib = require_runtime.__toESM(lib, 1);\n";
+        let out = native_default_interop(code, |spec| spec == "process");
+        assert_eq!(out.len(), code.len());
+        assert!(out.contains("__toESM(process)   ;"), "{out}");
+        assert!(out.contains("__toESM(lib, 1);"), "{out}");
     }
 
     #[test]

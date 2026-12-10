@@ -450,6 +450,20 @@ fn measure_takes_in_the_scrolls_that_keep_a_list_s_rows_in_place() {
 }
 
 #[test]
+fn a_list_in_a_page_of_a_hidden_tab_shows_its_rows_where_they_were() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hidden-tab-list");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
 fn work_counts_tell_the_work_a_step_did() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/work-counts");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();

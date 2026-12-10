@@ -2386,10 +2386,10 @@ pub enum ScreenProp {
     /// draw no native header.
     #[prop(js = "headerTitleAlign", on = SCREEN)]
     HeaderTitleAlign(HeaderTitleAlign),
-    /// `headerBackgroundOnScroll` (iOS: the system header; ignored
-    /// elsewhere): with `headerTransparent`, the header stays clear while
-    /// the content rests at its top and shows its background once the
-    /// content scrolls under it, as UIKit's own bars do.
+    /// `headerBackgroundOnScroll` (iOS and Android: the system header;
+    /// ignored elsewhere): with `headerTransparent`, the header stays clear
+    /// while the content rests at its top and shows its background once the
+    /// content scrolls under it.
     #[prop(js = "headerBackgroundOnScroll", on = SCREEN)]
     HeaderBackgroundOnScroll(bool),
     /// `headerBackTitle` (iOS: the system header; ignored elsewhere): the

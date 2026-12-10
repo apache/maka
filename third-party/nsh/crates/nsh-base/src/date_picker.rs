@@ -686,6 +686,11 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
     let clear = {
         let change = change.clone();
         Rc::new(move || {
+            // Nothing to clear: Delete / Backspace on an empty trigger (or a
+            // second press before the button unmounts) must not emit a change.
+            if !date.with_untracked(Date::is_some) {
+                return;
+            }
             let t = untracked(default_time);
             set_times((t, t));
             let none = Date::Single(None).shaped(props.range.get_untracked());

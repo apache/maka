@@ -452,7 +452,7 @@ pub struct ScreenConfig {
     /// ignores this).
     pub title_align: HeaderTitleAlign,
     /// A transparent header shows its background once the content scrolls
-    /// under it (iOS).
+    /// under it (iOS and Android).
     pub header_background_on_scroll: bool,
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,

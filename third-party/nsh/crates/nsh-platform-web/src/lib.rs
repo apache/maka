@@ -80,6 +80,10 @@ thread_local! {
     /// Batches submitted during a pump, applied after it (the sink cannot
     /// reach the running app while it pumps).
     static BATCHES: RefCell<Vec<MountBatch>> = const { RefCell::new(Vec::new()) };
+    /// Encoded DOM batches produced before `pump()` (animation ticks, shaders)
+    /// held until `flush()` so text measurements during `pump()` never force
+    /// a layout of freshly mutated DOM.
+    static PENDING_SUBMITS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The bytes of the asset JS hands over in `read_asset`.
     pub(crate) static ASSET: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     static FRAME_REQUESTED: Cell<bool> = const { Cell::new(false) };
@@ -1199,7 +1203,7 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
             for item in &waiting {
                 encode::encode(&mut out, item);
             }
-            ffi::submit(&out.finish());
+            queue_submit(out);
         }
         return pump();
     }
@@ -1449,13 +1453,26 @@ pub extern "C" fn nsh_stop() {
     encode::forget_classes();
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());
+    PENDING_SUBMITS.with(|p| p.borrow_mut().clear());
     #[cfg(feature = "browser-core")]
     FS_NAMESPACE.with(|n| n.borrow_mut().take());
+}
+
+/// Holds an encoded pre-pump DOM batch until [`flush`] so [`pump`] finishes
+/// all text measurements before the page's DOM is mutated.
+fn queue_submit(out: Out) {
+    if !out.is_empty() {
+        PENDING_SUBMITS.with(|p| p.borrow_mut().push(out.finish()));
+    }
 }
 
 /// Applies the submitted batches: animation items to the animator, the
 /// rest to the DOM.
 fn flush() {
+    let pending = PENDING_SUBMITS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for batch in &pending {
+        ffi::submit(batch);
+    }
     let batches = BATCHES.with(|b| std::mem::take(&mut *b.borrow_mut()));
     if batches.is_empty() {
         request_frames();
@@ -1579,9 +1596,7 @@ pub extern "C" fn nsh_frame(now: f64, drawn: u32) -> f64 {
             app.animation.tick(now / 1000.0, drawn != 0);
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
             finish_animations(app);
         }
         if std::mem::take(&mut app.js_frame) {
@@ -2294,9 +2309,7 @@ pub extern "C" fn nsh_scroll(id: u32, x: f32, y: f32, applied: u32) -> f64 {
         if app.animation.scrolled(id, x, y) {
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
         }
         app.control.scroll(id, point(px(x), px(y)), applied);
     })
@@ -2350,9 +2363,7 @@ pub extern "C" fn nsh_pull(id: u32, distance: f32) -> f64 {
         if app.animation.pulled(id, distance) {
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
         }
     })
 }
@@ -2403,9 +2414,7 @@ pub extern "C" fn nsh_pan(
         }
         let mut out = Out::new();
         app.animation.outputs(&mut out, false);
-        if !out.is_empty() {
-            ffi::submit(&out.finish());
-        }
+        queue_submit(out);
         let (value_x, value_y) = app.animation.pan_values(id);
         let origin = point(Points(ox), Points(oy));
         let payload = if phase == 3 {
@@ -2448,9 +2457,7 @@ pub extern "C" fn nsh_transform_gesture(id: u32, rotation: u32, phase: u32, amou
         }
         let mut out = Out::new();
         app.animation.outputs(&mut out, false);
-        if !out.is_empty() {
-            ffi::submit(&out.finish());
-        }
+        queue_submit(out);
         let key = if rotation { "rotation" } else { "scale" };
         let payload = EventPayload::Map(vec![
             (key, PayloadValue::Number(amount as f64)),

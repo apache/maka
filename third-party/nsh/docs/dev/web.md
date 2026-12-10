@@ -694,9 +694,14 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   inline and class styles without replacing them: frames animate `left` / `top` / `width` / `height` from where the
   view shows (a running animation's frame, so an interruption continues from there), never a view's first frame;
   views created in the batch appear (opacity from 0 to their own, or a scale added to their transform), removed and
-  deleted ones disappear and are detached at the end (a view inside one that disappears goes with it; one inserted
-  again comes back at once). Springs are CSS `linear()` easings sampled from the Linux backend's curve
+  deleted ones disappear and are detached at the end (each keeps the `create` or `delete` transition active when it
+  was created or removed across multi-`op_la` batches such as `sharedBounds`; a view inside one that disappears goes
+  with it; one inserted again comes back at once). Springs are CSS `linear()` easings sampled from the Linux backend's curve
   (`spring_easing`). Navigation's views (stacks, pages, dialogs, header items) are left out.
+- **Restacking and reparenting** (`placeChild`): connected views moving within the same root (such as `zIndex` /
+  `sharedElement` restacks or `sharedBounds` reparenting) use atomic `moveBefore` when available so iframes do not
+  reload and focus, scroll offsets, and animations remain intact; without `moveBefore`, a same-parent restack preserves
+  focus first and otherwise moves non-focused, non-iframe siblings around an iframe-bearing view.
 - **Pages** push and pop as on Linux: a slide of 300 ms with the page under it moving by 30 % of the width, a
   200 ms fade for `animation: "fade"` (and for every page with reduced motion), nothing for `"none"`, easing out
   cubically (`cubic-bezier(.333,1,.667,1)` is exactly 1 − (1 − t)³). Pages a batch removes stay until the stack is
@@ -1026,7 +1031,9 @@ browsers' touches into what phones report:
   dialogs too. Without popovers they stay in the container, with a warning. In an iframe the window is the iframe's (the
   iframe is not lifted as for dialogs); a container the page scales with a CSS transform is not accounted for.
 - **History**: when the app is the page (`window.top === window`, or `createPlayer`'s `history` option) every page
-  above a stack's first and every dialog is a history entry (`pushState`, state `{ nsh: depth }`), so the browser's
+  above a stack's first and every dialog is a history entry (`pushState`, state `{ nsh: depth }`: the player's keys
+  only, so an entry the page's own code pushed with keys of its own is never copied onto one above it, which its own
+  `history.go` would land on as a second of its pages; an entry rewritten in place keeps them), so the browser's
   back button and the mouse's go back in the app; while the root hears the back button (`onBackPress`: a back listener
   of the app's, or an overlay listening to `onCancel`) the app has one entry more, always the top one (pages and
   dialogs that come meanwhile go under it, with the address shown), so the browser's back reaches it

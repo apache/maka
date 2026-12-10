@@ -1090,6 +1090,12 @@ impl Writer<'_> {
                 out.push_str(&content[..content.len() - trimmed.len()]);
                 if !trimmed.is_empty() {
                     for mark in &marks[keep..] {
+                        // A `!` before a link's `[` would make it an image.
+                        // `escape` sees one text node at a time, so such a
+                        // `!` is still bare here.
+                        if mark.ty.name() == n.link && out.ends_with('!') {
+                            out.insert(out.len() - 1, '\\');
+                        }
                         out.push_str(&self.open(mark));
                     }
                     open.extend_from_slice(&marks[keep..]);
@@ -1929,6 +1935,20 @@ mod tests {
                 .unwrap();
             let back = f.parse(&schema, &f.serialize(&doc).unwrap()).unwrap();
             assert!(doc.eq(&back), "{start:?}");
+        }
+    }
+
+    /// A `!` ending the text before a link would make it an image.
+    #[test]
+    fn an_exclamation_mark_before_a_link_stays_text() {
+        // Plain, inside a mark the link shares, and after a backslash.
+        for md in [
+            "Wow\\![docs](/d)\n",
+            "**Wow\\![docs](/d)**\n",
+            "a\\\\\\![docs](/d)\n",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, md);
         }
     }
 

@@ -402,7 +402,10 @@ fn unreadable_reason(value: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("var") {
         return Some("is no color or number");
     }
-    if name.eq_ignore_ascii_case("calc") {
+    if ["calc", "min", "max", "clamp"]
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
+    {
         return Some("is no number");
     }
     let color_fn = matches!(
@@ -518,7 +521,7 @@ fn resolve_number_inner(
     let Some(value) = vars.get(name) else {
         return Ok(base.number(name));
     };
-    if name.starts_with("font-") {
+    if is_font_family_name(name) {
         return Ok(None);
     }
     if !seen.insert(name.to_owned()) {
@@ -547,6 +550,23 @@ fn resolve_number_inner(
         cache.insert(name.to_owned(), n);
     }
     Ok(value)
+}
+
+/// A CSS comparison function a number token may use.
+#[derive(Clone, Copy)]
+enum Comparison {
+    Min,
+    Max,
+    Clamp,
+}
+
+impl Comparison {
+    fn open_len(self) -> usize {
+        match self {
+            Self::Min | Self::Max => "min(".len(),
+            Self::Clamp => "clamp(".len(),
+        }
+    }
 }
 
 struct NumberParser<'a> {
@@ -582,11 +602,14 @@ impl<'a> NumberParser<'a> {
     }
 
     /// Parses a standalone number token value: a literal length/number,
-    /// `var(--x[, fallback])`, or `calc(...)`.
+    /// `var(--x[, fallback])`, `calc(...)`, or `min()`, `max()` or
+    /// `clamp()`.
     fn parse_value(&mut self) -> Result<Option<f32>, ThemeError> {
         self.skip_ws();
         let value = if self.starts_with_ci("calc(") {
             self.parse_group("calc(".len())?
+        } else if let Some(function) = self.comparison_function() {
+            self.parse_comparison(function)?
         } else if self.starts_with_ci("var(") {
             self.parse_var()?
         } else {
@@ -683,6 +706,9 @@ impl<'a> NumberParser<'a> {
         if self.starts_with_ci("calc(") {
             return self.parse_group("calc(".len());
         }
+        if let Some(function) = self.comparison_function() {
+            return self.parse_comparison(function);
+        }
         if self.starts_with_ci("var(") {
             return self.parse_var();
         }
@@ -690,6 +716,65 @@ impl<'a> NumberParser<'a> {
             return self.parse_group(1);
         }
         Ok(self.parse_signed_literal())
+    }
+
+    /// The CSS comparison function (`min(`, `max(`, `clamp(`) at the
+    /// cursor, if any.
+    fn comparison_function(&self) -> Option<Comparison> {
+        [
+            ("min(", Comparison::Min),
+            ("max(", Comparison::Max),
+            ("clamp(", Comparison::Clamp),
+        ]
+        .into_iter()
+        .find_map(|(open, function)| self.starts_with_ci(open).then_some(function))
+    }
+
+    /// `min(a, ...)`, `max(a, ...)` (one argument or more) or
+    /// `clamp(min, value, max)`, each argument a `calc()` sum.
+    fn parse_comparison(&mut self, function: Comparison) -> Result<Option<f32>, ThemeError> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Ok(None);
+        }
+        self.pos += function.open_len();
+        self.depth += 1;
+        let args = self.parse_arguments();
+        self.depth -= 1;
+        let Some(args) = args? else {
+            return Ok(None);
+        };
+        Ok(match (function, args.as_slice()) {
+            (Comparison::Min, [first, rest @ ..]) => {
+                Some(rest.iter().fold(*first, |a, b| a.min(*b)))
+            }
+            (Comparison::Max, [first, rest @ ..]) => {
+                Some(rest.iter().fold(*first, |a, b| a.max(*b)))
+            }
+            // CSS: the minimum wins over the maximum when they cross.
+            (Comparison::Clamp, [min, value, max]) => Some(min.max(value.min(*max))),
+            _ => None,
+        })
+    }
+
+    /// The comma-separated `calc()` sums up to and including the closing
+    /// `)`.
+    fn parse_arguments(&mut self) -> Result<Option<Vec<f32>>, ThemeError> {
+        let mut args = Vec::new();
+        loop {
+            let Some(arg) = self.parse_add_sub()? else {
+                return Ok(None);
+            };
+            args.push(arg);
+            self.skip_ws();
+            match self.peek_byte() {
+                Some(b',') => self.pos += 1,
+                Some(b')') => {
+                    self.pos += 1;
+                    return Ok(Some(args));
+                }
+                _ => return Ok(None),
+            }
+        }
     }
 
     fn parse_var(&mut self) -> Result<Option<f32>, ThemeError> {
@@ -803,6 +888,13 @@ impl<'a> NumberParser<'a> {
         self.pos = i;
         Some(value)
     }
+}
+
+/// Whether a theme file's `name` is a font family: a `font-*` name, as
+/// Tailwind 4's `--font-*` variables, but for `font-weight-*`, which are
+/// numbers there (`--font-weight-medium: 500`) and here.
+fn is_font_family_name(name: &str) -> bool {
+    name.starts_with("font-") && !name.starts_with("font-weight-")
 }
 
 /// A CSS `font-family` list as written: the platform draws with the first
@@ -929,7 +1021,7 @@ fn apply_css_vars(
     names.sort();
     names.dedup();
     for name in names {
-        if name.starts_with("font-") {
+        if is_font_family_name(name) {
             if let Some(family) = dark_vars.get(name).and_then(|v| font_family(v)) {
                 tokens.set_font(name, family);
             }
@@ -1106,7 +1198,7 @@ impl ColorResolver<'_> {
                 .color(name)
                 .map(|c| if self.dark { c.dark } else { c.light }));
         };
-        if name.starts_with("font-")
+        if is_font_family_name(name)
             || value
                 .trim_start()
                 .get(..5)
@@ -1506,6 +1598,37 @@ mod tests {
         }
     }
 
+    /// CSS's comparison functions, standalone or in `calc()`, over sums and
+    /// `var()`s: a theme derives a radius that stops at zero.
+    #[test]
+    fn number_tokens_resolve_min_max_and_clamp() {
+        let mut map = serde_json::Map::from_iter([("radius".into(), "0.5rem".into())]);
+        let cases = [
+            ("radius-xs", "calc(max(var(--radius) - 12px, 0px))", 0.0),
+            ("standalone-min", "min(var(--radius), 6px)", 6.0),
+            ("standalone-max", "MAX(2px, var(--radius), 4px)", 8.0),
+            ("one-argument", "min(3px)", 3.0),
+            ("in-a-sum", "calc(min(4px, 10px) + max(1px, 2px) * 2)", 8.0),
+            ("nested", "max(min(1 - (1 - 0.97) / 0.3, 1), 0.8)", 0.9),
+            ("clamp-inside", "clamp(4px, var(--radius), 12px)", 8.0),
+            ("clamp-low", "clamp(10px, var(--radius), 12px)", 10.0),
+            ("clamp-high", "clamp(1px, var(--radius), 6px)", 6.0),
+            // The minimum wins when the bounds cross, as in CSS.
+            ("clamp-crossed", "clamp(10px, 8px, 4px)", 10.0),
+            ("from-a-token", "calc(var(--radius-xs) + 2px)", 2.0),
+        ];
+        for (name, expr, _) in cases {
+            map.insert(name.into(), expr.into());
+        }
+        let json = serde_json::json!({ "cssVars": { "theme": map } }).to_string();
+        let (theme, ignored) = Theme::from_json_lenient(&json).unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        for (name, _, expected) in cases {
+            let n = theme.number(name).unwrap_or_else(|| panic!("no `{name}`"));
+            assert!((n - expected).abs() < 1e-5, "{name}: {n}, not {expected}");
+        }
+    }
+
     #[test]
     fn number_var_uses_base_and_fallbacks() {
         let (theme, ignored) = Theme::from_json_lenient(
@@ -1612,6 +1735,27 @@ mod tests {
                 "`from-tracking`: var(--letter-spacing, #ff0000) is no color or number",
             ]
         );
+    }
+
+    /// `font-weight-*` are numbers, as Tailwind 4's `--font-weight-*` are,
+    /// which `var()` and `calc()` name; the other `font-*` stay families.
+    #[test]
+    fn font_weights_are_numbers() {
+        let (theme, ignored) = Theme::from_json_lenient(
+            r##"{ "cssVars": { "theme": {
+                "font-sans": "Inter, sans-serif",
+                "font-weight-medium": "500",
+                "font-weight-strong": "calc(var(--font-weight-medium) + 100)",
+                "label-font-weight": "var(--font-weight-medium)"
+            } } }"##,
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(theme.number("font-weight-medium"), Some(500.0));
+        assert_eq!(theme.number("font-weight-strong"), Some(600.0));
+        assert_eq!(theme.number("label-font-weight"), Some(500.0));
+        assert_eq!(theme.font("font-weight-medium"), None);
+        assert_eq!(theme.font("font-sans").as_deref(), Some("Inter"));
     }
 
     #[test]
@@ -1726,8 +1870,16 @@ mod tests {
             "calc(var(--primary, 8px) + 4px)",
             "calc(10px / 0)",
             "calc(10px / (4px - 4px))",
-            "calc(min(8px, 12px))",
             "calc()",
+            "min()",
+            "max(8px,)",
+            "max(8px 4px)",
+            "min(8px, 4px",
+            "clamp(1px, 2px)",
+            "clamp(1px, 2px, 3px, 4px)",
+            "max(var(--missing), 4px)",
+            "calc(min(8px, var(--primary)))",
+            "max(8px)garbage",
             "calc(10px + 4px",
             "calc(var(--radius) + 4px))",
             "calc(10px) )",

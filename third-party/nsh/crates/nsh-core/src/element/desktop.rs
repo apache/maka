@@ -1486,7 +1486,9 @@ impl MenuItem {
     /// On a keystroke that is not one, as TS's menus throw.
     #[track_caller]
     pub fn shortcut(mut self, keystroke: &str) -> Self {
-        if let Err(e) = Shortcut::parse(keystroke, false) {
+        // `mod` reads as the platform reads it (Command on macOS), as the
+        // menu and the keymap do: `ctrl+mod+s` is valid there (#5219).
+        if let Err(e) = Shortcut::parse(keystroke, cfg!(target_os = "macos")) {
             panic!("MenuItem::shortcut: {e}");
         }
         self.shortcut = Some(keystroke.into());
@@ -2057,6 +2059,18 @@ fn unregister_where(remove: impl Fn(&super::menus::Global) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mod` is Command on macOS, so `ctrl+mod+s` is Control-Command-S
+    /// there; elsewhere it is Control twice (#5219).
+    #[test]
+    fn menu_shortcut_reads_mod_as_the_platform_does() {
+        let item = || MenuItem::new("Sidebar").shortcut("ctrl+mod+s");
+        if cfg!(target_os = "macos") {
+            assert_eq!(item().shortcut.as_deref(), Some("ctrl+mod+s"));
+        } else {
+            assert!(std::panic::catch_unwind(item).is_err());
+        }
+    }
 
     /// A keystroke that is not one answers `false` where the call was
     /// made, instead of ending the component that took it from user

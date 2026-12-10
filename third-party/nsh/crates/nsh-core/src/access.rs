@@ -788,7 +788,8 @@ pub struct WindowsGrant {
     /// The kinds it may open; empty: every kind but `overlay`, which needs
     /// [`Self::overlay`] as well.
     pub kinds: Vec<crate::desktop::WindowKind>,
-    /// The levels its windows may float at; empty: every level.
+    /// The levels its windows may float at. An empty list grants every level
+    /// except [`crate::desktop::WindowLevel::ScreenSaver`].
     pub levels: Vec<crate::desktop::WindowLevel>,
     /// How many windows it may have open at once, its first window included;
     /// `None`: any number.
@@ -808,7 +809,8 @@ impl WindowsGrant {
     }
 
     fn allows_level(&self, level: crate::desktop::WindowLevel) -> bool {
-        self.levels.is_empty() || self.levels.contains(&level)
+        (level != crate::desktop::WindowLevel::ScreenSaver && self.levels.is_empty())
+            || self.levels.contains(&level)
     }
 }
 
@@ -1374,7 +1376,7 @@ impl Capabilities {
             application: true,
             home_dir: true,
             open_url: Some(OpenUrlGrant::default()),
-            // Every kind and level, but no overlays or capture protection.
+            // Standard window kinds and levels. Overlays and ScreenSaver require opt-in.
             windows: Some(WindowsGrant::default()),
             // The host's functions are never granted without a declaration.
             ..Self::default()
@@ -2134,11 +2136,12 @@ const WINDOW_KINDS: [(&str, crate::desktop::WindowKind); 5] = [
     ("overlay", crate::desktop::WindowKind::Overlay),
 ];
 
-const WINDOW_LEVELS: [(&str, crate::desktop::WindowLevel); 4] = [
+const WINDOW_LEVELS: [(&str, crate::desktop::WindowLevel); 5] = [
     ("normal", crate::desktop::WindowLevel::Normal),
     ("floating", crate::desktop::WindowLevel::Floating),
     ("aboveDock", crate::desktop::WindowLevel::AboveDock),
     ("desktopIcon", crate::desktop::WindowLevel::DesktopIcon),
+    ("screenSaver", crate::desktop::WindowLevel::ScreenSaver),
 ];
 
 fn window_kind_name(kind: crate::desktop::WindowKind) -> &'static str {
@@ -2171,8 +2174,9 @@ fn windows_grant(grant: &Map<String, Value>) -> Result<WindowsGrant, String> {
     if let Some(levels) = grant.get("levels") {
         for name in strings(levels, "capabilities.windows.levels")? {
             let Some((_, level)) = WINDOW_LEVELS.iter().find(|(n, _)| *n == name) else {
+                let known = WINDOW_LEVELS.map(|(name, _)| name).join(", ");
                 return Err(format!(
-                    "capabilities.windows.levels: unknown level `{name}` (normal, floating, aboveDock or desktopIcon)"
+                    "capabilities.windows.levels: unknown level `{name}` (known: {known})"
                 ));
             };
             out.levels.push(*level);
@@ -2695,6 +2699,11 @@ impl Access {
         self.each(|c| c.webview.is_some() && c.webview_media.contains(&media))
     }
 
+    /// Whether both the app and the host allow the requested window level.
+    pub(crate) fn allows_window_level(&self, level: crate::desktop::WindowLevel) -> bool {
+        self.each(|c| c.windows.as_ref().is_some_and(|w| w.allows_level(level)))
+    }
+
     /// Whether the app may open a window of `kind` with `attributes` (its
     /// own, before its kind's defaults) while `open` windows besides the
     /// main one are open; the message of the refusal otherwise (the call
@@ -2736,7 +2745,7 @@ impl Access {
             ));
         }
         if let Some(level) = level
-            && !self.each(|c| c.windows.as_ref().is_some_and(|w| w.allows_level(level)))
+            && !self.allows_window_level(level)
         {
             return Err(format!(
                 "the window level `{}` is not granted by capabilities.windows.levels",
@@ -2756,21 +2765,16 @@ impl Access {
         attributes: &mut crate::desktop::WindowAttributes,
     ) -> Vec<&'static str> {
         let mut denied = Vec::new();
-        let grant = |f: &dyn Fn(&WindowsGrant) -> bool| {
-            self.each(|c| match &c.windows {
-                Some(w) => f(w),
-                // Without windows the main window keeps the safe defaults.
-                None => false,
-            })
-        };
         if let Some(level) = attributes.level
             && level != crate::desktop::WindowLevel::Normal
-            && !grant(&|w| w.allows_level(level))
+            && !self.allows_window_level(level)
         {
             attributes.level = None;
             denied.push("level");
         }
-        if attributes.passes_pointer() && !grant(&|w| w.overlay) {
+        if attributes.passes_pointer()
+            && !self.each(|c| c.windows.as_ref().is_some_and(|w| w.overlay))
+        {
             attributes.pointer_events = None;
             denied.push("pointerEvents");
         }
@@ -3035,6 +3039,51 @@ mod tests {
         assert_eq!(limited.deny_window_attributes(&mut asked), ["level"]);
         assert_eq!(asked.title.as_deref(), Some("Notes"));
         assert_eq!(asked.level, None);
+    }
+
+    #[test]
+    fn screen_saver_level_requires_an_explicit_grant() {
+        use crate::desktop::{WindowAttributes, WindowKind, WindowLevel};
+
+        let declared = caps(r#"{"windows":{"levels":["screenSaver"],"overlay":true}}"#);
+        assert_eq!(
+            declared.to_json()["windows"]["levels"],
+            serde_json::json!(["screenSaver"])
+        );
+        let asked = WindowAttributes {
+            level: Some(WindowLevel::ScreenSaver),
+            ..Default::default()
+        };
+        let above_dock = caps(r#"{"windows":{"levels":["aboveDock"],"overlay":true}}"#);
+        let all_levels = caps(r#"{"windows":{"overlay":true}}"#);
+        let mut access = Access {
+            declared: above_dock.clone(),
+            granted: None,
+        };
+        assert_eq!(
+            WindowAttributes::for_kind(WindowKind::Overlay).level,
+            Some(WindowLevel::AboveDock)
+        );
+        assert!(
+            access
+                .check_window(WindowKind::Overlay, &WindowAttributes::default(), 0)
+                .is_ok()
+        );
+        assert_eq!(
+            access
+                .check_window(WindowKind::Overlay, &asked, 0)
+                .unwrap_err(),
+            "the window level `screenSaver` is not granted by capabilities.windows.levels"
+        );
+        access.declared = all_levels;
+        assert!(access.check_window(WindowKind::Overlay, &asked, 0).is_err());
+        access.declared = declared;
+        assert!(access.check_window(WindowKind::Overlay, &asked, 0).is_ok());
+        access.granted = Some(above_dock);
+        assert!(access.check_window(WindowKind::Overlay, &asked, 0).is_err());
+        let mut changed = asked;
+        assert_eq!(access.deny_window_attributes(&mut changed), ["level"]);
+        assert_eq!(changed.level, None);
     }
 
     #[test]

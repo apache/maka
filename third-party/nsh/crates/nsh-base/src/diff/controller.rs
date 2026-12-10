@@ -10,6 +10,7 @@ use std::{
 
 use nsh_core::prelude::*;
 use ropey::Rope;
+use rustc_hash::FxHashMap;
 
 use super::{
     DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffInline, DiffLayout,
@@ -17,7 +18,7 @@ use super::{
     files::{self, Files, Joined, Segment},
     geometry::{self, Geometry},
     layout::{self, Expansions, Header, Layout, Options, Row},
-    model::{self, DiffModel, InlineMode, Pair},
+    model::{self, DiffModel, InlineMode},
 };
 use crate::{
     editor::{
@@ -149,6 +150,37 @@ type Changed = (Vec<Range<usize>>, Vec<Range<usize>>);
 /// A patch's numbering of each side (`Side::numbers`).
 pub(crate) type Numbers = (Vec<(usize, usize)>, Vec<(usize, usize)>);
 
+/// Indexed line pairs for one hunk (unified rows' inline word diffs).
+struct HunkPairs {
+    old_to_new: FxHashMap<usize, usize>,
+    new_to_old: FxHashMap<usize, usize>,
+}
+
+impl HunkPairs {
+    fn from_pairs(pairs: Vec<model::Pair>) -> Self {
+        let mut old_to_new = FxHashMap::default();
+        let mut new_to_old = FxHashMap::default();
+        for pair in pairs {
+            if let (Some(o), Some(n)) = (pair.old, pair.new) {
+                old_to_new.insert(o, n);
+                new_to_old.insert(n, o);
+            }
+        }
+        Self {
+            old_to_new,
+            new_to_old,
+        }
+    }
+
+    fn partner(&self, old: Option<usize>, new: Option<usize>) -> Option<usize> {
+        match (old, new) {
+            (Some(o), _) => self.old_to_new.get(&o).copied(),
+            (_, Some(n)) => self.new_to_old.get(&n).copied(),
+            _ => None,
+        }
+    }
+}
+
 /// The view's state.
 pub(crate) struct State {
     pub(crate) old: Side,
@@ -170,7 +202,7 @@ pub(crate) struct State {
     /// The inline mode the cached ranges in `inline` were computed for.
     inline_mode: DiffInline,
     /// The pairs of hunks' lines, by hunk (unified rows' words).
-    pairs: HashMap<usize, Vec<Pair>>,
+    pairs: FxHashMap<usize, HunkPairs>,
     /// Where the rows are (their wrapped lines, the annotations under
     /// them).
     pub(crate) geometry: Geometry,
@@ -214,7 +246,7 @@ impl State {
             syntax: Syntax::Plain,
             inline: HashMap::new(),
             inline_mode: DiffInline::default(),
-            pairs: HashMap::new(),
+            pairs: FxHashMap::default(),
             geometry: Geometry::default(),
             split: true,
             text_box: Points::ZERO,
@@ -481,12 +513,8 @@ impl State {
         let pairs = self
             .pairs
             .entry(hunk)
-            .or_insert_with(|| model.pairs(hunk, old_text, new_text));
-        pairs.iter().find_map(|pair| match (old, new) {
-            (Some(o), _) if pair.old == Some(o) => pair.new,
-            (_, Some(n)) if pair.new == Some(n) => pair.old,
-            _ => None,
-        })
+            .or_insert_with(|| HunkPairs::from_pairs(model.pairs(hunk, old_text, new_text)));
+        pairs.partner(old, new)
     }
 
     fn inline_of(&mut self, old: usize, new: usize, inline: DiffInline) -> Changed {
@@ -1411,5 +1439,135 @@ mod tests {
         let plain = Side::new("a\nb".to_string(), Vec::new());
         assert_eq!(plain.lines(), 2);
         assert_eq!(plain.number(1), 2);
+    }
+
+    #[test]
+    fn partner_indexes_paired_lines_in_both_directions() {
+        let old = "let alpha = 1;\nlet beta = 2;\nonly_old();\n";
+        let new = "let alpha = 10;\nlet beta = 20;\n";
+        let model = DiffModel::compute(old, new);
+        let pairs = HunkPairs::from_pairs(model.pairs(0, old, new));
+        assert_eq!(pairs.partner(Some(0), None), Some(0));
+        assert_eq!(pairs.partner(Some(1), None), Some(1));
+        assert_eq!(pairs.partner(Some(2), None), None);
+        assert_eq!(pairs.partner(None, Some(0)), Some(0));
+        assert_eq!(pairs.partner(None, Some(1)), Some(1));
+        assert_eq!(pairs.partner(None, None), None);
+    }
+
+    /// `cargo test --release -p nsh-base --lib bench_diff_partner -- --ignored
+    /// --nocapture`: `State::partner` lookups across a 5 000-line unified-mode
+    /// modified hunk (10 000 unified rows) and a 60-row viewport slice.
+    #[test]
+    #[ignore]
+    fn bench_diff_partner() {
+        use std::{fmt::Write, hint::black_box, time::Instant};
+
+        let n_lines = 5_000usize;
+        let mut old = String::with_capacity(n_lines * 32);
+        let mut new = String::with_capacity(n_lines * 32);
+        for i in 0..n_lines {
+            let _ = writeln!(old, "let value_{i:04} = old_val_{i:04};");
+            let _ = writeln!(new, "let value_{i:04} = new_val_{i:04};");
+        }
+        let model = DiffModel::compute(&old, &new);
+        assert_eq!(model.hunks.len(), 1);
+
+        let mut state = State {
+            old: Side::new(old, Vec::new()),
+            new: Side::new(new, Vec::new()),
+            model,
+            rows: Vec::new(),
+            expansions: Expansions::default(),
+            headers: Vec::new(),
+            patch: false,
+            font: Font {
+                family: "monospace".into(),
+                size: px(12.0),
+                line_height: px(18.0),
+            },
+            column: px(8.0),
+            syntax: Syntax::Plain,
+            inline: HashMap::new(),
+            inline_mode: DiffInline::default(),
+            pairs: Default::default(),
+            geometry: Geometry::default(),
+            split: false,
+            text_box: Points::ZERO,
+            wrap_columns: None,
+            row_lines: Vec::new(),
+            annotations: Vec::new(),
+            placed: Vec::new(),
+            annotation_heights: HashMap::new(),
+            files: Files::default(),
+            ignore_whitespace: false,
+            action_rows: false,
+        };
+
+        let mut cold_times = Vec::new();
+        for _ in 0..5 {
+            state.pairs.clear();
+            let t0 = Instant::now();
+            let mut sum = 0usize;
+            for i in 0..n_lines {
+                if let Some(p) = state.partner(Some(0), Some(i), None) {
+                    sum += p;
+                }
+            }
+            for i in 0..n_lines {
+                if let Some(p) = state.partner(Some(0), None, Some(i)) {
+                    sum += p;
+                }
+            }
+            cold_times.push(t0.elapsed());
+            black_box(sum);
+        }
+        cold_times.sort();
+        let cold_med = cold_times[cold_times.len() / 2];
+
+        let mut warm_all_times = Vec::new();
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            let mut sum = 0usize;
+            for i in 0..n_lines {
+                if let Some(p) = state.partner(Some(0), Some(i), None) {
+                    sum += p;
+                }
+            }
+            for i in 0..n_lines {
+                if let Some(p) = state.partner(Some(0), None, Some(i)) {
+                    sum += p;
+                }
+            }
+            warm_all_times.push(t0.elapsed());
+            black_box(sum);
+        }
+        warm_all_times.sort();
+        let warm_all_med = warm_all_times[warm_all_times.len() / 2];
+
+        let mut frame_times = Vec::new();
+        for _ in 0..21 {
+            let t0 = Instant::now();
+            let mut sum = 0usize;
+            for i in 2500..2530 {
+                if let Some(p) = state.partner(Some(0), Some(i), None) {
+                    sum += p;
+                }
+                if let Some(p) = state.partner(Some(0), None, Some(i)) {
+                    sum += p;
+                }
+            }
+            frame_times.push(t0.elapsed());
+            black_box(sum);
+        }
+        frame_times.sort();
+        let frame_med = frame_times[frame_times.len() / 2];
+
+        println!(
+            "diff partner ({n_lines} modified lines, 10k unified rows): cold {:.3}ms, warm all {:.3}ms, 60-row frame {:.4}ms",
+            cold_med.as_secs_f64() * 1000.0,
+            warm_all_med.as_secs_f64() * 1000.0,
+            frame_med.as_secs_f64() * 1000.0,
+        );
     }
 }

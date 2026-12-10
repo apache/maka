@@ -326,9 +326,9 @@ pub(super) struct BarEntry {
     /// The y scale it is on: its stack is that scale's.
     scale: Prop<ValueScale>,
     base: Prop<BarBase>,
-    values: Signal<Option<Arc<[f64]>>>,
+    values: Memo<Option<Arc<[f64]>>>,
     /// The rows' bases, for a base per row (`None`: not read yet).
-    bases: Signal<Option<Arc<[f64]>>>,
+    bases: Memo<Option<Arc<[f64]>>>,
 }
 
 impl PartialEq for BarEntry {
@@ -1042,14 +1042,20 @@ pub(in crate::plot) mod tests {
         ]
     }
 
+    /// A memo of `values`, as a bar's read of a field gives them.
+    fn fixed(values: &[f64]) -> Memo<Option<Arc<[f64]>>> {
+        let values: Arc<[f64]> = Arc::from(values);
+        computed(move || Some(values.clone()))
+    }
+
     fn entry(key: u64, stack: Option<&'static str>, base: f64, values: &[f64]) -> BarEntry {
         BarEntry {
             key,
             stack: Prop::new(stack.map(SharedString::from)),
             scale: Prop::new(ValueScale::Y),
             base: Prop::new(BarBase::Value(base)),
-            values: signal(Some(Arc::from(values))),
-            bases: signal(None),
+            values: fixed(values),
+            bases: computed(|| None),
         }
     }
 
@@ -1059,8 +1065,8 @@ pub(in crate::plot) mod tests {
             stack: Prop::new(stack.map(SharedString::from)),
             scale: Prop::new(ValueScale::Y),
             base: Prop::new(BarBase::Row("lo".into())),
-            values: signal(Some(Arc::from(values))),
-            bases: signal(Some(Arc::from(bases))),
+            values: fixed(values),
+            bases: fixed(bases),
         }
     }
 
@@ -1149,7 +1155,7 @@ pub(in crate::plot) mod tests {
                 ranged(1, Some("s"), &[10.0, 20.0], &[5.0, 5.0]),
                 entry(2, Some("s"), 0.0, &[1.0, 2.0, 3.0]),
                 BarEntry {
-                    bases: signal(None),
+                    bases: computed(|| None),
                     ..ranged(3, None, &[], &[1.0])
                 },
             ]);

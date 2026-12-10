@@ -3912,10 +3912,11 @@ const report = (v) => text(String(v));
     #[test]
     fn large_and_non_finite_timer_delays_do_not_panic() {
         let host = Host::new().unwrap();
+        let start = Instant::now();
         host.eval_source(
             r#"
             globalThis.log = [];
-            const huge = [
+            globalThis.huge = [
                 setTimeout(() => log.push("huge1"), 1e308),
                 setTimeout(() => log.push("huge2"), Number.MAX_VALUE),
                 setTimeout(() => log.push("huge3"), 1e22),
@@ -3925,6 +3926,14 @@ const report = (v) => text(String(v));
             "#,
         )
         .unwrap();
+        // `1e22` ms fits a `Duration`, and the time it is due fits an `Instant`
+        // only where the clock holds one that far: Windows does, Linux and
+        // macOS do not. Where it fits, the timer is queued for that time, and
+        // cancelled here: the loop below waits for every timer left.
+        if let Some(far) = start.checked_add(Duration::from_secs_f64(1e22 / 1000.0)) {
+            assert!(host.next_timer().is_some_and(|at| at >= far));
+            host.eval_source("clearTimeout(huge[2]);").unwrap();
+        }
         // Unrepresentable delays are skipped instead of panicking or waking the loop.
         assert!(host.next_timer().is_none());
         host.eval_source(

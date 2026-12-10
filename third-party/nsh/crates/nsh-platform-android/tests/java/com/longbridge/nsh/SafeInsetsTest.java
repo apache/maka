@@ -81,6 +81,20 @@ public final class SafeInsetsTest {
                 SafeInsets.merge(10, 200, 30, 400, 100, 20, 300, 40),
                 100, 200, 300, 400);
 
+        // Navigation screen top safe-area inset below its header.
+        check("opaque header reports 0 top inset",
+                SafeInsets.screenTop(true, false, 96f, 40f) == 0f);
+        check("hidden header reports surface safeTop",
+                SafeInsets.screenTop(false, false, 0f, 40f) == 40f);
+        check("hidden transparent header reports surface safeTop",
+                SafeInsets.screenTop(false, true, 0f, 40f) == 40f);
+        check("transparent header reports headerHeight (status bar + bar)",
+                SafeInsets.screenTop(true, true, 96f, 40f) == 96f);
+        check("transparent header below status bar reports bar height",
+                SafeInsets.screenTop(true, true, 56f, 40f) == 56f);
+        check("transparent header before layout falls back to safeTop",
+                SafeInsets.screenTop(true, true, 0f, 40f) == 40f);
+
         System.out.println("SafeInsetsTest: ok");
     }
 

@@ -926,6 +926,7 @@ fn run_android(
             libraries: &config.android.libraries,
             placeholders: &config.android.manifest_placeholders,
             target_sdk: config.android.target_sdk()?,
+            schemes: &config.schemes,
         }),
     )?;
     // The device reaches the dev server on its own 127.0.0.1 through
@@ -959,6 +960,10 @@ pub(crate) struct AndroidHostConfig<'a> {
     /// `nsh.json` `android.targetSdk`: the host compiles against it when it
     /// is newer than its own.
     pub(crate) target_sdk: u32,
+    /// `nsh.json` `schemes`: the host opens for their links, as the
+    /// packaged app does, so a flow that comes back through one (a sign-in
+    /// redirect) reaches the app in development too.
+    pub(crate) schemes: &'a [String],
 }
 
 /// Builds the Android development host (when its runtime changed) into
@@ -1031,6 +1036,11 @@ pub(crate) fn install_android_host(
     for (name, value) in placeholders.into_iter().flatten() {
         version.push_str(&format!("\n${{{name}}}={value}"));
     }
+    // The manifest's intent filters: another app's schemes need a new host.
+    let schemes = app.map_or(&[][..], |app| app.schemes);
+    if !schemes.is_empty() {
+        version.push_str(&format!("\nschemes {}", schemes.join(" ")));
+    }
     let built =
         apk_path.exists() && fs::read_to_string(&stamp).ok().as_deref() == Some(version.as_str());
     if !built {
@@ -1057,7 +1067,7 @@ pub(crate) fn install_android_host(
                 permissions: &meta.android_permissions,
                 queries: &meta.android_queries,
                 application: &meta.android_application,
-                schemes: &[],
+                schemes,
                 share_mime_types: &[],
                 links: &[],
                 rust: false,

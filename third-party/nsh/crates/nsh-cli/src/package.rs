@@ -717,8 +717,10 @@ pub(crate) fn app_json(
 
 /// The `app.json` of a desktop package (Linux, Windows), which its runner
 /// reads before the app runs: the app's name (the window's title), id and
-/// version, the appearance its window opens in, and `nsh.json` `"window"`,
-/// the main window's options (`Bundle::read_trusted`).
+/// version, the appearance its window opens in, `nsh.json` `"window"`,
+/// the main window's options (`Bundle::read_trusted`), and the links it
+/// claims (`"schemes"`, `"links"`), which the runner registers and hands
+/// `UrlScheme.on("open", ...)`.
 pub(crate) fn desktop_app_json(
     config: &AppConfig,
     name: &str,
@@ -740,6 +742,9 @@ pub(crate) fn desktop_app_json(
     }
     config.add_file_types_to_app_json(&mut info);
     config.add_data_dir_to_app_json(&mut info);
+    if let Some(object) = info.as_object_mut() {
+        config.app_links().add_to_json(object);
+    }
     info
 }
 
@@ -2307,8 +2312,7 @@ fn package_linux(
         fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
     }
     let version = config.version.as_deref().unwrap_or("1.0.0");
-    let mut info = desktop_app_json(config, name, id, version);
-    info["schemes"] = serde_json::json!(config.schemes);
+    let info = desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
     let store = crate::linux_store::StoreConfig::read(options.entry)?;
     let icon = config.icon(PackageTarget::Linux);
@@ -5051,6 +5055,18 @@ mod tests {
     }
 
     #[test]
+    fn desktop_packages_carry_their_url_schemes() {
+        // The Windows and Linux runners register the schemes and hand their
+        // links to `UrlScheme.on("open", ...)` only when app.json has them
+        // (#5217).
+        let config: AppConfig =
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#).unwrap();
+        let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
+        assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
+        assert_eq!(info["singleInstance"], serde_json::json!(true));
+    }
+
+    #[test]
     fn apps_claim_their_url_schemes_in_the_package() {
         let config: AppConfig =
             serde_json::from_str(r#"{ "schemes": ["MyApp", "myapp-dev"] }"#).unwrap();
@@ -5986,6 +6002,7 @@ mod tests {
         assert_eq!(app["fileTypes"].as_array().unwrap().len(), 2);
         assert!(nsh_core::file_type::declares_file_types(&app));
         let none = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
+        assert!(none.get("schemes").is_none());
         assert!(none.get("fileTypes").is_none());
     }
 

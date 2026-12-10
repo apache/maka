@@ -247,3 +247,62 @@ fn back_goes_past_the_toasts_to_the_app() {
     assert!(!app.shows("Saved") && app.shows("Older"), "the newest down");
     assert!(app.shows("escapes:0"));
 }
+
+/// Three toasts: one with the default role, one with `role` set to
+/// `Status`, and one whose `role` follows a signal.
+#[component]
+fn Roles() -> impl IntoElement {
+    let dynamic_role = signal(Option::<AccessibilityRole>::None);
+    view()
+        .child(
+            view()
+                .on_press(move || {
+                    dynamic_role.update(|r| {
+                        *r = match *r {
+                            None => Some(AccessibilityRole::Status),
+                            Some(_) => None,
+                        };
+                    });
+                })
+                .child(text("Toggle role")),
+        )
+        .child(
+            toast()
+                .transition_status(ToastTransitionStatus::Present)
+                .child(text("Urgent")),
+        )
+        .child(
+            toast()
+                .transition_status(ToastTransitionStatus::Present)
+                .role(AccessibilityRole::Status)
+                .child(text("Saved")),
+        )
+        .child(
+            toast()
+                .transition_status(ToastTransitionStatus::Present)
+                .role(move || dynamic_role.get())
+                .child(text("Syncing")),
+        )
+}
+
+#[test]
+fn toast_defaults_to_alert_and_respects_role_prop() {
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<Roles>())).unwrap();
+    app.wait_for("Urgent").unwrap();
+    assert_eq!(app.screen().count("role:alert[Urgent]"), Ok(1));
+    assert_eq!(app.screen().count("role:status[Saved]"), Ok(1));
+    assert_eq!(app.screen().count("role:alert[Saved]"), Ok(0));
+    assert_eq!(app.screen().count("role:alert[Syncing]"), Ok(1));
+    assert_eq!(app.screen().count("role:status[Syncing]"), Ok(0));
+
+    app.press("Toggle role").unwrap();
+    app.settle();
+    assert_eq!(app.screen().count("role:status[Syncing]"), Ok(1));
+    assert_eq!(app.screen().count("role:alert[Syncing]"), Ok(0));
+
+    app.press("Toggle role").unwrap();
+    app.settle();
+    assert_eq!(app.screen().count("role:alert[Syncing]"), Ok(1));
+    assert_eq!(app.screen().count("role:status[Syncing]"), Ok(0));
+}

@@ -132,6 +132,9 @@ pub(crate) struct WindowPress {
 pub(crate) struct Input {
     /// A press on a draggable background, waiting to be a click or a drag.
     window_press: RefCell<Option<WindowPress>>,
+    /// A non-activating panel following the pointer
+    /// ([`crate::chrome::drag_window`]), until the release.
+    pub(crate) panel_drag: RefCell<Option<crate::chrome::PanelDrag>>,
     /// The root view of the window the event being handled happened in: a
     /// window of the app's own (`Window.open`, [`crate::window`]), or
     /// `None` for the surface's root ([`enter`]).
@@ -347,6 +350,7 @@ pub(crate) fn reset(surface: &Surface) {
     crate::file_drop::reset(surface);
     let input = &surface.input;
     input.window_press.borrow_mut().take();
+    input.panel_drag.borrow_mut().take();
     input.window_root.borrow_mut().take();
     input.window_control.borrow_mut().take();
     input.pointer.borrow_mut().take();
@@ -1278,6 +1282,7 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
             // A press on a drag region left waiting (its release went elsewhere: the
             // window closed under it) must not take this press's drags.
             input.window_press.borrow_mut().take();
+            input.panel_drag.borrow_mut().take();
             if !surface.terminal.get()
                 && (window_part_press(surface, event, x, y)
                     || window_press(surface, event, x, y, time)
@@ -1294,6 +1299,17 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
                 event.clickCount().max(1) as usize,
                 event.modifierFlags(),
             );
+        }
+        NSEventType::LeftMouseDragged if input.panel_drag.borrow().is_some() => {
+            // Taken out while the window moves: its move observers run
+            // inside `setFrameOrigin`.
+            let drag = input.panel_drag.borrow_mut().take();
+            if let Some(drag) = drag.filter(|drag| drag.moved(surface.mtm)) {
+                *input.panel_drag.borrow_mut() = Some(drag);
+            }
+        }
+        NSEventType::LeftMouseUp if input.panel_drag.borrow().is_some() => {
+            input.panel_drag.borrow_mut().take();
         }
         NSEventType::LeftMouseDragged if input.window_press.borrow().is_some() => {
             window_press_drag(surface, event, x, y);
@@ -2711,7 +2727,7 @@ fn window_press_drag(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) {
     }
     surface.input.window_press.borrow_mut().take();
     if let Some(window) = event_root(surface).ns().window() {
-        window.performWindowDragWithEvent(event);
+        crate::chrome::drag_window(surface, &window, event);
     }
 }
 

@@ -31,7 +31,7 @@ use objc2_ui_kit::{
 
 use crate::{
     component::{ComponentContext, ComponentFactory, NativeComponent},
-    system_menu_button::{Choose, Entry, elements, parse_items},
+    system_menu_button::{Choose, Entry, elements, keep_item_order, parse_items},
 };
 
 /// One opening of the menu. UIKit runs a chosen action's handler around
@@ -420,6 +420,7 @@ impl NshContextMenu {
                 mtm,
             )
         };
+        keep_item_order(&configuration);
         Some(configuration)
     }
 

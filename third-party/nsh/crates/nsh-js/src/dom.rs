@@ -149,6 +149,10 @@ struct NodeData {
     pan_gated: bool,
     /// It was given a `selectionMenu`, whose functions go with it.
     selection_menu: bool,
+    /// The keys its platform props (`ios={{…}}`, …) last set, each with
+    /// whether a base prop has set the same name since: an unchanged
+    /// platform key is skipped only while nothing else wrote over it.
+    platform_keys: Vec<(Box<str>, bool)>,
     /// Values of props that may hold native animation nodes (`style`,
     /// `pan`, ...), kept alive with the view (owned).
     retained: Vec<(std::borrow::Cow<'static, str>, JsValue)>,
@@ -851,6 +855,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         touch: Vec::new(),
         pan_gated: false,
         selection_menu: false,
+        platform_keys: Vec::new(),
         retained: Vec::new(),
         parent_ptr: ptr::null_mut(),
         first_child: ptr::null_mut(),
@@ -1773,6 +1778,15 @@ fn set_prop(
     }
     // SAFETY: live node data.
     let id = unsafe { (*p).id };
+    // A write of a name a platform prop set: the platform prop sets it again
+    // even when unchanged (`platform_props` marks its own writes fresh).
+    // SAFETY: live node data.
+    if let Some(entry) = unsafe { &mut (*p).platform_keys }
+        .iter_mut()
+        .find(|(key, _)| **key == *name)
+    {
+        entry.1 = true;
+    }
     match name {
         "children" => return Ok(()),
         "ref" => {
@@ -2136,18 +2150,45 @@ fn platform_props(
             qjs::JS_GetProperty(cx, obj, atom)
         }
     };
+    let p = node_ptr(cx, node);
     // Every `windows.` name is made in this one buffer.
     let mut windows_name = String::new();
     let mut set = |atom: qjs::JSAtom, value: JsValue, old: JsValue| {
+        // An unchanged value is set again only when [`followed`], which only
+        // a function can be, or when a base prop of the same name wrote over
+        // it, as in `style={{ padding: t() }} ios={{ style, testID: t() }}`:
+        // otherwise an unchanged `style` object is not decoded and sent
+        // again when another key changes.
+        // SAFETY: inline checks of borrowed values.
+        let same = unsafe { qjs::JS_IsStrictEqual(cx, old, value) };
         with_atom_str(cx, atom, |key| {
-            if name == "windows" {
+            let full = if name == "windows" {
                 windows_name.clear();
                 windows_name.push_str("windows.");
                 windows_name.push_str(key);
-                set_prop(cx, node, &windows_name, value, old)
+                windows_name.as_str()
             } else {
-                set_prop(cx, node, key, value, old)
+                key
+            };
+            // SAFETY: live node data (`set_prop` checked the node).
+            let keys = unsafe { &mut (*p).platform_keys };
+            let at = keys.iter().position(|(k, _)| **k == *full);
+            let shadowed = at.is_none_or(|i| keys[i].1);
+            if same && !shadowed && !followed(cx, key, value) {
+                return Ok(());
             }
+            set_prop(cx, node, full, value, old)?;
+            // SAFETY: as above; `set_prop` may have marked the entry.
+            let keys = unsafe { &mut (*p).platform_keys };
+            match (at, unsafe { qjs::JS_IsUndefined(value) }) {
+                (Some(i), true) => {
+                    keys.swap_remove(i);
+                }
+                (Some(i), false) => keys[i].1 = false,
+                (None, true) => {}
+                (None, false) => keys.push((full.into(), false)),
+            }
+            Ok(())
         })
         .unwrap_or(Err(qjs::JS_EXCEPTION))
     };
@@ -7397,6 +7438,103 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids(&host), ["backdrop true", "backdrop false"]);
+    }
+
+    #[test]
+    fn unchanged_style_object_is_not_sent_again() {
+        use nsh_core::platform::{Environment, Idiom, Os};
+
+        let styles = |host: &Host| {
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            ops.iter()
+                .filter(|o| matches!(o, Op::SetStyle { .. }))
+                .count()
+        };
+
+        // A platform prop skips its unchanged keys, as a spread does: the
+        // same style object is not sent again, a new one is.
+        let host = Host::new().unwrap();
+        host.set_environment(&Environment {
+            os: Os::Ios,
+            idiom: Idiom::Phone,
+            ..Environment::default()
+        });
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element } from "nsh:rt";
+            const s = { padding: 4 };
+            const p = signal({ style: s, testID: "a" });
+            globalThis.p = p;
+            globalThis.s = s;
+            bindProp(element("view"), "ios", () => p());
+            bindProp(element("scroll"), "ios", () => ({ contentStyle: p().style }));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(styles(&host), 2);
+        host.eval_script("same.js", "p.set({ style: s, testID: 'b' });")
+            .unwrap();
+        assert_eq!(styles(&host), 0, "the same style object is not sent again");
+        host.eval_script("new.js", "p.set({ style: { padding: 8 }, testID: 'b' });")
+            .unwrap();
+        assert_eq!(styles(&host), 2, "a new style object is sent");
+        host.eval_script("gone.js", "p.set({ testID: 'b' });")
+            .unwrap();
+        assert_eq!(styles(&host), 2, "a removed style is cleared");
+
+        // A base prop of the same name wrote over the platform one: the
+        // platform prop sets its unchanged object again, and still wins.
+        let host = Host::new().unwrap();
+        host.set_environment(&Environment {
+            os: Os::Ios,
+            idiom: Idiom::Phone,
+            ..Environment::default()
+        });
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element } from "nsh:rt";
+            const t = signal(0.1);
+            globalThis.t = t;
+            const ios = { opacity: 0.9 };
+            const n = element("view");
+            bindProp(n, "style", () => ({ opacity: t() }));
+            bindProp(n, "ios", () => ({ style: ios, testID: "x" + t() }));
+            "#,
+        )
+        .unwrap();
+        let last = |host: &Host| {
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            ops.iter().rev().find_map(|o| match o {
+                Op::SetStyle { style, .. } => Some(style.view.opacity),
+                _ => None,
+            })
+        };
+        assert_eq!(last(&host), Some(0.9));
+        host.eval_script("t.js", "t.set(0.2);").unwrap();
+        assert_eq!(last(&host), Some(0.9), "the platform style wins again");
+        host.eval_script("t2.js", "t.set(0.3);").unwrap();
+        assert_eq!(last(&host), Some(0.9), "and again");
+
+        // `prop` knows no previous value: each call is sent, and
+        // `undefined` clears.
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const n = element("view");
+            const s = { padding: 4 };
+            prop(n, "style", s);
+            prop(n, "style", s);
+            prop(n, "style", undefined);
+            prop(n, "style", undefined);
+            "#,
+        )
+        .unwrap();
+        assert_eq!(styles(&host), 4);
     }
 
     #[test]

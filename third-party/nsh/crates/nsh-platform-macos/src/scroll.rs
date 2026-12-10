@@ -10,9 +10,12 @@
 //! `contentOffset`) and is shown by its container's layer's
 //! `sublayerTransform` while it moves; the container's bounds origin (as
 //! `NSClipView` scrolls) takes it once the view and the display link rest
-//! ([`commit_due`]), as `setBoundsOrigin:` walks the whole subtree. Scroll
-//! views containing inputs, and zoomable ones, instead update the bounds
-//! each frame: AppKit draws newly visible fields at the live offset, and a
+//! ([`commit_due`]), as `setBoundsOrigin:` walks the whole subtree. Inputs
+//! at rest ride the transform too (fields draw whole, and a text area lays
+//! out what its own scroll view shows, not only what the window does).
+//! Scroll views around an input being edited (or a pad hosted above
+//! transforms), and zoomable ones, instead update the bounds each frame:
+//! the caret and the input method's window follow AppKit's geometry, and a
 //! zoom is the bounds' size (the frame's over the zoom scale, which AppKit
 //! shows as the container layer's scale), so AppKit draws, hit tests and
 //! converts the zoomed children as they show. AppKit's geometry (hit
@@ -1248,9 +1251,13 @@ const COMMIT_MS: u64 = 140;
 /// hosted views sync their remote state, per scroll step, which is the
 /// jank on long lists). The bounds commit once it settles ([`commit`])
 /// puts AppKit's model right for the price of one walk per scroll.
-/// Inputs need live bounds instead: AppKit clips their drawing by its
-/// visible rectangles, which do not follow the layer transform; so does a
-/// zoomable view, whose zoom is the bounds' size.
+/// An input being edited needs live bounds instead: its caret, the input
+/// method's candidate window and AppKit's reveal of the selection read the
+/// views' geometry, which the layer transform does not move; so does an
+/// input whose pad is hosted above transforms outside this view (it does
+/// not ride this view's layer), and a zoomable view, whose zoom is the
+/// bounds' size. Inputs at rest ride the transform like any other view:
+/// they are drawn whole, so revealing one draws nothing new.
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:
@@ -1258,10 +1265,14 @@ fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     if view.has_waiting() {
         crate::sight::moved();
     }
-    let live = {
+    let (inputs, zooms) = {
         let state = view.state();
-        state.input_count != 0 || state.scroll.as_ref().is_some_and(|s| s.behavior.zooms())
+        (
+            state.input_count != 0,
+            state.scroll.as_ref().is_some_and(|s| s.behavior.zooms()),
+        )
     };
+    let live = zooms || (inputs && crate::text_input::needs_live_bounds(surface, view));
     if live {
         view.commit_bounds(origin.0, origin.1);
     } else {
@@ -1645,6 +1656,7 @@ fn ensure_ticking(surface: &Rc<Surface>, view: &NshView) {
     // does not wait for it).
     let mut fading = false;
     surface.add_frame_callback(move |surface, now| {
+        surface.leaves_inputs();
         let left = tick(surface, &view, now * 1000.0);
         if (left == Tick::Fading) != fading {
             fading = !fading;

@@ -65,6 +65,27 @@ works and its runner only needs GTK.
   do, and while frames cost more than a refresh the next paint is always due first, so the app would get no commit
   and no frame. `invoke` closures must be `Send`, so they find their surface by key in a thread-local map; no globals
   are shared between surfaces.
+- **Resizes wait for the layout** (`Surface::await_layout`, as on Windows and macOS): when GTK allocates a window's root
+  view a new size, in the layout phase of the frame that shows it, the main thread waits for the engine to report the
+  root laid out at that size (`MountSink::resized`, `MountSink::root_resized`, which follow the batch of the turn that
+  applied the size) and applies the batches it sent before the root allocates its children, so the frame paints the new
+  size with its own layout instead of the last size's, which would leave the content one frame behind the window's edge
+  for the whole of a drag. It does not wait for the engine to run everything due (`EngineControl::flush`, which the wait
+  for input uses), which a busy app such as a terminal's output keeps extending. The wait and the batches it applies add
+  to the frame, so a resize waits only in a frame expected to end at least 1 ms within the 8.3 ms frame budget
+  (`ResizeCosts::wait`). The surface measures every resize, waited for or not: how long the engine takes to report the
+  layout (by its own thread's clock), applying the batches, and the rest of the frame as the frame-rate monitor counts
+  it (before paint to after paint, less the wait, and the batches applied since the frame before). The wait gets what
+  the budget leaves after applying and painting, less that millisecond, at most the answer budget of a frame that
+  animates (3 ms, and 40% of the refresh), and happens only when the engine's last answer came in that time. The two
+  frame costs are the latest, or more while a larger one fades by a sixteenth a resize, so the frame keeps to the budget
+  when they vary; a wait the last answer misjudges ends at its deadline, within the budget all the same. An app whose
+  resizes cost more (a large terminal's, in a debug build) resizes as before: the frame paints the last layout and the
+  next one catches up. So does a surface's first resize, before anything was measured. An engine that misses the wait is
+  not waited for again until it reports a layout. GTK is allocating the window meanwhile, so only batches are applied
+  there: the first task for the main thread, error or other root's report ends the wait and is held, with what follows
+  it, for the drain after the frame. A resize GTK allocates while the engine's messages are applied (a batch shows a
+  window it opened, which GTK sizes as it shows it) does not wait.
 - **Text is typeset on the engine thread** with a Pango font map of the engine's own (Pango objects are not
   thread-safe, and GTK's font map belongs to the main thread). App fonts are loaded into a fresh Fontconfig
   configuration before it is attached to each map; configurations already used by shaping threads stay immutable.
@@ -334,9 +355,10 @@ the bundle carries). GTK Inspector (`GTK_DEBUG=interactive`) shows the widget tr
 
 `nsh-linux-host --fps` (`nsh run --target linux --fps`, `nsh test --target linux --fps`; `AppOptions::fps`, `NSH_FPS=1`, the app's `setFpsEnabled`) logs one
 `nsh::fps` line a second (`fps.rs`, on `nsh_engine::perf::PerfMonitor`): frames GTK drew over the display's rate,
-the main thread's time per drawn frame from the frame clock's `before-paint` to `after-paint` and its phases
-(`update`, `layout`, `paint`, and within `paint` NSH's `snapshot` and the canvases' rasterizing), batches applied per
-drain, the engine's commits (JS and core time, mount items), its busy share, and the process' CPU and resident memory.
+the main thread's time per drawn frame (from the frame clock's `before-paint` to `after-paint`, and the drains of
+batches since the frame before; one inside the frame, the answer to input or a resize's layout, counts once) and its
+phases (`update`, `layout`, `paint`, and within `paint` NSH's `snapshot` and the canvases' rasterizing), batches
+applied per drain, the engine's commits (JS and core time, mount items), its busy share, and the process' CPU and resident memory.
 A panel at the top right, which takes only the clicks on itself, also shows the frame rate over the display's rate, two rows of readings
 (frame time and p95, JS and core time per commit, in ms; CPU, resident memory, the JS heap and the nodes alive) over
 the latest 120 frame costs as a curve along its bottom edge (newest at the right; frames within the refresh budget

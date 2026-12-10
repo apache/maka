@@ -17,8 +17,10 @@
 //! takes: presses outside (`onPressOutside`: the overlays watching them,
 //! their anchors and root views listen to touches while they are shown)
 //! and Escape / the back button (`onCancel`, to the top overlay listening
-//! that no dialog is shown above: a binding of the root's table and the
-//! root's back listener while one is shown; a dialog above takes them).
+//! that no dialog is shown above, in the window the key is pressed in: a
+//! binding of the root's table in each window showing one, and the root's
+//! back listener while the main window shows one; a dialog above takes
+//! them).
 //! Closing is the app's (`nsh-base`'s components). A shown overlay's
 //! content goes in the Tab order where the app put it, after the view
 //! before it there ([`Core::order_overlays_for_tab`],
@@ -135,9 +137,23 @@ pub(super) struct CoreTooltip {
     content: Option<NodeId>,
 }
 
-/// The binding id of Escape while an overlay listens to `onCancel`: above
-/// any JS gives and any view's ([`crate::element::keys::FIRST_ID`] counts up).
+/// The binding id of Escape while an overlay listens to `onCancel`, in the
+/// main window ([`crate::ROOT_ID`]): above any JS gives and any view's
+/// ([`crate::element::keys::FIRST_ID`] counts up). The other windows'
+/// count down from it by their root's id ([`escape_binding`]).
 pub(super) const ESCAPE_BINDING: u32 = u32::MAX;
+
+/// The binding id of Escape in window `window` (its root node), derived
+/// from the window itself: a key the platform matched in a table since
+/// replaced still names the window it was pressed in. Node ids count up
+/// from [`crate::ROOT_ID`] and stay far below 2^31, and JS's binding ids
+/// are below [`crate::element::keys::FIRST_ID`] (2^31) while the views'
+/// count up from it, so these, counting down from `u32::MAX`, stay apart
+/// from both (`Core::keymap` checks it in debug builds).
+pub(super) fn escape_binding(window: NodeId) -> u32 {
+    debug_assert!(window >= crate::ROOT_ID);
+    ESCAPE_BINDING - (window - crate::ROOT_ID)
+}
 
 /// An overlay's own state.
 #[derive(Debug)]
@@ -256,17 +272,22 @@ pub(super) struct Overlays {
     pub(super) watched: Vec<(Key, NodeId)>,
     /// The root views overlays watching presses are shown in.
     pub(super) hosts: Vec<(Key, NodeId)>,
-    /// A shown overlay listens to `onCancel` and no dialog is shown above
-    /// its root view ([`Core::under_dialog`]): Escape is bound.
-    pub(super) cancel: bool,
-    /// One of those hears the back button too (it is not
-    /// `OverlayProp::EscapeOnly`): the root listens to it.
+    /// The windows (root nodes) showing an overlay that listens to
+    /// `onCancel` with no dialog shown above its root view
+    /// ([`Core::under_dialog`]), in id order: Escape is bound in each
+    /// ([`escape_binding`]).
+    pub(super) cancel: Vec<NodeId>,
+    /// One of those in the main window ([`crate::ROOT_ID`]) hears the back
+    /// button too (it is not `OverlayProp::EscapeOnly`): the root listens
+    /// to it. Back goes to the main window only: the mobile surfaces have
+    /// no other, and the desktops go back in a window of the app's own
+    /// without the root's `onBackPress`.
     pub(super) back: bool,
-    /// The keyboard focus is inside the top overlay listening to
-    /// `onCancel`, on a view whose `captureKeys` (or an enabled
+    /// The window whose top overlay listening to `onCancel` the keyboard
+    /// focus is inside, on a view whose `captureKeys` (or an enabled
     /// ancestor's within that overlay) takes Escape: the key is the
-    /// content's, so the overlay does not bind it (#2424).
-    pub(super) escape_to_focus: bool,
+    /// content's, so the overlay does not bind it there (#2424).
+    pub(super) escape_to_focus: Option<NodeId>,
     /// The anchors of the hints in the view listening to the pointer
     /// (desktops), checked by id.
     pub(super) hinting: Vec<(Key, NodeId)>,
@@ -929,7 +950,7 @@ impl<M: TextEngine> Core<M> {
             let need_watch = self.overlay_state.watch_dirty
                 || !self.overlay_state.watched.is_empty()
                 || !self.overlay_state.hosts.is_empty()
-                || self.overlay_state.cancel
+                || !self.overlay_state.cancel.is_empty()
                 || self.overlay_state.back;
             let need_hints =
                 self.overlay_state.hints_dirty || !self.overlay_state.hinting.is_empty();
@@ -1305,7 +1326,7 @@ impl<M: TextEngine> Core<M> {
         if do_watch {
             let mut watched: Vec<(Key, NodeId)> = Vec::new();
             let mut hosts: Vec<(Key, NodeId)> = Vec::new();
-            let mut cancel = false;
+            let mut cancel: Vec<NodeId> = Vec::new();
             let mut back = false;
             let dialogs = if self.overlay_state.shown_overlays.is_empty() {
                 Vec::new()
@@ -1328,8 +1349,13 @@ impl<M: TextEngine> Core<M> {
                 let cancels = node.events.contains(EventKind::Cancel)
                     && !state.closing
                     && !self.under_dialog(&dialogs, host);
-                cancel |= cancels;
-                back |= cancels && !state.escape_only;
+                if cancels {
+                    let window = self.window_of(key);
+                    if !cancel.contains(&window) {
+                        cancel.push(window);
+                    }
+                    back |= window == crate::ROOT_ID && !state.escape_only;
+                }
                 if !watching {
                     continue;
                 }
@@ -1359,6 +1385,7 @@ impl<M: TextEngine> Core<M> {
             let old = std::mem::take(&mut self.overlay_state.hosts);
             self.rewatch(&old, &hosts, watch::HOST);
             self.overlay_state.hosts = hosts;
+            cancel.sort_unstable();
             if cancel != self.overlay_state.cancel {
                 self.overlay_state.cancel = cancel;
                 // The root's table is made again.
@@ -2134,53 +2161,76 @@ impl<M: TextEngine> Core<M> {
         let _ = self.release(made.overlay);
     }
 
-    /// Escape's binding, while an overlay listens to `onCancel`. Hints
-    /// bind no key, as the desktops' tooltips take none: Escape does with
-    /// one shown what it does without it.
-    pub(super) fn overlay_key_binding(&self) -> Option<KeyBinding> {
-        // The focused content takes Escape itself: no binding above it.
-        if !self.overlay_state.cancel || self.overlay_state.escape_to_focus {
-            return None;
-        }
-        let escape = Keystroke::parse_with("escape", false).ok()?;
-        Some(KeyBinding::new(ESCAPE_BINDING, escape, When::Always, false))
+    /// The window whose Escape binding `binding` is ([`escape_binding`]):
+    /// the main window or one of the app's own open now. A window closed
+    /// since the key was matched is none: the id is no binding any more.
+    pub(super) fn escape_window(&self, binding: u32) -> Option<NodeId> {
+        let window = (ESCAPE_BINDING - binding).checked_add(crate::ROOT_ID)?;
+        (window == crate::ROOT_ID || self.window_ids.values().any(|(root, _)| *root == window))
+            .then_some(window)
     }
 
-    /// Whether the keyboard focus is inside the top shown overlay listening
-    /// to `onCancel` and it, or an enabled ancestor within that overlay,
-    /// captures Escape (`captureKeys`): the content, like an editor in a
-    /// popover, handles Escape first, as a focused element does on the
-    /// Web before the page's own handlers. Back and the screen reader's
-    /// escape gesture still cancel the overlay.
-    pub(super) fn focus_takes_escape(&self) -> bool {
-        if !self.overlay_state.cancel {
-            return false;
-        }
-        let Some((focus, focus_id)) = self.focus else {
-            return false;
+    /// Escape's bindings, one in each window showing an overlay that
+    /// listens to `onCancel`: it fires only for a key pressed there, as a
+    /// view's binding of its window does. Hints bind no key, as the
+    /// desktops' tooltips take none: Escape does with one shown what it
+    /// does without it.
+    pub(super) fn overlay_key_bindings(&self) -> Vec<KeyBinding> {
+        let Ok(escape) = Keystroke::parse_with("escape", false) else {
+            return Vec::new();
         };
+        self.overlay_state
+            .cancel
+            .iter()
+            .filter_map(|&window| {
+                // The focused content takes Escape itself: no binding above
+                // it in its window.
+                if self.overlay_state.escape_to_focus == Some(window) {
+                    return None;
+                }
+                let binding = KeyBinding::new(escape_binding(window), escape, When::Always, false);
+                // Without windows of the app's own there is one window,
+                // whatever the platform names it.
+                Some(if self.window_ids.is_empty() {
+                    binding
+                } else {
+                    binding.in_window(window)
+                })
+            })
+            .collect()
+    }
+
+    /// The window (root node) whose top shown overlay listening to
+    /// `onCancel` the keyboard focus is inside, when it, or an enabled
+    /// ancestor within that overlay, captures Escape (`captureKeys`): the
+    /// content, like an editor in a popover, handles Escape first, as a
+    /// focused element does on the Web before the page's own handlers.
+    /// Back and the screen reader's escape gesture still cancel the
+    /// overlay.
+    pub(super) fn focus_takes_escape(&self) -> Option<NodeId> {
+        if self.overlay_state.cancel.is_empty() {
+            return None;
+        }
+        let (focus, focus_id) = self.focus?;
         if self
             .nodes
             .get(focus as usize)
             .is_none_or(|n| n.id != focus_id)
         {
-            return false;
+            return None;
         }
-        let Some(top) = self.top_cancel_overlay(false) else {
-            return false;
-        };
-        let Ok(escape) = Keystroke::parse_with("escape", false) else {
-            return false;
-        };
+        let window = self.key_window(focus);
+        let top = self.top_cancel_overlay(window, false)?;
+        let escape = Keystroke::parse_with("escape", false).ok()?;
         // A native text input keeps its own keys and captures none.
         if self.nodes[focus as usize].kind == Kind::Input {
-            return false;
+            return None;
         }
         let mut key = focus;
         let mut captured = false;
         loop {
             if key == top {
-                return captured;
+                return captured.then_some(window);
             }
             let node = &self.nodes[key as usize];
             if !captured
@@ -2191,17 +2241,18 @@ impl<M: TextEngine> Core<M> {
                 captured = true;
             }
             if node.parent == NO_KEY {
-                return false;
+                return None;
             }
             key = node.parent;
         }
     }
 
-    /// The top shown overlay listening to `onCancel`, not on its way out
-    /// (`OverlayProp::Closing`), that no dialog is shown above
-    /// ([`Self::under_dialog`]); for `back`, not one that hears only
-    /// Escape (`OverlayProp::EscapeOnly`).
-    fn top_cancel_overlay(&self, back: bool) -> Option<Key> {
+    /// The top shown overlay of window `window` (its root node) listening
+    /// to `onCancel`, not on its way out (`OverlayProp::Closing`), that no
+    /// dialog is shown above ([`Self::under_dialog`]); for `back`, not one
+    /// that hears only Escape (`OverlayProp::EscapeOnly`). The windows
+    /// share one stack of shown overlays: those of the others are skipped.
+    fn top_cancel_overlay(&self, window: NodeId, back: bool) -> Option<Key> {
         if self.overlay_state.shown_overlays.is_empty() {
             return None;
         }
@@ -2213,6 +2264,7 @@ impl<M: TextEngine> Core<M> {
             .copied()
             .find(|&k| {
                 self.nodes[k as usize].events.contains(EventKind::Cancel)
+                    && self.window_of(k) == window
                     && self.overlay(k).is_some_and(|s| {
                         !s.closing
                             && !(back && s.escape_only)
@@ -2252,10 +2304,12 @@ impl<M: TextEngine> Core<M> {
             .any(|&dialog| dialog != host && self.is_ancestor(host, dialog))
     }
 
-    /// Escape, or the back button when `back`: `onCancel` of the top
-    /// overlay listening to it; whether one took it.
-    pub(super) fn overlay_cancel(&mut self, back: bool) -> bool {
-        let Some(key) = self.top_cancel_overlay(back) else {
+    /// Escape pressed in window `window` (its root node), or the back
+    /// button when `back` (the main window's, [`crate::ROOT_ID`]):
+    /// `onCancel` of that window's top overlay listening to it; whether
+    /// one took it.
+    pub(super) fn overlay_cancel(&mut self, window: NodeId, back: bool) -> bool {
+        let Some(key) = self.top_cancel_overlay(window, back) else {
             return false;
         };
         let id = self.nodes[key as usize].id;

@@ -3195,7 +3195,11 @@ fn timing_function(v: StyleValue<'_>) -> Result<[f32; 4], StyleError> {
                 .strip_prefix("cubic-bezier(")
                 .and_then(|a| a.strip_suffix(')'))
                 .ok_or(StyleError::InvalidValue)?;
-            let n: Vec<f32> = args.split(',').filter_map(css::number).collect();
+            let n: Vec<f32> = args
+                .split(',')
+                .map(css::number)
+                .collect::<Option<_>>()
+                .ok_or(StyleError::InvalidValue)?;
             let [a, b, c, d] = n.as_slice() else {
                 return Err(StyleError::InvalidValue);
             };
@@ -3237,7 +3241,7 @@ pub(crate) fn spring_of(
 
 /// `transitionProperty`: CSS property names, mapped to the groups that
 /// transition natively.
-fn transition_properties(s: &str) -> Option<TransitionProps> {
+pub(crate) fn transition_properties(s: &str) -> Option<TransitionProps> {
     let mut bits = 0;
     for name in s.split(',').map(str::trim) {
         bits |= match name {
@@ -5639,6 +5643,15 @@ mod tests {
         .unwrap();
         let t = s.view.transition.unwrap();
         assert_eq!((t.easing, t.spring), ([0.3, 1.25, 0.6, 1.0], None));
+        for bad in [
+            "cubic-bezier(0.4, 0, , 0.2, 1)",
+            "cubic-bezier(0.4, 0, 0.2, 1,)",
+            "cubic-bezier(0.4, oops, 0, 0.2, 1)",
+        ] {
+            for key in ["transitionTimingFunction", "animationTimingFunction"] {
+                assert!(s.set(key, Str(bad)).is_err(), "{key}: {bad}");
+            }
+        }
     }
 
     #[test]

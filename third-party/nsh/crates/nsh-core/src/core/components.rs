@@ -9382,8 +9382,10 @@ impl<M: TextEngine> Core<M> {
                 if binding < crate::element::keys::FIRST_ID {
                     return false;
                 }
-                if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_cancel(false);
+                // Escape in a window showing an overlay listening to
+                // `onCancel`: that window's top one hears it.
+                if let Some(window) = self.escape_window(binding) {
+                    self.overlay_cancel(window, false);
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -9455,8 +9457,9 @@ impl<M: TextEngine> Core<M> {
                 true
             }
             EventKind::BackPress if id == crate::ROOT_ID => {
-                // The top overlay listening to it takes it first.
-                if self.overlay_cancel(true) {
+                // The main window's top overlay listening to it takes it
+                // first.
+                if self.overlay_cancel(crate::ROOT_ID, true) {
                     return true;
                 }
                 let listeners = self.components.executor.back.borrow().newest_first();
@@ -9878,7 +9881,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: has_keys || self.components.js_keys || self.overlay_state.cancel,
+            enabled: has_keys || self.components.js_keys || !self.overlay_state.cancel.is_empty(),
         });
     }
 
@@ -9886,8 +9889,8 @@ impl<M: TextEngine> Core<M> {
     /// may fire wins, so a view's wins over JS's of the same keystroke).
     fn keymap(&self) -> Arc<crate::keymap::Keymap> {
         let mut keys = self.components.executor.keys.borrow_mut();
-        let overlay = self.overlay_key_binding();
-        if keys.list.is_empty() && overlay.is_none() {
+        let overlay = self.overlay_key_bindings();
+        if keys.list.is_empty() && overlay.is_empty() {
             keys.unplaced = false;
             keys.clear_host_windows();
             return self.components.js_keymap.clone();
@@ -9897,10 +9900,17 @@ impl<M: TextEngine> Core<M> {
             keys.bindings(|owner| self.host_and_window_of_owner(owner))
         };
         drop(keys);
+        // The overlays' Escape ids, counting down from `u32::MAX` by window
+        // ([`super::overlay::escape_binding`]), stay above the views', which
+        // count up from 2^31.
+        debug_assert!({
+            let highest_view = views.iter().chain(&typed).map(|v| v.id).max();
+            overlay.iter().all(|o| highest_view < Some(o.id))
+        });
         // JS's first, then the views', where the newest that may fire wins:
         // a focused component's keys win over the app's. Bindings
         // `OverFocused::Always` come after both, so they win over the components';
-        // the overlay's Escape (a popup closing) stays last.
+        // the overlays' Escape (a popup closing) stays last.
         let js = self.components.js_keymap.bindings();
         let bindings = js
             .iter()

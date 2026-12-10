@@ -31,6 +31,7 @@ use std::rc::Rc;
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
     AttributedText, Bounds, LayoutAnimation, Matrix, Points, TransformKind, ViewKind, ViewStyle,
+    canvas::Damage,
     transition::{self, Extra},
 };
 
@@ -308,10 +309,80 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         // Text and canvas drawings may use the style (tint).
         view.redraw();
     }
+    // Endless keyframes are cosmetic drawing work. While the view cannot
+    // be seen, park the run without touching its wall-clock start: logical
+    // time continues, no display frame is demanded, and `shown` wakes it at
+    // the true phase when the view is visible again.
+    if deadline.is_none() && !step.finished && !step.removed && !view.shown() {
+        let Ok(mounter) = surface.mounter.try_borrow() else {
+            return Next::Frame;
+        };
+        if mounter.views.get(&view.id()) == Some(view) {
+            if let Some(live) = view.state_mut().live.as_deref_mut() {
+                live.set_ticking(false);
+            }
+            mounter.draw_when_shown(view, Damage::All);
+        } else {
+            // A deleted view leaves the mounter before its removal
+            // animation starts. Once only endless keyframes are left, they
+            // must not keep it (or display frames) alive.
+            view.state_mut().live = None;
+        }
+        return Next::Done;
+    }
     match deadline {
         _ if step.finished => Next::Done,
         Some(ms) => Next::At(ms / 1000.0),
         None => Next::Frame,
+    }
+}
+
+/// `view` can be seen again after its endless keyframes were parked while
+/// hidden: step once at the true wall-clock time, paint that phase at once,
+/// and reattach the frame callback.
+pub(crate) fn shown(view: &NshView) {
+    let parked = view
+        .state()
+        .live
+        .as_ref()
+        .is_some_and(|live| !live.ticking() && !live.idle());
+    if !parked {
+        return;
+    }
+    let Some(surface) = view.surface() else {
+        return;
+    };
+    let now = objc2_quartz_core::CACurrentMediaTime() * 1000.0;
+    let step = {
+        let mut state = view.state_mut();
+        let state = &mut *state;
+        let Some(mut live) = state.live.take() else {
+            return;
+        };
+        let was_none = state.style.is_none();
+        let style = state.style.get_or_insert_with(Box::default);
+        let step = live.step(now, &mut state.frame, style);
+        if was_none && !step.restyled {
+            state.style = None;
+        }
+        if !live.idle() {
+            state.live = Some(live);
+        }
+        step
+    };
+    if step.removed {
+        view.unparent();
+        return;
+    }
+    view.moved();
+    if step.resized {
+        crate::shader::resized(&surface, view);
+    }
+    if step.restyled {
+        view.redraw();
+    }
+    if !step.finished {
+        animate(&surface, view, |_| {});
     }
 }
 

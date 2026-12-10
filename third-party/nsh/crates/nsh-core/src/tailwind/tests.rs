@@ -1111,8 +1111,107 @@ fn transitions_and_animations() {
         .transition
         .unwrap();
     assert_eq!((t.easing, t.spring), ([0.3, 1.25, 0.6, 1.0], None));
+    // An argument that is not a number is not skipped over: it makes the
+    // curve invalid, even with four numbers around it.
+    for unknown in [
+        "ease-[cubic-bezier(0.4,0,,0.2,1)]",
+        "ease-[cubic-bezier(0.4,0,0.2,1,)]",
+        "ease-[cubic-bezier(0.4,oops,0,0.2,1)]",
+    ] {
+        let list = parse(&themed(), unknown);
+        assert_eq!(list.unknown(), [Box::<str>::from(unknown)], "{unknown}");
+    }
     let s = styled("animate-spin");
     assert_eq!(s.view.animation.unwrap().keyframes, Keyframes::Spin);
+}
+
+#[test]
+fn arbitrary_transition_properties() {
+    use crate::effects::TransitionProps;
+
+    let t = styled("transition-[transform,box-shadow]")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(t.duration, 150.0);
+    assert!(t.properties.has(TransitionProps::TRANSFORM));
+    assert!(t.properties.has(TransitionProps::SHADOW));
+    assert!(!t.properties.has(TransitionProps::COLORS));
+    assert!(!t.properties.has(TransitionProps::OPACITY));
+    assert!(!t.properties.has(TransitionProps::FILTER));
+
+    // Underscores decode to spaces inside arbitrary values and combine with duration/ease/delay.
+    let t = styled("transition-[transform,_box-shadow] duration-200 ease-out delay-50")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(t.duration, 200.0);
+    assert_eq!(t.delay, 50.0);
+    assert_eq!(t.easing, [0.0, 0.0, 0.2, 1.0]);
+    assert!(t.properties.has(TransitionProps::TRANSFORM));
+    assert!(t.properties.has(TransitionProps::SHADOW));
+    assert!(!t.properties.has(TransitionProps::COLORS));
+
+    // Properties previously only reachable via inline `transitionProperty`.
+    let t = styled("transition-[clip-path]").view.transition.unwrap();
+    assert_eq!(t.properties, TransitionProps(TransitionProps::CLIP_PATH));
+
+    let t = styled("transition-[mask-image]").view.transition.unwrap();
+    assert_eq!(t.properties, TransitionProps(TransitionProps::MASK));
+
+    let t = styled("transition-[filter]").view.transition.unwrap();
+    assert_eq!(t.properties, TransitionProps(TransitionProps::FILTER));
+
+    let t = styled("transition-[border-radius,opacity]")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(
+        t.properties,
+        TransitionProps(TransitionProps::SHAPE | TransitionProps::OPACITY)
+    );
+
+    // Later arbitrary utility overrides earlier `transition-all`.
+    let t = styled("transition-all transition-[transform,box-shadow]")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(
+        t.properties,
+        TransitionProps(TransitionProps::TRANSFORM | TransitionProps::SHADOW)
+    );
+
+    // `none` or non-animatable properties clear the transition.
+    assert!(
+        styled("transition-all transition-[none]")
+            .view
+            .transition
+            .is_none()
+    );
+    assert!(
+        styled("transition-all transition-[pointer-events]")
+            .view
+            .transition
+            .is_none()
+    );
+    assert!(
+        styled("transition-[transform,box-shadow] transition-none")
+            .view
+            .transition
+            .is_none()
+    );
+
+    for unknown in [
+        "transition-[]",
+        "transition-[bogus]",
+        "transition-[transform,bogus]",
+        "transition-[transform,]",
+        "-transition-[transform]",
+        "transition-foo",
+    ] {
+        let list = parse(&themed(), unknown);
+        assert_eq!(list.unknown(), [Box::<str>::from(unknown)], "{unknown}");
+    }
 }
 
 #[test]

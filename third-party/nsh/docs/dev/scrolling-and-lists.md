@@ -139,6 +139,12 @@
   in one cell at most, so its elements exist once: a cell whose row went shows the row now at its old index, unless
   that row came there with its own cell; then a component's list lets its content go before it reads there, and it is
   the first cell a new row takes.
+- **Hidden lists**: a list under `display: none`, on it or on any view above it, is not updated (`Core::update_list`
+  returns at `Core::displays_none`): it keeps its window, its bound cells and its rows' sizes until it shows again.
+  `displays_none` looks across layout roots, as a page of a navigation stack is one: tabs that keep their stacks
+  mounted hide the stack, and its pages are laid out at the hidden stack's size of none. Updated there, a list would
+  take that for its viewport and width, let its cells go and measure its rows at no width (a row as tall as a share
+  of its width, a picture's, at none), and keep those sizes once the tab shows again.
 - **Kept rows**: a row holding the keyboard focus, an open overlay (a row's menu or popover; not a hint) or an end of
   a text selection stays bound wherever the list scrolls, so the field keeps the focus and the menu stays open
   (`Core::sync_kept`, each commit before the lists update). Once none is left in it, the row is recycled as any other.

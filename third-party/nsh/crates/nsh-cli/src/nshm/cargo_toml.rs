@@ -295,9 +295,133 @@ pub(crate) fn without_dependency(text: &str, package: &str) -> Option<String> {
     found.then(|| out.join("\n") + "\n")
 }
 
+/// The manifest `text` with its requirements on `crates` (nsh's own
+/// crates) that `version` does not meet raised to `version`'s
+/// `major.minor`, in every dependency table (`[dependencies]`,
+/// `[target.'…'.dependencies]`, `[workspace.dependencies]`, dev and build),
+/// written as a string or an inline table's `version`; with what changed as
+/// `name old -> new`. `None` when nothing needs raising. A crate taken by
+/// path or Git without a version is left as it is.
+pub(crate) fn with_nsh_raised(
+    text: &str,
+    crates: &[&str],
+    version: &semver::Version,
+) -> Option<(String, Vec<String>)> {
+    let wanted = format!("{}.{}", version.major, version.minor);
+    let mut table = String::new();
+    let mut out = Vec::new();
+    let mut raised = Vec::new();
+    for (t, lines) in entries(text) {
+        if t.starts_with('[') {
+            table = t
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(['[', ']'])
+                .to_owned();
+        }
+        let in_deps = table.ends_with("dependencies");
+        let key = t.split(['=', ' ']).next().unwrap_or("");
+        let req = if !in_deps || !crates.contains(&key) {
+            None
+        } else if let Some(v) = t.split_once('=').map(|(_, v)| v.trim()) {
+            if v.starts_with('"') {
+                v.split('"').nth(1).map(str::to_owned)
+            } else {
+                toml_value(v.trim_start_matches('{'), "version")
+                    .map(|v| v.trim_matches('"').to_owned())
+            }
+        } else {
+            None
+        };
+        let stale = req
+            .as_deref()
+            .filter(|r| semver::VersionReq::parse(r).is_ok_and(|parsed| !parsed.matches(version)));
+        match stale {
+            Some(old) => {
+                let quoted = format!("\"{old}\"");
+                let mut done = false;
+                for l in lines {
+                    if !done && l.contains(&quoted) {
+                        out.push(l.replacen(&quoted, &format!("\"{wanted}\""), 1));
+                        done = true;
+                    } else {
+                        out.push(l.to_owned());
+                    }
+                }
+                if done {
+                    raised.push(format!("{key} {old} -> {wanted}"));
+                }
+            }
+            None => out.extend(lines.iter().map(|l| (*l).to_owned())),
+        }
+    }
+    if raised.is_empty() {
+        return None;
+    }
+    let mut new = out.join("\n");
+    if text.ends_with('\n') {
+        new.push('\n');
+    }
+    Some((new, raised))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nsh_crates_are_raised_to_this_nsh() {
+        let version = semver::Version::new(0, 9, 0);
+        let text = "[package]\nname = \"app\"\nversion = \"0.8.0\"\n\n[dependencies]\nnsh-core = \"0.8.0\"\nnsh-icon = \"0.2.3\"\nnsh-base = { version = \"^0.8\", features = [\"a\"] }\nnsh-js = { path = \"../js\" }\n\n[target.'cfg(unix)'.dependencies]\nnsh-macros = \"0.9\"\n\n[dev-dependencies]\nnsh-testing = \"0.7\"\n";
+        let (new, raised) = with_nsh_raised(
+            text,
+            &[
+                "nsh-core",
+                "nsh-base",
+                "nsh-js",
+                "nsh-macros",
+                "nsh-testing",
+            ],
+            &version,
+        )
+        .unwrap();
+        assert!(new.contains("nsh-core = \"0.9\"\n"), "{new}");
+        assert!(new.contains("nsh-icon = \"0.2.3\""), "{new}");
+        assert!(
+            new.contains("nsh-base = { version = \"0.9\", features = [\"a\"] }"),
+            "{new}"
+        );
+        assert!(new.contains("nsh-js = { path = \"../js\" }"), "{new}");
+        assert!(new.contains("nsh-macros = \"0.9\""), "{new}");
+        assert!(new.contains("nsh-testing = \"0.9\""), "{new}");
+        // The package's own version is not a dependency.
+        assert!(
+            new.contains("version = \"0.8.0\"\n\n[dependencies]"),
+            "{new}"
+        );
+        assert_eq!(
+            raised,
+            [
+                "nsh-core 0.8.0 -> 0.9",
+                "nsh-base ^0.8 -> 0.9",
+                "nsh-testing 0.7 -> 0.9"
+            ]
+        );
+        assert!(with_nsh_raised(&new, &["nsh-core"], &version).is_none());
+    }
+
+    #[test]
+    fn workspace_dependencies_are_raised() {
+        let version = semver::Version::new(0, 9, 1);
+        let text = "[workspace]\nmembers = [\"a\"]\n\n[workspace.dependencies]\nnsh-core = { version = \"0.8\",\n  default-features = false }\n";
+        let (new, _) = with_nsh_raised(text, &["nsh-core"], &version).unwrap();
+        assert!(
+            new.contains("nsh-core = { version = \"0.9\",\n  default-features = false }"),
+            "{new}"
+        );
+    }
 
     #[test]
     fn the_app_crate_depends_on_the_nshm() {

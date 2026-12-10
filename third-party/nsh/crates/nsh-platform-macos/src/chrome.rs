@@ -28,6 +28,9 @@
 //!   System Settings (`AppleActionOnDoubleClick`: zoom, minimize or
 //!   nothing). A single click without dragging reaches the app on release,
 //!   so overlays can close. This works with the system's title bar too.
+//!   The window server ignores that drag for a non-activating panel, so
+//!   such a panel follows the pointer itself, its top kept below the menu
+//!   bar as the window server keeps a window's.
 //! - **Menus** are `NSMenu`s: the application menu is the app's main menu
 //!   (its first submenu is the app menu, which AppKit titles with the app's
 //!   name), context menus pop up in the root view. Items with a role use
@@ -1274,9 +1277,97 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
             _ => window.zoom(None),
         }
     } else {
-        window.performWindowDragWithEvent(event);
+        drag_window(surface, &window, event);
     }
     true
+}
+
+/// Moves `window` with the pointer from `event`, a press on a drag region or its
+/// first drag past the slop.
+///
+/// AppKit's `performWindowDragWithEvent:` moves the window as its title bar
+/// does (snapping, Spaces, kept below the menu bar), except for a
+/// non-activating panel: the window server ignores drags started from a
+/// `LeftMouseDragged` event on a `NonactivatingPanel` whether the app is
+/// active or not, and the panel would not move at all (#4476). Movable
+/// non-activating panels therefore follow the pointer themselves
+/// ([`PanelDrag`]) from the drags AppKit keeps delivering to the pressed
+/// window, with no tracking loop of its own, so timers, redraws and the
+/// release still reach the app.
+pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent) {
+    if !follows_pointer_itself(window.styleMask()) {
+        window.performWindowDragWithEvent(event);
+        return;
+    }
+    if !window.isMovable() {
+        return;
+    }
+    let drag = PanelDrag {
+        window: window.retain(),
+        origin: window.frame().origin,
+        mouse: NSEvent::mouseLocation(),
+    };
+    *surface.input.panel_drag.borrow_mut() = Some(drag);
+}
+
+/// Whether a window with `style` is moved by [`PanelDrag`] rather than by the
+/// window server.
+fn follows_pointer_itself(style: NSWindowStyleMask) -> bool {
+    style.contains(NSWindowStyleMask::NonactivatingPanel)
+}
+
+/// A non-activating panel being dragged ([`drag_window`]).
+pub(crate) struct PanelDrag {
+    window: Retained<NSWindow>,
+    /// The window's origin and the pointer (screen coordinates) when it
+    /// started.
+    origin: NSPoint,
+    mouse: NSPoint,
+}
+
+impl PanelDrag {
+    /// The pointer moved: the window follows it, its top kept below the menu
+    /// bar of the screen the pointer is on (the window server keeps a
+    /// dragged window there too). The pointer stays on a screen, so the part
+    /// of the window it holds does as well. False when the button is no
+    /// longer down and the drag is over.
+    pub(crate) fn moved(&self, mtm: MainThreadMarker) -> bool {
+        if NSEvent::pressedMouseButtons() & 1 == 0 {
+            return false;
+        }
+        let mouse = NSEvent::mouseLocation();
+        let frame = self.window.frame();
+        let target = NSPoint::new(
+            self.origin.x + (mouse.x - self.mouse.x),
+            self.origin.y + (mouse.y - self.mouse.y),
+        );
+        let area = NSScreen::screens(mtm)
+            .iter()
+            .find(|screen| contains(screen.frame(), mouse))
+            .or_else(|| self.window.screen())
+            .map(|screen| screen.visibleFrame());
+        let target = area.map_or(target, |area| below_menu_bar(target, frame.size, area));
+        if target.x != frame.origin.x || target.y != frame.origin.y {
+            self.window.setFrameOrigin(target);
+        }
+        true
+    }
+}
+
+/// Whether `rect` holds `point`, its edges included: the pointer's location
+/// reaches a screen's top edge.
+fn contains(rect: NSRect, point: NSPoint) -> bool {
+    point.x >= rect.origin.x
+        && point.x <= rect.origin.x + rect.size.width
+        && point.y >= rect.origin.y
+        && point.y <= rect.origin.y + rect.size.height
+}
+
+/// `origin`, lowered so a window of `size` there has its top inside `area`,
+/// a screen's visible frame (below its menu bar).
+fn below_menu_bar(origin: NSPoint, size: NSSize, area: NSRect) -> NSPoint {
+    let top = area.origin.y + area.size.height - size.height;
+    NSPoint::new(origin.x, origin.y.min(top))
 }
 
 // --- Menus ------------------------------------------------------------------------------
@@ -1642,7 +1733,8 @@ fn key_equivalent(shortcut: &Shortcut) -> (String, NSEventModifierFlags) {
         Key::Enter => "\r".to_owned(),
         Key::Escape => "\u{1b}".to_owned(),
         Key::Tab => "\t".to_owned(),
-        Key::Backspace => "\u{8}".to_owned(),
+        // AppKit's Backspace key sends NSDeleteCharacter (0x7F), not ASCII BS.
+        Key::Backspace => "\u{7f}".to_owned(),
         Key::Space => " ".to_owned(),
         // AppKit's function key characters (NSUpArrowFunctionKey, ...).
         Key::Up => function(0xF700),
@@ -2221,5 +2313,77 @@ mod tests {
         );
         assert_eq!(equivalent("mod+plus").0, "=");
         assert_eq!(equivalent("cmd+pagedown").0, "\u{f72d}");
+    }
+
+    #[test]
+    fn backspace_shortcut_uses_ns_delete_character() {
+        let equivalent = |text: &str| key_equivalent(&Shortcut::parse(text, true).unwrap());
+        // AppKit's physical Backspace/Delete key sends NSDeleteCharacter (0x7F).
+        assert_eq!(
+            equivalent("mod+backspace"),
+            ("\u{7f}".to_owned(), NSEventModifierFlags::Command)
+        );
+        assert_eq!(
+            equivalent("backspace"),
+            ("\u{7f}".to_owned(), NSEventModifierFlags::empty())
+        );
+        // Forward Delete remains NSDeleteFunctionKey (0xF728), distinct from Backspace.
+        assert_eq!(
+            equivalent("cmd+delete"),
+            ("\u{f728}".to_owned(), NSEventModifierFlags::Command)
+        );
+    }
+
+    #[test]
+    fn only_nonactivating_panels_follow_the_pointer_itself() {
+        let panel = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        assert!(follows_pointer_itself(panel));
+        let utility_panel =
+            NSWindowStyleMask::UtilityWindow | NSWindowStyleMask::NonactivatingPanel;
+        assert!(follows_pointer_itself(utility_panel));
+        assert!(follows_pointer_itself(
+            NSWindowStyleMask::NonactivatingPanel
+        ));
+        let titled = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
+        assert!(!follows_pointer_itself(titled));
+        assert!(!follows_pointer_itself(NSWindowStyleMask::Borderless));
+        assert!(!follows_pointer_itself(NSWindowStyleMask::UtilityWindow));
+    }
+
+    #[test]
+    fn a_dragged_panel_stays_below_the_menu_bar() {
+        // A 1440x900 screen with a 24pt menu bar and the Dock at the bottom.
+        let area = NSRect::new(NSPoint::new(0.0, 70.0), NSSize::new(1440.0, 806.0));
+        let size = NSSize::new(300.0, 200.0);
+        let at = |x, y| below_menu_bar(NSPoint::new(x, y), size, area);
+        assert_eq!(at(100.0, 100.0), NSPoint::new(100.0, 100.0));
+        // Up into the menu bar: its top stops below it.
+        assert_eq!(at(100.0, 800.0), NSPoint::new(100.0, 676.0));
+        // Sideways and down it follows the pointer, which stays on a screen
+        // (another may be there).
+        assert_eq!(at(-150.0, 10.0), NSPoint::new(-150.0, 10.0));
+        assert_eq!(at(1300.0, 676.0), NSPoint::new(1300.0, 676.0));
+        // A second screen above the first.
+        let above = NSRect::new(NSPoint::new(0.0, 900.0), NSSize::new(1920.0, 1056.0));
+        assert_eq!(
+            below_menu_bar(NSPoint::new(0.0, 1900.0), size, above),
+            NSPoint::new(0.0, 1756.0)
+        );
+        // Taller than the area: its top still stays in.
+        let tall = NSSize::new(300.0, 1000.0);
+        assert_eq!(
+            below_menu_bar(NSPoint::new(0.0, 0.0), tall, area),
+            NSPoint::new(0.0, -124.0)
+        );
+    }
+
+    #[test]
+    fn a_screen_holds_points_on_its_edges() {
+        let rect = NSRect::new(NSPoint::new(-100.0, 0.0), NSSize::new(100.0, 50.0));
+        assert!(contains(rect, NSPoint::new(-100.0, 0.0)));
+        assert!(contains(rect, NSPoint::new(-0.5, 49.5)));
+        assert!(contains(rect, NSPoint::new(0.0, 50.0)));
+        assert!(!contains(rect, NSPoint::new(0.5, 10.0)));
+        assert!(!contains(rect, NSPoint::new(-50.0, 50.5)));
     }
 }

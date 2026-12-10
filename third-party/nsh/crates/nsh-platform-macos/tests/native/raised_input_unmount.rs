@@ -39,8 +39,11 @@ fn Pages() -> impl IntoElement {
     // The parent stays; only its keyed child is replaced.
     view().flex_1().p_4().child(dynamic(move || {
         let n = page.get();
-        let fade =
-            MotionSpec::new(KeyframeTiming::new(400.0)).values(MotionChannel::Opacity, [0.0, 1.0]);
+        // It slides as it fades: an identity transform (opacity alone)
+        // leaves the pad in the input, and only a moving page lifts it.
+        let fade = MotionSpec::new(KeyframeTiming::new(400.0))
+            .values(MotionChannel::Opacity, [0.0, 1.0])
+            .values(MotionChannel::TranslateY, [16.0, 0.0]);
         view()
             .key(format!("page-{n}"))
             .test_id(&format!("page-{n}"))

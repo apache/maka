@@ -796,7 +796,7 @@ running app with the platform's own input. `app` is that app, at once: nothing w
 - `--target`, `--trace`, `--fps`, `--display` and `--foreground` set up an app a test opens, and don't go with
   `--attach`.
 
-The macOS, Linux, Windows and GPUI development hosts take attached steps. The other hosts (iOS, Android, the
+The macOS, Linux, Windows, GPUI and iOS development hosts take attached steps. The other hosts (Android, the
 terminal and the browser) say that they take none.
 
 Only this machine can drive a session. The dev server takes attached steps on loopback only, refuses any web page

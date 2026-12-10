@@ -556,7 +556,33 @@ pub(crate) fn event(message: impl Display) {
 
 /// `warn message`.
 pub(crate) fn warn(message: impl Display) {
+    if let Some(captured) = &mut *CAPTURED.lock().unwrap_or_else(|e| e.into_inner()) {
+        captured.push(message.to_string());
+        return;
+    }
     print(&tagged(&yellow("warn"), &message.to_string()));
+}
+
+/// The warnings [`warn`] keeps instead of printing them, after
+/// [`capture_warnings`]: a command that reports in JSON
+/// (`nsh check --format json`) reports them there.
+static CAPTURED: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// Keeps the warnings from now on for [`take_warnings`].
+pub(crate) fn capture_warnings() {
+    CAPTURED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Vec::new);
+}
+
+/// The warnings kept since [`capture_warnings`]; they print again after.
+pub(crate) fn take_warnings() -> Vec<String> {
+    CAPTURED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default()
 }
 
 /// `error message`.

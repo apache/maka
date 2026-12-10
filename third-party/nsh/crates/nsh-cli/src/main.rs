@@ -287,6 +287,11 @@ enum Command {
         /// The `tsc` to run instead of the pinned TypeScript 7.
         #[arg(long, env = "NSH_TSC")]
         tsc: Option<PathBuf>,
+        /// `json`: print every diagnostic (type errors, the source checks'
+        /// warnings, what stopped the check) as one JSON document on
+        /// stdout, with stable codes and positions, for agents and CI.
+        #[arg(long, value_enum, default_value_t)]
+        format: check::Format,
         /// Further arguments for `tsc` (after `--`).
         #[arg(last = true)]
         args: Vec<String>,
@@ -476,7 +481,9 @@ enum Command {
     /// `nsh.json` accept, and lock them in `nsh.lock` (all of them, or
     /// those named), as `cargo update` does. A requirement on nsh's own
     /// nshm (such as nsh-extra) that this nsh has outgrown is first raised
-    /// to this nsh's version, as that is the only one to take.
+    /// to this nsh's version, as that is the only one to take; so are the
+    /// app's own crates' requirements on nsh's crates (`nsh-core = "0.8"`
+    /// becomes `"0.9"` with nsh 0.9) when no nshm are named.
     Update {
         /// The nshm to update, by package name (default: all).
         names: Vec<String>,
@@ -906,7 +913,21 @@ fn main() -> ExitCode {
     let cli = Cli::parse_from(args);
     ui::init(cli.verbose);
     logger::init();
+    let json_check = matches!(
+        cli.command,
+        Command::Check {
+            format: check::Format::Json,
+            ..
+        }
+    );
+    if json_check {
+        check::collect();
+    }
     let result = run(cli.command);
+    if json_check {
+        ui::exit_if_stopped();
+        return check::finish(&result);
+    }
     // A signal stopped the command (`ui::Stoppable`): it ends as the signal
     // would have, and what failed as it stopped (a tool it interrupted) is
     // no news.
@@ -1322,7 +1343,9 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             release,
             split,
         } => build::build(&entry, &out, release, split),
-        Command::Check { entry, tsc, args } => check::check(&entry, tsc.as_deref(), &args),
+        Command::Check {
+            entry, tsc, args, ..
+        } => check::check(&entry, tsc.as_deref(), &args),
         Command::Test {
             path,
             entry,

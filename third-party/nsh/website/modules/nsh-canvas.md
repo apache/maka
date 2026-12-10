@@ -301,4 +301,4 @@ On the web, the image fits the browser's canvas limit as well (Safari on iOS and
 
 ## Not supported
 
-Pixel access (`getImageData`, `putImageData`), `filter` and SVG images are not available. An invalid color or font drops that one operation, as in HTML Canvas.
+Pixel access (`getImageData`, `putImageData`) and `filter` are not available. An invalid color or font drops that one operation, as in HTML Canvas.

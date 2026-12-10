@@ -301,4 +301,4 @@ url.set(URL.createObjectURL(png)); // <Image src={url()} />, or its bytes: await
 
 ## 不支持的功能
 
-不支持像素访问（`getImageData`、`putImageData`）、`filter` 和 SVG 图片。与 HTML Canvas 一样，无效的颜色或字体只会让那一个操作被丢弃。
+不支持像素访问（`getImageData`、`putImageData`）和 `filter`。与 HTML Canvas 一样，无效的颜色或字体只会让那一个操作被丢弃。

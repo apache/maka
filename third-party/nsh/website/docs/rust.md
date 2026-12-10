@@ -645,8 +645,10 @@ values of the light appearance, `dark` those of the dark one, and `theme` those 
 - Values are written as in CSS. Colors are any CSS color (`#7c3aed`, `rgb(…)`, `hsl(…)`, `oklch(…)`, `white`),
   `color-mix(in oklab, var(--primary) 80%, white)`, or another token of the same appearance, `var(--primary)` (with a
   fallback: `var(--brand, #7c3aed)`). Numbers and lengths are `rem` (16 points), `px` (points), plain numbers,
-  `var(--radius)` (with a fallback: `var(--radius-sm, 4px)`), or `calc()` with `+`, `-`, `*`, and `/` (such as
-  `calc(var(--radius) - 4px)`). Fonts are font family lists:
+  `var(--radius)` (with a fallback: `var(--radius-sm, 4px)`), or `calc()` with `+`, `-`, `*`, `/` and the comparison
+  functions `min()`, `max()` and `clamp()` (such as `calc(var(--radius) - 4px)` or `max(var(--radius) - 8px, 0px)`,
+  which stops at zero). A `font-*` name is a font, but for `font-weight-*`, a number as in Tailwind 4
+  (`"font-weight-medium": "500"`). Fonts are font family lists:
   the first family that is not a generic one is used, and a generic first family (`system-ui`, `sans-serif`) is the
   system font.
 - **Your own tokens.** Any other name is a token of the app, as a variable in Tailwind's `@theme` is: `"up"` above is

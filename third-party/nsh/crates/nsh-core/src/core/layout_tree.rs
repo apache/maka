@@ -231,6 +231,9 @@ pub(crate) struct LayoutTree<C> {
     /// How many layouts were computed rather than taken from a cache
     /// ([`crate::WorkCounts::layouts`]).
     pub(super) computed: u64,
+    /// How many layouts were asked of the cache, computed or not
+    /// ([`crate::WorkCounts::layout_cache_hits`]).
+    pub(super) lookups: u64,
 }
 
 /// Number of sets in [`LayoutTree::shared`]: 128 sets × 4 ways = 512 cached
@@ -276,6 +279,7 @@ impl<C> LayoutTree<C> {
             default_style: Rc::new(crate::style::unstyled_layout()),
             baseline_nodes: 0,
             computed: 0,
+            lookups: 0,
         }
     }
 
@@ -1732,6 +1736,7 @@ where
             return compute_hidden_layout(self, node);
         }
         let keyed = self.keyed(node, inputs);
+        self.tree.lookups += 1;
         let output = compute_cached_layout(self, node, keyed, |view, node, _| {
             view.tree.computed += 1;
             if let Some(grid) = view.tree.grid() {

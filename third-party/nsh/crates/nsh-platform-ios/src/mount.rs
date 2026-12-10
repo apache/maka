@@ -758,8 +758,17 @@ pub(crate) struct Mounter {
     animated_backdrop: Option<(NodeId, Option<Color>)>,
     /// The current backdrop candidate waiting for a finite native animation.
     backdrop_waiting: Option<NodeId>,
-    /// Views with animated bindings, re-evaluated when values change.
-    animated: Vec<NodeId>,
+    /// Reverse index from animation node id to views that bind it.
+    anim_node_views: rustc_hash::FxHashMap<nsh_core::animation::NodeId, Vec<NodeId>>,
+    /// Views whose animated bindings need evaluation on the next [`Mounter::apply_animations`].
+    dirty_animated: rustc_hash::FxHashSet<NodeId>,
+    /// Reverse index from sticky offset animation node id to list views pinning it.
+    sticky_node_lists: rustc_hash::FxHashMap<nsh_core::animation::NodeId, Vec<NodeId>>,
+    /// List views whose animated sticky offset changed since the last [`Mounter::apply_animations`].
+    dirty_sticky_anim: rustc_hash::FxHashSet<NodeId>,
+    /// Reusable scratch buffers for [`Mounter::apply_animations`].
+    anim_scratch_nodes: Vec<nsh_core::animation::NodeId>,
+    anim_scratch_views: Vec<NodeId>,
     /// Image views waiting for their frame before loading.
     pending_images: Vec<NodeId>,
     /// The display scale images were last requested at.
@@ -949,7 +958,12 @@ impl Mounter {
             mounted_viewport,
             animated_backdrop: None,
             backdrop_waiting: None,
-            animated: Vec::new(),
+            anim_node_views: rustc_hash::FxHashMap::default(),
+            dirty_animated: rustc_hash::FxHashSet::default(),
+            sticky_node_lists: rustc_hash::FxHashMap::default(),
+            dirty_sticky_anim: rustc_hash::FxHashSet::default(),
+            anim_scratch_nodes: Vec::new(),
+            anim_scratch_views: Vec::new(),
             pending_images: Vec::new(),
             image_scale: 0.0,
             animator: Animator::new(&target),
@@ -1161,6 +1175,7 @@ impl Mounter {
                 (slot.parent == Some(nsh_core::ROOT_ID) && std::ptr::eq(slot.native.view(), &*view))
                     .then_some((id, slot))
             });
+        let mounted = candidate.is_some();
         let (color, waiting) = candidate.map_or((None, None), |(id, slot)| {
             let (color, pending) = backdrop_color(slot, viewport, &self.animator);
             (color, pending.then_some(id))
@@ -1178,6 +1193,12 @@ impl Mounter {
             })
             .map(|(id, _)| (id, color));
         self.wait_for_backdrop(waiting);
+        // Until the app's first view settles (none mounted yet, or one still
+        // animating in), the window keeps the launch screen's color: white
+        // in between would flash after a dark launch screen.
+        if color.is_none() && (waiting.is_some() || !mounted) && controller.shows_launch_color() {
+            return;
+        }
         controller.set_backdrop(&window, color);
     }
 
@@ -1587,8 +1608,11 @@ impl Mounter {
                 });
                 self.remove_hosted(id);
                 self.tree_changed = true;
-                self.sticky.remove(&id);
+                if let Some(prev) = self.sticky.remove(&id) {
+                    self.unlink_sticky_anim_nodes(id, &prev);
+                }
                 self.dirty_sticky.remove(&id);
+                self.dirty_sticky_anim.remove(&id);
                 self.split_deleted(id);
                 // A removal animation it was running ends with it: its end
                 // must not find the id, which a new view may take.
@@ -1652,7 +1676,8 @@ impl Mounter {
                     for key in [&s.image_key, &s.placeholder_key].into_iter().flatten() {
                         self.images.cancel(id, key);
                     }
-                    self.animated.retain(|&v| v != id);
+                    self.unlink_anim_view_nodes(id, &s.bindings);
+                    self.dirty_animated.remove(&id);
                 }
                 let was_screen = self.shaders.draws_screen(id);
                 self.shaders.remove(id);
@@ -1926,14 +1951,18 @@ impl Mounter {
             }
             MountItem::StickyCells { id, cells } => {
                 let identity = CATransform3D::new_translation(0.0, 0.0, 0.0);
-                for old in self.sticky.remove(&id).unwrap_or_default() {
+                let prev = self.sticky.remove(&id).unwrap_or_default();
+                self.unlink_sticky_anim_nodes(id, &prev);
+                for old in prev {
                     if !cells.iter().any(|c| c.cell == old.cell)
                         && let Some(s) = self.slot(old.cell)
                     {
                         s.native.view().layer().setTransform(identity);
                     }
                 }
+                self.dirty_sticky_anim.remove(&id);
                 if !cells.is_empty() {
+                    self.link_sticky_anim_nodes(id, &cells);
                     self.sticky.insert(id, cells);
                     self.dirty_sticky.insert(id);
                     self.pin_sticky(id);
@@ -2105,16 +2134,23 @@ impl Mounter {
                 self.push_shader_args(id);
             }
             MountItem::AnimationBindings { id, bindings } => {
-                if let Some(s) = self.slot_mut(id) {
+                let old = self
+                    .slot_mut(id)
+                    .map(|s| std::mem::replace(&mut s.bindings, bindings));
+                if let Some(old) = old {
                     // Properties no longer animated fall back to the static style.
-                    s.bindings = bindings;
-                    let bound = !s.bindings.is_empty();
-                    self.animated.retain(|&v| v != id);
+                    self.unlink_anim_view_nodes(id, &old);
+                    if let Some(s) = self.views.get(id as usize) {
+                        for &(_, node) in &s.bindings {
+                            let views = self.anim_node_views.entry(node).or_default();
+                            if !views.contains(&id) {
+                                views.push(id);
+                            }
+                        }
+                    }
+                    self.dirty_animated.remove(&id);
                     // An animated background changes how the shadow is drawn.
                     self.decorate(id);
-                    if bound {
-                        self.animated.push(id);
-                    }
                     // Bound values apply now too (a canvas reads them when
                     // it draws next).
                     if let Some(s) = self.views.get_mut(id as usize)
@@ -2264,6 +2300,10 @@ impl Mounter {
                 {
                     host.bound.slots = names;
                     host.forget();
+                }
+                if self.slot(id).is_some_and(|s| !s.bindings.is_empty()) {
+                    self.dirty_animated.insert(id);
+                    return true;
                 }
             }
             MountItem::ComponentProps { id, props } if self.splits.contains_key(&id) => {
@@ -6840,9 +6880,77 @@ impl Mounter {
         }
     }
 
+    fn unlink_anim_view_nodes(
+        &mut self,
+        id: NodeId,
+        old: &[(AnimationProp, nsh_core::animation::NodeId)],
+    ) {
+        for &(_, node) in old {
+            if let Some(views) = self.anim_node_views.get_mut(&node) {
+                if let Some(pos) = views.iter().position(|&v| v == id) {
+                    views.swap_remove(pos);
+                }
+                if views.is_empty() {
+                    self.anim_node_views.remove(&node);
+                }
+            }
+        }
+    }
+
+    fn unlink_sticky_anim_nodes(&mut self, list: NodeId, cells: &[StickyCell]) {
+        for cell in cells {
+            if let Some(node) = cell.offset
+                && let Some(lists) = self.sticky_node_lists.get_mut(&node)
+            {
+                if let Some(pos) = lists.iter().position(|&l| l == list) {
+                    lists.swap_remove(pos);
+                }
+                if lists.is_empty() {
+                    self.sticky_node_lists.remove(&node);
+                }
+            }
+        }
+    }
+
+    fn link_sticky_anim_nodes(&mut self, list: NodeId, cells: &[StickyCell]) {
+        for cell in cells {
+            if let Some(node) = cell.offset {
+                let lists = self.sticky_node_lists.entry(node).or_default();
+                if !lists.contains(&list) {
+                    lists.push(list);
+                }
+            }
+        }
+    }
+
+    fn sync_dirty_animations(&mut self) {
+        self.anim_scratch_nodes.clear();
+        self.animator.drain_dirty(&mut self.anim_scratch_nodes);
+        for &node in &self.anim_scratch_nodes {
+            if let Some(views) = self.anim_node_views.get(&node) {
+                self.dirty_animated.extend(views.iter().copied());
+            }
+            if let Some(lists) = self.sticky_node_lists.get(&node) {
+                self.dirty_sticky_anim.extend(lists.iter().copied());
+            }
+        }
+        self.anim_scratch_nodes.clear();
+    }
+
     fn apply_animations(&mut self) {
+        self.sync_dirty_animations();
+        if self.dirty_animated.is_empty() && self.dirty_sticky_anim.is_empty() {
+            return;
+        }
         let pictured = self.shaders.pictured();
-        for &id in &self.animated {
+        let backdrop_id = self.animated_backdrop.map(|(id, _)| id);
+        let mut backdrop_dirty = false;
+        self.anim_scratch_views.clear();
+        self.anim_scratch_views.extend(self.dirty_animated.drain());
+        for &id in &self.anim_scratch_views {
+            if Some(id) == backdrop_id {
+                backdrop_dirty = true;
+            }
             let Some(s) = self.views.get_mut(id as usize) else {
                 continue;
             };
@@ -6867,14 +6975,18 @@ impl Mounter {
                 host.push(&s.bindings, &self.animator);
             }
         }
-        // Sticky cells that stick an animated value further in follow it.
-        for (&id, cells) in &self.sticky {
-            if cells.iter().any(|c| c.offset.is_some()) {
+        self.anim_scratch_views.clear();
+        // Sticky cells whose animated offset changed follow it.
+        if !self.dirty_sticky_anim.is_empty() {
+            self.anim_scratch_views
+                .extend(self.dirty_sticky_anim.drain());
+            for &id in &self.anim_scratch_views {
                 self.pin_sticky(id);
             }
+            self.anim_scratch_views.clear();
         }
         self.lay_out_untransformed();
-        if let Some((id, previous)) = self.animated_backdrop {
+        if backdrop_dirty && let Some((id, previous)) = self.animated_backdrop {
             self.follow_animated_background(id, previous);
         }
     }

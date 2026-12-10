@@ -548,7 +548,7 @@ fn restore_focus(surface: &Surface, scope: &NSView, view: Option<objc2::rc::Weak
 fn hide(surface: &Surface, view: &NshView) {
     if !view.state().nav_hidden {
         drop_focus(surface, view.ns());
-        view.state_mut().nav_hidden = true;
+        view.set_nav_hidden(true);
         view.sync_hidden();
     }
 }
@@ -556,7 +556,7 @@ fn hide(surface: &Surface, view: &NshView) {
 /// Shows `view` again, unless its style hides it (`visibility: hidden`).
 fn show(view: &NshView) {
     if view.state().nav_hidden {
-        view.state_mut().nav_hidden = false;
+        view.set_nav_hidden(false);
         view.sync_hidden();
     }
 }

@@ -3,9 +3,12 @@
 //! outside their parents' bounds, which platforms hit-test
 //! ([`MountItem::Overflow`]).
 
+use std::cell::RefCell;
+
 use super::{Core, Key, Kind, NO_KEY, list::ListState};
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
+    chunked_slab::Slab,
     geometry::{Bounds, Point, Points, point, rect},
     mount::MountItem,
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
@@ -103,6 +106,79 @@ pub(super) fn valid(r: &Bounds<Points>) -> bool {
         || r.origin.y.0.is_nan()
         || r.size.width.0.is_nan()
         || r.size.height.0.is_nan())
+}
+
+/// The core's nodes, with the page origins measured from them.
+///
+/// [`Core::measure`] walks up a view's ancestors, adding frames and the
+/// scroll offsets and zooms of the scroll views around it, and checks that
+/// the walk ends at the tree's root. A commit answering many `measure()`
+/// calls, or a pointer passed on into a deep tree, would walk the same
+/// ancestors again for each. Instead each node's way to its page is
+/// remembered (`PageOrigin`), so the first measurement under an ancestor
+/// pays for the walk and later ones read their parent's.
+///
+/// Everything that way depends on is in the nodes (frames, parents, kinds,
+/// scroll and list state) or is `Core::header_heights`. Any mutable
+/// borrow of the nodes ([`DerefMut`](std::ops::DerefMut)) moves the epoch
+/// on, as does [`Nodes::invalidate_pages`]; remembered origins of an older
+/// epoch are not read. That makes the cache correct for every change
+/// without each place that moves a view knowing about it, at the cost of
+/// forgetting it on changes that move nothing.
+pub(super) struct Nodes {
+    slab: Slab<super::Node>,
+    /// Moved on by every mutable borrow of `slab`.
+    epoch: u64,
+    /// Indexed by key; grown when a node is measured.
+    pages: RefCell<Vec<PageOrigin>>,
+    /// The walk's keys, kept for the next measurement.
+    walk: RefCell<Vec<Key>>,
+}
+
+/// How a node's position becomes a page position, as of `epoch`: a point
+/// `p` added to the node's frame origin (as the walk up from a
+/// descendant has it) is at `scale * p + offset` in its root view.
+#[derive(Clone, Copy, Default)]
+struct PageOrigin {
+    /// 0: never worked out (the nodes' epoch starts at 1).
+    epoch: u64,
+    scale: f32,
+    offset: (f32, f32),
+    /// Whether the node hangs from the main tree's root ([`Core::in_tree`]).
+    in_tree: bool,
+}
+
+impl Nodes {
+    pub(super) fn new(slab: Slab<super::Node>) -> Self {
+        Self {
+            slab,
+            epoch: 1,
+            pages: RefCell::new(Vec::new()),
+            walk: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Forgets the page origins: what they depend on outside the nodes
+    /// changed (the native header).
+    pub(super) fn invalidate_pages(&mut self) {
+        self.epoch += 1;
+    }
+}
+
+impl std::ops::Deref for Nodes {
+    type Target = Slab<super::Node>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.slab
+    }
+}
+
+impl std::ops::DerefMut for Nodes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // A change to any node may move views: remembered origins are stale.
+        self.epoch += 1;
+        &mut self.slab
+    }
 }
 
 impl<M: TextEngine> Core<M> {
@@ -441,53 +517,103 @@ impl<M: TextEngine> Core<M> {
 
     /// Where view `id` is, from the last layout; `None` when it is not in
     /// the tree or was never laid out.
+    ///
+    /// O(1) once its ancestors' origins are remembered for the nodes' epoch
+    /// ([`Nodes`]); the first measurement after a change walks up to the
+    /// first ancestor still remembered.
     pub fn measure(&self, id: NodeId) -> Option<Measurement> {
         let key = self.key(id).ok()?;
         let node = &self.nodes[key as usize];
         if !(node.created || node.culled) || node.layout.is_none() || !valid(&node.frame) {
             return None;
         }
+        let origin = self.page_origin(key);
         // Detached (not in the tree): no position.
-        if key != self.root && !self.in_tree(key) {
+        if !origin.in_tree {
             return None;
-        }
-        let (mut x, mut y) = (0.0f32, 0.0f32);
-        let mut k = key;
-        while k != NO_KEY {
-            let n = &self.nodes[k as usize];
-            // Modals (and the views UIKit places) are root views of their
-            // own: positions are in them. A screen fills its stack.
-            if self.own_root_view(k) {
-                break;
-            }
-            // Spans and raw text have no view; text attachments are placed
-            // in their text block.
-            if n.layout.is_some() && valid(&n.frame) {
-                x += n.frame.origin.x.0;
-                y += n.frame.origin.y.0;
-            }
-            // An overlay is placed in its root view.
-            if n.is_overlay() {
-                break;
-            }
-            let parent = n.parent;
-            if parent == NO_KEY {
-                break;
-            }
-            // In a scroll view's content: where the content shows with
-            // this batch (`Core::content_offset`).
-            let parent_node = &self.nodes[parent as usize];
-            if let Some(scroll) = parent_node.scroll.as_deref() {
-                let (sx, sy) = self.content_offset(parent_node, scroll);
-                x = x * scroll.zoom - sx;
-                y = y * scroll.zoom - sy;
-            }
-            k = parent;
         }
         Some(Measurement {
             frame: node.frame,
-            page: point(Points(x), Points(y)),
+            page: point(Points(origin.offset.0), Points(origin.offset.1)),
         })
+    }
+
+    /// `key`'s [`PageOrigin`] for the nodes' current epoch, worked out
+    /// for it and the ancestors not remembered yet, from the outermost
+    /// down.
+    fn page_origin(&self, key: Key) -> PageOrigin {
+        let epoch = self.nodes.epoch;
+        let mut pages = self.nodes.pages.borrow_mut();
+        if let Some(&page) = pages.get(key as usize)
+            && page.epoch == epoch
+        {
+            return page;
+        }
+        let mut walk = self.nodes.walk.borrow_mut();
+        walk.clear();
+        let mut k = key;
+        while k != NO_KEY {
+            if pages.get(k as usize).is_some_and(|p| p.epoch == epoch) {
+                break;
+            }
+            walk.push(k);
+            k = self.nodes[k as usize].parent;
+        }
+        let most = walk.iter().copied().max().unwrap_or(key) as usize;
+        if pages.len() <= most {
+            pages.resize(most + 1, PageOrigin::default());
+        }
+        for &k in walk.iter().rev() {
+            let page = self.page_origin_from_parent(k, &pages);
+            pages[k as usize] = PageOrigin { epoch, ..page };
+        }
+        pages[key as usize]
+    }
+
+    /// `key`'s [`PageOrigin`] from its parent's, which `pages` holds
+    /// for this epoch. The step [`Self::measure`] takes up from `key`:
+    /// a root view of its own (a modal, a view UIKit places) starts the
+    /// page; otherwise its frame origin is added (spans and raw text have
+    /// no view; text attachments are placed in their text block), an
+    /// overlay is placed in its root view, and content in a scroll view is
+    /// where it shows with this batch ([`Self::content_offset`]).
+    fn page_origin_from_parent(&self, key: Key, pages: &[PageOrigin]) -> PageOrigin {
+        let n = &self.nodes[key as usize];
+        let parent = n.parent;
+        let in_tree = key == self.root || (parent != NO_KEY && pages[parent as usize].in_tree);
+        let own = PageOrigin {
+            scale: 1.0,
+            in_tree,
+            ..PageOrigin::default()
+        };
+        if self.own_root_view(key) {
+            return own;
+        }
+        let (ox, oy) = if n.layout.is_some() && valid(&n.frame) {
+            (n.frame.origin.x.0, n.frame.origin.y.0)
+        } else {
+            (0.0, 0.0)
+        };
+        if n.is_overlay() || parent == NO_KEY {
+            return PageOrigin {
+                offset: (ox, oy),
+                ..own
+            };
+        }
+        let parent_node = &self.nodes[parent as usize];
+        let (zoom, (sx, sy)) = match parent_node.scroll.as_deref() {
+            Some(scroll) => (scroll.zoom, self.content_offset(parent_node, scroll)),
+            None => (1.0, (0.0, 0.0)),
+        };
+        let up = pages[parent as usize];
+        PageOrigin {
+            scale: up.scale * zoom,
+            offset: (
+                up.scale * (ox * zoom - sx) + up.offset.0,
+                up.scale * (oy * zoom - sy) + up.offset.1,
+            ),
+            ..own
+        }
     }
 
     /// Inline attachments get their positions from their text's final layout.
@@ -898,6 +1024,244 @@ mod tests {
         let at = point(px(10.0), px(10.0));
         let (hit, _) = c.press_target(2, at).expect("a pressed view");
         (hit, ranked)
+    }
+
+    /// [`Core::measure`]'s page position as the uncached walk up finds it.
+    fn walked(c: &Core<ApproxTextEngine>, id: NodeId) -> Option<(f32, f32)> {
+        use super::{NO_KEY, valid};
+        let key = c.key(id).ok()?;
+        let node = &c.nodes[key as usize];
+        if !(node.created || node.culled) || node.layout.is_none() || !valid(&node.frame) {
+            return None;
+        }
+        if key != c.root && !c.in_tree(key) {
+            return None;
+        }
+        let (mut x, mut y, mut k) = (0.0f32, 0.0f32, key);
+        while k != NO_KEY {
+            let n = &c.nodes[k as usize];
+            if c.own_root_view(k) {
+                break;
+            }
+            if n.layout.is_some() && valid(&n.frame) {
+                x += n.frame.origin.x.0;
+                y += n.frame.origin.y.0;
+            }
+            if n.is_overlay() || n.parent == NO_KEY {
+                break;
+            }
+            let parent = &c.nodes[n.parent as usize];
+            if let Some(scroll) = parent.scroll.as_deref() {
+                let (sx, sy) = c.content_offset(parent, scroll);
+                x = x * scroll.zoom - sx;
+                y = y * scroll.zoom - sy;
+            }
+            k = n.parent;
+        }
+        Some((x, y))
+    }
+
+    /// Remembered page origins answer as the walk does after every kind of
+    /// change that moves views: scroll reports, zooms, layout and moves in
+    /// the tree, in nested scroll views, overlays and modals.
+    #[test]
+    fn remembered_page_origins_follow_scrolls_zooms_layout_and_moves() {
+        let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
+        let n = StyleValue::Number;
+        type Style<'a> = &'a [(&'a str, StyleValue<'a>)];
+        let views: [(NodeId, Tag, NodeId, Style<'_>); 9] = [
+            (
+                2,
+                Tag::Scroll,
+                ROOT_ID,
+                &[("width", n(300.0)), ("height", n(400.0))],
+            ),
+            (
+                3,
+                Tag::View,
+                2,
+                &[
+                    ("marginTop", n(20.0)),
+                    ("marginLeft", n(10.0)),
+                    ("height", n(1000.0)),
+                ],
+            ),
+            (
+                4,
+                Tag::Scroll,
+                3,
+                &[("width", n(200.0)), ("height", n(300.0))],
+            ),
+            (
+                5,
+                Tag::View,
+                4,
+                &[("marginTop", n(30.0)), ("height", n(800.0))],
+            ),
+            (
+                6,
+                Tag::View,
+                5,
+                &[
+                    ("marginTop", n(70.0)),
+                    ("marginLeft", n(5.0)),
+                    ("width", n(50.0)),
+                    ("height", n(50.0)),
+                ],
+            ),
+            (7, Tag::Overlay, 6, &[]),
+            (
+                8,
+                Tag::View,
+                7,
+                &[
+                    ("marginTop", n(3.0)),
+                    ("width", n(10.0)),
+                    ("height", n(10.0)),
+                ],
+            ),
+            (9, Tag::Modal, ROOT_ID, &[]),
+            (
+                10,
+                Tag::View,
+                9,
+                &[
+                    ("marginTop", n(12.0)),
+                    ("width", n(10.0)),
+                    ("height", n(10.0)),
+                ],
+            ),
+        ];
+        for (id, tag, parent, style) in views {
+            c.apply(Op::Create { id, tag }).unwrap();
+            c.apply(style_op(id, style)).unwrap();
+            c.apply(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+        }
+        // Created, never inserted: detached.
+        c.apply(Op::Create {
+            id: 11,
+            tag: Tag::View,
+        })
+        .unwrap();
+        let _ = c.commit();
+        let ids = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let check = |c: &Core<ApproxTextEngine>, step: &str| {
+            for id in ids {
+                // Twice: the second reads what the first remembered.
+                for _ in 0..2 {
+                    let page = c.measure(id).map(|m| (m.page.x.0, m.page.y.0));
+                    assert_eq!(page, walked(c, id), "view {id} {step}");
+                }
+            }
+        };
+        check(&c, "laid out");
+        assert_eq!(c.measure(6).unwrap().page, point(px(15.0), px(120.0)));
+        assert_eq!(c.measure(11), None);
+
+        c.set_scroll_offset(2, point(px(0.0), px(100.0)), u32::MAX);
+        check(&c, "after the outer scroll");
+        assert_eq!(c.measure(6).unwrap().page, point(px(15.0), px(20.0)));
+        c.set_scroll_offset(4, point(px(0.0), px(40.0)), u32::MAX);
+        check(&c, "after the inner scroll");
+        c.set_zoom(4, 2.0);
+        check(&c, "after the zoom");
+        assert_eq!(c.measure(6).unwrap().page, point(px(20.0), px(80.0)));
+
+        // A layout change above the view moves it.
+        c.apply(style_op(
+            3,
+            &[
+                ("marginTop", n(60.0)),
+                ("marginLeft", n(10.0)),
+                ("height", n(1000.0)),
+            ],
+        ))
+        .unwrap();
+        let _ = c.commit();
+        check(&c, "after the layout changed");
+
+        // Moved out of the inner scroll view.
+        c.apply(Op::Insert {
+            parent: 3,
+            child: 6,
+            before: None,
+        })
+        .unwrap();
+        let _ = c.commit();
+        check(&c, "after the move");
+
+        // The native header decides whether a header slot is a root view.
+        c.set_header_heights(px(50.0), px(100.0));
+        check(&c, "after the header changed");
+    }
+
+    /// `cargo test -p nsh-core --release bench_measure_deep_tree -- --ignored --nocapture`
+    ///
+    /// Measuring each of 200 leaves at the bottom of 40 nested views (with a
+    /// scroll view every tenth), as a commit answering many `measure()`
+    /// calls does.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_measure_deep_tree() {
+        use std::hint::black_box;
+        let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
+        let mut parent = ROOT_ID;
+        for depth in 0..40u32 {
+            let id = 2 + depth;
+            let tag = if depth % 10 == 0 {
+                Tag::Scroll
+            } else {
+                Tag::View
+            };
+            c.apply(Op::Create { id, tag }).unwrap();
+            c.apply(style_op(id, &[("paddingTop", StyleValue::Number(1.0))]))
+                .unwrap();
+            c.apply(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+            parent = id;
+        }
+        let leaves: Vec<NodeId> = (1000..1200).collect();
+        for &id in &leaves {
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            c.apply(style_op(id, &[("height", StyleValue::Number(2.0))]))
+                .unwrap();
+            c.apply(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+        }
+        let _ = c.commit();
+        assert!(c.measure(leaves[0]).is_some());
+        let mut samples = [std::time::Duration::ZERO; 7];
+        for sample in &mut samples {
+            let start = std::time::Instant::now();
+            for _ in 0..1000 {
+                // A change between rounds: each round starts cold.
+                c.set_header_heights(px(44.0), px(96.0));
+                c.set_header_heights(px(45.0), px(96.0));
+                for &id in &leaves {
+                    black_box(black_box(&c).measure(black_box(id)));
+                }
+            }
+            *sample = start.elapsed() / 1000;
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "measure 200 leaves at depth 40: min / median {} / {} ns",
+            samples[0].as_nanos(),
+            samples[3].as_nanos(),
+        );
     }
 
     /// A press goes to the view the platform draws on top: a sticky view

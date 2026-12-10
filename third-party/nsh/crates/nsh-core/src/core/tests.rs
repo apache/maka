@@ -1897,6 +1897,102 @@ fn attachments_of_hidden_spans_are_hidden_with_them() {
 }
 
 #[test]
+fn a_block_with_attachments_moved_into_a_detached_span_settles() {
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let size = |id, width| {
+        style_op(
+            id,
+            &[
+                ("width", StyleValue::Number(width)),
+                ("height", StyleValue::Number(10.0)),
+            ],
+        )
+    };
+    // A block holding a view (an attachment), and a text with an empty span.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 3,
+                text: "icon".into(),
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            size(5, 10.0),
+            insert(4, 5),
+            insert(2, 3),
+            insert(2, 4),
+            Op::Create {
+                id: 6,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 7,
+                text: "outer".into(),
+            },
+            Op::Create {
+                id: 8,
+                tag: Tag::Text,
+            },
+            insert(6, 7),
+            insert(6, 8),
+            insert(ROOT_ID, 2),
+            insert(ROOT_ID, 6),
+        ],
+    );
+    c.commit().unwrap();
+
+    // In one turn the span leaves its text, the block (now a span) moves
+    // into it and the attachment's content changes: the block keeps no
+    // attachments it no longer lays out, so the commit settles.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 6,
+                child: 8,
+            },
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+            insert(8, 2),
+            Op::Remove {
+                parent: 4,
+                child: 5,
+            },
+            Op::Create {
+                id: 9,
+                tag: Tag::View,
+            },
+            size(9, 20.0),
+            insert(4, 9),
+        ],
+    );
+    c.commit().unwrap();
+
+    // Back in the tree, the text around lays the view out again.
+    apply(&mut c, vec![insert(6, 8)]);
+    let batch = c.commit().unwrap();
+    assert!(frame_of(&batch, 4).is_some());
+}
+
+#[test]
 fn visible_ranges_leave_hidden_runs_out() {
     let plain = ResolvedTextStyle::default();
     let mut t = AttributedText::default();
@@ -5243,6 +5339,87 @@ fn a_list_under_display_none_keeps_its_window_and_cells() {
     assert_eq!(
         rows,
         (0..25).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
+    );
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 0);
+}
+
+/// The same in a page of a navigation stack, as tabs that keep their
+/// stacks mounted hide them: the page is a layout root of its own, laid
+/// out at the hidden stack's size of none, and the list in it took that
+/// for its viewport and width.
+#[test]
+fn a_list_in_a_page_of_a_hidden_stack_keeps_its_window_and_cells() {
+    let mut c = core();
+    let tab = |display: &'static str| {
+        style_op(
+            3,
+            &[
+                ("flex", StyleValue::Number(1.0)),
+                ("display", StyleValue::Str(display)),
+            ],
+        )
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            tab("flex"),
+            Op::Create {
+                id: 4,
+                tag: Tag::Stack,
+            },
+            style_op(4, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: 5,
+                tag: Tag::Screen,
+            },
+            insert(4, 5),
+            insert(3, 4),
+            insert(ROOT_ID, 3),
+        ],
+    );
+    // The list fills the page: hidden, it has no height either.
+    thousand_rows(&mut c);
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("flex", StyleValue::Number(1.0))]),
+            insert(5, 2),
+        ],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    let bound = render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+
+    apply(&mut c, vec![tab("none")]);
+    let hidden = c.commit().unwrap();
+    for &cell in &cells {
+        assert_eq!(hidden_in(&hidden, cell), (None, None), "cell {cell}");
+    }
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 0);
+
+    apply(&mut c, vec![tab("flex")]);
+    let shown = c.commit().unwrap();
+    let mut rows: Vec<f32> = cells
+        .iter()
+        .map(|&cell| {
+            assert_eq!(hidden_in(&shown, cell), (None, None), "cell {cell}");
+            frame_of(&shown, cell).expect("placed").origin.y.0
+        })
+        .collect();
+    rows.sort_by(f32::total_cmp);
+    assert_eq!(
+        rows,
+        (0..bound).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
     );
     assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 0);
 }
@@ -37261,6 +37438,93 @@ mod rust_windows {
         assert_eq!(aside.attributes.title.as_deref(), Some("Aside"));
     }
 
+    #[test]
+    fn the_screen_saver_launch_level_needs_a_grant_even_on_exempt_windows() {
+        use crate::{
+            access::{Access, Capabilities},
+            desktop::{MainWindowOptions, WindowLevel},
+        };
+
+        let granted = Capabilities::from_json(&serde_json::json!({
+            "windows": { "levels": ["screenSaver"] }
+        }))
+        .unwrap();
+        for (builtin, level, declared, expected) in [
+            (
+                false,
+                WindowLevel::AboveDock,
+                Capabilities::default(),
+                WindowLevel::AboveDock,
+            ),
+            (
+                false,
+                WindowLevel::ScreenSaver,
+                Capabilities::default(),
+                WindowLevel::Normal,
+            ),
+            (
+                false,
+                WindowLevel::ScreenSaver,
+                granted,
+                WindowLevel::ScreenSaver,
+            ),
+            (
+                true,
+                WindowLevel::ScreenSaver,
+                Capabilities::default(),
+                WindowLevel::Normal,
+            ),
+        ] {
+            let mut c = core();
+            c.set_access(Arc::new(Access {
+                declared,
+                granted: None,
+            }));
+            c.set_environment(crate::element::Environment {
+                os: crate::platform::Os::MacOs,
+                ..Default::default()
+            });
+            c.set_main_window(&MainWindowOptions {
+                attributes: WindowAttributes {
+                    level: Some(level),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let mut open = OpenWindow {
+                implicit: !builtin,
+                ..OpenWindow::default()
+            };
+            open.options.builtin = builtin;
+            open.options.id = "main".into();
+            c.apply(Op::Create {
+                id: 2,
+                tag: Tag::Modal,
+            })
+            .unwrap();
+            c.apply(Op::Insert {
+                parent: crate::ROOT_ID,
+                child: 2,
+                before: None,
+            })
+            .unwrap();
+            c.apply(Op::Command {
+                id: 2,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+            })
+            .unwrap();
+            let commands = window_commands(&c.commit().unwrap());
+            let level = commands
+                .iter()
+                .find_map(|(_, command)| match command {
+                    DesktopCommand::OpenWindow(window) => Some(window.options.attributes.level),
+                    _ => None,
+                })
+                .expect("the first window opens");
+            assert_eq!(level, Some(expected));
+        }
+    }
+
     thread_local! {
         static FITTED: RefCell<Option<crate::element::desktop::WindowRef>> =
             const { RefCell::new(None) };
@@ -43636,7 +43900,7 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     add(&mut c, 12, Tag::View, 10, &[]);
     assert_eq!(escape_bound(&mut c), Some(false));
     js_events(&mut c);
-    assert!(!c.overlay_cancel(true));
+    assert!(!c.overlay_cancel(ROOT_ID, true));
     assert!(js_events(&mut c).is_empty());
 
     // An overlay of the dialog's takes them.
@@ -43660,7 +43924,7 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     apply(&mut c, vec![listen(18)]);
     assert_eq!(escape_bound(&mut c), Some(true));
     js_events(&mut c);
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(18, EventKind::Cancel, EventPayload::None)),
@@ -43688,6 +43952,149 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
         events.contains(&(4, EventKind::Cancel, EventPayload::None)),
         "{events:?}"
     );
+}
+
+#[test]
+fn escape_cancels_the_top_overlay_of_the_window_it_is_pressed_in() {
+    use crate::{
+        KeyCapture,
+        desktop::{DesktopCommand, OpenWindow},
+        keymap::{KeyMatch, Keymap, Keystroke},
+        tailwind::state::FOCUSED,
+    };
+    // #5212: two windows of the app's own share one stack of shown
+    // overlays. Escape pressed in window A goes to A's top overlay even
+    // when B's was shown after it, and leaves B's open.
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    let open_window = |c: &mut Core<FakeEngine>, id: NodeId, name: &str| {
+        add(c, id, Tag::Modal, ROOT_ID, &[]);
+        let mut open = OpenWindow::default();
+        open.options.id = name.into();
+        c.apply(Op::Command {
+            id,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        })
+        .unwrap();
+        add(c, id + 2, Tag::View, id, &[]);
+    };
+    let show_overlay = |c: &mut Core<FakeEngine>, id: NodeId, parent: NodeId| {
+        add(c, id, Tag::Overlay, parent, &[]);
+        add(c, id + 2, Tag::View, id, &[]);
+        apply(
+            c,
+            vec![Op::Listen {
+                id,
+                event: EventKind::Cancel,
+                enabled: true,
+            }],
+        );
+    };
+    // The newest table of the next commits (one may need the windows'
+    // roots mounted first).
+    let table = |c: &mut Core<FakeEngine>| -> Option<std::sync::Arc<Keymap>> {
+        let mut table = None;
+        for _ in 0..3 {
+            if let Some(batch) = c.commit() {
+                table = batch
+                    .items
+                    .iter()
+                    .rev()
+                    .find_map(|i| match i {
+                        MountItem::Keymap(k) => Some(k.clone()),
+                        _ => None,
+                    })
+                    .or(table);
+            }
+        }
+        table
+    };
+    let escape = Keystroke::parse_with("escape", false).unwrap();
+    let fired = |table: &Keymap, window: NodeId| match table.find_in(window, escape, false, false) {
+        KeyMatch::Fire(id) => Some(id),
+        KeyMatch::None => None,
+        other => panic!("{other:?}"),
+    };
+    let press = |c: &mut Core<FakeEngine>, binding: u32| {
+        js_events(c);
+        assert!(c.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(binding as f64)),
+        ));
+        c.commit();
+        js_events(c)
+    };
+    let cancelled = |events: &[(NodeId, EventKind, EventPayload)]| -> Vec<NodeId> {
+        events
+            .iter()
+            .filter(|(_, kind, _)| *kind == EventKind::Cancel)
+            .map(|(id, ..)| *id)
+            .collect()
+    };
+
+    open_window(&mut c, 10, "a");
+    open_window(&mut c, 30, "b");
+    table(&mut c);
+    // A's overlay is shown first, then B's: B's is on top of the stack.
+    show_overlay(&mut c, 14, 12);
+    table(&mut c);
+    show_overlay(&mut c, 34, 32);
+    let both = table(&mut c).expect("Escape bound");
+    let in_a = fired(&both, 10).expect("A's Escape");
+    let in_b = fired(&both, 30).expect("B's Escape");
+    // Each window's id is derived from it; the main window's is the one
+    // Escape had before windows were told apart.
+    assert_eq!(in_a, overlay::escape_binding(10));
+    assert_eq!(in_b, overlay::escape_binding(30));
+    assert_eq!(overlay::escape_binding(ROOT_ID), overlay::ESCAPE_BINDING);
+    // The main window shows no overlay: Escape there is not taken, nor
+    // is back (its root's).
+    assert_eq!(fired(&both, ROOT_ID), None);
+    js_events(&mut c);
+    assert!(!c.overlay_cancel(ROOT_ID, true));
+    assert!(js_events(&mut c).is_empty());
+
+    assert_eq!(
+        cancelled(&press(&mut c, in_a)),
+        [14],
+        "A's overlay, not B's"
+    );
+    assert_eq!(cancelled(&press(&mut c, in_b)), [34]);
+
+    // A's content taking Escape leaves B's bound.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 16,
+            prop: Prop::KeyCapture(KeyCapture::keys([escape])),
+        }],
+    );
+    c.set_states(16, FOCUSED);
+    let focused = table(&mut c).expect("a new table");
+    assert_eq!(fired(&focused, 10), None, "A's editor's");
+    assert_eq!(fired(&focused, 30), Some(in_b));
+    c.set_states(16, 0);
+    table(&mut c);
+
+    // A's overlay closes: B's keeps its binding, A has none.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 12,
+            child: 14,
+        }],
+    );
+    let only_b = table(&mut c).expect("a new table");
+    assert_eq!(fired(&only_b, 10), None);
+    assert_eq!(fired(&only_b, 30), Some(in_b));
+    assert_eq!(cancelled(&press(&mut c, in_b)), [34]);
+    // A key matched in the old table still names A: B's overlay does not
+    // hear it.
+    assert!(cancelled(&press(&mut c, in_a)).is_empty());
 }
 
 #[test]
@@ -49087,6 +49494,94 @@ fn a_baseline_row_uses_the_body_texts_root_strut() {
         "marker top {:?}",
         top(3)
     );
+}
+
+/// A text in a scroll view is measured by an estimate until it gets its
+/// view, and gives no baseline while it is. One whose size the measure
+/// cache already knows (the same text and style measured elsewhere, as
+/// before switching tabs) was not estimated, yet its baseline was still
+/// left out: made, it must give it, so an `items-baseline` row lines it up
+/// with a sibling measured for real (#5238).
+#[test]
+fn a_cached_text_in_a_scroll_view_gives_its_baseline_once_made() {
+    // The tops of a 12pt label (5) and a 19pt value (7) in an
+    // `items-baseline` row (4) of a scroll view (2), seeded or not (the
+    // label's text and style measured once outside it, or nothing).
+    let tops = |seed: bool| {
+        let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let label = |id| {
+            [
+                Op::Create { id, tag: Tag::Text },
+                class_op(id, "text-[12px]"),
+                Op::CreateText {
+                    id: id + 1,
+                    text: "Label".into(),
+                },
+                insert(id, id + 1),
+            ]
+        };
+        if seed {
+            // The same row out of a scroll view, and out of flow: the
+            // scroll view stands where it does unseeded.
+            let row = [
+                Op::Create {
+                    id: 19,
+                    tag: Tag::View,
+                },
+                class_op(19, "absolute flex-row items-baseline"),
+                insert(19, 20),
+                insert(ROOT_ID, 19),
+            ];
+            apply(&mut c, label(20).into_iter().chain(row).collect());
+            c.commit().unwrap();
+        }
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(200.0))]),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            class_op(4, "flex-row items-baseline"),
+        ];
+        ops.extend(label(5));
+        ops.extend([
+            Op::Create {
+                id: 7,
+                tag: Tag::Text,
+            },
+            class_op(7, "text-[19px]"),
+            Op::CreateText {
+                id: 8,
+                text: "Value".into(),
+            },
+            insert(7, 8),
+            insert(4, 5),
+            insert(4, 7),
+            insert(2, 4),
+            insert(ROOT_ID, 2),
+        ]);
+        apply(&mut c, ops);
+        for _ in 0..4 {
+            c.commit();
+        }
+        let top = |c: &mut Core<_>, id| c.measure(id).unwrap().frame.origin.y.0;
+        (top(&mut c, 5), top(&mut c, 7))
+    };
+    let fresh = tops(false);
+    // On the value's baseline (19 x 0.95 below its top), the label (12 x
+    // 0.95 below its own) stands 6.65 lower; by their bottom edges (heights
+    // 23.75 and 15) it would stand 8.75 lower.
+    assert!((fresh.0 - fresh.1 - 6.65).abs() < 0.5, "{fresh:?}");
+    assert_eq!(tops(true), fresh);
 }
 
 #[test]
@@ -66442,6 +66937,118 @@ fn a_row_aligned_by_baseline_lines_its_texts_up_by_their_first_baselines() {
 }
 
 #[test]
+fn a_deferred_cached_text_in_a_baseline_row_computes_its_first_baseline() {
+    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let text_ops = |id, text_id, size: f32, content: &str| {
+        [
+            Op::Create { id, tag: Tag::Text },
+            Op::SetStyle {
+                id,
+                style: style(&[("fontSize", StyleValue::Number(size))]),
+                patch: Default::default(),
+            },
+            Op::CreateText {
+                id: text_id,
+                text: content.into(),
+            },
+            insert(id, text_id),
+        ]
+    };
+
+    // First commit warms `MeasureCache` inside a `flex-row items-baseline`
+    // container so max-width queries (`None` and child widths) match what rows
+    // inside the scroll view will ask.
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        class_op(2, "flex-row items-baseline"),
+    ];
+    ops.extend(text_ops(3, 4, 20.0, "Cached"));
+    ops.extend(text_ops(5, 6, 30.0, "Title"));
+    ops.extend(text_ops(7, 8, 10.0, "Small"));
+    ops.extend([insert(2, 3), insert(2, 5), insert(2, 7), insert(ROOT_ID, 2)]);
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 2,
+    })
+    .unwrap();
+
+    // Now mount a scroll view (`height = 100`) with three `items-baseline` rows:
+    // - Row 1 (in viewport): `MeasureCache`-hitting `"Cached"` (20 pt) beside uncached `"Fresh"` (20 pt).
+    // - Row 2 (in viewport): `MeasureCache`-hitting `"Title"` (30 pt) beside `MeasureCache`-hitting `"Small"` (10 pt).
+    // - Row 3 (after a 600 pt spacer, initially culled): `"Cached"` (20 pt) beside uncached `"Other"` (20 pt).
+    let mut ops = vec![
+        Op::Create {
+            id: 10,
+            tag: Tag::Scroll,
+        },
+        style_op(10, &[("height", StyleValue::Number(100.0))]),
+        Op::Create {
+            id: 11,
+            tag: Tag::View,
+        },
+        class_op(11, "flex-row items-baseline"),
+        Op::Create {
+            id: 21,
+            tag: Tag::View,
+        },
+        class_op(21, "flex-row items-baseline"),
+        Op::Create {
+            id: 30,
+            tag: Tag::View,
+        },
+        style_op(30, &[("height", StyleValue::Number(600.0))]),
+        Op::Create {
+            id: 31,
+            tag: Tag::View,
+        },
+        class_op(31, "flex-row items-baseline"),
+    ];
+    ops.extend(text_ops(12, 13, 20.0, "Cached"));
+    ops.extend(text_ops(14, 15, 20.0, "Fresh"));
+    ops.extend(text_ops(22, 23, 30.0, "Title"));
+    ops.extend(text_ops(24, 25, 10.0, "Small"));
+    ops.extend(text_ops(32, 33, 20.0, "Cached"));
+    ops.extend(text_ops(34, 35, 20.0, "Other"));
+    ops.extend([
+        insert(11, 12),
+        insert(11, 14),
+        insert(21, 22),
+        insert(21, 24),
+        insert(31, 32),
+        insert(31, 34),
+        insert(10, 11),
+        insert(10, 21),
+        insert(10, 30),
+        insert(10, 31),
+        insert(ROOT_ID, 10),
+    ]);
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 12).map(|f| f.origin.y.0), Some(0.0));
+    assert_eq!(frame_of(&batch, 14).map(|f| f.origin.y.0), Some(0.0));
+    assert_eq!(frame_of(&batch, 11).map(|f| f.size.height.0), Some(25.0));
+    assert_eq!(frame_of(&batch, 22).map(|f| f.origin.y.0), Some(0.0));
+    assert_eq!(frame_of(&batch, 24).map(|f| f.origin.y.0), Some(19.0));
+
+    // Scroll to row 3 so culling un-defers `"Cached"` and `"Other"`.
+    c.set_scroll_offset(10, point(Points::ZERO, Points(600.0)), 0);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 32).map(|f| f.origin.y.0), Some(0.0));
+    assert_eq!(frame_of(&batch, 34).map(|f| f.origin.y.0), Some(0.0));
+    assert_eq!(frame_of(&batch, 31).map(|f| f.size.height.0), Some(25.0));
+}
+
+#[test]
 fn a_row_aligned_by_baseline_propagates_a_nested_texts_first_baseline() {
     let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
@@ -70575,7 +71182,7 @@ fn an_overlay_leaves_escape_to_focused_content_that_captures_it() {
     );
     assert_eq!(escape_bound(&mut c), Some(false));
     js_events(&mut c);
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(4, EventKind::Cancel, EventPayload::None)),
@@ -70636,7 +71243,7 @@ fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
     assert_eq!(escape_bound(&mut c), Some(true));
     assert!(root_hears_back(&c), "the popover hears back");
     js_events(&mut c);
-    assert!(c.overlay_cancel(false));
+    assert!(c.overlay_cancel(ROOT_ID, false));
     assert_eq!(cancelled(&mut c), [6], "Escape is the stack's");
     assert!(c.component_event(ROOT_ID, EventKind::BackPress, &EventPayload::None));
     c.commit();
@@ -70648,8 +71255,8 @@ fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
         !root_hears_back(&c),
         "only the stack left: back is not listened to"
     );
-    assert!(!c.overlay_cancel(true));
-    assert!(c.overlay_cancel(false), "Escape still is");
+    assert!(!c.overlay_cancel(ROOT_ID, true));
+    assert!(c.overlay_cancel(ROOT_ID, false), "Escape still is");
     assert_eq!(cancelled(&mut c), [6]);
 
     apply(
@@ -70658,7 +71265,7 @@ fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
     );
     c.commit();
     assert!(root_hears_back(&c), "back again once it hears it");
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     assert_eq!(cancelled(&mut c), [6]);
 }
 
@@ -70745,11 +71352,11 @@ fn an_overlay_on_its_way_out_leaves_escape_and_back_to_what_is_under_it() {
     let closing = |id, closing| overlay_prop(id, crate::OverlayProp::Closing(closing));
     assert_eq!(escape_bound(&mut c), Some(true));
     js_events(&mut c);
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     assert!(js_events(&mut c).contains(&(6, EventKind::Cancel, EventPayload::None)));
 
     apply(&mut c, vec![closing(6, true)]);
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(4, EventKind::Cancel, EventPayload::None))
@@ -70763,12 +71370,12 @@ fn an_overlay_on_its_way_out_leaves_escape_and_back_to_what_is_under_it() {
         Some(false),
         "both leaving: no binding"
     );
-    assert!(!c.overlay_cancel(true), "nor back");
+    assert!(!c.overlay_cancel(ROOT_ID, true), "nor back");
 
     apply(&mut c, vec![closing(6, false)]);
     assert_eq!(escape_bound(&mut c), Some(true), "taken back");
     js_events(&mut c);
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     assert!(js_events(&mut c).contains(&(6, EventKind::Cancel, EventPayload::None)));
 }
 
@@ -70906,7 +71513,7 @@ fn a_focus_outside_the_overlay_does_not_take_its_escape() {
     c.commit();
     c.set_states(2, FOCUSED);
     c.commit();
-    assert!(!c.focus_takes_escape());
+    assert_eq!(c.focus_takes_escape(), None);
 }
 
 #[test]
@@ -73507,6 +74114,73 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
     assert!(matches!(
         batch.items[at + 1],
         MountItem::LayoutAnimation(crate::LayoutAnimation { delete: None, .. })
+    ));
+}
+
+#[test]
+fn shared_bounds_restores_an_active_layout_animation() {
+    use StyleValue::Number;
+    let mut c = core();
+    shared_scene(&mut c);
+    apply(
+        &mut c,
+        vec![
+            style_op(8, &[("width", Number(20.0)), ("height", Number(20.0))]),
+            Op::SetProp {
+                id: 8,
+                prop: Prop::SharedBounds(Some("card".into())),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let active = crate::LayoutAnimation::EASE_IN_EASE_OUT;
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: 1,
+                command: Command::LayoutAnimation(active),
+            },
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(10, &[("width", Number(40.0)), ("height", Number(40.0))]),
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedBounds(Some("card".into())),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let last_layout = batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            MountItem::LayoutAnimation(a) => Some(*a),
+            _ => None,
+        })
+        .expect("a layout animation");
+    assert_eq!(last_layout, active);
+    let at = batch
+        .items
+        .iter()
+        .position(|m| matches!(m, MountItem::Remove { id: 8 }))
+        .expect("the old view is removed");
+    assert!(matches!(
+        batch.items[at + 1],
+        MountItem::LayoutAnimation(a) if a == active
     ));
 }
 
@@ -79890,4 +80564,195 @@ fn canvas_current_color_paints_with_the_text_color() {
         painted.ops[3],
         CanvasOp::FillStyle(Paint::Color(Color(0xff00_00ff)))
     );
+}
+
+/// A drawing reads up to 65 536 animated values, one slot each: the ones
+/// past that are 0 (or transparent) rather than another value's slot, and
+/// the values it reads keep their slots after it.
+#[test]
+fn canvas_animated_values_past_the_slots_do_not_alias() {
+    use crate::{
+        animation::NodeId,
+        canvas::{CanvasOp, Num, Paint, PathOp},
+        js::canvas::{CV_FILL_STYLE, CV_LINE_TO, CV_MOVE_TO, CV_STROKE_STYLE},
+        style::Color,
+    };
+
+    const SLOTS: usize = 65_536;
+    let av = |n: usize| serde_json::json!({ "__av": n });
+    let mut list = Vec::new();
+    // Values 1 to SLOTS + 2, each its own.
+    for n in 1..=SLOTS + 2 {
+        list.extend([serde_json::json!(CV_MOVE_TO), av(n), serde_json::json!(0)]);
+    }
+    // The first and the last with a slot, read again; one without.
+    list.extend([serde_json::json!(CV_LINE_TO), av(1), av(SLOTS)]);
+    list.extend([serde_json::json!(CV_LINE_TO), av(SLOTS + 1), av(40_000)]);
+    list.extend([serde_json::json!(CV_FILL_STYLE), av(40_000)]);
+    list.extend([serde_json::json!(CV_STROKE_STYLE), av(SLOTS + 2)]);
+    let list = L(list);
+    let drawing = crate::js::canvas::decode(&list, 0, list.0.len()).unwrap();
+
+    let ids: Vec<NodeId> = (1..=SLOTS as NodeId).collect();
+    assert_eq!(drawing.slots, ids);
+    let zero = Num::Const(0.0);
+    for (i, op) in drawing.ops[..SLOTS].iter().enumerate() {
+        assert_eq!(
+            *op,
+            CanvasOp::Path(PathOp::MoveTo(Num::Slot(i as u16), zero))
+        );
+    }
+    let at = |i: usize| &drawing.ops[SLOTS + i];
+    assert_eq!(*at(0), CanvasOp::Path(PathOp::MoveTo(zero, zero)));
+    assert_eq!(*at(1), CanvasOp::Path(PathOp::MoveTo(zero, zero)));
+    assert_eq!(
+        *at(2),
+        CanvasOp::Path(PathOp::LineTo(Num::Slot(0), Num::Slot(u16::MAX)))
+    );
+    assert_eq!(
+        *at(3),
+        CanvasOp::Path(PathOp::LineTo(zero, Num::Slot(39_999)))
+    );
+    assert_eq!(*at(4), CanvasOp::FillStyle(Paint::Slot(39_999)));
+    assert_eq!(
+        *at(5),
+        CanvasOp::StrokeStyle(Paint::Color(Color::TRANSPARENT))
+    );
+    assert_eq!(drawing.ops.len(), SLOTS + 6);
+}
+
+/// Commits are timed by phase only while asked, and the phases add up to
+/// no more than the commit took.
+#[test]
+fn commit_phases_are_timed_only_when_asked() {
+    use std::time::Duration;
+    let mut c = core();
+    view_with_classes(&mut c, 2, "p-4 bg-red-500");
+    c.commit().unwrap();
+    assert_eq!(c.take_commit_phases(), CommitPhases::default());
+    c.set_phase_timing(true);
+    view_with_classes(&mut c, 3, "p-2 bg-blue-500");
+    let start = crate::time::Instant::now();
+    c.commit().unwrap();
+    let took = start.elapsed();
+    let phases = c.take_commit_phases();
+    assert!(phases.total() > Duration::ZERO, "{phases:?}");
+    assert!(phases.total() <= took, "{phases:?} in {took:?}");
+    assert!(phases.layout > Duration::ZERO, "{phases:?}");
+    // The engine times the ops it applies.
+    assert_eq!(phases.apply, Duration::ZERO);
+    // Taken once.
+    assert_eq!(c.take_commit_phases(), CommitPhases::default());
+    c.set_phase_timing(false);
+    view_with_classes(&mut c, 4, "p-1");
+    c.commit().unwrap();
+    assert_eq!(c.take_commit_phases(), CommitPhases::default());
+}
+
+/// The work counts tell what the caches held from what was computed: the
+/// layouts, texts and class styles a commit took from its caches, and the
+/// list cells it handed out to bind.
+#[test]
+fn work_counts_tell_cache_hits_from_misses() {
+    let mut c = core();
+    let text = |id: NodeId| {
+        vec![
+            Op::Create { id, tag: Tag::Text },
+            Op::CreateText {
+                id: id + 1,
+                text: "same words".into(),
+            },
+            Op::Insert {
+                parent: id,
+                child: id + 1,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    view_with_classes(&mut c, 2, "p-4 bg-red-500");
+    apply(&mut c, text(10));
+    c.commit().unwrap();
+    let before = c.work_counts();
+    // The same classes and the same text again: from the caches.
+    view_with_classes(&mut c, 3, "p-4 bg-red-500");
+    apply(&mut c, text(20));
+    c.commit().unwrap();
+    let work = c.work_counts().since(before);
+    assert_eq!(
+        (work.style_cache_hits, work.style_cache_misses),
+        (1, 0),
+        "{work:?}"
+    );
+    assert_eq!(work.text_measures, 0, "{work:?}");
+    assert!(work.text_cache_hits > 0, "{work:?}");
+    assert!(work.layouts > 0 && work.layout_cache_hits > 0, "{work:?}");
+    // New classes miss.
+    let before = c.work_counts();
+    view_with_classes(&mut c, 4, "p-3 bg-green-500");
+    c.commit().unwrap();
+    let work = c.work_counts().since(before);
+    assert_eq!(
+        (work.style_cache_hits, work.style_cache_misses),
+        (0, 1),
+        "{work:?}"
+    );
+    // A view without classes has no class style to resolve.
+    let before = c.work_counts();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 30,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let work = c.work_counts().since(before);
+    assert_eq!(
+        (work.style_cache_hits, work.style_cache_misses),
+        (0, 0),
+        "{work:?}"
+    );
+
+    // A list hands out the cells of its window and overscan.
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(400.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(50.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(1000),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let before = c.work_counts();
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    let bound = render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    assert_eq!(c.work_counts().since(before).list_binds, bound as u64);
 }

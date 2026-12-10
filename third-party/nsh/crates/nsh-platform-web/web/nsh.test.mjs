@@ -6479,6 +6479,23 @@ test("while the app hears the back button it has an entry the browser's back rea
   assert.equal(player.historyDepth, 0);
 });
 
+test("an entry the player pushes carries none of the page's own keys of the entry under it", (t) => {
+  // An app that keeps entries of its own (`history.pushState` from its Rust
+  // or JS, with its keys) and steps back over them with `history.go`: the
+  // player's entry above one is not a second copy of it, which the app's
+  // step back would land on and read as its page again.
+  const { calls, listen, entries, at } = backListenerPlayer(t, () => {});
+  history.pushState({ app: "settings" }, "", "https://a.test/inbox?page=settings");
+  calls.splice(0);
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]]);
+  assert.equal(entries()[at()].state.app, undefined, "the player's entry has its keys only");
+  assert.equal(entries()[at() - 1].state.app, "settings", "the page's entry keeps its own");
+  // An entry rewritten in place keeps the page's keys.
+  history.go(-1);
+  assert.equal(entries()[at()].state.app, "settings");
+});
+
 test("a back the app does not take lets the browser go on, and the entry waits until it listens again", (t) => {
   // No listener takes the press: the core goes back as without them, and
   // nothing goes back.
@@ -7833,6 +7850,248 @@ test("restacking a view that holds the focus moves its siblings, not it", () => 
     assert.deepEqual(host.moved, ["a"]);
   } finally {
     globalThis.document = previous;
+  }
+});
+
+test("placeChild uses moveBefore for connected same-root views and spares iframes without moveBefore", () => {
+  const previous = globalThis.document;
+  try {
+    const player = Object.create(Player.prototype);
+    globalThis.document = { activeElement: null, body: {} };
+    const doc = {};
+    const makeTree = (withMoveBefore) => {
+      const movedByInsert = [];
+      const movedByAtomic = [];
+      const host = {
+        isConnected: true,
+        kids: [],
+        getRootNode: () => doc,
+        insertBefore(child, ref) {
+          movedByInsert.push(child.name);
+          const at = this.kids.indexOf(child);
+          if (at >= 0) this.kids.splice(at, 1);
+          const to = ref ? this.kids.indexOf(ref) : this.kids.length;
+          this.kids.splice(to, 0, child);
+          child.parentNode = this;
+        },
+        ...(withMoveBefore ? {
+          moveBefore(child, ref) {
+            movedByAtomic.push(child.name);
+            const at = this.kids.indexOf(child);
+            if (at >= 0) this.kids.splice(at, 1);
+            const to = ref ? this.kids.indexOf(ref) : this.kids.length;
+            this.kids.splice(to, 0, child);
+            child.parentNode = this;
+          },
+        } : {}),
+      };
+      const node = (name, extra = {}) => {
+        const n = {
+          name,
+          isConnected: true,
+          parentNode: host,
+          getRootNode: () => doc,
+          get nextSibling() { return n.parentNode?.kids[n.parentNode.kids.indexOf(n) + 1] ?? null; },
+          contains: (other) => other === n || other?.owner === n,
+          querySelector: () => (extra.hasIframe ? {} : null),
+          ...extra,
+        };
+        host.kids.push(n);
+        return n;
+      };
+      return { host, node, movedByInsert, movedByAtomic };
+    };
+
+    // With moveBefore: same-parent restack and cross-parent reparenting use moveBefore, never insertBefore,
+    // and no-op placements return early.
+    {
+      const src = makeTree(true);
+      const dst = makeTree(true);
+      const a = src.node("a");
+      const b = src.node("b");
+      const c = src.node("c");
+      const d = dst.node("d");
+      player.placeChild(src.host, a, b);
+      player.placeChild(src.host, c, null);
+      assert.deepEqual(src.movedByAtomic, []);
+      assert.deepEqual(src.movedByInsert, []);
+
+      player.placeChild(src.host, a, null);
+      assert.equal(src.host.kids.map((n) => n.name).join(" "), "b c a");
+      assert.deepEqual(src.movedByAtomic, ["a"]);
+      assert.deepEqual(src.movedByInsert, []);
+
+      player.placeChild(dst.host, a, d);
+      assert.equal(dst.host.kids.map((n) => n.name).join(" "), "a d");
+      assert.deepEqual(dst.movedByAtomic, ["a"]);
+      assert.deepEqual(dst.movedByInsert, []);
+    }
+
+    // Without moveBefore: views with _kind === "web" or descendant iframe move their non-iframe siblings instead.
+    for (const extra of [{ _kind: "web" }, { hasIframe: true }]) {
+      const { host, node, movedByInsert } = makeTree(false);
+      const a = node("a", extra);
+      node("b");
+      const c = node("c");
+      player.placeChild(host, a, null);
+      assert.equal(host.kids.map((n) => n.name).join(" "), "b c a");
+      assert.deepEqual(movedByInsert, ["b", "c"]);
+
+      movedByInsert.length = 0;
+      player.placeChild(host, a, host.kids[0]);
+      assert.equal(host.kids.map((n) => n.name).join(" "), "a b c");
+      assert.deepEqual(movedByInsert, ["b", "c"]);
+    }
+
+    // Without moveBefore: focus takes priority over iframes in all conflict cases.
+    // 1. Focused view crossing an iframe sibling moves the siblings (keeps focus stationary).
+    {
+      const { host, node, movedByInsert } = makeTree(false);
+      const a = node("a");
+      node("b", { hasIframe: true });
+      node("c");
+      globalThis.document = { activeElement: { owner: a }, body: {} };
+      player.placeChild(host, a, null);
+      assert.equal(host.kids.map((n) => n.name).join(" "), "b c a");
+      assert.deepEqual(movedByInsert, ["b", "c"]);
+    }
+
+    // 2. Iframe view crossing a focused sibling moves the iframe view (keeps focus stationary).
+    {
+      const { host, node, movedByInsert } = makeTree(false);
+      const a = node("a", { hasIframe: true });
+      const b = node("b");
+      node("c");
+      globalThis.document = { activeElement: { owner: b }, body: {} };
+      player.placeChild(host, a, null);
+      assert.equal(host.kids.map((n) => n.name).join(" "), "b c a");
+      assert.deepEqual(movedByInsert, ["a"]);
+    }
+
+    // 3. Iframe view crossing an iframe sibling (with no focus) moves the child instead of the sibling.
+    {
+      const { host, node, movedByInsert } = makeTree(false);
+      const a = node("a", { hasIframe: true });
+      node("b", { hasIframe: true });
+      node("c");
+      globalThis.document = { activeElement: null, body: {} };
+      player.placeChild(host, a, null);
+      assert.equal(host.kids.map((n) => n.name).join(" "), "b c a");
+      assert.deepEqual(movedByInsert, ["a"]);
+    }
+  } finally {
+    globalThis.document = previous;
+  }
+});
+
+test("layoutAnimation snapshots per-view create and delete transitions across resets and revivals", () => {
+  const saved = [globalThis.document, globalThis.Animation];
+  globalThis.Animation = function Animation() {};
+  globalThis.document = {
+    activeElement: null,
+    createElement: (tag) => ({ tag, style: {}, className: "", classList: { add() {}, toggle() {} }, append() {}, addEventListener() {} }),
+  };
+  try {
+    const { player } = fakePlayer();
+    const root = {
+      _id: 1,
+      _kind: "view",
+      children: [],
+      contains: () => true,
+      append(c) { c.parentNode = this; this.children.push(c); },
+      insertBefore(c, ref) {
+        if (c.parentNode) {
+          const i = c.parentNode.children.indexOf(c);
+          if (i >= 0) c.parentNode.children.splice(i, 1);
+        }
+        c.parentNode = this;
+        const to = ref ? this.children.indexOf(ref) : this.children.length;
+        this.children.splice(to < 0 ? this.children.length : to, 0, c);
+      },
+    };
+    const makeEl = (id) => ({
+      _id: id,
+      _kind: "view",
+      _events: new Set(),
+      style: { pointerEvents: "" },
+      parentNode: root,
+      contains: () => false,
+      querySelectorAll: () => [],
+      remove() {
+        const i = this.parentNode?.children.indexOf(this) ?? -1;
+        if (i >= 0) this.parentNode.children.splice(i, 1);
+        this.parentNode = null;
+      },
+    });
+    const appearCalls = [];
+    const disappearCalls = [];
+    const oldEl = makeEl(8);
+    const plainEl = makeEl(9);
+    root.children.push(oldEl, plainEl);
+    Object.assign(player, {
+      root,
+      views: new Map([[1, root], [8, oldEl], [9, plainEl]]),
+      appearing: [],
+      disappearing: [],
+      removals: [],
+      changedStacks: new Set(),
+      mouseTracked: new Set(),
+      wheelTracked: new Set(),
+      reduceMotion: () => false,
+      measureBatchBaselines() {},
+      keysOff: () => false,
+      contentChanged() {},
+      showHosted() {},
+      hideHosted() {},
+      readingChanged() {},
+      screenGone() {},
+      dropComponent() {},
+      dropValue() {},
+      appear(el, t) { appearCalls.push([el._id, t]); },
+      disappear(el, t) { disappearCalls.push([el._id, t]); el._dying = false; el.remove(); },
+    });
+
+    // sharedBounds fade_out pattern: delete transition set, old view removed, then la reset to null before batch end.
+    const createT = { duration: 220, delay: 0, easing: "ease-out", property: "opacity" };
+    const updateT = { duration: 300, delay: 0, easing: "ease-in-out", property: "opacity" };
+    const deleteT = { duration: 300, delay: 0, easing: "ease-in-out", property: "opacity" };
+    player.apply([
+      ["la", createT, null, null],
+      ["c", 10, "view"],
+      ["i", 1, 10, null],
+      ["la", null, updateT, deleteT],
+      ["r", 8],
+      ["la", null, null, null],
+      ["r", 9],
+    ]);
+    assert.deepEqual(appearCalls, [[10, createT]]);
+    assert.deepEqual(disappearCalls, [[8, deleteT]]);
+    assert.equal(plainEl.parentNode, null, "finishRemovals() still detached non-animated removal");
+
+    // Same-batch revive skips disappear; a second remove snapshots the later delete transition.
+    const secondDeleteT = { duration: 150, delay: 10, easing: "linear", property: "scale" };
+    const revived = makeEl(11);
+    const replaced = makeEl(12);
+    root.children.push(revived, replaced);
+    player.views.set(11, revived);
+    player.views.set(12, replaced);
+    appearCalls.length = 0;
+    disappearCalls.length = 0;
+    player.apply([
+      ["la", null, null, deleteT],
+      ["r", 11],
+      ["r", 12],
+      ["la", null, null, secondDeleteT],
+      ["i", 1, 11, null],
+      ["i", 1, 12, null],
+      ["r", 12],
+      ["la", null, null, null],
+    ]);
+    assert.deepEqual(disappearCalls, [[12, secondDeleteT]]);
+    assert.equal(revived._dying, false);
+    assert.equal(revived.parentNode, root);
+  } finally {
+    [globalThis.document, globalThis.Animation] = saved;
   }
 });
 
@@ -9723,6 +9982,38 @@ test("a range widget keeps aria-value* and no description; an input's field hold
   }
 });
 
+test("an insert above a container leaving in the same batch leaves its modals gone", () => {
+  // Views with just a parent: `contains` walks up as the DOM's does.
+  const node = (parentNode) => ({
+    parentNode,
+    contains(other) {
+      for (let n = other; n; n = n.parentNode) if (n === this) return true;
+      return false;
+    },
+  });
+  const root = node(null);
+  const page = node(root);
+  const container = node(page);
+  const host = node(container);
+  const modal = { _kind: "modal", _host: host };
+  const presented = [];
+  const player = Object.create(Player.prototype);
+  Object.assign(player, { root, goneModals: new Set([modal]), present: (m) => presented.push(m) });
+
+  // The container was removed by this batch and stays on the page until
+  // `finishRemovals`; a new page's view goes in above it.
+  container._removing = true;
+  player.showHosted(page);
+  assert.deepEqual(presented, []);
+  assert.ok(player.goneModals.has(modal));
+
+  // The container itself back in the tree: its modal comes back.
+  container._removing = false;
+  player.showHosted(container);
+  assert.deepEqual(presented, [modal]);
+  assert.ok(!player.goneModals.has(modal));
+});
+
 test("nsh.parse_url resolves URLs, rejects invalid input, and reports overflow length", async () => {
   const { player } = fakePlayer();
   const encoder = new TextEncoder();
@@ -9939,5 +10230,64 @@ test("released style classes leave the sheets bounded as views come and go", () 
     CLASSES.sweepAt = savedSweepAt;
     globalThis.document = savedDocument;
     globalThis.CSSStyleSheet = savedSheet;
+  }
+});
+
+test("single, batch, and metric probes share one contain:strict root and leave no sibling probe box", () => {
+  const savedDocument = globalThis.document;
+  function makeEl(tag) {
+    const el = {
+      tag,
+      children: [],
+      attrs: {},
+      style: { cssText: "" },
+      isConnected: false,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n && n.isFrag) {
+            for (const c of n.children) this.append(c);
+          } else if (typeof n === "string") {
+            this.children.push({ nodeValue: n });
+          } else if (n) {
+            this.children.push(n);
+            n.isConnected = this.isConnected;
+          }
+        }
+      },
+      get firstChild() { return this.children[0] ?? null; },
+      get lastChild() { return this.children[this.children.length - 1] ?? null; },
+      get textContent() { return this.children.map((c) => c.nodeValue ?? "").join(""); },
+      set textContent(v) {
+        for (const c of this.children) if (c) c.isConnected = false;
+        this.children = v ? [{ nodeValue: String(v) }] : [];
+      },
+      getBoundingClientRect() { return { width: 10, height: 16, top: 0 }; },
+    };
+    return el;
+  }
+  const body = makeEl("body");
+  body.isConnected = true;
+  globalThis.document = {
+    body,
+    createElement: (tag) => makeEl(tag),
+    createDocumentFragment: () => ({ isFrag: true, children: [], append(...n) { this.children.push(...n); } }),
+    createTextNode: (v) => ({ nodeValue: v }),
+  };
+
+  try {
+    const player = Object.create(Player.prototype);
+    const out = new Float32Array(2);
+    measureBatch(null, [["400 14px Arial", "normal", "normal"]], ["ab", "cd"], [0, 0], out);
+    player.probeRuns([["400 14px Arial", 0]]);
+    assert.equal(body.children.length, 1, "all DOM probes should live under one contain:strict root");
+    const root = body.children[0];
+    assert.equal(root.attrs["aria-hidden"], "true");
+    // Batch and probe child groups are emptied after measuring.
+    for (const child of root.children) {
+      if (child.tag === "div") assert.equal(child.children.length, 0);
+    }
+  } finally {
+    globalThis.document = savedDocument;
   }
 });

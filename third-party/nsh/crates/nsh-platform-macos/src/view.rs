@@ -710,7 +710,7 @@ impl Ivars {
             .and_then(|r| r.surface.upgrade())
     }
 
-    fn has_window(&self) -> bool {
+    pub(crate) fn has_window(&self) -> bool {
         self.root
             .borrow()
             .as_deref()
@@ -5328,6 +5328,36 @@ impl NshView {
         )
     }
 
+    /// Sets whether navigation hides the view, refreshing animation frame
+    /// demand because this can change outside a mount batch.
+    pub(crate) fn set_nav_hidden(&self, hidden: bool) {
+        if self.state().nav_hidden == hidden {
+            return;
+        }
+        self.state_mut().nav_hidden = hidden;
+        // Keyboard lookup follows the AppKit responder chain; containered
+        // nsh views find their surface through their logical parents.
+        let surface = self.surface().or_else(|| {
+            let mut at = Some(self.clone());
+            for _ in 0..256 {
+                let view = at?;
+                if let Some(surface) = view
+                    .ivars()
+                    .upgrade_surface()
+                    .or_else(|| view.ivars().upgrade_window())
+                {
+                    return Some(surface);
+                }
+                at = view.parent_view();
+            }
+            None
+        });
+        if let Some(surface) = surface
+            && let Ok(anim) = surface.anim.try_borrow()
+        {
+            anim.invalidate_visibility();
+        }
+    }
     /// Hides or shows the `NSView` as its style and navigation say: hidden
     /// while it is `visibility: hidden` or navigation hides it, as the iOS
     /// backend hides its `UIView`. A view whose layer alone is hidden stays

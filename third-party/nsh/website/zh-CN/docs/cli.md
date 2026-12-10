@@ -1,6 +1,6 @@
 ---
 title: 命令行
-description: NSH 的全部子命令与参数：init、build、test、dev、run、package，以及签名相关的 keygen、certify、publish、verify、symbolicate 和 revoke。
+description: NSH 的全部子命令与参数：init、build、test、check、dev、run、package，以及签名相关的 keygen、certify、publish、verify、symbolicate 和 revoke。
 order: 6
 group: start
 ---
@@ -176,7 +176,7 @@ NSH 生成的文件都放在 `.nsh/` 下：类型声明、runner 源码，以及
 ## nsh check
 
 ```sh
-nsh check [ENTRY] [--tsc <TSC>] [-- <TSC ARGS>...]
+nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 ```
 
 对应用做类型检查。带有自己 Rust crate 的应用（`nsh.json` `"rust"`）会先在每个 crate 自己的目录下用 `cargo check --all-targets` 检查它（包括它的测试）；Cargo 报错时以非零退出码结束。Rust 应用（`"root"`）随后只检查它所拥有的 TypeScript：有 `tsconfig.json`（`nsh init --template rust` 为 `App.test.tsx` 写入的那个）时，它的测试文件也会做类型检查。TypeScript 检查会刷新 `.nsh/types` 和 `.nsh/tsconfig.json`，然后以应用的 `tsconfig.json` 运行 `tsc -p <应用目录> --noEmit`。它使用原生编译器 TypeScript 7，不需要 Node：第一次运行时从 npm registry 下载（约 9 MB），按 NSH 记录的校验和校验，并保存在 NSH 的缓存里（macOS 上为 `~/Library/Caches/nsh`，Linux 上为 `~/.cache/nsh`，Windows 上为 `%LOCALAPPDATA%\nsh`，或 `NSH_CACHE`）。有类型错误时以非零退出码结束。`tsconfig.json` 没有继承 `./.nsh/tsconfig.json`（NSH 在那里维护它的 TypeScript 设置）时会给出警告（[项目结构](./project-structure.md)）。
@@ -184,9 +184,41 @@ nsh check [ENTRY] [--tsc <TSC>] [-- <TSC ARGS>...]
 | 参数 | 说明 |
 |---|---|
 | `--tsc <TSC>` | 改为运行这个 `tsc`（也可用 `NSH_TSC`），例如 `node_modules` 里的，或者给没有网络的机器准备的副本。 |
+| `--format <FORMAT>` | `human`（默认）或 `json`：把检查发现的全部问题作为一个 JSON 文档输出到 stdout，供智能体和 CI 读取（[见下文](#json-输出)）。 |
 | `-- <TSC ARGS>` | 原样传给 `tsc`，例如 `nsh check -- --pretty false`。 |
 
 编译器下载停滞时，命令会报告超时和下载 URL。
+
+### JSON 输出
+
+`nsh check --format json` 在 stdout 输出一个 JSON 文档，进度行仍在 stderr。它列出类型错误、NSH 自身源码检查的警告（未知的 Tailwind 类、语言文件、`capabilities.fs` 根目录、`nsh.json` 的键），以及中止检查的错误（缺少 `tsconfig.json`、crate 编译失败）。文件路径相对于 `root`，即应用目录。`errors` 不为零时以非零退出码结束。
+
+```json
+{
+  "version": 1,
+  "ok": false,
+  "root": "/Users/me/my-app",
+  "errors": 1,
+  "warnings": 1,
+  "diagnostics": [
+    { "code": "TS2322", "severity": "error", "source": "tsc", "file": "App.tsx", "line": 3, "column": 7, "message": "Type 'number' is not assignable to type 'string'." },
+    { "code": "nsh-unknown-class", "severity": "warning", "source": "nsh", "file": "App.tsx", "line": 12, "column": 18, "message": "unknown class `not-a-class`" }
+  ]
+}
+```
+
+| 代码 | 来源 | 级别 | 含义 |
+|---|---|---|---|
+| `TS<编号>` | `tsc` | error 或 warning | TypeScript 的诊断，带文件、行和列。 |
+| `tsc` | `tsc` | error | `tsc` 失败但没有给出自己的诊断；消息中是它的输出。 |
+| `nsh-unknown-class` | `nsh` | warning | `class`、`classList` 或 `contentContainerClass` 中 Tailwind 和应用主题都没有定义的类。 |
+| `nsh-locale` | `nsh` | warning | 某个语言缺少的键，或各语言之间不一致的 `%{name}` 占位符。 |
+| `nsh-fs-root` | `nsh` | warning | 在某个平台上不授予任何权限的 `capabilities.fs` 根目录。 |
+| `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` 没有继承 `./.nsh/tsconfig.json`。 |
+| `nsh-warning` | `nsh` | warning | 其他警告，例如 NSH 忽略的 `nsh.json` 键。 |
+| `nsh-error` | `nsh` | error | 中止检查的错误，下面附有详情（crate 编译失败时是 Cargo 的错误）。 |
+
+代码和字段在各版本间保持稳定；以后可能增加新的代码和字段。
 
 ## nsh build
 

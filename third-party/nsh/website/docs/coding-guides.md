@@ -800,7 +800,8 @@ Make focus ownership explicit:
 Composite widgets should implement the complete navigation model (arrow movement, Home / End or page movement where
 appropriate, confirmation, cancellation and Tab behavior) rather than a few isolated shortcuts.
 
-Overlays dismiss from the top: Escape and the Android back button go to the top overlay that listens (`onCancel`).
+Overlays dismiss from the top: Escape and the Android back button go to the top overlay that listens (`onCancel`) in the
+window where the key is pressed.
 Handle rapid close and open sequences without acting on an intermediate, already-closing surface.
 
 ## Async work and side effects

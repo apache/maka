@@ -25,6 +25,12 @@
 //!   (`EventKind::Window`). The main window's close press waits for the
 //!   engine's turn at most [`CLOSE_GRACE_MS`], so the app's handler sees
 //!   the window before it goes.
+//! - **Requests** apply in the batch that asks for them, with the content
+//!   it changes, except those whose AppKit call resizes the window within
+//!   it (a mode, a placement, an animated `setBounds`): they wait for the
+//!   main queue's next turn, where each step of the resize can wait for
+//!   the layout at its size, and the requests asked for after them wait
+//!   behind them ([`request`]).
 //! - **State** is reported per window when it changes
 //!   ([`crate::window_state`]); the main window's goes into the
 //!   environment.
@@ -57,9 +63,10 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
     NSColor, NSEvent, NSEventType, NSFloatingWindowLevel, NSNormalWindowLevel, NSPanel,
     NSProgressIndicator, NSProgressIndicatorStyle, NSRequestUserAttentionType, NSResponder,
-    NSScreen, NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
+    NSRunningApplication, NSScreen, NSScreenSaverWindowLevel, NSStatusWindowLevel, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -588,8 +595,14 @@ pub(crate) fn sheet_window(surface: &Surface) -> Option<Retained<NSWindow>> {
 /// (`None`), the app activated first as `focus()` activates it: a panel of
 /// an inactive app opens behind the front app's windows.
 pub(crate) fn panel_window(surface: &Surface) -> Option<Retained<NSWindow>> {
-    let window = sheet_window(surface);
     let app = NSApplication::sharedApplication(surface.mtm);
+    if keyboard_in_inactive_panel(&app) && !in_background(surface.mtm) {
+        // Asked from a popup over another app: the sheet's window may be
+        // behind that app or on another space, so the app comes front
+        // first.
+        Activation::Take.apply(&app);
+    }
+    let window = sheet_window(surface);
     let sight = window.as_deref().map(|w| Sight::of(w, &app));
     match panel_placement(sight, app.isActive(), in_background(surface.mtm)) {
         PanelPlacement::Sheet => window,
@@ -1124,20 +1137,52 @@ fn style_mask(s: &StyleInputs) -> NSWindowStyleMask {
     if s.resizable {
         mask |= NSWindowStyleMask::Resizable;
     }
-    if is_panel(s.kind) && !s.activate {
+    if non_activating(s.kind, s.activate) {
         mask |= NSWindowStyleMask::NonactivatingPanel;
     }
     mask
 }
 
+/// Whether a window of `kind` is a non-activating panel: a panel that does
+/// not activate the app, and every popup. A popup is a launcher, a tray
+/// popover or a command palette: like Spotlight it takes the keyboard
+/// without bringing the app front, so it shows over another app's full
+/// screen space and that app stays the active one. A window that activates
+/// the app would show on the app's own space instead.
+fn non_activating(kind: WindowKind, activate: bool) -> bool {
+    kind == WindowKind::Popup || (is_panel(kind) && !activate)
+}
+
+/// Whether the keyboard is in a non-activating panel of an app that is not
+/// active (a launcher the user is typing in over another app): a window
+/// that needs the app in front (a new window, a sheet) then takes the
+/// activation as `focus()` does: the popup did not bring the app front,
+/// and macOS may turn a mere request down.
+fn keyboard_in_inactive_panel(app: &NSApplication) -> bool {
+    !in_front(app)
+        && app.keyWindow().is_some_and(|w| {
+            w.styleMask()
+                .contains(NSWindowStyleMask::NonactivatingPanel)
+        })
+}
+
+/// Whether the app is the one in front. `NSApp.isActive` alone does not
+/// say: while a non-activating panel of the app is key, AppKit reports the
+/// app active though another app stays frontmost (its menu bar, its full
+/// screen space).
+fn in_front(app: &NSApplication) -> bool {
+    app.isActive() && NSRunningApplication::currentApplication().isActive()
+}
+
 /// The AppKit level of `level`.
 fn ns_level(level: WindowLevel) -> isize {
     match level {
-        WindowLevel::Normal => NSNormalWindowLevel,
         WindowLevel::Floating => NSFloatingWindowLevel,
         // Above the Dock and the menu bar.
         WindowLevel::AboveDock => NSStatusWindowLevel,
         WindowLevel::DesktopIcon => kCGDesktopIconWindowLevel as isize,
+        WindowLevel::ScreenSaver => NSScreenSaverWindowLevel,
+        _ => NSNormalWindowLevel,
     }
 }
 
@@ -1273,29 +1318,76 @@ fn set_look(
     }
 }
 
-/// A request to window `id`.
+/// A request to window `id`. One whose AppKit call resizes the window
+/// within it ([`leaves_batch`]), asked for by a batch, which holds the
+/// mounter, waits for the main queue's next turn, and every request asked
+/// for after it waits behind it, so they still apply in the order asked.
+/// The others apply in the batch, with the content it changes.
 fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
-    // A mode or a placement asked for by a batch, which holds the mounter,
-    // waits for the main queue's next turn. Leaving full screen, AppKit
-    // resizes the window within `toggleFullScreen:`: in the batch, that
-    // resize could not wait for the layout at the windowed size
-    // (`Surface::await_layout`), and the shrink animation showed the full
-    // screen content (#3494). A zoom runs its animation's run loop within
-    // `zoom:` (#3175).
-    if matches!(
-        request,
-        WindowRequest::SetMode(_) | WindowRequest::SetPlacement(_)
-    ) && surface.mounter.try_borrow_mut().is_err()
     {
-        let key = surface.key();
-        let request = request.clone();
-        DispatchQueue::main().exec_async(move || {
-            if let Some(surface) = Surface::with_key(key) {
-                self::request(&surface, id, &request);
+        let mut waiting = surface.window_requests.borrow_mut();
+        if !waiting.is_empty()
+            || (leaves_batch(request) && surface.mounter.try_borrow_mut().is_err())
+        {
+            let first = waiting.is_empty();
+            waiting.push_back((id, request.clone()));
+            drop(waiting);
+            if first {
+                schedule_requests(surface);
             }
-        });
-        return;
+            return;
+        }
     }
+    apply_request(surface, id, request);
+}
+
+/// Whether `request` must apply outside the batch that asked for it: AppKit
+/// resizes the window within the call, and only outside the batch can that
+/// resize wait for the layout at each new size (`Surface::await_layout`)
+/// and its frames reach the screen (a batch is applied in one Core
+/// Animation transaction, and frames are not drawn while it applies).
+/// Leaving full screen, `toggleFullScreen:` resizes the window, and the
+/// shrink animation showed the full screen content (#3494); a zoom runs
+/// its animation's run loop within `zoom:` (#3175), as does an animated
+/// `setFrame:display:animate:`, which otherwise jumped to its end (#5213).
+fn leaves_batch(request: &WindowRequest) -> bool {
+    match request {
+        WindowRequest::SetMode(_) | WindowRequest::SetPlacement(_) => true,
+        WindowRequest::SetBounds(frame) => frame.animated == Some(true),
+        _ => false,
+    }
+}
+
+/// Applies the waiting requests ([`request`]) on the main queue's next
+/// turn.
+fn schedule_requests(surface: &Surface) {
+    let key = surface.key();
+    DispatchQueue::main().exec_async(move || {
+        if let Some(surface) = Surface::with_key(key) {
+            apply_waiting(&surface);
+        }
+    });
+}
+
+/// Applies the waiting requests in order. Each stays first in line while it
+/// applies, so a request asked for meanwhile (a batch applied in its
+/// animation's run loop) waits behind it.
+fn apply_waiting(surface: &Rc<Surface>) {
+    loop {
+        // Run from a batch's nested run loop: the next turn.
+        if surface.mounter.try_borrow_mut().is_err() {
+            return schedule_requests(surface);
+        }
+        let Some((id, request)) = surface.window_requests.borrow().front().cloned() else {
+            return;
+        };
+        apply_request(surface, id, &request);
+        surface.window_requests.borrow_mut().pop_front();
+    }
+}
+
+/// Carries out `request` to window `id`.
+fn apply_request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
     let Some(window) = window_of(surface, id) else {
         return log::debug!("window: no window for {id}");
     };
@@ -1486,7 +1578,14 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
     if focus && minimized && !direct {
         window.deminiaturize(None);
     }
-    activation(app.isActive(), in_background(surface.mtm), activate, focus).apply(&app);
+    // A non-activating panel takes the keyboard without the app coming
+    // front (AppKit lets it be key in an inactive app).
+    let activates = activate
+        && !window
+            .styleMask()
+            .contains(NSWindowStyleMask::NonactivatingPanel);
+    let take = focus || (activates && keyboard_in_inactive_panel(&app));
+    activation(in_front(&app), in_background(surface.mtm), activates, take).apply(&app);
     if key && can_become_key {
         if direct {
             window.deminiaturize(None);
@@ -1633,7 +1732,6 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         unsafe { msg_send![super(d), init] }
     };
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    crate::system::open_window(&window, surface.appearance.get());
     // The root sits in a container, the backdrop under it.
     let container = NSView::initWithFrame(
         NSView::alloc(mtm),
@@ -3026,6 +3124,17 @@ mod tests {
             ..inputs(WindowKind::Popup)
         });
         assert_eq!(popup, NSWindowStyleMask::NonactivatingPanel);
+        // A popup never activates the app, whatever `activate` says: it
+        // takes the keyboard without bringing the app front.
+        let launcher = style_mask(&StyleInputs {
+            frame: WindowFrameStyle::None,
+            resizable: false,
+            ..inputs(WindowKind::Popup)
+        });
+        assert_eq!(launcher, NSWindowStyleMask::NonactivatingPanel);
+        // A panel that activates the app is an ordinary one.
+        let inspector = style_mask(&inputs(WindowKind::Panel));
+        assert!(!inspector.contains(NSWindowStyleMask::NonactivatingPanel));
         // Only panels are non-activating.
         let normal = style_mask(&StyleInputs {
             activate: false,
@@ -3051,11 +3160,17 @@ mod tests {
     }
 
     #[test]
-    fn levels_rise_from_normal_to_above_the_dock() {
-        assert!(ns_level(WindowLevel::Floating) > ns_level(WindowLevel::Normal));
+    fn window_levels_order_desktop_icons_normal_windows_and_overlays() {
+        use objc2_app_kit::NSPopUpMenuWindowLevel;
+
+        assert!(ns_level(WindowLevel::DesktopIcon) < ns_level(WindowLevel::Normal));
+        assert!(ns_level(WindowLevel::Normal) < ns_level(WindowLevel::Floating));
+        assert!(ns_level(WindowLevel::Floating) < ns_level(WindowLevel::AboveDock));
         // The Dock is level 20, the menu bar 24.
         assert!(ns_level(WindowLevel::AboveDock) > 24);
-        assert!(ns_level(WindowLevel::DesktopIcon) < ns_level(WindowLevel::Normal));
+        assert!(ns_level(WindowLevel::AboveDock) < NSPopUpMenuWindowLevel);
+        assert!(NSPopUpMenuWindowLevel < ns_level(WindowLevel::ScreenSaver));
+        assert_eq!(ns_level(WindowLevel::ScreenSaver), NSScreenSaverWindowLevel);
     }
 
     #[test]

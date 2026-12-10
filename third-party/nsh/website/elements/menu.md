@@ -518,7 +518,9 @@ submenu inside it sets its own. A menu whose items are all one choice puts them 
   a tap, VoiceOver's activation or a hardware keyboard opens it at once, without waiting for JS. `icon` is an SF
   Symbol; `title` heads the menu. The menu grows out of the trigger, which hides while the menu is up and comes back as it
   closes, as a system button does. VoiceOver reaches the button, named by `accessibilityLabel`, and not the trigger's
-  content under it. New `items` change the menu the next time it opens.
+  content under it. New `items` change the menu the next time it opens. The items show top to bottom in the order
+  given, whether the menu opens below the trigger or above it; on iOS 15 a menu opening upward lists them from the
+  bottom, with the first item next to the trigger, as UIKit offers no fixed order there.
 - **Desktops (macOS, Windows, Linux)**: a press shows the items as the platform's context menu at the pointer (as
   `Menu.popup` from `nsh/desktop`), sections between separators; `icon`, `title` and `destructive` are not shown.
 - **Android**: a transparent button over the trigger opens the system's popup menu below it at once, lined up with the
@@ -532,7 +534,7 @@ submenu inside it sets its own. A menu whose items are all one choice puts them 
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | The menu's items, in order. |
+| `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | The menu's items, in order, top to bottom. |
 | `title` | `.title(..)` | `string` | none | iOS and Android: the menu's title, above its items. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It cannot be pressed and opens nothing. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say for the button. |
@@ -577,7 +579,8 @@ import { ContextMenu, MenuItem } from "nsh/base";
   secondary click, natively. The trigger itself is the preview the system lifts, clipped to its own rounded corners;
   the menu is made from `items` (`MenuButtonItem`s, SF Symbol icons, `title` above them). `onOpenChange`, `onOpen`,
   `onSelect({ id })`, `onCancel` and `onClose` report what happened, as for the drawn menu. The system opens this menu
-  only for the user: `open` set to `true` shows nothing, and `open` set to `false` closes it.
+  only for the user: `open` set to `true` shows nothing, and `open` set to `false` closes it. The items keep their
+  order wherever the menu shows, as for `MenuButton` (iOS 16 and later).
 - **Android**: a held finger opens the system's popup menu, with the system's long-press haptic, below the trigger and
   lined up with its end (below the held point when the trigger's bottom is out of sight). `title` is its first row
   and `svg` the items' icons, as for `MenuButton`; `preview` is not used. It reports the same events, and unlike iOS

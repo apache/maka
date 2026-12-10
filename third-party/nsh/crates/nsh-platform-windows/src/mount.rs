@@ -28,6 +28,14 @@ impl Views {
         self.0.borrow().get(&id).cloned()
     }
 
+    /// The view of node `id`, `None` outer while the tree is borrowed.
+    pub(crate) fn try_get(&self, id: NodeId) -> Option<Option<NshView>> {
+        self.0
+            .try_borrow()
+            .ok()
+            .map(|views| views.get(&id).cloned())
+    }
+
     /// The live shader views (including the root for a screen effect) at
     /// device readiness. None if an outer callback still borrows the tree;
     /// the caller installs nothing until the whole snapshot can be taken.

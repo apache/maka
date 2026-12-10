@@ -4,11 +4,16 @@
 //! Android animator's design, `nsh-platform-android/src/anim.rs`). The
 //! backends store the values in their views and redraw them.
 
-use std::sync::Arc;
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{AnimatedPropValue, AnimationProp, AnimationValue, Finished, Graph, NodeId};
+use super::{
+    AnimatedPropValue, AnimationProp, AnimationValue, Finished, Graph, NodeId, ReachScratch,
+};
 use crate::{
     Color, GestureValues, MAX_TRANSFORMS, MountItem,
     geometry::{Point, Points},
@@ -49,6 +54,12 @@ pub struct Animator {
     bindings: FxHashMap<u32, Vec<(AnimationProp, NodeId)>>,
     /// Node id -> view ids that bind this node (reverse index of `bindings`).
     node_views: FxHashMap<NodeId, Vec<u32>>,
+    /// Cached answer of [`Animator::wants_frames`], keyed by the graph's
+    /// active-driver epoch and invalidated by edge, binding, visibility
+    /// and sticky changes.
+    wants_frames_cache: Cell<Option<(u64, bool)>>,
+    /// Reusable traversal buffers for reachability recomputation.
+    reach_scratch: RefCell<ReachScratch>,
     /// Views whose non-component bindings need evaluation on the next
     /// [`Animator::write_dirty`].
     dirty_views: FxHashSet<u32>,
@@ -87,6 +98,8 @@ impl Default for Animator {
             finished: Vec::new(),
             bindings: FxHashMap::default(),
             node_views: FxHashMap::default(),
+            wants_frames_cache: Cell::new(None),
+            reach_scratch: RefCell::new(ReachScratch::default()),
             dirty_views: FxHashSet::default(),
             dirty_component_views: FxHashSet::default(),
             cleared: Vec::new(),
@@ -126,6 +139,10 @@ impl Animator {
         }
     }
 
+    fn invalidate_wants_frames(&self) {
+        self.wants_frames_cache.set(None);
+    }
+
     /// Drains invalidated graph nodes into the dirty view sets.
     fn sync_dirty(&mut self) {
         self.scratch_nodes.clear();
@@ -148,7 +165,19 @@ impl Animator {
     /// and scroll values, and deletions (which drop the view's entries).
     pub fn apply(&mut self, item: &MountItem) {
         match item {
-            MountItem::Animation(op) => self.graph.apply(op.clone(), &mut self.finished),
+            MountItem::Animation(op) => {
+                if matches!(
+                    op,
+                    super::AnimationOp::CreateValue { .. }
+                        | super::AnimationOp::CreateInterpolate { .. }
+                        | super::AnimationOp::CreateDiffClamp { .. }
+                        | super::AnimationOp::CreateMath { .. }
+                        | super::AnimationOp::Release { .. }
+                ) {
+                    self.invalidate_wants_frames();
+                }
+                self.graph.apply(op.clone(), &mut self.finished);
+            }
             MountItem::ComponentPropSlots { id, names } => {
                 self.component_slots.insert(*id, names.clone());
                 if self.bindings.contains_key(id) {
@@ -156,6 +185,7 @@ impl Animator {
                 }
             }
             MountItem::AnimationBindings { id, bindings } => {
+                self.invalidate_wants_frames();
                 // An unbound slot is written again once bound again.
                 self.component_values.retain(|&(view, slot), _| {
                     view != *id
@@ -186,10 +216,17 @@ impl Animator {
                     }
                 }
             }
-            MountItem::Create { id, .. }
-            | MountItem::ViewStyle { id, .. }
-            | MountItem::Canvas { id, .. }
-            | MountItem::Shader { id, .. } => {
+            MountItem::Create { id, .. } => {
+                if self.bindings.contains_key(id) {
+                    self.dirty_views.insert(*id);
+                }
+            }
+            MountItem::ViewStyle { id, .. } => {
+                if self.bindings.contains_key(id) {
+                    self.dirty_views.insert(*id);
+                }
+            }
+            MountItem::Canvas { id, .. } | MountItem::Shader { id, .. } => {
                 if self.bindings.contains_key(id) {
                     self.dirty_views.insert(*id);
                 }
@@ -234,6 +271,7 @@ impl Animator {
                 }
             }
             MountItem::StickyCells { id, cells } => {
+                self.invalidate_wants_frames();
                 let animated = cells.iter().any(|c| c.offset.is_some());
                 let at = self.sticky.iter().position(|v| v == id);
                 match (animated, at) {
@@ -247,8 +285,9 @@ impl Animator {
             MountItem::Delete { id } => {
                 self.component_slots.remove(id);
                 self.component_values.retain(|&(view, _), _| view != *id);
-                if let Some(old) = self.bindings.remove(id) {
-                    self.unlink_view_nodes(*id, &old);
+                let old = self.bindings.remove(id);
+                if let Some(ref prev) = old {
+                    self.unlink_view_nodes(*id, prev);
                 }
                 self.dirty_views.remove(id);
                 self.dirty_component_views.remove(id);
@@ -256,7 +295,11 @@ impl Animator {
                 self.gestures.remove(id);
                 self.scrolls.remove(id);
                 self.pulls.remove(id);
+                let sticky_len = self.sticky.len();
                 self.sticky.retain(|v| v != id);
+                if old.is_some() || self.sticky.len() != sticky_len {
+                    self.invalidate_wants_frames();
+                }
             }
             _ => {}
         }
@@ -291,6 +334,65 @@ impl Animator {
     /// True while a driver of the graph runs.
     pub fn animating(&self) -> bool {
         self.graph.is_animating()
+    }
+
+    /// Invalidates the visibility-dependent frame-demand answer after a
+    /// batch changed the platform's view tree.
+    pub fn invalidate_visibility(&self) {
+        self.wants_frames_cache.set(None);
+    }
+
+    /// The cached frame-demand answer while it still matches the graph's
+    /// active-driver epoch.
+    pub fn cached_wants_frames(&self) -> Option<bool> {
+        let epoch = self.graph.drivers_epoch();
+        self.wants_frames_cache
+            .get()
+            .and_then(|(cached_epoch, wants)| (cached_epoch == epoch).then_some(wants))
+    }
+
+    /// True while an animation needs display frames: something it can reach
+    /// is bound to a visible view (or a visible sticky scroll view needs
+    /// pinning). `visible` is the platform's live view-tree answer; it is
+    /// consulted only when an animation runs and this recompute is needed.
+    pub fn wants_frames(&self, mut visible: impl FnMut(u32) -> bool) -> bool {
+        if let Some(cached) = self.cached_wants_frames() {
+            return cached;
+        }
+        let epoch = self.graph.drivers_epoch();
+        let wants = self.graph.is_animating()
+            && (self.sticky.iter().any(|&id| visible(id))
+                || self.graph.any_animating_reachable(
+                    &mut self.reach_scratch.borrow_mut(),
+                    |node| {
+                        self.node_views
+                            .get(&node)
+                            .is_some_and(|views| views.iter().any(|&view| visible(view)))
+                    },
+                ));
+        self.wants_frames_cache.set(Some((epoch, wants)));
+        wants
+    }
+
+    /// True while animations run but every animated consumer is hidden:
+    /// logical time and deadlines continue, display frames are not needed.
+    pub fn is_suppressed(&self, visible: impl FnMut(u32) -> bool) -> bool {
+        self.animating() && !self.wants_frames(visible)
+    }
+
+    /// Marks every bound view dirty, used when suppressed animations become
+    /// visible again so the next write refreshes them unconditionally.
+    pub fn mark_bound_dirty(&mut self) {
+        for (&id, bindings) in &self.bindings {
+            self.dirty_views.insert(id);
+            if self.component_slots.contains_key(&id)
+                && bindings
+                    .iter()
+                    .any(|(prop, _)| matches!(prop, AnimationProp::ComponentSlot(_)))
+            {
+                self.dirty_component_views.insert(id);
+            }
+        }
     }
 
     /// When the graph should be ticked next for an animation that ends by
@@ -563,8 +665,8 @@ fn color(value: AnimationValue) -> Color {
 mod tests {
     use super::*;
     use crate::{
-        StickyCell,
-        animation::AnimationOp,
+        ROOT_ID, StickyCell, ViewProps, ViewStyle,
+        animation::{AnimationOp, Composite, Driver, Easing, Extrapolate, MathOp, Operand, Output},
         geometry::{Points, point, px},
     };
 
@@ -1043,5 +1145,250 @@ mod tests {
                 AnimatedPropValue::Number(0.9_f32 as f64)
             )]
         );
+    }
+
+    fn bind_opacity(a: &mut Animator, id: u32, node: u32) {
+        a.apply(&MountItem::AnimationBindings {
+            id,
+            bindings: vec![(AnimationProp::Opacity, node)],
+        });
+    }
+
+    fn create_value(a: &mut Animator, node: u32) {
+        a.apply(&MountItem::Animation(AnimationOp::CreateValue {
+            node,
+            value: 0.0,
+        }));
+    }
+
+    fn start_endless(a: &mut Animator, node: u32) {
+        a.apply(&MountItem::Animation(AnimationOp::StartComposite {
+            animation: 1,
+            key: 1,
+            spec: Composite::Loop {
+                child: Box::new(Composite::Run {
+                    node,
+                    driver: timing(),
+                }),
+                iterations: None,
+                reset: true,
+            },
+        }));
+    }
+
+    fn timing() -> Driver {
+        Driver::Timing {
+            to: 1.0,
+            duration_ms: 100.0,
+            easing: Easing::Linear,
+            delay_ms: 0.0,
+            frame_rate: None,
+        }
+    }
+
+    fn wants_with(a: &Animator, visible: &[u32]) -> bool {
+        a.wants_frames(|id| visible.contains(&id))
+    }
+
+    #[test]
+    fn hidden_endless_loop_needs_no_frames_but_still_animates() {
+        let mut a = Animator::default();
+        create_value(&mut a, 1);
+        bind_opacity(&mut a, 10, 1);
+        start_endless(&mut a, 1);
+        assert!(wants_with(&a, &[10]));
+        a.invalidate_visibility();
+        assert!(!wants_with(&a, &[]));
+        assert!(a.is_suppressed(|_| false));
+        assert!(a.animating());
+    }
+
+    #[test]
+    fn shared_derived_node_needs_frames_while_one_consumer_is_visible() {
+        let mut a = Animator::default();
+        create_value(&mut a, 1);
+        a.apply(&MountItem::Animation(AnimationOp::CreateMath {
+            node: 2,
+            op: MathOp::Add,
+            a: Operand::Node(1),
+            b: Operand::Const(0.0),
+        }));
+        bind_opacity(&mut a, 10, 2);
+        bind_opacity(&mut a, 11, 2);
+        start_endless(&mut a, 1);
+        assert!(wants_with(&a, &[11]));
+        a.invalidate_visibility();
+        assert!(!wants_with(&a, &[]));
+    }
+
+    #[test]
+    fn hidden_finite_timing_keeps_deadline_and_finishes_without_frames() {
+        let mut a = Animator::default();
+        create_value(&mut a, 1);
+        bind_opacity(&mut a, 10, 1);
+        a.apply(&MountItem::Animation(AnimationOp::Start {
+            node: 1,
+            animation: 1,
+            driver: timing(),
+        }));
+        assert!(!wants_with(&a, &[]));
+        assert!(a.animating());
+        assert!(a.deadline(0.0).is_some());
+        a.tick(10.0);
+        a.tick(10.2);
+        assert!(!a.animating());
+        assert!(a.finished.iter().any(|f| f.animation == 1));
+    }
+
+    #[test]
+    fn visible_sticky_scroll_view_needs_frames_hidden_one_does_not() {
+        let mut a = Animator::default();
+        create_value(&mut a, 1);
+        start_endless(&mut a, 1);
+        assert!(!wants_with(&a, &[]));
+        a.invalidate_visibility();
+        a.apply(&MountItem::StickyCells {
+            id: 30,
+            cells: vec![StickyCell {
+                cell: 0,
+                start: px(0.0),
+                end: px(0.0),
+                offset: Some(1),
+            }],
+        });
+        assert!(wants_with(&a, &[30]));
+        a.invalidate_visibility();
+        assert!(!wants_with(&a, &[]));
+    }
+
+    #[test]
+    fn mount_items_do_not_invalidate_visibility_cache() {
+        let mut a = Animator::default();
+        create_value(&mut a, 1);
+        bind_opacity(&mut a, 10, 1);
+        start_endless(&mut a, 1);
+        assert!(wants_with(&a, &[10]));
+        assert!(a.cached_wants_frames().is_some());
+        for item in [
+            MountItem::Create {
+                id: 20,
+                kind: crate::ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 20,
+                before: None,
+            },
+            MountItem::ViewStyle {
+                id: 20,
+                style: Box::new(ViewStyle::default()),
+            },
+            MountItem::ViewProps {
+                id: 20,
+                props: Box::new(ViewProps::default()),
+            },
+            MountItem::Remove { id: 20 },
+        ] {
+            a.apply(&item);
+            assert!(a.cached_wants_frames().is_some(), "{item:?}");
+        }
+    }
+
+    #[test]
+    fn scroll_gesture_and_plain_value_ops_do_not_invalidate_cache() {
+        let mut a = Animator::default();
+        create_value(&mut a, 1);
+        create_value(&mut a, 2);
+        a.apply(&MountItem::Animation(AnimationOp::CreateInterpolate {
+            node: 3,
+            input: 2,
+            input_range: vec![0.0, 1.0],
+            output: Output::Numbers(vec![0.0, 1.0]),
+            extrapolate_left: Extrapolate::Clamp,
+            extrapolate_right: Extrapolate::Clamp,
+            easing: Easing::Linear,
+        }));
+        bind_opacity(&mut a, 10, 1);
+        start_endless(&mut a, 1);
+        assert!(wants_with(&a, &[10]));
+        assert!(a.cached_wants_frames().is_some());
+        a.scrolled(30, point(px(0.0), px(20.0)));
+        a.pulled(30, px(20.0));
+        a.pan_moved(10, point(px(5.0), px(6.0)));
+        a.transform_moved(10, false, 0.5);
+        a.scroll_ended(30);
+        assert!(a.cached_wants_frames().is_some());
+        for op in [
+            AnimationOp::Read {
+                node: 1,
+                request: 1,
+            },
+            AnimationOp::Set {
+                node: 2,
+                value: 0.5,
+            },
+            AnimationOp::SetOffset {
+                node: 2,
+                offset: 0.5,
+            },
+            AnimationOp::FlattenOffset { node: 2 },
+            AnimationOp::ExtractOffset { node: 2 },
+            AnimationOp::SetOutput {
+                node: 3,
+                output: Output::Numbers(vec![0.0, 2.0]),
+            },
+        ] {
+            a.apply(&MountItem::Animation(op));
+            assert!(a.cached_wants_frames().is_some());
+        }
+    }
+
+    #[test]
+    fn driver_and_edge_changes_invalidate_through_epoch_or_explicitly() {
+        let mut a = Animator::default();
+        create_value(&mut a, 1);
+        bind_opacity(&mut a, 10, 1);
+        assert!(!a.animating());
+        a.apply(&MountItem::Animation(AnimationOp::Start {
+            node: 1,
+            animation: 1,
+            driver: timing(),
+        }));
+        assert!(wants_with(&a, &[10]));
+        assert!(a.cached_wants_frames().is_some());
+        a.apply(&MountItem::Animation(AnimationOp::Stop { node: 1 }));
+        assert!(a.cached_wants_frames().is_none());
+    }
+
+    #[test]
+    fn mark_bound_dirty_refreshes_bound_views_on_reveal() {
+        let mut a = Animator::default();
+        create_value(&mut a, 1);
+        bind_opacity(&mut a, 10, 1);
+        start_endless(&mut a, 1);
+        a.tick_frame(0.0);
+        let mut writes = 0;
+        a.write_dirty(Some, |_, _, _| writes += 1);
+        writes = 0;
+        a.mark_bound_dirty();
+        a.write_dirty(Some, |id, values, _| {
+            assert_eq!(id, 10);
+            assert!(values.opacity.is_some());
+            writes += 1;
+        });
+        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn delete_invalidation_only_follows_bindings_or_sticky_state() {
+        let mut a = Animator::default();
+        create_value(&mut a, 1);
+        bind_opacity(&mut a, 10, 1);
+        start_endless(&mut a, 1);
+        assert!(wants_with(&a, &[10]));
+        a.apply(&MountItem::Delete { id: 99 });
+        assert!(a.cached_wants_frames().is_some());
+        a.apply(&MountItem::Delete { id: 10 });
+        assert!(a.cached_wants_frames().is_none());
     }
 }

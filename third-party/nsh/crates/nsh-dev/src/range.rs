@@ -108,6 +108,15 @@ pub(crate) fn byte_range(header: &str, len: u64) -> Option<(u64, u64)> {
     (start <= end && start < len).then_some((start, end))
 }
 
+/// Sends each write at once. Responses go out as a header write and then body
+/// chunks, so with Nagle the last small segment of each one waited for the
+/// client's delayed ACK, about 40 ms on Linux, per keep-alive response (#5236).
+pub(crate) fn no_delay(stream: &mut tokio::net::TcpStream) {
+    if let Err(err) = stream.set_nodelay(true) {
+        log::debug!("TCP_NODELAY not set: {err}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::{HeaderMap, StatusCode, header};

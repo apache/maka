@@ -609,7 +609,7 @@ fn user_file(sys: &System, requested: &Path) -> Option<(PathBuf, PathBuf)> {
 /// A capability-checked path in the host's private virtual filesystem.
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-struct VirtualGrant {
+pub(crate) struct VirtualGrant {
     filesystem: std::sync::Arc<dyn crate::filesystem::FileSystem>,
     relative: String,
     path: String,
@@ -622,7 +622,7 @@ type Grant = VirtualGrant;
 /// by its text (`.` and `..` resolved as written) and the roots' resolved
 /// forms. Operations on links (`lstat`, `readlink`, `exists`, `unlink`,
 /// `rename`, `rmdir`) then act on the last component itself.
-fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
+pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
     let access = &sys.access;
     let roots = if write {
         &access.declared.fs.write

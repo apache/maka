@@ -251,21 +251,37 @@ fn mask_atoms(doc: &Document, f: &mut dyn FnMut(Atom, &mut String)) -> Document 
     doc
 }
 
+/// A character of `plain` as a copy may give it, with the byte range it
+/// covers in `plain`. Synthetic formula delimiters (`$`) use a zero-width
+/// range at the formula's start or end so both ends stay on UTF-8
+/// character boundaries of `plain`.
+#[derive(Clone, Copy)]
+struct Hay {
+    start: usize,
+    end: usize,
+    ch: char,
+}
+
 /// The characters of `text` (the document's plain text, or it masked by
-/// [`mask_atoms`]) that a copy is compared by, with their byte offsets:
+/// [`mask_atoms`]) that a copy is compared by, with their byte ranges:
 /// all but whitespace and masked atoms.
-fn shown(text: &str) -> Vec<(usize, char)> {
+fn shown(text: &str) -> Vec<Hay> {
     text.char_indices()
         .filter(|(_, c)| !c.is_whitespace() && *c != ATOM)
+        .map(|(at, ch)| Hay {
+            start: at,
+            end: at + ch.len_utf8(),
+            ch,
+        })
         .collect()
 }
 
 /// [`shown`] of `plain` as a copy gives it when each formula in text
 /// copies as its source (`$tex$`): its TeX between two `$`s, the opening
-/// one at the TeX's first byte, the closing one ending where it ends, so
-/// a match maps back to `plain`. `formulas` is `plain` with the formulas
-/// marked by [`FORMULA`].
-fn sourced(plain: &str, formulas: &str) -> Vec<(usize, char)> {
+/// one at the TeX's start byte, the closing one at its end byte, so a
+/// match maps back to valid UTF-8 boundaries in `plain`. `formulas` is
+/// `plain` with the formulas marked by [`FORMULA`].
+fn sourced(plain: &str, formulas: &str) -> Vec<Hay> {
     let marks = formulas.as_bytes();
     let formula = |at: usize| {
         marks
@@ -278,13 +294,25 @@ fn sourced(plain: &str, formulas: &str) -> Vec<(usize, char)> {
         let mark = formula(at);
         let end = at + c.len_utf8();
         if mark.is_some() && (at == 0 || formula(at - 1) != mark) {
-            out.push((at, '$'));
+            out.push(Hay {
+                start: at,
+                end: at,
+                ch: '$',
+            });
         }
         if !c.is_whitespace() {
-            out.push((at, c));
+            out.push(Hay {
+                start: at,
+                end,
+                ch: c,
+            });
         }
         if mark.is_some() && formula(end) != mark {
-            out.push((end - 1, '$'));
+            out.push(Hay {
+                start: end,
+                end,
+                ch: '$',
+            });
         }
     }
     out
@@ -321,15 +349,10 @@ fn widen(masked: &str, text: &str, mut from: usize, mut to: usize) -> (usize, us
 
 /// The byte range of `text` in `plain`, compared without whitespace and
 /// masked atoms by `hay` (`plain`'s characters as a copy may give them,
-/// with their byte offsets: [`shown`], [`sourced`]): of the matches, the
+/// with their byte ranges: [`shown`], [`sourced`]): of the matches, the
 /// one starting nearest to `start` (UTF-16 units of the view's copy).
 /// Atoms inside the range are in it.
-fn locate(
-    plain: &str,
-    hay: &[(usize, char)],
-    text: &str,
-    start: Option<u32>,
-) -> Option<(usize, usize)> {
+fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<u32>) -> Option<(usize, usize)> {
     let needle: Vec<char> = text
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
@@ -339,25 +362,29 @@ fn locate(
     }
     let utf16 = |byte: usize| plain[..byte].encode_utf16().count() as i64;
     let want = i64::from(start.unwrap_or(0));
-    let mut best: Option<(i64, usize)> = None;
+    let mut best: Option<(i64, usize, usize)> = None;
     for i in 0..=hay.len() - needle.len() {
         if hay[i..i + needle.len()]
             .iter()
             .zip(&needle)
-            .all(|((_, a), b)| a == b)
+            .all(|(h, b)| h.ch == *b)
         {
-            let distance = (utf16(hay[i].0) - want).abs();
-            if best.is_none_or(|(d, _)| distance < d) {
-                best = Some((distance, i));
+            let from = hay[i].start;
+            let to = hay[i + needle.len() - 1].end;
+            // Skip matches that cover only synthetic delimiters and no text in `plain`.
+            if from == to {
+                continue;
+            }
+            let distance = (utf16(from) - want).abs();
+            if best.is_none_or(|(d, _, _)| distance < d) {
+                best = Some((distance, from, to));
             }
             if start.is_none() {
                 break;
             }
         }
     }
-    let (_, i) = best?;
-    let (last_at, last) = hay[i + needle.len() - 1];
-    Some((hay[i].0, last_at + last.len_utf8()))
+    best.map(|(_, from, to)| (from, to))
 }
 
 // --- Cutting ----------------------------------------------------------------
@@ -1634,6 +1661,226 @@ mod tests {
         assert_eq!(
             sel(with_image, "llo\nwor", TextSelectionFormat::Html),
             "<p>llo</p>\n<p><img src=\"banner.png\" alt=\"\"></p>\n<p><strong>wor</strong></p>"
+        );
+    }
+
+    #[test]
+    fn sourced_closing_math_delimiter_stays_on_utf8_boundary() {
+        let formulas_of = |d: &Document| {
+            let mut next = 0;
+            mask_atoms(d, &mut |atom, s| {
+                if atom == Atom::InlineMath {
+                    next = 1 - next;
+                    mask(s, FORMULA[next]);
+                }
+            })
+            .plain_text()
+        };
+
+        // Inline formulas ending with 2-, 3-, and 4-byte UTF-8 characters
+        // followed immediately by multi-byte text.
+        for (tex, suffix) in [
+            ("α", "α$"),
+            ("π", "π$"),
+            ("∑", "∑$"),
+            ("∞", "∞$"),
+            ("中文", "文$"),
+            ("x + π", "π$"),
+            ("𝑥", "𝑥$"),
+        ] {
+            let md = format!("前${tex}$后");
+            let d = doc(&md);
+            let plain = d.plain_text();
+            let formulas = formulas_of(&d);
+            let hay = sourced(&plain, &formulas);
+
+            let start_of_tex = "前".len();
+            let end_of_tex = start_of_tex + tex.len();
+            let full = format!("${tex}$");
+            let with_after = format!("${tex}$后");
+            let suffix_len = suffix.trim_end_matches('$').len();
+            let near_close = plain[..end_of_tex].encode_utf16().count() as u32;
+
+            assert_eq!(
+                locate(&plain, &hay, &full, None),
+                Some((start_of_tex, end_of_tex)),
+                "full formula: {tex:?}"
+            );
+            assert_eq!(
+                locate(&plain, &hay, suffix, None),
+                Some((end_of_tex - suffix_len, end_of_tex)),
+                "formula suffix: {tex:?}"
+            );
+            assert_eq!(
+                locate(&plain, &hay, &with_after, None),
+                Some((start_of_tex, plain.len())),
+                "formula with trailing CJK: {tex:?}"
+            );
+            assert_eq!(
+                locate(&plain, &hay, "$后", None),
+                Some((end_of_tex, plain.len())),
+                "closing delimiter into trailing CJK: {tex:?}"
+            );
+            assert_eq!(
+                locate(&plain, &hay, "前$", None),
+                Some((0, start_of_tex)),
+                "leading CJK into opening delimiter: {tex:?}"
+            );
+            assert_eq!(
+                locate(&plain, &hay, "$", Some(near_close)),
+                None,
+                "closing delimiter alone: {tex:?}"
+            );
+
+            assert_eq!(sel(&md, &full, TextSelectionFormat::Markdown), full);
+            assert_eq!(sel(&md, suffix, TextSelectionFormat::Markdown), full);
+            assert_eq!(
+                sel(&md, &with_after, TextSelectionFormat::Markdown),
+                with_after
+            );
+            assert_eq!(
+                sel(&md, &with_after, TextSelectionFormat::Html),
+                format!("<p><span class=\"math\">${tex}$</span>后</p>")
+            );
+            assert_eq!(sel(&md, "$后", TextSelectionFormat::Markdown), "后");
+            assert_eq!(sel(&md, "前$", TextSelectionFormat::Markdown), "前");
+            assert_eq!(
+                selected(
+                    &d,
+                    &Source::Markdown(md),
+                    &Reported {
+                        text: "$".into(),
+                        start: Some(near_close),
+                    },
+                    TextSelectionFormat::Markdown,
+                ),
+                "\\$"
+            );
+        }
+
+        // Disambiguating `"$中"` when the formula also starts with `'中'`.
+        let repeated = "前$中文$中";
+        let d = doc(repeated);
+        let plain = d.plain_text();
+        let formulas = formulas_of(&d);
+        let hay = sourced(&plain, &formulas);
+        let near_close = plain[.."前中文".len()].encode_utf16().count() as u32;
+        assert_eq!(
+            locate(&plain, &hay, "$中", Some(near_close)),
+            Some(("前中文".len(), plain.len()))
+        );
+        assert_eq!(
+            selected(
+                &d,
+                &Source::Markdown(repeated.to_owned()),
+                &Reported {
+                    text: "$中".into(),
+                    start: Some(near_close),
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "中"
+        );
+
+        // Formula at the very end of `plain` (end == plain.len()).
+        for md in ["$α$", "值=$∑$", "前$$π$$"] {
+            let d = doc(md);
+            let plain = d.plain_text();
+            let formulas = formulas_of(&d);
+            let hay = sourced(&plain, &formulas);
+            let near_end = plain.encode_utf16().count() as u32;
+            assert_eq!(locate(&plain, &hay, "$", Some(near_end)), None, "{md:?}");
+            assert_eq!(
+                selected(
+                    &d,
+                    &Source::Markdown(md.to_owned()),
+                    &Reported {
+                        text: "$".into(),
+                        start: Some(near_end),
+                    },
+                    TextSelectionFormat::Markdown,
+                ),
+                "\\$",
+                "{md:?}"
+            );
+        }
+        assert_eq!(sel("$α$", "$α$", TextSelectionFormat::Markdown), "$α$");
+        assert_eq!(sel("$α$", "α$", TextSelectionFormat::Markdown), "$α$");
+        assert_eq!(
+            sel("$α$", "$α$", TextSelectionFormat::Html),
+            "<p><span class=\"math\">$α$</span></p>"
+        );
+        assert_eq!(sel("值=$∑$", "$∑$", TextSelectionFormat::Markdown), "$∑$");
+        assert_eq!(sel("值=$∑$", "∑$", TextSelectionFormat::Markdown), "$∑$");
+        assert_eq!(sel("前$$π$$", "$π$", TextSelectionFormat::Markdown), "$π$");
+
+        // Adjacent inline formulas ending in multi-byte characters.
+        let adjacent = Document::new(vec![Block::paragraph(vec![
+            Inline::text("a "),
+            Inline::Math { tex: "α".into() },
+            Inline::Math { tex: "π".into() },
+            Inline::text(" b"),
+        ])]);
+        let plain = adjacent.plain_text();
+        let formulas = formulas_of(&adjacent);
+        let hay = sourced(&plain, &formulas);
+        assert_eq!(locate(&plain, &hay, "$α$", None), Some((2, 4)));
+        assert_eq!(locate(&plain, &hay, "$π$", None), Some((4, 6)));
+        assert_eq!(locate(&plain, &hay, "$$", None), None);
+        assert_eq!(
+            selected(
+                &adjacent,
+                &Source::None,
+                &Reported {
+                    text: "$α$".into(),
+                    start: None,
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "$α$"
+        );
+        assert_eq!(
+            selected(
+                &adjacent,
+                &Source::None,
+                &Reported {
+                    text: "$π$".into(),
+                    start: None,
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "$π$"
+        );
+        assert_eq!(
+            selected(
+                &adjacent,
+                &Source::None,
+                &Reported {
+                    text: "$$".into(),
+                    start: None,
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "\\$\\$"
+        );
+
+        // Display/block formula containing multi-byte UTF-8 characters.
+        let block_md = "前\n\n$$\nα + ∑\n$$\n\n中";
+        assert_eq!(
+            sel(block_md, "前\n中", TextSelectionFormat::Markdown),
+            block_md
+        );
+        assert_eq!(
+            sel(block_md, "\n中", TextSelectionFormat::Markdown),
+            "$$\nα + ∑\n$$\n\n中"
+        );
+        assert_eq!(
+            sel(block_md, "前\n", TextSelectionFormat::Markdown),
+            "前\n\n$$\nα + ∑\n$$"
+        );
+        assert_eq!(
+            sel(block_md, "α + ∑", TextSelectionFormat::Markdown),
+            "$$\nα + ∑\n$$"
         );
     }
 }

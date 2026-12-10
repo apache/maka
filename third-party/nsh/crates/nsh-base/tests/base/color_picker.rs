@@ -419,6 +419,38 @@ fn a_channel_typed_is_kept_in_its_space() {
 }
 
 #[test]
+fn color_field_ignores_non_finite_channel_input_and_parses_uppercase_hsb() {
+    let mut app = start(ColorFormat::Hex, false);
+
+    // Typing non-finite floats into a channel field must not emit a change or
+    // corrupt the picker color.
+    for bad in ["NaN", "inf", "-inf", "infinity"] {
+        app.clear("label:Lightness").unwrap();
+        app.type_text("label:Lightness", bad).unwrap();
+        app.settle();
+        assert!(app.shows("Unchanged"), "{bad}");
+    }
+    app.submit("label:Lightness").unwrap();
+    app.wait_for("text:Ends #3b82f6").unwrap();
+    assert!(app.shows("Unchanged"));
+
+    // Submitting a non-finite hsb() color leaves the picker unchanged.
+    app.clear("label:Color").unwrap();
+    app.type_text("label:Color", "hsb(NaN 50% 50%)").unwrap();
+    app.submit("label:Color").unwrap();
+    app.wait_for("text:Ends #3b82f6, #3b82f6").unwrap();
+    assert!(app.shows("Unchanged"));
+
+    // Submitting uppercase HSB(...) parses and updates the color cleanly.
+    app.clear("label:Color").unwrap();
+    app.type_text("label:Color", "HSB(120 100% 100%)").unwrap();
+    app.submit("label:Color").unwrap();
+    app.wait_for("text:Ends #3b82f6, #3b82f6, #00ff00").unwrap();
+    assert_eq!(ends(app.screen()), vec!["#3b82f6", "#3b82f6", "#00ff00"]);
+    assert!(app.shows("Changed"));
+}
+
+#[test]
 fn a_disabled_picker_takes_no_changes() {
     let mut app = start(ColorFormat::Hex, true);
     // Its parts say so to screen readers, as the picker's own state.

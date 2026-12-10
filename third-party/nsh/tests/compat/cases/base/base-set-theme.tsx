@@ -1,8 +1,10 @@
 // A case of the API's test suite (docs/dev/compatibility.md): `setTheme`
 // makes another theme the app's while it runs, in place of nsh.json's
 // `"theme"` (which sets `up` and `radius-card` here) and over shadcn's
-// `neutral`, as nsh.json's is. `token()` reads it at once and classes naming
+// `neutral`, as nsh.json's is (a `font-weight-*` is a number there, as in
+// Tailwind 4). `token()` reads it at once and classes naming
 // its tokens follow, in each appearance, a page's `headerClass` among them;
+// a derived theme's `calc()`, `var()` and `clamp()` resolve;
 // a theme with a value NSH cannot read throws a `TypeError` and the theme
 // in force stays; `null` gives nsh.json's back. Its script checks each.
 import { Text, View, cleanup, setColorScheme, setTheme, signal, token } from "nsh";
@@ -14,9 +16,11 @@ const brand = { cssVars: { light: { up: "#2563eb" }, dark: { up: "#93c5fd" } } }
 const derived = {
   cssVars: {
     theme: {
+      "font-weight-medium": "500",
       "radius-base": "0.5rem",
       radius: "calc(var(--radius-base) + 4px)",
       "radius-card": "var(--radius)",
+      "radius-floor": "clamp(0px, var(--radius) - 16px, 4px)",
     },
     light: { up: "#2563eb" },
     dark: { up: "#93c5fd" },
@@ -42,6 +46,7 @@ function BaseSetTheme() {
       <Text>{`theme up ${token("up")}`}</Text>
       <Text>{`theme primary ${token("primary")}`}</Text>
       <Text>{`theme radius-card ${token("radius-card")}`}</Text>
+      <Text>{`theme font-weight-medium ${token("font-weight-medium")}`}</Text>
       <Text>{`theme result ${result()}`}</Text>
       <View testID="themed" class="h-4 bg-up rounded-(--radius)" />
       <View testID="themed-calc" class="h-4 rounded-[calc(var(--radius)*0.5)]" />
@@ -99,7 +104,7 @@ function BaseSetTheme() {
         testID="set-derived"
         onPress={() => {
           setTheme(derived);
-          result.set(`derived ${token("radius-card")}`);
+          result.set(`derived ${token("radius-card")} ${token("radius-floor")}`);
         }}
       >
         <Text>Set a derived theme</Text>

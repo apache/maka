@@ -6,7 +6,9 @@
 //!
 //! - the **engine thread** records every wake-up that produced a commit
 //!   (the JS it ran and the core's apply, render and layout,
-//!   [`CommitTiming`]) and how long it was busy at all;
+//!   [`CommitTiming`], the core's time split by phase,
+//!   [`nsh_core::CommitPhases`], and its cache hits and misses,
+//!   [`nsh_core::WorkCounts`]) and how long it was busy at all;
 //! - the **main thread** records the time it spends on the surface
 //!   ([`PerfMonitor::record_work`]: applying batches, ticking animations and
 //!   frame callbacks, handling input) and closes a frame at every display
@@ -137,6 +139,72 @@ pub struct CommitTiming {
     pub ops: u32,
     /// Mount items produced.
     pub items: u32,
+    /// [`CommitTiming::layout`] by phase. The phases add up to a little
+    /// less than it: the rest is the engine's own work between the core's
+    /// calls (merging batches, handing out list binds and host calls).
+    pub phases: nsh_core::CommitPhases,
+    /// The core's work in the wake-up: layouts and texts computed or taken
+    /// from their caches, class styles resolved or cached, list cells
+    /// bound.
+    pub work: nsh_core::WorkCounts,
+}
+
+/// [`Stat`]s of each commit phase ([`nsh_core::CommitPhases`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct PhaseStats {
+    /// Applying the ops.
+    pub apply: Stat,
+    /// Rendering components.
+    pub components: Stat,
+    /// Flushing styles and what else changed before layout.
+    pub flush: Stat,
+    /// Layout and the placement after it.
+    pub layout: Stat,
+    /// Culling.
+    pub cull: Stat,
+    /// Lists.
+    pub lists: Stat,
+    /// Typesetting.
+    pub text: Stat,
+    /// Commands.
+    pub commands: Stat,
+    /// Finishing the batch.
+    pub mount: Stat,
+}
+
+impl PhaseStats {
+    fn of(commits: &[CommitTiming]) -> PhaseStats {
+        let stat = |phase: fn(&nsh_core::CommitPhases) -> Duration| {
+            Stat::of(commits.iter().map(|c| phase(&c.phases)))
+        };
+        PhaseStats {
+            apply: stat(|p| p.apply),
+            components: stat(|p| p.components),
+            flush: stat(|p| p.flush),
+            layout: stat(|p| p.layout),
+            cull: stat(|p| p.cull),
+            lists: stat(|p| p.lists),
+            text: stat(|p| p.text),
+            commands: stat(|p| p.commands),
+            mount: stat(|p| p.mount),
+        }
+    }
+
+    /// The phases with their names, in the order a commit runs them.
+    pub fn named(&self) -> [(&'static str, Stat); 9] {
+        [
+            ("apply", self.apply),
+            ("components", self.components),
+            ("flush", self.flush),
+            ("layout", self.layout),
+            ("cull", self.cull),
+            ("lists", self.lists),
+            ("text", self.text),
+            ("commands", self.commands),
+            ("mount", self.mount),
+        ]
+    }
 }
 
 /// Mean, 95th percentile and maximum of a set of durations.
@@ -246,6 +314,12 @@ pub struct PerfSnapshot {
     pub js: Stat,
     /// The core's work per commit, over the same commits.
     pub layout: Stat,
+    /// [`PerfSnapshot::layout`] by phase, over the same commits.
+    pub phases: PhaseStats,
+    /// The core's work over the same commits, summed: with
+    /// [`PerfSnapshot::layout`] it tells a slow commit that missed its
+    /// caches from one that had more to do.
+    pub work: nsh_core::WorkCounts,
     /// Mean mount items per commit, over the same commits.
     pub items: f32,
     /// How long batches waited between the engine thread handing them over
@@ -540,6 +614,13 @@ impl PerfMonitor {
             commits,
             js: Stat::of(windowed.iter().map(|c| c.js)),
             layout: Stat::of(windowed.iter().map(|c| c.layout)),
+            phases: PhaseStats::of(&windowed),
+            work: windowed
+                .iter()
+                .fold(nsh_core::WorkCounts::default(), |mut sum, c| {
+                    sum += c.work;
+                    sum
+                }),
             items,
             latency: Stat::of(inner.latencies.iter().copied()),
             engine_busy: busy.as_secs_f32() / RATE_WINDOW.as_secs_f32() * 100.0,
@@ -811,6 +892,7 @@ mod tests {
                 layout: ms(2),
                 ops: 3,
                 items: 4,
+                ..CommitTiming::default()
             });
         }
         let snapshot = monitor.snapshot();
@@ -818,6 +900,51 @@ mod tests {
         assert_eq!(snapshot.js.mean, ms(1));
         assert_eq!(snapshot.layout.p95, ms(2));
         assert_eq!(snapshot.items, 4.0);
+    }
+
+    /// Each phase reads as a distribution over the window's commits, and
+    /// their work adds up.
+    #[test]
+    fn commit_phases_and_work_over_the_window() {
+        let monitor = PerfMonitor::new();
+        let commit = |layout_ms, binds| {
+            let mut timing = CommitTiming {
+                layout: ms(layout_ms),
+                ops: 1,
+                items: 1,
+                ..CommitTiming::default()
+            };
+            timing.phases.layout = ms(layout_ms);
+            timing.phases.text = ms(1);
+            timing.work.list_binds = binds;
+            timing
+        };
+        for _ in 0..WARMUP {
+            monitor.record_commit(commit(100, 100));
+        }
+        monitor.record_commit(commit(2, 3));
+        monitor.record_commit(commit(6, 4));
+        let snapshot = monitor.snapshot();
+        assert_eq!(snapshot.phases.layout.max, ms(6));
+        assert_eq!(snapshot.phases.layout.mean, ms(4));
+        assert_eq!(snapshot.phases.text.p95, ms(1));
+        assert_eq!(snapshot.phases.apply, Stat::default());
+        assert_eq!(snapshot.work.list_binds, 7);
+        let names: Vec<_> = snapshot.phases.named().iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "apply",
+                "components",
+                "flush",
+                "layout",
+                "cull",
+                "lists",
+                "text",
+                "commands",
+                "mount"
+            ]
+        );
     }
 
     /// The commit readings cover the last few seconds, not a count of
@@ -832,6 +959,7 @@ mod tests {
             layout: ms(1),
             ops: 1,
             items: 2,
+            ..CommitTiming::default()
         };
         for _ in 0..WARMUP {
             monitor.record_commit_at(start, commit(0));

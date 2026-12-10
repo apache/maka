@@ -1,6 +1,8 @@
 //! A static site served as a CDN would serve it: what `nsh package
 //! --target web --run` opens in a browser.
 
+use crate::range::no_delay;
+use axum::serve::ListenerExt;
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
@@ -72,7 +74,7 @@ impl SiteServer {
         let addr = listener.local_addr()?;
         let app = Router::new().fallback(file).with_state(site);
         runtime.spawn(async move {
-            if let Err(err) = axum::serve(listener, app).await {
+            if let Err(err) = axum::serve(listener.tap_io(no_delay), app).await {
                 log::error!("site server stopped: {err}");
             }
         });
@@ -253,5 +255,53 @@ mod tests {
     fn escapes_are_decoded() {
         assert_eq!(super::percent_decode("a%20b%E4%B8%AD.png"), "a b中.png");
         assert_eq!(super::percent_decode("100%"), "100%");
+    }
+
+    /// Files go out as a header write and then body chunks; without
+    /// `TCP_NODELAY` Nagle holds the last small segment until the client's
+    /// delayed ACK (~40 ms on Linux), once per response (#5236).
+    #[test]
+    fn keep_alive_responses_do_not_wait_for_delayed_acks() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let dir = std::env::temp_dir().join(format!("nsh-site-nodelay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Not a multiple of the stream's chunk size, so a short tail is left.
+        std::fs::write(dir.join("font.ttf"), vec![7u8; 100_003]).unwrap();
+        let server = super::SiteServer::start("127.0.0.1:0".parse().unwrap(), dir.clone()).unwrap();
+        let stream = std::net::TcpStream::connect(server.local_addr()).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let started = std::time::Instant::now();
+        let requests = 10;
+        for _ in 0..requests {
+            writer
+                .write_all(b"GET /font.ttf HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    len = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(len, 100_003);
+        }
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("{requests} keep-alive responses in {elapsed:?}");
+        // 10 × ~40 ms stalls is ~400 ms; without them it is a few ms.
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "{elapsed:?}"
+        );
     }
 }

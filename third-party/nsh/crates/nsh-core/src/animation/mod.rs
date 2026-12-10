@@ -23,7 +23,7 @@ pub(crate) use self::reach::Reach;
 pub use self::{
     animator::{AnimValues, Animator},
     driver::{MAX_SAMPLES, sample_driver, sample_easing},
-    graph::{AnimationValue, Finished, Graph},
+    graph::{AnimationValue, Finished, Graph, ReachScratch},
     motion::{
         Keyframe, KeyframeTiming, MotionChannel, MotionKind, MotionPreset, MotionSpec, PRESETS,
         PlaybackDirection, PresetDef, StaggerFrom, keyframe_ends, keyframes, stagger_delay,

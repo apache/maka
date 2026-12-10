@@ -740,8 +740,9 @@ expect From a document
 # Streaming: the `**` left open shows closed, the caret after the text.
 style span:stream-bold fontWeight 600
 expect CARET
-# An extension of each kind, shown by `renderCustom`.
-expect Mention maya
+# An extension of each kind, shown by `renderCustom`: an inline one's
+# `<Text>` flows with its paragraph, a block one stands on its own.
+expect Hi Mention maya!
 expect Chart 1 2 3
 expect Callout tip
 expect Note Heads up
@@ -4404,9 +4405,10 @@ expect theme result bad-calc refused TypeError
 expect theme up #2563ebff
 style id:themed backgroundColor #2563ebff
 tap id:set-derived
-expect theme result derived 12
+expect theme result derived 12 0
 expect theme radius-card 12
 style id:themed borderRadius 12
+expect theme font-weight-medium 500
 style id:themed-calc borderRadius 6
 tap id:built
 expect theme result built
@@ -4578,6 +4580,7 @@ expect Count: 0 0 true false
 # present after the motion's 100 ms.
 tap text:PushA
 expect Log: pushed a replaced none
+prop parent:text:TitleA role alert
 style parent:text:TitleA opacity 0.5
 expect Log: presented a
 style parent:text:TitleA backgroundColor #123456ff
@@ -4593,6 +4596,7 @@ absent TitleB
 # becomes the newest.
 tap text:PushC
 expect TitleC
+prop parent:text:TitleC role status
 tap text:ReplaceA
 expect Log: pushed a replaced TitleA
 expect TitleA2
@@ -4636,6 +4640,7 @@ covers [props] Toast.endingClass
 covers [props] Toast.swipingClass
 covers [props] Toast.swipeDirection
 covers [props] Toast.swipeThreshold
+covers [props] role
 covers [events] Toast.onDismissRequest
 covers [props] ToastStack.motion
 covers [props] ToastStack.placement

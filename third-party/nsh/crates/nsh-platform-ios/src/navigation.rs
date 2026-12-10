@@ -54,7 +54,10 @@ use objc2_ui_kit::{
     UIViewControllerTransitionCoordinatorContext,
 };
 
-use crate::{bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView};
+use crate::{
+    bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView,
+    system_menu_button::keep_item_order,
+};
 
 fn insets_payload(i: EdgeInsets) -> EventPayload {
     EventPayload::Map(vec![
@@ -1995,6 +1998,12 @@ fn make_header_item(
     });
     let button = make_header_item_content(mtm, &item.content, fallback);
     let custom = custom_button(&button);
+    // On every button, as a later binding can give it a menu
+    // (`update_header_item`).
+    keep_item_order(&button);
+    if let Some(custom) = &custom {
+        keep_item_order(custom);
+    }
     if let Some(menu) = &item.menu {
         let menu = make_menu(mtm, menu, &mounter);
         match &custom {

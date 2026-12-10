@@ -37,8 +37,9 @@ use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
 /// What the platform was sent: each view's parent and test id, the
-/// opacities of its styles in order, whether it takes presses, and the
-/// views put in each view in order (the last one on top).
+/// opacities of its styles in order, whether it takes presses, its
+/// accessibility visibility, and the views put in each view in order (the
+/// last one on top).
 #[derive(Default)]
 struct Seen {
     parents: HashMap<NodeId, NodeId>,
@@ -46,6 +47,8 @@ struct Seen {
     test_ids: HashMap<String, NodeId>,
     styles: HashMap<NodeId, Vec<f32>>,
     inert: HashMap<NodeId, bool>,
+    presses: HashMap<NodeId, bool>,
+    accessibility: HashMap<NodeId, (bool, bool)>,
 }
 
 impl Seen {
@@ -106,12 +109,18 @@ fn start_on(root: Root, reduce_motion: bool, os: Os, idiom: Idiom) -> App {
         let mut seen = into.lock().unwrap();
         for item in &batch.items {
             match item {
+                MountItem::Events { id, events } => {
+                    seen.presses.insert(*id, events.contains(EventKind::Press));
+                }
                 MountItem::ViewProps { id, props } => {
                     if let Some(test_id) = &props.test_id {
                         seen.test_ids.insert(test_id.to_string(), *id);
                     }
                     seen.inert
                         .insert(*id, props.pointer_events == PointerEvents::None);
+                    let a = &props.accessibility;
+                    let named = a.label.is_some() || a.role != AccessibilityRole::None;
+                    seen.accessibility.insert(*id, (named, a.hidden));
                 }
                 MountItem::Insert {
                     parent,
@@ -312,6 +321,129 @@ fn on_a_phone_a_popover_is_above_its_backdrop() {
     assert!(
         !seen.inert.get(&backdrop).copied().unwrap_or(false),
         "the backdrop under it takes the presses outside"
+    );
+}
+
+/// On a touch screen the backdrop takes the pointer's presses outside the
+/// popover, but is hidden from assistive technologies while the popover's
+/// content stays visible to them and pressing outside still closes it.
+#[test]
+fn popover_touch_backdrop_is_hidden_from_assistive_technologies() {
+    #[component]
+    fn TouchPopoverScreen() -> impl IntoElement {
+        let reasons = signal(Vec::<String>::new());
+        view()
+            .pl(px(40.0))
+            .pt(px(60.0))
+            .child(text(move || {
+                format!("Reasons: {}", reasons.get().join(" "))
+            }))
+            .child(
+                popover()
+                    .on_open_change(move |e: &PopoverEvent| {
+                        if let PopoverEvent::OpenChange(open, reason) = e {
+                            reasons.update(|r| r.push(format!("{open}:{reason:?}")));
+                        }
+                    })
+                    .trigger(
+                        view()
+                            .test_id("trigger")
+                            .label("Details")
+                            .w(px(100.0))
+                            .h(px(30.0))
+                            .child(text("Details")),
+                    )
+                    .child(
+                        view()
+                            .test_id("body")
+                            .label("Popover content")
+                            .h(px(40.0))
+                            .child(text("Body")),
+                    ),
+            )
+    }
+
+    let mut app = start_on(
+        nsh_testing::windowed_root::<TouchPopoverScreen>(),
+        false,
+        Os::Ios,
+        Idiom::Phone,
+    );
+    app.app.press("id:trigger").unwrap();
+    app.app.wait_for("Body").unwrap();
+
+    let backdrop = {
+        let seen = app.seen.lock().unwrap();
+        let popup = seen.popup("body");
+        let stack = &seen.stacks[&seen.parents[&popup]];
+        assert!(stack.len() >= 2, "the backdrop and the popup: {stack:?}");
+        assert_eq!(
+            stack.last(),
+            Some(&popup),
+            "the popup on top, taking the presses on it"
+        );
+        let backdrop = stack[stack.len() - 2];
+        assert!(
+            seen.presses.get(&backdrop).copied().unwrap_or(false),
+            "the backdrop takes presses"
+        );
+        assert!(
+            !seen.inert.get(&backdrop).copied().unwrap_or(false),
+            "the backdrop receives pointer events while open"
+        );
+        assert!(
+            seen.accessibility
+                .get(&backdrop)
+                .is_some_and(|&(_, hidden)| hidden),
+            "the touch backdrop is hidden from assistive technologies"
+        );
+        assert!(
+            !seen
+                .accessibility
+                .get(&popup)
+                .is_some_and(|&(_, hidden)| hidden),
+            "the popover popup itself stays visible to assistive technologies"
+        );
+        let unnamed: Vec<_> = seen
+            .presses
+            .iter()
+            .filter(|&(_, &press)| press)
+            .filter(|(id, _)| {
+                !seen
+                    .accessibility
+                    .get(id)
+                    .is_some_and(|&(named, hidden)| named || hidden)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(
+            unnamed.is_empty(),
+            "unnamed views that take presses: {unnamed:?}"
+        );
+        backdrop
+    };
+
+    let body = app
+        .app
+        .screen()
+        .accessibility(Some("id:body"))
+        .unwrap()
+        .expect("popover content remains visible to assistive technologies");
+    assert_eq!(body.label.as_deref(), Some("Popover content"));
+
+    // Pressing the touch backdrop outside the popover still dismisses it.
+    app.app
+        .engine()
+        .control()
+        .dispatch_event(backdrop, EventKind::Press, EventPayload::None);
+    app.app
+        .wait_for_gone("Body", Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        app.app
+            .shows("Reasons: true:TriggerPress false:PressOutside"),
+        "expected PressOutside close from touch backdrop; got {:?}",
+        app.app.screen().texts()
     );
 }
 

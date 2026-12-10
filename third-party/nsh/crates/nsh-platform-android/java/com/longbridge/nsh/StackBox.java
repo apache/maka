@@ -513,7 +513,12 @@ final class StackBox extends FrameLayout implements Node {
         private int barTop;
         /** The header's colors as configured (0: the theme's), kept for an appearance change. */
         private int tint, background, titleColor;
-        private boolean transparent;
+        private boolean transparent, backgroundOnScroll, scrolled;
+        /** The toolbar's current drawn background color and running cross-fade animator, if any. */
+        private int toolbarColor;
+        private android.animation.ValueAnimator toolbarColorAnim;
+        /** The scroll view followed when {@code transparent && backgroundOnScroll}. */
+        private ScrollBox followedScroll;
 
         ScreenBox(Context context, Mounter mounter, int id) {
             super(context);
@@ -584,31 +589,157 @@ final class StackBox extends FrameLayout implements Node {
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
             restyle();
+            if (transparent && backgroundOnScroll) followContentScroll();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            detachScroll();
+            super.onDetachedFromWindow();
         }
 
         /**
-         * The theme's colors in the appearance shown: the app's own
-         * (`setColorScheme`) in the system's default theme of that
-         * appearance, as `SystemUi`'s dialogs take, else the activity's theme.
+         * The theme's colors in the appearance shown: the system's default theme
+         * for that appearance (as {@code SystemUi}'s dialogs take), or the host
+         * activity's theme when embedded in a host whose theme already matches.
          */
         private Context themed() {
-            if (mounter.appearance == 0) return getContext();
-            return new android.view.ContextThemeWrapper(getContext(), mounter.night()
-                    ? android.R.style.Theme_DeviceDefault
-                    : android.R.style.Theme_DeviceDefault_Light);
+            boolean night = mounter.night();
+            int hostBackground = mounter.appearance == 0 && !mounter.ownsSystemBars
+                    ? themeColor(getContext(), android.R.attr.colorBackground, 0xffffffff)
+                    : 0;
+            int overlay = ScreenTheme.overlay(mounter.appearance, mounter.ownsSystemBars, night, hostBackground);
+            return overlay == 0 ? getContext() : new android.view.ContextThemeWrapper(getContext(), overlay);
+        }
+
+        /** The toolbar's opaque background color: what the page set, else the theme's. */
+        private int opaqueToolbarColor(Context theme) {
+            return background != 0 ? background : themeColor(theme, android.R.attr.colorBackground, mounter.night() ? 0xff121212 : 0xffffffff);
         }
 
         /** Colors the screen and its header: what the page set, else the theme's. */
         private void colors() {
             Context theme = themed();
-            setBackgroundColor(themeColor(theme, android.R.attr.colorBackground, 0xffffffff));
-            int primary = themeColor(theme, android.R.attr.textColorPrimary, 0xff1f2328);
+            boolean night = mounter.night();
+            int themeBg = themeColor(theme, android.R.attr.colorBackground, night ? 0xff121212 : 0xffffffff);
+            setBackgroundColor(themeBg);
+            int primary = themeColor(theme, android.R.attr.textColorPrimary, night ? 0xffffffff : 0xff1f2328);
             toolbar.setTitleTextColor(titleColor != 0 ? titleColor : primary);
             leadTitle.setTextColor(titleColor != 0 ? titleColor : primary);
             centerTitle.setTextColor(titleColor != 0 ? titleColor : primary);
-            if (transparent) toolbar.setBackgroundColor(0);
-            else toolbar.setBackgroundColor(background != 0 ? background : themeColor(theme, android.R.attr.colorBackground, 0xffffffff));
+            int opaque = background != 0 ? background : themeBg;
+            applyToolbarColor(HeaderScroll.toolbarBackground(transparent, backgroundOnScroll, scrolled, opaque), false);
             arrow.setColor(tint != 0 ? tint : primary);
+        }
+
+        /** Updates the toolbar background, optionally cross-fading on scroll. */
+        private void applyToolbarColor(int target, boolean animated) {
+            if (toolbarColorAnim != null) {
+                toolbarColorAnim.cancel();
+                toolbarColorAnim = null;
+            }
+            if (!animated || toolbarColor == target) {
+                toolbarColor = target;
+                toolbar.setBackgroundColor(target);
+                return;
+            }
+            // Cross-fade with matching RGB when going to/from transparent (0)
+            // so the color never flashes through black mid-fade.
+            int from = toolbarColor == 0 ? (target & 0x00ffffff) : toolbarColor;
+            int to = target == 0 ? (toolbarColor & 0x00ffffff) : target;
+            android.animation.ValueAnimator a = android.animation.ValueAnimator.ofArgb(from, to);
+            a.setDuration(150);
+            a.addUpdateListener(anim -> {
+                toolbarColor = (int) anim.getAnimatedValue();
+                toolbar.setBackgroundColor(toolbarColor);
+            });
+            a.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (toolbarColorAnim == a) {
+                        toolbarColorAnim = null;
+                        toolbarColor = target;
+                        toolbar.setBackgroundColor(target);
+                    }
+                }
+            });
+            toolbarColorAnim = a;
+            a.start();
+        }
+
+        /** Updates whether content has scrolled under the transparent header. */
+        private void setScrolled(boolean nowScrolled, boolean animated) {
+            if (scrolled == nowScrolled) return;
+            scrolled = nowScrolled;
+            if (!transparent || !backgroundOnScroll) return;
+            int target = HeaderScroll.toolbarBackground(true, true, scrolled, opaqueToolbarColor(themed()));
+            applyToolbarColor(target, animated);
+        }
+
+        /** Detaches from any followed scroll view and cancels a running fade. */
+        void detachScroll() {
+            if (toolbarColorAnim != null) {
+                toolbarColorAnim.cancel();
+                toolbarColorAnim = null;
+            }
+            if (followedScroll != null) {
+                followedScroll.headerScrollListener = null;
+                followedScroll = null;
+            }
+        }
+
+        /**
+         * With {@code headerTransparent && headerBackgroundOnScroll}, watches
+         * the largest visible vertical {@link ScrollBox} starting at the top of
+         * {@link #root}, outside nested scroll views and stacks.
+         */
+        void followContentScroll() {
+            ScrollBox found = transparent && backgroundOnScroll ? scrollUnderHeader(root, mounter.density) : null;
+            if (found != followedScroll) {
+                if (followedScroll != null) followedScroll.headerScrollListener = null;
+                followedScroll = found;
+                if (followedScroll != null) {
+                    followedScroll.headerScrollListener = y -> setScrolled(HeaderScroll.isScrolled(y), true);
+                }
+            }
+            boolean nowScrolled = followedScroll != null && HeaderScroll.isScrolled(followedScroll.hostScrollY());
+            setScrolled(nowScrolled, false);
+        }
+
+        /** Finds the largest visible vertical {@link ScrollBox} starting at the top of {@code root}. */
+        private static ScrollBox scrollUnderHeader(ViewGroup root, float density) {
+            int rootW = root.getWidth(), rootH = root.getHeight();
+            if (rootW <= 0 || rootH <= 0) return null;
+            ScrollBox best = null;
+            float bestArea = 0;
+            java.util.ArrayDeque<ViewGroup> queue = new java.util.ArrayDeque<>();
+            queue.add(root);
+            while (!queue.isEmpty()) {
+                ViewGroup parent = queue.poll();
+                for (int i = 0; i < parent.getChildCount(); i++) {
+                    View child = parent.getChildAt(i);
+                    if (child.getVisibility() != VISIBLE || child.getAlpha() <= 0f) continue;
+                    if (child instanceof StackBox) continue;
+                    if (child instanceof ScrollBox) {
+                        ScrollBox scroll = (ScrollBox) child;
+                        if (scroll.horizontal) continue;
+                        float left = 0, top = 0;
+                        for (View v = scroll; v != null && v != root; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+                            left += v.getLeft();
+                            top += v.getTop();
+                        }
+                        float area = HeaderScroll.visibleAreaAtTop(
+                                left, top, scroll.getWidth(), scroll.getHeight(), rootW, rootH, density);
+                        if (area > bestArea) {
+                            bestArea = area;
+                            best = scroll;
+                        }
+                    } else if (child instanceof ViewGroup) {
+                        queue.add((ViewGroup) child);
+                    }
+                }
+            }
+            return best;
         }
 
         /** The app's appearance changed (`setColorScheme`): the theme's colors follow it. */
@@ -638,6 +769,7 @@ final class StackBox extends FrameLayout implements Node {
             Box.Frame f = Box.frame(root);
             root.layout(f.left, f.top, f.right, f.bottom);
             toolbar.layout(0, 0, r - l, toolbar.getMeasuredHeight());
+            if (transparent && backgroundOnScroll) followContentScroll();
         }
 
         /**
@@ -655,10 +787,10 @@ final class StackBox extends FrameLayout implements Node {
         }
 
         /** Applies `encode.rs` `screen_config`. */
-        void configure(Mounter m, String title, boolean shown, boolean transparent, int tint, int background,
-                       int titleColor, boolean backVisible, boolean gesture, boolean preventBack, int animation,
-                       int left, int right, int titleView, float headerHeight, boolean centered,
-                       boolean hidesBottomBar, boolean canGoBack, String backTitle) {
+        void configure(Mounter m, String title, boolean shown, boolean transparent, boolean backgroundOnScroll,
+                       int tint, int background, int titleColor, boolean backVisible, boolean gesture,
+                       boolean preventBack, int animation, int left, int right, int titleView, float headerHeight,
+                       boolean centered, boolean hidesBottomBar, boolean canGoBack, String backTitle) {
             this.animation = animation;
             this.hidesBottomBar = hidesBottomBar;
             this.gestureEnabled = gesture;
@@ -680,7 +812,13 @@ final class StackBox extends FrameLayout implements Node {
             this.background = background;
             this.titleColor = titleColor;
             this.transparent = transparent;
+            this.backgroundOnScroll = backgroundOnScroll;
+            if (!transparent || !backgroundOnScroll) {
+                detachScroll();
+                scrolled = false;
+            }
             colors();
+            if (transparent && backgroundOnScroll) followContentScroll();
             boolean up = backVisible && canGoBack;
             toolbar.setNavigationIcon(up ? arrow : null);
             toolbar.setNavigationContentDescription(up ? upDescription(backTitle) : null);

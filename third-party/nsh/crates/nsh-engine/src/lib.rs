@@ -3204,6 +3204,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             perf_stats_at: None,
             perf_memory_at: None,
             perf_commit: perf::CommitTiming::default(),
+            perf_work: nsh_core::WorkCounts::default(),
             nodes_changed_since_gc: false,
             hot: Vec::new(),
             scroll_events: FxHashMap::default(),
@@ -4112,6 +4113,9 @@ struct State<M: TextEngine> {
     /// The core's share of the wake-up being measured (`layout`, `ops`,
     /// `items`; `js` is the rest of the wake-up).
     perf_commit: perf::CommitTiming,
+    /// The core's work counts as the wake-up being measured began
+    /// (`CommitTiming::work` is the work since).
+    perf_work: nsh_core::WorkCounts,
     /// Whether a commit since the last idle collection made or detached
     /// nodes ([`changes_nodes`]): only then can JS hold node cycles that
     /// wait for the collector to free their views.
@@ -4689,6 +4693,9 @@ impl<M: TextEngine> State<M> {
         let busy = started.elapsed();
         monitor.record_busy(busy);
         let mut commit = std::mem::take(&mut self.perf_commit);
+        let work = self.core.work_counts();
+        commit.work = work.since(self.perf_work);
+        self.perf_work = work;
         if commit.ops > 0 || commit.items > 0 {
             commit.js = busy.saturating_sub(commit.layout);
             // Each record as the monitor takes it. Its percentiles span the
@@ -4974,10 +4981,15 @@ impl<M: TextEngine> State<M> {
         // Timed for the performance monitor and the trace only. The paced
         // binds below keep their own clock: it bounds them.
         let start = (self.perf.is_some() || self.trace).then(Instant::now);
+        // The core times its phases with it (`CommitPhases`); the engine
+        // times the ops it applies.
+        self.core.set_phase_timing(start.is_some());
+        let work_before = (start.is_some() && self.trace).then(|| self.core.work_counts());
         let mut merged: Option<MountBatch> = None;
         let mut commits = 0;
         let mut op_count = 0;
         let mut js = std::time::Duration::ZERO;
+        let mut apply = std::time::Duration::ZERO;
         let startup = !self.frames_seen;
         // The overscan bound this turn ([`PACED_BIND_OPS`], raised on the
         // initial mount before display frames begin).
@@ -5065,6 +5077,7 @@ impl<M: TextEngine> State<M> {
                 js += js_start.elapsed();
             }
             op_count += self.ops.len();
+            let apply_start = start.is_some().then(Instant::now);
             // A stop drops the rest of the ops, releasing what they hold
             // for Rust classes.
             let mut ops = self.ops.drain(..);
@@ -5093,6 +5106,9 @@ impl<M: TextEngine> State<M> {
             }
             drop(ops);
             release_spare_ops(&mut self.ops);
+            if let Some(apply_start) = apply_start {
+                apply += apply_start.elapsed();
+            }
             if let Some(batch) = self.core.commit() {
                 commits += 1;
                 match &mut merged {
@@ -5160,6 +5176,8 @@ impl<M: TextEngine> State<M> {
         {
             keep_last_sets(&mut batch.items, &mut self.sets_seen);
         }
+        let mut phases = self.core.take_commit_phases();
+        phases.apply = apply;
         if let Some(start) = start
             && self.perf.is_some()
             && (op_count > 0 || merged.is_some())
@@ -5168,6 +5186,7 @@ impl<M: TextEngine> State<M> {
             c.layout += start.elapsed().saturating_sub(js);
             c.ops += op_count as u32;
             c.items += merged.as_ref().map_or(0, |b| b.items.len() as u32);
+            c.phases += phases;
         }
         if let Some(start) = start
             && self.trace
@@ -5181,6 +5200,14 @@ impl<M: TextEngine> State<M> {
                 merged.as_ref().map_or(0, |b| b.items.len()),
                 self.core.node_count(),
             );
+            log::info!(target: "nsh::perf", "{}", trace_phases(&phases));
+            if let Some(before) = work_before {
+                log::info!(
+                    target: "nsh::perf",
+                    "{}",
+                    trace_work(&self.core.work_counts().since(before))
+                );
+            }
         }
         self.core.reattach_shader_refusals(|id, revision| {
             let _ = self
@@ -5810,6 +5837,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
             state.perf = monitor;
             state.perf_commit = perf::CommitTiming::default();
+            state.perf_work = state.core.work_counts();
         }
         Message::Tokens(tokens) => {
             state.core.set_host_tokens(tokens.map(|t| *t));
@@ -5889,6 +5917,33 @@ impl PacedBinds {
     fn left(&self) -> bool {
         self.cells == 0 || (self.ops < self.max_ops && self.time < self.max_time)
     }
+}
+
+/// The trace line of a commit's phases (`nsh::perf`): one entry per
+/// phase, in the order the commit runs them.
+fn trace_phases(phases: &nsh_core::CommitPhases) -> String {
+    let mut line = String::from("phases:");
+    for (i, (name, time)) in phases.named().into_iter().enumerate() {
+        let sep = if i == 0 { " " } else { ", " };
+        line.push_str(&format!("{sep}{name} {}µs", time.as_micros()));
+    }
+    line
+}
+
+/// The trace line of a commit's work (`nsh::perf`): what missed and what
+/// hit the core's caches.
+fn trace_work(work: &nsh_core::WorkCounts) -> String {
+    format!(
+        "work: layouts {} computed / {} cached, texts {} measured / {} cached, \
+         class styles {} resolved / {} cached, {} list cells bound",
+        work.layouts,
+        work.layout_cache_hits,
+        work.text_measures,
+        work.text_cache_hits,
+        work.style_cache_misses,
+        work.style_cache_hits,
+        work.list_binds,
+    )
 }
 
 /// Appends a commit's items to the frame's. Every content size the frame

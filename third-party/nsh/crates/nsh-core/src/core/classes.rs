@@ -2588,8 +2588,10 @@ impl<M: TextEngine> Core<M> {
             inherited_color,
         );
         let resolved = if let Some(cached) = self.resolved_styles.get(&cache_key) {
+            self.work.style_cache_hits += 1;
             cached.clone()
         } else {
+            self.work.style_cache_misses += 1;
             let group = |_: &str| 0;
             let cx = Context {
                 env: self.class_env,
@@ -2685,6 +2687,10 @@ impl<M: TextEngine> Core<M> {
     fn restyle_at(&mut self, key: Key, position: Option<u8>) {
         if self.try_resolve_cached(key, position) {
             return;
+        }
+        // A node without classes has no class style to resolve.
+        if self.nodes[key as usize].classes.is_some() {
+            self.work.style_cache_misses += 1;
         }
         let mut base = Style::default();
         // The synthetic root stays sized to the host's viewport when restyled.

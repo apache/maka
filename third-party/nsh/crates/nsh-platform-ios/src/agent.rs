@@ -812,6 +812,10 @@ impl Native for IosNative {
         Ok(())
     }
 
+    fn native_header(&self) -> bool {
+        true
+    }
+
     fn system_control(&self, name: SystemName<'_>) -> Option<Bounds<Points>> {
         use crate::navigation::BarName;
         let name = match name {

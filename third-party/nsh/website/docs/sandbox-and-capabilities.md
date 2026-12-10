@@ -342,7 +342,7 @@ for every kind but overlays, or an object that narrows it:
 | Key | Type | Description |
 |---|---|---|
 | `kinds` | `string[]` | The kinds it may open: `"normal"`, `"dialog"`, `"panel"`, `"popup"`, `"overlay"`. Missing: every kind but `"overlay"`. |
-| `levels` | `string[]` | The levels its windows may float at: `"normal"`, `"floating"`, `"aboveDock"`, `"desktopIcon"`. Missing: every level. |
+| `levels` | `string[]` | The levels its windows may use. An empty or omitted list grants `"normal"`, `"floating"`, `"aboveDock"` and `"desktopIcon"`. Grant `"screenSaver"` by listing it explicitly. |
 | `max` | `number` | How many windows of its own may be open at once, the first window included. Missing: any number. |
 | `overlay` | `boolean` | Overlays and click-through windows (`pointerEvents: "none"` or `"box-none"`). Never granted unless declared, also for an app without `"capabilities"`. |
 

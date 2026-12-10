@@ -487,6 +487,10 @@ mount(App);
   `Application.quit()`.
 - `Window.open`, `Window.get`, `windows()`, `focusedWindow()`,
   `currentWindow()`, `keymap.bind` keep their names, with the changes above.
+- `level: "screenSaver"` maps to `NSScreenSaverWindowLevel` (1000) on AppKit and
+  `HWND_TOPMOST` on Win32. GPUI uses the same native mappings on its own windows.
+  List `"screenSaver"` in `capabilities.windows.levels` to select it. The `overlay`
+  kind defaults to `aboveDock`.
 
 ### nsh.json
 

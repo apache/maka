@@ -609,14 +609,14 @@ impl Shell {
 
 // --- On the native window ---------------------------------------------------------------
 
-/// The level's place in the z-order: floating windows (and those above the
-/// taskbar, which Windows has no level of its own for) are topmost, the
-/// desktop's icons' level the bottom of the normal windows.
+/// The level's place in the z-order. Floating, above-Dock and screen-saver
+/// windows are all topmost on Win32. The desktop icon level is the bottom
+/// of the normal windows.
 fn level_order(level: WindowLevel) -> HWND {
     match level {
-        WindowLevel::Normal => HWND_NOTOPMOST,
-        WindowLevel::Floating | WindowLevel::AboveDock => HWND_TOPMOST,
+        WindowLevel::Floating | WindowLevel::AboveDock | WindowLevel::ScreenSaver => HWND_TOPMOST,
         WindowLevel::DesktopIcon => HWND_BOTTOM,
+        _ => HWND_NOTOPMOST,
     }
 }
 
@@ -1124,7 +1124,11 @@ mod tests {
         // SAFETY: a plain query on the test's own window.
         let topmost =
             || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
-        for level in [WindowLevel::Floating, WindowLevel::AboveDock] {
+        for level in [
+            WindowLevel::Floating,
+            WindowLevel::AboveDock,
+            WindowLevel::ScreenSaver,
+        ] {
             set_level(hwnd, level);
             assert!(topmost(), "{level:?} makes the window topmost");
             set_level(hwnd, WindowLevel::Normal);

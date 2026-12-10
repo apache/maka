@@ -19,10 +19,11 @@
 //! Each file is highlighted with its own language (a [`Segment`] per file
 //! and side), so a file's syntax state never runs into the next file's.
 
-use std::{collections::HashSet, ops::Range};
+use std::ops::Range;
 
 use nsh_core::prelude::*;
 use ropey::Rope;
+use rustc_hash::FxHashSet;
 
 use super::{
     DiffFile, DiffFileStatus, DiffHunk, DiffViewPart,
@@ -305,14 +306,16 @@ pub(crate) struct Files {
     sections: Vec<FileSection>,
     /// The paths of the collapsed files: they stay collapsed when a new
     /// patch still has them.
-    collapsed: HashSet<String>,
+    collapsed: FxHashSet<String>,
 }
 
 impl Files {
     /// Shows `sections` (none for two texts).
     pub(crate) fn set(&mut self, sections: Vec<FileSection>) {
-        self.collapsed
-            .retain(|path| sections.iter().any(|f| f.file.path.as_str() == path));
+        if !self.collapsed.is_empty() {
+            let paths: FxHashSet<&str> = sections.iter().map(|f| f.file.path.as_str()).collect();
+            self.collapsed.retain(|path| paths.contains(path.as_str()));
+        }
         self.sections = sections;
     }
 
@@ -429,9 +432,15 @@ impl Files {
     }
 
     fn section_of_hunk(&self, index: u32) -> Option<&FileSection> {
-        self.sections
-            .iter()
-            .find(|f| (f.file.first_hunk..f.file.first_hunk + f.file.hunks).contains(&index))
+        // Sections are ordered by non-decreasing `first_hunk`, with zero-hunk
+        // files preceding the file whose `first_hunk` matches them; the last
+        // section with `first_hunk <= index` is the only one that can hold it.
+        let i = self
+            .sections
+            .partition_point(|f| f.file.first_hunk <= index)
+            .checked_sub(1)?;
+        let f = &self.sections[i];
+        (index < f.file.first_hunk + f.file.hunks).then_some(f)
     }
 
     /// Gives `hunks` (of the joined model) their files, and their lines in
@@ -728,5 +737,149 @@ Binary files a/logo.png and b/logo.png differ
     fn a_bad_patch_has_no_files() {
         let joined = join("@@ -1,2 +1,2 @@\n-a\n", None, false);
         assert!(joined.sections.is_empty() && joined.old.is_empty());
+    }
+
+    #[test]
+    fn section_of_hunk_skips_zero_hunk_files_and_retains_collapsed_paths() {
+        let patch = "\
+diff --git a/empty0.txt b/empty0.txt
+new file mode 100644
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,2 +1,2 @@
+-old_a
++new_a
+ keep
+diff --git a/empty1.txt b/empty1.txt
+rename from old_empty.txt
+rename to empty1.txt
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1,1 +1,1 @@
+-old_b
++new_b
+diff --git a/empty2.txt b/empty2.txt
+deleted file mode 100644
+";
+        let joined = join(patch, None, false);
+        let mut files = Files::default();
+        files.set(joined.sections);
+        assert_eq!(
+            files.section_of_hunk(0).map(|f| f.file.path.as_str()),
+            Some("a.rs")
+        );
+        assert_eq!(
+            files.section_of_hunk(1).map(|f| f.file.path.as_str()),
+            Some("b.rs")
+        );
+        assert!(files.section_of_hunk(2).is_none());
+
+        assert!(files.set_collapsed("a.rs", Some(true)).is_some());
+        assert!(files.set_collapsed("b.rs", Some(true)).is_some());
+        let next = join(
+            "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1,1 +1,1 @@\n-old_b\n+new_b\n",
+            None,
+            false,
+        );
+        files.set(next.sections);
+        assert_eq!(files.collapsed_file_of_hunk(0).as_deref(), Some("b.rs"));
+        assert!(!files.collapsed.contains("a.rs"));
+    }
+
+    /// `cargo test --release -p nsh-base --lib bench_diff_files -- --ignored
+    /// --nocapture`: `Files::localize` and `Files::set` (with 50% collapsed
+    /// files) on synthetic 1 000- and 2 000-file patches (2 hunks per file).
+    #[test]
+    #[ignore]
+    fn bench_diff_files() {
+        use std::{fmt::Write, hint::black_box, time::Instant};
+
+        for n_files in [1_000usize, 2_000usize] {
+            let mut patch = String::with_capacity(n_files * 160);
+            for i in 0..n_files {
+                let _ = write!(
+                    patch,
+                    "diff --git a/src/dir_{d}/file_{i}.rs b/src/dir_{d}/file_{i}.rs\n\
+--- a/src/dir_{d}/file_{i}.rs\n\
++++ b/src/dir_{d}/file_{i}.rs\n\
+@@ -1,3 +1,3 @@\n\
+\x20keep1\n\
+-old_a_{i}\n\
++new_a_{i}\n\
+\x20keep2\n\
+@@ -20,3 +20,3 @@\n\
+\x20keep3\n\
+-old_b_{i}\n\
++new_b_{i}\n\
+\x20keep4\n",
+                    d = i / 50,
+                    i = i
+                );
+            }
+            let joined = join(&patch, None, false);
+            assert_eq!(joined.sections.len(), n_files);
+            assert_eq!(joined.model.hunks.len(), n_files * 2);
+            let hunks_template: Vec<DiffHunk> = joined
+                .model
+                .hunks
+                .iter()
+                .enumerate()
+                .map(|(index, h)| DiffHunk {
+                    index: index as u32,
+                    old_start: h.old.start as u32,
+                    old_lines: h.old.len() as u32,
+                    new_start: h.new.start as u32,
+                    new_lines: h.new.len() as u32,
+                    ..Default::default()
+                })
+                .collect();
+            let mut files = Files::default();
+            files.set(joined.sections);
+            for i in (0..n_files).step_by(2) {
+                files
+                    .collapsed
+                    .insert(format!("src/dir_{}/file_{i}.rs", i / 50));
+            }
+
+            for _ in 0..2 {
+                let mut h = hunks_template.clone();
+                files.localize(&mut h);
+                black_box(&h);
+            }
+            let mut loc_times = Vec::new();
+            for _ in 0..21 {
+                let mut h = hunks_template.clone();
+                let t0 = Instant::now();
+                files.localize(&mut h);
+                loc_times.push(t0.elapsed());
+                black_box(&h);
+            }
+            loc_times.sort();
+            let loc_med = loc_times[loc_times.len() / 2];
+
+            for _ in 0..2 {
+                let sections = std::mem::take(&mut files.sections);
+                files.set(sections);
+            }
+            let mut set_times = Vec::new();
+            for _ in 0..21 {
+                let sections = std::mem::take(&mut files.sections);
+                let t0 = Instant::now();
+                files.set(sections);
+                set_times.push(t0.elapsed());
+            }
+            set_times.sort();
+            let set_med = set_times[set_times.len() / 2];
+
+            println!(
+                "diff files ({n_files} files, {} hunks, {} collapsed): localize {:.3}ms, set {:.3}ms",
+                hunks_template.len(),
+                files.collapsed.len(),
+                loc_med.as_secs_f64() * 1000.0,
+                set_med.as_secs_f64() * 1000.0,
+            );
+        }
     }
 }

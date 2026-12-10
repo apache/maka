@@ -255,8 +255,12 @@ pub struct Screen {
     /// whose header items the model places as it does; `None` where NSH
     /// lays a page's header out itself.
     system_bar: Option<SystemBar>,
-    /// The header items of each screen under a system bar, from its
-    /// options.
+    /// Whether the platform uses a native navigation bar for `NavPage`
+    /// (`Some(true)` on iOS/Android: mounts `left`/`right`/`title` and ignores
+    /// `header_view`; `Some(false)` on desktop/web/TUI: mounts `header_view`
+    /// and ignores `left`/`right`/`title`; `None`: platform unspecified).
+    native_header: Option<bool>,
+    /// The header items of each screen, from its options.
     headers: HashMap<NodeId, ScreenHeader>,
     /// Without a system bar: the `header` item of each screen, from its
     /// options. The platforms show that item alone, so its leading,
@@ -279,12 +283,14 @@ pub(crate) struct SystemBar {
     pub(crate) toolbar: bool,
 }
 
-/// The header items of a screen under a system bar, and what places them.
+/// The header items of a screen, and what places them under a system bar.
 #[derive(Debug, Clone, Copy)]
 struct ScreenHeader {
     left: Option<NodeId>,
     right: Option<NodeId>,
     title: Option<NodeId>,
+    header_view: Option<NodeId>,
+    header_visible: bool,
     /// The header's height, the system UI above the bar included (none
     /// when the header is hidden).
     height: Points,
@@ -771,21 +777,22 @@ impl Screen {
             },
             MountItem::ScreenConfig { id, config } => {
                 self.nodes.entry(*id).or_default().prevent_back = config.prevent_back;
-                if self.system_bar.is_some() {
-                    self.headers.insert(
-                        *id,
-                        ScreenHeader {
-                            left: config.left,
-                            right: config.right,
-                            title: config.title_view,
-                            height: config.header_height,
-                            large_title: config.large_title,
-                            back_visible: config.back_visible,
-                            right_items: config.right_items.len(),
-                            left_items: config.left_items.len(),
-                        },
-                    );
-                } else {
+                self.headers.insert(
+                    *id,
+                    ScreenHeader {
+                        left: config.left,
+                        right: config.right,
+                        title: config.title_view,
+                        header_view: config.header_view,
+                        header_visible: config.header_visible,
+                        height: config.header_height,
+                        large_title: config.large_title,
+                        back_visible: config.back_visible,
+                        right_items: config.right_items.len(),
+                        left_items: config.left_items.len(),
+                    },
+                );
+                if self.system_bar.is_none() && self.native_header != Some(true) {
                     self.drawn_headers.insert(*id, config.header_view);
                 }
             }
@@ -1647,6 +1654,34 @@ impl Screen {
         } else {
             self.children.get(&id).cloned().unwrap_or_default()
         };
+        if self.kind(id) == Some(ViewKind::Screen)
+            && let (Some(native_header), Some(header)) = (self.native_header, self.headers.get(&id))
+        {
+            // Exclude header slots the platform never mounts so they cannot
+            // shadow or duplicate the header controls actually on screen:
+            // native-bar platforms (iOS, Android) ignore `header` (and hide
+            // bar slots when `headerVisible` is false); drawn-header platforms
+            // ignore `left`/`right`/`title`.
+            children.retain(|&child| {
+                if native_header {
+                    if Some(child) == header.header_view {
+                        return false;
+                    }
+                    if !header.header_visible
+                        && (Some(child) == header.left
+                            || Some(child) == header.right
+                            || Some(child) == header.title)
+                    {
+                        return false;
+                    }
+                    true
+                } else {
+                    Some(child) != header.left
+                        && Some(child) != header.right
+                        && Some(child) != header.title
+                }
+            });
+        }
         let horizontal = self.nodes.get(&id).and_then(|view| {
             view.scroll.as_ref().map(|s| s.horizontal).or(view
                 .screen_order
@@ -1679,6 +1714,7 @@ impl Screen {
         Screen {
             viewport: self.viewport,
             system_bar: self.system_bar,
+            native_header: self.native_header,
             ..Screen::default()
         }
     }
@@ -1688,10 +1724,17 @@ impl Screen {
         self.viewport = Some(size);
     }
 
+    /// Whether this platform draws a native navigation bar for `NavPage`
+    /// (`true`: iOS/Android; `false`: desktop/web/TUI).
+    pub(crate) fn set_native_header(&mut self, native_header: bool) {
+        self.native_header = Some(native_header);
+    }
+
     /// The platform draws `bar` over its stacks' screens and places their
     /// header items in it (iOS, Android).
     pub(crate) fn set_system_bar(&mut self, bar: SystemBar) {
         self.system_bar = Some(bar);
+        self.native_header = Some(true);
     }
 
     /// Places the header items of the screens under a system bar, as the
@@ -2260,14 +2303,26 @@ impl Screen {
     /// bar (the desktops, the web) a screen shows its `header` item alone,
     /// and hides its `headerLeft`, `headerRight` and `headerTitle` (as
     /// nsh-platform-linux's, -macos's and -windows's screens do), which iOS and Android
-    /// place in their bar.
+    /// place in their bar. With a native bar it is the other way round: the
+    /// `header` item is never placed, nor are the bar's items while the
+    /// header is hidden (as [`Screen::reading_children`] leaves them out), so
+    /// they take no press either.
     fn unplaced(&self, id: NodeId) -> bool {
+        if self.kind(id) != Some(ViewKind::HeaderItem) {
+            return false;
+        }
+        let screen = self.nodes.get(&id).and_then(|v| v.parent);
+        if self.native_header == Some(true) {
+            return screen
+                .and_then(|screen| self.headers.get(&screen))
+                .is_some_and(|header| {
+                    Some(id) == header.header_view
+                        || (!header.header_visible
+                            && [header.left, header.right, header.title].contains(&Some(id)))
+                });
+        }
         self.system_bar.is_none()
-            && self.kind(id) == Some(ViewKind::HeaderItem)
-            && self
-                .nodes
-                .get(&id)
-                .and_then(|v| v.parent)
+            && screen
                 .and_then(|screen| self.drawn_headers.get(&screen))
                 .is_some_and(|header| *header != Some(id))
     }
@@ -5178,5 +5233,157 @@ mod tests {
             screen.pressable(&Selector::parse("role:button[Hidden]").unwrap()),
             Pick::One(4)
         );
+    }
+
+    #[test]
+    fn unmounted_nav_header_slots_are_excluded_for_the_platform() {
+        let mut screen = Screen::default();
+        screen.set_viewport(Size::new(Points(390.0), Points(844.0)));
+        screen.set_native_header(true);
+        // Stack (2) -> Screen (3) with both `header` (4 -> btn 5) and `headerRight` (6 -> btn 7),
+        // both carrying `role:button[User menu: Ada]`, as an app sharing a page across iOS and
+        // desktop may mount.
+        let config = nsh_core::ScreenConfig {
+            header_view: Some(4),
+            right: Some(6),
+            header_visible: true,
+            ..Default::default()
+        };
+        let mut press = EventMask::default();
+        press.set(EventKind::Press, true);
+        let btn_props = |id: NodeId, test_id: &str| {
+            let mut p = nsh_core::ViewProps {
+                test_id: Some(test_id.into()),
+                ..Default::default()
+            };
+            p.accessibility.role = AccessibilityRole::Button;
+            p.accessibility.label = Some("User menu: Ada".into());
+            MountItem::ViewProps {
+                id,
+                props: Box::new(p),
+            }
+        };
+        screen.apply(&batch(vec![
+            MountItem::Create {
+                id: 2,
+                kind: ViewKind::Stack,
+            },
+            MountItem::Create {
+                id: 3,
+                kind: ViewKind::Screen,
+            },
+            MountItem::Create {
+                id: 4,
+                kind: ViewKind::HeaderItem,
+            },
+            MountItem::Create {
+                id: 5,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 6,
+                kind: ViewKind::HeaderItem,
+            },
+            MountItem::Create {
+                id: 7,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: ROOT,
+                child: 2,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 3,
+                child: 6,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 2,
+                frame: Bounds::new(Point::default(), Size::new(Points(390.0), Points(844.0))),
+            },
+            MountItem::Frame {
+                id: 3,
+                frame: Bounds::new(Point::default(), Size::new(Points(390.0), Points(844.0))),
+            },
+            MountItem::Frame {
+                id: 4,
+                frame: Bounds::new(Point::default(), Size::new(Points(390.0), Points(56.0))),
+            },
+            MountItem::Frame {
+                id: 5,
+                frame: Bounds::new(Point::default(), Size::new(Points(44.0), Points(44.0))),
+            },
+            MountItem::Frame {
+                id: 6,
+                frame: Bounds::new(Point::default(), Size::new(Points(44.0), Points(44.0))),
+            },
+            MountItem::Frame {
+                id: 7,
+                frame: Bounds::new(Point::default(), Size::new(Points(44.0), Points(44.0))),
+            },
+            btn_props(5, "drawn-account"),
+            MountItem::Events {
+                id: 5,
+                events: press,
+            },
+            btn_props(7, "native-account"),
+            MountItem::Events {
+                id: 7,
+                events: press,
+            },
+            MountItem::ScreenConfig {
+                id: 3,
+                config: Box::new(config.clone()),
+            },
+        ]));
+
+        // Native header platform (iOS/Android): `header` (5) is excluded; `headerRight` (7)
+        // resolves unambiguously without duplicating the unmounted desktop header.
+        assert_eq!(screen.count("role:button[User menu: Ada]").unwrap(), 1);
+        assert_eq!(screen.id("role:button[User menu: Ada]").unwrap(), 7);
+        assert_eq!(screen.count("id:drawn-account").unwrap(), 0);
+        assert_eq!(screen.count("id:native-account").unwrap(), 1);
+
+        // Hiding the native header hides `headerRight` too.
+        let mut hidden = config.clone();
+        hidden.header_visible = false;
+        screen.apply(&batch(vec![MountItem::ScreenConfig {
+            id: 3,
+            config: Box::new(hidden),
+        }]));
+        assert_eq!(screen.count("role:button[User menu: Ada]").unwrap(), 0);
+
+        // Drawn-header platform (desktop/web/TUI): `header` (5) shows and `headerRight` (7)
+        // is excluded.
+        screen.set_native_header(false);
+        screen.apply(&batch(vec![MountItem::ScreenConfig {
+            id: 3,
+            config: Box::new(config),
+        }]));
+        assert_eq!(screen.count("role:button[User menu: Ada]").unwrap(), 1);
+        assert_eq!(screen.id("role:button[User menu: Ada]").unwrap(), 5);
+        assert_eq!(screen.count("id:drawn-account").unwrap(), 1);
+        assert_eq!(screen.count("id:native-account").unwrap(), 0);
     }
 }

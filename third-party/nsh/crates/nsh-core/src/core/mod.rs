@@ -13,6 +13,7 @@ mod measure;
 mod overlay;
 mod pace;
 mod parent_viewport;
+mod phases;
 mod reading;
 mod relations;
 mod renders;
@@ -45,10 +46,14 @@ use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
 #[doc(hidden)]
 pub use self::components::set_part_requester;
-pub use self::measure::{ListScrollPosition, Measurement};
 use self::{
     layout_tree::LayoutTree,
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
+    phases::{Phase, PhaseClock},
+};
+pub use self::{
+    measure::{ListScrollPosition, Measurement},
+    phases::CommitPhases,
 };
 use crate::{
     animation::AnimationProp,
@@ -1441,8 +1446,9 @@ struct TextContext<P> {
     /// In a scroll view's content far from its viewport, with no view yet
     /// (`cull.rs`): measured by an estimate, not typeset.
     deferred: bool,
-    /// Its size in the layout is that estimate: measured for real once it
-    /// is made.
+    /// Its size, minimum width, or baseline in the layout came from a
+    /// deferred estimate or omission (`cull.rs`): measured for real once
+    /// its view is made.
     estimated: bool,
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
@@ -1696,6 +1702,58 @@ pub struct WorkCounts {
     /// Texts the text engine measured: a measurement neither the node nor
     /// the measure cache held.
     pub text_measures: u64,
+    /// Layouts of a node taken from its cache: [`WorkCounts::layouts`]
+    /// are the misses.
+    pub layout_cache_hits: u64,
+    /// Text measurements the node or the measure cache held:
+    /// [`WorkCounts::text_measures`] are the misses.
+    pub text_cache_hits: u64,
+    /// Class styles taken from the resolved style cache.
+    pub style_cache_hits: u64,
+    /// Class styles resolved: not in the cache, or decided by more than
+    /// its key (an inline style, `group-*`, `data-*`, ...).
+    pub style_cache_misses: u64,
+    /// List cells handed out to bind (JS's and the components' lists).
+    pub list_binds: u64,
+}
+
+impl WorkCounts {
+    /// The work done since `earlier`, an earlier reading of the same core.
+    pub fn since(self, earlier: WorkCounts) -> WorkCounts {
+        WorkCounts {
+            ops: self.ops.saturating_sub(earlier.ops),
+            commits: self.commits.saturating_sub(earlier.commits),
+            mount_items: self.mount_items.saturating_sub(earlier.mount_items),
+            layouts: self.layouts.saturating_sub(earlier.layouts),
+            text_measures: self.text_measures.saturating_sub(earlier.text_measures),
+            layout_cache_hits: self
+                .layout_cache_hits
+                .saturating_sub(earlier.layout_cache_hits),
+            text_cache_hits: self.text_cache_hits.saturating_sub(earlier.text_cache_hits),
+            style_cache_hits: self
+                .style_cache_hits
+                .saturating_sub(earlier.style_cache_hits),
+            style_cache_misses: self
+                .style_cache_misses
+                .saturating_sub(earlier.style_cache_misses),
+            list_binds: self.list_binds.saturating_sub(earlier.list_binds),
+        }
+    }
+}
+
+impl std::ops::AddAssign for WorkCounts {
+    fn add_assign(&mut self, other: Self) {
+        self.ops += other.ops;
+        self.commits += other.commits;
+        self.mount_items += other.mount_items;
+        self.layouts += other.layouts;
+        self.text_measures += other.text_measures;
+        self.layout_cache_hits += other.layout_cache_hits;
+        self.text_cache_hits += other.text_cache_hits;
+        self.style_cache_hits += other.style_cache_hits;
+        self.style_cache_misses += other.style_cache_misses;
+        self.list_binds += other.list_binds;
+    }
 }
 
 /// An op referenced a node in an impossible way. This is a renderer bug;
@@ -1780,7 +1838,7 @@ struct ReorderBatch {
 /// the runtime to render more items ([`Core::take_list_binds`]); the engine
 /// runs those and commits again within the same frame.
 pub struct Core<M: TextEngine> {
-    nodes: Slab<Node>,
+    nodes: measure::Nodes,
     /// Node id -> key + 1 (0 = none). Ids are dense, so this is a flat vec.
     slots: crate::id_table::IdTable<Key>,
     /// The extent reached by admitted ids. JS keeps issuing new ids after a page is freed.
@@ -1808,6 +1866,8 @@ pub struct Core<M: TextEngine> {
     resize_settling: bool,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
+    /// The time of the commit under way by phase ([`Core::set_phase_timing`]).
+    phase_clock: PhaseClock,
     /// Text blocks whose final layout must be (re)made after layout.
     pending_text: Vec<Key>,
     /// Text blocks with non-empty `textSource`, for on-demand reading lookup.
@@ -2349,7 +2409,7 @@ impl<M: TextEngine> Core<M> {
         let mut slots = crate::id_table::IdTable::new();
         slots.insert(ROOT_ID as usize, root);
         Self {
-            nodes,
+            nodes: measure::Nodes::new(nodes),
             admitted_id_extent: slots.extent(),
             slots,
             layout,
@@ -2360,6 +2420,7 @@ impl<M: TextEngine> Core<M> {
             resizing_commit: 0,
             resize_settling: false,
             work: WorkCounts::default(),
+            phase_clock: PhaseClock::default(),
             pending_text: Vec::new(),
             source_texts: Vec::new(),
             text_sources: rustc_hash::FxHashMap::default(),
@@ -2553,6 +2614,8 @@ impl<M: TextEngine> Core<M> {
     pub fn set_header_heights(&mut self, normal: Points, large: Points) {
         if self.header_heights != (normal, large) {
             self.header_heights = (normal, large);
+            // Whether a screen's header slot is a root view of its own.
+            self.nodes.invalidate_pages();
             self.needs_layout = true;
         }
     }
@@ -3463,6 +3526,7 @@ impl<M: TextEngine> Core<M> {
                 keep
             });
         }
+        self.work.list_binds += (cells - left) as u64;
         // Those not reached this time go first next time.
         lists.rotate_left(served);
         self.paced_lists = lists;
@@ -4164,7 +4228,7 @@ impl<M: TextEngine> Core<M> {
         launch: bool,
     ) {
         use crate::desktop::{
-            DesktopCommand, WindowPlacement, WindowRequest,
+            DesktopCommand, WindowLevel, WindowPlacement, WindowRequest,
             window::{WindowRecord, placement_key},
         };
         match command {
@@ -4272,13 +4336,20 @@ impl<M: TextEngine> Core<M> {
                         }
                     }
                 }
-                // A released app's implicit first window is the main window
-                // it always had, not one of its own: no grant to check.
-                if !open.implicit
-                    && !options.builtin
-                    && let Err(message) =
-                        self.access
-                            .check_window(options.kind, &options.attributes, open_now)
+                // The implicit first window and NSH's own windows can open
+                // without a grant, but an inherited ScreenSaver level needs one.
+                if open.implicit || options.builtin {
+                    if let Some(level @ WindowLevel::ScreenSaver) = options.attributes.level
+                        && !self.access.allows_window_level(level)
+                    {
+                        options.attributes.level = None;
+                        self.deny(
+                            "nsh/desktop: `screenSaver` requires a grant in capabilities.windows.levels".into(),
+                        );
+                    }
+                } else if let Err(message) =
+                    self.access
+                        .check_window(options.kind, &options.attributes, open_now)
                 {
                     self.deny(format!("nsh/desktop: {message}: the window does not open"));
                     return;
@@ -4606,12 +4677,15 @@ impl<M: TextEngine> Core<M> {
         WorkCounts {
             layouts: self.layout.computed,
             text_measures: self.measure_cache.measures,
+            layout_cache_hits: self.layout.lookups.saturating_sub(self.layout.computed),
+            text_cache_hits: self.measure_cache.hits,
             ..self.work
         }
     }
 
     /// [`Core::commit`] without counting it.
     fn commit_items(&mut self) -> Option<MountBatch> {
+        self.start_laps();
         self.flush_detached_all();
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
@@ -4630,6 +4704,7 @@ impl<M: TextEngine> Core<M> {
         for c in &mut self.containers {
             c.seen.clear();
         }
+        self.lap(Phase::Components);
         self.commit_round();
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
@@ -4641,7 +4716,7 @@ impl<M: TextEngine> Core<M> {
             let watched = self.sync_watches();
             // A built-in bar asked for while this round rendered (the app
             // set its theme) is made in this batch too.
-            if !self.bind_virtual_lists()
+            let settled = !self.bind_virtual_lists()
                 && !std::mem::take(&mut self.extent_changed)
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
@@ -4650,8 +4725,9 @@ impl<M: TextEngine> Core<M> {
                 && !self.sync_containers()
                 && self.scrollbars_pending.is_empty()
                 // Rust rows culling asked for are made in this batch.
-                && self.rust_asked.is_empty()
-            {
+                && self.rust_asked.is_empty();
+            self.lap(Phase::Lists);
+            if settled {
                 break;
             }
             self.commit_round();
@@ -4660,7 +4736,9 @@ impl<M: TextEngine> Core<M> {
             self.send_outer_scrolls();
         }
         // What mounted in the rounds listens already.
-        if self.sync_quit_requests() {
+        let quit = self.sync_quit_requests();
+        self.lap(Phase::Lists);
+        if quit {
             self.commit_round();
         }
         // Settle relations after late culling, list parking, or overlay unmounts.
@@ -4727,6 +4805,7 @@ impl<M: TextEngine> Core<M> {
                 !matches!(item, MountItem::ScrollBy { dx, dy, .. } if dx.0 == 0.0 && dy.0 == 0.0)
             });
         }
+        self.end_laps(Phase::Mount);
         let out =
             if self.mount.is_empty() || matches!(self.mount[..], [MountItem::LayoutAnimation(_)]) {
                 self.mount.clear();
@@ -4797,6 +4876,7 @@ impl<M: TextEngine> Core<M> {
         self.make_rust_rows();
         // The views' patches and the views to make first.
         self.render_components();
+        self.lap(Phase::Components);
         self.flush_detached_all();
         // The children that moved, the app's and those the components just
         // placed, styled at their places before anything reads their styles
@@ -4856,6 +4936,7 @@ impl<M: TextEngine> Core<M> {
             self.sync_relations();
         }
         self.flush_dirty();
+        self.lap(Phase::Flush);
         let relayout = self.needs_layout;
         if relayout {
             self.needs_layout = false;
@@ -4892,6 +4973,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.keep_resize_anchors(anchors);
         }
+        self.lap(Phase::Layout);
         // Placeholders sized again are laid out again, in another round,
         // before culling looks at them.
         let sized = relayout && !self.placeholders.is_empty() && self.size_placeholders();
@@ -4901,7 +4983,9 @@ impl<M: TextEngine> Core<M> {
             // The views a scroll view culls that came within its window.
             self.sync_culled();
         }
+        self.lap(Phase::Cull);
         self.update_lists(relayout);
+        self.lap(Phase::Lists);
         // A list gives the views in a cell their frames as it places the
         // cell, after culling looked: a scroll view made in a cell in this
         // round had no frame then, so what it culls waited, and nothing
@@ -4911,6 +4995,7 @@ impl<M: TextEngine> Core<M> {
         if std::mem::take(&mut self.cells_framed) && !sized && !self.culling.is_empty() {
             self.sync_culled();
         }
+        self.lap(Phase::Cull);
         if !self.slop_moved.is_empty() {
             self.update_slop_overflow();
         }
@@ -4930,7 +5015,9 @@ impl<M: TextEngine> Core<M> {
         if !self.fitted_pending.is_empty() {
             self.send_fitted();
         }
+        self.lap(Phase::Layout);
         self.flush_text();
+        self.lap(Phase::Text);
         // What this turn's status bar settings add up to, once.
         self.sync_status_bars();
         if let Some(config) = self.components.status_bars.take_changed() {
@@ -5318,6 +5405,7 @@ impl<M: TextEngine> Core<M> {
             self.mount.push(MountItem::Command { id, command });
         }
         self.commands.append(&mut kept);
+        self.lap(Phase::Commands);
     }
 
     // Inline links have no native view; their containing text publishes
@@ -11352,6 +11440,13 @@ impl<M: TextEngine> Core<M> {
                     node.created = false;
                     self.mount.push(MountItem::Delete { id: node.id });
                 }
+                // Its attachments now belong to the block around it, which
+                // takes them as new; kept here they would mark a block that
+                // is never built again.
+                if let Some(rare) = node.rare.as_deref_mut() {
+                    rare.attached.clear();
+                }
+                self.attachment_blocks.retain(|&k| k != key);
             } else {
                 // A fixed text keeps its style: the layout node takes it with
                 // the position it is fixed at ([`Self::sync_layout_style`]).
@@ -13441,12 +13536,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether `key` is in a drawn `header` slot (without a native header)
-    /// whose screen is out of the layout: `display: none` on it, its stack
-    /// or a view above them, across the pages of stacks it nests in. The
-    /// item and each screen are layout roots of their own, where
-    /// [`Core::displays_none`] stops, so `display: none` around a stack
-    /// (top-level tabs that keep their stacks mounted) would not reach it
-    /// (#4348).
+    /// whose screen is out of the layout ([`Core::displays_none`]):
+    /// `display: none` on it, its stack or a view above them, as around
+    /// top-level tabs that keep their stacks mounted (#4348).
     fn drawn_header_hidden(&self, key: Key) -> bool {
         if self.native_header() {
             return false;
@@ -13465,18 +13557,7 @@ impl<M: TextEngine> Core<M> {
         {
             return false;
         }
-        let mut k = n.parent;
-        while k != NO_KEY {
-            let n = &self.nodes[k as usize];
-            if n.layout.is_some_and(|l| self.layout.displays_none(l)) {
-                return true;
-            }
-            if n.is_layout_root() && n.kind != Kind::Screen {
-                return false;
-            }
-            k = n.parent;
-        }
-        false
+        self.displays_none(n.parent)
     }
 
     /// The borders of the screen owning a drawn `header` slot (`HeaderSlot::Header`
@@ -13978,7 +14059,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether `key` is out of the layout: `display: none` on it or on a
-    /// view it is laid out in (Taffy gives all of them no size).
+    /// view above it, across layout roots. Taffy gives a hidden subtree no
+    /// size, and a layout root in it (a page of a stack in a hidden tab) is
+    /// laid out at that size of none.
     fn displays_none(&self, key: Key) -> bool {
         let mut k = key;
         while k != NO_KEY {
@@ -13987,9 +14070,6 @@ impl<M: TextEngine> Core<M> {
                 && self.layout.displays_none(layout)
             {
                 return true;
-            }
-            if n.is_layout_root() {
-                return false;
             }
             k = n.parent;
         }
@@ -14400,8 +14480,7 @@ impl<M: TextEngine> Core<M> {
     /// Emits the frame of `key` and its subtree (if changed).
     fn emit_frames(&mut self, key: Key) {
         let parent = self.nodes[key as usize].parent;
-        let hidden =
-            parent != NO_KEY && (self.displays_none(parent) || self.drawn_header_hidden(key));
+        let hidden = parent != NO_KEY && self.displays_none(parent);
         let origin = self.nodes[key as usize]
             .layout
             .and_then(|l| self.layout.parent(l))
@@ -15384,6 +15463,7 @@ impl<M: TextEngine> Core<M> {
             ));
         }
         if !binds.is_empty() {
+            self.work.list_binds += binds.len() as u64;
             self.list_binds.push(ListBind { list: id, binds });
         }
         if list.paced && list.has_paced() && !self.paced_lists.contains(&id) {
@@ -16556,6 +16636,7 @@ fn line_height<M: TextEngine>(
     if let Some(line) = cache.line(&span.style, &text.paragraph_strut) {
         return Some(line);
     }
+    let started = cache.timing.then(crate::time::Instant::now);
     let one = AttributedText {
         text: "x".to_owned(),
         spans: vec![crate::text::TextSpan {
@@ -16568,6 +16649,9 @@ fn line_height<M: TextEngine>(
     };
     let height = engine.measure(&engine.prepare(&one), None).height;
     cache.measures += 1;
+    if let Some(started) = started {
+        cache.typeset += started.elapsed();
+    }
     let size = Size::new(Points::ZERO, height);
     let line = cache.on_cells(size).map_or(height, |s| s.height);
     cache.learn_line(span.style, text.paragraph_strut, line);
@@ -16608,6 +16692,7 @@ fn min_content_width<M: TextEngine>(
     }
     if cx.deferred {
         // Its longest word, estimated (not kept: measured once it is made).
+        cx.estimated = true;
         return cx
             .text
             .text
@@ -16747,6 +16832,7 @@ fn text_baseline<M: TextEngine>(
     width: f32,
 ) -> Option<Points> {
     if cx.deferred {
+        cx.estimated = true;
         return None;
     }
     if let Some((w, baseline)) = cx.baseline
@@ -16962,6 +17048,7 @@ fn measure_text<M: TextEngine>(
     if let Some((w, size)) = cx.cache
         && w == max_width
     {
+        cache.hits += 1;
         return size;
     }
     let typed = max_width.map(Points);
@@ -16969,7 +17056,10 @@ fn measure_text<M: TextEngine>(
     // known (`cull.rs`).
     if cx.deferred {
         let size = match cache.get(cx.layout_hash, typed) {
-            Some(size) => size,
+            Some(size) => {
+                cache.hits += 1;
+                size
+            }
             None => {
                 cx.estimated = true;
                 let line = line_height(engine, cache, &cx.text);
@@ -16983,12 +17073,16 @@ fn measure_text<M: TextEngine>(
         && (same.narrowest..=same.widest).contains(&width)
     {
         cx.cache = Some((max_width, same.size));
+        cache.hits += 1;
         return same.size;
     }
     // A limit on lines cuts the last one to the width.
     let greedy = engine.breaks_lines_greedily() && cx.text.max_lines == 0;
     let size = match cache.get(cx.layout_hash, typed) {
-        Some(size) => size,
+        Some(size) => {
+            cache.hits += 1;
+            size
+        }
         None => {
             // Far from the screen during a resize: it keeps its height for
             // now ([`Core::set_resizing`]).
@@ -17001,6 +17095,7 @@ fn measure_text<M: TextEngine>(
                     last.height,
                 );
             }
+            let started = cache.timing.then(crate::time::Instant::now);
             let prepared = cx
                 .prepared
                 .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
@@ -17041,6 +17136,9 @@ fn measure_text<M: TextEngine>(
                 }
             };
             cache.measures += measures;
+            if let Some(started) = started {
+                cache.typeset += started.elapsed();
+            }
             cache.insert(cx.layout_hash, typed, size);
             if greedy && size.width.0 <= measured {
                 cx.same_lines = Some(SameLines {

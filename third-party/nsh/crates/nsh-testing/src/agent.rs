@@ -774,6 +774,11 @@ pub trait Scene: Send + Sync {
     /// The window's content is `size` ([`Native::viewport`]): what lies
     /// outside it, and no scroll view brings in, is not on screen.
     fn set_viewport(&self, size: Size<Points>) -> Result<(), String>;
+    /// Whether this platform draws a native navigation bar for `NavPage`
+    /// (`true` on iOS/Android, `false` elsewhere).
+    fn set_native_header(&self, _native_header: bool) -> Result<(), String> {
+        Ok(())
+    }
     /// The text view showing span `id` (a nested text that takes presses)
     /// and where in its text the span is (UTF-16 units); `None` for a view.
     fn span(&self, id: NodeId) -> Result<Option<(NodeId, u32, u32)>, String>;
@@ -1036,6 +1041,10 @@ impl Scene for Model {
     }
     fn set_viewport(&self, size: Size<Points>) -> Result<(), String> {
         self.lock().screen.set_viewport(size);
+        Ok(())
+    }
+    fn set_native_header(&self, native_header: bool) -> Result<(), String> {
+        self.lock().screen.set_native_header(native_header);
         Ok(())
     }
     fn span(&self, id: NodeId) -> Result<Option<(NodeId, u32, u32)>, String> {
@@ -1625,6 +1634,12 @@ pub trait Native: Send + Sync {
     fn system_menu_open(&self) -> bool {
         false
     }
+    /// Whether this platform draws a native navigation bar for `NavPage`
+    /// (`true` on iOS and Android, which mount `headerLeft`/`headerRight`/
+    /// `headerTitle` and ignore `header`; `false` elsewhere).
+    fn native_header(&self) -> bool {
+        false
+    }
     /// Where a control the system draws for the app is on screen, one the
     /// app's views do not press (on iOS: a header button of
     /// `ios.headerLeftItems` / `ios.headerRightItems`, by its `key` or its
@@ -2066,6 +2081,7 @@ pub struct Agent {
 impl Agent {
     /// An agent on the app `scene` sees, acting through `native`.
     pub fn new(scene: std::sync::Arc<dyn Scene>, native: Box<dyn Native>) -> Agent {
+        let _ = scene.set_native_header(native.native_header());
         Agent {
             scene,
             native,
@@ -2210,8 +2226,18 @@ impl Agent {
                 done(self.check())
             }
             TestStep::Texts => Ok(Value::from(self.scene.texts()?)),
-            TestStep::Count { selector } => Ok(Value::from(self.scene.count(&selector)?)),
-            TestStep::Shows { selector } => Ok(Value::from(self.scene.matches(&selector)?)),
+            TestStep::Count { selector } => {
+                let count = self.scene.count(&selector)?;
+                let count = if count == 0 && self.system_control(&selector).is_some() {
+                    1
+                } else {
+                    count
+                };
+                Ok(Value::from(count))
+            }
+            TestStep::Shows { selector } => Ok(Value::from(
+                self.scene.matches(&selector)? || self.system_control(&selector).is_some(),
+            )),
             TestStep::Enabled { selector } => Ok(Value::from(self.scene.enabled(&selector)?)),
             TestStep::SpanStyle { selector } => {
                 serde_json::to_value(self.scene.span_style(&selector)?).map_err(|e| e.to_string())
@@ -2915,8 +2941,9 @@ impl Agent {
     }
 
     /// The bounds of the control the system draws for the app that
-    /// `selector` names alone (`id:<key>`, `label:<label>` or a bare name,
-    /// as a test id, else a label), when the platform shows one.
+    /// `selector` names alone (`id:<key>`, `label:<label>`,
+    /// `role:button[<label>]`, or a bare name as a test id, else a label),
+    /// when the platform shows one.
     fn system_control(&self, selector: &str) -> Option<Bounds<Points>> {
         use crate::selector::{Matcher, TextMatch};
         let parsed = Selector::parse(selector).ok()?;
@@ -2931,6 +2958,10 @@ impl Agent {
             Matcher::Label(TextMatch::Exact(label)) => {
                 self.native.system_control(SystemName::Label(label))
             }
+            Matcher::Role {
+                role,
+                name: Some(TextMatch::Exact(label)),
+            } if role == "button" => self.native.system_control(SystemName::Label(label)),
             Matcher::Any(name) => self
                 .native
                 .system_control(SystemName::TestId(name))
@@ -3162,7 +3193,8 @@ impl Agent {
             (self.scene.manual_clock() && !self.scene.clock_held()).then_some(Duration::ZERO);
         loop {
             let seen = self.scene.activity()?.batches;
-            let holds = self.scene.matches(selector)? != gone;
+            let holds =
+                (self.scene.matches(selector)? || self.system_control(selector).is_some()) != gone;
             self.check()?;
             if holds {
                 return Ok(());
@@ -4259,8 +4291,35 @@ mod tests {
         };
         assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
         // Not one of the app's views: the platform's control of that name,
-        // by its id, its label, or either for a bare name.
-        for selector in ["id:more", "label:More", "more", "More"] {
+        // by its id, its label, role:button[label], or either for a bare name.
+        for selector in ["id:more", "label:More", "role:button[More]", "more", "More"] {
+            assert_eq!(
+                agent.take(TestStep::Shows {
+                    selector: selector.into()
+                }),
+                StepOutcome::Done {
+                    value: serde_json::Value::Bool(true)
+                },
+                "shows {selector}"
+            );
+            assert_eq!(
+                agent.take(TestStep::Count {
+                    selector: selector.into()
+                }),
+                StepOutcome::Done {
+                    value: serde_json::json!(1)
+                },
+                "count {selector}"
+            );
+            assert_eq!(
+                agent.take(TestStep::WaitFor {
+                    selector: selector.into(),
+                    timeout_ms: 500,
+                    gone: false,
+                }),
+                ok,
+                "waitFor {selector}"
+            );
             assert_eq!(
                 agent.take(TestStep::Press {
                     selector: selector.into()
@@ -4271,7 +4330,21 @@ mod tests {
         }
         // Named by nothing the platform draws (or by more than a name): the
         // app's views' failure.
-        for selector in ["id:less", "text:More", "id:more >> nth=0"] {
+        for selector in [
+            "id:less",
+            "text:More",
+            "role:link[More]",
+            "id:more >> nth=0",
+        ] {
+            assert_eq!(
+                agent.take(TestStep::Shows {
+                    selector: selector.into()
+                }),
+                StepOutcome::Done {
+                    value: serde_json::Value::Bool(false)
+                },
+                "shows {selector}"
+            );
             assert!(
                 matches!(
                     agent.take(TestStep::Press { selector: selector.into() }),
@@ -4291,6 +4364,7 @@ mod tests {
         assert_eq!(
             *log.lock().unwrap(),
             [
+                "press 500",
                 "press 500",
                 "press 500",
                 "press 500",
