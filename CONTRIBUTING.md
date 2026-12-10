@@ -27,7 +27,7 @@ Project direction, governance, and major product changes belong on [dev@maka.apa
 
 ## Local development
 
-Install Rust stable, Node.js 24+ (CI uses 26), npm, `just`, `cargo-nextest`, `cargo-deny`, and Python 3. On Windows, ensure Git for Windows' `sh` is on `PATH`.
+Install Rust stable, Node.js 24+ (CI uses 26), npm, `just`, `cargo-nextest`, `cargo-deny`, and Python 3. On Windows, ensure Git for Windows' `sh` and LLVM (`clang` with `wasm32` target support and `libclang`, required for the embedded NSH Web bundle and `bindgen`) are on `PATH`.
 
 ```sh
 just setup

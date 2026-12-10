@@ -4017,6 +4017,8 @@
   "desktopLeases.permissionsHeading": "Required macOS permissions",
   "desktopLeases.requestedAccess": "Requested access",
   "desktopLeases.supersedeWarning": "Allowing this will revoke current access for {plugin}.",
+  "desktopLeases.windowsScopeHeading": "Windows scope",
+  "desktopLeases.windowsScopeNote": "Applies to standard desktop windows only. Apps running as Administrator, UAC prompts, secure system screens, and some protected password fields are not covered.",
   "dictation.error.already_active": "Dictation is already active.",
   "dictation.error.app_bundle_required": "Open Maka.app to use dictation.",
   "dictation.error.chat_window_required": "Open the chat window first.",

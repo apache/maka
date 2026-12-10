@@ -466,6 +466,11 @@ export interface UiKeyMappingStatus {
 /**
  * Lease-gated global keyboard remapping primitive.
  * Exposed only to local plugins declaring `keyMapping` in `application.ui.desktopCapabilities`.
+ *
+ * Uses the shared canonical virtual key code allowlist across supported platforms.
+ * Platform backends reject unsupported rule features (such as app conditions or
+ * `tapHoldRules` on the Windows MVP backend) with `status: 'invalidRules'` and an
+ * explanatory `error` rather than silently widening rule scope.
  */
 export interface UiKeyMapping {
   apply(request: UiKeyMappingApplyRequest): Promise<UiKeyMappingStatus>;

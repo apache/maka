@@ -226,7 +226,7 @@ impl LeaseRegistry {
         Ok((snapshot, superseded, hooks))
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     fn verify(&self, lease_id: &str, owner: &str, capability: PrivilegedCapability) -> bool {
         self.active.get(&capability).is_some_and(|record| {
             record.snapshot.lease_id == lease_id && record.snapshot.owner == owner
@@ -315,7 +315,7 @@ impl LeaseRegistry {
         Ok((removed, reason, hooks))
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     fn revoke_by_id(&mut self, lease_id: &str) -> (Vec<LeaseSnapshot>, Vec<RevokeHook>) {
         let capabilities: Vec<PrivilegedCapability> = self
             .active
@@ -477,13 +477,13 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) fn verify(lease_id: &str, owner: &str, capability: PrivilegedCapability) -> bool {
     let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
     guard.verify(lease_id, owner, capability)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) fn revoke_by_id(lease_id: &str, reason: RevokeReason) -> bool {
     let (removed, hooks) = {
         let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -567,6 +567,25 @@ pub(crate) fn register(host: &HostChannel) {
     host.handle("desktopLeases.status", handle_status);
 }
 
+fn capability_supported(capability: PrivilegedCapability) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            capability,
+            PrivilegedCapability::KeyMapping | PrivilegedCapability::MenuBarItems
+        )
+    }
+    #[cfg(windows)]
+    {
+        matches!(capability, PrivilegedCapability::KeyMapping)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = capability;
+        false
+    }
+}
+
 fn handle_grant(call: HostCall, generation: u64, host: &HostChannel) {
     if call.sender().is_closed() {
         call.reject("the engine is closing");
@@ -579,6 +598,13 @@ fn handle_grant(call: HostCall, generation: u64, host: &HostChannel) {
             return;
         }
     };
+    if !capability_supported(request.capability) {
+        call.reject(format!(
+            "desktop capability {:?} is not supported on this platform",
+            request.capability
+        ));
+        return;
+    }
     let result = {
         let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
         guard.grant(generation, request)
@@ -970,5 +996,24 @@ mod tests {
                 .iter()
                 .any(|(id, r)| id == &fatal.lease_id && *r == RevokeReason::PermissionRevoked)
         );
+    }
+
+    #[test]
+    fn platform_capability_gate_enables_only_supported_capabilities() {
+        #[cfg(windows)]
+        {
+            assert!(capability_supported(PrivilegedCapability::KeyMapping));
+            assert!(!capability_supported(PrivilegedCapability::MenuBarItems));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(capability_supported(PrivilegedCapability::KeyMapping));
+            assert!(capability_supported(PrivilegedCapability::MenuBarItems));
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            assert!(!capability_supported(PrivilegedCapability::KeyMapping));
+            assert!(!capability_supported(PrivilegedCapability::MenuBarItems));
+        }
     }
 }

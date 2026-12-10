@@ -74,6 +74,68 @@ type ComputerRow =
   | { kind: 'root'; key: string; root: RootInfo }
   | { kind: 'wsl-standby'; key: string; env: WslEnvironmentInfo };
 
+function WslComputerRow(props: {
+  env: WslEnvironmentInfo;
+  activating?: boolean;
+  disabled?: boolean;
+  onPress(): void;
+}) {
+  const caption = () => (props.activating ? tr('Connecting…') : wslStateCaption(props.env));
+  const isError = () => !props.activating && props.env.state === 'error';
+  const dotColor = () =>
+    isError()
+      ? C.danger
+      : props.activating || props.env.state === 'connecting' || props.env.state === 'reconnecting'
+        ? C.warning
+        : C.muted;
+  return (
+    <Button
+      accessibilityLabel={caption() ? `${props.env.distro} · ${caption()}` : props.env.distro}
+      disabled={props.disabled}
+      onPress={props.onPress}
+      style={{
+        minHeight: 32,
+        paddingHorizontal: 8,
+        paddingVertical: 6,
+        borderRadius: radius(8),
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: 8,
+      }}
+      surface="subtle"
+      focusStyle={quietFocusStyle()}
+      disabledStyle={controlDisabledStyle}
+    >
+      <View
+        style={{ height: 20, flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 }}
+      >
+        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dotColor() }} />
+        <Icon name="terminal" size={13} color={C.secondary} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text
+          style={[
+            { fontSize: fontSizes.body, lineHeight: 20, color: C.text },
+            { numberOfLines: 1, textOverflow: 'ellipsis' },
+          ]}
+        >
+          {props.env.distro}
+        </Text>
+        <If when={caption().length > 0}>
+          <Text
+            style={[
+              { ...menuDetailTextStyle, color: isError() ? C.danger : C.muted },
+              { numberOfLines: 2, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {caption()}
+          </Text>
+        </If>
+      </View>
+    </Button>
+  );
+}
+
 export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
   const open = signal(false);
 
@@ -258,58 +320,14 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
           const hovered = signal(false);
           if (item().kind === 'wsl-standby') {
             const env = () => (item() as Extract<ComputerRow, { kind: 'wsl-standby' }>).env;
-            const caption = () => wslStateCaption(env());
-            const dotColor = () =>
-              env().state === 'error'
-                ? C.danger
-                : env().state === 'connecting' || env().state === 'reconnecting'
-                  ? C.warning
-                  : C.muted;
             return (
-              <Button
-                accessibilityLabel={caption() ? `${env().distro} · ${caption()}` : env().distro}
+              <WslComputerRow
+                env={env()}
                 onPress={() => {
                   open.set(false);
                   props.fleet.activateWsl(env().distro);
                 }}
-                style={{
-                  height: 32,
-                  paddingHorizontal: 8,
-                  borderRadius: radius(8),
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 8,
-                }}
-                surface="subtle"
-                focusStyle={quietFocusStyle()}
-              >
-                <View
-                  style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dotColor() }}
-                />
-                <Icon name="terminal" size={13} color={C.secondary} />
-                <Text
-                  style={[
-                    { flex: 1, minWidth: 0, fontSize: fontSizes.body, color: C.text },
-                    { numberOfLines: 1 },
-                  ]}
-                >
-                  {env().distro}
-                </Text>
-                <If when={caption().length > 0}>
-                  <Text
-                    style={[
-                      {
-                        ...menuDetailTextStyle,
-                        color: env().state === 'error' ? C.danger : C.muted,
-                        flexShrink: 0,
-                      },
-                      { numberOfLines: 1 },
-                    ]}
-                  >
-                    {caption()}
-                  </Text>
-                </If>
-              </Button>
+              />
             );
           }
 
@@ -706,68 +724,17 @@ export function SettingsComputerSwitcher(props: {
         {(item) => {
           if (item().kind === 'wsl-standby') {
             const env = () => (item() as Extract<ComputerRow, { kind: 'wsl-standby' }>).env;
-            const unsupported = () => env().wslVersion === 1;
             const activating = () => props.activatingDistro() === env().distro;
-            const caption = () => (activating() ? tr('Connecting…') : wslStateCaption(env()));
-            const dotColor = () =>
-              env().state === 'error'
-                ? C.danger
-                : activating() || env().state === 'connecting' || env().state === 'reconnecting'
-                  ? C.warning
-                  : C.muted;
             return (
-              <Button
-                accessibilityLabel={caption() ? `${env().distro} · ${caption()}` : env().distro}
-                disabled={unsupported() || activating()}
+              <WslComputerRow
+                env={env()}
+                activating={activating()}
+                disabled={env().wslVersion === 1 || activating()}
                 onPress={() => {
                   open.set(false);
                   props.onActivateWsl(env().distro);
                 }}
-                style={{
-                  height: 32,
-                  paddingHorizontal: 8,
-                  borderRadius: radius(8),
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 8,
-                }}
-                surface="subtle"
-                focusStyle={quietFocusStyle()}
-                disabledStyle={controlDisabledStyle}
-              >
-                <View
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: 3,
-                    flexShrink: 0,
-                    backgroundColor: dotColor(),
-                  }}
-                />
-                <Icon name="terminal" size={13} color={C.secondary} />
-                <Text
-                  style={[
-                    { flex: 1, minWidth: 0, fontSize: fontSizes.body, color: C.text },
-                    { numberOfLines: 1 },
-                  ]}
-                >
-                  {env().distro}
-                </Text>
-                <If when={caption().length > 0}>
-                  <Text
-                    style={[
-                      {
-                        ...menuDetailTextStyle,
-                        color: env().state === 'error' ? C.danger : C.muted,
-                        flexShrink: 0,
-                      },
-                      { numberOfLines: 1 },
-                    ]}
-                  >
-                    {caption()}
-                  </Text>
-                </If>
-              </Button>
+              />
             );
           }
 

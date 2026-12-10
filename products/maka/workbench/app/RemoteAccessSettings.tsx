@@ -1189,7 +1189,7 @@ function JoinServerSection({ owner }: Props) {
         </If>
         <SettingsInput
           label={tr('Computer name (optional)')}
-          placeholder="MacBook Pro"
+          placeholder={owner.status()?.localComputerName}
           value={owner.joinDisplayName()}
           disabled={owner.joinBusy()}
           change={owner.setJoinDisplayName}
