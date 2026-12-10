@@ -18,7 +18,7 @@
  */
 
 use super::{
-    BackgroundKind, CapturedRun, Owner, notifications::BackgroundApproval,
+    AdmissionError, BackgroundKind, CapturedRun, Owner, notifications::BackgroundApproval,
     scheduler::BackgroundGrant,
 };
 use maka_agent_facts::durable::{
@@ -144,7 +144,7 @@ impl Owner {
                     .map_err(|error| error.to_string())?
                     .ok_or("goal_missing")?;
                 let goal = &saved.goal;
-                check_goal(goal, *id, session, message_id)?;
+                check_goal(goal, *id, session, message_id).map_err(String::from)?;
                 check_background(basis, &goal.arm.grant)?;
                 BudgetBasis::Goal {
                     goal_id: *id,
@@ -188,7 +188,7 @@ impl Owner {
         spec: &mut RunSpec,
         bytes: Option<Vec<u8>>,
         message_id: &str,
-    ) -> Result<QueuedBudget, String> {
+    ) -> Result<QueuedBudget, AdmissionError> {
         match (&spec.budget_basis, bytes) {
             (None, None)
                 if matches!(
@@ -206,7 +206,9 @@ impl Owner {
                     serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
                 let blob = ContentBlob::new(bytes);
                 if blob.reference() != reference {
-                    return Err("budget_basis_content_changed".into());
+                    return Err(AdmissionError::Permanent(
+                        "budget_basis_content_changed".into(),
+                    ));
                 }
                 check_source(&source, spec, message_id)?;
                 if let BudgetBasis::Goal {
@@ -226,11 +228,10 @@ impl Owner {
                         .read(session)
                         .await
                         .map_err(|error| error.to_string())?
-                        .ok_or("goal_missing")?;
+                        .ok_or_else(|| AdmissionError::Permanent("goal_missing".into()))?;
                     let goal = &mut saved.goal;
                     check_goal(goal, *goal_id, session, message_id)?;
-                    check_goal_grant(goal, baseline, approval)
-                        .map_err(|error| error.to_string())?;
+                    check_goal_grant(goal, baseline, approval)?;
                     if goal.arm.token_budget.is_some() {
                         goal.meter(self.goal_meter(session).await?)?;
                     }
@@ -247,7 +248,9 @@ impl Owner {
                     self.bound_budget_guard(&spec.session_id, spec.budget.clone(), source, blob)?;
                 Ok(QueuedBudget::Ready(Some(guard)))
             }
-            _ => Err("background_budget_basis_missing".into()),
+            _ => Err(AdmissionError::Permanent(
+                "background_budget_basis_missing".into(),
+            )),
         }
     }
 
@@ -294,7 +297,7 @@ fn check_goal(
     id: Uuid,
     session: &str,
     message_id: &str,
-) -> Result<(), String> {
+) -> Result<(), AdmissionError> {
     if goal.id != id
         || goal.session_id != session
         || goal.status != Status::Active
@@ -304,7 +307,9 @@ fn check_goal(
     }
     if !matches!(&goal.pending, Some(Pending::Dispatch { request }) if format!("m_{}", request.operation_id) == message_id)
     {
-        return Err("goal_original_request_changed".into());
+        return Err(AdmissionError::Permanent(
+            "goal_original_request_changed".into(),
+        ));
     }
     Ok(())
 }
@@ -312,16 +317,23 @@ fn check_goal_grant(
     goal: &maka_goal::goal::Goal<BackgroundGrant>,
     baseline: &Meter,
     approval: &BackgroundGrant,
-) -> Result<(), StoreError> {
+) -> Result<(), AdmissionError> {
     if goal.baseline != *baseline
-        || serde_json::to_value(&goal.arm.grant)? != serde_json::to_value(approval)?
+        || serde_json::to_value(&goal.arm.grant).map_err(|error| error.to_string())?
+            != serde_json::to_value(approval).map_err(|error| error.to_string())?
     {
-        return Err(invalid("goal_budget_source_changed"));
+        return Err(AdmissionError::Permanent(
+            "goal_budget_source_changed".into(),
+        ));
     }
     Ok(())
 }
 
-fn check_source(source: &BudgetBasis, spec: &RunSpec, message_id: &str) -> Result<(), String> {
+fn check_source(
+    source: &BudgetBasis,
+    spec: &RunSpec,
+    message_id: &str,
+) -> Result<(), AdmissionError> {
     let approval = match (source, &spec.trigger) {
         (
             BudgetBasis::Goal {
@@ -337,7 +349,11 @@ fn check_source(source: &BudgetBasis, spec: &RunSpec, message_id: &str) -> Resul
         {
             &current.approval
         }
-        _ => return Err("background_budget_source_changed".into()),
+        _ => {
+            return Err(AdmissionError::Permanent(
+                "background_budget_source_changed".into(),
+            ));
+        }
     };
     match (&spec.backend, approval) {
         (BackendSpec::Model { binding, .. }, BackgroundGrant::Model(approval))
@@ -351,7 +367,9 @@ fn check_source(source: &BudgetBasis, spec: &RunSpec, message_id: &str) -> Resul
         {
             Ok(())
         }
-        _ => Err("background_approval_changed".into()),
+        _ => Err(AdmissionError::Permanent(
+            "background_approval_changed".into(),
+        )),
     }
 }
 
@@ -410,7 +428,7 @@ impl AdmissionGuard for BudgetGuard {
                         .ok_or_else(|| invalid("goal_removed"))?,
                 )?;
                 check_goal(&goal, *goal_id, &self.session, message_id).map_err(invalid)?;
-                check_goal_grant(&goal, baseline, approval)?;
+                check_goal_grant(&goal, baseline, approval).map_err(invalid)?;
                 if goal.arm.token_budget.is_some() {
                     let usage = self.usage.session_totals_in_transaction(
                         connection,

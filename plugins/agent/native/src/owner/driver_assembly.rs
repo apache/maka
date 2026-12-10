@@ -119,7 +119,7 @@ impl Owner {
             .await
             .map_err(|error| RestorationError {
                 stage: None,
-                cause: RunError::InvalidInput(error),
+                cause: RunError::InvalidInput(error.to_string()),
             })?;
         let current = self
             .mutable_session(&view.spec.session_id)
@@ -376,7 +376,9 @@ impl Owner {
             if claim.run() != view.run || claim.purpose() != maka_agent_state::DriverPurpose::Business {
                 return Err(RunError::InvalidInput("not the admitted business driver claim".into()));
             }
-            self.require_execution_spec(&view.spec).await.map_err(RunError::InvalidInput)?;
+            self.require_execution_spec(&view.spec)
+                .await
+                .map_err(|error| RunError::InvalidInput(error.to_string()))?;
             let current = match self.mutable_session(&view.spec.session_id).await {
                 Ok(current) => current,
                 Err(error) => {
