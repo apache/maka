@@ -2083,7 +2083,6 @@ weezl@0.1.12 (MIT OR Apache-2.0); authors declared by package: The image-rs Deve
 wl-clipboard-rs@0.9.4 (MIT OR Apache-2.0); authors declared by package: Ivan Molodetskikh <yalterz@gmail.com>
 wmi@0.18.4 (MIT OR Apache-2.0); authors declared by package: Ohad Ravid <ohad.rv@gmail.com>
 x509-parser@0.18.1 (MIT OR Apache-2.0); authors declared by package: Pierre Chifflier <chifflier@wzdftpd.net>
-xattr@1.6.1 (MIT OR Apache-2.0); authors declared by package: Steven Allen <steven@stebalien.com>
 xml5ever@0.18.1 (MIT OR Apache-2.0); authors declared by package: The xml5ever project developers
 yasna@0.6.0 (MIT OR Apache-2.0); authors declared by package: Masaki Hara <ackie.h.gmai@gmail.com>
 
@@ -2322,7 +2321,6 @@ https://crates.io/api/v1/crates/weezl/0.1.12/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/wl-clipboard-rs/0.9.4/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/wmi/0.18.4/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/x509-parser/0.18.1/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/xattr/1.6.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/xml5ever/0.18.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/yasna/0.6.0/download :: LICENSE-APACHE
 https://github.com/smol-rs/async-io#576b470ca3cadefdec8b169279df23c9a0a63495 (adapted; third-party/async-io) :: LICENSE-APACHE
@@ -4271,7 +4269,7 @@ https://crates.io/api/v1/crates/zeroize/1.9.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/zeroize_derive/1.5.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/zune-core/0.5.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/zune-jpeg/0.5.15/download :: LICENSE-APACHE
-https://github.com/longbridge/nsh#708105de3c4e94eac4c7c49e2e931b0c3af55124 (adapted; third-party/nsh/crates/nsh-js) :: third_party/llrt-types/LICENSE
+https://github.com/longbridge/nsh#79cdf201c902501d60cb01e786373207c05e33af (adapted; third-party/nsh/crates/nsh-js) :: third_party/llrt-types/LICENSE
 https://raw.githubusercontent.com/google/flatbuffers/7e163021e59cca4f8e1e35a7c828b5c6b7915953/LICENSE
 https://raw.githubusercontent.com/libp2p/rust-yamux/cc3d0e89f615ef4f329f7a246c95a8ff1e8cc12d/LICENSE-APACHE
 https://www.apache.org/licenses/LICENSE-2.0.txt
@@ -28324,7 +28322,7 @@ nsh-platform-windows@0.9.0 (Apache-2.0)
 nsh-updater@0.9.0 (Apache-2.0)
 
 https://raw.githubusercontent.com/longbridge/nsh/3f8ecd8b3c55ad6274c6babbf7ee55c4cd4ae359/LICENSE-APACHE
-https://raw.githubusercontent.com/longbridge/nsh/708105de3c4e94eac4c7c49e2e931b0c3af55124/LICENSE-APACHE
+https://raw.githubusercontent.com/longbridge/nsh/79cdf201c902501d60cb01e786373207c05e33af/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/d01cd3cce6645391c65a379d6230c2d2e651d55f/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/d0b7aff3f29c5b11fe50768da7b8a1e170b57d79/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/e5dddd00330542ae7f1d0543913ec7e40a168841/LICENSE-APACHE
@@ -44008,10 +44006,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 
 tempfile@3.27.0 (MIT OR Apache-2.0); authors declared by package: Steven Allen <steven@stebalien.com>, The Rust Project Developers, Ashley Mannix <ashleymannix@live.com.au>, Jason White <me@jasonwhite.io>
-xattr@1.6.1 (MIT OR Apache-2.0); authors declared by package: Steven Allen <steven@stebalien.com>
 
 https://crates.io/api/v1/crates/tempfile/3.27.0/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/xattr/1.6.1/download :: LICENSE-MIT
 
 Copyright (c) 2015 Steven Allen
 
