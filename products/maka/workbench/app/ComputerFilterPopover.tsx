@@ -81,8 +81,9 @@ function WslComputerRow(props: {
   onPress(): void;
 }) {
   const caption = () => (props.activating ? tr('Connecting…') : wslStateCaption(props.env));
+  const isError = () => !props.activating && props.env.state === 'error';
   const dotColor = () =>
-    props.env.state === 'error'
+    isError()
       ? C.danger
       : props.activating || props.env.state === 'connecting' || props.env.state === 'reconnecting'
         ? C.warning
@@ -123,7 +124,7 @@ function WslComputerRow(props: {
         <If when={caption().length > 0}>
           <Text
             style={[
-              { ...menuDetailTextStyle, color: props.env.state === 'error' ? C.danger : C.muted },
+              { ...menuDetailTextStyle, color: isError() ? C.danger : C.muted },
               { numberOfLines: 2, textOverflow: 'ellipsis' },
             ]}
           >
