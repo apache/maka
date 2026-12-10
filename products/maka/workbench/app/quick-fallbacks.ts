@@ -23,25 +23,28 @@ import type {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 
 export interface FallbackSource<Tool = unknown> {
-  readonly key: string;
+  readonly toolPath: string;
   readonly tool: Tool;
-  readonly defaultIcon: QuickIcon | 'maka';
   readonly fallbacks?: ((query: string) => readonly QuickFallback[]) | undefined;
 }
 
 export interface ResolvedFallback<Tool = unknown> {
   readonly key: string;
   readonly tool: Tool;
-  readonly defaultIcon: QuickIcon | 'maka';
   readonly fallback: QuickFallback;
 }
 
 export interface CollectedFallbacks<Tool = unknown> {
-  readonly all: readonly ResolvedFallback<Tool>[];
   readonly bar: readonly ResolvedFallback<Tool>[];
   readonly row: readonly ResolvedFallback<Tool>[];
   readonly modEnter: ResolvedFallback<Tool> | undefined;
 }
+
+export const EMPTY_FALLBACKS: CollectedFallbacks<never> = {
+  bar: [],
+  row: [],
+  modEnter: undefined,
+};
 
 export interface LauncherSectionGroup<Row> {
   readonly key: string;
@@ -56,8 +59,8 @@ export interface LauncherSection<Row> {
   readonly start: number;
 }
 
-export function fallbackKey(toolKey: string, fallbackId: string): string {
-  return `${toolKey}/fallback/${fallbackId}`;
+export function fallbackKey(toolPath: string, fallbackId: string): string {
+  return `${toolPath}/fallback/${fallbackId}`;
 }
 
 export function formatFallbackQuery(query: string): string {
@@ -72,9 +75,9 @@ export function normalizeFallbackDetail(detail: string | undefined): string | un
 
 export function resolveFallbackIcon(
   fallback: QuickFallback,
-  defaultIcon: QuickIcon | 'maka',
+  defaultIcon: () => QuickIcon | 'maka',
 ): QuickIcon | 'maka' {
-  return fallback.icon ?? defaultIcon;
+  return fallback.icon ?? defaultIcon();
 }
 
 export function collectFallbacks<Tool>(
@@ -83,11 +86,8 @@ export function collectFallbacks<Tool>(
   scoped: boolean,
 ): CollectedFallbacks<Tool> {
   const text = query.trim();
-  if (scoped || !text) {
-    return { all: [], bar: [], row: [], modEnter: undefined };
-  }
+  if (scoped || !text) return EMPTY_FALLBACKS;
   const seen = new Set<string>();
-  const all: ResolvedFallback<Tool>[] = [];
   const bar: ResolvedFallback<Tool>[] = [];
   const row: ResolvedFallback<Tool>[] = [];
   let modEnter: ResolvedFallback<Tool> | undefined;
@@ -96,16 +96,14 @@ export function collectFallbacks<Tool>(
     const provided = source.fallbacks?.(text);
     if (!provided || provided.length === 0) continue;
     for (const fallback of provided) {
-      const key = fallbackKey(source.key, fallback.id);
+      const key = fallbackKey(source.toolPath, fallback.id);
       if (seen.has(key)) continue;
       seen.add(key);
       const entry: ResolvedFallback<Tool> = {
         key,
         tool: source.tool,
-        defaultIcon: source.defaultIcon,
         fallback,
       };
-      all.push(entry);
       if ((fallback.placement ?? 'bar') === 'row') row.push(entry);
       else bar.push(entry);
       if (modEnter === undefined && fallback.shortcut === 'mod+enter') {
@@ -114,7 +112,7 @@ export function collectFallbacks<Tool>(
     }
   }
 
-  return { all, bar, row, modEnter };
+  return { bar, row, modEnter };
 }
 
 export function packLauncherSections<Row>(

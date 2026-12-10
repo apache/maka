@@ -27,24 +27,29 @@ import type { UiContributionRef } from '../../../../../packages/plugin-sdk/src/w
 import { createQuickTools, type QuickTools } from '../../app/QuickTools';
 import { Launcher } from '../../app/QuickLauncher';
 
-function makeTool(key: string, displayName: string): UiContributionRef {
+function makeTool(
+  key: string,
+  id: string,
+  instancePath: readonly string[],
+  displayName: string,
+): UiContributionRef {
   return {
     key,
-    id: key,
+    id,
     declaration: { kind: 'view', contract: 'maka.quick-launcher.tool' },
     instance: {
-      instance: [key],
-      package: { id: `fixture.${key}`, revision: `sha256-${key}` },
-      path: [key],
+      instance: [...instancePath],
+      package: { id: `fixture.${instancePath.join('.')}`, revision: `sha256-${key}` },
+      path: [...instancePath],
       presentation: { displayName, description: '' },
     },
   } as unknown as UiContributionRef;
 }
 
 function Fixture() {
-  const chatTool = makeTool('quick-chat', 'Quick Chat');
-  const searchTool = makeTool('web-search', 'Web Search');
-  const qaTool = makeTool('quick-qa', 'Quick Q&A');
+  const chatTool = makeTool('ui-1/tool', 'tool', ['quick-chat-ui'], 'Quick Chat');
+  const searchTool = makeTool('ui-2/tool', 'tool', ['web-search-ui'], 'Web Search');
+  const qaTool = makeTool('ui-3/tool', 'tool', ['quick-qa-ui'], 'Quick Q&A');
   const allTools = [chatTool, searchTool, qaTool];
 
   const query = signal('');
@@ -208,6 +213,7 @@ function Fixture() {
           record: () => {},
         }}
       />
+      <Text>{`selected:${selection()?.key ?? 'none'}`}</Text>
       <Text>{`triggered:${triggered()}`}</Text>
       <Text>{`scoped:${scope()?.entry.id ?? 'none'}`}</Text>
       <Text>{`remembered:${remembered().join('|')}`}</Text>

@@ -69,6 +69,7 @@ import {
   type QuickOpenSessionOptions,
   type QuickPanelOptions,
   type QuickPreview,
+  type QuickToolHandle,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { matchOf } from '../../../../plugins/shared/quick-search';
 import { Icon } from './Icon';
@@ -93,10 +94,13 @@ import { entryMatch } from './quick-commands';
 import {
   buildSearchSections,
   collectFallbacks,
+  EMPTY_FALLBACKS,
   formatFallbackQuery,
   normalizeFallbackDetail,
   packLauncherSections,
   resolveFallbackIcon,
+  type CollectedFallbacks,
+  type FallbackSource,
   type LauncherSection,
 } from './quick-fallbacks';
 import {
@@ -602,29 +606,37 @@ export function Launcher(props: {
     }),
   );
   const home = computed(() => query().trim() === '' && props.scope() === null);
-  const collectedFallbacks = computed(() =>
-    collectFallbacks(
-      quick.attached().map(({ tool, handle }) => ({
-        key: tool.key,
-        tool,
-        defaultIcon: handle.entries()[0]?.icon ?? 'app',
-        fallbacks: handle.fallbacks ? (text) => handle.fallbacks!(text) : undefined,
-      })),
-      query(),
-      props.scope() !== null,
-    ),
+  const collectedFallbacks = computed(
+    (): CollectedFallbacks<{ tool: UiContributionRef; handle: QuickToolHandle }> => {
+      const text = query().trim();
+      if (props.scope() !== null || !text) return EMPTY_FALLBACKS;
+      const sources: FallbackSource<{ tool: UiContributionRef; handle: QuickToolHandle }>[] = [];
+      for (const attached of quick.attached()) {
+        const getFallbacks = attached.handle.fallbacks;
+        if (!getFallbacks) continue;
+        sources.push({
+          toolPath: toolStoragePath(attached.tool),
+          tool: attached,
+          fallbacks: (value) => getFallbacks.call(attached.handle, value),
+        });
+      }
+      return collectFallbacks(sources, text, false);
+    },
   );
   const barFallbacks = computed(() => collectedFallbacks().bar);
   const modEnterFallback = computed(() => collectedFallbacks().modEnter);
   const rowFallbacks = computed((): Row[] =>
     collectedFallbacks().row.map((entry) => ({
       key: entry.key,
-      icon: resolveFallbackIcon(entry.fallback, entry.defaultIcon),
+      icon: resolveFallbackIcon(
+        entry.fallback,
+        () => entry.tool.handle.entries()[0]?.icon ?? 'app',
+      ),
       title: entry.fallback.title,
-      pluginName: quickPluginName(entry.tool),
+      pluginName: quickPluginName(entry.tool.tool),
       detail: normalizeFallbackDetail(entry.fallback.detail),
       action: entry.fallback.title,
-      tool: quick.configurable(entry.tool) ? entry.tool : undefined,
+      tool: quick.configurable(entry.tool.tool) ? entry.tool.tool : undefined,
       run: () => {
         const text = query().trim();
         if (text) entry.fallback.run(text);

@@ -513,22 +513,30 @@ fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter
     assert!(!app.shows("Duplicate Google"));
     assert!(!app.shows("No matches."));
 
-    // First fallback row is highlighted by default so Enter executes immediately.
     app.press_key("enter").unwrap();
     app.wait_for("text:triggered:ask-maka:zzzz-unmatched")
         .unwrap();
 
-    // Arrow down through the remaining row fallbacks and execute via Enter.
     app.press_key("down").unwrap();
+    app.wait_for("text:selected:web-search-ui/tool/fallback/google")
+        .unwrap();
+    assert!(!app.shows("ui-2/"));
     app.press_key("enter").unwrap();
     app.wait_for("text:triggered:google:zzzz-unmatched")
         .unwrap();
 
+    app.press_key("up").unwrap();
+    app.wait_for("text:selected:quick-chat-ui/tool/fallback/ask-maka")
+        .unwrap();
+    assert!(!app.shows("ui-1/"));
+
     app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:web-search-ui/tool/fallback/docs")
+        .unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:triggered:docs:zzzz-unmatched").unwrap();
 
-    // Bar fallback shortcut (mod+enter) remains intact.
     app.press_key("mod+enter").unwrap();
     app.wait_for("text:triggered:quick-qa:zzzz-unmatched")
         .unwrap();
@@ -539,7 +547,6 @@ fn launcher_places_fallbacks_after_regular_matches_and_clears_on_scope_or_empty_
     let mut app = quick_fallbacks_app();
     app.wait_for("text:Maka Bot").unwrap();
 
-    // Regular match appears first and takes initial selection.
     app.type_text("text:Search tools or ask Maka", "alpha")
         .unwrap();
     app.wait_for("text:Alpha Note").unwrap();
@@ -550,13 +557,15 @@ fn launcher_places_fallbacks_after_regular_matches_and_clears_on_scope_or_empty_
     app.press_key("enter").unwrap();
     app.wait_for("text:triggered:item:alpha").unwrap();
 
-    // Down from the single regular match enters the fallback section (Ask Maka -> Search Google).
     app.press_key("down").unwrap();
+    app.wait_for("text:selected:quick-chat-ui/tool/fallback/ask-maka")
+        .unwrap();
     app.press_key("down").unwrap();
+    app.wait_for("text:selected:web-search-ui/tool/fallback/google")
+        .unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:triggered:google:alpha").unwrap();
 
-    // Clearing input removes the fallback section and returns to home tools.
     app.press_key("mod+a").unwrap();
     app.press_key("backspace").unwrap();
     app.wait_for("text:Tools").unwrap();
@@ -565,7 +574,6 @@ fn launcher_places_fallbacks_after_regular_matches_and_clears_on_scope_or_empty_
     assert!(!app.shows("Search Google"));
     assert!(!app.shows("Quick question"));
 
-    // Entering a tool sub-scope hides all home fallbacks even while typing.
     app.type_text("text:Search tools or ask Maka", "notes zzzz")
         .unwrap();
     app.wait_for("text:scoped:notes").unwrap();

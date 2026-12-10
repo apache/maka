@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   buildSearchSections,
   collectFallbacks,
+  EMPTY_FALLBACKS,
   fallbackKey,
   formatFallbackQuery,
   normalizeFallbackDetail,
@@ -35,18 +36,16 @@ test('collectFallbacks preserves registration order across multiple tools and se
   const collected = collectFallbacks(
     [
       {
-        key: 'quick-chat-ui/tool',
+        toolPath: 'quick-chat-ui/tool',
         tool: { name: 'Quick Chat' },
-        defaultIcon: 'maka',
         fallbacks: (q) => {
           seenQueries.push(['chat', q]);
           return [{ id: 'ask-maka', title: 'Ask Maka', placement: 'row', run() {} }];
         },
       },
       {
-        key: 'web-search-ui/tool',
+        toolPath: 'web-search-ui/tool',
         tool: { name: 'Web Search' },
-        defaultIcon: 'link',
         fallbacks: (q) => {
           seenQueries.push(['web', q]);
           return [
@@ -70,9 +69,8 @@ test('collectFallbacks preserves registration order across multiple tools and se
         },
       },
       {
-        key: 'quick-qa-ui/tool',
+        toolPath: 'quick-qa-ui/tool',
         tool: { name: 'Quick Q&A' },
-        defaultIcon: 'maka',
         fallbacks: (q) => {
           seenQueries.push(['qa', q]);
           return [
@@ -116,18 +114,16 @@ test('collectFallbacks deduplicates duplicate stable keys within a tool while ke
   const collected = collectFallbacks(
     [
       {
-        key: 'tool-a',
+        toolPath: 'tool-a/tool',
         tool: 'A',
-        defaultIcon: 'app',
         fallbacks: () => [
           { id: 'search', title: 'First A', placement: 'row', run() {} },
           { id: 'search', title: 'Duplicate A', placement: 'row', run() {} },
         ],
       },
       {
-        key: 'tool-b',
+        toolPath: 'tool-b/tool',
         tool: 'B',
-        defaultIcon: 'link',
         fallbacks: () => [{ id: 'search', title: 'First B', placement: 'row', run() {} }],
       },
     ],
@@ -138,19 +134,18 @@ test('collectFallbacks deduplicates duplicate stable keys within a tool while ke
   assert.deepEqual(
     collected.row.map((entry) => [entry.key, entry.fallback.title]),
     [
-      [fallbackKey('tool-a', 'search'), 'First A'],
-      [fallbackKey('tool-b', 'search'), 'First B'],
+      [fallbackKey('tool-a/tool', 'search'), 'First A'],
+      [fallbackKey('tool-b/tool', 'search'), 'First B'],
     ],
   );
 });
 
-test('collectFallbacks returns empty and skips callbacks when query is blank or inside a sub-scope', () => {
+test('collectFallbacks returns EMPTY_FALLBACKS and skips callbacks when query is blank or inside a sub-scope', () => {
   let calls = 0;
   const sources = [
     {
-      key: 'tool-a',
+      toolPath: 'tool-a/tool',
       tool: 'A',
-      defaultIcon: 'app',
       fallbacks: () => {
         calls += 1;
         return [{ id: 'x', title: 'X', placement: 'row', run() {} }];
@@ -158,33 +153,25 @@ test('collectFallbacks returns empty and skips callbacks when query is blank or 
     },
   ];
 
-  assert.deepEqual(collectFallbacks(sources, '', false), {
-    all: [],
-    bar: [],
-    row: [],
-    modEnter: undefined,
-  });
-  assert.deepEqual(collectFallbacks(sources, '   \t\n  ', false), {
-    all: [],
-    bar: [],
-    row: [],
-    modEnter: undefined,
-  });
-  assert.deepEqual(collectFallbacks(sources, 'hello', true), {
-    all: [],
-    bar: [],
-    row: [],
-    modEnter: undefined,
-  });
+  assert.equal(collectFallbacks(sources, '', false), EMPTY_FALLBACKS);
+  assert.equal(collectFallbacks(sources, '   \t\n  ', false), EMPTY_FALLBACKS);
+  assert.equal(collectFallbacks(sources, 'hello', true), EMPTY_FALLBACKS);
   assert.equal(calls, 0);
 });
 
-test('resolveFallbackIcon, normalizeFallbackDetail, and formatFallbackQuery handle defaults and long/multiline input', () => {
-  assert.equal(resolveFallbackIcon({ id: 'a', title: 'A', run() {} }, 'maka'), 'maka');
+test('resolveFallbackIcon lazily evaluates defaultIcon only when fallback.icon is omitted', () => {
+  let reads = 0;
+  const defaultIcon = () => {
+    reads += 1;
+    return 'maka';
+  };
   assert.equal(
-    resolveFallbackIcon({ id: 'a', title: 'A', icon: 'link', run() {} }, 'maka'),
+    resolveFallbackIcon({ id: 'a', title: 'A', icon: 'link', run() {} }, defaultIcon),
     'link',
   );
+  assert.equal(reads, 0);
+  assert.equal(resolveFallbackIcon({ id: 'b', title: 'B', run() {} }, defaultIcon), 'maka');
+  assert.equal(reads, 1);
   assert.equal(normalizeFallbackDetail(undefined), undefined);
   assert.equal(normalizeFallbackDetail('   \n\t  '), undefined);
   assert.equal(
@@ -196,9 +183,9 @@ test('resolveFallbackIcon, normalizeFallbackDetail, and formatFallbackQuery hand
 
 test('buildSearchSections promotes fallback section to index 0 when regular search has no matches', () => {
   const fallbackRows = [
-    { key: 'chat/fallback/ask-maka' },
-    { key: 'web/fallback/google' },
-    { key: 'web/fallback/docs' },
+    { key: 'quick-chat-ui/tool/fallback/ask-maka' },
+    { key: 'web-search-ui/tool/fallback/google' },
+    { key: 'web-search-ui/tool/fallback/docs' },
   ];
   const sections = buildSearchSections({
     results: [],
@@ -215,12 +202,15 @@ test('buildSearchSections promotes fallback section to index 0 when regular sear
   });
   const rows = sections.flatMap((section) => section.rows);
   assert.equal(selectedRowIndex(rows, null), 0);
-  assert.equal(rows[selectedRowIndex(rows, null)].key, 'chat/fallback/ask-maka');
+  assert.equal(rows[selectedRowIndex(rows, null)].key, 'quick-chat-ui/tool/fallback/ask-maka');
 });
 
 test('buildSearchSections appends fallbacks after regular results and preserves key-pinned selection across result changes', () => {
   const results = [{ key: 'item/1' }, { key: 'item/2' }];
-  const fallbacks = [{ key: 'chat/fallback/ask-maka' }, { key: 'web/fallback/google' }];
+  const fallbacks = [
+    { key: 'quick-chat-ui/tool/fallback/ask-maka' },
+    { key: 'web-search-ui/tool/fallback/google' },
+  ];
   const sections = buildSearchSections({
     results,
     fallbacks,
@@ -243,11 +233,9 @@ test('buildSearchSections appends fallbacks after regular results and preserves 
   const rows = sections.flatMap((section) => section.rows);
   assert.equal(selectedRowIndex(rows, null), 0);
 
-  // User arrows down to the second fallback row (index 3).
-  const selection = { key: 'web/fallback/google', index: 3 };
+  const selection = { key: 'web-search-ui/tool/fallback/google', index: 3 };
   assert.equal(selectedRowIndex(rows, selection), 3);
 
-  // If regular results later shrink to 1 item, selection stays pinned to the same fallback key.
   const shrunk = buildSearchSections({
     results: [{ key: 'item/1' }],
     fallbacks,
