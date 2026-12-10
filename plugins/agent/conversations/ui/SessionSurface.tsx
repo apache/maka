@@ -851,7 +851,8 @@ export function createConversationUi(
     },
     anchor?: RecallAnchor,
   ): Promise<boolean> => {
-    const current = () => alive && selected() === source.sessionId;
+    const current = () =>
+      alive && selected() === source.sessionId && (overlay()?.instance ?? null) === source.instance;
     if (!current() || switching() || reloading()) return false;
     const priorFork = forkNotice();
     const owner = handle();
@@ -2860,7 +2861,8 @@ export function createConversationUi(
     const open = shell()?.openSideQuestion;
     if (!branch?.side || !open) return null;
     const parent = branch.sessionId;
-    const current = () => alive && selected() === source.sessionId;
+    const current = () =>
+      alive && selected() === source.sessionId && (overlay()?.instance ?? null) === source.instance;
     if (!current() || switching() || reloading()) return 'blocked';
     const sourceOverlay = overlay();
     switching.set(true);
