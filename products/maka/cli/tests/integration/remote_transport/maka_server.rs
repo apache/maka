@@ -1521,7 +1521,7 @@ async fn co_located_local_peer_supports_bidirectional_cross_root_without_server(
         // Bind both Hosts as co-located peers over local IPC without any Maka Server or pairing.
         let ipc_a = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
         let ipc_b = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
-        let (mut peer_a, mut peer_b) = tokio::try_join!(
+        let (peer_a, peer_b) = tokio::try_join!(
             Client::attach_local_peer(
                 ipc_a,
                 Some(local_a.epoch()),
@@ -1538,8 +1538,41 @@ async fn co_located_local_peer_supports_bidirectional_cross_root_without_server(
             ),
         )
         .unwrap();
+        let hold_b_to_a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_reply_held = std::sync::Arc::new(tokio::sync::Notify::new());
+        let hold_flag = hold_b_to_a.clone();
+        let held_notify = b_reply_held.clone();
         let pump = tokio::spawn(async move {
-            let _ = tokio::io::copy_bidirectional(&mut peer_a, &mut peer_b).await;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut a_rd, mut a_wr) = tokio::io::split(peer_a);
+            let (mut b_rd, mut b_wr) = tokio::io::split(peer_b);
+            let a_to_b = async {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = a_rd.read(&mut buf).await {
+                    if n == 0 || b_wr.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let b_to_a = async {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = b_rd.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if hold_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        held_notify.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    if a_wr.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = a_to_b => {}
+                _ = b_to_a => {}
+            }
         });
 
         // Both sides immediately discover each other via SessionList peers.
@@ -1655,30 +1688,66 @@ async fn co_located_local_peer_supports_bidirectional_cross_root_without_server(
             "{history_a}"
         );
 
-        // Replace the live co-located link with a fresh generation while the first link is still
-        // active; generation 1 must wake/close cleanly and generation 2 must serve cross-root calls.
-        let ipc_a2 = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
-        let ipc_b2 = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
-        let (mut peer_a2, mut peer_b2) = tokio::try_join!(
-            Client::attach_local_peer(
-                ipc_a2,
-                Some(local_a.epoch()),
-                root_b.clone(),
-                "Ubuntu".into(),
-                true,
-            ),
-            Client::attach_local_peer(
-                ipc_b2,
-                Some(local_b.epoch()),
-                root_a.clone(),
-                "Windows".into(),
-                false,
-            ),
-        )
-        .unwrap();
-        let pump2 = tokio::spawn(async move {
-            let _ = tokio::io::copy_bidirectional(&mut peer_a2, &mut peer_b2).await;
-        });
+        // Hold generation 1's B->A reply path so an outbound call from A is proven in-flight
+        // and stalled waiting on generation 1's yamux reader before replacing the link.
+        let pump2 = {
+            hold_b_to_a.store(true, std::sync::atomic::Ordering::Release);
+            let stalled_call = agent_call(
+                &local_a,
+                "sessionList",
+                json!({ "rootId": root_b, "kind": "room" }),
+            );
+            tokio::pin!(stalled_call);
+
+            // Drive stalled_call until B's response bytes actually hit the held bridge.
+            let held_wait = b_reply_held.notified();
+            tokio::pin!(held_wait);
+            let mut early_result = None;
+            tokio::select! {
+                res = &mut stalled_call => { early_result = Some(res); }
+                _ = &mut held_wait => {}
+            }
+            assert!(
+                early_result.is_none(),
+                "stalled call must still be waiting while B->A is held"
+            );
+
+            // Replace generation 1 with generation 2 while the first link is still held open;
+            // dropping active generation 1 mux must wake stalled_call promptly, and generation 2
+            // must immediately serve new cross-root calls.
+            let ipc_a2 = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
+            let ipc_b2 = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
+            let (mut peer_a2, mut peer_b2) = tokio::try_join!(
+                Client::attach_local_peer(
+                    ipc_a2,
+                    Some(local_a.epoch()),
+                    root_b.clone(),
+                    "Ubuntu".into(),
+                    true,
+                ),
+                Client::attach_local_peer(
+                    ipc_b2,
+                    Some(local_b.epoch()),
+                    root_a.clone(),
+                    "Windows".into(),
+                    false,
+                ),
+            )
+            .unwrap();
+            let pump2 = tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut peer_a2, &mut peer_b2).await;
+            });
+
+            let stalled_outcome = timeout(Duration::from_secs(5), &mut stalled_call)
+                .await
+                .expect("replacing live peer link must promptly wake stalled generation-1 reader");
+            assert!(
+                stalled_outcome.is_err(),
+                "stalled generation-1 call should fail after link replacement: {stalled_outcome:?}"
+            );
+            pump2
+        };
+
         let replaced_list = agent_call(
             &local_a,
             "sessionList",
@@ -1696,19 +1765,8 @@ async fn co_located_local_peer_supports_bidirectional_cross_root_without_server(
         );
         pump.abort();
         let _ = pump.await;
-
-        // Drop generation 2 while concurrent cross-root calls run, then verify both Hosts clear
-        // the peer route and quit cleanly with zero leaked Host sessions.
-        let drop_bridge = async {
-            sleep(Duration::from_millis(5)).await;
-            pump2.abort();
-            let _ = pump2.await;
-        };
-        let _ = tokio::join!(
-            agent_call(&local_a, "sessionList", json!({ "rootId": root_b })),
-            agent_call(&local_b, "sessionList", json!({ "rootId": root_a })),
-            drop_bridge,
-        );
+        pump2.abort();
+        let _ = pump2.await;
         timeout(Duration::from_secs(10), async {
             loop {
                 let peers_a = agent_call(&local_a, "sessionList", json!({}))

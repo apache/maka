@@ -3187,7 +3187,11 @@ export function createConversationUi(
     onSelectBubble: (bubble) => stickyBubble.set(bubble),
     selectedRoot,
     settings: (sessionId) => invokeCommand({ id: 'settings', sessionId }),
-    search: (sessionId) => invokeCommand({ id: 'sessions', sessionId }),
+    search: () => {
+      void ensureLocalSurface().then((ready) => {
+        if (ready && alive) invokeCommand({ id: 'sessions', sessionId: selected() });
+      });
+    },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
     openBeside: (sessionId) => shell()?.openBeside?.(sessionId),
