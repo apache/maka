@@ -1655,13 +1655,20 @@ async fn co_located_local_peer_supports_bidirectional_cross_root_without_server(
             "{history_a}"
         );
 
-        // Trigger in-flight cross-root calls while dropping the bridge, then verify both
-        // Hosts clear the peer route and retire cleanly with zero leaked Host sessions.
-        let in_flight_a = agent_call(&local_a, "sessionList", json!({ "rootId": root_b }));
-        let in_flight_b = agent_call(&local_b, "sessionList", json!({ "rootId": root_a }));
-        pump.abort();
-        let _ = tokio::join!(in_flight_a, in_flight_b);
-        let _ = pump.await;
+        // Drive concurrent cross-root calls on the wire while dropping the bridge underneath
+        // them, then verify both Hosts clear the peer route and quit cleanly with zero leaks.
+        let drop_bridge = async {
+            sleep(Duration::from_millis(10)).await;
+            pump.abort();
+            let _ = pump.await;
+        };
+        let _ = tokio::join!(
+            agent_call(&local_a, "sessionList", json!({ "rootId": root_b })),
+            agent_call(&local_a, "sessionList", json!({ "rootId": root_b })),
+            agent_call(&local_b, "sessionList", json!({ "rootId": root_a })),
+            agent_call(&local_b, "sessionList", json!({ "rootId": root_a })),
+            drop_bridge,
+        );
         timeout(Duration::from_secs(10), async {
             loop {
                 let peers_a = agent_call(&local_a, "sessionList", json!({}))

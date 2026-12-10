@@ -1013,8 +1013,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   effect(() => {
     const requested = endRequest();
     const fleetMerged = useFleetPaging() ? props.fleet!.catalog.merged() : null;
-    const fleetHasMore = Boolean(fleetMerged?.hasMore);
-    const fleetLoading = Boolean(fleetMerged?.loading || fleetMerged?.waitingFor !== null);
+    const fleetHasMore = fleetMerged !== null && fleetMerged.hasMore;
+    const fleetLoading =
+      fleetMerged !== null && (fleetMerged.loading || fleetMerged.waitingFor !== null);
     const step = evaluateAutoLoad({
       request: requested,
       contextKey: pagingContextKey(),
@@ -1201,7 +1202,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             const fleet = props.fleet;
             if (fleet) {
               const filter = fleet.computerFilter();
-              if (filter && filter !== fleet.localRootId) {
+              if (
+                filter &&
+                (filter !== fleet.localRootId || fleet.activeRootId() !== fleet.localRootId)
+              ) {
                 fleet.newConversationOn(filter);
                 return;
               }

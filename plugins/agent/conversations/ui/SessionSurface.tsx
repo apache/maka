@@ -1063,6 +1063,15 @@ export function createConversationUi(
         return;
       }
     }
+    const fleet = effectiveFleet();
+    if (
+      target.kind !== 'sessions' &&
+      fleet &&
+      fleet.localRootId !== null &&
+      fleet.activeRootId() !== fleet.localRootId
+    ) {
+      void shell()?.openSession(null);
+    }
     status.set('');
     browserFocus.set(target.kind === 'sessions');
     overlay.set({ ...target, instance: ++overlayInstance });

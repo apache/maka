@@ -268,6 +268,7 @@ impl LocalPeerRouter {
             };
 
             drive.await;
+            drop(mux);
             link_cancel.cancel();
             self.remove_if_current(&root_id, generation);
             host.revoke_co_located_root(&root_id, generation).await;

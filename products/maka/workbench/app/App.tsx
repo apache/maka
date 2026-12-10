@@ -1681,6 +1681,8 @@ function App(
         reportRoots(new UiError('Could not open the conversation.'));
         return false;
       }
+      const generation = ++navigationGeneration;
+      const current = () => alive && !blocked() && navigationGeneration === generation;
       let kind: AgentSessionKind = 'agent';
       if (found.connected && found.endpoints.includes('agent')) {
         try {
@@ -1690,7 +1692,10 @@ function App(
           kind = 'agent';
         }
       }
-      return openScoped({ rootId: targetRootId, sessionId, kind });
+      if (!current()) return false;
+      const opened = await switchSelection({ rootId: targetRootId, sessionId, kind }, current);
+      if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
+      return opened;
     },
   };
   const shell: ConversationShell = {
@@ -1755,31 +1760,6 @@ function App(
     flushSessionDraft,
     sessionRemoved,
     sessionChanged,
-  };
-  const localNavShell: ConversationShell = {
-    ...shell,
-    get fleet() {
-      return fleet;
-    },
-    sessionId: () => (isLocal() ? selected() : null),
-    connectionLost: () => runtime.updateError() != null,
-    openSession: (id) => openSessionOn(localRootId, id),
-    get openBeside() {
-      return isLocal() && platform.idiom !== 'terminal' && sideRoom() > 0 ? openBeside : undefined;
-    },
-    ...(platform.idiom === 'terminal'
-      ? {}
-      : {
-          besideSessionIds: () => {
-            if (!isLocal()) return [];
-            const card = sideCard()?.pane()?.id();
-            return card ? [...besides(), card] : besides();
-          },
-          askBeside,
-          openSideQuestion: (sessionId, parent) =>
-            isLocal() ? openSideQuestion(sessionId, parent) : openSessionOn(localRootId, sessionId),
-          sideQuestionId: () => (isLocal() ? (sideCard()?.pane()?.id() ?? null) : null),
-        }),
   };
   cleanup(
     registerDesktopLeaseSystemPermissionsOpener(() => {
@@ -2069,6 +2049,29 @@ function App(
         );
       }
     },
+  };
+  const localNavShell: ConversationShell = {
+    ...shell,
+    fleet,
+    sessionId: () => (isLocal() ? selected() : null),
+    connectionLost: () => runtime.updateError() != null,
+    openSession: (id) => openSessionOn(localRootId, id),
+    get openBeside() {
+      return isLocal() && platform.idiom !== 'terminal' && sideRoom() > 0 ? openBeside : undefined;
+    },
+    ...(platform.idiom === 'terminal'
+      ? {}
+      : {
+          besideSessionIds: () => {
+            if (!isLocal()) return [];
+            const card = sideCard()?.pane()?.id();
+            return card ? [...besides(), card] : besides();
+          },
+          askBeside,
+          openSideQuestion: (sessionId, parent) =>
+            isLocal() ? openSideQuestion(sessionId, parent) : openSessionOn(localRootId, sessionId),
+          sideQuestionId: () => (isLocal() ? (sideCard()?.pane()?.id() ?? null) : null),
+        }),
   };
   const webEmptyFilter = signal<'all' | 'archived' | 'needs_you'>('all');
   const webEmptyBrowsing = {
