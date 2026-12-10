@@ -440,18 +440,7 @@ async fn begin(store: &RootStore) -> Result<(Uuid, Selection, PreparedApplicatio
         packages.into_values().chain([baseline]).collect(),
     )?;
     let deployment = sources.deployment;
-    // These product endpoints publish every method of their selected service.
-    // Explicit generic Host selections leave this ownership set empty.
-    let product_methods = publication::PRODUCT_METHOD_ENDPOINTS
-        .iter()
-        .copied()
-        .filter(|name| sources.endpoints.contains_key(*name))
-        .map(str::to_owned)
-        .collect();
-    let selection = Selection::PublicHost {
-        endpoints: sources.endpoints,
-        product_methods,
-    };
+    let selection = initial_selection(sources.endpoints, prepared.plan())?;
     let preparation = Preparation {
         expected_revision: 0,
         input: prepared.input().clone(),
@@ -467,7 +456,6 @@ async fn begin(store: &RootStore) -> Result<(Uuid, Selection, PreparedApplicatio
             })
             .collect(),
     };
-    launch_changes(prepared.plan(), &serde_json::to_value(&selection)?)?;
     store
         .begin_application_launch(Launch {
             deployment,
@@ -476,6 +464,33 @@ async fn begin(store: &RootStore) -> Result<(Uuid, Selection, PreparedApplicatio
         })
         .await?;
     Ok((deployment, selection, prepared))
+}
+
+pub(super) fn initial_selection(
+    endpoints: BTreeMap<String, maka_host_runtime::application::transport::HostEndpoint>,
+    plan: &maka_plugin_core::plan::Plan,
+) -> Result<Selection, HostError> {
+    // These product endpoints publish every method of their selected service.
+    // Explicit generic Host selections leave this ownership set empty.
+    let product_methods = publication::PRODUCT_METHOD_ENDPOINTS
+        .iter()
+        .copied()
+        .filter(|name| endpoints.contains_key(*name))
+        .map(str::to_owned)
+        .collect();
+    let selection = Selection::PublicHost {
+        endpoints,
+        product_methods,
+    };
+    let changes = launch_changes(plan, &serde_json::to_value(&selection)?)?;
+    if !changes.is_empty() {
+        return Err(format!(
+            "bundled product publication diverges from service contracts: {}",
+            changes.join("; ")
+        )
+        .into());
+    }
+    Ok(selection)
 }
 
 pub(super) fn launch_changes(
