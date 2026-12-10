@@ -240,7 +240,11 @@ function App(
     const current = selection();
     return current.sessionId === null ? null : { ...current, sessionId: current.sessionId };
   };
-  const scopedUi = signal<{ rootId: string; runtime: typeof runtime } | null>(null);
+  const scopedUi = signal<{
+    rootId: string;
+    admission: string;
+    runtime: typeof runtime;
+  } | null>(null);
   const mountedRemote = signal<{ rootId: string; admission: string } | null>(null);
   effect(() => {
     if (isLocal()) {
@@ -275,22 +279,26 @@ function App(
   };
   const viewRuntime = () =>
     isLocal() ? runtime : scopedUi()?.rootId === rootId() ? scopedUi()!.runtime : null;
-  // Keyed on root + admission so switching between two ready runtimes (e.g. WSL back to local)
-  // always remounts NSH views instead of keeping the old runtime's view under an untracked <If>.
+  // Keyed on the mounted runtime's own root + admission so switching between two ready runtimes
+  // (e.g. WSL back to local) always remounts NSH views without tearing against mountedRemote().
   const activeViewOwner = computed<{
     key: string;
     rootId: string;
     runtime: typeof runtime;
   } | null>(() => {
-    const rt = viewRuntime();
-    if (!rt?.ready()) return null;
-    if (isLocal()) return { key: 'local', rootId: localRootId, runtime: rt };
-    const id = rootId();
-    const admission = mountedRemote()?.rootId === id ? mountedRemote()!.admission : id;
-    return { key: `${id}:${admission}`, rootId: id, runtime: rt };
+    if (isLocal()) {
+      return runtime.ready() ? { key: 'local', rootId: localRootId, runtime } : null;
+    }
+    const scoped = scopedUi();
+    if (!scoped || scoped.rootId !== rootId() || !scoped.runtime.ready()) return null;
+    return {
+      key: `${scoped.rootId}:${scoped.admission}`,
+      rootId: scoped.rootId,
+      runtime: scoped.runtime,
+    };
   });
-  const attachScopedUi = (id: string, active: typeof runtime) => {
-    const scoped = { rootId: id, runtime: active };
+  const attachScopedUi = (id: string, admission: string, active: typeof runtime) => {
+    const scoped = { rootId: id, admission, runtime: active };
     scopedUi.set(scoped);
     return () => {
       if (scopedUi() === scoped) scopedUi.set(null);
@@ -426,9 +434,13 @@ function App(
   const settingsActivatingWsl = signal<string | null>(null);
   let settingsWslGen = 0;
   const settingsHandle = signal<SettingsViewHandle | null>(null);
-  const settingsScopedUi = signal<{ rootId: string; runtime: typeof runtime } | null>(null);
-  const attachSettingsScopedUi = (id: string, active: typeof runtime) => {
-    const scoped = { rootId: id, runtime: active };
+  const settingsScopedUi = signal<{
+    rootId: string;
+    admission: string;
+    runtime: typeof runtime;
+  } | null>(null);
+  const attachSettingsScopedUi = (id: string, admission: string, active: typeof runtime) => {
+    const scoped = { rootId: id, admission, runtime: active };
     settingsScopedUi.set(scoped);
     return () => {
       if (settingsScopedUi() === scoped) settingsScopedUi.set(null);
@@ -481,14 +493,25 @@ function App(
     if (!settingsOpened()) return null;
     const target = roots().find((r) => r.rootId === id);
     if (!target?.connected) return null;
-    const admission = target.admission ?? target.rootId;
-    if (scopedUi()?.rootId === id) {
-      const rt = scopedUi()!.runtime;
-      return rt.ready() ? { key: `${id}:${admission}`, runtime: rt, scope: 'current' } : null;
+    const currentScoped = scopedUi();
+    if (currentScoped?.rootId === id) {
+      return currentScoped.runtime.ready()
+        ? {
+            key: `${id}:${currentScoped.admission}`,
+            runtime: currentScoped.runtime,
+            scope: 'current',
+          }
+        : null;
     }
-    if (settingsScopedUi()?.rootId === id) {
-      const rt = settingsScopedUi()!.runtime;
-      return rt.ready() ? { key: `${id}:${admission}`, runtime: rt, scope: 'other' } : null;
+    const dedicatedScoped = settingsScopedUi();
+    if (dedicatedScoped?.rootId === id) {
+      return dedicatedScoped.runtime.ready()
+        ? {
+            key: `${id}:${dedicatedScoped.admission}`,
+            runtime: dedicatedScoped.runtime,
+            scope: 'other',
+          }
+        : null;
     }
     return null;
   });
@@ -528,27 +551,36 @@ function App(
     const pane: SidePane = {
       id: signal(id),
       handle: signal<ConversationSessionHandle | null>(null),
-      render: () => {
-        const opening = first;
-        first = undefined;
-        return (
-          viewRuntime()?.renderView(
-            configuration.session,
-            conversationSessionView,
-            {
-              shell: paneShell(pane),
-              active: () => workspaceMode() === 'conversations',
-              firstMessage: opening?.text,
-              firstQuotes: opening?.quotes,
-              compact,
-              attach(handle) {
-                if (pane.handle() !== handle) pane.handle.set(handle);
-              },
-            },
-            { loading: () => <ConversationSkeleton /> },
-          ) ?? <ConversationSkeleton />
-        );
-      },
+      render: () => (
+        <If when={activeViewOwner() !== null} else={<ConversationSkeleton />}>
+          <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
+            {(owner) => {
+              const opening = first;
+              first = undefined;
+              let attached: ConversationSessionHandle | null = null;
+              cleanup(() => {
+                if (attached && pane.handle() === attached) pane.handle.set(null);
+              });
+              return owner().runtime.renderView(
+                configuration.session,
+                conversationSessionView,
+                {
+                  shell: paneShell(pane),
+                  active: () => workspaceMode() === 'conversations',
+                  firstMessage: opening?.text,
+                  firstQuotes: opening?.quotes,
+                  compact,
+                  attach(handle) {
+                    attached = handle;
+                    if (pane.handle() !== handle) pane.handle.set(handle);
+                  },
+                },
+                { loading: () => <ConversationSkeleton /> },
+              );
+            }}
+          </Each>
+        </If>
+      ),
     };
     return pane;
   }
@@ -2936,15 +2968,31 @@ function App(
         of={mountedRemote() ? [mountedRemote()!] : []}
         key={(item) => `${item.rootId}:${item.admission}`}
       >
-        {(item) => <ScopedUi rootId={item().rootId} attach={attachScopedUi} report={reportRoots} />}
+        {(item) => {
+          const admission = item().admission;
+          return (
+            <ScopedUi
+              rootId={item().rootId}
+              attach={(id, active) => attachScopedUi(id, admission, active)}
+              report={reportRoots}
+            />
+          );
+        }}
       </Each>
       <Each
         of={settingsMountedRemote() ? [settingsMountedRemote()!] : []}
         key={(item) => `${item.rootId}:${item.admission}`}
       >
-        {(item) => (
-          <ScopedUi rootId={item().rootId} attach={attachSettingsScopedUi} report={reportRoots} />
-        )}
+        {(item) => {
+          const admission = item().admission;
+          return (
+            <ScopedUi
+              rootId={item().rootId}
+              attach={(id, active) => attachSettingsScopedUi(id, admission, active)}
+              report={reportRoots}
+            />
+          );
+        }}
       </Each>
       <If when={connection()}>
         <ConnectComputer
