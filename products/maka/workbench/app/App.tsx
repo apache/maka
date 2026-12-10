@@ -144,6 +144,7 @@ import { createRootCatalog } from './rootCatalog';
 import {
   activateWsl,
   connectRoot,
+  connectSsh,
   initialWslDistro,
   listRoots,
   listWslEnvironments,
@@ -154,6 +155,7 @@ import {
   refreshWslEnvironments,
   rootClient,
   scopeRoot,
+  supportsSsh,
 } from './rootClient';
 import { createRootWrites, rootWrite } from './rootWrites';
 import {
@@ -315,9 +317,8 @@ function App(
       checkout.set(nextCheckout ?? null);
     });
   };
-  const connection = signal<{ rootId?: string; name?: string } | null>(null);
-  const showConnect = (root?: RootInfo) =>
-    connection.set(root?.kind === 'remote' ? { rootId: root.rootId, name: root.name } : {});
+  const connection = signal(false);
+  const showConnect = () => connection.set(true);
   const picker = signal<{
     root: RootInfo;
     targets?: readonly WorkspacePickerTarget[];
@@ -2313,7 +2314,7 @@ function App(
     activateWsl: (distro) => {
       void selectWslEnvironment(distro);
     },
-    ...(platform.os === 'web' ? {} : { connectComputer: () => showConnect() }),
+    ...(platform.os === 'web' ? {} : { connectComputer: showConnect }),
     openRemoteSettings: () => {
       const webHost = nativeHost as { openServerConsole?: () => boolean };
       if (webHost.openServerConsole?.()) return;
@@ -3070,11 +3071,16 @@ function App(
       </Each>
       <If when={connection()}>
         <ConnectComputer
-          initial={connection()!}
-          close={() => connection.set(null)}
+          sshAvailable={desktopAvailable && platform.idiom === 'desktop' && supportsSsh()}
+          close={() => connection.set(false)}
           connect={async (input) => {
+            if (input.method === 'ssh') {
+              await connectSsh(input.input);
+              if (alive) checkConnections();
+              return;
+            }
             const navigation = navigationGeneration;
-            const root = await connectRoot(input);
+            const root = await connectRoot(input.input);
             if (!alive) return;
             rootsRead++;
             void loadRootWrites(root, navigation, true);
