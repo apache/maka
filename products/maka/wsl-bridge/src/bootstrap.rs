@@ -17,33 +17,33 @@
  * under the License.
  */
 
-//! WSL runtime installation scripts and static-only first-time bootstrap schema.
+//! Linux runtime installation scripts and static-only first-time bootstrap schema.
 //!
 //! Only static settings (network proxy, API-key / request-header connections,
-//! default target if static, chat defaults) are transferred during initial WSL
+//! default target if static, chat defaults) are transferred during initial Linux
 //! Root creation. Dynamic OAuth tokens are never copied across Roots.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Maximum number of cached WSL runtime versions retained under ~/.maka/wsl-runtime.
+/// Maximum number of cached Linux runtime versions retained.
 pub const MAX_CACHED_VERSIONS: usize = 3;
 
-/// Relative path under WSL $HOME where versioned Linux binaries are cached.
 pub const RUNTIME_DIR_REL: &str = ".maka/wsl-runtime";
+pub const SSH_RUNTIME_DIR_REL: &str = ".maka/ssh-runtime-headless";
 
-/// Relative path under WSL $HOME for the default WSL Host State Root.
+/// Relative path under $HOME for the default Linux Host State Root.
 pub const DEFAULT_HOST_ROOT_REL: &str = ".maka/application/host";
 
 /// Canonical State Root marker filename (matches maka_event_log::root::ROOT_MARKER).
 pub const ROOT_MARKER_FILE: &str = ".maka-storage-root.json";
 
-/// Runtime executables installed side by side into each versioned WSL runtime directory.
+/// Runtime executables installed side by side into each versioned Linux runtime directory.
 pub const RUNTIME_BINARIES: &[&str] = &["maka", "maka-python-worker"];
 
 /// Static-only settings payload serialized to JSON and piped to
-/// `maka host init --root <root> --settings-stdin` on a fresh WSL Root.
+/// `maka host init --root <root> --settings-stdin` on a fresh Linux Root.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StaticBootstrapSettings {
@@ -103,7 +103,7 @@ pub struct DefaultTargetSettings {
     pub model_id: String,
 }
 
-/// Result of probing a WSL distribution before launching or installing Maka.
+/// Result of probing a Linux target before launching or installing Maka.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeProbe {
     pub home: String,
@@ -143,33 +143,33 @@ pub fn validate_stage_segment(segment: &str) -> Result<(), String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
-        return Err(format!("invalid WSL stage segment: {segment:?}"));
+        return Err(format!("invalid Linux stage segment: {segment:?}"));
     }
     Ok(())
 }
 
-/// POSIX `sh` probe executed via
-/// `wsl.exe --exec sh -c <script> -- <version> <root_marker> [custom_root] [expected_sha256]`.
 /// Emits 4 lines: HOME, uname -m, cached (1|0), root_initialized (1|0).
 pub const PROBE_SCRIPT: &str = r#"set -eu
 ver="$1"
 marker="$2"
-custom_root="${3:-}"
-expected_sha="${4:-}"
+custom_root="$3"
+expected_sha="$4"
+runtime_dir="$5"
+default_root="$6"
 home="${HOME:-}"
 if [ -z "$home" ]; then
   echo "missing HOME" >&2
   exit 1
 fi
 arch="$(uname -m)"
-dir="$home/.maka/wsl-runtime/$ver"
+dir="$home/$runtime_dir/$ver"
 cached=0
 if [ -x "$dir/maka" ] && [ -x "$dir/maka-python-worker" ] && [ -f "$dir/.sha256" ]; then
   if [ -z "$expected_sha" ] || [ "$(cat "$dir/.sha256")" = "$expected_sha" ]; then
     cached=1
   fi
 fi
-target_root="${custom_root:-$home/.maka/application/host}"
+target_root="${custom_root:-$home/$default_root}"
 root_init=0
 if [ -f "$target_root/$marker" ]; then
   root_init=1
@@ -178,26 +178,29 @@ printf '%s\n%s\n%s\n%s\n' "$home" "$arch" "$cached" "$root_init"
 "#;
 
 /// Parses stdout from `PROBE_SCRIPT`.
-pub fn parse_probe_output(raw: &str, version: &str) -> Result<RuntimeProbe, String> {
+pub fn parse_probe_output(
+    raw: &str,
+    version: &str,
+    runtime_dir: &str,
+) -> Result<RuntimeProbe, String> {
     validate_version_segment(version)?;
     let lines: Vec<&str> = raw.lines().map(|l| l.trim_end_matches('\r')).collect();
     if lines.len() < 4 {
         return Err(format!(
-            "incomplete WSL probe output ({} lines)",
+            "incomplete Linux probe output ({} lines)",
             lines.len()
         ));
     }
     let home = lines[0].trim();
     if !home.starts_with('/') {
-        return Err(format!("WSL HOME is not an absolute path: {home}"));
+        return Err(format!("Linux HOME is not an absolute path: {home}"));
     }
     let arch = crate::distro::parse_uname_arch(lines[1])
-        .ok_or_else(|| format!("unsupported WSL architecture: {}", lines[1].trim()))?;
+        .ok_or_else(|| format!("unsupported Linux architecture: {}", lines[1].trim()))?;
     let cached = lines[2].trim() == "1";
     let root_initialized = lines[3].trim() == "1";
     let trimmed_home = home.trim_end_matches('/');
-    let cached_executable =
-        cached.then(|| format!("{trimmed_home}/{RUNTIME_DIR_REL}/{version}/maka"));
+    let cached_executable = cached.then(|| format!("{trimmed_home}/{runtime_dir}/{version}/maka"));
     let default_root = format!("{trimmed_home}/{DEFAULT_HOST_ROOT_REL}");
     Ok(RuntimeProbe {
         home: home.to_owned(),
@@ -208,15 +211,13 @@ pub fn parse_probe_output(raw: &str, version: &str) -> Result<RuntimeProbe, Stri
     })
 }
 
-/// POSIX `sh` staging step executed via
-/// `wsl.exe --exec sh -c <script> -- <stage_id> <binary_name>`.
 /// Streams one binary from stdin into an isolated staging directory without publishing
 /// the version directory or writing `.sha256`.
 pub const STAGE_BINARY_SCRIPT: &str = r#"set -eu
 umask 077
 stage_id="$1"
 name="$2"
-stage="$HOME/.maka/wsl-runtime/.staging-$stage_id"
+stage="$HOME/$3/.staging-$stage_id"
 mkdir -p "$stage"
 tmp="$stage/.$name.tmp.$$"
 trap 'rm -f "$tmp"' EXIT
@@ -226,39 +227,37 @@ mv -f "$tmp" "$stage/$name"
 trap - EXIT
 "#;
 
-/// POSIX `sh` commit step executed via
-/// `wsl.exe --exec sh -c <script> -- <stage_id> <version> <sha256> <max_keep>`.
-/// Verifies both required binaries exist in the staging directory, writes `.sha256`,
-/// atomically publishes the version directory, and prunes older cached versions safely
-/// using `cd "$base"` so spaces in `$HOME` never cause word-splitting.
+/// Never unlink the flock file: two publishers could otherwise lock different inodes.
 pub const COMMIT_STAGE_SCRIPT: &str = r#"set -eu
 umask 077
 stage_id="$1"
 ver="$2"
 sha="$3"
 max_keep="$4"
-base="$HOME/.maka/wsl-runtime"
+base="$HOME/$5"
 stage="$base/.staging-$stage_id"
 dir="$base/$ver"
 [ -x "$stage/maka" ]
 [ -x "$stage/maka-python-worker" ]
 printf '%s' "$sha" > "$stage/.sha256"
-if [ -e "$dir" ]; then
+exec 9>> "$base/.publish.lock"
+flock -x 9
+if [ -x "$dir/maka" ] && [ -x "$dir/maka-python-worker" ] &&
+   [ -f "$dir/.sha256" ] && [ "$(cat "$dir/.sha256")" = "$sha" ]; then
+  rm -rf -- "$stage"
+elif [ -e "$dir" ]; then
   old="$base/.old-$stage_id"
-  mv -f "$dir" "$old"
-  mv -f "$stage" "$dir"
+  mv -fT -- "$dir" "$old"
+  mv -fT -- "$stage" "$dir"
   rm -rf -- "$old"
 else
-  mv -f "$stage" "$dir"
+  mv -fT -- "$stage" "$dir"
 fi
 cd "$base"
-count=0
+count=1
 for entry in $(ls -1dt -- * 2>/dev/null || true); do
-  [ -d "$entry" ] || continue
+  [ "$entry" != "$ver" ] && [ -d "$entry" ] || continue
   count=$((count + 1))
-  if [ "$entry" = "$ver" ]; then
-    continue
-  fi
   if [ "$count" -gt "$max_keep" ]; then
     rm -rf -- "$entry"
   fi
@@ -269,7 +268,7 @@ printf '%s\n' "$dir/maka"
 /// Best-effort cleanup of an abandoned staging directory if streaming fails mid-transfer.
 pub const CLEANUP_STAGE_SCRIPT: &str = r#"set -eu
 stage_id="$1"
-rm -rf -- "$HOME/.maka/wsl-runtime/.staging-$stage_id"
+rm -rf -- "$HOME/$2/.staging-$stage_id"
 "#;
 
 #[cfg(test)]
@@ -280,7 +279,7 @@ mod tests {
     #[test]
     fn parses_probe_output_for_cached_and_uncached_states() {
         let out = "/home/alice\nx86_64\n1\n0\n";
-        let probe = parse_probe_output(out, "0.3.0").unwrap();
+        let probe = parse_probe_output(out, "0.3.0", RUNTIME_DIR_REL).unwrap();
         assert_eq!(probe.home, "/home/alice");
         assert_eq!(probe.arch, WslArch::X86_64);
         assert_eq!(
@@ -291,7 +290,8 @@ mod tests {
         assert!(!probe.root_initialized);
 
         let uncached = "/home/bob\r\naarch64\r\n0\r\n1\r\n";
-        let probe = parse_probe_output(uncached, "0.3.0-nightly.20261209.1").unwrap();
+        let probe =
+            parse_probe_output(uncached, "0.3.0-nightly.20261209.1", RUNTIME_DIR_REL).unwrap();
         assert_eq!(probe.arch, WslArch::Aarch64);
         assert_eq!(probe.cached_executable, None);
         assert!(probe.root_initialized);
@@ -308,7 +308,7 @@ mod tests {
         assert!(validate_sha256("not-a-hash").is_err());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_and_atomic_stage_commit_scripts_work_with_spaces_in_home() {
         use std::process::{Command, Stdio};
@@ -321,12 +321,26 @@ mod tests {
 
         let probe_before = Command::new("sh")
             .env("HOME", &home)
-            .args(["-c", PROBE_SCRIPT, "--", "0.3.0", ROOT_MARKER_FILE, "", ""])
+            .args([
+                "-c",
+                PROBE_SCRIPT,
+                "--",
+                "0.3.0",
+                ROOT_MARKER_FILE,
+                "",
+                "",
+                RUNTIME_DIR_REL,
+                DEFAULT_HOST_ROOT_REL,
+            ])
             .output()
             .unwrap();
         assert!(probe_before.status.success());
-        let parsed =
-            parse_probe_output(&String::from_utf8_lossy(&probe_before.stdout), "0.3.0").unwrap();
+        let parsed = parse_probe_output(
+            &String::from_utf8_lossy(&probe_before.stdout),
+            "0.3.0",
+            RUNTIME_DIR_REL,
+        )
+        .unwrap();
         assert!(parsed.root_initialized);
         assert!(parsed.cached_executable.is_none());
 
@@ -338,7 +352,14 @@ mod tests {
         ] {
             let mut child = Command::new("sh")
                 .env("HOME", &home)
-                .args(["-c", STAGE_BINARY_SCRIPT, "--", stage_id, bin])
+                .args([
+                    "-c",
+                    STAGE_BINARY_SCRIPT,
+                    "--",
+                    stage_id,
+                    bin,
+                    RUNTIME_DIR_REL,
+                ])
                 .stdin(Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -350,11 +371,25 @@ mod tests {
         // Before commit, probe still reports uncached!
         let probe_mid = Command::new("sh")
             .env("HOME", &home)
-            .args(["-c", PROBE_SCRIPT, "--", "0.3.0", ROOT_MARKER_FILE, "", ""])
+            .args([
+                "-c",
+                PROBE_SCRIPT,
+                "--",
+                "0.3.0",
+                ROOT_MARKER_FILE,
+                "",
+                "",
+                RUNTIME_DIR_REL,
+                DEFAULT_HOST_ROOT_REL,
+            ])
             .output()
             .unwrap();
-        let parsed_mid =
-            parse_probe_output(&String::from_utf8_lossy(&probe_mid.stdout), "0.3.0").unwrap();
+        let parsed_mid = parse_probe_output(
+            &String::from_utf8_lossy(&probe_mid.stdout),
+            "0.3.0",
+            RUNTIME_DIR_REL,
+        )
+        .unwrap();
         assert!(parsed_mid.cached_executable.is_none());
 
         let sha = "a".repeat(64);
@@ -368,6 +403,7 @@ mod tests {
                 "0.3.0",
                 &sha,
                 "3",
+                RUNTIME_DIR_REL,
             ])
             .output()
             .unwrap();
@@ -387,11 +423,17 @@ mod tests {
                 ROOT_MARKER_FILE,
                 "",
                 &sha,
+                RUNTIME_DIR_REL,
+                DEFAULT_HOST_ROOT_REL,
             ])
             .output()
             .unwrap();
-        let parsed_after =
-            parse_probe_output(&String::from_utf8_lossy(&probe_after.stdout), "0.3.0").unwrap();
+        let parsed_after = parse_probe_output(
+            &String::from_utf8_lossy(&probe_after.stdout),
+            "0.3.0",
+            RUNTIME_DIR_REL,
+        )
+        .unwrap();
         assert!(parsed_after.cached_executable.is_some());
         assert!(parsed_after.root_initialized);
         let _ = std::fs::remove_dir_all(&base);

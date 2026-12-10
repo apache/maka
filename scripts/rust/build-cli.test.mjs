@@ -300,6 +300,27 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       ),
     );
   }
+  for (const target of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) {
+    await buildCli({ headless: true, profile: 'dist', target, repositoryRoot: root });
+    assert.deepEqual(invocation.args, [
+      'zigbuild',
+      '--locked',
+      '-p',
+      'maka-cli',
+      '-p',
+      'maka-python-runtime',
+      '--no-default-features',
+      '--bin',
+      'maka',
+      '--bin',
+      'maka-python-worker',
+      '--profile',
+      'dist',
+      '--target',
+      target + '.2.28',
+      '--message-format=json',
+    ]);
+  }
   const development = join(root, process.env.CARGO_TARGET_DIR, 'debug');
   await mkdir(development, { recursive: true });
   await writeFile(join(development, 'maka-desktop-shell'), 'shell bytes');

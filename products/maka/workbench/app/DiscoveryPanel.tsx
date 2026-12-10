@@ -244,8 +244,8 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     busy = signal(false),
     editing = signal(false),
     watching = signal(false);
-  // Editing is based on the revision the user opened, not a later watch update.
   const showLoading = delayed(loading, LOADING_DELAY_MS);
+  // Editing is based on the revision the user opened, not a later watch update.
   const editingPlan = signal<AgentScheduledDetail | null>(null);
   const minutes = signal('30'),
     intent = signal('');

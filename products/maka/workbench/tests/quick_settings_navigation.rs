@@ -493,179 +493,6 @@ fn sidebar_hover_peek_windows_top_chrome_mode_switch_releases_hover() {
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
 }
 
-fn boot_reveal_app(idiom: Idiom) -> nsh_testing::Headless {
-    let mut app = fixture_app_with(
-        "tests/fixtures/boot-reveal-overlay.tsx",
-        Size::new(px(960.0), px(640.0)),
-        Environment {
-            os: Os::MacOs,
-            idiom,
-            ..Environment::default()
-        },
-        true,
-    );
-    app.wait_for("text:dismissed:none").unwrap();
-    app
-}
-
-#[test]
-fn boot_overlay_covers_root_load_without_spinner_and_unmounts_on_ready() {
-    let mut app = boot_reveal_app(Idiom::Desktop);
-
-    // Past LOADING_DELAY_MS while root plugin is still loading: only the overlay boot mark renders
-    // (no duplicate centered LoadingState spinner from renderContribution(..., { loading: false })).
-    app.run_for(Duration::from_millis(260)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar[Loading…]"), Ok(true));
-    assert_eq!(app.screen().matches("text:root-mounted"), Ok(false));
-
-    // Root plugin mounts underneath the overlay while warming up; overlay remains until ready.
-    app.press("role:button[Resolve Root Plugin]").unwrap();
-    app.wait_for("text:root-mounted").unwrap();
-    assert_eq!(app.screen().matches("text:dismissed:none"), Ok(true));
-
-    // Reporting workbench ready fades out and unmounts the overlay, restoring clicks and text input.
-    app.press("role:button[Report Workbench Ready]").unwrap();
-    app.run_for(Duration::from_millis(250)).unwrap();
-    app.wait_for("text:dismissed:ready").unwrap();
-    assert_eq!(
-        app.screen().matches("role:progressbar[Loading…]"),
-        Ok(false)
-    );
-
-    app.press("role:button[Main Action]").unwrap();
-    app.wait_for("text:clicks:1").unwrap();
-    app.type_text("text:Type here…", "hello").unwrap();
-    app.wait_for("text:typed:hello").unwrap();
-}
-
-#[test]
-fn boot_overlay_releases_on_hard_timeout_when_ready_never_arrives() {
-    let mut app = boot_reveal_app(Idiom::Desktop);
-    app.press("role:button[Resolve Root Plugin]").unwrap();
-    app.wait_for("text:root-mounted").unwrap();
-
-    app.run_for(Duration::from_millis(1000)).unwrap();
-    assert_eq!(app.screen().matches("text:dismissed:none"), Ok(true));
-
-    app.run_for(Duration::from_millis(500)).unwrap();
-    app.wait_for("text:dismissed:timeout").unwrap();
-    assert_eq!(
-        app.screen().matches("role:progressbar[Loading…]"),
-        Ok(false)
-    );
-
-    app.press("role:button[Main Action]").unwrap();
-    app.wait_for("text:clicks:1").unwrap();
-}
-
-#[test]
-fn boot_overlay_releases_immediately_on_startup_error() {
-    let mut app = boot_reveal_app(Idiom::Desktop);
-    app.run_for(Duration::from_millis(260)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar[Loading…]"), Ok(true));
-
-    app.press("role:button[Trigger Boot Error]").unwrap();
-    app.wait_for("text:dismissed:error").unwrap();
-    assert_eq!(
-        app.screen().matches("role:progressbar[Loading…]"),
-        Ok(false)
-    );
-
-    app.press("role:button[Retry Boot]").unwrap();
-    app.wait_for("text:retries:1").unwrap();
-}
-
-#[test]
-fn boot_overlay_supports_terminal_idiom_and_unmounts_immediately_on_ready() {
-    let mut app = boot_reveal_app(Idiom::Terminal);
-    app.run_for(Duration::from_millis(260)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar[Loading…]"), Ok(true));
-
-    app.press("role:button[Resolve Root Plugin]").unwrap();
-    app.wait_for("text:root-mounted").unwrap();
-    app.press("role:button[Report Workbench Ready]").unwrap();
-    app.wait_for("text:dismissed:ready").unwrap();
-    assert_eq!(
-        app.screen().matches("role:progressbar[Loading…]"),
-        Ok(false)
-    );
-
-    app.press("role:button[Main Action]").unwrap();
-    app.wait_for("text:clicks:1").unwrap();
-}
-
-#[test]
-fn boot_overlay_timeout_with_slow_root_plugin_keeps_fallback_boot_state_until_loaded() {
-    let mut app = boot_reveal_app(Idiom::Desktop);
-
-    // Root plugin stays pending past the 1200ms hard timeout + fade:
-    // overlay dismisses, and the gated root loading fallback keeps BrandBootState visible (never blank).
-    app.run_for(Duration::from_millis(1500)).unwrap();
-    app.wait_for("text:dismissed:timeout").unwrap();
-    assert_eq!(app.screen().matches("text:root-mounted"), Ok(false));
-    assert_eq!(app.screen().matches("role:progressbar[Loading…]"), Ok(true));
-
-    // Once the slow root plugin finally resolves, root UI mounts and progressbar clears.
-    app.press("role:button[Resolve Root Plugin]").unwrap();
-    app.wait_for("text:root-mounted").unwrap();
-    assert_eq!(
-        app.screen().matches("role:progressbar[Loading…]"),
-        Ok(false)
-    );
-    app.press("role:button[Main Action]").unwrap();
-    app.wait_for("text:clicks:1").unwrap();
-}
-
-#[test]
-fn boot_overlay_root_plugin_failure_and_retry_shows_boot_state_instead_of_blank() {
-    let mut app = boot_reveal_app(Idiom::Desktop);
-    app.run_for(Duration::from_millis(260)).unwrap();
-
-    // Failing root plugin load immediately dismisses the boot overlay and surfaces PluginError Retry.
-    app.press("role:button[Reject Root Plugin]").unwrap();
-    app.wait_for("text:dismissed:error").unwrap();
-    app.wait_for("role:button[Retry]").unwrap();
-    assert_eq!(
-        app.screen().matches("role:progressbar[Loading…]"),
-        Ok(false)
-    );
-
-    // Pressing Retry re-enters loading state: gated fallback renders BrandBootState immediately (no blank screen).
-    app.press("role:button[Retry]").unwrap();
-    app.wait_for("role:progressbar[Loading…]").unwrap();
-
-    // Resolving on retry mounts root UI cleanly.
-    app.press("role:button[Resolve Root Plugin]").unwrap();
-    app.wait_for("text:root-mounted").unwrap();
-    assert_eq!(
-        app.screen().matches("role:progressbar[Loading…]"),
-        Ok(false)
-    );
-    app.press("role:button[Main Action]").unwrap();
-    app.wait_for("text:clicks:1").unwrap();
-}
-
-#[test]
-fn delayed_signal_does_not_starve_under_high_frequency_object_churn() {
-    let mut app = boot_reveal_app(Idiom::Desktop);
-    app.wait_for("text:delayed-shown:false").unwrap();
-
-    // Emit fresh { activity: 'working', seq } objects every 50ms across 250ms (> 200ms delay).
-    // Boolean memoization via computed() must prevent effect re-runs from restarting the timer.
-    for step in 0..5 {
-        app.press("role:button[Churn Working Frame]").unwrap();
-        app.run_for(Duration::from_millis(50)).unwrap();
-        if step < 3 {
-            assert_eq!(app.screen().matches("text:delayed-shown:false"), Ok(true));
-        }
-    }
-    app.wait_for("text:delayed-shown:true").unwrap();
-
-    // Turning inactive clears delayed() immediately without waiting.
-    app.press("role:button[Set Worker Idle]").unwrap();
-    app.wait_for("text:delayed-shown:false").unwrap();
-}
-
 fn quick_fallbacks_app() -> nsh_testing::Headless {
     fixture_app("tests/fixtures/quick-fallbacks.tsx")
 }
@@ -762,4 +589,119 @@ fn launcher_places_fallbacks_after_regular_matches_and_clears_on_scope_or_empty_
     assert!(!app.shows("Search Google"));
     assert!(!app.shows("Ask Maka"));
     assert!(!app.shows("Quick question"));
+}
+
+#[test]
+fn composer_hero_keeps_position_when_missing_connection_arrives() {
+    for (viewport, os, with_chrome, expected_compact) in [
+        // Exact 640x480 minimum Windows/Linux window: compact() is false (height >= 480)
+        // while 74pt top chrome + header leaves 406pt for Composer.
+        (Size::new(px(640.0), px(480.0)), Os::Windows, true, "no"),
+        (Size::new(px(640.0), px(420.0)), Os::Windows, true, "yes"),
+        (Size::new(px(1200.0), px(800.0)), Os::MacOs, false, "no"),
+    ] {
+        let mut app = fixture_app_with(
+            "tests/fixtures/composer-hero.tsx",
+            viewport,
+            Environment {
+                os,
+                idiom: Idiom::Desktop,
+                ..Environment::default()
+            },
+            false,
+        );
+        app.wait_for(&format!("text:compact:{expected_compact}:chrome:off"))
+            .unwrap();
+        if with_chrome {
+            app.press_key("f3").unwrap();
+            app.wait_for(&format!("text:compact:{expected_compact}:chrome:on"))
+                .unwrap();
+        }
+        app.wait_for("id:composer-hero").unwrap();
+        let hero_before = app
+            .screen()
+            .layout("id:composer-hero")
+            .unwrap()
+            .expect("hero layout");
+        let composer_before = app
+            .screen()
+            .layout("label:Conversation composer")
+            .unwrap()
+            .expect("composer layout");
+
+        app.press_key("f2").unwrap();
+        app.wait_for("role:button[Add a model connection]").unwrap();
+
+        let hero_after = app
+            .screen()
+            .layout("id:composer-hero")
+            .unwrap()
+            .expect("hero layout after missing connection");
+        let composer_after = app
+            .screen()
+            .layout("label:Conversation composer")
+            .unwrap()
+            .expect("composer layout after missing connection");
+        let cta = app
+            .screen()
+            .layout("role:button[Add a model connection]")
+            .unwrap()
+            .expect("CTA layout");
+
+        assert_eq!(
+            hero_after.bounds, hero_before.bounds,
+            "hero moved at {viewport:?} ({os:?})"
+        );
+        assert_eq!(
+            composer_after.bounds, composer_before.bounds,
+            "composer moved at {viewport:?} ({os:?})"
+        );
+        assert!(!cta.hidden && !cta.clipped, "CTA clipped at {viewport:?}");
+        assert!(
+            cta.bounds.origin.y + cta.bounds.size.height <= viewport.height,
+            "CTA overflowed viewport {viewport:?}: {:?}",
+            cta.bounds
+        );
+
+        app.press("role:button[Add a model connection]").unwrap();
+        app.wait_for("text:settings:1").unwrap();
+    }
+}
+
+#[test]
+fn delayed_signal_does_not_starve_under_high_frequency_object_churn() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/delayed-signal.tsx",
+        Size::new(px(720.0), px(720.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    app.wait_for("text:delayed-shown:false").unwrap();
+
+    // A short active burst that settles before 200ms must not flash after settling.
+    app.press("role:button[Churn Working Frame]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("text:delayed-shown:false"), Ok(true));
+    app.press("role:button[Set Worker Idle]").unwrap();
+    app.run_for(Duration::from_millis(250)).unwrap();
+    assert_eq!(app.screen().matches("text:delayed-shown:false"), Ok(true));
+
+    // Emit fresh { activity: 'working', seq } objects every 50ms across 250ms (> 200ms delay).
+    // Boolean memoization via computed() must prevent effect re-runs from restarting the timer.
+    for step in 0..5 {
+        app.press("role:button[Churn Working Frame]").unwrap();
+        app.run_for(Duration::from_millis(50)).unwrap();
+        if step < 3 {
+            assert_eq!(app.screen().matches("text:delayed-shown:false"), Ok(true));
+        }
+    }
+    app.wait_for("text:delayed-shown:true").unwrap();
+
+    // Turning inactive clears delayed() immediately without waiting.
+    app.press("role:button[Set Worker Idle]").unwrap();
+    app.wait_for("text:delayed-shown:false").unwrap();
 }

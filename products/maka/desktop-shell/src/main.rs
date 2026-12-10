@@ -49,6 +49,8 @@ mod window_list;
 #[cfg(windows)]
 use direct2d as backend;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod bootstrap_snapshot;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod host;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod key_mapping;
@@ -60,6 +62,8 @@ mod linux;
 mod placement;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod shell;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod ssh_onboarding;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod status_items;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

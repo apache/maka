@@ -36,7 +36,7 @@ serde.workspace = true
 serde_json.workspace = true
 tar = { version = "0.4.46", default-features = false }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "process"] }
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]

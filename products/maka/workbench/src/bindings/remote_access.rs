@@ -23,9 +23,9 @@ use maka_host_runtime::application::host::{
     PeerPairingOptions, default_host_name,
     protocol::{Request, Response},
     remote_access::{
-        BuiltinServerBlockedReason, BuiltinServerConfig, BuiltinServerInviteRequest,
-        BuiltinServerInviteRole, BuiltinServerState, JoinServer, RemoteAccessStatus,
-        RemoteAccessUpdate, ServerTrust,
+        BuiltinServerBlockedReason, BuiltinServerConfig, BuiltinServerInvite,
+        BuiltinServerInviteRequest, BuiltinServerInviteRole, BuiltinServerState,
+        BuiltinServerStatus, JoinServer, RemoteAccessStatus, RemoteAccessUpdate, ServerTrust,
     },
 };
 use nsh_core::{JsonValue, prelude::Instance};
@@ -84,22 +84,46 @@ pub(super) fn parse_server_scope(raw: &str) -> Result<maka_app_client::ServerSco
     }
 }
 
-/// Keep Desktop's ephemeral FleetClient connection aligned with the local Built-in Maka Server.
-/// Never touches persisted external `server.json` on disk.
-pub(super) async fn sync_builtin_fleet(owner: &Arc<Owner>) -> Result<(), String> {
-    let status = match owner
+pub(super) async fn builtin_status(owner: &Owner) -> Result<BuiltinServerStatus, String> {
+    match owner
         .client()
         .local_owner_control(Request::BuiltinServerStatus)
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     {
-        Response::BuiltinServerStatus(value) => value?,
-        _ => return Err("unexpected built-in server status response".into()),
-    };
+        Response::BuiltinServerStatus(value) => value,
+        _ => Err("unexpected built-in server status response".into()),
+    }
+}
+
+pub(super) async fn mint_builtin_invite(
+    owner: &Owner,
+    request: BuiltinServerInviteRequest,
+) -> Result<BuiltinServerInvite, String> {
+    match owner
+        .client()
+        .local_owner_control(Request::BuiltinServerInvite(request))
+        .await?
+    {
+        Response::BuiltinServerInvited(value) => value,
+        _ => Err("unexpected built-in server invite response".into()),
+    }
+}
+
+/// Keep Desktop's ephemeral FleetClient connection aligned with the local Built-in Maka Server.
+/// Never touches persisted external `server.json` on disk.
+pub(super) async fn sync_builtin_fleet(owner: &Owner) -> Result<(), String> {
+    let status = builtin_status(owner).await?;
     if status.state != BuiltinServerState::Running {
         let _ = owner.fleet.disconnect_builtin_server().await;
         return Ok(());
     }
+    attach_builtin_fleet(owner, &status).await
+}
+
+pub(super) async fn attach_builtin_fleet(
+    owner: &Owner,
+    status: &BuiltinServerStatus,
+) -> Result<(), String> {
     let instance_id = status
         .instance_id
         .clone()
@@ -120,22 +144,18 @@ pub(super) async fn sync_builtin_fleet(owner: &Arc<Owner>) -> Result<(), String>
     // Fence the invite request to expected_instance_id and take ALL enrollment parameters
     // (instance_id, URL, pin, allow_insecure_http, token) atomically from that single response
     // so an instance switch between status and invite can never cross-wire credentials.
-    let invite = match owner
-        .client()
-        .local_owner_control(Request::BuiltinServerInvite(BuiltinServerInviteRequest {
+    let invite = mint_builtin_invite(
+        owner,
+        BuiltinServerInviteRequest {
             role: BuiltinServerInviteRole::Device,
             label: Some(default_host_name()),
             ttl_secs: 60,
             max_uses: 1,
             control: true,
             expected_instance_id: Some(instance_id),
-        }))
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        Response::BuiltinServerInvited(value) => value?,
-        _ => return Err("unexpected built-in server invite response".into()),
-    };
+        },
+    )
+    .await?;
     let (connect_url, cert_sha256) = if let Some(local_api) = invite.local_api_url {
         (local_api, None)
     } else {

@@ -140,7 +140,6 @@ import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './Computer
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
-import { setWorkbenchBootReady } from './bootRevealCore';
 import {
   activateWsl,
   connectRoot,
@@ -1072,17 +1071,6 @@ function App(
     roots,
     checkConnections,
   );
-  const fallbackMainViewReady = () =>
-    rootsLoaded() &&
-    (activatingWsl() !== null ||
-      (!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()) ||
-      (selected() === null && !isLocal()));
-  effect(() => {
-    if (!rootCatalog.merged().loading && (activeViewOwner() !== null || fallbackMainViewReady())) {
-      setWorkbenchBootReady(true);
-    }
-  });
-  cleanup(() => setWorkbenchBootReady(false));
   checkConnections();
   const mainWindow = desktopAvailable ? currentWindow() : null;
   if (mainWindow) {
@@ -2588,19 +2576,14 @@ function App(
             <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
               {(owner) => {
                 const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
-                return owner().runtime.renderView(
-                  configuration.preview,
-                  conversationPreviewView,
-                  {
-                    shell: isLocalOwner ? localNavShell : shell,
-                    surface: 'pane' as const,
-                    docked,
-                    attach(handle) {
-                      if (preview() !== handle) preview.set(handle);
-                    },
+                return owner().runtime.renderView(configuration.preview, conversationPreviewView, {
+                  shell: isLocalOwner ? localNavShell : shell,
+                  surface: 'pane' as const,
+                  docked,
+                  attach(handle) {
+                    if (preview() !== handle) preview.set(handle);
                   },
-                  { loading: false },
-                );
+                });
               }}
             </Each>
           )}
@@ -2756,37 +2739,32 @@ function App(
                       const route = selection();
                       return route.kind === 'room' && route.rootId === root ? route : null;
                     };
-                    return owner.renderView(
-                      configuration.rooms,
-                      roomWorkspaceView,
-                      {
-                        directory: roomDirectory,
-                        sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
-                        selectRoom: (id) => {
-                          const route = current();
-                          if (!alive || !route || viewRuntime() !== owner) return false;
-                          setSelection({ ...route, sessionId: id });
-                          return true;
-                        },
-                        agentSessionId: () => lastAgent()?.sessionId ?? null,
-                        active: () => workspaceMode() === 'rooms',
-                        visible: () => !settingsOpened() && workspaceMode() === 'rooms',
-                        blocked,
-                        sidebarExpanded,
-                        setSidebarExpanded: sidebarExpanded.set,
-                        openSession: (id) => void openSession(id),
-                        openSettings: () => shell.openSettings(),
-                        modeSwitch,
-                        flushSessionDraft,
-                        sessionRemoved,
-                        sessionChanged,
-                        attach(handle) {
-                          attached = handle;
-                          roomWorkspace.set(handle);
-                        },
+                    return owner.renderView(configuration.rooms, roomWorkspaceView, {
+                      directory: roomDirectory,
+                      sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
+                      selectRoom: (id) => {
+                        const route = current();
+                        if (!alive || !route || viewRuntime() !== owner) return false;
+                        setSelection({ ...route, sessionId: id });
+                        return true;
                       },
-                      { loading: () => <ConversationSkeleton /> },
-                    );
+                      agentSessionId: () => lastAgent()?.sessionId ?? null,
+                      active: () => workspaceMode() === 'rooms',
+                      visible: () => !settingsOpened() && workspaceMode() === 'rooms',
+                      blocked,
+                      sidebarExpanded,
+                      setSidebarExpanded: sidebarExpanded.set,
+                      openSession: (id) => void openSession(id),
+                      openSettings: () => shell.openSettings(),
+                      modeSwitch,
+                      flushSessionDraft,
+                      sessionRemoved,
+                      sessionChanged,
+                      attach(handle) {
+                        attached = handle;
+                        roomWorkspace.set(handle);
+                      },
+                    });
                   }}
                 </Each>
               </If>
