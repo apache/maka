@@ -38,9 +38,10 @@ import { LOADING_DELAY_MS, LoadingState } from './Loading';
 import { tr } from './locale';
 import { C, durations, easeOut } from './ui';
 
-export function BrandBootState() {
-  if (platform.idiom === 'terminal') return <LoadingState />;
-  const shown = delayed(() => true, LOADING_DELAY_MS);
+export function BrandBootState(props?: { delay?: number }) {
+  if (platform.idiom === 'terminal') return <LoadingState delay={props?.delay} />;
+  const ms = props?.delay ?? LOADING_DELAY_MS;
+  const shown = ms <= 0 ? () => true : delayed(() => true, ms);
   const size = 40;
   return (
     <If when={shown()}>

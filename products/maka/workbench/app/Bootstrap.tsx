@@ -33,7 +33,11 @@ import { Button, C, controlStyle, fontSizes, lineWidth, quietFocusStyle } from '
 import { DesktopLeaseDialog } from './DesktopLeaseDialog';
 import { openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { BootOverlay, BrandBootState } from './BootOverlay';
-import { isWorkbenchBootReady, subscribeWorkbenchBootReady } from './bootRevealCore';
+import {
+  isWorkbenchBootReady,
+  setWorkbenchBootReady,
+  subscribeWorkbenchBootReady,
+} from './bootRevealCore';
 import { nativeDesktop } from './nativeDesktop';
 
 function Bootstrap() {
@@ -49,7 +53,11 @@ function Bootstrap() {
   initializeSidebarPreferences();
   const plugins = createPlugins();
   const workbenchReady = signal(isWorkbenchBootReady());
-  cleanup(subscribeWorkbenchBootReady((ready) => workbenchReady.set(ready)));
+  const unsubscribeBootReady = subscribeWorkbenchBootReady((ready) => workbenchReady.set(ready));
+  cleanup(() => {
+    unsubscribeBootReady();
+    setWorkbenchBootReady(false);
+  });
   const overlayDismissed = signal(false);
   const bootError = () =>
     plugins.runtime.updateError() !== null ||
@@ -63,7 +71,29 @@ function Bootstrap() {
         of={plugins.rootContribution() ? [plugins.rootContribution()!] : []}
         key={(item) => item.key}
       >
-        {(item) => renderContribution(plugins, item(), { sessionId: null }, { loading: false })}
+        {(item) =>
+          renderContribution(
+            plugins,
+            item(),
+            { sessionId: null },
+            {
+              loading: () => (
+                <If when={overlayDismissed() && !bootError()}>
+                  <View
+                    style={{
+                      flex: 1,
+                      justifyContent: 'center',
+                      alignItems: 'center',
+                      backgroundColor: C.background,
+                    }}
+                  >
+                    <BrandBootState delay={0} />
+                  </View>
+                </If>
+              ),
+            },
+          )
+        }
       </Each>
       <If when={!plugins.rootContribution()}>
         <View
@@ -83,7 +113,7 @@ function Bootstrap() {
               !plugins.runtime.ready()
             }
           >
-            <BrandBootState />
+            <BrandBootState delay={0} />
           </If>
           <If when={plugins.runtime.updateError() !== null || plugins.runtime.ready()}>
             <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.secondary }}>

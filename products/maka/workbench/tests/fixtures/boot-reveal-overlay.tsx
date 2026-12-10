@@ -23,13 +23,14 @@ import type {
   UiInstance,
 } from '../../../../../packages/plugin-sdk/src/generated/runtime.js';
 import type { UiModule } from '../../../../../packages/plugin-sdk/src/workbench.js';
-import { BootOverlay } from '../../app/BootOverlay';
+import { BootOverlay, BrandBootState } from '../../app/BootOverlay';
 import {
   isWorkbenchBootReady,
   setWorkbenchBootReady,
   subscribeWorkbenchBootReady,
   type BootRevealReason,
 } from '../../app/bootRevealCore';
+import { delayed } from '../../app/delayed';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { createPlugins } from '../../app/plugins/registry';
 import { PluginInstances, renderContribution } from '../../app/plugins/RuntimeView';
@@ -46,9 +47,18 @@ function Fixture() {
   const retries = signal(0);
   const typed = signal('');
   const dismissed = signal<BootRevealReason | 'none'>('none');
+  const overlayDismissed = () => dismissed() !== 'none';
   const injectedError = signal(false);
 
+  // Probe for delayed() boolean memoization under high-frequency object churn.
+  const workerFrame = signal<{ activity: 'idle' | 'working'; seq: number }>({
+    activity: 'idle',
+    seq: 0,
+  });
+  const delayedShown = delayed(() => workerFrame().activity === 'working', 200);
+
   let resolveRootModule: ((mod: UiModule<import('nsh').JSX.Element>) => void) | null = null;
+  let rejectRootModule: ((reason: unknown) => void) | null = null;
   let watchWaiter: ((source: Source | null) => void) | null = null;
 
   const rootInstance: UiInstance = {
@@ -118,8 +128,9 @@ function Fixture() {
       };
     },
     async loadUiModule(_moduleId: string) {
-      return new Promise<UiModule<import('nsh').JSX.Element>>((resolve) => {
+      return new Promise<UiModule<import('nsh').JSX.Element>>((resolve, reject) => {
         resolveRootModule = resolve;
+        rejectRootModule = reject;
       });
     },
     async bindUi() {
@@ -143,8 +154,11 @@ function Fixture() {
 
   const plugins = createPlugins(mockApp as unknown as Parameters<typeof createPlugins>[0], true);
   const workbenchReady = signal(isWorkbenchBootReady());
-  cleanup(subscribeWorkbenchBootReady((ready) => workbenchReady.set(ready)));
-  cleanup(() => setWorkbenchBootReady(false));
+  const unsubscribeBootReady = subscribeWorkbenchBootReady((ready) => workbenchReady.set(ready));
+  cleanup(() => {
+    unsubscribeBootReady();
+    setWorkbenchBootReady(false);
+  });
 
   const bootError = () =>
     injectedError() ||
@@ -154,16 +168,28 @@ function Fixture() {
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: C.background }}>
-      <View style={{ flexDirection: 'row', gap: 6, padding: 6 }}>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, padding: 6 }}>
         <Button
           accessibilityLabel="Resolve Root Plugin"
           onPress={() => {
             const resolve = resolveRootModule;
             resolveRootModule = null;
+            rejectRootModule = null;
             resolve?.(rootModule);
           }}
         >
           <Text>Resolve</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Reject Root Plugin"
+          onPress={() => {
+            const reject = rejectRootModule;
+            resolveRootModule = null;
+            rejectRootModule = null;
+            reject?.(new Error('Root bundle failed to load'));
+          }}
+        >
+          <Text>Reject</Text>
         </Button>
         <Button
           accessibilityLabel="Report Workbench Ready"
@@ -174,10 +200,23 @@ function Fixture() {
         <Button accessibilityLabel="Trigger Boot Error" onPress={() => injectedError.set(true)}>
           <Text>Error</Text>
         </Button>
+        <Button
+          accessibilityLabel="Churn Working Frame"
+          onPress={() => workerFrame.set({ activity: 'working', seq: workerFrame().seq + 1 })}
+        >
+          <Text>Churn</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Set Worker Idle"
+          onPress={() => workerFrame.set({ activity: 'idle', seq: workerFrame().seq + 1 })}
+        >
+          <Text>Idle</Text>
+        </Button>
         <Text>{'dismissed:' + dismissed()}</Text>
         <Text>{'clicks:' + clicks()}</Text>
         <Text>{'retries:' + retries()}</Text>
         <Text>{'typed:' + typed()}</Text>
+        <Text>{'delayed-shown:' + delayedShown()}</Text>
       </View>
       <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
         <PluginInstances plugins={plugins} />
@@ -185,7 +224,29 @@ function Fixture() {
           of={plugins.rootContribution() ? [plugins.rootContribution()!] : []}
           key={(item) => item.key}
         >
-          {(item) => renderContribution(plugins, item(), { sessionId: null }, { loading: false })}
+          {(item) =>
+            renderContribution(
+              plugins,
+              item(),
+              { sessionId: null },
+              {
+                loading: () => (
+                  <If when={overlayDismissed() && !bootError()}>
+                    <View
+                      style={{
+                        flex: 1,
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        backgroundColor: C.background,
+                      }}
+                    >
+                      <BrandBootState delay={0} />
+                    </View>
+                  </If>
+                ),
+              },
+            )
+          }
         </Each>
         <If when={injectedError()}>
           <View style={{ padding: 16 }}>

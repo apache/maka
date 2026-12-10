@@ -1068,8 +1068,13 @@ function App(
     roots,
     checkConnections,
   );
+  const fallbackMainViewReady = () =>
+    rootsLoaded() &&
+    (activatingWsl() !== null ||
+      (!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()) ||
+      (selected() === null && !isLocal()));
   effect(() => {
-    if (!rootCatalog.merged().loading && activeViewOwner() !== null) {
+    if (!rootCatalog.merged().loading && (activeViewOwner() !== null || fallbackMainViewReady())) {
       setWorkbenchBootReady(true);
     }
   });

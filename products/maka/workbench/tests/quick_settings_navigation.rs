@@ -593,3 +593,75 @@ fn boot_overlay_supports_terminal_idiom_and_unmounts_immediately_on_ready() {
     app.press("role:button[Main Action]").unwrap();
     app.wait_for("text:clicks:1").unwrap();
 }
+
+#[test]
+fn boot_overlay_timeout_with_slow_root_plugin_keeps_fallback_boot_state_until_loaded() {
+    let mut app = boot_reveal_app(Idiom::Desktop);
+
+    // Root plugin stays pending past the 1200ms hard timeout + fade:
+    // overlay dismisses, and the gated root loading fallback keeps BrandBootState visible (never blank).
+    app.run_for(Duration::from_millis(1500)).unwrap();
+    app.wait_for("text:dismissed:timeout").unwrap();
+    assert_eq!(app.screen().matches("text:root-mounted"), Ok(false));
+    assert_eq!(app.screen().matches("role:progressbar[Loading…]"), Ok(true));
+
+    // Once the slow root plugin finally resolves, root UI mounts and progressbar clears.
+    app.press("role:button[Resolve Root Plugin]").unwrap();
+    app.wait_for("text:root-mounted").unwrap();
+    assert_eq!(
+        app.screen().matches("role:progressbar[Loading…]"),
+        Ok(false)
+    );
+    app.press("role:button[Main Action]").unwrap();
+    app.wait_for("text:clicks:1").unwrap();
+}
+
+#[test]
+fn boot_overlay_root_plugin_failure_and_retry_shows_boot_state_instead_of_blank() {
+    let mut app = boot_reveal_app(Idiom::Desktop);
+    app.run_for(Duration::from_millis(260)).unwrap();
+
+    // Failing root plugin load immediately dismisses the boot overlay and surfaces PluginError Retry.
+    app.press("role:button[Reject Root Plugin]").unwrap();
+    app.wait_for("text:dismissed:error").unwrap();
+    app.wait_for("role:button[Retry]").unwrap();
+    assert_eq!(
+        app.screen().matches("role:progressbar[Loading…]"),
+        Ok(false)
+    );
+
+    // Pressing Retry re-enters loading state: gated fallback renders BrandBootState immediately (no blank screen).
+    app.press("role:button[Retry]").unwrap();
+    app.wait_for("role:progressbar[Loading…]").unwrap();
+
+    // Resolving on retry mounts root UI cleanly.
+    app.press("role:button[Resolve Root Plugin]").unwrap();
+    app.wait_for("text:root-mounted").unwrap();
+    assert_eq!(
+        app.screen().matches("role:progressbar[Loading…]"),
+        Ok(false)
+    );
+    app.press("role:button[Main Action]").unwrap();
+    app.wait_for("text:clicks:1").unwrap();
+}
+
+#[test]
+fn delayed_signal_does_not_starve_under_high_frequency_object_churn() {
+    let mut app = boot_reveal_app(Idiom::Desktop);
+    app.wait_for("text:delayed-shown:false").unwrap();
+
+    // Emit fresh { activity: 'working', seq } objects every 50ms across 250ms (> 200ms delay).
+    // Boolean memoization via computed() must prevent effect re-runs from restarting the timer.
+    for step in 0..5 {
+        app.press("role:button[Churn Working Frame]").unwrap();
+        app.run_for(Duration::from_millis(50)).unwrap();
+        if step < 3 {
+            assert_eq!(app.screen().matches("text:delayed-shown:false"), Ok(true));
+        }
+    }
+    app.wait_for("text:delayed-shown:true").unwrap();
+
+    // Turning inactive clears delayed() immediately without waiting.
+    app.press("role:button[Set Worker Idle]").unwrap();
+    app.wait_for("text:delayed-shown:false").unwrap();
+}
