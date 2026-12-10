@@ -211,6 +211,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(
             view()
                 .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
                 .w(px(40.0))
                 .h(px(40.0))
                 .on_press(|| {}),
@@ -854,6 +857,93 @@ fn without_cleanable_delete_and_backspace_keep_the_value() {
         "the keys cleared a value that is not cleanable"
     );
     assert!(before.contains("2026-10-14"), "{before}");
+}
+
+#[test]
+fn delete_and_backspace_on_empty_date_picker_do_not_emit_change() {
+    for controlled in [false, true] {
+        for range in [false, true] {
+            let mut app = start(HarnessProps {
+                controlled,
+                range,
+                ..props()
+            });
+            assert!(!app.shows("Clear"), "nothing to clear");
+            app.press_key("tab").unwrap();
+            app.press_key("delete").unwrap();
+            app.press_key("backspace").unwrap();
+            app.settle();
+            assert_eq!(
+                app.log(),
+                "",
+                "controlled={controlled} range={range}: empty picker emitted on Delete/Backspace"
+            );
+            // Return opens the popup, proving the trigger had focus above.
+            app.press_key("enter").unwrap();
+            app.see("prev");
+            if range {
+                app.press("label:2026-10-20").unwrap();
+                app.see("10-20*");
+                app.press("label:2026-10-22").unwrap();
+            } else {
+                app.press("label:2026-10-14").unwrap();
+            }
+            app.closed();
+            app.see("Clear");
+            let (first_key, second_key, expected_clear) = if range {
+                ("delete", "backspace", "-..-")
+            } else {
+                ("backspace", "delete", "-")
+            };
+            app.press_key(first_key).unwrap();
+            app.wait_for_gone("text:Clear", Duration::from_secs(5))
+                .unwrap();
+            let after_clear = app.log();
+            assert!(
+                after_clear.ends_with(&format!("open:false:Select {expected_clear}")),
+                "controlled={controlled} range={range}: {after_clear}"
+            );
+            // Pressing Delete or Backspace again after clearing is a no-op.
+            app.press_key(first_key).unwrap();
+            app.press_key(second_key).unwrap();
+            app.settle();
+            assert_eq!(
+                app.log(),
+                after_clear,
+                "controlled={controlled} range={range}: second clear emitted another change"
+            );
+        }
+    }
+}
+
+#[test]
+fn delete_and_backspace_still_clear_a_partial_range_once() {
+    let mut app = start(HarnessProps {
+        controlled: true,
+        holds_start: true,
+        range: true,
+        ..props()
+    });
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    app.see("prev");
+    app.press("label:2026-10-20").unwrap();
+    app.see("10-20*");
+    app.press_key("escape").unwrap();
+    app.closed();
+    app.see("Clear");
+    app.press_key("backspace").unwrap();
+    app.wait_for_gone("text:Clear", Duration::from_secs(5))
+        .unwrap();
+    let after_clear = app.log();
+    assert_eq!(
+        after_clear,
+        "open:true:TriggerPress start:2026-10-20..- cancel open:false:Cancel -..-"
+    );
+    app.press_key("backspace").unwrap();
+    app.press_key("delete").unwrap();
+    app.settle();
+    assert_eq!(app.log(), after_clear);
 }
 
 #[test]

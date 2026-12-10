@@ -952,7 +952,7 @@ While it moves, the view draws above the views around it, then goes back to its 
 
 Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. With reduced motion the new view is placed at once. Views without a key cost nothing.
 
-When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the new view fades in and its corners go from the old view's radius to its own, and the old view fades out as its frame moves onto the new bounds (its content keeps its own layout). The old view fades and moves only when it is the view removed; when its parent goes with it, it leaves with the parent.
+When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the new view fades in and its corners go from the old view's radius to its own, and the old view fades out as its frame moves onto the new bounds (its content keeps its own layout). The old view shows from the first frame where it was, above the views around it, even when it goes with a parent that is removed, so one of the two ends always shows.
 
 ```tsx tabs
 <View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;

@@ -11,6 +11,7 @@ mod fetch;
 #[cfg(feature = "browser-tests")]
 mod fixtures;
 mod gesture;
+mod handles;
 mod keymap;
 mod modules;
 mod protocol;
@@ -128,7 +129,7 @@ impl Runtime {
             900..=906 => self.standard.call(op, args),
             700..=702 => self.gestures.call(&self.bindings, op, args),
             313..=315 => self.dom.call(op, args),
-            600..=605 => canvas::call(&self.bindings, op, args),
+            600..=606 => canvas::call(&self.bindings, op, args),
             500..=507 => self.animation.call(&self.bindings, op, args),
             450..=451 => keymap::call(&self.bindings, op, args),
             310..=312 => self.rows.call(op, args),
@@ -178,11 +179,17 @@ impl Runtime {
             }
             200 => {
                 let registries = self.registries.borrow().clone();
-                self.modules.describe(if registries.is_empty() {
-                    nsh_core::runtime::registries()
+                if registries.is_empty() {
+                    let fallback: Vec<_> = nsh_core::runtime::registries()
+                        .iter()
+                        .cloned()
+                        .chain(crate::fs_registry())
+                        .chain(crate::audio_registry())
+                        .collect();
+                    self.modules.describe(&fallback)
                 } else {
-                    &registries
-                })
+                    self.modules.describe(&registries)
+                }
             }
             402 => {
                 use nsh_core::element::Token;
@@ -452,19 +459,33 @@ pub(crate) extern "C" fn nsh_browser_initialize() {
     let previous = REACTIVE.with(|slot| slot.borrow_mut().replace(Rc::new(Runtime::default())));
     drop(previous);
     #[cfg(feature = "browser-tests")]
-    REACTIVE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .unwrap()
-            .registries
-            .borrow_mut()
-            .extend(
-                nsh_core::runtime::registries()
-                    .iter()
-                    .cloned()
-                    .chain([fixtures::registry()]),
-            );
-    });
+    {
+        crate::nsh_feature_audio();
+        REACTIVE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .unwrap()
+                .registries
+                .borrow_mut()
+                .extend(
+                    nsh_core::runtime::registries()
+                        .iter()
+                        .cloned()
+                        .chain(crate::fs_registry())
+                        .chain(crate::audio_registry())
+                        .chain([fixtures::registry()]),
+                );
+        });
+    }
+}
+
+/// Attaches the host virtual filesystem to the running browser host when
+/// `nsh_std_fs` loads lazily after startup.
+pub(crate) fn set_filesystem(fs: Option<std::sync::Arc<dyn nsh_core::filesystem::FileSystem>>) {
+    let Some(runtime) = REACTIVE.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    runtime.bindings.system.borrow_mut().filesystem = fs;
 }
 
 /// Serves `ui_sets` (grown by a gate called after the app started) to

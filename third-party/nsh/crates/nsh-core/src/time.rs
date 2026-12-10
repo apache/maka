@@ -129,6 +129,18 @@ impl Clock {
         self.manual_state().is_some_and(|m| m.frames)
     }
 
+    /// Stops a clock's moving with the display's frames, or starts it
+    /// again ([`Clock::with_frames`]): the engine does it as a test holds
+    /// the app's clock (`nsh test`'s `clock.pause()`), which stops it, and
+    /// lets it move on `clock.resume()`. Nothing on the system's clock.
+    /// Not for apps: a test's hold of the clock is the engine's to take.
+    #[doc(hidden)]
+    pub fn move_with_frames(&self, frames: bool) {
+        if let Some(mut m) = self.manual_state() {
+            m.frames = frames;
+        }
+    }
+
     /// Whether it is manual.
     pub fn is_manual(&self) -> bool {
         self.0.is_some()
@@ -371,6 +383,23 @@ mod tests {
             (clock.unix_ms(), clock.now()),
             (5_000.0, start + Duration::from_millis(30))
         );
+    }
+
+    #[test]
+    fn a_clock_that_moves_with_frames_stops_and_starts_again_as_told() {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH).with_frames();
+        let start = clock.now();
+        assert!(clock.moves_with_frames());
+        // A test holds it, and lets it go: where it stands does not change.
+        clock.move_with_frames(false);
+        assert!(!clock.moves_with_frames());
+        assert_eq!(clock.now(), start);
+        clock.move_with_frames(true);
+        assert!(clock.moves_with_frames());
+        assert_eq!(clock.now(), start);
+        // The system's clock is not one to hold.
+        Clock::default().move_with_frames(false);
+        assert!(!Clock::default().moves_with_frames());
     }
 
     #[test]

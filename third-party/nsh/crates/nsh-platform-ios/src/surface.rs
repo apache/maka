@@ -43,7 +43,7 @@ use objc2_ui_kit::{
 };
 
 use crate::{
-    image::AssetBase,
+    image::{AssetBase, Trim},
     mount::{Mounter, SharedMounter},
     text::CoreTextEngine,
 };
@@ -196,6 +196,9 @@ pub(crate) struct RootViewIvars {
     fonts: RefCell<Vec<Vec<u8>>>,
     /// Keyboard notification registrations.
     observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+    /// The running app's image caches, which the process's memory observer
+    /// trims too ([`crate::system::observe_memory`]).
+    images: crate::system::SurfaceImages,
     /// Links that came before the engine started ([`Surface::url_scheme`]).
     url_schemes: RefCell<Vec<String>>,
     /// Whether scroll views make their content's views only near their
@@ -451,6 +454,7 @@ impl RootView {
             host_tokens: RefCell::new(None),
             fonts: RefCell::new(Vec::new()),
             observers: RefCell::new(Vec::new()),
+            images: Default::default(),
             url_schemes: RefCell::new(Vec::new()),
             content_culling: Cell::new(content_culling),
             #[cfg(feature = "dev")]
@@ -817,6 +821,14 @@ impl RootView {
                     target.keyboard().clear();
                 }
                 view.publish_environment();
+                // Nothing of the surface shows until it comes back: its
+                // decoded images no view holds only add to what the
+                // system weighs when it ends background apps. The app's
+                // own background (every surface's) is the process's memory
+                // observer's to trim, before the caches all surfaces share.
+                if state == Lifecycle::Background && of_scene {
+                    view.trim_images(Trim::Background);
+                }
             }
         });
         // SAFETY: immutable UIKit constants.
@@ -844,6 +856,14 @@ impl RootView {
                     &block,
                 )
             });
+        }
+    }
+
+    /// Lets go of the images the surface keeps only to show them faster
+    /// ([`crate::image::ImageCaches::trim`]); what its views show stays.
+    fn trim_images(&self, trim: Trim) {
+        if let Some(caches) = self.ivars().images.borrow().as_ref() {
+            caches.trim(trim);
         }
     }
 
@@ -1216,6 +1236,7 @@ impl RootView {
         }
         // The app's downloaded images go through its disk cache.
         installed.set_image_cache(engine.image_cache());
+        *self.ivars().images.borrow_mut() = Some(installed.image_caches());
         if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
             installed.measure();
         }
@@ -1233,6 +1254,7 @@ impl RootView {
 
     /// Stops the engine and removes all native views.
     fn stop(&self) {
+        self.ivars().images.borrow_mut().take();
         let running = self.ivars().running.borrow_mut().take();
         if let Some(Running { engine, mounter }) = running {
             drop(engine);
@@ -1380,6 +1402,7 @@ impl Surface {
         let view = RootView::new(mtm, frame, app.into(), options);
         RootView::observe_keyboard(&view);
         RootView::observe_lifecycle(&view);
+        crate::system::observe_memory(&view.ivars().images);
         RootView::observe_time_zone(&view);
         RootView::observe_locale(&view);
         RootView::observe_network(&view);

@@ -209,12 +209,7 @@ impl ResolvedPos {
 
     /// The position of the child `index` of the node at `depth`.
     pub fn pos_at_index(&self, index: usize, depth: usize) -> usize {
-        let node = self.node(depth);
-        let mut pos = self.start(depth);
-        for i in 0..index {
-            pos += node.child(i).node_size();
-        }
-        pos
+        self.start(depth) + self.node(depth).content().offset_at(index)
     }
 
     /// The marks text inserted here gets: those of the text before (after

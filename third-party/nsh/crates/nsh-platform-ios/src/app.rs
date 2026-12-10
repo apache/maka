@@ -11,7 +11,8 @@ use objc2::{
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
-    NSBundle, NSObject, NSObjectProtocol, NSSet, NSString, NSURL, NSUserActivity,
+    NSBundle, NSDictionary, NSObject, NSObjectProtocol, NSSet, NSString, NSURL, NSUserActivity,
+    ns_string,
 };
 use objc2_ui_kit::{
     UIApplication, UIApplicationDelegate, UIColor, UIInterfaceOrientationMask, UIResponder,
@@ -203,7 +204,9 @@ define_class!(
     /// and takes the orientations of the page shown.
     #[unsafe(super(UIViewController, UIResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Cell<Color>]
+    /// The backdrop the app set last; none while the window still shows the
+    /// launch screen's color, before the app's first frame.
+    #[ivars = Cell<Option<Color>>]
     pub(crate) struct RootController;
 
     impl RootController {
@@ -235,15 +238,17 @@ define_class!(
 
 impl RootController {
     fn install(window: &UIWindow) -> Retained<UIView> {
-        let this = Self::alloc(window.mtm()).set_ivars(Cell::new(WHITE_BACKDROP));
+        let this = Self::alloc(window.mtm()).set_ivars(Cell::new(None));
         // SAFETY: the superclass's designated initializer, without a nib.
         let controller: Retained<Self> = unsafe {
             msg_send![super(this), initWithNibName: None::<&NSString>, bundle: None::<&NSBundle>]
         };
         controller.apply_appearance(window, crate::system::appearance());
         let root = controller.view().expect("view controller has a view");
-        // A surface without a background still draws black text by default.
-        let background = UIColor::whiteColor();
+        // The launch screen's color until the app's first frame sets a
+        // backdrop, so launching goes from the launch screen to the app
+        // without a flash (in dark mode too: the color has both variants).
+        let background = launch_background().unwrap_or_else(UIColor::whiteColor);
         root.setBackgroundColor(Some(&background));
         window.setBackgroundColor(Some(&background));
         window.setRootViewController(Some(&controller));
@@ -259,8 +264,9 @@ impl RootController {
     }
 
     pub(crate) fn set_backdrop(&self, window: &UIWindow, color: Option<Color>) {
+        // A surface without a background still draws black text by default.
         let color = color.unwrap_or(WHITE_BACKDROP);
-        if self.ivars().replace(color) == color {
+        if self.ivars().replace(Some(color)) == Some(color) {
             return;
         }
         let background = if color == WHITE_BACKDROP {
@@ -274,10 +280,31 @@ impl RootController {
         window.setBackgroundColor(Some(&background));
     }
 
+    /// Whether the window still shows the launch screen's color: the app
+    /// has set no backdrop yet.
+    pub(crate) fn shows_launch_color(&self) -> bool {
+        self.ivars().get().is_none()
+    }
+
     pub(crate) fn apply_appearance(&self, window: &UIWindow, style: UIUserInterfaceStyle) {
         window.setOverrideUserInterfaceStyle(style);
         self.setOverrideUserInterfaceStyle(style);
     }
+}
+
+/// The color of the app's launch screen: the asset its Info.plist names in
+/// `UILaunchScreen` (`UIColorName`, which `nsh package` writes for `nsh.json`
+/// `ios.launchScreen.background`), with its light and dark variants.
+fn launch_background() -> Option<Retained<UIColor>> {
+    let screen = NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(ns_string!("UILaunchScreen"))?
+        .downcast::<NSDictionary>()
+        .ok()?;
+    let name = screen
+        .objectForKey(ns_string!("UIColorName"))?
+        .downcast::<NSString>()
+        .ok()?;
+    UIColor::colorNamed(&name)
 }
 
 /// Hands the address `activity` carries ([`nsh_platform_apple::handoff`])
@@ -443,6 +470,12 @@ mod tests {
         }
 
         let controller = controller.downcast::<RootController>().unwrap();
+        // The first frame without a background of the app's own leaves the
+        // launch screen's color for white.
+        assert!(controller.shows_launch_color());
+        controller.set_backdrop(&window, None);
+        assert!(!controller.shows_launch_color());
+        assert_backdrop(&UIColor::whiteColor());
         for color in [Color::BLACK, Color::rgba(242, 242, 247, 255)] {
             controller.set_backdrop(&window, Some(color));
             let (r, g, b, a) = color.to_f64();

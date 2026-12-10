@@ -116,6 +116,7 @@ pub struct Admission {
     pub(crate) contents: Vec<ContentBlob>,
     pub(crate) queue: Option<crate::queue::Consume>,
     pub(crate) guard: Option<Arc<dyn AdmissionGuard>>,
+    pub(crate) goal_completion_owner: Option<String>,
 }
 impl Admission {
     pub fn new(spec: RunSpec, at: UnixMillis, contents: Vec<ContentBlob>) -> Self {
@@ -135,6 +136,7 @@ impl Admission {
             contents,
             queue: None,
             guard: None,
+            goal_completion_owner: None,
         }
     }
     /// Inert post-admission projection, not a receipt or a reservation. Only expose
@@ -160,6 +162,10 @@ impl Admission {
     }
     pub fn with_queue(mut self, consume: crate::queue::Consume) -> Self {
         self.queue = Some(consume);
+        self
+    }
+    pub fn with_goal_completion_owner(mut self, owner: String) -> Self {
+        self.goal_completion_owner = Some(owner);
         self
     }
     pub fn run(&self) -> RunId {
@@ -1552,6 +1558,7 @@ impl Statement for Admit {
             error,
             StoreError::InvalidTransition(_)
                 | StoreError::EventConflict
+                | StoreError::SessionBusy
                 | StoreError::RevisionConflict { .. }
         )
     }

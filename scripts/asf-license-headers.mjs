@@ -173,6 +173,7 @@ const upstreamFiles = new Set(
     'image-webp',
     'termina',
     'nsh',
+    'nsh-system-controls',
     'playwright',
   ].flatMap((project) =>
     Object.keys(

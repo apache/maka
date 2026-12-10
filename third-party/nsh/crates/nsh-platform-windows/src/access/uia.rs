@@ -21,20 +21,30 @@ use std::{mem::ManuallyDrop, rc::Rc};
 use nsh_core::{AccessibilityCurrent, Checked, Command, NodeId, Points, ROOT_ID, ViewKind};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, VARIANT_FALSE, VARIANT_TRUE, WPARAM},
+        Foundation::{
+            E_OUTOFMEMORY, HWND, LPARAM, LRESULT, POINT, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
+        },
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
         System::{
             Com::SAFEARRAY,
             Ole::{SafeArrayCreateVector, SafeArrayPutElement},
-            Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VariantClear},
+            Variant::{
+                VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VT_UNKNOWN, VariantClear,
+            },
         },
         UI::Accessibility::*,
     },
-    core::{BOOL, BSTR, Error, HRESULT, IUnknown, IUnknownImpl, PCWSTR, Result, implement},
+    core::{
+        BOOL, BSTR, Error, HRESULT, IUnknown, IUnknownImpl, Interface, PCWSTR, Result, implement,
+    },
 };
 
 use super::{Control, Exposed, Part, part, toggled};
-use crate::{geom::Mat4, surface::Surface, view::NshView};
+use crate::{
+    geom::Mat4,
+    surface::Surface,
+    view::{NshView, ViewState},
+};
 
 // --- VARIANTs --------------------------------------------------------------
 
@@ -95,6 +105,30 @@ impl Var {
 
     fn opt_str(v: Option<&str>) -> Var {
         v.map_or_else(Var::empty, Var::str)
+    }
+
+    /// A ControllerFor property owns a SAFEARRAY of provider references.
+    fn providers(providers: &[IRawElementProviderSimple]) -> Result<Var> {
+        if providers.is_empty() {
+            return Ok(Var::empty());
+        }
+        let mut var = Var::empty();
+        // SAFETY: the VARIANT owns the array before the first insertion,
+        // so its Drop also clears partially filled arrays on error.
+        unsafe {
+            let array = SafeArrayCreateVector(VT_UNKNOWN, 0, providers.len() as u32);
+            if array.is_null() {
+                return Err(Error::from_hresult(E_OUTOFMEMORY));
+            }
+            let inner = &mut *var.0.Anonymous.Anonymous;
+            inner.vt = VT_ARRAY | VT_UNKNOWN;
+            inner.Anonymous.parray = array;
+            for (index, provider) in providers.iter().enumerate() {
+                // VT_UNKNOWN takes the interface pointer itself and AddRefs it.
+                SafeArrayPutElement(array, &(index as i32), provider.as_raw())?;
+            }
+        }
+        Ok(var)
     }
 
     /// Hands the value over (UIA frees it).
@@ -472,6 +506,22 @@ pub(super) fn changed(surface: &Rc<Surface>, view: &NshView, old: &Exposed, new:
             Var::f64(now as f64),
         );
     }
+    if old.controls != new.controls
+        && let Ok(val) = controller_for(surface.key(), &new.controls)
+    {
+        property_changed(&p, UIA_ControllerForPropertyId, Var::empty(), val);
+    }
+}
+
+/// Exposed UIA providers for `controls`, in declaration order.
+fn controller_for(key: u64, controls: &[NodeId]) -> Result<Var> {
+    let providers: Vec<_> = controls
+        .iter()
+        .copied()
+        .filter_map(|id| target(key, id).ok())
+        .map(|t| simple(key, Some(&t.view)))
+        .collect();
+    Var::providers(&providers)
 }
 
 /// ARIA's `aria-current` and `aria-invalid` as browsers expose them
@@ -828,6 +878,37 @@ fn percent(offset: f32, max: f32) -> f64 {
     }
 }
 
+/// Whether an element with view state `s` exposes UIA pattern `pattern`.
+fn supports_pattern(s: &ViewState, pattern: UIA_PATTERN_ID) -> bool {
+    let a = &s.props.accessibility;
+    let Part::Element(control) = part(s) else {
+        return false;
+    };
+    match pattern {
+        UIA_InvokePatternId => {
+            // Checkable menu items keep Invoke beside Toggle, per Microsoft's
+            // MenuItem control-type guidance, so UIA clients and the
+            // LegacyIAccessible bridge can invoke every enabled item.
+            (toggled(a).is_none() || control == Control::MenuItem)
+                && (s.events.contains(nsh_core::EventKind::Press)
+                    || a.actions.iter().any(|x| &*x.name == "activate"))
+        }
+        UIA_TogglePatternId => toggled(a).is_some(),
+        UIA_ExpandCollapsePatternId => a.state.expanded.is_some(),
+        UIA_SelectionItemPatternId => {
+            a.state.selected
+                || matches!(
+                    control,
+                    Control::TabItem | Control::RadioButton | Control::ListItem | Control::TreeItem
+                )
+        }
+        UIA_RangeValuePatternId => super::range_of(a, control).is_some(),
+        UIA_ValuePatternId => s.kind == ViewKind::Input,
+        UIA_ScrollPatternId => s.scroll.is_some(),
+        _ => false,
+    }
+}
+
 impl IRawElementProviderSimple_Impl for Element_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
         Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
@@ -835,36 +916,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         let t = self.target()?;
-        let supported = {
-            let s = t.view.state();
-            let a = &s.props.accessibility;
-            let Part::Element(control) = part(&s) else {
-                return none();
-            };
-            match pattern {
-                UIA_InvokePatternId => {
-                    toggled(a).is_none()
-                        && (s.events.contains(nsh_core::EventKind::Press)
-                            || a.actions.iter().any(|x| &*x.name == "activate"))
-                }
-                UIA_TogglePatternId => toggled(a).is_some(),
-                UIA_ExpandCollapsePatternId => a.state.expanded.is_some(),
-                UIA_SelectionItemPatternId => {
-                    a.state.selected
-                        || matches!(
-                            control,
-                            Control::TabItem
-                                | Control::RadioButton
-                                | Control::ListItem
-                                | Control::TreeItem
-                        )
-                }
-                UIA_RangeValuePatternId => super::range_of(a, control).is_some(),
-                UIA_ValuePatternId => s.kind == ViewKind::Input,
-                UIA_ScrollPatternId => s.scroll.is_some(),
-                _ => false,
-            }
-        };
+        let supported = supports_pattern(&t.view.state(), pattern);
         if supported {
             Ok(self.to_object().to_interface())
         } else {
@@ -881,6 +933,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
         let var = match property {
             UIA_ControlTypePropertyId => Var::i32(control_type(control).0),
             UIA_NamePropertyId => Var::opt_str(super::name_of(view).as_deref()),
+            UIA_ControllerForPropertyId => {
+                controller_for(self.key, &view.state().props.accessibility.controls)?
+            }
             UIA_LocalizedControlTypePropertyId => {
                 // A button with a pressed state is a toggle button, as
                 // browsers name ARIA's `aria-pressed`.
@@ -1605,6 +1660,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn controller_for_returns_the_direct_row_providers() {
+        use nsh_core::{AccessibilityRole as Role, MountItem, ViewProps};
+        use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetUBound};
+        let surface = Surface::new(Default::default());
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, name, role, ctrls) in [
+                (2, "Projects", Role::Button, &[4, 6][..]),
+                (4, "Design", Role::Row, &[6]),
+                (6, "Docs", Role::Row, &[]),
+            ] {
+                let mut props = ViewProps {
+                    test_id: Some(name.into()),
+                    ..Default::default()
+                };
+                (props.accessibility.role, props.accessibility.controls) = (role, ctrls.to_vec());
+                let mk = MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                };
+                let ins = MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                };
+                let vp = MountItem::ViewProps {
+                    id,
+                    props: Box::new(props),
+                };
+                for item in [mk, ins, vp] {
+                    m.apply(&surface, &item);
+                }
+            }
+        }
+        for (id, expected) in [(2, &["Design", "Docs"][..]), (4, &["Docs"])] {
+            let provider = simple(surface.key(), Some(&surface.view(id).unwrap()));
+            // SAFETY: GetPropertyValue initializes owned VARIANTs; SafeArrayGetElement AddRefs.
+            let got: Vec<String> = unsafe {
+                let val = Var(provider
+                    .GetPropertyValue(UIA_ControllerForPropertyId)
+                    .unwrap());
+                let inner = &*val.0.Anonymous.Anonymous;
+                assert_eq!(inner.vt, VT_ARRAY | VT_UNKNOWN);
+                let arr = inner.Anonymous.parray;
+                (0..=SafeArrayGetUBound(arr, 1).unwrap())
+                    .map(|i| {
+                        let mut item: Option<IUnknown> = None;
+                        SafeArrayGetElement(arr, &i, (&raw mut item).cast()).unwrap();
+                        let t: IRawElementProviderSimple = item.unwrap().cast().unwrap();
+                        let p = Var(t.GetPropertyValue(UIA_AutomationIdPropertyId).unwrap());
+                        let id = &*p.0.Anonymous.Anonymous;
+                        assert_eq!(id.vt, VT_BSTR);
+                        id.Anonymous.bstrVal.to_string()
+                    })
+                    .collect()
+            };
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
     fn aria_properties_name_current_and_invalid() {
         use nsh_core::AccessibilityState;
         assert_eq!(aria_properties(&AccessibilityState::default()), None);
@@ -1650,6 +1766,139 @@ mod tests {
         assert_eq!(percent(0.0, 0.0), UIA_ScrollPatternNoScroll);
         assert_eq!(view_size(100.0, 400.0), 25.0);
         assert_eq!(view_size(100.0, 0.0), 100.0);
+    }
+
+    /// Checkable menu items expose both Invoke and Toggle when activatable,
+    /// while checkboxes, switches and toggle buttons keep Toggle alone.
+    #[test]
+    fn checkable_menu_items_expose_invoke_and_toggle() {
+        use nsh_core::{
+            Accessibility, AccessibilityActionDef, AccessibilityRole as Role, AccessibilityState,
+            EventKind, ViewProps,
+        };
+
+        let make = |a: Accessibility, press: bool| {
+            let v = NshView::new(2, ViewKind::View);
+            {
+                let mut s = v.state_mut();
+                *s.props = ViewProps {
+                    accessibility: a,
+                    ..Default::default()
+                };
+                if press {
+                    s.events.set(EventKind::Press, true);
+                }
+            }
+            v
+        };
+
+        for (role, checked) in [
+            (Role::MenuItemCheckbox, Checked::False),
+            (Role::MenuItemRadio, Checked::True),
+        ] {
+            let v = make(
+                Accessibility {
+                    role,
+                    state: AccessibilityState {
+                        checked: Some(checked),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                true,
+            );
+            assert!(
+                supports_pattern(&v.state(), UIA_InvokePatternId),
+                "{role:?}"
+            );
+            assert!(
+                supports_pattern(&v.state(), UIA_TogglePatternId),
+                "{role:?}"
+            );
+        }
+
+        let by_action = make(
+            Accessibility {
+                role: Role::MenuItemCheckbox,
+                state: AccessibilityState {
+                    checked: Some(Checked::False),
+                    ..Default::default()
+                },
+                actions: vec![AccessibilityActionDef {
+                    name: "activate".into(),
+                    label: None,
+                }],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(supports_pattern(&by_action.state(), UIA_InvokePatternId));
+        assert!(supports_pattern(&by_action.state(), UIA_TogglePatternId));
+
+        let inactive = make(
+            Accessibility {
+                role: Role::MenuItemCheckbox,
+                state: AccessibilityState {
+                    checked: Some(Checked::False),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(!supports_pattern(&inactive.state(), UIA_InvokePatternId));
+        assert!(supports_pattern(&inactive.state(), UIA_TogglePatternId));
+
+        let plain = make(
+            Accessibility {
+                role: Role::Menuitem,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(supports_pattern(&plain.state(), UIA_InvokePatternId));
+        assert!(!supports_pattern(&plain.state(), UIA_TogglePatternId));
+
+        for (role, state) in [
+            (
+                Role::Checkbox,
+                AccessibilityState {
+                    checked: Some(Checked::False),
+                    ..Default::default()
+                },
+            ),
+            (
+                Role::Switch,
+                AccessibilityState {
+                    checked: Some(Checked::True),
+                    ..Default::default()
+                },
+            ),
+            (
+                Role::Button,
+                AccessibilityState {
+                    pressed: Some(Checked::True),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let v = make(
+                Accessibility {
+                    role,
+                    state,
+                    ..Default::default()
+                },
+                true,
+            );
+            assert!(
+                !supports_pattern(&v.state(), UIA_InvokePatternId),
+                "{role:?}"
+            );
+            assert!(
+                supports_pattern(&v.state(), UIA_TogglePatternId),
+                "{role:?}"
+            );
+        }
     }
 
     #[test]

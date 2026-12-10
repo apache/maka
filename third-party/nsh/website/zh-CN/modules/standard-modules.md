@@ -112,7 +112,7 @@ async function loadSettings(): Promise<string> {
 
 用户粘贴到输入框或拖放到视图上的文件，在应用本次运行期间可以按精确路径读取，不受 `read` 根目录限制：`onPaste` 或 `onFileDrop` 的处理函数在 `uris` 里收到它的 `file:` URL 之后，`readFile`、`stat`、`exists` 等 `read` 操作接受这个路径（URL 所指的路径或解析后的路径），与在选择器里选中的文件一样。只限这个路径：拖放的文件夹可以列出自身的条目，但其中的内容不授权；文件旁边的其他文件不授权；只是拖入（`onFileDragEnter`）不授权；也不授权任何 `write` 操作。收窄了 `fs.read` 的嵌入宿主同样会收窄这些路径。打开这个文件时不会列出它所在的文件夹，所以即使应用无权列出那个文件夹也能读取，例如在 macOS 上拖入的截图浮动缩略图。
 
-根目录可以是绝对路径、`${dataDir}`（宿主为此应用选定的数据目录）、`${pluginDir}`（应用目录）、`${homeDir}`，或相对于应用目录的路径。调用中的相对路径依次在每个授权根目录中解析。嵌入应用可以进一步缩小授权。每个操作都限定在其授权根目录之内，符号链接也是如此；绝对路径按书写形式检查，因此须通过根目录自身的路径（或其解析后的路径）访问，而不能经由根目录之外的符号链接。`lstat`、`readlink`、`exists`、`unlink`、`rename` 和 `rmdir` 作用于符号链接本身：目标不存在的符号链接 `exists` 为 `true`，`unlink` 删除链接并保留其目标。
+根目录可以是绝对路径、`${dataDir}`（宿主为此应用选定的数据目录）、`${pluginDir}`（应用目录）、`${homeDir}`、`${cacheDir}`（此应用的缓存目录，与 `cache_dir()` 相同；应用没有缓存目录时，例如 Web 或关闭磁盘缓存时，不授予任何权限），或相对于应用目录的路径。`"/"` 表示整个文件系统：在 Windows 上是所有本地磁盘（不含网络共享）。只有某个平台才有的绝对路径（Windows 上的 `C:/`、macOS 上的 `/Users`）在其他平台上不授予任何访问，`nsh check` 会对此给出警告。调用中的相对路径依次在每个授权根目录中解析。嵌入应用可以进一步缩小授权。每个操作都限定在其授权根目录之内，符号链接也是如此；绝对路径按书写形式检查，因此须通过根目录自身的路径（或其解析后的路径）访问，而不能经由根目录之外的符号链接。`lstat`、`readlink`、`exists`、`unlink`、`rename` 和 `rmdir` 作用于符号链接本身：目标不存在的符号链接 `exists` 为 `true`，`unlink` 删除链接并保留其目标。
 
 失败时的错误带有 Node 的错误属性：`code`（`ENOENT`、`EEXIST`、`ENOTDIR`、`EISDIR`、`ENOTEMPTY`、`ELOOP`、`EACCES`、`EPERM` 等；文本不是 UTF-8 时为 `EILSEQ`，超出读取上限时为 `ERR_FS_FILE_TOO_LARGE`）、`syscall` 和 `path`，因此可以用 `error.code === "ENOENT"` 判断文件不存在。授权范围之外的路径以 `ERR_ACCESS_DENIED` 拒绝，在 iOS 或 Android 上（这些平台的应用用 [`Storage`](./nsh.md#storage) 保存数据）的调用以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，参数错误（未知的编码或选项）以 `TypeError` 拒绝。
 
@@ -133,7 +133,7 @@ async function loadSettings(): Promise<string> {
 }
 ```
 
-命令须与 `process.execute` 完全一致：`git` 和 `/usr/bin/git` 是两项不同的授权。裸命令通过宿主 `PATH` 中的绝对目录解析；在 Windows 上，裸命令还会在其中匹配 `<name>.com` 和 `<name>.exe`。批处理文件（`.cmd`、`.bat`）通过 `cmd.exe` 运行：授权它的绝对路径（`C:\Windows\System32\cmd.exe`），并把 `/d`、`/c` 和脚本作为参数传入。子进程的环境是宿主的 `PATH`、`HOME`、`USERPROFILE`、`SystemRoot`、`TEMP`、`TMP`、`TMPDIR`、`LANG` 和 `LC_*`，加上 `process.env` 授权的变量名（按名称精确匹配，仅在环境变量不区分大小写的 Windows 上忽略大小写）。子进程在应用的数据目录（不存在时创建）中运行，或在 `cwd` 中运行；`cwd` 须是 `fs.write` 根目录内已存在的目录，因为子进程可以在其运行目录中写入。嵌入应用可以进一步缩小授权。
+命令须与 `process.execute` 完全一致：`git` 和 `/usr/bin/git` 是两项不同的授权。裸命令通过宿主 `PATH` 中的绝对目录解析；在 Windows 上，裸命令还会在其中匹配 `<name>.com` 和 `<name>.exe`。批处理文件（`.cmd`、`.bat`）通过 `cmd.exe` 运行：授权它的绝对路径（`C:\Windows\System32\cmd.exe`），并把 `/d`、`/c` 和脚本作为参数传入。子进程的环境是宿主的 `PATH`、`HOME`、`USERPROFILE`、`SystemRoot`、`TEMP`、`TMP`、`TMPDIR`、`LANG`、`LC_*`、`APPDATA`、`LOCALAPPDATA`、`PATHEXT`、`ComSpec` 和 `ProgramFiles`（后五项仅 Windows 上存在），加上 `process.env` 授权的变量名（按名称精确匹配，仅在环境变量不区分大小写的 Windows 上忽略大小写）。子进程在应用的数据目录（不存在时创建）中运行，或在 `cwd` 中运行；`cwd` 须是 `fs.write` 根目录内已存在的目录，因为子进程可以在其运行目录中写入。嵌入应用可以进一步缩小授权。
 
 ```tsx tabs
 import process from "process";

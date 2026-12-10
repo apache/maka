@@ -346,6 +346,17 @@ impl Menus {
         self.bar.active = None;
     }
 
+    /// Closes the context menu [`Menus::popup`] opened, nothing chosen (the
+    /// owner that showed it went); a menu of the bar stays.
+    pub(crate) fn close_popup(&mut self) {
+        if self.bar.active.is_none()
+            && matches!(self.anchor, Some(Anchor::Point(_) | Anchor::Cell(_)))
+        {
+            self.levels.clear();
+            self.anchor = None;
+        }
+    }
+
     /// Whether a menu is open or the menu bar has the keys (and takes all
     /// input).
     pub(crate) fn is_open(&self) -> bool {

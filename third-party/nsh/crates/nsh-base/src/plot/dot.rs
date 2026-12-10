@@ -527,24 +527,21 @@ pub fn Dot(props: DotProps, _cx: Scope<NoEvent>) -> impl IntoElement {
             };
             // The dots in the order they draw: those at rest (bigger
             // first), then those of rows that are gone, shrinking away.
-            let mut order: Vec<usize> = to_at.iter().map(|d| d.row).collect();
-            if let Some((from_at, _)) = &from_at {
-                for d in from_at.iter() {
-                    if !order.contains(&d.row) {
-                        order.push(d.row);
-                    }
-                }
-            }
-            let find = |dots: &[Placed], row: usize| dots.iter().find(|d| d.row == row).copied();
+            let to_rows = by_row(&to_at);
+            let from_rows = from_at.as_ref().map(|(f, _)| by_row(f));
+            let order = draw_order(&to_at, from_at.as_ref().map(|(f, _)| &f[..]), &to_rows);
             for row in order {
-                let target = find(&to_at, row);
+                let target = to_rows.get(row).copied().flatten();
                 let (x, y, radius) = match (&from_at, target) {
                     (None, Some(t)) => (Var::Const(t.x), Var::Const(t.y), Var::Const(t.r)),
                     (None, None) => continue,
-                    (Some((from_at, q)), target) => {
+                    (Some((_, q)), target) => {
                         let q = Var::Node(**q);
                         let lerp = |a: f32, b: f32| Var::Const(b - a).mul(&q).add(&Var::Const(a));
-                        match (find(from_at, row), target) {
+                        let was = from_rows
+                            .as_ref()
+                            .and_then(|f| f.get(row).copied().flatten());
+                        match (was, target) {
                             (Some(f), Some(t)) => (lerp(f.x, t.x), lerp(f.y, t.y), lerp(f.r, t.r)),
                             (None, Some(t)) => (Var::Const(t.x), Var::Const(t.y), lerp(0.0, t.r)),
                             (Some(f), None) => (Var::Const(f.x), Var::Const(f.y), lerp(f.r, 0.0)),
@@ -586,6 +583,37 @@ pub fn Dot(props: DotProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     layer()
         .child(canvas)
         .child(hover_dot_view(plot, rest, own, scale))
+}
+
+/// `dots` by row, for the drawing to look each row's dot up at once (a
+/// scan per row is quadratic in the rows): the first dot of each row, as a
+/// scan finds.
+fn by_row(dots: &[Placed]) -> Vec<Option<Placed>> {
+    let len = dots.iter().map(|d| d.row + 1).max().unwrap_or(0);
+    let mut out = vec![None; len];
+    for d in dots {
+        out[d.row].get_or_insert(*d);
+    }
+    out
+}
+
+/// The rows of the dots in the order they draw: those of `to` in its
+/// order, then those of `from` it has not (gone), in `from`'s order, each
+/// once. `to_rows` is [`by_row`] of `to`.
+fn draw_order(to: &[Placed], from: Option<&[Placed]>, to_rows: &[Option<Placed>]) -> Vec<usize> {
+    let mut order: Vec<usize> = to.iter().map(|d| d.row).collect();
+    if let Some(from) = from {
+        // Rows already in the order: those of `to`, then each gone one as
+        // it comes.
+        let mut seen = vec![false; from.iter().map(|d| d.row + 1).max().unwrap_or(0)];
+        for d in from {
+            let known = to_rows.get(d.row).is_some_and(Option::is_some);
+            if !known && !std::mem::replace(&mut seen[d.row], true) {
+                order.push(d.row);
+            }
+        }
+    }
+    order
 }
 
 impl DotPose {
@@ -674,10 +702,106 @@ fn hover_dot_view(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::plot) mod tests {
+    use std::{
+        hint::black_box,
+        time::{Duration, Instant},
+    };
+
     use nsh_core::geometry::{point, px};
 
-    use super::{DotPose, Placed, Pose, RadiusScale, Spot, dot_at};
+    use super::{DotPose, Placed, Pose, RadiusScale, Spot, by_row, dot_at, draw_order};
+
+    fn placed(row: usize, r: f32) -> Placed {
+        Placed {
+            row,
+            x: row as f32,
+            y: 2.0 * row as f32,
+            r,
+        }
+    }
+
+    /// [`draw_order`] as a scan of the rows makes it.
+    fn scan_order(to: &[Placed], from: Option<&[Placed]>) -> Vec<usize> {
+        let mut order: Vec<usize> = to.iter().map(|d| d.row).collect();
+        if let Some(from) = from {
+            for d in from {
+                if !order.contains(&d.row) {
+                    order.push(d.row);
+                }
+            }
+        }
+        order
+    }
+
+    /// The dots draw in the order a scan of the rows makes, each row's dot
+    /// found by its row as a scan finds it: those at rest in their order,
+    /// then those gone, each once.
+    #[test]
+    fn dots_draw_in_the_order_a_scan_makes() {
+        let to = [
+            placed(4, 9.0),
+            placed(1, 5.0),
+            placed(7, 2.0),
+            placed(0, 1.0),
+        ];
+        let from = [
+            placed(9, 8.0),
+            placed(1, 6.0),
+            placed(3, 3.0),
+            placed(9, 2.0),
+            placed(4, 1.0),
+        ];
+        let none: [Placed; 0] = [];
+        let cases = [
+            (&to[..], Some(&from[..])),
+            (&to[..], None),
+            (&none[..], Some(&from[..])),
+            (&to[..], Some(&none[..])),
+            (&from[..], Some(&to[..])),
+        ];
+        for (to, from) in cases {
+            let rows = by_row(to);
+            assert_eq!(draw_order(to, from, &rows), scan_order(to, from));
+            for row in 0..12 {
+                assert_eq!(
+                    rows.get(row).copied().flatten(),
+                    to.iter().find(|d| d.row == row).copied(),
+                    "row {row}"
+                );
+            }
+        }
+    }
+
+    /// The drawing's lookups for a move between two poses of `n` dots:
+    /// by row, then scanning (`bench_plot_lookups`).
+    pub(in crate::plot) fn bench_lookups(n: usize) -> [Duration; 2] {
+        // Drawn bigger first: not in the rows' order.
+        let to: Vec<Placed> = (0..n).map(|i| placed(i, ((i * 7919) % n) as f32)).collect();
+        let from: Vec<Placed> = (n / 2..n + n / 2)
+            .map(|i| placed(i, ((i * 104_729) % n) as f32))
+            .collect();
+        let indexed = {
+            let t = Instant::now();
+            let (rows, was) = (by_row(&to), by_row(&from));
+            for row in draw_order(&to, Some(&from), &rows) {
+                black_box((
+                    rows.get(row).copied().flatten(),
+                    was.get(row).copied().flatten(),
+                ));
+            }
+            t.elapsed()
+        };
+        let scanned = {
+            let t = Instant::now();
+            let find = |dots: &[Placed], row: usize| dots.iter().find(|d| d.row == row).copied();
+            for row in scan_order(&to, Some(&from)) {
+                black_box((find(&to, row), find(&from, row)));
+            }
+            t.elapsed()
+        };
+        [indexed, scanned]
+    }
 
     /// A bubble's area is in proportion to its value over a range from 0:
     /// a quarter of the largest value has half its radius; a range from

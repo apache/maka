@@ -22,7 +22,7 @@ crypto = ["quickjs-jit-stdlib/crypto"]
 # The global `WebSocket` on native hosts (tokio-tungstenite, rustls). Without
 # it, and with no host transport, the constructor throws
 # ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
-websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:webpki-roots", "dep:futures-util"]
+websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util"]
 
 [dependencies]
 serde_json.workspace = true
@@ -49,7 +49,9 @@ tokio-tungstenite = { workspace = true, optional = true }
 # The global `WebSocket`'s TLS: its own crypto provider (AWS-LC), since the
 # runner of an app that never imports `websocket` selects none.
 rustls = { workspace = true, optional = true }
-webpki-roots = { workspace = true, optional = true }
+# Its trust roots: the system trust store, as `fetch` and the `websocket`
+# module (nsh-core). On Android the host initializes it over JNI.
+rustls-platform-verifier = { workspace = true, optional = true }
 
 # The browser uses the same QuickJS and portable standard library.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

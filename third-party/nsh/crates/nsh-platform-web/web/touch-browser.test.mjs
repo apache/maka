@@ -253,7 +253,8 @@ test('a press on a text field or around it reaches its input after the focus a t
         const pointer = (type, pointerType) => field.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true,
           pointerId: 1, isPrimary: true, pointerType, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: 50, clientY: 30 }));
         const tap = (pointerType) => { heard.length = 0; pointer('pointerdown', pointerType); pointer('pointerup', pointerType); };
-        const click = () => field.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 30 }));
+        // The browser's click of a tap or a mouse press counts its clicks (detail 1).
+        const click = () => field.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1, clientX: 50, clientY: 30 }));
 
         // A tap on the unfocused field: the browser focuses it from the mouse events it makes once the finger
         // lifts, and the press comes after that focus, once (not again with the click that follows).
@@ -284,7 +285,7 @@ test('a press on a text field or around it reaches its input after the focus a t
           check(heard.join() === '3 onFocus', 'stale press: ' + heard);
         };
         await unfocused(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' })))();
-        await unfocused(() => p.view(2).dispatchEvent(new MouseEvent('click', { bubbles: true })))();
+        await unfocused(() => p.view(2).dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })))();
         await unfocused(() => new Promise((resolve) => setTimeout(resolve, 1100)))();
 
         // The input's padding around its field is the field's too: a press there focuses the field and is the
@@ -293,7 +294,7 @@ test('a press on a text field or around it reaches its input after the focus a t
         const input = p.view(3);
         const around = (type, pointerType) => input.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true,
           pointerId: 1, isPrimary: true, pointerType, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: 12, clientY: 12 }));
-        const mouse = (type) => input.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0,
+        const mouse = (type) => input.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, detail: 1,
           buttons: type === 'mousedown' ? 1 : 0, clientX: 12, clientY: 12 }));
         check(document.elementFromPoint(12, 12) === input, 'padding: ' + document.elementFromPoint(12, 12)?.className);
         // A click: the focus as it goes down, the press as it ends.
@@ -378,7 +379,7 @@ test('a tap on selectable text keeps the focus its press gave a field', { skip: 
         const pointer = (type) => row.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true,
           pointerId: 1, isPrimary: true, pointerType: 'touch', button: 0, buttons: type === 'pointerup' ? 0 : 1,
           clientX: 40, clientY: 9 }));
-        const mouse = (type) => row.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0,
+        const mouse = (type) => row.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, detail: 1,
           buttons: type === 'mousedown' ? 1 : 0, clientX: 40, clientY: 9 }));
 
         // The finger lifts: the press focuses the input.
@@ -442,7 +443,7 @@ test('a view takes presses in its hit slop, outside its parent and under the vie
         // A box that clips its overflow, holding the same key.
         p.op_css(['css', 'clip', 'overflow:hidden']);
         view(6, null, [0, 100, 300, 40], false);
-        p.op_s(['s', 6, 'clip', null, null]);
+        p.op_s(['s', 6, 'clip', null, null, null]);
         view(7, 6, [140, 10, 20, 20], true);
         slop(7, [15, 15, 15, 15]);
 

@@ -292,11 +292,8 @@ impl Native for LinuxNative {
 
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
         let (x, y) = (at.x.0, at.y.0);
-        match self.sim(false, move |s| crate::file_drop::drop_uris(s, x, y, uris)) {
-            Some(true) => Ok(()),
-            Some(false) => Err("no view there listens to `onFileDrop`".into()),
-            None => Err("the window is gone".into()),
-        }
+        self.sim(false, move |s| crate::file_drop::drop_uris(s, x, y, uris))
+            .unwrap_or_else(|| Err("the window is gone".into()))
     }
 
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
@@ -549,16 +546,19 @@ impl Native for LinuxNative {
             let app_window =
                 crate::window::key_window(s).filter(|window| main.as_ref() != Some(window));
             if let Some(window) = app_window {
-                if crate::navigation::key_window_field_focused(s) {
+                let blur_only = crate::navigation::key_window_field_focused(s)
+                    && !crate::window::window_closes_on_escape(s, &window);
+                crate::window::press_key(s, &window, gdk::Key::Escape, escape);
+                if blur_only && !crate::navigation::key_window_field_focused(s) {
                     crate::window::press_key(s, &window, gdk::Key::Escape, escape);
                 }
-                crate::window::press_key(s, &window, gdk::Key::Escape, escape);
                 return;
             }
-            if crate::navigation::key_window_field_focused(s) {
+            let blur_only = crate::navigation::key_window_field_focused(s);
+            crate::navigation::key_pressed(s, gdk::Key::Escape, escape);
+            if blur_only && !crate::navigation::key_window_field_focused(s) {
                 crate::navigation::key_pressed(s, gdk::Key::Escape, escape);
             }
-            crate::navigation::key_pressed(s, gdk::Key::Escape, escape);
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }

@@ -176,7 +176,7 @@ canvas(
 
 坐标单位是点，原点在左上角。`measureText` 是同步的，返回 `width`。Rust 的 `Painter` 也能做命中测试（`is_point_in_path`、`is_point_in_stroke`）。在 Rust 和 TSX 中，这些同步查询把动画坐标当作零。
 
-上下文绘制矢量操作和图片：像素读写（`getImageData` / `putImageData`）、`filter` 和 SVG 图片不在其中。
+上下文绘制矢量操作和图片：像素读写（`getImageData` / `putImageData`）和 `filter` 不在其中。
 
 ## 事件
 

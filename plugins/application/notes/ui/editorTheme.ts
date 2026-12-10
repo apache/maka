@@ -50,7 +50,10 @@ export function buildNotesEditorStyles(fullscreen: boolean): RichEditorStyles {
     placeholder: {
       color: C.muted,
     },
-    listMarker: {
+    bulletMarker: {
+      color: C.muted,
+    },
+    orderedMarker: {
       color: C.muted,
     },
     selectedNode: {

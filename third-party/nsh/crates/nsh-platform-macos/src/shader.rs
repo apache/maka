@@ -590,10 +590,12 @@ fn ui_changed_in(surface: &Rc<Surface>, view: &NshView, backdrops_only: bool) {
     if crate::window::root_containing(surface, view).is_none() {
         return;
     }
-    // A page's or a dialog's overlay pictures its side again.
+    // A page's or a dialog's overlay pictures its side again; one already
+    // due needs no look.
     if !backdrops_only {
         for mark in surface.shaders.overlays.borrow().iter() {
             if let Some(mark) = mark.upgrade()
+                && !mark.dirty.get()
                 && view.is_within(&mark.host)
             {
                 mark.dirty.set(true);
@@ -615,10 +617,13 @@ fn ui_changed_in(surface: &Rc<Surface>, view: &NshView, backdrops_only: bool) {
             continue;
         };
         // Only a shader that reads them pictures its children (the whole
-        // surface, for a screen's) again.
+        // surface, for a screen's) again. One already due needs no look at
+        // where the view is, as a backdrop below: this runs for every view
+        // an animator writes and every scroll step, and after the first
+        // marks it, the walk up from each would change nothing.
         let inside = !backdrops_only
             && shader.reads_children()
-            && (is_screen(shader.role) || view.is_within(v.ns()));
+            && (shader.stale || is_screen(shader.role) || view.is_within(v.ns()));
         // A backdrop already due needs no look; one that is not is due
         // when the view draws under the reader where it reads (what draws
         // over it, it holds, or draws elsewhere is not in its picture).
@@ -1836,6 +1841,7 @@ fn show_frame(
     let scale = crate::view::backing_scale_of(host.ns()) as f32;
     let size = host.state().frame.size;
     let mut state = view.state_mut();
+    let id = state.id;
     let Some(shader) = state.shader.as_mut() else {
         return (false, false);
     };
@@ -1862,7 +1868,14 @@ fn show_frame(
         // SAFETY: clearing the contents.
         crate::surface::quiet(|| unsafe { shader.layer.setContents(None) });
     }
-    let showed = shader.view.render(renderer, now);
+    let showed = shader
+        .view
+        .render_with_refusal(renderer, now, &mut |revision| {
+            surface.control(|control| control.shader_pipeline_refused(id, revision));
+        });
+    if let Some(revision) = shader.view.take_first_frame() {
+        surface.control(|control| control.shader_first_frame(id, revision));
+    }
     let transition = matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition);
     // A frame can complete after a transition has already revealed its children.
     if showed && (!transition || shader.view.has_transition()) {

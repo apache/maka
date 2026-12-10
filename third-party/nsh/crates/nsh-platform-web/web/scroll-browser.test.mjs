@@ -121,3 +121,38 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
     else assert.equal(result, 'passed');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('the drawn scroll bar\'s thumb has no fade transition under reduced motion', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-bar-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        // A scroll view with the bar showBar draws, in a root that does and
+        // one that doesn't reduce motion.
+        const fade=reduce=>{
+          const root=document.createElement('div'), list=document.createElement('div');
+          const bar=document.createElement('div'), thumb=document.createElement('div');
+          root.className=reduce?'nsh-root nsh-desktop nsh-reduce':'nsh-root nsh-desktop';
+          list.className='nsh-v nsh-scroll'; bar.className='nsh-bar';
+          bar.append(thumb); list.append(bar); root.append(list); document.body.append(root);
+          const duration=getComputedStyle(thumb).transitionDuration;
+          root.remove();
+          return duration;
+        };
+        if (fade(false)!=='0.3s') throw Error('fade without reduced motion: '+fade(false));
+        if (fade(true)!=='0s') throw Error('fade under reduced motion: '+fade(true));
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

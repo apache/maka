@@ -2061,3 +2061,64 @@ fn a_menu_of_items_keeps_its_padding_inside_its_line() {
     assert_eq!(buffer[(x - 1, y)].symbol(), " ", "{line}");
     assert_eq!(buffer[(x - 2, y)].symbol(), "│", "{line}");
 }
+
+/// An app's own `Ctrl+h` binding takes the key over the diagnostics prefix
+/// (#4602); without one, `Ctrl+h e` still opens the panel.
+#[cfg(feature = "dev")]
+#[test]
+fn an_app_binding_of_ctrl_h_wins_over_the_diagnostics_prefix() {
+    let path = std::env::temp_dir().join(format!("nsh-keyboard-ctrl-h-{}.log", std::process::id()));
+    std::fs::write(&path, "Log00\n").unwrap();
+    let app = |bind: bool| {
+        let binding = if bind {
+            r#"keymap.bind("ctrl+h", () => last.set("ctrl+h"));"#
+        } else {
+            ""
+        };
+        nsh_platform_tui::Bundle::source(
+            nsh_bundler::compile_module(
+                "App.tsx",
+                &format!(
+                    r#"
+                import {{ keymap, mount, signal, Text }} from "nsh";
+                const last = signal("none");
+                {binding}
+                keymap.bind("ctrl+l", () => last.set("ctrl+l"));
+                mount(() => <Text>Last key: {{last()}}</Text>);
+            "#
+                ),
+                &[],
+            )
+            .unwrap(),
+        )
+    };
+    let (mut view, rx) = surface();
+    view.set_dev_log_path(path.clone());
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(app(true)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Last key: none");
+    view.handle(ctrl("l"));
+    draw_until(&mut view, &mut terminal, &rx, "Last key: ctrl+l");
+    assert_eq!(view.handle(ctrl("h")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "Last key: ctrl+h");
+    // The next key is no diagnostics command: `e` opens no panel.
+    view.handle(key("e", Default::default()));
+    view.handle(ctrl("l"));
+    draw_until(&mut view, &mut terminal, &rx, "Last key: ctrl+l");
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    let screen = format!("{:?}", terminal.backend().buffer());
+    assert!(!screen.contains("Logs and errors"), "{screen}");
+
+    // An app that leaves Ctrl+h free keeps the diagnostics prefix.
+    let (mut view, rx) = surface();
+    view.set_dev_log_path(path.clone());
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(app(false)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Last key: none");
+    view.handle(ctrl("h"));
+    view.handle(key("e", Default::default()));
+    draw_until(&mut view, &mut terminal, &rx, "Logs and errors");
+    let _ = std::fs::remove_file(&path);
+}

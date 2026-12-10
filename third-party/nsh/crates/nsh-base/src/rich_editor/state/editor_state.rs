@@ -2,7 +2,11 @@
 //! snapshot that [`EditorState::apply_transaction`] advances through the
 //! plugins' filters, state updates and appended transactions.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex},
+};
 
 use serde_json::{Map, Value};
 
@@ -12,7 +16,10 @@ use super::{
     selection::{Selection, SelectionRegistry},
     transaction::{APPENDED_TRANSACTION, Transaction},
 };
-use crate::rich_editor::model::{Fragment, Mark, Node, Schema};
+use crate::rich_editor::{
+    model::{Fragment, Mark, Node, Schema},
+    tables::TableMap,
+};
 
 /// What a new [`EditorState`] is made of.
 #[derive(Clone)]
@@ -65,6 +72,8 @@ impl EditorStateConfig {
     }
 }
 
+type TableMapCache = Arc<Mutex<[Option<(Node, Arc<TableMap>)>; 2]>>;
+
 #[derive(Clone)]
 struct Inner {
     schema: Schema,
@@ -76,6 +85,7 @@ struct Inner {
     plugin_states: Vec<Option<PluginState>>,
     revision: u64,
     scroll_to_selection: u64,
+    table_map: TableMapCache,
 }
 
 /// An editor's state: its document, selection, stored marks and plugins'
@@ -139,6 +149,7 @@ impl EditorState {
             plugin_states: vec![None; config.plugins.len()],
             revision: 0,
             scroll_to_selection: 0,
+            table_map: Arc::default(),
         }));
         for (i, plugin) in config.plugins.iter().enumerate() {
             let value = plugin.init_state(&config, &state);
@@ -193,6 +204,43 @@ impl EditorState {
     /// selection into view.
     pub fn scroll_to_selection(&self) -> u64 {
         self.0.scroll_to_selection
+    }
+
+    /// A cached [`TableMap`] for `table` scoped to this state's document,
+    /// keeping up to two recent tables by node identity.
+    pub(crate) fn table_map(&self, table: &Node) -> Arc<TableMap> {
+        {
+            let mut slots = self.0.table_map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((n, map)) = &slots[0]
+                && n.ptr_eq(table)
+            {
+                return map.clone();
+            }
+            if let Some((n, map)) = &slots[1]
+                && n.ptr_eq(table)
+            {
+                let map = map.clone();
+                slots.swap(0, 1);
+                return map;
+            }
+        }
+        let map = Arc::new(TableMap::compute(table));
+        let mut slots = self.0.table_map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((n, existing)) = &slots[0]
+            && n.ptr_eq(table)
+        {
+            return existing.clone();
+        }
+        if let Some((n, existing)) = &slots[1]
+            && n.ptr_eq(table)
+        {
+            let existing = existing.clone();
+            slots.swap(0, 1);
+            return existing;
+        }
+        slots[1] = slots[0].take();
+        slots[0] = Some((table.clone(), map.clone()));
+        map
     }
 
     /// A transaction starting from this state.
@@ -304,6 +352,11 @@ impl EditorState {
             plugin_states: vec![None; self.0.plugins.len()],
             revision: self.0.revision + 1,
             scroll_to_selection: self.0.scroll_to_selection + u64::from(tr.scrolled_into_view()),
+            table_map: if tr.doc().ptr_eq(&self.0.doc) {
+                self.0.table_map.clone()
+            } else {
+                Arc::default()
+            },
         }));
         for (i, plugin) in self.0.plugins.iter().enumerate() {
             if let Some(value) = &self.0.plugin_states[i] {

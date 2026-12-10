@@ -182,7 +182,7 @@ fn open_sets_the_environment_and_routes_answer_requests() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 16);
+    assert_eq!(results.len(), 17);
 }
 
 #[test]
@@ -378,7 +378,7 @@ fn a_manual_clock_moves_as_the_test_says() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 15);
+    assert_eq!(results.len(), 19);
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn a_press_fails_on_a_view_another_covers() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 5);
+    assert_eq!(results.len(), 9);
 }
 
 #[test]
@@ -444,6 +444,20 @@ fn a_press_reaches_a_view_across_a_scroll_view_s_fold() {
 fn measure_takes_in_the_scrolls_that_keep_a_list_s_rows_in_place() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/scroll-by");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn a_list_in_a_page_of_a_hidden_tab_shows_its_rows_where_they_were() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hidden-tab-list");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 1);
@@ -563,6 +577,20 @@ fn escape_leaves_a_focused_field_before_closing_its_dialog() {
 }
 
 #[test]
+fn a_dialogs_children_are_built_once_whatever_a_sibling_shows() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/modal-children");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
 fn the_keys_choose_an_item_in_a_menu_the_pointer_opened() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
@@ -591,7 +619,24 @@ fn steps_on_a_manual_clock_return_once_the_app_is_idle() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 4);
+    assert_eq!(results.len(), 5);
+}
+
+/// The file `nsh test` runs on the web too (`.github/workflows/rust-app.yml`):
+/// there the wait's clock step runs the engine on the page.
+#[test]
+fn a_navigation_that_lands_while_a_wait_moves_the_clock_reaches_the_wait() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/clock-navigation");
+    // The app's stack is `nsh/base`'s.
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: nsh_testing::compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 8);
 }
 
 #[test]
@@ -619,6 +664,20 @@ fn headless_desktops_play_the_platform_s_windows() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 13);
+}
+
+#[test]
+fn a_desktop_window_opens_at_the_size_the_test_gives() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/window-viewport");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 3);
 }
 
 #[test]
@@ -690,6 +749,24 @@ fn apps_run_under_the_capabilities_their_nsh_json_declares() {
 }
 
 #[test]
+fn download_update_reads_an_abort_signal() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/updater-abort");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn a_stubbed_body_comes_in_parts_on_the_clock_and_stays_open_until_aborted() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/stream");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 5);
+}
+
+#[test]
 fn sockets_and_websockets_reach_the_network_only_when_the_test_says() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/network");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
@@ -732,6 +809,22 @@ fn view_styles_read_background_and_opacity() {
 fn layout_and_accessibility_read_what_is_on_screen() {
     let file = todo().parent().unwrap().join("queries/Layout.test.tsx");
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn role_selectors_and_accessibility_skip_hidden_subtrees() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/AccessibilityHidden.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
     assert_eq!(results.len(), 1);
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
 }

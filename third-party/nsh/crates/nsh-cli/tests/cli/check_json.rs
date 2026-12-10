@@ -1,0 +1,152 @@
+//! `nsh check --format json`: the diagnostics agents and CI read from the
+//! CLI.
+
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+
+use serde_json::{Value, json};
+
+struct Directory(PathBuf);
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An app in a directory of its own, with `App.tsx` `app`, and a `tsc`
+/// that reports one type error.
+fn app(name: &str, app: &str) -> Directory {
+    let dir = Directory(std::env::temp_dir().join(format!(
+        "nsh-cli-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    let root = &dir.0;
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("nsh.json"), "{ \"name\": \"Agent\" }\n").unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        "{ \"extends\": \"./.nsh/tsconfig.json\", \"include\": [\"**/*.tsx\"] }\n",
+    )
+    .unwrap();
+    fs::write(root.join("App.tsx"), app).unwrap();
+    let tsc = root.join("tsc");
+    fs::write(
+        &tsc,
+        "#!/bin/sh\necho \"App.tsx(3,7): error TS2322: Type 'number' is not assignable to type 'string'.\"\nexit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+fn nsh() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nsh"));
+    cmd.env("NO_COLOR", "1");
+    cmd
+}
+
+/// The JSON document a command printed on stdout.
+fn report(output: &std::process::Output) -> Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!(
+            "{e}: stdout {stdout:?}, stderr {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+const FLAWED: &str = r#"import { mount, View, Text } from "nsh";
+
+mount(() => (
+  <View style={{ flex: 1, padding: 16 }}>
+    <Text>Welcome</Text>
+    <View style={{ height: 20, overflow: "hidden" }}>
+      <Text testID="cut">This text is in a box far too short for it, so a view around it cuts it</Text>
+    </View>
+    <View testID="wide" style={{ width: 2000, height: 10 }} />
+    <View testID="icon" role="button" onPress={() => {}} style={{ width: 44, height: 44 }} />
+    <View testID="save" role="button" onPress={() => {}}><Text>Save</Text></View>
+    <View class="not-a-class" />
+  </View>
+));
+"#;
+
+const CLEAN: &str = r#"import { mount, View, Text } from "nsh";
+
+mount(() => (
+  <View style={{ flex: 1, padding: 16, gap: 8 }}>
+    <Text role="header">Settings</Text>
+    <View role="button" onPress={() => {}} style={{ padding: 8 }}><Text>Save</Text></View>
+    <View role="button" accessibilityLabel="Close" onPress={() => {}} style={{ width: 44, height: 44 }} />
+  </View>
+));
+"#;
+
+#[test]
+fn check_reports_json_with_codes_and_positions() {
+    let dir = app("check-json", FLAWED);
+    let output = nsh()
+        .args(["check", "--format", "json", "--tsc"])
+        .arg(dir.0.join("tsc"))
+        .arg(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report = report(&output);
+    assert_eq!(report["ok"], false, "{report}");
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    let ts = diagnostics
+        .iter()
+        .find(|d| d["code"] == "TS2322")
+        .expect("the type error");
+    assert_eq!(
+        (&ts["file"], &ts["line"], &ts["column"], &ts["severity"]),
+        (&json!("App.tsx"), &json!(3), &json!(7), &json!("error"))
+    );
+    let class = diagnostics
+        .iter()
+        .find(|d| d["code"] == "nsh-unknown-class")
+        .expect("the unknown class");
+    assert_eq!(
+        (&class["file"], &class["line"], &class["severity"]),
+        (&json!("App.tsx"), &json!(12), &json!("warning"))
+    );
+    // Nothing but the document on stdout.
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn check_reports_json_when_it_cannot_run() {
+    let dir = app("check-json-missing", CLEAN);
+    fs::remove_file(dir.0.join("tsconfig.json")).unwrap();
+    let output = nsh()
+        .args(["check", "--format", "json", "--tsc"])
+        .arg(dir.0.join("tsc"))
+        .arg(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report = report(&output);
+    let last = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last["code"], "nsh-error", "{report}");
+    assert!(
+        last["message"].as_str().unwrap().contains("tsconfig.json"),
+        "{report}"
+    );
+}

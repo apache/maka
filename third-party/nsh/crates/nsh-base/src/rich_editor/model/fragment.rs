@@ -10,9 +10,58 @@ use super::{Node, NodeVisitor, Schema, SchemaError};
 /// the same marks are always joined and empty texts dropped.
 #[derive(Clone)]
 pub struct Fragment {
-    nodes: Arc<[Node]>,
+    storage: Storage,
     size: usize,
 }
+
+/// The number of children from which a fragment keeps an offset index.
+/// Below it, a linear scan over the children's sizes is as fast as a binary
+/// search and the index would only cost memory; a large document's top
+/// level (thousands of blocks) is where positions are resolved by search.
+const INDEX_MIN_CHILDREN: usize = 32;
+
+/// A fragment's children: shared as they are when few, with the end offset
+/// of each child when many. The index is built once, when the fragment is
+/// made (fragments are immutable), so reading it needs no synchronization
+/// and a fragment stays `Send + Sync`.
+#[derive(Clone)]
+enum Storage {
+    Small(Arc<[Node]>),
+    Indexed(Arc<IndexedFragment>),
+}
+
+struct IndexedFragment {
+    nodes: Box<[Node]>,
+    /// `ends[i]`: the offset where child `i` ends, the sum of the sizes of
+    /// children `0..=i`. Ascending (non-strictly), the last equal to the
+    /// fragment's size.
+    ends: Box<[usize]>,
+}
+
+impl Storage {
+    fn nodes(&self) -> &[Node] {
+        match self {
+            Self::Small(nodes) => nodes,
+            Self::Indexed(indexed) => &indexed.nodes,
+        }
+    }
+
+    fn ptr_eq(&self, other: &Storage) -> bool {
+        match (self, other) {
+            (Self::Small(a), Self::Small(b)) => Arc::ptr_eq(a, b),
+            (Self::Indexed(a), Self::Indexed(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+// Documents move between the editor's threads; fragments must stay
+// shareable, and small, since every node holds one.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Fragment>();
+    assert!(std::mem::size_of::<Fragment>() <= 4 * std::mem::size_of::<usize>());
+};
 
 impl Default for Fragment {
     fn default() -> Self {
@@ -22,7 +71,7 @@ impl Default for Fragment {
 
 impl PartialEq for Fragment {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.nodes, &other.nodes) || self.nodes[..] == other.nodes[..]
+        self.storage.ptr_eq(&other.storage) || self.nodes() == other.nodes()
     }
 }
 
@@ -80,16 +129,36 @@ impl<'a> IntoIterator for &'a Fragment {
     type IntoIter = std::slice::Iter<'a, Node>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.nodes.iter()
+        self.nodes().iter()
     }
 }
 
 impl Fragment {
     /// A fragment of nodes known to be joined already.
+    ///
+    /// Indexes the children's offsets when there are
+    /// [`INDEX_MIN_CHILDREN`] or more.
     pub(crate) fn from_joined(nodes: Vec<Node>) -> Self {
-        let size = nodes.iter().map(Node::node_size).sum();
+        if nodes.len() < INDEX_MIN_CHILDREN {
+            let size = nodes.iter().map(Node::node_size).sum();
+            return Self {
+                storage: Storage::Small(nodes.into()),
+                size,
+            };
+        }
+        let mut size = 0;
+        let ends: Box<[usize]> = nodes
+            .iter()
+            .map(|node| {
+                size += node.node_size();
+                size
+            })
+            .collect();
         Self {
-            nodes: nodes.into(),
+            storage: Storage::Indexed(Arc::new(IndexedFragment {
+                nodes: nodes.into_boxed_slice(),
+                ends,
+            })),
             size,
         }
     }
@@ -97,8 +166,21 @@ impl Fragment {
     /// The empty fragment.
     pub fn empty() -> Self {
         Self {
-            nodes: Arc::from([]),
+            storage: Storage::Small(Arc::from([])),
             size: 0,
+        }
+    }
+
+    fn nodes(&self) -> &[Node] {
+        self.storage.nodes()
+    }
+
+    /// The offset where the child at `index` starts (`index` up to the
+    /// child count, which gives the size).
+    pub(crate) fn offset_at(&self, index: usize) -> usize {
+        match &self.storage {
+            Storage::Indexed(indexed) => index.checked_sub(1).map_or(0, |i| indexed.ends[i]),
+            Storage::Small(nodes) => nodes[..index].iter().map(Node::node_size).sum(),
         }
     }
 
@@ -109,37 +191,37 @@ impl Fragment {
 
     /// The number of its children.
     pub fn child_count(&self) -> usize {
-        self.nodes.len()
+        self.nodes().len()
     }
 
     /// Its children.
     pub fn children(&self) -> &[Node] {
-        &self.nodes
+        self.nodes()
     }
 
     /// Its children, in order.
     pub fn iter(&self) -> std::slice::Iter<'_, Node> {
-        self.nodes.iter()
+        self.nodes().iter()
     }
 
     /// The child at `index`; panics past the end.
     pub fn child(&self, index: usize) -> &Node {
-        &self.nodes[index]
+        &self.nodes()[index]
     }
 
     /// The child at `index`, if any.
     pub fn maybe_child(&self, index: usize) -> Option<&Node> {
-        self.nodes.get(index)
+        self.nodes().get(index)
     }
 
     /// Its first child.
     pub fn first_child(&self) -> Option<&Node> {
-        self.nodes.first()
+        self.nodes().first()
     }
 
     /// Its last child.
     pub fn last_child(&self) -> Option<&Node> {
-        self.nodes.last()
+        self.nodes().last()
     }
 
     /// Calls `f` for every node overlapping `from..to` (relative to its
@@ -160,7 +242,7 @@ impl Fragment {
         parent: Option<&Node>,
     ) {
         let mut pos = 0;
-        for (i, child) in self.nodes.iter().enumerate() {
+        for (i, child) in self.nodes().iter().enumerate() {
             if pos >= to {
                 break;
             }
@@ -229,10 +311,10 @@ impl Fragment {
         if self.size == 0 {
             return other.clone();
         }
-        let mut content: Vec<Node> = self.nodes.to_vec();
-        let mut rest = &other.nodes[..];
+        let mut content: Vec<Node> = self.nodes().to_vec();
+        let mut rest = other.nodes();
         let last = content.last().unwrap();
-        let first = &other.nodes[0];
+        let first = &other.nodes()[0];
         if last.is_text() && last.same_markup(first) {
             let text = format!(
                 "{}{}",
@@ -244,10 +326,7 @@ impl Fragment {
             rest = &rest[1..];
         }
         content.extend(rest.iter().cloned());
-        Fragment {
-            nodes: content.into(),
-            size: self.size + other.size,
-        }
+        Fragment::from_joined(content)
     }
 
     /// The part between `from` and `to`, cutting nodes that cross them.
@@ -257,10 +336,9 @@ impl Fragment {
             return self.clone();
         }
         let mut result = Vec::new();
-        let mut size = 0;
         if to > from {
             let mut pos = 0;
-            for child in self.nodes.iter() {
+            for child in self.nodes().iter() {
                 if pos >= to {
                     break;
                 }
@@ -278,16 +356,12 @@ impl Fragment {
                     } else {
                         child.clone()
                     };
-                    size += child.node_size();
                     result.push(child);
                 }
                 pos = end;
             }
         }
-        Fragment {
-            nodes: result.into(),
-            size,
-        }
+        Fragment::from_joined(result)
     }
 
     /// The children `from..to`.
@@ -295,25 +369,21 @@ impl Fragment {
         if from == to {
             return Fragment::empty();
         }
-        if from == 0 && to == self.nodes.len() {
+        if from == 0 && to == self.nodes().len() {
             return self.clone();
         }
-        Fragment::from_joined(self.nodes[from..to].to_vec())
+        Fragment::from_joined(self.nodes()[from..to].to_vec())
     }
 
     /// This fragment with the child at `index` replaced by `node`.
     pub fn replace_child(&self, index: usize, node: Node) -> Fragment {
-        let current = &self.nodes[index];
+        let current = &self.nodes()[index];
         if *current == node {
             return self.clone();
         }
-        let size = self.size + node.node_size() - current.node_size();
-        let mut copy = self.nodes.to_vec();
+        let mut copy = self.nodes().to_vec();
         copy[index] = node;
-        Fragment {
-            nodes: copy.into(),
-            size,
-        }
+        Fragment::from_joined(copy)
     }
 
     /// This fragment with `node` added first.
@@ -334,20 +404,21 @@ impl Fragment {
             return (0, 0);
         }
         if pos >= self.size {
-            return (self.nodes.len(), self.size);
+            return (self.nodes().len(), self.size);
         }
-        let mut cur = 0;
-        for (i, child) in self.nodes.iter().enumerate() {
-            let end = cur + child.node_size();
-            if end >= pos {
+        match &self.storage {
+            Storage::Indexed(indexed) => {
+                // The first child ending at or after `pos`, as the scan
+                // below finds it; one exists, since `pos < size`.
+                let i = indexed.ends.partition_point(|&end| end < pos);
+                let end = indexed.ends[i];
                 if end == pos || round > 0 {
                     return (i + 1, end);
                 }
-                return (i, cur);
+                (i, self.offset_at(i))
             }
-            cur = end;
+            Storage::Small(nodes) => find_index_linear(nodes, pos, round, self.size),
         }
-        (self.nodes.len(), self.size)
     }
 
     /// The position where this fragment and `other` start to differ.
@@ -391,10 +462,10 @@ impl Fragment {
 
     /// ProseMirror's JSON: an array of nodes, or null when empty.
     pub fn to_json(&self) -> Value {
-        if self.nodes.is_empty() {
+        if self.nodes().is_empty() {
             Value::Null
         } else {
-            Value::Array(self.nodes.iter().map(Node::to_json).collect())
+            Value::Array(self.nodes().iter().map(Node::to_json).collect())
         }
     }
 
@@ -415,7 +486,7 @@ impl Fragment {
     }
 
     pub(crate) fn fmt_inner(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, node) in self.nodes.iter().enumerate() {
+        for (i, node) in self.nodes().iter().enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
             }
@@ -423,6 +494,23 @@ impl Fragment {
         }
         Ok(())
     }
+}
+
+/// [`Fragment::find_index`] by scanning `nodes` (of total size `size`),
+/// for `0 < pos < size`.
+fn find_index_linear(nodes: &[Node], pos: usize, round: i32, size: usize) -> (usize, usize) {
+    let mut cur = 0;
+    for (i, child) in nodes.iter().enumerate() {
+        let end = cur + child.node_size();
+        if end >= pos {
+            if end == pos || round > 0 {
+                return (i + 1, end);
+            }
+            return (i, cur);
+        }
+        cur = end;
+    }
+    (nodes.len(), size)
 }
 
 #[cfg(test)]
@@ -466,6 +554,76 @@ mod tests {
         assert_eq!(f.cut(0, 14), f);
         assert_eq!(f.text_between(0, 14, Some("\n"), None), "hello\nworld");
         assert_eq!(f.text_between(3, 10, Some("|"), None), "llo|wo");
+    }
+
+    /// The original linear `find_index`, the reference for the indexed one.
+    fn find_index_reference(f: &Fragment, pos: usize, round: i32) -> (usize, usize) {
+        if pos == 0 {
+            return (0, 0);
+        }
+        if pos >= f.size() {
+            return (f.child_count(), f.size());
+        }
+        find_index_linear(f.children(), pos, round, f.size())
+    }
+
+    #[test]
+    fn indexed_find_index_matches_linear_scan() {
+        let s = schema();
+        // Blocks of varied sizes (a leaf of 1 among paragraphs of 2 and
+        // more), and inline content of texts that do not join.
+        let blocks: Vec<Node> = (0..40)
+            .map(|i| match i % 3 {
+                0 => n(&s, "horizontal_rule", vec![]),
+                1 => p(&s, vec![]),
+                _ => p(&s, vec![t(&s, &"x".repeat(i))]),
+            })
+            .collect();
+        let inline: Vec<Node> = (0..40)
+            .map(|i| {
+                let text = "y".repeat(i % 5 + 1);
+                if i % 2 == 0 {
+                    t(&s, &text)
+                } else {
+                    tm(&s, &text, &["em"])
+                }
+            })
+            .collect();
+        for nodes in [blocks, inline] {
+            let indexed = Fragment::from(nodes.clone());
+            assert!(matches!(indexed.storage, Storage::Indexed(_)));
+            assert_eq!(indexed.child_count(), 40);
+            let small = Fragment::from(nodes[..INDEX_MIN_CHILDREN - 1].to_vec());
+            assert!(matches!(small.storage, Storage::Small(_)));
+            for f in [&indexed, &small] {
+                for pos in 0..=f.size() + 2 {
+                    for round in [-1, 0, 1] {
+                        assert_eq!(
+                            f.find_index(pos, round),
+                            find_index_reference(f, pos, round),
+                            "pos {pos}, round {round}"
+                        );
+                    }
+                }
+                let mut offset = 0;
+                for (i, child) in f.iter().enumerate() {
+                    assert_eq!(f.offset_at(i), offset);
+                    offset += child.node_size();
+                }
+                assert_eq!(f.offset_at(f.child_count()), f.size());
+            }
+            // Derived fragments keep (or drop) the index by their length.
+            assert!(matches!(
+                indexed.cut(1, indexed.size()).storage,
+                Storage::Indexed(_)
+            ));
+            assert!(matches!(
+                indexed.cut_by_index(0, 2).storage,
+                Storage::Small(_)
+            ));
+            assert_eq!(indexed.append(&small).size(), indexed.size() + small.size());
+            assert_eq!(indexed, Fragment::from(nodes));
+        }
     }
 
     #[test]

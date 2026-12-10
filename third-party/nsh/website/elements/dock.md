@@ -164,7 +164,7 @@ tab: a press selects it, a drag moves its panel, screen readers hear it as a tab
 | `zoomed` | `boolean` | Its group is zoomed. |
 
 The tabs are a row in a horizontal scroll view inside the bar: tabs that do not fit scroll instead of running past the
-bar's end, and the tab that becomes the displayed one is brought into view. The bar's classes style the bar itself,
+bar's end, and the tab that becomes the displayed one is brought into view, and kept in view when the bar narrows. The bar's classes style the bar itself,
 so space the tabs with `tabClass` (a margin), not with a `gap` on `tabBarClass`.
 
 `renderToolbar` renders the toolbar at the end of a group's tab bar for the group's displayed tab: that panel's
@@ -233,7 +233,7 @@ insertion line instead, between the tabs where the panel would land: a 2-point l
 vertical bar), in the theme's `ring` color, and the content is not tinted. It moves to each new place natively, easing there and fading in on another group as the last one fades out (at once when the user asks for less motion). What follows the pointer or finger is the app's too
 (`renderDragPreview`). A drop is one change of the layout, reported once; a drop that would change nothing changes nothing.
 
-A locked area, a zoomed one, and a group's last panel when nothing sits beside the group drag nothing.
+A locked area, a zoomed one, and the center's last panel when nothing sits beside its group drag nothing. A dock's last panel can be dragged out: the dock keeps its `open` state and size but takes no room (and is no drop target) until a panel is added to it again with `addPanel`.
 
 ## Docks
 

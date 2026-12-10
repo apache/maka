@@ -202,9 +202,9 @@ export interface OverlayProps extends CommonProps, OverlayHostProps {
 /** What JS sets on a Rust component's host itself: the app's classes
  * (appended to the component's own), its inline and state styles, its test id, its
  * accessibility, its tooltip, whether it is a stop of Tab, layout events, desktop file drops on it, the mouse over it, a context menu
- * asked for over it, the actions assistive technologies perform and the ref
- * (`ref.command(name, args)`). */
-export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "focusable" | "onLayout" | "onFileDragEnter" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "onAccessibilityAction" | "ref"]?: ViewProps[K] };
+ * asked for over it, the actions assistive technologies perform, the platform-only props
+ * (`android={{ ripple }}`) and the ref (`ref.command(name, args)`). */
+export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "focusable" | "onLayout" | "onFileDragEnter" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "onAccessibilityAction" | "ios" | "android" | "macos" | "windows" | "desktop" | "web" | "ref"]?: ViewProps[K] };
 
 /** An operating system (`platform.os`). */
 export type OS = "ios" | "android" | "macos" | "windows" | "linux" | "web";
@@ -295,7 +295,7 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
         "InputRef",
         Some("ViewRef"),
         "An `<Input>`'s ref.",
-        &["setSelection", "insertText"],
+        &["setSelection", "insertText", "commitComposition"],
     ),
     (
         "ScrollRef",
@@ -790,6 +790,9 @@ const TS_GLOBALS: &[&str] = &[
 /// `nsh/jsx-runtime.d.ts` (where TypeScript finds the JSX namespace:
 /// `jsxImportSource: "nsh"`) and `nsh/globals.d.ts`.
 pub fn type_definitions(ui_sets: &[SetDescription]) -> Vec<(String, String)> {
+    if !nsh_core::element::DECLARATIONS {
+        return Vec::new();
+    }
     let files = bodies(ui_sets);
     // Who declares each name.
     let mut owner: BTreeMap<String, &str> = BTreeMap::new();

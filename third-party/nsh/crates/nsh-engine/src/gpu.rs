@@ -76,7 +76,7 @@ fn open_device() -> Option<Device> {
                     continue;
                 }
             };
-        if !crate::shader::takes(adapter.get_info().device_type, i + 1 == order.len()) {
+        if !crate::shader::takes(&adapter.get_info(), i + 1 == order.len()) {
             continue;
         }
         // Every stable feature: experimental ones need an opt-in wgpu
@@ -85,6 +85,11 @@ fn open_device() -> Option<Device> {
             label: Some("nsh GPU views"),
             required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
             required_limits: adapter.limits(),
+            // The default (`Performance`) reserves memory in blocks of 64 MB
+            // and more; a view's buffers and textures rarely fill one, and
+            // drivers that bill a block when it is reserved (Android phones)
+            // count all of it against the app.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         };
         match pollster::block_on(adapter.request_device(&descriptor)) {
@@ -176,6 +181,8 @@ struct View {
     /// Its size in pixels and its scale, as last sent.
     pixels: (u32, u32),
     scale: f32,
+    /// The names of its props bound to animated values, made once.
+    names: Names,
 }
 
 impl View {
@@ -183,6 +190,34 @@ impl View {
         self.shared.due.load(Ordering::Acquire)
             && !self.shared.hidden.load(Ordering::Acquire)
             && has_area(self.pixels)
+    }
+}
+
+/// A view's animated prop names: the animator names the prop with each
+/// value it moves, on every display frame it changes, and each command to
+/// the render thread shares the name made the first time rather than
+/// making one. They go with the view.
+#[derive(Default)]
+struct Names(Vec<Arc<str>>);
+
+impl Names {
+    /// A view binds a few props: one that made up more names than this
+    /// starts over, so its names stay bounded while it lives.
+    const MAX: usize = 64;
+
+    /// The name `name`, made the first time it is asked for.
+    fn get(&mut self, name: &str) -> Arc<str> {
+        for known in &self.0 {
+            if **known == *name {
+                return known.clone();
+            }
+        }
+        if self.0.len() == Self::MAX {
+            self.0.clear();
+        }
+        let name: Arc<str> = name.into();
+        self.0.push(name.clone());
+        name
     }
 }
 
@@ -248,12 +283,14 @@ impl GpuViews {
     /// `value` (the animator's `write_components`: on the display frames it
     /// changes, without JS).
     pub fn set_animated(&mut self, id: NodeId, name: &str, value: AnimatedPropValue) {
-        if !self.views.contains_key(&id) {
+        let Some(view) = self.views.get_mut(&id) else {
             return;
-        }
+        };
         let command = match value {
-            AnimatedPropValue::Number(n) => Command::Number(id, name.into(), n),
-            AnimatedPropValue::Color(argb) => Command::Color(id, name.into(), argb_color(argb)),
+            AnimatedPropValue::Number(n) => Command::Number(id, view.names.get(name), n),
+            AnimatedPropValue::Color(argb) => {
+                Command::Color(id, view.names.get(name), argb_color(argb))
+            }
             _ => return,
         };
         self.mark_due(id);
@@ -902,6 +939,78 @@ mod tests {
         let c = argb_color(0x80ff0000);
         assert_eq!((c.r, c.g, c.b), (1.0, 0.0, 0.0));
         assert!((c.a - 128.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn animated_prop_names_are_made_once() {
+        let mut names = Names::default();
+        let red = names.get("red");
+        assert!(
+            Arc::ptr_eq(&red, &names.get("red")),
+            "the same name is shared"
+        );
+        let green = names.get("green");
+        assert_eq!(&*green, "green");
+        assert!(!Arc::ptr_eq(&red, &green));
+        assert_eq!(names.0.len(), 2);
+        // Made-up names do not pile up: a full table starts over.
+        for i in 0..Names::MAX {
+            names.get(&format!("p{i}"));
+        }
+        assert!(names.0.len() <= Names::MAX);
+        assert!(
+            !names.0.iter().any(|n| Arc::ptr_eq(n, &red)),
+            "red was let go"
+        );
+        assert_eq!(&*names.get("red"), "red");
+    }
+
+    #[test]
+    fn a_view_shares_its_animated_prop_names() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        views.set(1, None);
+        views.set_animated(1, "red", AnimatedPropValue::Number(0.5));
+        views.set_animated(1, "red", AnimatedPropValue::Number(0.6));
+        views.set_animated(1, "green", AnimatedPropValue::Color(0xff00ff00));
+        assert_eq!(views.views[&1].names.0.len(), 2);
+        let red = views.views[&1].names.0[0].clone();
+        views.set_animated(1, "red", AnimatedPropValue::Number(0.7));
+        assert!(Arc::ptr_eq(&red, &views.views[&1].names.0[0]));
+        // A view that is not there makes no name.
+        views.set_animated(2, "red", AnimatedPropValue::Number(0.5));
+        assert!(!views.has(2));
+        views.remove(1);
+        assert!(!views.has(1));
+    }
+
+    /// An animated prop's name per change, made each time (before) and
+    /// made once per view (after): `cargo test --release -p nsh-engine
+    /// --features shader --lib bench_animated_prop_names -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_animated_prop_names() {
+        use std::hint::black_box;
+        const CHANGES: usize = 1_000_000;
+        let props = ["progress", "hue", "zoom"];
+        let start = Instant::now();
+        for i in 0..CHANGES {
+            let name: Arc<str> = black_box(props[i % props.len()]).into();
+            black_box(name);
+        }
+        let before = start.elapsed();
+        let mut names = Names::default();
+        let start = Instant::now();
+        for i in 0..CHANGES {
+            black_box(names.get(black_box(props[i % props.len()])));
+        }
+        let after = start.elapsed();
+        let each = |d: Duration| d.as_secs_f64() * 1e9 / CHANGES as f64;
+        eprintln!(
+            "animated prop names, {CHANGES} changes: before {:.1} ns, after {:.1} ns a change",
+            each(before),
+            each(after)
+        );
     }
 
     #[test]

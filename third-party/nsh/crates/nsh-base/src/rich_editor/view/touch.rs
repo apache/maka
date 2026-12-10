@@ -123,6 +123,9 @@ struct Inner {
     last_tap: Option<Point<Points>>,
     tap_timer: Option<Spawned<()>>,
     menu: Menu,
+    /// The open menu came from a right click (a desktop's pointer), not a
+    /// touch: its actions leave no touch selection behind.
+    pointer_menu: bool,
     /// A long press selected: the menu opens as the finger lifts, as the
     /// platforms' text views open it.
     menu_on_lift: bool,
@@ -144,6 +147,7 @@ impl Default for Inner {
             last_tap: None,
             tap_timer: None,
             menu: Menu::Closed,
+            pointer_menu: false,
             menu_on_lift: false,
             sweeping: false,
             caret: None,
@@ -863,8 +867,58 @@ impl Rv {
             return self.close_edit_menu();
         }
         let page = Bounds::new(bounds.origin - shift, bounds.size);
-        self.touch.inner.borrow_mut().menu = menu;
+        {
+            let mut inner = self.touch.inner.borrow_mut();
+            inner.menu = menu;
+            inner.pointer_menu = false;
+        }
         self.input.open_edit_menu(page, actions);
+    }
+
+    /// A secondary press (a right click) at `at` (in the content box),
+    /// `page` in the root view, on the desktops: the edit menu opens at the
+    /// pointer, as the platforms' text views open theirs. A press inside
+    /// the selection keeps it; one elsewhere moves the caret there first.
+    pub(crate) fn secondary_press(&self, at: Point<Points>, page: Point<Points>) {
+        self.focus();
+        let hit = self.hit(at);
+        let state = self.session.state();
+        let s = state.selection();
+        let inside = !s.empty()
+            && hit.is_some_and(|h| {
+                let pos = match h {
+                    Hit::Text(pos, _) | Hit::Node(pos) => pos,
+                };
+                (s.from()..=s.to()).contains(&pos)
+            });
+        if !inside
+            && let Some(Hit::Text(pos, side)) = hit
+            && let Ok(head) = state.doc().resolve(pos)
+        {
+            self.set_pointer_selection(
+                TextSelection::with_affinity(head.clone(), head, side).into(),
+                false,
+            );
+        }
+        let state = self.session.state();
+        let s = state.selection();
+        let all: Selection = AllSelection::new(state.doc()).into();
+        let all_selected =
+            (s.from(), s.to()) == (all.from(), all.to()) || state.doc().text_content().is_empty();
+        let actions = menu_actions(!s.empty(), self.editable(), all_selected);
+        if actions.is_empty() {
+            return self.close_edit_menu();
+        }
+        {
+            let mut inner = self.touch.inner.borrow_mut();
+            inner.menu = match s.empty() {
+                true => Menu::Caret(s.head()),
+                false => Menu::Selection(s.from(), s.to()),
+            };
+            inner.pointer_menu = true;
+        }
+        self.input
+            .open_edit_menu(Bounds::new(page, Size::new(px(0.0), px(0.0))), actions);
     }
 
     /// Closes the edit menu, if the editor opened one.
@@ -915,7 +969,11 @@ impl Rv {
             _ => None,
         });
         // The platform closed its menu as the action was chosen.
-        self.touch.inner.borrow_mut().menu = Menu::Closed;
+        let pointer = {
+            let mut inner = self.touch.inner.borrow_mut();
+            inner.menu = Menu::Closed;
+            std::mem::take(&mut inner.pointer_menu)
+        };
         match action {
             Some(EditAction::Copy) => self.copy(),
             Some(EditAction::Cut) => {
@@ -926,7 +984,12 @@ impl Rv {
             }
             Some(EditAction::SelectAll) => {
                 self.select_all();
-                self.take_touch_selection();
+                // A touch selection takes handles and its menu again; a
+                // right click's menu stays closed, as the desktops' text
+                // views leave it.
+                if !pointer {
+                    self.take_touch_selection();
+                }
             }
             _ => {}
         }

@@ -54,7 +54,10 @@ use objc2_ui_kit::{
     UIViewControllerTransitionCoordinatorContext,
 };
 
-use crate::{bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView};
+use crate::{
+    bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView,
+    system_menu_button::keep_item_order,
+};
 
 fn insets_payload(i: EdgeInsets) -> EventPayload {
     EventPayload::Map(vec![
@@ -883,6 +886,8 @@ pub(crate) struct NavIvars {
     mounter: SharedMounter,
     /// The app's own change of screens is being applied.
     applying: Cell<bool>,
+    /// The safe area compensation is being written (`compensate_safe_area`).
+    compensating: Cell<bool>,
 }
 
 /// The recognizers of `nav`'s swipe back: the screen edge's and, since
@@ -1002,14 +1007,14 @@ fn size_screens(nav: &UINavigationController) {
 /// behind on the side the bar left. The stack's frame is its untransformed
 /// place: a container's transform moves the picture of the stack, not the
 /// part of the window it covers (see [`hold_safe_area`]).
-fn clip_side_safe_area(nav: &UINavigationController) {
+fn clip_side_safe_area(nav: &UINavigationController) -> bool {
     let Some(view) = nav.viewIfLoaded() else {
-        return;
+        return false;
     };
     // Out of the window there is no bar to measure against; the layout pass
     // that follows the stack going back in works this out again.
     let Some(window) = view.window() else {
-        return;
+        return false;
     };
     let safe = window.safeAreaInsets();
     let bounds = window.bounds();
@@ -1021,6 +1026,7 @@ fn clip_side_safe_area(nav: &UINavigationController) {
     let covered = |min: CGFloat, max: CGFloat| (stack_max.min(max) - stack_min.max(min)).max(0.0);
     let left = covered(bounds.min().x, bounds.min().x + safe.left) - safe.left;
     let right = covered(bounds.max().x - safe.right, bounds.max().x) - safe.right;
+    let mut wrote = false;
     for controller in nav.viewControllers().iter() {
         let current = controller.additionalSafeAreaInsets();
         if current.left == left && current.right == right {
@@ -1031,7 +1037,9 @@ fn clip_side_safe_area(nav: &UINavigationController) {
             right,
             ..current
         });
+        wrote = true;
     }
+    wrote
 }
 
 /// The superview of the outermost transformed layer between `view` (itself
@@ -1075,12 +1083,12 @@ fn untransformed_place(view: &UIView) -> Option<(Retained<UIView>, CGRect)> {
 /// host's tab bar when the host scales its tab controller) are measured by
 /// UIKit in the same picture and stay as they are: nothing here takes away
 /// from what UIKit granted. With no transform around, nothing is added.
-fn hold_safe_area(nav: &UINavigationController) {
+fn hold_safe_area(nav: &UINavigationController) -> bool {
     let Some(view) = nav.viewIfLoaded() else {
-        return;
+        return false;
     };
     if view.window().is_none() {
-        return;
+        return false;
     }
     let current = nav.additionalSafeAreaInsets();
     let wanted = match untransformed_place(&view) {
@@ -1129,9 +1137,10 @@ fn hold_safe_area(nav: &UINavigationController) {
         && near(current.bottom, wanted.bottom)
         && near(current.right, wanted.right)
     {
-        return;
+        return false;
     }
     nav.setAdditionalSafeAreaInsets(wanted);
+    true
 }
 
 /// Lays `nav` and its bar out for the stack's untransformed place.
@@ -1272,8 +1281,7 @@ define_class!(
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), viewDidLayoutSubviews] };
             size_screens(self);
-            clip_side_safe_area(self);
-            hold_safe_area(self);
+            self.compensate_safe_area();
             // A column of a split (or its compact stack): the core lays the
             // column's pages out at the size the split gives it.
             let ivars = self.ivars();
@@ -1290,18 +1298,48 @@ define_class!(
         fn view_safe_area_insets_did_change(&self) {
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), viewSafeAreaInsetsDidChange] };
-            clip_side_safe_area(self);
-            hold_safe_area(self);
+            self.compensate_safe_area();
         }
     }
 );
 
 impl NavController {
+    /// Works out the screens' and the stack's safe area compensation
+    /// ([`clip_side_safe_area`], [`hold_safe_area`]).
+    ///
+    /// Writing `additionalSafeAreaInsets` makes UIKit tell this controller
+    /// of the change before the write returns, so this runs again inside
+    /// itself. Each pass is worked out from geometry, so that inner run has
+    /// nothing to add when UIKit reports the insets back as written; when it
+    /// does not (a container's transform moving while the keyboard resizes
+    /// the page, #5146), each run wrote again and they nested until the
+    /// main thread's stack overflowed. The inner run is skipped. Skipping it
+    /// alone could leave a value read mid-update in place until some later
+    /// layout pass (a transform settling starts none), so once a write has
+    /// returned the outer run works the compensation out again, a few times
+    /// at most, until a pass writes nothing.
+    fn compensate_safe_area(&self) {
+        const PASSES: usize = 3;
+        let compensating = &self.ivars().compensating;
+        if compensating.replace(true) {
+            return;
+        }
+        for _ in 0..PASSES {
+            // Both run on every pass: `|`, not `||`.
+            let wrote = clip_side_safe_area(self) | hold_safe_area(self);
+            if !wrote {
+                break;
+            }
+        }
+        compensating.set(false);
+    }
+
     fn new(mtm: MainThreadMarker, stack: NodeId, mounter: SharedMounter) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavIvars {
             stack,
             mounter,
             applying: Cell::new(false),
+            compensating: Cell::new(false),
         });
         // SAFETY: UIViewController's designated initializer.
         unsafe {
@@ -1960,6 +1998,12 @@ fn make_header_item(
     });
     let button = make_header_item_content(mtm, &item.content, fallback);
     let custom = custom_button(&button);
+    // On every button, as a later binding can give it a menu
+    // (`update_header_item`).
+    keep_item_order(&button);
+    if let Some(custom) = &custom {
+        keep_item_order(custom);
+    }
     if let Some(menu) = &item.menu {
         let menu = make_menu(mtm, menu, &mounter);
         match &custom {

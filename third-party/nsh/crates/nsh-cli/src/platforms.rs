@@ -39,6 +39,21 @@ struct External {
 /// parses it), else the command's exit code.
 pub(crate) fn dispatch(args: &[OsString]) -> Option<anyhow::Result<ExitCode>> {
     let external = external(args)?;
+    if external
+        .args
+        .iter()
+        .find(|arg| !arg.to_string_lossy().starts_with('-'))
+        .is_some_and(|arg| arg == "test")
+        && external
+            .args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--coverage")
+    {
+        return Some(Err(anyhow::anyhow!(
+            "--coverage cannot be used with --target"
+        )));
+    }
     let path = std::env::var_os("PATH").unwrap_or_default();
     Some(run(&external, &path))
 }

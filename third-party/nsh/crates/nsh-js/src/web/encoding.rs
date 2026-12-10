@@ -122,23 +122,47 @@ impl Decoder {
     }
 
     fn utf8(&mut self, bytes: &[u8], stream: bool) -> Result<String, Malformed> {
-        let mut end = bytes.len();
-        if stream {
-            // A sequence cut at the end waits for the next chunk.
-            if let Err(e) = std::str::from_utf8(bytes)
-                && e.error_len().is_none()
-            {
-                end = e.valid_up_to();
-                self.pending = bytes[end..].to_vec();
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return Ok(s.to_owned());
+        }
+        let mut out = String::with_capacity(bytes.len());
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(e) => {
+                    let (valid, after) = rest.split_at(e.valid_up_to());
+                    if !valid.is_empty() {
+                        out.push_str(std::str::from_utf8(valid).expect("prefix is valid UTF-8"));
+                    }
+                    match e.error_len() {
+                        Some(invalid) => {
+                            if self.fatal {
+                                return Err(Malformed);
+                            }
+                            // Replace maximal subparts, as the Encoding Standard does.
+                            out.push('\u{FFFD}');
+                            rest = &after[invalid..];
+                        }
+                        None => {
+                            if stream {
+                                // A sequence cut at the end waits for the next chunk.
+                                self.pending = after.to_vec();
+                            } else if self.fatal {
+                                return Err(Malformed);
+                            } else {
+                                out.push('\u{FFFD}');
+                            }
+                            break;
+                        }
+                    }
+                }
             }
         }
-        let bytes = &bytes[..end];
-        match std::str::from_utf8(bytes) {
-            Ok(s) => Ok(s.to_owned()),
-            Err(_) if self.fatal => Err(Malformed),
-            // Rust replaces maximal subparts, as the Encoding Standard does.
-            Err(_) => Ok(String::from_utf8_lossy(bytes).into_owned()),
-        }
+        Ok(out)
     }
 
     fn utf16(&mut self, bytes: &[u8], stream: bool) -> Result<String, Malformed> {
@@ -404,5 +428,48 @@ mod tests {
                 .decode(b"\xFF", false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn streaming_utf8_keeps_cut_sequence_after_invalid_bytes() {
+        let mut d = Decoder::new(Encoding::Utf8, false, false);
+        assert_eq!(d.decode(b"\xFF\xE4\xB8", true).ok().unwrap(), "\u{FFFD}");
+        assert_eq!(d.decode(b"\xAD", false).ok().unwrap(), "中");
+
+        let mut d = Decoder::new(Encoding::Utf8, false, false);
+        assert_eq!(
+            d.decode(b"a\xFFb\x80\xF0\x9F", true).ok().unwrap(),
+            "a\u{FFFD}b\u{FFFD}"
+        );
+        assert_eq!(d.decode(b"\x91\x8B", true).ok().unwrap(), "👋");
+        assert_eq!(d.decode(&[], false).ok().unwrap(), "");
+
+        let mut d = Decoder::new(Encoding::Utf8, false, false);
+        assert_eq!(d.decode(b"\xFF\xE4\xB8", true).ok().unwrap(), "\u{FFFD}");
+        assert_eq!(d.decode(&[], false).ok().unwrap(), "\u{FFFD}");
+
+        // Bytes that started like a BOM, followed by an invalid byte and a cut sequence.
+        let mut d = Decoder::new(Encoding::Utf8, false, false);
+        assert_eq!(d.decode(b"\xEF\xBB", true).ok().unwrap(), "");
+        assert_eq!(
+            d.decode(b"\xFF\xE4\xB8", true).ok().unwrap(),
+            "\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(d.decode(b"\xAD", false).ok().unwrap(), "中");
+    }
+
+    #[test]
+    fn fatal_streaming_utf8_errors_without_retaining_pending_bytes() {
+        let mut d = Decoder::new(Encoding::Utf8, true, false);
+        assert!(d.decode(b"\xFF\xE4\xB8", true).is_err());
+        assert_eq!(d.decode(b"ok", false).ok().unwrap(), "ok");
+
+        let mut d = Decoder::new(Encoding::Utf8, true, false);
+        assert_eq!(d.decode(b"\xE4\xB8", true).ok().unwrap(), "");
+        assert_eq!(d.decode(b"\xAD", false).ok().unwrap(), "中");
+
+        let mut d = Decoder::new(Encoding::Utf8, true, false);
+        assert_eq!(d.decode(b"\xE4\xB8", true).ok().unwrap(), "");
+        assert!(d.decode(&[], false).is_err());
     }
 }

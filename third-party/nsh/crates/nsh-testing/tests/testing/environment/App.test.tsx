@@ -52,6 +52,21 @@ test("the reserved regions are what open asks for", async () => {
   expect(app.shows("Reserved: division 460,0 31x669")).toBe(true);
 });
 
+test("the reserved regions change while the app runs", async () => {
+  const app = await open("./App.tsx", { width: 951, height: 669 });
+  expect(app.shows("Reserved: none")).toBe(true);
+  // The display folds: its fold appears, then moves, then goes.
+  await app.setReservedRegions([{ kind: "division", bounds: { origin: { x: 460, y: 0 }, size: { width: 31, height: 669 } } }]);
+  expect(app.shows("Reserved: division 460,0 31x669")).toBe(true);
+  await app.setReservedRegions([
+    { kind: "division", bounds: { origin: { x: 0, y: 330 }, size: { width: 951, height: 9 } } },
+    { kind: "occlusion", bounds: { origin: { x: 400, y: 0 }, size: { width: 150, height: 30 } } },
+  ]);
+  expect(app.shows("Reserved: division 0,330 951x9; occlusion 400,0 150x30")).toBe(true);
+  await app.setReservedRegions([]);
+  expect(app.shows("Reserved: none")).toBe(true);
+});
+
 test("the regional preferences follow the system's", async () => {
   const app = await open("./App.tsx", { locale: "en_GB", localeSettings: { firstDayOfWeek: 7 } });
   expect(app.shows("Regional: h23 7 uk celsius")).toBe(true);

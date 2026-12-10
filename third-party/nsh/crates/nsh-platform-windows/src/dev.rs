@@ -37,15 +37,17 @@ use nsh_dev::{
 use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
 use rustc_hash::FxHashMap;
 use windows::{
-    Win32::Foundation::RECT,
-    Win32::Graphics::{
-        Direct2D::{D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT},
-        DirectWrite::{
-            DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-            DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-            DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-            DWRITE_WORD_WRAPPING_WRAP, IDWriteTextFormat, IDWriteTextLayout,
+    Win32::{
+        Foundation::RECT,
+        Graphics::{
+            Direct2D::{D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT},
+            DirectWrite::{
+                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+                DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+                DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+                DWRITE_WORD_WRAPPING_WRAP, IDWriteTextFormat, IDWriteTextLayout,
+            },
         },
     },
     core::HSTRING,
@@ -772,9 +774,9 @@ fn apply_update(ui: &RefCell<DevUi>) {
     }
 }
 
-/// `app` came: the window, held until its options came, shows unless they
-/// say it starts hidden (nsh.json `window.defaultVisible: false`), as the
-/// app's package shows it.
+/// `app` came: the host window stays hidden unless `visible_at_launch()`
+/// says to show it; in window model v2 the host remains hidden and the app
+/// opens its own `<Window>`s.
 fn app_came(ui: &RefCell<DevUi>, view: &AppView, app: &App) {
     if !std::mem::take(&mut ui.borrow_mut().held) {
         return;
@@ -785,7 +787,7 @@ fn app_came(ui: &RefCell<DevUi>, view: &AppView, app: &App) {
     {
         view.show();
     } else {
-        log::info!("the main window starts hidden (nsh.json window.defaultVisible: false)");
+        log::info!("the app host window stays hidden; the app opens its own windows");
     }
 }
 

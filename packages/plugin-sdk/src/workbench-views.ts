@@ -83,6 +83,8 @@ export interface ConversationShell {
   sessionRemoved?(sessionId: string): Promise<boolean>;
   /** Refreshes whichever pane currently holds `sessionId` after a committed metadata change. */
   sessionChanged?(sessionId: string): Promise<void>;
+  /** Unified multi-computer fleet controller shared with docked and overlay sidebars. */
+  fleet?: unknown;
 }
 
 /** A side question that is not asked yet. Its conversation is created when it is. */
@@ -301,7 +303,8 @@ export interface ConversationNavigationInput<Element = unknown> {
   openRooms?: (() => void) | undefined;
   /** The Conversations/Rooms switch, drawn where the Rooms sidebar draws it. */
   modeSwitch?: (() => Element) | undefined;
-  openComputers?: (() => void) | undefined;
+  /** Multi-computer fleet source owned by the workbench shell. */
+  fleet?: unknown;
   /** Present while the navigation floats on hover over a collapsed sidebar: docks the sidebar. */
   pinSidebar?: (() => void) | undefined;
   /** Reserved generic type parameter kept for source compatibility with older callers. */
@@ -402,6 +405,11 @@ export interface SettingsRoute {
   readonly id: string;
 }
 
+export interface SettingsViewHandle {
+  leave(next: () => void): void;
+  busy(): boolean;
+}
+
 export interface SettingsViewInput {
   readonly page?: string;
   opened(): boolean;
@@ -410,6 +418,12 @@ export interface SettingsViewInput {
   close(): void;
   /** Close Settings if needed and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri?(uri: string): boolean;
+  /** True when the host renders its own top bar above Settings, so inline title bars are omitted. */
+  topChrome?(): boolean;
+  /** False when configuring a remote/WSL computer rather than the local desktop host. */
+  isLocalTarget?(): boolean;
+  /** Register Settings leave/busy guards so the host can confirm unsaved edits before switching computers. */
+  attach?(handle: SettingsViewHandle): () => void;
   readonly model?: ModelSelection;
 }
 

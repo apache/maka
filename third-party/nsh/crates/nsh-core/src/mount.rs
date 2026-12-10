@@ -452,7 +452,7 @@ pub struct ScreenConfig {
     /// ignores this).
     pub title_align: HeaderTitleAlign,
     /// A transparent header shows its background once the content scrolls
-    /// under it (iOS).
+    /// under it (iOS and Android).
     pub header_background_on_scroll: bool,
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,
@@ -784,8 +784,6 @@ pub struct ImageOptions {
     /// `fadeDuration` in milliseconds; the platform's default when `None`
     /// (React Native: 300 on Android, none on iOS).
     pub fade_ms: Option<f32>,
-    /// Desktop: retain decoded pixels while replacing a nonempty source.
-    pub retain_previous: bool,
     /// `objectPosition`: where the image sits in its box once the resize
     /// mode has sized it ([`crate::ResizeMode::fit`]).
     pub position: crate::style::ObjectPosition,

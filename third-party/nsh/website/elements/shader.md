@@ -348,6 +348,22 @@ logs a warning naming the uniform, and the other uniforms apply.
 
 Each source compiles once: views that share a source, and a source set again, use the compiled shader.
 
+A valid shader can still be refused by the device when it builds its pipeline. On `<Shader>`,
+`onError={({ message }) => …}` (Rust: `.on_error(|e: &ShaderErrorEvent| …)`) reports that refusal once for
+the current source, so the app can replace just that view with a canvas or image. The event's `message` is
+`"Shader pipeline refused"`, without driver diagnostics. Changing uniforms does not repeat it, and a
+late refusal for a replaced source is ignored. A view kept off the tree hears its refusal when it returns
+with the same source. Waiting for the first frame, a source validation error
+and a device without shader support do not raise this event. It does not change `shadersAvailable()`.
+
+The first time a source is used, building its pipeline can take a moment (seconds on some Windows drivers), and
+the view shows its background and children until then. `onReady={() => …}` on `<Shader>` and `<ShaderEffect>`
+(Rust: `.on_ready(|_| …)`) fires once when the first frame for the current source is drawn, so the app can keep a
+placeholder up, or start a timed animation, until the shader is actually on screen. The frame shows within a
+display frame or two. Changing uniforms does not repeat it; a new source fires it again. It never fires for a
+source the device refused (`onError`), for a view whose box is empty, or on a device without shader support. It is
+not repeated for a listener added later or for a view that was off the tree when the frame was drawn.
+
 ## Rules and limits
 
 - `shade` has exactly the signature `fn shade(uv: vec2f) -> vec4f`. The source declares its own functions,
@@ -366,6 +382,9 @@ On iOS, Android, macOS, Windows and Linux, and in GPUI apps, NSH renders shaders
 platforms, Vulkan, Direct3D 12 or OpenGL elsewhere) at the screen's scale, and shows each frame under the view's
 children. Rendering runs alongside the UI: a frame appears one or two display frames after it is drawn, and the UI
 stays responsive while the GPU works. On the web, NSH translates the shader to GLSL and draws it with WebGL 2.
+
+On Windows, the first shader opens the GPU device in the background. Until it is ready, a shader view shows its
+background and children, and a page or dialog uses its regular transition rather than waiting for its shader.
 
 Shaders draw at most once per display frame, and only when what they show changes: a shader with fixed uniforms draws
 once, one that reads `nsh.time` every frame, and one with animated uniforms while they move.

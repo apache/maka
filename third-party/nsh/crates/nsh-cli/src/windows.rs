@@ -30,12 +30,67 @@ use crate::{
 /// The id of the icon group resource the runner's window class loads
 /// (`LoadIconW(hinstance, 1)` in `nsh-platform-windows`), which Explorer
 /// and the taskbar show too (the executable's first icon group).
-#[cfg(windows)]
 const ICON_ID: u16 = 1;
+
+// `MAKEINTRESOURCE` types: small integers in place of names.
+const RT_ICON: u16 = 3;
+const RT_GROUP_ICON: u16 = 14;
+const RT_VERSION: u16 = 16;
+
+/// The id of the version resource: Explorer's Details tab, Task Manager's
+/// description and `(Get-Item app.exe).VersionInfo` read the first one.
+const VERSION_ID: u16 = 1;
 
 /// The sizes of the icon's images: the small and large icons at 100% to
 /// 200% scaling, and Explorer's largest view.
 const ICON_SIZES: [u32; 7] = [16, 20, 24, 32, 40, 48, 64];
+
+/// The DirectX Shader Compiler and its licences, which the runtime has
+/// next to its executables (`xtask dist`).
+const DXC_FILES: [&str; 4] = [
+    "dxcompiler.dll",
+    "dxcompiler.LICENSE-LLVM.txt",
+    "dxcompiler.LICENSE-MIT.txt",
+    "dxcompiler.LICENSE-MS.txt",
+];
+
+/// The runtime's `dxcompiler.dll` when the app keeps the `shader` feature:
+/// wgpu compiles a shader view's pipeline with it, next to the executable,
+/// about ten times faster than with Windows' own FXC (#4763). An app
+/// without shader views is packaged without it (22 MB). `None` also when
+/// the runtime has none (a checkout's, an older one): the app then
+/// compiles with FXC, as before.
+fn shader_compiler(
+    config: &AppConfig,
+    built: &crate::build::Built,
+    runner: &Path,
+) -> Option<std::path::PathBuf> {
+    let rust = crate::rust_app::current()
+        .map(|app| crate::rust_app::rust_code_use(&app))
+        .unwrap_or_default();
+    let shader = crate::native_features::choose(built.native_use.as_ref(), &config.features, rust)
+        .into_iter()
+        .any(|c| c.feature == "shader" && c.keep);
+    if !shader {
+        return None;
+    }
+    let runtime_dir = |root: std::path::PathBuf| root.join(Platform::Windows.dir());
+    let found = [
+        runner.parent().map(Path::to_path_buf),
+        std::env::var_os("NSH_RUNTIME").map(|root| runtime_dir(root.into())),
+        runtime::cli_exe()
+            .ok()
+            .and_then(|exe| Some(runtime_dir(exe.parent()?.join("../runtime")))),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|dir| dir.join(DXC_FILES[0]))
+    .find(|dll| dll.is_file());
+    if found.is_none() {
+        ui::debug("the runtime has no dxcompiler.dll: shader views compile with FXC");
+    }
+    found
+}
 
 /// A directory `<out>/<name>`: the release runner as `<name>.exe` (the
 /// app's icon embedded), the bundle and assets in `nsh\` (where the runner
@@ -50,6 +105,7 @@ pub(crate) fn package(
     built: &crate::build::Built,
 ) -> anyhow::Result<()> {
     let mut runner = runtime::file(Platform::Windows, true)?;
+    let shader_compiler = shader_compiler(config, built, &runner);
     // A prebuilt runner with a link kit is linked again with only the
     // parts the app imports; a failure leaves the prebuilt one, with all.
     if crate::rust_app::current().is_none()
@@ -101,6 +157,15 @@ pub(crate) fn package(
     if runner.starts_with(options.out) {
         let _ = fs::remove_file(&runner);
     }
+    if let Some(dll) = &shader_compiler {
+        for name in DXC_FILES {
+            let from = dll.with_file_name(name);
+            if from.exists() {
+                fs::copy(&from, dir.join(name))
+                    .with_context(|| format!("copy {}", from.display()))?;
+            }
+        }
+    }
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
@@ -118,12 +183,29 @@ pub(crate) fn package(
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let info = crate::package::desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
+    let mut embedded = vec![(
+        RT_VERSION,
+        VERSION_ID,
+        version_info(
+            name,
+            &exe_file_name(&exe),
+            version,
+            config.build.unwrap_or(1),
+        ),
+    )];
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
         let images = icon_images(icon)?;
         fs::write(resources.join("icon.ico"), icon_file(&images))?;
-        set_icon(&exe, &images)
-            .with_context(|| format!("embed {} in {}", icon.display(), exe.display()))?;
+        embedded.extend(
+            images
+                .iter()
+                .enumerate()
+                .map(|(index, image)| (RT_ICON, index as u16 + 1, image.data.clone())),
+        );
+        embedded.push((RT_GROUP_ICON, ICON_ID, icon_group(&images)));
     }
+    set_resources(&exe, &embedded)
+        .with_context(|| format!("embed the icon and version in {}", exe.display()))?;
     let archive = options.out.join(format!("{name}.zip"));
     zip_dir(&dir, name, &archive).with_context(|| format!("create {}", archive.display()))?;
     crate::updater::copy_archive(config, name, &update_platform(), &archive, options.out)?;
@@ -488,20 +570,16 @@ struct IconImage {
 /// The images of the app's icon, from its PNG: DIBs in [`ICON_SIZES`],
 /// which every version of Windows reads, and a 256-pixel PNG.
 fn icon_images(icon: &Path) -> anyhow::Result<Vec<IconImage>> {
-    use image::imageops::FilterType;
-
     let source = image::open(icon).with_context(|| format!("read {}", icon.display()))?;
     let mut images = Vec::with_capacity(ICON_SIZES.len() + 1);
     for size in ICON_SIZES {
-        let rgba = source
-            .resize_exact(size, size, FilterType::Lanczos3)
-            .into_rgba8();
+        let rgba = crate::icon_resize::resize_exact(&source, size, size);
         images.push(IconImage {
             size,
             data: dib(&rgba),
         });
     }
-    let large = source.resize_exact(256, 256, FilterType::Lanczos3);
+    let large = crate::icon_resize::resize_exact(&source, 256, 256);
     let mut png = Vec::new();
     large
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -569,7 +647,6 @@ fn icon_file(images: &[IconImage]) -> Vec<u8> {
 
 /// The `RT_GROUP_ICON` resource of `images`, whose `RT_ICON` resources
 /// have ids 1, 2, ...: a `GRPICONDIR` and a `GRPICONDIRENTRY` per image.
-#[cfg(any(windows, test))]
 fn icon_group(images: &[IconImage]) -> Vec<u8> {
     let mut group = Vec::with_capacity(6 + 14 * images.len());
     group.extend_from_slice(&0u16.to_le_bytes());
@@ -591,9 +668,120 @@ fn icon_group(images: &[IconImage]) -> Vec<u8> {
     group
 }
 
-/// Writes `images` into the executable `exe` as icon group [`ICON_ID`].
+/// The executable's file name, `App.exe`.
+fn exe_file_name(exe: &Path) -> String {
+    exe.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The numbers of `version` (`1.2.3`, a pre-release or build suffix
+/// dropped), three of them, each up to 65535; missing or unreadable ones 0.
+fn version_numbers(version: &str) -> [u16; 3] {
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let mut numbers = [0; 3];
+    for (slot, part) in numbers.iter_mut().zip(core.split('.')) {
+        *slot = part.trim().parse().unwrap_or(0);
+    }
+    numbers
+}
+
+/// The `RT_VERSION` resource (`VS_VERSIONINFO`) of an app: the product
+/// version is `version` as written in `nsh.json`, the file version
+/// `version.build` (`0.1.1` and build 2 give `0.1.1.2`); the description
+/// and product name are the app's name, which Task Manager shows.
+fn version_info(name: &str, file_name: &str, version: &str, build: u32) -> Vec<u8> {
+    let [major, minor, patch] = version_numbers(version);
+    let file_version = format!("{major}.{minor}.{patch}.{build}");
+    // The fixed fields hold 16-bit numbers; the strings keep the build.
+    let build16 = build.min(u32::from(u16::MAX)) as u16;
+    let pack = |a: u16, b: u16| (u32::from(a) << 16) | u32::from(b);
+
+    let mut fixed = Vec::with_capacity(52);
+    for value in [
+        0xFEEF_04BD_u32,      // dwSignature
+        0x0001_0000,          // dwStrucVersion
+        pack(major, minor),   // dwFileVersionMS
+        pack(patch, build16), // dwFileVersionLS
+        pack(major, minor),   // dwProductVersionMS
+        pack(patch, 0),       // dwProductVersionLS
+        0x3F,                 // dwFileFlagsMask
+        0,                    // dwFileFlags
+        0x0004_0004,          // dwFileOS: VOS_NT_WINDOWS32
+        1,                    // dwFileType: VFT_APP
+        0,                    // dwFileSubtype
+        0,                    // dwFileDateMS
+        0,                    // dwFileDateLS
+    ] {
+        fixed.extend_from_slice(&value.to_le_bytes());
+    }
+
+    let strings: Vec<Vec<u8>> = [
+        ("FileDescription", name),
+        ("FileVersion", file_version.as_str()),
+        ("InternalName", name),
+        ("OriginalFilename", file_name),
+        ("ProductName", name),
+        ("ProductVersion", version),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        let mut text = wide(value);
+        text.extend_from_slice(&[0, 0]);
+        // A string's value length counts UTF-16 units, its NUL included.
+        version_block(key, (text.len() / 2) as u16, 1, &text, &[])
+    })
+    .collect();
+    // U.S. English, Unicode: the table every reader looks up first.
+    let table = version_block("040904B0", 0, 1, &[], &strings);
+    let string_info = version_block("StringFileInfo", 0, 1, &[], &[table]);
+    let translation = [0x0409u16, 1200]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>();
+    let var = version_block("Translation", 4, 0, &translation, &[]);
+    let var_info = version_block("VarFileInfo", 0, 1, &[], &[var]);
+    version_block("VS_VERSION_INFO", 52, 0, &fixed, &[string_info, var_info])
+}
+
+fn wide(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+}
+
+/// One node of a version resource: its length, value length and type
+/// (1 for text), its NUL-terminated UTF-16 key, then the value and the
+/// children, each aligned to 32 bits.
+fn version_block(
+    key: &str,
+    value_len: u16,
+    kind: u16,
+    value: &[u8],
+    children: &[Vec<u8>],
+) -> Vec<u8> {
+    let pad = |block: &mut Vec<u8>| {
+        while !block.len().is_multiple_of(4) {
+            block.push(0);
+        }
+    };
+    let mut block = vec![0; 6];
+    block[2..4].copy_from_slice(&value_len.to_le_bytes());
+    block[4..6].copy_from_slice(&kind.to_le_bytes());
+    block.extend(wide(key));
+    block.extend_from_slice(&[0, 0]);
+    pad(&mut block);
+    block.extend_from_slice(value);
+    for child in children {
+        pad(&mut block);
+        block.extend_from_slice(child);
+    }
+    let len = block.len() as u16;
+    block[0..2].copy_from_slice(&len.to_le_bytes());
+    block
+}
+
+/// Writes `resources` (type, id, data) into the executable `exe`.
 #[cfg(windows)]
-fn set_icon(exe: &Path, images: &[IconImage]) -> anyhow::Result<()> {
+fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
 
     use windows_sys::Win32::{
@@ -601,9 +789,6 @@ fn set_icon(exe: &Path, images: &[IconImage]) -> anyhow::Result<()> {
         System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW},
     };
 
-    // `MAKEINTRESOURCE`: small integers in place of names.
-    const RT_ICON: u16 = 3;
-    const RT_GROUP_ICON: u16 = 14;
     // LANG_NEUTRAL, SUBLANG_NEUTRAL: the one the loader falls back to.
     const LANGUAGE: u16 = 0;
 
@@ -634,10 +819,9 @@ fn set_icon(exe: &Path, images: &[IconImage]) -> anyhow::Result<()> {
         }
     };
     let mut result = Ok(());
-    for (index, image) in images.iter().enumerate() {
-        result = result.and_then(|()| resource(RT_ICON, index as u16 + 1, &image.data));
+    for (kind, id, data) in resources {
+        result = result.and_then(|()| resource(*kind, *id, data));
     }
-    result = result.and_then(|()| resource(RT_GROUP_ICON, ICON_ID, &icon_group(images)));
     let discard = if result.is_ok() { FALSE } else { TRUE };
     // SAFETY: the handle from `BeginUpdateResourceW`, ended once.
     let ended = unsafe { EndUpdateResourceW(update, discard) } != 0;
@@ -649,14 +833,77 @@ fn set_icon(exe: &Path, images: &[IconImage]) -> anyhow::Result<()> {
 }
 
 /// Off Windows there is no API to write the resources: Explorer shows the
-/// executable with the default icon, and its windows show `nsh\icon.ico`.
+/// executable with the default icon and no version, and its windows show
+/// `nsh\icon.ico`.
 #[cfg(not(windows))]
-fn set_icon(exe: &Path, _images: &[IconImage]) -> anyhow::Result<()> {
+fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Result<()> {
+    // nsh can only write resources on Windows; the app may still have linked
+    // its own (a `build.rs` resource script), so warn only about what is missing.
+    let present = fs::read(exe)
+        .ok()
+        .and_then(|bytes| resource_types(&bytes))
+        .unwrap_or_default();
+    let missing =
+        |kind: u16| resources.iter().any(|(t, ..)| *t == kind) && !present.contains(&kind);
+    let icon = missing(RT_GROUP_ICON);
+    let version = missing(RT_VERSION);
+    let what = match (icon, version) {
+        (true, true) => "has the default icon and no version",
+        (true, false) => "has the default icon",
+        (false, true) => "has no version",
+        (false, false) => return Ok(()),
+    };
     ui::warn(format!(
-        "{} has the default icon in Explorer: icons are embedded when packaging on Windows (its windows and notifications show the app's)",
+        "{} {what} in Explorer: they are embedded when packaging on Windows (its windows and notifications show the app's icon)",
         ui::path(exe)
     ));
     Ok(())
+}
+
+/// The resource types in the root resource directory of the PE image `bytes`,
+/// or `None` when it is not a PE image nsh can read.
+#[cfg_attr(windows, allow(dead_code))]
+fn resource_types(bytes: &[u8]) -> Option<Vec<u16>> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    if bytes.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = u32_at(0x3c)? as usize;
+    if bytes.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let file_header = pe + 4;
+    let sections = u16_at(file_header + 2)? as usize;
+    let optional_size = u16_at(file_header + 16)? as usize;
+    let optional = file_header + 20;
+    // The data directories start at 96 (PE32) or 112 (PE32+); resources are the third.
+    let directories = match u16_at(optional)? {
+        0x10b => optional + 96,
+        0x20b => optional + 112,
+        _ => return None,
+    };
+    let rva = u32_at(directories + 2 * 8)?;
+    if rva == 0 {
+        return Some(Vec::new());
+    }
+    let table = optional + optional_size;
+    let offset = (0..sections).find_map(|index| {
+        let section = table + index * 40;
+        let size = u32_at(section + 8)?.max(u32_at(section + 16)?);
+        let address = u32_at(section + 12)?;
+        let raw = u32_at(section + 20)?;
+        (rva >= address && rva < address.checked_add(size)?)
+            .then(|| raw as usize + (rva - address) as usize)
+    })?;
+    let named = u16_at(offset + 12)? as usize;
+    let ids = u16_at(offset + 14)? as usize;
+    (named..named + ids)
+        .map(|index| {
+            let id = u32_at(offset + 16 + index * 8)?;
+            Some(id as u16)
+        })
+        .collect()
 }
 
 /// Zips `dir` into `archive`, its entries under `<root>/`.
@@ -701,6 +948,47 @@ fn update_platform() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal PE32+ image with one `.rsrc` section whose root directory
+    /// lists `types`.
+    fn pe_with_resources(types: &[u16]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x400];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let file_header = 0x84;
+        bytes[file_header + 2..file_header + 4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[file_header + 16..file_header + 18].copy_from_slice(&240u16.to_le_bytes());
+        let optional = file_header + 20;
+        bytes[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        let resource_directory = optional + 112 + 16;
+        bytes[resource_directory..resource_directory + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        let section = optional + 240;
+        bytes[section..section + 5].copy_from_slice(b".rsrc");
+        bytes[section + 8..section + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        let root = 0x200;
+        bytes[root + 14..root + 16].copy_from_slice(&(types.len() as u16).to_le_bytes());
+        for (index, kind) in types.iter().enumerate() {
+            let entry = root + 16 + index * 8;
+            bytes[entry..entry + 4].copy_from_slice(&u32::from(*kind).to_le_bytes());
+        }
+        bytes
+    }
+
+    /// An executable that linked its own icon and version (a `build.rs`
+    /// resource script) is not reported as missing them (#5175).
+    #[test]
+    fn reads_resource_types_of_an_executable() {
+        assert_eq!(
+            resource_types(&pe_with_resources(&[RT_ICON, RT_GROUP_ICON, RT_VERSION])),
+            Some(vec![RT_ICON, RT_GROUP_ICON, RT_VERSION])
+        );
+        assert_eq!(resource_types(&pe_with_resources(&[])), Some(vec![]));
+        assert_eq!(resource_types(b"not an executable"), None);
+    }
 
     /// A package cross-built on Linux or macOS is the update of Windows, not
     /// of the machine that built it.
@@ -903,6 +1191,47 @@ mod tests {
             first != second,
             "selecting a different existing icon must regenerate the ICO"
         );
+    }
+
+    #[test]
+    fn version_info_maps_the_version_and_build() {
+        assert_eq!(version_numbers("0.1.1"), [0, 1, 1]);
+        assert_eq!(version_numbers("2.3"), [2, 3, 0]);
+        assert_eq!(version_numbers("1.2.3-beta.1+7"), [1, 2, 3]);
+
+        let info = version_info("Version Probe", "VersionProbe.exe", "0.1.1", 2);
+        assert_eq!(
+            usize::from(u16::from_le_bytes([info[0], info[1]])),
+            info.len()
+        );
+        assert_eq!(&info[2..4], &52u16.to_le_bytes());
+        // The fixed info follows the key, `VS_VERSION_INFO\0`, at offset 40.
+        assert_eq!(&info[40..44], &0xFEEF_04BDu32.to_le_bytes());
+        let words = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
+        assert_eq!(words(48), 1); // file 0.1
+        assert_eq!(words(52), (1 << 16) | 2); // file 1.2
+        assert_eq!(words(60), 1 << 16); // product 1.0
+        let text = String::from_utf16_lossy(
+            &info
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect::<Vec<_>>(),
+        );
+        // A string's value follows its key after the padding to 32 bits.
+        let value = |key: &str| {
+            let rest = &text[text.find(&format!("{key}\0")).unwrap() + key.len()..];
+            rest.trim_start_matches('\0')
+                .split('\0')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(value("FileVersion"), "0.1.1.2");
+        assert_eq!(value("ProductVersion"), "0.1.1");
+        assert_eq!(value("OriginalFilename"), "VersionProbe.exe");
+        assert_eq!(value("ProductName"), "Version Probe");
     }
 
     #[test]

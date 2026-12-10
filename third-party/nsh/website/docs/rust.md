@@ -256,10 +256,10 @@ fn open_notes() {
 
 ## Signing in on the web
 
-Sign-in sessions (an OAuth 2 authorization page that redirects back to the app) moved out of NSH core into the [nsh-oauth2](https://github.com/longbridge/nsh-oauth2) nshm. It works from Rust and TSX: iOS shows `ASWebAuthenticationSession`, Android a Custom Tab, the desktops the system browser.
+Sign-in sessions (an OAuth 2 authorization page that redirects back to the app) moved out of NSH core into the [nsh-oauth2](https://github.com/native-shell/nsh-oauth2) nshm. It works from Rust and TSX: iOS shows `ASWebAuthenticationSession`, Android a Custom Tab, the desktops the system browser.
 
 ```sh
-nsh add github:longbridge/nsh-oauth2
+nsh add github:native-shell/nsh-oauth2
 ```
 
 `nsh_core::element::open_auth_session` and `close_auth_session` were removed from core. Use `nsh_oauth2::open_auth_session` and `nsh_oauth2::close_auth_session`, which take the same `AuthSessionRequest` and answer with the same outcome and error types.
@@ -424,7 +424,9 @@ when what called `on` goes (a component, or the module's run under hot reload). 
 (a session, a sync engine's status) is a `Signal<T>` or `Memo<T>` a function with `cx` (or an `async` one) returns,
 often `global::<T>()`: TSX gets `Accessor<T>` (`const copies = await Ledger.copies()`), a read-only `() => T` its
 reactive graph tracks, so `{copies().count}` updates when Rust sets it, one JS turn later; TSX writes through the
-module's functions. An event's handler gets one object: a variant's value is its field `value`, which
+module's functions. High-frequency numeric streams (audio meters, shader uniforms, smooth progress) can bypass JS
+turns entirely with `AnimatedRef` (accepting a TSX `AnimatedValue` and calling `.set(v)` / `.stop()` directly on
+the core from `cx` or `async` tasks) or by returning a Rust `AnimatedValue` from a `cx` or `async` function. An event's handler gets one object: a variant's value is its field `value`, which
 `#[args(price)]` on the variant names (`onSelect({ price })`), and `#[args(open, reason)]` names the fields of a
 variant of several. An argument of
 the wrong type throws a `TypeError` in the call, or rejects the Promise of one that returns a Promise; an `Err`
@@ -642,7 +644,11 @@ values of the light appearance, `dark` those of the dark one, and `theme` those 
   leaves out is used in both appearances.
 - Values are written as in CSS. Colors are any CSS color (`#7c3aed`, `rgb(…)`, `hsl(…)`, `oklch(…)`, `white`),
   `color-mix(in oklab, var(--primary) 80%, white)`, or another token of the same appearance, `var(--primary)` (with a
-  fallback: `var(--brand, #7c3aed)`). Lengths are `rem` (16 points) or `px` (points). Fonts are font family lists:
+  fallback: `var(--brand, #7c3aed)`). Numbers and lengths are `rem` (16 points), `px` (points), plain numbers,
+  `var(--radius)` (with a fallback: `var(--radius-sm, 4px)`), or `calc()` with `+`, `-`, `*`, `/` and the comparison
+  functions `min()`, `max()` and `clamp()` (such as `calc(var(--radius) - 4px)` or `max(var(--radius) - 8px, 0px)`,
+  which stops at zero). A `font-*` name is a font, but for `font-weight-*`, a number as in Tailwind 4
+  (`"font-weight-medium": "500"`). Fonts are font family lists:
   the first family that is not a generic one is used, and a generic first family (`system-ui`, `sans-serif`) is the
   system font.
 - **Your own tokens.** Any other name is a token of the app, as a variable in Tailwind's `@theme` is: `"up"` above is

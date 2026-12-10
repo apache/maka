@@ -161,13 +161,13 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
     /// The value, without subscribing.
     #[track_caller]
     pub fn get_untracked(&self) -> T {
-        super::untracked(|| self.get())
+        self.with_untracked(T::clone)
     }
 
     /// `f` of the value, without subscribing.
     #[track_caller]
     pub fn with_untracked<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        super::untracked(|| self.with(f))
+        self.node.with_untracked::<T, R>("a prop", f)
     }
 
     /// The prop of an instance, made when its view is: a value it was given

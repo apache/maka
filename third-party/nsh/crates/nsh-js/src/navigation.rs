@@ -1520,8 +1520,11 @@ unsafe extern "C" fn backdrop_part(
         free(cx, press);
         r?;
         // Its presses are the pointer's: no stop of Tab, which would hold
-        // the dialog's focus where Return closes it.
-        dom::set_prop_value(cx, view, "focusable", qjs::JS_FALSE)
+        // the dialog's focus where Return closes it, and nothing for
+        // assistive technologies (an unnamed button), which close the
+        // dialog with Escape or its own controls.
+        dom::set_prop_value(cx, view, "focusable", qjs::JS_FALSE)?;
+        dom::set_prop_value(cx, view, "accessibilityElementsHidden", qjs::JS_TRUE)
     })();
     match result {
         Ok(()) => view,

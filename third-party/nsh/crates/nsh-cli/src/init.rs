@@ -278,6 +278,10 @@ fn rust_files(name: &str, id: &str, source: Option<&Path>) -> Vec<(&'static str,
 /// for `src/main.rs`, with features chosen so `cargo run` runs the Rust root
 /// without linking QuickJS. Its own workspace, so an app inside another
 /// project builds on its own.
+/// A crate of a TSX app (not `desktop`) takes `nsh-base` without its default
+/// features: they would turn on the editors, charts, terminal and highlighting
+/// in every release runner, whatever the bundle reaches (#4781). A crate
+/// whose Rust code makes one of them names it: `features = ["editor"]`.
 fn manifest(package: &str, source: Option<&Path>, desktop: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
     let dep = |name: &str, extra: &str| match source {
@@ -289,7 +293,14 @@ fn manifest(package: &str, source: Option<&Path>, desktop: bool) -> String {
         None => format!("{{ version = {version:?}{extra} }}"),
     };
     let core = dep("nsh-core", "");
-    let base = dep("nsh-base", "");
+    let base = dep(
+        "nsh-base",
+        if desktop {
+            ""
+        } else {
+            ", default-features = false"
+        },
+    );
     let mut manifest = format!(
         r#"[package]
 name = {package:?}
@@ -314,7 +325,7 @@ nsh-platform-{platform} = {}
 "#,
                 dep(
                     &format!("nsh-platform-{platform}"),
-                    &crate::rust_app::rust_app_platform(&format!("nsh-platform-{platform}"))
+                    &crate::rust_app::rust_template_platform(&format!("nsh-platform-{platform}"))
                 )
             ));
         }
@@ -345,7 +356,11 @@ pub(crate) const EXT_DIR: &str = "ext";
 /// The name of the app's own nshm crate in [`EXT_DIR`], and its import
 /// specifier (`My App` → `my-app-native`).
 fn ext_crate(slug: &str) -> String {
-    format!("{slug}-native")
+    if slug.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format!("app-{slug}-native")
+    } else {
+        format!("{slug}-native")
+    }
 }
 
 /// A valid, non-reserved Cargo name, even for display names containing
@@ -421,15 +436,14 @@ fn write_types_of(dir: &Path, app: &Path) {
         .map(|(path, contents)| (types.join(path), contents.as_str()))
         .chain([(dir.join(TSCONFIG_BASE), nsh_bundler::TSCONFIG_BASE)]);
     for (path, contents) in files {
-        if fs::read(&path).is_ok_and(|old| old == contents.as_bytes()) {
-            continue;
-        }
-        let written = path
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| fs::write(&path, contents));
-        if let Err(err) = written {
-            ui::warn(format!("cannot write {}: {err}", ui::path(&path)));
+        // Renamed into place when changed: an editor or another `nsh`
+        // checking the app never reads a declaration cut short.
+        if let Err(err) = crate::rust_app::write(&path, contents) {
+            ui::warn(format!(
+                "cannot write {}: {}",
+                ui::path(&path),
+                err.root_cause()
+            ));
             return;
         }
     }
@@ -516,6 +530,16 @@ fn remove_stale(types: &Path, dir: &Path, definitions: &[(String, String)]) {
         if path.is_dir() {
             remove_stale(types, &path, definitions);
             let _ = fs::remove_dir(&path);
+        } else if path.to_string_lossy().ends_with(crate::rust_app::PARTIAL) {
+            // Another `nsh` writing this file renames it into place in a
+            // moment; one this old was left by an `nsh` stopped before that.
+            let abandoned = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ABANDONED));
+            if abandoned {
+                let _ = fs::remove_file(&path);
+            }
         } else if let Ok(relative) = path.strip_prefix(types) {
             let relative = relative.to_string_lossy().replace('\\', "/");
             if !definitions.iter().any(|(p, _)| *p == relative) {
@@ -524,6 +548,10 @@ fn remove_stale(types: &Path, dir: &Path, definitions: &[(String, String)]) {
         }
     }
 }
+
+/// How old a file being written in `.nsh/types` is when [`remove_stale`]
+/// takes its writer for stopped: renaming one into place takes moments.
+const ABANDONED: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// [`write_types`] for the app whose entry is `entry`.
 pub(crate) fn write_types_for(entry: &Path) {
@@ -715,6 +743,21 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_app_with_a_leading_digit_uses_a_valid_extension_name() {
+        let dir = directory("mixed-digit");
+        init(&dir, Some("2026 Demo".into()), Template::Mixed, None).unwrap();
+        let ext = "app-2026-demo-native";
+        let path = format!("ext/{ext}");
+        assert_eq!(
+            config(&dir)["dependencies"],
+            serde_json::json!({ ext: { "path": path } })
+        );
+        assert!(read(&dir, &format!("{path}/Cargo.toml")).contains(&format!("name = \"{ext}\"")));
+        assert!(read(&dir, "App.tsx").contains(&format!("from \"{ext}\"")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rust_and_mixed_apps_refuse_conflicts_before_writing() {
         for (template, file) in [
             (Template::Rust, "Cargo.toml"),
@@ -744,12 +787,25 @@ mod tests {
             published.contains(&format!("nsh-core = {version:?}")),
             "{published}"
         );
-        assert!(published.contains(&format!(
-            "nsh-platform-macos = {{ version = {version:?}{} }}",
-            crate::rust_app::RUST_APP_PLATFORM
-        )));
-        // Linux names its own `sound` (GStreamer) too, which an app can drop.
-        assert!(published.contains("\"net\", \"sound\"] }"), "{published}");
+        // Only `svg` (and `net` where `fetch` is not the system's): `nsh
+        // run` turns the rest on, a package what the app's code uses
+        // (`rust_app::rust_runner_features`), so a package of the template
+        // has no shaders, formulas, emoji data, WebSocket or updater.
+        assert!(
+            published.contains(&format!(
+                "nsh-platform-macos = {{ version = {version:?}, default-features = false, features = [\"svg\"] }}"
+            )),
+            "{published}"
+        );
+        for platform in ["linux", "windows"] {
+            assert!(
+                published.contains(&format!(
+                    "nsh-platform-{platform} = {{ version = {version:?}, default-features = false, features = [\"svg\", \"net\"] }}"
+                )),
+                "{published}"
+            );
+        }
+        assert!(!published.contains("\"editor\""), "{published}");
         let checkout =
             dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
         let core = checkout.join("crates").join("nsh-core");
@@ -763,12 +819,25 @@ mod tests {
                 "{local}"
             );
             assert_eq!(
-                local.contains(crate::rust_app::RUST_APP_PLATFORM),
+                local.contains("default-features = false, features = [\"svg\"]"),
                 desktop,
                 "{local}"
             );
             assert!(!local.contains(&format!("{version:?}")), "{local}");
+            // A TSX app's crate keeps `nsh package` trimming the runner.
+            assert_eq!(
+                local.contains("nsh-base\", default-features = false }"),
+                !desktop,
+                "{local}"
+            );
         }
+        assert!(
+            manifest("app", None, false).contains(&format!(
+                "nsh-base = {{ version = {version:?}, default-features = false }}"
+            )),
+            "{}",
+            manifest("app", None, false)
+        );
         // Only a checkout, and only for apps with crates.
         let dir = directory("not-a-checkout");
         let error = init(&dir.join("app"), None, Template::Mixed, Some(&dir))
@@ -837,6 +906,40 @@ mod tests {
             "{generated}"
         );
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A declaration nsh no longer generates is removed; one another `nsh`
+    /// is writing now (not yet renamed into place) is left to it, and one
+    /// left by an `nsh` stopped before its rename goes.
+    #[test]
+    fn stale_declarations_go_and_files_being_written_stay() {
+        let dir = directory("stale");
+        let types = dir.join(".nsh/types");
+        fs::create_dir_all(types.join("nsh")).unwrap();
+        let kept = types.join("nsh/kept.d.ts");
+        let stale = types.join("nsh/moved.d.ts");
+        let partial = types.join(format!(".kept.d.ts.1-0{}", crate::rust_app::PARTIAL));
+        let abandoned = types.join(format!("nsh/.kept.d.ts.2-0{}", crate::rust_app::PARTIAL));
+        for path in [&kept, &stale, &partial, &abandoned] {
+            fs::write(path, "").unwrap();
+        }
+        let old = std::time::SystemTime::now() - ABANDONED - std::time::Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&abandoned)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        remove_stale(
+            &types,
+            &types,
+            &[("nsh/kept.d.ts".to_owned(), String::new())],
+        );
+        assert!(kept.exists());
+        assert!(!stale.exists());
+        assert!(partial.exists());
+        assert!(!abandoned.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

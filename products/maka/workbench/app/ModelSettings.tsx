@@ -144,12 +144,16 @@ export function ModelSettings(props: {
           sameValue(tool.instance.instance, item.instance.instance),
       );
   const pages = computed(() => {
+    const localTarget = props.input.isLocalTarget?.() ?? true;
     const shown = runtime
       .settings()
       .filter(
         (item) =>
           !quickTool(item) &&
           !isChannelSettingsContribution(item) &&
+          (localTarget ||
+            (item.id !== 'remote-access' && item.id !== 'system-permissions') ||
+            !sameValue(item.instance.instance, props.context.instance)) &&
           (item.id !== 'system-permissions' ||
             !sameValue(item.instance.instance, props.context.instance) ||
             (platform.os === 'macos' && platform.idiom !== 'terminal')),
@@ -206,6 +210,9 @@ export function ModelSettings(props: {
     if (current?.leave) current.leave(next);
     else next();
   };
+  if (props.input.attach) {
+    cleanup(props.input.attach({ leave, busy }));
+  }
   const choose = (request: { from: string | null; to: string }) => {
     const valid = () =>
       alive &&
@@ -584,8 +591,10 @@ export function ModelSettings(props: {
       )}
     </Each>
   );
+  const hasOuterTopChrome = () => topChromeBar || Boolean(props.input.topChrome?.());
+  const useInlineTitleBar = () => inlineTitleBar && !props.input.topChrome?.();
   const narrowBackBar = () => {
-    if (inlineTitleBar) {
+    if (useInlineTitleBar()) {
       return (
         <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
           <View
@@ -608,7 +617,7 @@ export function ModelSettings(props: {
           flexDirection: 'row',
           alignItems: 'center',
           paddingHorizontal: 8,
-          paddingTop: topChromeBar ? 4 : 8,
+          paddingTop: hasOuterTopChrome() ? 4 : 8,
         }}
       >
         {backToApp(false)}
@@ -654,7 +663,7 @@ export function ModelSettings(props: {
                     flexDirection: 'row',
                     alignItems: 'center',
                     paddingHorizontal: 8,
-                    paddingTop: inlineTitleBar ? 0 : 4,
+                    paddingTop: useInlineTitleBar() ? 0 : 4,
                     paddingBottom: 8,
                     gap: 4,
                   }}
@@ -685,16 +694,16 @@ export function ModelSettings(props: {
             width: 224,
             flexShrink: 0,
             backgroundColor: terminal ? C.background : C.chrome,
-            paddingTop: terminal ? 0 : inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
+            paddingTop: terminal ? 0 : useInlineTitleBar() ? 0 : hasOuterTopChrome() ? 4 : 12,
             gap: terminal ? 0 : 8,
             ...(terminal ? { borderRightWidth: 1, borderRightColor: C.line } : {}),
           }}
         >
-          {inlineTitleBar ? (
+          <If when={useInlineTitleBar()}>
             <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
               <View />
             </TitleBar>
-          ) : null}
+          </If>
           <View
             style={{
               paddingHorizontal: terminal ? 8 : 12,
@@ -723,14 +732,14 @@ export function ModelSettings(props: {
           minHeight: 0,
           margin: terminal ? 0 : PANEL_INSET,
           marginLeft: terminal || rail() ? 0 : PANEL_INSET,
-          marginTop: terminal ? 0 : topChromeBar ? 0 : rail() ? PANEL_INSET : 0,
+          marginTop: terminal ? 0 : hasOuterTopChrome() ? 0 : rail() ? PANEL_INSET : 0,
           ...(terminal && rail() ? { paddingLeft: 16 } : {}),
           backgroundColor: terminal ? undefined : C.panel,
           borderRadius: terminal ? 0 : radius(12),
           overflow: 'hidden',
         }}
       >
-        <View desktop={rail() && inlineTitleBar ? windowDrag : undefined}>
+        <View desktop={rail() && useInlineTitleBar() ? windowDrag : undefined}>
           <View
             style={{
               width: '100%',

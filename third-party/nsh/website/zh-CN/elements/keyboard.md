@@ -205,6 +205,9 @@ fn message_bar() -> impl IntoElement {
 | `modifiers` | 本次转换之后仍按住的修饰键。 |
 | `repeat` | 按住键产生的自动重复。 |
 | `defaultPrevented` | 已挂载的 `captureKeys` 策略决定了本次转换：平台不执行原生默认行为，也不产生文本。它是本次转换的决定，可观察性同 DOM 的 `defaultPrevented`，并不是监听函数可以投出的否决票。 |
+| `timestamp` | 按键按下或抬起的时间，单位为毫秒，起点任意：是平台记录这次转换的时间，而不是监听函数运行的时间。`up.timestamp - down.timestamp` 就是按键按住的时长，不受事件晚到 JS 的影响，因此在繁忙的设备上也能分清轻按和长按（例如遥控器的确认键短按选择、按住打开选项）。它与平台触摸事件使用同一时钟（`TouchPoint` 的 `timestamp`）。终端、GPUI 和合成输入不记录时间：这时它是宿主收到按键的时间，此前的延迟仍包含在内。 |
+| `cancelled` | 平台是否取消了本次按键释放，而非正常结束按键（例如窗口仍处于活跃状态时，Android 因系统手势或长按接管发送的 `FLAG_CANCELED`，或 `onBackCancelled`）。在 `onKeyDown` 上以及不报告按键取消的平台上始终为 `false`。当 `cancelled` 为 `true` 时，应清除按住状态并跳过抬起触发的操作（不要将其视为完成的轻按或长按）。 |
+| `isComposing` | 本次按键转换发生时输入法是否正在组合输入（对应 W3C `KeyboardEvent.isComposing`）。无组合输入时为 `false`。 |
 
 在 Linux 上，常用的媒体键、音量键和浏览器键使用 UI Events 定义的名称，例如 `"MediaPlayPause"`、`"AudioVolumeUp"` 和 `"BrowserBack"`。
 
@@ -214,6 +217,8 @@ fn message_bar() -> impl IntoElement {
 因此并非每个 `onKeyDown` 都有对应的 `onKeyUp`：在另一个窗口获得焦点时松开的按键不会发送释放事件，无论该窗口属于另一个应用、系统（在 Android 上是通知栏或系统对话框），
 还是应用自己打开的窗口，例如长按打开的菜单。当 `lifecycle()` 离开 `"active"`、视图失去焦点（`onBlur`），或应用在按键按住时打开菜单或提示框时，
 应把按住的按键视为已释放，并结束按住按键所启动的操作，例如长按计时器。
+
+移动系统还可能取消某个仍按着的按键。系统接管已经发出的按键（手势或提示框接手）时，iOS 调用 `pressesCancelled`；系统接管长按（最常见的是 Back）时，Android 给松开事件加上 `FLAG_CANCELED`。NSH 在所有平台上都把这两种情况当作失去焦点处理：清掉按住状态，不发送 `onKeyUp`。桌面平台和 Web 不会取消单个按键，只有窗口失去焦点才会结束按住的按键。要在 Android 14 及以上跟踪被取消的返回手势，监听 [`BackHandler`](../modules/nsh-mobile.md#backhandler) 的 `"progress"` 事件，其 `"cancel"` 阶段就是取消。
 
 `Scroll`、`List` 和 `Overlay` 等宿主元素也支持同样的类型化属性。祖先上的监听和捕获规则沿聚焦后代的逻辑祖先链生效，
 包括渲染在浮层中的后代。只有当浮层的逻辑祖先链上确实存在这类监听或规则时才会启用这种转发：没有这类祖先的普通浮层

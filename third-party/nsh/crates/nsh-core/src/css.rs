@@ -780,7 +780,8 @@ fn interpolation_at(arg: &str) -> Option<usize> {
             ')' => depth -= 1,
             _ if depth == 0
                 && arg[i..].get(..3).is_some_and(|w| {
-                    w[..2].eq_ignore_ascii_case("in") && w.ends_with(char::is_whitespace)
+                    w.as_bytes()[..2].eq_ignore_ascii_case(b"in")
+                        && w.ends_with(char::is_whitespace)
                 })
                 && (i == 0 || arg[..i].ends_with(char::is_whitespace)) =>
             {
@@ -1023,7 +1024,7 @@ fn stop_position(s: &str, conic: bool) -> Option<DefiniteLength> {
 }
 
 /// Reads a gradient's geometry argument (without its interpolation
-/// method) into `kind`; false when the argument is a color stop.
+/// method) into `kind`; false when the argument is a color stop or invalid.
 fn configure(kind: &mut GradientKind, arg: &str) -> bool {
     let w = words(arg);
     if w.is_empty() {
@@ -1032,18 +1033,17 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
     match kind {
         GradientKind::Linear { .. } | GradientKind::LinearCorner { .. } => {
             if w[0] == "to" {
-                let mut h = 0.0f32;
-                let mut v = 0.0f32;
-                for side in &w[1..] {
-                    match *side {
-                        "top" => v = -1.0,
-                        "bottom" => v = 1.0,
-                        "left" => h = -1.0,
-                        "right" => h = 1.0,
+                let (mut h, mut v) = (0i8, 0i8);
+                for &side in &w[1..] {
+                    match side {
+                        "top" if v == 0 => v = -1,
+                        "bottom" if v == 0 => v = 1,
+                        "left" if h == 0 => h = -1,
+                        "right" if h == 0 => h = 1,
                         _ => return false,
                     }
                 }
-                *kind = match (h as i8, v as i8) {
+                *kind = match (h, v) {
                     (0, -1) => GradientKind::Linear { angle: deg(0.0) },
                     (1, 0) => GradientKind::Linear { angle: deg(90.0) },
                     (0, 1) => GradientKind::Linear { angle: deg(180.0) },
@@ -1056,7 +1056,9 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
                     },
                 };
                 true
-            } else if let Some(a) = angle(w[0]) {
+            } else if w.len() == 1
+                && let Some(a) = angle(w[0])
+            {
                 *kind = GradientKind::Linear { angle: deg(a) };
                 true
             } else {
@@ -1064,79 +1066,100 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
             }
         }
         GradientKind::Radial { circle, size, x, y } => {
-            let mut i = 0;
-            let mut any = false;
-            while i < w.len() {
-                match w[i] {
-                    "circle" => *circle = true,
-                    "ellipse" => *circle = false,
-                    "closest-side" => *size = GradientSize::ClosestSide,
-                    "closest-corner" => *size = GradientSize::ClosestCorner,
-                    "farthest-side" => *size = GradientSize::FarthestSide,
-                    "farthest-corner" => *size = GradientSize::FarthestCorner,
+            let (mut next_circle, mut next_size, mut next_pos) = (None, None, None);
+            for (i, &word) in w.iter().enumerate() {
+                match word {
+                    "circle" if next_circle.is_none() => next_circle = Some(true),
+                    "ellipse" if next_circle.is_none() => next_circle = Some(false),
+                    "closest-side" if next_size.is_none() => {
+                        next_size = Some(GradientSize::ClosestSide);
+                    }
+                    "closest-corner" if next_size.is_none() => {
+                        next_size = Some(GradientSize::ClosestCorner);
+                    }
+                    "farthest-side" if next_size.is_none() => {
+                        next_size = Some(GradientSize::FarthestSide);
+                    }
+                    "farthest-corner" if next_size.is_none() => {
+                        next_size = Some(GradientSize::FarthestCorner);
+                    }
                     "at" => {
-                        let Some((px, py)) = position(&w[i + 1..]) else {
+                        let Some(pos) = position(&w[i + 1..]) else {
                             return false;
                         };
-                        (*x, *y) = (Percentage(px), Percentage(py));
-                        return true;
+                        next_pos = Some(pos);
+                        break;
                     }
-                    _ => return any,
+                    _ => return false,
                 }
-                any = true;
-                i += 1;
             }
-            any
+            if let Some(c) = next_circle {
+                *circle = c;
+            }
+            if let Some(s) = next_size {
+                *size = s;
+            }
+            if let Some((px, py)) = next_pos {
+                (*x, *y) = (Percentage(px), Percentage(py));
+            }
+            true
         }
         GradientKind::Conic { from, x, y } => {
-            let mut i = 0;
-            let mut any = false;
-            while i < w.len() {
-                match w[i] {
-                    "from" => {
-                        let Some(a) = w.get(i + 1).and_then(|s| angle(s)) else {
-                            return false;
-                        };
-                        *from = deg(a);
-                        i += 2;
-                    }
-                    "at" => {
-                        let Some((px, py)) = position(&w[i + 1..]) else {
-                            return false;
-                        };
-                        (*x, *y) = (Percentage(px), Percentage(py));
-                        return true;
-                    }
-                    _ => return any,
+            let mut rest = w.as_slice();
+            let next_from = if let ["from", a, tail @ ..] = rest {
+                let Some(a) = angle(a) else {
+                    return false;
+                };
+                rest = tail;
+                Some(deg(a))
+            } else {
+                None
+            };
+            let next_pos = match rest {
+                [] => None,
+                ["at", tail @ ..] => {
+                    let Some(pos) = position(tail) else {
+                        return false;
+                    };
+                    Some(pos)
                 }
-                any = true;
+                _ => return false,
+            };
+            if let Some(f) = next_from {
+                *from = f;
             }
-            any
+            if let Some((px, py)) = next_pos {
+                (*x, *y) = (Percentage(px), Percentage(py));
+            }
+            true
         }
     }
 }
 
 /// A position (`center`, `top left`, `25% 75%`) as fractions of the box.
 pub(crate) fn position(w: &[&str]) -> Option<(f32, f32)> {
-    let (mut x, mut y) = (0.5, 0.5);
-    let mut xs = Vec::new();
-    for word in w {
-        match *word {
-            "left" => x = 0.0,
-            "right" => x = 1.0,
-            "top" => y = 0.0,
-            "bottom" => y = 1.0,
-            "center" => {}
-            p => xs.push(amount(p)?),
-        }
+    let h = |s: &str| match s {
+        "left" => Some(0.0),
+        "center" => Some(0.5),
+        "right" => Some(1.0),
+        p => amount(p),
+    };
+    let v = |s: &str| match s {
+        "top" => Some(0.0),
+        "center" => Some(0.5),
+        "bottom" => Some(1.0),
+        p => amount(p),
+    };
+    match *w {
+        [a @ ("top" | "bottom")] => Some((0.5, v(a)?)),
+        [a] => Some((h(a)?, 0.5)),
+        [
+            a @ ("top" | "bottom" | "center"),
+            b @ ("left" | "right" | "center"),
+        ] => Some((h(b)?, v(a)?)),
+        [a, b] => Some((h(a)?, v(b)?)),
+        _ => None,
     }
-    match xs.as_slice() {
-        [] => {}
-        [a] => x = *a,
-        [a, b] => (x, y) = (*a, *b),
-        _ => return None,
-    }
-    Some((x, y))
 }
 
 /// A `clip-path` `inset()` shape (CSS Shapes'): one to four lengths or
@@ -1697,6 +1720,19 @@ mod tests {
     }
 
     #[test]
+    fn gradient_non_ascii() {
+        // A character that ends the three bytes read for `in ` is no
+        // keyword: the value is rejected, not a panic.
+        for css in [
+            "linear-gradient(90deg，red, blue)",
+            "linear-gradient(€, red, blue)",
+            "radial-gradient(aé, red, blue)",
+        ] {
+            assert_eq!(gradient(css), None, "{css}");
+        }
+    }
+
+    #[test]
     fn gradient_stop_positions() {
         let at = |g: &Gradient| g.stops.iter().map(|s| s.position).collect::<Vec<_>>();
         let fraction = |f: f32| DefiniteLength::from(percentage(f));
@@ -1732,6 +1768,170 @@ mod tests {
         assert!(gradient("conic-gradient(red 10px, blue)").is_none());
         assert!(gradient("linear-gradient(red 90deg, blue)").is_none());
         assert!(gradient("linear-gradient(red 0 10px 20px, blue)").is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_gradient_geometry_tokens() {
+        for bad in [
+            // Linear: empty, duplicate, contradictory, trailing, or unknown tokens.
+            "linear-gradient(to, red, blue)",
+            "linear-gradient(to nowhere, red, blue)",
+            "linear-gradient(to top top, red, blue)",
+            "linear-gradient(to top bottom, red, blue)",
+            "linear-gradient(to left right, red, blue)",
+            "linear-gradient(to top left right, red, blue)",
+            "linear-gradient(to top right bottom, red, blue)",
+            "linear-gradient(45deg garbage, red, blue)",
+            "linear-gradient(45deg to right, red, blue)",
+            "linear-gradient(45deg 90deg, red, blue)",
+            "linear-gradient(0 garbage, red, blue)",
+            "linear-gradient(45deg garbage in oklab, red, blue)",
+            "linear-gradient(to top bottom in oklch, red, blue)",
+            // Radial: trailing, unsupported lengths, duplicate shape/size, empty/bad `at`.
+            "radial-gradient(circle garbage, red, blue)",
+            "radial-gradient(circle 50px, red, blue)",
+            "radial-gradient(circle ellipse, red, blue)",
+            "radial-gradient(circle circle, red, blue)",
+            "radial-gradient(closest-side farthest-corner, red, blue)",
+            "radial-gradient(closest-side closest-side, red, blue)",
+            "radial-gradient(circle at, red, blue)",
+            "radial-gradient(at, red, blue)",
+            "radial-gradient(at 25% 75% circle, red, blue)",
+            "radial-gradient(circle at left right, red, blue)",
+            "radial-gradient(circle at top bottom, red, blue)",
+            "radial-gradient(circle at center garbage, red, blue)",
+            "radial-gradient(circle at 25% 75% 50%, red, blue)",
+            "radial-gradient(circle at top 25%, red, blue)",
+            "radial-gradient(circle at 25% left, red, blue)",
+            "radial-gradient(circle at center at top, red, blue)",
+            "radial-gradient(in oklab circle garbage, red, blue)",
+            "radial-gradient(circle red, blue)",
+            // Conic: trailing, duplicate `from`, invalid angle, empty/bad `at`.
+            "conic-gradient(from, red, blue)",
+            "conic-gradient(from garbage, red, blue)",
+            "conic-gradient(from 90deg garbage, red, blue)",
+            "conic-gradient(from 90deg 45deg, red, blue)",
+            "conic-gradient(from 90deg from 45deg, red, blue)",
+            "conic-gradient(from 90deg at, red, blue)",
+            "conic-gradient(at, red, blue)",
+            "conic-gradient(at center from 90deg, red, blue)",
+            "conic-gradient(from 90deg at left right, red, blue)",
+            "conic-gradient(from 90deg at center garbage, red, blue)",
+            "conic-gradient(in oklab from 90deg garbage, red, blue)",
+        ] {
+            assert!(gradient(bad).is_none(), "{bad}");
+        }
+        assert!(position(&[]).is_none());
+        assert!(position(&["left", "right"]).is_none());
+        assert!(position(&["top", "bottom"]).is_none());
+        assert!(position(&["top", "25%"]).is_none());
+        assert!(position(&["25%", "left"]).is_none());
+        assert!(position(&["center", "center", "center"]).is_none());
+    }
+
+    #[test]
+    fn gradient_geometry_valid_forms() {
+        let g = gradient("linear-gradient(in oklab, red, blue)").unwrap();
+        assert_eq!(g.kind, GradientKind::Linear { angle: deg(180.0) });
+        assert!(g.stops.len() > 2);
+
+        let g = gradient("linear-gradient(in oklch, red, blue)").unwrap();
+        assert_eq!(g.kind, GradientKind::Linear { angle: deg(180.0) });
+        assert!(g.stops.len() > 2);
+
+        for css in [
+            "linear-gradient(to top right, red, blue)",
+            "linear-gradient(to right top, red, blue)",
+        ] {
+            assert_eq!(
+                gradient(css).unwrap().kind,
+                GradientKind::LinearCorner {
+                    right: true,
+                    bottom: false,
+                },
+                "{css}"
+            );
+        }
+
+        assert_eq!(
+            gradient("linear-gradient(45deg, red, blue)").unwrap().kind,
+            GradientKind::Linear { angle: deg(45.0) }
+        );
+        assert_eq!(
+            gradient("linear-gradient(red, blue)").unwrap().stops.len(),
+            2
+        );
+
+        assert_eq!(
+            gradient("radial-gradient(circle closest-side at 25% 75%, red, blue)")
+                .unwrap()
+                .kind,
+            GradientKind::Radial {
+                circle: true,
+                size: GradientSize::ClosestSide,
+                x: percentage(0.25),
+                y: percentage(0.75),
+            }
+        );
+        assert_eq!(
+            gradient("radial-gradient(closest-side circle at top left, red, blue)")
+                .unwrap()
+                .kind,
+            GradientKind::Radial {
+                circle: true,
+                size: GradientSize::ClosestSide,
+                x: percentage(0.0),
+                y: percentage(0.0),
+            }
+        );
+        assert_eq!(
+            gradient("radial-gradient(circle at left 25%, red, blue)")
+                .unwrap()
+                .kind,
+            GradientKind::Radial {
+                circle: true,
+                size: GradientSize::FarthestCorner,
+                x: percentage(0.0),
+                y: percentage(0.25),
+            }
+        );
+        assert_eq!(
+            gradient("radial-gradient(circle at 25% top, red, blue)")
+                .unwrap()
+                .kind,
+            GradientKind::Radial {
+                circle: true,
+                size: GradientSize::FarthestCorner,
+                x: percentage(0.25),
+                y: percentage(0.0),
+            }
+        );
+        let g = gradient("radial-gradient(red 10%, blue)").unwrap();
+        assert_eq!(g.stops[0].position, Some(percentage(0.1).into()));
+
+        assert_eq!(
+            gradient("conic-gradient(from 90deg at center, red, blue)")
+                .unwrap()
+                .kind,
+            GradientKind::Conic {
+                from: deg(90.0),
+                x: percentage(0.5),
+                y: percentage(0.5),
+            }
+        );
+        assert_eq!(
+            gradient("conic-gradient(at 25% 75%, red, blue)")
+                .unwrap()
+                .kind,
+            GradientKind::Conic {
+                from: deg(0.0),
+                x: percentage(0.25),
+                y: percentage(0.75),
+            }
+        );
+        let g = gradient("conic-gradient(red 0deg, blue 180deg)").unwrap();
+        assert_eq!(g.stops.len(), 2);
+        assert_eq!(g.stops[1].position, Some(percentage(0.5).into()));
     }
 
     #[test]

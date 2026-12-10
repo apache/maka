@@ -14,7 +14,7 @@ use nsh_base::{
     data_table, resize_handle,
 };
 use nsh_core::{
-    Command, MountItem, NodeId, Size,
+    Command, Cursor, MountItem, NodeId, Size,
     platform::{Environment, Idiom, Os},
     prelude::*,
 };
@@ -856,6 +856,248 @@ fn shift_tab_leaves_before_the_first_cell() {
     app.wait_for("Chosen Some(0):Some(0) next true").unwrap();
 }
 
+/// A cell-selectable table whose rows and columns change via keys while it
+/// keeps keyboard focus, followed by a focusable stop Tab leaves to.
+#[component]
+fn DynamicTabEdges() -> impl IntoElement {
+    let row_count = signal(2_usize);
+    let col_mode = signal(0_u8);
+    let chosen = signal(String::from("none"));
+    let selection_changes = signal(0_u32);
+    let next = signal(0_u32);
+    // Keys mutate rows and columns without moving keyboard focus off the table.
+    on_key("f5", move |_| row_count.set(3));
+    on_key("f6", move |_| row_count.set(2));
+    on_key("f7", move |_| col_mode.set(1));
+    on_key("f8", move |_| col_mode.set(2));
+    on_key("f9", move |_| col_mode.set(3));
+    on_key("f10", move |_| col_mode.set(0));
+    let columns = move || {
+        let mut id = column("id");
+        id.hidden = col_mode.get() != 3;
+        match col_mode.get() {
+            1 => vec![id, column("symbol"), column("last"), column("change")],
+            2 => {
+                let mut change = column("change");
+                change.selectable = Some(false);
+                vec![id, column("symbol"), column("last"), change]
+            }
+            _ => vec![id, column("symbol"), column("last")],
+        }
+    };
+    let rows = move || {
+        DataTableRows::new(row_count.get())
+            .texts("id", ["1", "2", "3"])
+            .texts("symbol", ["AAPL", "MSFT", "NVDA"])
+            .numbers("last", [231.5, 412.0, 140.0])
+            .numbers("change", [1.2, -0.4, 3.5])
+    };
+    view()
+        .child(
+            data_table()
+                .h(px(160.0))
+                .cell_selectable(true)
+                .columns(columns)
+                .data(rows)
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    selection_changes.update(|n| *n += 1);
+                    chosen.set(match s {
+                        Some(s) => format!("{:?}:{:?}", s.row, s.column),
+                        None => String::from("none"),
+                    });
+                }),
+        )
+        .child(
+            view()
+                .focusable(true)
+                .on_press(|| {})
+                .on_focus(move || next.update(|n| *n += 1))
+                .child(text("Next")),
+        )
+        .child(text(move || {
+            format!(
+                "Chosen {}#{} rows {} cols {} next {}",
+                chosen.get(),
+                selection_changes.get(),
+                row_count.get(),
+                col_mode.get(),
+                next.get(),
+            )
+        }))
+}
+
+#[test]
+fn tab_edges_recompute_when_rows_or_columns_change() {
+    let mut app = on(
+        EngineConfig::new(nsh_testing::windowed_root::<DynamicTabEdges>()),
+        Idiom::Terminal,
+    );
+    // Column definitions are [id (hidden), symbol, last], so `symbol` is col 1
+    // and `last` is col 2.
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Chosen Some(0):Some(1)#1 rows 2 cols 0 next 0")
+        .unwrap();
+    // Move to the last cell (1, 2) so `tab_end` is true (Tab unbound).
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#4 rows 2 cols 0 next 0")
+        .unwrap();
+
+    // Growing rows while staying on (1, 2) re-binds Tab to reach the new row.
+    app.press_key("f5").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#4 rows 3 cols 0 next 0")
+        .unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(2):Some(1)#5 rows 3 cols 0 next 0")
+        .unwrap();
+
+    // Stepping back to (1, 2) then shrinking rows makes it the last cell again,
+    // so Tab must unbind and move focus out instead of trapping it.
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#6 rows 3 cols 0 next 0")
+        .unwrap();
+    app.press_key("f6").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#6 rows 2 cols 0 next 0")
+        .unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#6 rows 2 cols 0 next 1")
+        .unwrap();
+
+    // Re-focus at the last cell (1, 2), then append a selectable column (col 3):
+    // Tab advances into the new column instead of leaving the table.
+    app.press("text:MSFT").unwrap();
+    app.wait_for("Chosen Some(1):Some(1)#7 rows 2 cols 0 next 1")
+        .unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#8 rows 2 cols 0 next 1")
+        .unwrap();
+    app.press_key("f7").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#8 rows 2 cols 1 next 1")
+        .unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(3)#9 rows 2 cols 1 next 1")
+        .unwrap();
+
+    // Step back to (1, 2) and make the trailing column non-selectable: (1, 2)
+    // is the last selectable cell again, so Tab exits the table.
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#10 rows 2 cols 1 next 1")
+        .unwrap();
+    app.press_key("f8").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#10 rows 2 cols 2 next 1")
+        .unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#10 rows 2 cols 2 next 2")
+        .unwrap();
+
+    // Restore 2 visible columns and focus the first visible cell (0, 1)
+    // (`tab_start` true), then unhide the leading column `id` (col 0):
+    // Shift+Tab enters `id` instead of leaving the table.
+    app.press_key("f10").unwrap();
+    app.wait_for("Chosen Some(1):Some(2)#10 rows 2 cols 0 next 2")
+        .unwrap();
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Chosen Some(0):Some(1)#11 rows 2 cols 0 next 2")
+        .unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Chosen Some(0):Some(1)#11 rows 2 cols 3 next 2")
+        .unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(0)#12 rows 2 cols 3 next 2")
+        .unwrap();
+
+    // Move to the second visible column (`symbol`, col 1, `tab_start` false)
+    // and hide the leading column `id` again: `symbol` is first again, so
+    // Shift+Tab unbinds and exits the table.
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(1)#13 rows 2 cols 3 next 2")
+        .unwrap();
+    app.press_key("f10").unwrap();
+    app.wait_for("Chosen Some(0):Some(1)#13 rows 2 cols 0 next 2")
+        .unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(1)#13 rows 2 cols 0 next 3")
+        .unwrap();
+}
+
+/// A table whose explicit `rowCount` grows and shrinks to empty via keys while
+/// it keeps keyboard focus, followed by a focusable stop Tab leaves to.
+#[component]
+fn DynamicRowCountTabEdges() -> impl IntoElement {
+    let total = signal(2_u32);
+    let chosen = signal(String::from("none"));
+    let next = signal(0_u32);
+    on_key("f5", move |_| total.set(3));
+    on_key("f6", move |_| total.set(0));
+    let rows = DataTableRows::new(3)
+        .texts("symbol", ["AAPL", "MSFT", "NVDA"])
+        .numbers("last", [231.5, 412.0, 140.0]);
+    view()
+        .child(
+            data_table()
+                .h(px(160.0))
+                .cell_selectable(true)
+                .row_count(move || Some(total.get()))
+                .columns(vec![column("symbol"), column("last")])
+                .data(rows)
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    chosen.set(match s {
+                        Some(s) => format!("{:?}:{:?}", s.row, s.column),
+                        None => String::from("none"),
+                    });
+                }),
+        )
+        .child(
+            view()
+                .focusable(true)
+                .on_press(|| {})
+                .on_focus(move || next.update(|n| *n += 1))
+                .child(text("Next")),
+        )
+        .child(text(move || {
+            format!(
+                "Chosen {} total {} next {}",
+                chosen.get(),
+                total.get(),
+                next.get(),
+            )
+        }))
+}
+
+#[test]
+fn tab_edges_recompute_when_row_count_prop_changes() {
+    let mut app = on(
+        EngineConfig::new(nsh_testing::windowed_root::<DynamicRowCountTabEdges>()),
+        Idiom::Terminal,
+    );
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Chosen Some(0):Some(0) total 2 next 0")
+        .unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(1) total 2 next 0")
+        .unwrap();
+
+    // Growing `rowCount` re-binds Tab so focus moves to the added row.
+    app.press_key("f5").unwrap();
+    app.wait_for("Chosen Some(1):Some(1) total 3 next 0")
+        .unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(2):Some(0) total 3 next 0")
+        .unwrap();
+
+    // Shrinking `rowCount` to 0 clears the selection and unbinds Tab so focus
+    // leaves the empty table.
+    app.press_key("f6").unwrap();
+    app.wait_for("Chosen Some(2):Some(0) total 0 next 0")
+        .unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(2):Some(0) total 0 next 1")
+        .unwrap();
+}
+
 /// [`Quotes`] whose rows activate on Enter / Return: the activated row is
 /// written under the table.
 #[component]
@@ -1690,4 +1932,89 @@ fn enter_and_space_sort_a_selected_column() {
     app.wait_for("Sorted symbol Ascending").unwrap();
     app.press_key("space").unwrap();
     app.wait_for("Sorted symbol Descending").unwrap();
+}
+
+/// A table whose column `a` draws cells that set the pointing hand and
+/// whose column `b` draws plain ones, beside a view outside it.
+#[component]
+fn CellCursors() -> impl IntoElement {
+    let rows = move || {
+        DataTableRows::new(2)
+            .texts("a", ["1", "2"])
+            .texts("b", ["3", "4"])
+    };
+    view()
+        .child(view().test_id("out").h(px(20.0)).child(text("Out")))
+        .child(
+            data_table()
+                .h(px(160.0))
+                .columns(vec![column("a"), column("b")])
+                .data(rows)
+                .render_cell(move |cell: &DataTableCell| {
+                    let id = format!("{}{}", ["a", "b"][cell.column as usize], cell.row);
+                    view()
+                        .test_id(&id)
+                        .size_full()
+                        .when(cell.column == 0, |v| v.cursor_pointer())
+                        .child(text(cell.text.clone()))
+                }),
+        )
+}
+
+#[test]
+fn the_hit_layer_shows_the_cursor_of_the_custom_cell_under_the_pointer() {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let config = EngineConfig {
+        viewport,
+        environment: Environment {
+            window: viewport,
+            os: Os::Windows,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<CellCursors>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    // Each view's last cursor.
+    let cursors = Arc::new(Mutex::new(HashMap::<NodeId, Cursor>::new()));
+    let into = cursors.clone();
+    app.observe(move |_, batch| {
+        let mut cursors = into.lock().unwrap();
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item {
+                cursors.insert(*id, style.cursor);
+            }
+        }
+    });
+    app.wait_for("id:a0").unwrap();
+    let cells: Vec<NodeId> = ["a0", "a1", "b0", "b1"]
+        .iter()
+        .map(|c| app.screen().id(&format!("id:{c}")).unwrap())
+        .collect();
+    // The views besides the cells showing the hand.
+    let hands = |cursors: &Arc<Mutex<HashMap<NodeId, Cursor>>>| -> Vec<NodeId> {
+        cursors
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, c)| **c == Cursor::Pointer && !cells.contains(id))
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    app.hover("id:a0").unwrap();
+    app.settle();
+    assert!(!hands(&cursors).is_empty());
+    let hit = hands(&cursors);
+    assert_eq!(hit.len(), 1, "the hit layer alone: {hit:?}");
+    // A plain cell, then out of the table: back to the default.
+    app.hover("id:b1").unwrap();
+    app.settle();
+    assert!(hands(&cursors).is_empty());
+    app.hover("id:a1").unwrap();
+    app.settle();
+    assert!(!hands(&cursors).is_empty());
+    app.hover("id:out").unwrap();
+    app.settle();
+    assert!(hands(&cursors).is_empty());
 }

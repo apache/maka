@@ -217,7 +217,7 @@ fn second_instance(listener: Callback<Payload, Settles>, sys: &System, cx: CallC
     }
     launches.listeners.borrow_mut().push((id, listener));
     if !launches.started.replace(true) {
-        cx.start(deliver(Rc::downgrade(&launches)));
+        cx.listen(deliver(Rc::downgrade(&launches)));
     }
     let launches = Rc::downgrade(&launches);
     Stop::new(move || {
@@ -237,7 +237,7 @@ fn open_files(listener: Callback<Payload, Settles>, sys: &System, cx: CallCx<'_>
     }
     files.listeners.borrow_mut().push((id, listener));
     if !files.started.replace(true) {
-        cx.start(deliver_files(Rc::downgrade(&files)));
+        cx.listen(deliver_files(Rc::downgrade(&files)));
     }
     let files = Rc::downgrade(&files);
     Stop::new(move || {
@@ -253,7 +253,7 @@ fn quit(listener: Callback<Payload, Settles>, sys: &System, cx: CallCx<'_>) -> S
     quits.next.set(id.wrapping_add(1));
     quits.listeners.borrow_mut().push((id, listener));
     if !quits.started.replace(true) {
-        cx.start(hold(Rc::downgrade(&quits)));
+        cx.listen(hold(Rc::downgrade(&quits)));
     }
     let quits = Rc::downgrade(&quits);
     Stop::new(move || {

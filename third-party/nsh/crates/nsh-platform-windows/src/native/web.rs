@@ -798,6 +798,7 @@ impl WebItem {
         if self.closed.get() || self.closing.get() {
             return false;
         }
+        portal.commit();
         *self.portal.borrow_mut() = Some(portal);
         self.host.set(Some((window, hwnd)));
         self.rebind_retry.set((HWND::default(), 0));
@@ -1019,12 +1020,13 @@ impl WebItem {
                 return Err(None);
             }
             if self.host.get().map(|(_, h)| h) == Some(current_parent)
-                && self
+                && let Some(portal) = self
                     .portal
                     .borrow()
                     .as_ref()
-                    .is_some_and(|p| p.target() == &target)
+                    .filter(|p| p.target() == &target)
             {
+                portal.commit();
                 return Ok((current_parent, target));
             }
         }
@@ -2221,27 +2223,18 @@ impl WebItem {
         }
     }
 
-    /// The view's background behind the page until it paints (when the
-    /// view has an opaque one).
+    /// The view's background behind the page: an opaque one fills it, any
+    /// other leaves the page transparent so the content below shows through
+    /// where the page paints nothing (as on macOS, #116).
     fn paint_background(&self) {
-        let color = self.background.get();
         let Some(controller) = self.controller.borrow().clone() else {
             return;
         };
-        let (r, g, b, a) = color.to_f64();
-        if a < 1.0 {
-            return;
-        }
-        let byte = |v: f64| (v * 255.0).round() as u8;
+        let color = default_background(self.background.get());
         // SAFETY: a WebView2 call on the live controller.
         unsafe {
             if let Ok(c) = controller.cast::<ICoreWebView2Controller2>() {
-                let _ = c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                    A: 255,
-                    R: byte(r),
-                    G: byte(g),
-                    B: byte(b),
-                });
+                let _ = c.SetDefaultBackgroundColor(color);
             }
         }
     }
@@ -3804,5 +3797,41 @@ mod tests {
             preferred_color_scheme(false),
             COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
         );
+    }
+}
+
+/// WebView2's default background for a view background: it takes only alpha
+/// 0 or 255, so anything not fully opaque is fully transparent.
+fn default_background(color: Color) -> COREWEBVIEW2_COLOR {
+    let (r, g, b, a) = color.to_f64();
+    if a < 1.0 {
+        return COREWEBVIEW2_COLOR {
+            A: 0,
+            R: 0,
+            G: 0,
+            B: 0,
+        };
+    }
+    let byte = |v: f64| (v * 255.0).round() as u8;
+    COREWEBVIEW2_COLOR {
+        A: 255,
+        R: byte(r),
+        G: byte(g),
+        B: byte(b),
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    #[test]
+    fn translucent_backgrounds_are_transparent() {
+        let c = default_background(Color::TRANSPARENT);
+        assert_eq!((c.A, c.R, c.G, c.B), (0, 0, 0, 0));
+        let c = default_background(Color::rgba(255, 0, 0, 128));
+        assert_eq!(c.A, 0);
+        let c = default_background(Color::rgba(255, 0, 0, 255));
+        assert_eq!((c.A, c.R, c.G, c.B), (255, 255, 0, 0));
     }
 }

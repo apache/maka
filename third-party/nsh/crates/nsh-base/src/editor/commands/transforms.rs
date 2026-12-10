@@ -66,9 +66,15 @@ impl Editing<'_> {
         }
         let selections = self.selections.clone();
         let blocks = if selections.len() == 1 && selections.primary().is_empty() {
+            let mut last = self.buffer.line_count() - 1;
+            if last > 0 && self.buffer.line_start(last) == self.buffer.len() {
+                // Leave out the trailing empty line after a final `\n`,
+                // matching `blocks` on a full-document selection.
+                last -= 1;
+            }
             vec![Block {
                 first: 0,
-                last: self.buffer.line_count() - 1,
+                last,
                 selections: selections.all().to_vec(),
             }]
         } else {
@@ -193,7 +199,57 @@ impl Editing<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
+    use nsh_core::geometry::Points;
+
     use super::*;
+    use crate::editor::{
+        buffer::Buffer,
+        commands::EditOptions,
+        language::PLAIN_TEXT,
+        types::{RowLayout, Selection, Selections},
+    };
+
+    struct NoLayout;
+
+    impl RowLayout for NoLayout {
+        fn row_count(&self) -> usize {
+            unreachable!()
+        }
+
+        fn locate(&self, _offset: usize) -> (usize, Points) {
+            unreachable!()
+        }
+
+        fn offset_at(&self, _row: usize, _x: Points) -> usize {
+            unreachable!()
+        }
+
+        fn row_range(&self, _row: usize) -> Range<usize> {
+            unreachable!()
+        }
+    }
+
+    fn sort_with(
+        text: &str,
+        selection: Selection,
+        descending: bool,
+    ) -> (String, Selection, Outcome) {
+        let mut buffer = Buffer::new(text);
+        let mut selections = Selections::single(selection);
+        let options = EditOptions::default();
+        let outcome = Editing {
+            buffer: &mut buffer,
+            selections: &mut selections,
+            language: &PLAIN_TEXT,
+            options: &options,
+            layout: &NoLayout,
+            page_rows: 1,
+        }
+        .sort_lines(descending);
+        (buffer.text(), selections.primary(), outcome)
+    }
 
     #[test]
     fn title_case_of_words() {
@@ -209,5 +265,117 @@ mod tests {
         assert_eq!(floor_boundary("日本", 4), 3);
         assert_eq!(floor_boundary("ab", 9), 2);
         assert_eq!(floor_boundary("ab", 1), 1);
+    }
+
+    #[test]
+    fn sort_lines_preserves_trailing_newline() {
+        let (text, sel, outcome) = sort_with("b\na\n", Selection::caret(0), false);
+        assert_eq!(text, "a\nb\n");
+        assert_eq!(sel, Selection::caret(0));
+        assert!(matches!(outcome, Outcome::Edited(_)));
+
+        // Already sorted ascending with a trailing newline: no-op.
+        let (text, sel, outcome) = sort_with("a\nb\n", Selection::caret(0), false);
+        assert_eq!(text, "a\nb\n");
+        assert_eq!(sel, Selection::caret(0));
+        assert_eq!(outcome, Outcome::Nothing);
+
+        // Descending sort keeps the trailing newline and reports no change when already sorted.
+        let (text, sel, outcome) = sort_with("a\nb\n", Selection::caret(0), true);
+        assert_eq!(text, "b\na\n");
+        assert_eq!(sel, Selection::caret(0));
+        assert!(matches!(outcome, Outcome::Edited(_)));
+
+        let (text, sel, outcome) = sort_with("b\na\n", Selection::caret(0), true);
+        assert_eq!(text, "b\na\n");
+        assert_eq!(sel, Selection::caret(0));
+        assert_eq!(outcome, Outcome::Nothing);
+    }
+
+    #[test]
+    fn sort_lines_single_line_and_empty_docs_are_noop() {
+        for (doc, caret) in [
+            ("", 0),
+            ("\n", 0),
+            ("\n", 1),
+            ("a", 0),
+            ("a\n", 0),
+            ("a\n", 1),
+            ("a\n", 2),
+        ] {
+            for descending in [false, true] {
+                let (text, sel, outcome) = sort_with(doc, Selection::caret(caret), descending);
+                assert_eq!(text, doc);
+                assert_eq!(sel, Selection::caret(caret));
+                assert_eq!(outcome, Outcome::Nothing);
+            }
+        }
+    }
+
+    #[test]
+    fn sort_lines_sorts_real_blank_line_before_trailing_newline() {
+        let (text, sel, outcome) = sort_with("b\na\n\n", Selection::caret(0), false);
+        assert_eq!(text, "\na\nb\n");
+        assert_eq!(sel, Selection::caret(0));
+        assert!(matches!(outcome, Outcome::Edited(_)));
+
+        let (text, sel, outcome) = sort_with("b\na\n\n", Selection::caret(0), true);
+        assert_eq!(text, "b\na\n\n");
+        assert_eq!(sel, Selection::caret(0));
+        assert_eq!(outcome, Outcome::Nothing);
+
+        let (text, sel, outcome) = sort_with("\na\nb\n", Selection::caret(0), true);
+        assert_eq!(text, "b\na\n\n");
+        assert_eq!(sel, Selection::caret(0));
+        assert!(matches!(outcome, Outcome::Edited(_)));
+    }
+
+    #[test]
+    fn sort_lines_keeps_caret_on_trailing_empty_line() {
+        let (text, sel, outcome) = sort_with("b\na\n", Selection::caret(4), false);
+        assert_eq!(text, "a\nb\n");
+        assert_eq!(sel, Selection::caret(4));
+        assert!(matches!(outcome, Outcome::Edited(_)));
+
+        let (text, sel, outcome) = sort_with("a\nb\n", Selection::caret(4), true);
+        assert_eq!(text, "b\na\n");
+        assert_eq!(sel, Selection::caret(4));
+        assert!(matches!(outcome, Outcome::Edited(_)));
+
+        let (text, sel, outcome) = sort_with("b\na\n", Selection::caret(4), true);
+        assert_eq!(text, "b\na\n");
+        assert_eq!(sel, Selection::caret(4));
+        assert_eq!(outcome, Outcome::Nothing);
+
+        let doc = "日本\nab\n";
+        let end = doc.len();
+        let (text, sel, outcome) = sort_with(doc, Selection::caret(end), false);
+        assert_eq!(text, "ab\n日本\n");
+        assert_eq!(sel, Selection::caret(end));
+        assert!(matches!(outcome, Outcome::Edited(_)));
+
+        // Caret inside the sorted block still snaps to a char boundary.
+        let (text, sel, outcome) = sort_with(doc, Selection::caret(8), false);
+        assert_eq!(text, "ab\n日本\n");
+        assert_eq!(sel, Selection::caret(6));
+        assert!(matches!(outcome, Outcome::Edited(_)));
+    }
+
+    #[test]
+    fn sort_lines_explicit_selection_and_no_trailing_newline() {
+        let (text, sel, outcome) = sort_with("b\na\n", Selection::new(0, 4), false);
+        assert_eq!(text, "a\nb\n");
+        assert_eq!(sel, Selection::new(0, 4));
+        assert!(matches!(outcome, Outcome::Edited(_)));
+
+        let (text, sel, outcome) = sort_with("z\nb\na\n", Selection::new(2, 6), false);
+        assert_eq!(text, "z\na\nb\n");
+        assert_eq!(sel, Selection::new(2, 6));
+        assert!(matches!(outcome, Outcome::Edited(_)));
+
+        let (text, sel, outcome) = sort_with("b\na", Selection::caret(0), false);
+        assert_eq!(text, "a\nb");
+        assert_eq!(sel, Selection::caret(0));
+        assert!(matches!(outcome, Outcome::Edited(_)));
     }
 }

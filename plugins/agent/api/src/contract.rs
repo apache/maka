@@ -957,7 +957,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     pub has_unread: bool,
-    /// Whether at least one direct unarchived child conversation is currently working.
+    /// Whether an unarchived descendant conversation is currently working.
     #[serde(default)]
     pub has_active_children: bool,
     /// Exact durable visible tail accepted by markRead; independent of preview clocks.

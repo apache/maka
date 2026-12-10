@@ -112,7 +112,7 @@ gpui_platform::application().run(|cx| {
             view
         })
     })
-    .unwrap();
+    .detach();
 });
 ```
 
@@ -147,7 +147,8 @@ the view owns its host window (`AppView::own_window`), regardless of whether you
 `load`. `open_app_window` and `run_app` ignore `inline_root`.
 
 - `open_app_window(source, options, cx)` opens a host window with one `AppView` in a running GPUI app, with the app's
-  nsh.json `window` settings applied before its first frame. A plain JS root opens in an
+  nsh.json `window` settings applied before its first frame. As GPUI's `App::open_window`, it returns a `Task` with
+  the window's handle: await it, or `detach()` it to open the window without one. A plain JS root opens in an
   implicit first window ([The app host and the first window](../modules/nsh-desktop.md#the-app-host-and-the-first-window)).
   GPUI's host window still follows the old main-window model: it is not a v2 hidden host. On Linux the empty host
   shows as it opens, before the app's windows. The legacy `"defaultVisible"` key is ignored with a warning.

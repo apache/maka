@@ -45,19 +45,27 @@ pub(super) fn schema() -> Schema {
     .expect("the composer schema is valid")
 }
 
-pub(super) fn session_reference(source: &str) -> (&str, &str) {
-    source
+pub(super) fn session_reference(source: &str) -> (&str, Option<&str>, &str) {
+    let inner = source
         .strip_prefix('[')
-        .and_then(|source| source.strip_suffix(')'))
-        .and_then(|source| source.rsplit_once("](maka://session/"))
-        .expect("a session token has a label and URL")
+        .and_then(|value| value.strip_suffix(')'))
+        .expect("a session token has brackets and parens");
+    if let Some((label, id)) = inner.rsplit_once("](maka://session/") {
+        return (label, None, id);
+    }
+    if let Some((label, rest)) = inner.rsplit_once("](maka://root/")
+        && let Some((root_id, id)) = rest.split_once("/session/")
+    {
+        return (label, Some(root_id), id);
+    }
+    panic!("a session token has a label and URL: {source}");
 }
 
 fn token_node(schema: &Schema, source: &str) -> Node {
     let (kind, attrs) = if let Some(name) = source.strip_prefix("/skill:") {
         ("skill", [("name".to_owned(), json!(name))].into())
     } else {
-        let (name, _) = session_reference(source);
+        let (name, _, _) = session_reference(source);
         let mut chars = name.chars();
         let name: String = std::iter::from_fn(|| match chars.next()? {
             '\\' => chars.next(),
@@ -85,11 +93,14 @@ pub(super) fn is_token(node: &Node) -> bool {
 fn token_ranges(text: &str) -> Vec<Range<usize>> {
     static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?P<skill>/skill:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*)|(?P<session>\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka://session/[A-Za-z0-9_-]+\))",
+            r"(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?P<skill>/skill:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*)|(?P<session>\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka://(?:root/[a-f0-9]{64}/)?session/[A-Za-z0-9_-]+\))",
         )
         .expect("the composer token pattern is valid")
     });
-    if !text.contains("/skill:") && !text.contains("](maka://session/") {
+    if !text.contains("/skill:")
+        && !text.contains("](maka://session/")
+        && !text.contains("](maka://root/")
+    {
         return Vec::new();
     }
     let boundaries: Vec<_> = text

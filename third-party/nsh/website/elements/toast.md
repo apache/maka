@@ -15,7 +15,7 @@ Toasts are short messages shown for a while over the app: "Copied", "Draft delet
   the exit's duration before it is removed.
 - **`ToastStack`** measures its toasts and lays them out from an edge, the newest nearest it: overlapping layers while
   collapsed, a list while expanded (the pointer on it, or a finger down on it), moved with springs.
-- **`Toast`** is each toast's root: the `alert` role, its `transitionStatus` for the app's styles, a swipe that asks to
+- **`Toast`** is each toast's root: the `alert` role by default (overridable with `role`), its `transitionStatus` for the app's styles, a swipe that asks to
   dismiss it, and the screen reader reading its label as it shows.
 
 The look and the content are the app's, and so is the convenience of showing a toast from anywhere: an app builds its
@@ -173,12 +173,13 @@ or a finger is down on it (`onExpandedChange({ expanded })`; Rust `ToastStackSta
 the app pauses the timeouts while the user reads or touches the toasts.
 
 The app places the stack: in an [Overlay](./overlay.md) at the edge, inside the safe area. Its `class` and `style`
-give its width. While it holds toasts it hears Escape and the Android back button (`onCancel`; `closeOnEscape={false}`
-leaves them to the rest of the app): dismiss the newest.
+give its width. While it holds toasts it hears Escape (`onCancel`; `closeOnEscape={false}` leaves it to the rest of
+the app): dismiss the newest. The back button is not the stack's: a toast is not modal, so back goes to a dialog, the
+page or the app's back listeners, as if no toast were shown.
 
 ## Toast
 
-A toast is the `alert` role around the app's content. Its `transitionStatus` is the manager's, and its state classes
+A toast wraps your content with the `alert` role by default. Set `role="status"` for advisory messages that are not urgent. Its `transitionStatus` is the manager's, and its state classes
 follow it over its `class`: `startingClass` in its first frame while `"starting"`, so its `transition` classes animate
 from it (Tailwind's `starting:`, CSS's `@starting-style`); `endingClass` while `"ending"`, for the exit's duration;
 `swipingClass` while a pointer swipes it (`transition-none` keeps it under the finger).
@@ -199,6 +200,7 @@ with the same label is that toast moved; any other toast is read, whatever its `
 | `swipeDirection` | `.swipe_direction(..)` | `"right" \| "left" \| "up" \| "down" \| null` | `"right"` | The direction it is swiped away in. |
 | `swipeThreshold` | `.swipe_threshold(..)` | `number` | `50` | How far a swipe goes before a release asks to dismiss it. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What the screen reader reads as it shows. |
+| `role` | `.role(..)` | `AccessibilityRole` | `"alert"` | What it is for screen readers. Use `"status"` for advisory messages that are not urgent. |
 | `onDismissRequest` | `.on_dismiss_request(..)` | `() => void` | none | The user swiped it away. |
 
 ## ToastStack props
@@ -207,6 +209,6 @@ with the same label is that toast moved; any other toast is read, whatever its `
 |---|---|---|---|---|
 | `motion` | `.motion(..)` | `ToastMotion` | Sonner's | Its motion tokens. |
 | `placement` | `.placement(..)` | `"topLeft" \| "topCenter" \| "topRight" \| "bottomLeft" \| "bottomCenter" \| "bottomRight" \| "leftCenter" \| "rightCenter"` | `"topRight"` | The edge it lays out from. |
-| `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | It hears Escape and back while it holds toasts. |
+| `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | It hears Escape while it holds toasts. |
 | `onExpandedChange` | `.on_expanded_change(..)`, `.state(..)` | `(e: { expanded: boolean }) => void` | none | Interaction expanded or collapsed it. |
-| `onCancel` | `.on_cancel(..)` | `() => void` | none | Escape or back: dismiss the newest. |
+| `onCancel` | `.on_cancel(..)` | `() => void` | none | Escape: dismiss the newest. |

@@ -1,12 +1,12 @@
 //! Synthesized AppKit input and screenshots for `nsh test` (`dev`).
 use std::rc::Rc;
 
-use objc2::{MainThreadMarker, rc::Retained};
+use objc2::{MainThreadMarker, Message, rc::Retained};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSWindow,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSView, NSWindow,
 };
 use objc2_core_foundation::CGFloat;
-use objc2_foundation::{NSPoint, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSString};
 
 use crate::surface::Surface;
 
@@ -539,8 +539,14 @@ fn composited(window: &NSWindow) -> Result<Vec<u8>, String> {
         ),
         CGSize::new(frame.size.width, frame.size.height),
     );
-    let mut ids = Vec::new();
-    front_to_back(window, &mut ids);
+    let mut windows = Vec::new();
+    front_to_back(window, &mut windows);
+    let mut ids: Vec<u32> = Vec::new();
+    for id in windows.iter().map(|w| w.windowNumber() as u32) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
     let mut values: Vec<*const std::ffi::c_void> = ids
         .iter()
         .map(|&id| id as usize as *const std::ffi::c_void)
@@ -574,22 +580,22 @@ fn composited(window: &NSWindow) -> Result<Vec<u8>, String> {
     png(&rep)
 }
 
-/// The numbers of `window`, its sheets and its visible child windows,
-/// frontmost first (the order the window server composites them in).
-fn front_to_back(window: &NSWindow, ids: &mut Vec<u32>) {
+/// `window`, its sheets and its visible child windows (popups: overlays,
+/// menus, tooltips, select lists), frontmost first (the order the window
+/// server composites them in).
+fn front_to_back(window: &NSWindow, windows: &mut Vec<Retained<NSWindow>>) {
     if let Some(sheet) = window.attachedSheet() {
-        front_to_back(&sheet, ids);
+        front_to_back(&sheet, windows);
     }
     if let Some(children) = window.childWindows() {
         for child in children.to_vec().iter().rev() {
             if child.isVisible() {
-                front_to_back(child, ids);
+                front_to_back(child, windows);
             }
         }
     }
-    let id = window.windowNumber() as u32;
-    if !ids.contains(&id) {
-        ids.push(id);
+    if !windows.iter().any(|w| std::ptr::eq(&**w, window)) {
+        windows.push(window.retain());
     }
 }
 
@@ -742,12 +748,93 @@ fn png(rep: &objc2_app_kit::NSBitmapImageRep) -> Result<Vec<u8>, String> {
     Ok(data.ok_or("cannot encode the picture")?.to_vec())
 }
 
-/// Renders the window's content in process (`cacheDisplayInRect:`): it
-/// works wherever the window is, but AppKit's drawing is not Core
-/// Animation's (`docs/dev/macos.md`).
+/// Renders the window's content in process (`cacheDisplayInRect:`), with
+/// its sheets and visible child windows (popups) drawn over it where they
+/// are, as [`composited`] has them: it works wherever the window is, but
+/// AppKit's drawing is not Core Animation's (`docs/dev/macos.md`).
 fn drawn(window: &NSWindow) -> Result<Vec<u8>, String> {
-    let rep = crate::capture::bitmap(window, None)?;
+    let (view, rep) = drawn_content(window)?;
+    let mut windows = Vec::new();
+    front_to_back(window, &mut windows);
+    // Back to front, over the window's own picture.
+    let over: Vec<_> = windows
+        .iter()
+        .rev()
+        .filter(|w| !std::ptr::eq(&***w, window))
+        .filter_map(|w| {
+            let (content, picture) = drawn_content(w).ok()?;
+            Some((picture, screen_rect(w, &content)))
+        })
+        .collect();
+    if !over.is_empty() {
+        let origin = screen_rect(window, &view).origin;
+        let layers: Vec<_> = over
+            .iter()
+            .map(|(picture, rect)| {
+                let mut rect = *rect;
+                rect.origin.x -= origin.x;
+                rect.origin.y -= origin.y;
+                (&**picture, rect)
+            })
+            .collect();
+        draw_over(&rep, &layers)?;
+    }
     png(&rep)
+}
+
+/// The window's content view and its picture drawn in process.
+fn drawn_content(
+    window: &NSWindow,
+) -> Result<(Retained<NSView>, Retained<objc2_app_kit::NSBitmapImageRep>), String> {
+    let view = window.contentView().ok_or("the window has no content")?;
+    if let Some(layer) = view.layer() {
+        crate::surface::quiet(|| crate::capture::order_by_z(&layer));
+    }
+    let bounds = view.bounds();
+    let rep = view
+        .bitmapImageRepForCachingDisplayInRect(bounds)
+        .ok_or("cannot make a bitmap of the window")?;
+    // An in-process picture draws masked layers whole: the children of
+    // effects (shown through their shader's frames) stay out of it.
+    let hidden = crate::shader::hide_masked(window);
+    view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    hidden.iter().for_each(|c| c.setHidden(false));
+    Ok((view, rep))
+}
+
+/// `view`'s bounds in screen points (from the bottom left).
+fn screen_rect(window: &NSWindow, view: &NSView) -> NSRect {
+    window.convertRectToScreen(view.convertRect_toView(view.bounds(), None))
+}
+
+/// Draws each picture over `base` (source over, in order) at its rectangle,
+/// in `base`'s points from its bottom left.
+fn draw_over(
+    base: &objc2_app_kit::NSBitmapImageRep,
+    layers: &[(&objc2_app_kit::NSBitmapImageRep, NSRect)],
+) -> Result<(), String> {
+    use objc2_app_kit::{NSCompositingOperation, NSGraphicsContext};
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(base)
+        .ok_or("cannot draw into the picture")?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    for (picture, rect) in layers {
+        // SAFETY: a rectangle, the whole picture (zero), an operation and no
+        // hints, drawn into the current context made above.
+        unsafe {
+            picture.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                *rect,
+                NSRect::ZERO,
+                NSCompositingOperation::SourceOver,
+                1.0,
+                false,
+                None,
+            );
+        }
+    }
+    context.flushGraphics();
+    NSGraphicsContext::restoreGraphicsState_class();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -846,6 +933,78 @@ mod tests {
             )
         }
         .expect("cg image")
+    }
+
+    /// A `width` × `height` bitmap of one RGBA color.
+    fn filled(
+        width: usize,
+        height: usize,
+        rgba: [u8; 4],
+    ) -> Retained<objc2_app_kit::NSBitmapImageRep> {
+        use objc2_core_graphics::{CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo};
+        let rgb = CGColorSpace::new_device_rgb().expect("rgb");
+        let image = test_cg_image(TestImage {
+            width,
+            height,
+            bpc: 8,
+            bpp: 32,
+            bytes_per_row: width * 4,
+            bytes: rgba.repeat(width * height),
+            space: &rgb,
+            bitmap_info: CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+            decode: std::ptr::null(),
+        });
+        objc2_app_kit::NSBitmapImageRep::initWithCGImage(
+            <objc2_app_kit::NSBitmapImageRep as objc2::AnyThread>::alloc(),
+            &image,
+        )
+    }
+
+    /// The color at `(x, y)` (from the top left) as 8-bit RGBA.
+    fn color_at(rep: &objc2_app_kit::NSBitmapImageRep, x: isize, y: isize) -> [u8; 4] {
+        let c = rep.colorAtX_y(x, y).expect("a color");
+        let c = c
+            .colorUsingColorSpace(&objc2_app_kit::NSColorSpace::deviceRGBColorSpace())
+            .expect("rgb");
+        [
+            c.redComponent(),
+            c.greenComponent(),
+            c.blueComponent(),
+            c.alphaComponent(),
+        ]
+        .map(|v| (v * 255.0).round() as u8)
+    }
+
+    #[test]
+    fn a_drawn_shot_has_child_windows_over_it_where_they_are() {
+        use objc2_foundation::NSSize;
+        // The window's own picture: black. A popup's: green, 2 × 1 points,
+        // 1 point from the left at the bottom; a clear one over it all
+        // leaves it as it is.
+        let base = filled(4, 4, [0, 0, 0, 255]);
+        let popup = filled(2, 1, [0, 255, 0, 255]);
+        let clear = filled(4, 4, [0, 0, 0, 0]);
+        draw_over(
+            &base,
+            &[
+                (
+                    &popup,
+                    NSRect::new(NSPoint::new(1.0, 0.0), NSSize::new(2.0, 1.0)),
+                ),
+                (
+                    &clear,
+                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(4.0, 4.0)),
+                ),
+            ],
+        )
+        .expect("drawn");
+        // Pixels from the top left: the popup's are in the last row.
+        assert_eq!(color_at(&base, 1, 3), [0, 255, 0, 255]);
+        assert_eq!(color_at(&base, 2, 3), [0, 255, 0, 255]);
+        assert_eq!(color_at(&base, 0, 3), [0, 0, 0, 255]);
+        assert_eq!(color_at(&base, 3, 3), [0, 0, 0, 255]);
+        assert_eq!(color_at(&base, 1, 0), [0, 0, 0, 255]);
+        assert_eq!(color_at(&base, 1, 2), [0, 0, 0, 255]);
     }
 
     #[test]

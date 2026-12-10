@@ -308,7 +308,8 @@ the same GPUI queue as its commit before drawing the screenshots; the deadline o
   its canonical stroke (`shift+/`), so `nsh/keymap` bindings fire for those keys too. A mount's `capture_keys`
   (on the focus or around it) then decides whether the platform keeps it — a binding that consumes the key runs
   before any capture notification, a taken key runs no default, and a text field or native component owns its
-  keys (the views around them never see them). `defaultPrevented` reports the mounted policy's decision for that
+  keys (the views around them never see them). GPUI gives a key no time, so `timestamp` is when `notify_raw` reports
+  it, on `Surface::clock` as the pointer's touches. `defaultPrevented` reports the mounted policy's decision for that
   transition, decided anew for each from the rules matched by the same canonical stroke of the source's key,
   never by rewriting the event: its key, code and modifiers stay exactly as the source reported them. GPUI
   dispatches the key on the window's thread before its own default (and before the app's key engine hands the

@@ -135,7 +135,10 @@ impl Transaction {
     pub fn selection(&self) -> Selection {
         let steps = self.transform.steps.len();
         if self.selection_steps < steps {
-            let mapping = self.transform.mapping.slice(self.selection_steps, steps);
+            let mapping = self
+                .transform
+                .mapping
+                .slice_ref(self.selection_steps, steps);
             self.selection.map(self.transform.doc(), &mapping)
         } else {
             self.selection.clone()

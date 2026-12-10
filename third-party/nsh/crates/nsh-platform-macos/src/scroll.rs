@@ -10,9 +10,12 @@
 //! `contentOffset`) and is shown by its container's layer's
 //! `sublayerTransform` while it moves; the container's bounds origin (as
 //! `NSClipView` scrolls) takes it once the view and the display link rest
-//! ([`commit_due`]), as `setBoundsOrigin:` walks the whole subtree. Scroll
-//! views containing inputs, and zoomable ones, instead update the bounds
-//! each frame: AppKit draws newly visible fields at the live offset, and a
+//! ([`commit_due`]), as `setBoundsOrigin:` walks the whole subtree. Inputs
+//! at rest ride the transform too (fields draw whole, and a text area lays
+//! out what its own scroll view shows, not only what the window does).
+//! Scroll views around an input being edited (or a pad hosted above
+//! transforms), and zoomable ones, instead update the bounds each frame:
+//! the caret and the input method's window follow AppKit's geometry, and a
 //! zoom is the bounds' size (the frame's over the zoom scale, which AppKit
 //! shows as the container layer's scale), so AppKit draws, hit tests and
 //! converts the zoomed children as they show. AppKit's geometry (hit
@@ -63,7 +66,8 @@ use nsh_core::{
     geometry::point,
     scroll::{
         ease_out, indicator_alpha, indicator_hold_left, indicator_span_within, projected, rate,
-        reveal_focus_delta, snap_duration, sticky_shift, thumb_scroll, wheel_glide::Glide,
+        reveal_focus_delta, snap_duration, sticky_shift, thumb_place, thumb_scroll,
+        wheel_glide::Glide,
     },
 };
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
@@ -1247,9 +1251,13 @@ const COMMIT_MS: u64 = 140;
 /// hosted views sync their remote state, per scroll step, which is the
 /// jank on long lists). The bounds commit once it settles ([`commit`])
 /// puts AppKit's model right for the price of one walk per scroll.
-/// Inputs need live bounds instead: AppKit clips their drawing by its
-/// visible rectangles, which do not follow the layer transform; so does a
-/// zoomable view, whose zoom is the bounds' size.
+/// An input being edited needs live bounds instead: its caret, the input
+/// method's candidate window and AppKit's reveal of the selection read the
+/// views' geometry, which the layer transform does not move; so does an
+/// input whose pad is hosted above transforms outside this view (it does
+/// not ride this view's layer), and a zoomable view, whose zoom is the
+/// bounds' size. Inputs at rest ride the transform like any other view:
+/// they are drawn whole, so revealing one draws nothing new.
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:
@@ -1257,10 +1265,14 @@ fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     if view.has_waiting() {
         crate::sight::moved();
     }
-    let live = {
+    let (inputs, zooms) = {
         let state = view.state();
-        state.input_count != 0 || state.scroll.as_ref().is_some_and(|s| s.behavior.zooms())
+        (
+            state.input_count != 0,
+            state.scroll.as_ref().is_some_and(|s| s.behavior.zooms()),
+        )
     };
+    let live = zooms || (inputs && crate::text_input::needs_live_bounds(surface, view));
     if live {
         view.commit_bounds(origin.0, origin.1);
     } else {
@@ -1492,7 +1504,7 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
 }
 
 fn report(surface: &Surface, view: &NshView) {
-    let (id, x, y, applied, zoom) = {
+    let (id, x, y, applied, zoom, unzoomed) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -1508,9 +1520,11 @@ fn report(surface: &Surface, view: &NshView) {
             s.live.reported_zoom = s.zoom;
             s.zoom
         });
+        let unzoomed = (s.zoom - 1.0).abs() < 1e-4;
         let (x, y) = reported(&state);
-        (state.id, x, y, applied, zoom)
+        (state.id, x, y, applied, zoom, unzoomed)
     };
+    surface.set_raster_scroll(id, unzoomed.then_some((x, y)));
     if let Some(zoom) = zoom {
         surface.control(|c| c.zoom(id, zoom));
     }
@@ -1642,6 +1656,7 @@ fn ensure_ticking(surface: &Rc<Surface>, view: &NshView) {
     // does not wait for it).
     let mut fading = false;
     surface.add_frame_callback(move |surface, now| {
+        surface.leaves_inputs();
         let left = tick(surface, &view, now * 1000.0);
         if (left == Tick::Fading) != fading {
             fading = !fading;
@@ -2094,7 +2109,7 @@ fn overlay_layer(
             let host: Retained<Overlay> =
                 unsafe { msg_send![Overlay::alloc(view.mtm()), initWithFrame: view.ns().bounds()] };
             host.setWantsLayer(true);
-            view.ns().addSubview(&host);
+            view.with_body(|body| body.addSubview(&host));
             let host = Retained::into_super(host);
             *overlay = Some(host.clone());
             host
@@ -2321,8 +2336,20 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
         }
         return;
     }
-    // While a batch is applied: look among the children, then deeper (the
-    // cells of a list in the scroll view's viewport are in the list).
+    // While a batch is applied the mounter is borrowed: the scroll items
+    // lend its table to the surface (`Mounter::lend_views`). A cell the
+    // batch deleted has left it, as it left the tree.
+    if let Some(views) = surface.lent_views.borrow().as_ref() {
+        if let Some(cell) = views.get(&id) {
+            f(cell);
+        }
+        return;
+    }
+    // Anything else that moves an offset while a batch is applied: look
+    // among the children, then deeper (the cells of a list in the scroll
+    // view's viewport are in the list).
+    #[cfg(feature = "dev")]
+    surface.cell_walks.set(surface.cell_walks.get() + 1);
     let mut views = view.child_views();
     if let Some(cell) = views.iter().find(|c| c.id() == id) {
         f(cell);
@@ -2355,13 +2382,14 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
         } else {
             s.behavior.content_inset.top.0
         };
-        (s.sticky.clone(), main(s) - lead, s.horizontal, layered)
+        // The list is shared: this runs on every scroll frame.
+        (Rc::clone(&s.sticky), main(s) - lead, s.horizontal, layered)
     };
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
     let mut shifted = Vec::new();
-    for c in &cells {
+    for c in cells.iter() {
         let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
         let t = sticky_shift(Points(offset + extra), c.start, c.end).0;
         let shift = if horizontal { (t, 0.0) } else { (0.0, t) };
@@ -2410,22 +2438,55 @@ pub(crate) fn pin_animated_sticky(surface: &Surface) {
     }
 }
 
+/// Whether scroll view `view` currently has any sticky cells.
+pub(crate) fn has_sticky(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| !s.sticky.is_empty())
+}
+
 /// Keeps the sticky cells last among `view`'s children, so they draw (and
 /// take pointers) above the other cells.
-fn front_sticky(view: &NshView) {
-    let sticky: Vec<nsh_core::NodeId> = {
+pub(crate) fn front_sticky(view: &NshView) {
+    enum StickyIds {
+        Small([nsh_core::NodeId; 8], usize),
+        Set(rustc_hash::FxHashSet<nsh_core::NodeId>),
+    }
+    let sticky = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
-        s.sticky.iter().map(|c| c.cell).collect()
+        if s.sticky.is_empty() {
+            return;
+        }
+        if s.sticky.len() > 8 {
+            StickyIds::Set(s.sticky.iter().map(|c| c.cell).collect())
+        } else {
+            let mut ids = [0; 8];
+            for (dst, c) in ids.iter_mut().zip(s.sticky.iter()) {
+                *dst = c.cell;
+            }
+            StickyIds::Small(ids, s.sticky.len())
+        }
     };
-    if sticky.is_empty() {
-        return;
-    }
     let children = view.child_views();
-    let is_sticky = |v: &NshView| sticky.contains(&v.id());
-    let at_end = children.iter().rev().take_while(|v| is_sticky(v)).count();
-    let cells: Vec<&NshView> = children.iter().filter(|v| is_sticky(v)).collect();
-    if at_end == cells.len() {
+    let is_sticky = |v: &NshView| {
+        let id = v.id();
+        match &sticky {
+            StickyIds::Small(ids, len) => ids[..*len].contains(&id),
+            StickyIds::Set(set) => set.contains(&id),
+        }
+    };
+    let mut cells: Vec<&NshView> = Vec::new();
+    let mut needs_reorder = false;
+    for child in &children {
+        if is_sticky(child) {
+            cells.push(child);
+        } else if !cells.is_empty() {
+            needs_reorder = true;
+        }
+    }
+    if !needs_reorder {
         return;
     }
     let container: Retained<NSView> = view.container();
@@ -2434,12 +2495,6 @@ fn front_sticky(view: &NshView) {
         // in a scroll view's container).
         crate::surface::quiet(|| container.addSubview(cell.ns()));
     }
-}
-
-/// A child was inserted into scroll view `view` (mounting): new cells must
-/// not cover the pinned ones.
-pub(crate) fn child_inserted(view: &NshView) {
-    front_sticky(view);
 }
 
 // Mount items.
@@ -2550,9 +2605,8 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
         };
         // A gesture or animation in flight moves along.
         s.live.phase = match s.live.phase {
-            Phase::Thumb { start } => Phase::Thumb {
-                start: start + d.along(s.horizontal),
-            },
+            // The thumb stays under the pointer: the next move scrolls
+            // to where it points, past the shift.
             Phase::Wheel {
                 last,
                 total,
@@ -2647,17 +2701,19 @@ pub(crate) fn autoscroll(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
     true
 }
 
-/// `StickyCells`.
-pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) {
+/// `StickyCells`. Returns whether `view` now has any sticky cells (caller
+/// defers [`front_sticky`] to the end of the batch).
+pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]) -> bool {
+    let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
-            return;
+            return false;
         };
-        std::mem::replace(&mut s.sticky, cells)
+        std::mem::replace(&mut s.sticky, cells.into())
     };
     // Cells no longer sticky go back to their frames.
-    for c in old {
+    for c in old.iter() {
         let still = view
             .state()
             .scroll
@@ -2670,8 +2726,8 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
             });
         }
     }
-    front_sticky(view);
     pin_sticky(surface, view);
+    has_sticky
 }
 
 /// `ScrollBehavior`.
@@ -3083,10 +3139,17 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
     interrupt(surface, view);
     {
         let mut state = view.state_mut();
+        let Some(s) = state.scroll.as_ref() else {
+            return;
+        };
+        let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+        let max = limits(&state).1.along(s.horizontal);
+        let travel = thumb(s, w, h).map_or(0.0, |(_, travel)| travel);
+        let start = thumb_place(Points(main(s)), Points(max), Points(travel)).0;
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
-        s.live.phase = Phase::Thumb { start: main(s) };
+        s.live.phase = Phase::Thumb { start };
         s.live.shown = now();
         s.live.alpha = 1.0;
         s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
@@ -3097,7 +3160,8 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
 
 /// The grabbed indicator was dragged by `(dx, dy)` points since it was
 /// grabbed: the content moves the other way, so the thumb follows the
-/// pointer (a content drag moves the content with it).
+/// pointer (a content drag moves the content with it), at the offset of
+/// its place in the range and travel of now ([`Phase::Thumb`]).
 pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     let Phase::Thumb { start } = phase(view) else {
         return;
@@ -3118,7 +3182,7 @@ pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
             dx
         };
         let max = lims.1.along(s.horizontal);
-        let to = start + thumb_scroll(Points(d), Points(max), Points(travel)).0;
+        let to = thumb_scroll(Points(start + d), Points(max), Points(travel)).0;
         clamp(pos(s).with(s.horizontal, to), lims)
     };
     moved_to(surface, view, pos);

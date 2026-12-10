@@ -266,6 +266,10 @@ impl AndroidNative {
 }
 
 impl Native for AndroidNative {
+    fn native_header(&self) -> bool {
+        true
+    }
+
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         let b = self.floats("bounds", "(Lcom/longbridge/nsh/NshView;I)[F", Some(id))?;
         let d = self.density;
@@ -384,6 +388,23 @@ impl Native for AndroidNative {
                 .map(drop)
             });
         }
+    }
+
+    fn compose(&self, text: &str) -> Result<(), String> {
+        if self.focused().is_none() {
+            return Err("no input has the focus".into());
+        }
+        self.call(|env, class, view| {
+            let s = env.new_string(text)?;
+            env.call_static_method(
+                class,
+                "compose",
+                "(Lcom/longbridge/nsh/NshView;Ljava/lang/String;)V",
+                &[JValue::Object(view), JValue::Object(&s)],
+            )
+            .map(drop)
+        });
+        Ok(())
     }
 
     fn key(&self, key: Key) {

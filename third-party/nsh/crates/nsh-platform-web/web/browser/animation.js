@@ -100,7 +100,7 @@ export function createAnimation(invoke, live, wake, environment) {
     timing:(node,config)=>driver("timing",node,config), spring:(node,config)=>driver("spring",node,config), decay:(node,config)=>driver("decay",node,config),
     sequence:list=>group("sequence",list), parallel:(list,options)=>group("parallel",list,{stopTogether:options?.stopTogether ?? true}),
     delay:ms=>composite({type:"delay",ms},[]),
-    stagger(ms,list,options) { return group("parallel",(Array.isArray(list)?list:[]).map((item,index)=>group("sequence",[this.delay(Number(ms)*call(506,[options,index,list.length])),item])),{stopTogether:true}); },
+    stagger(ms,list,options) { return group("parallel",(Array.isArray(list)?list:[]).map((item,index)=>group("sequence",[Animated.delay(Number(ms)*call(506,[options,index,list.length])),item])),{stopTogether:true}); },
     loop(animation,options) {
       const data = composites.get(animation); if (!data) throw new TypeError("loop: an animation");
       return composite({type:"loop",child:data.spec,iterations:options?.iterations ?? -1,reset:options?.resetBeforeIteration ?? true},data.inputs);
@@ -137,7 +137,7 @@ export function createAnimation(invoke, live, wake, environment) {
         const spec = config && typeof config === "object" && base ? {...base,...config} : value;
         return composite({type:"motion",nodes:channels.map(channel=>idOf(motion[channel])),motion:spec,reduced},channels.map(channel=>motion[channel]));
       },
-      play(value,config) { return rejecting(() => this.animation(value,config).start()); },
+      play(value,config) { return rejecting(() => motion.animation(value,config).start()); },
       stop() { for(const channel of channels) send(5,idOf(motion[channel])); },
       reset() { for(const channel of channels) motion[channel].set(identity(channel)); },
     });

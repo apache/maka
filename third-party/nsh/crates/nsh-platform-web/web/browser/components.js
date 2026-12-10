@@ -79,24 +79,25 @@ export function createComponents(invoke, values, reactive, dom) {
     // `func`: a function the component holds itself, called once per key
     // with props reading the latest value, which later renders set in place.
     // `spread`: the value (an array) is the function's arguments (an `InContext`'s).
-    render(id, prop, key, value, spread, func) {
+    render(id, prop, key, value, spread, inline, func) {
       const current = state(id);
       if (!current) return;
+      const isInline = Boolean(inline);
       const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : undefined;
-      if (held?.value) return held.value.set(value);
+      if (held?.value && held.inline === isInline) return held.value.set(value);
       reactive.runWithOwner(current.owner, () => reactive.protect(() => {
         this.unrender(id, prop, key);
         const render = typeof func === "function" ? func : current.props[prop];
         if (typeof render !== "function") return;
         return reactive.root(dispose => {
           const signal = typeof func === "function" ? reactive.signal(value) : undefined;
-          const holder = dom.rt.element("view");
+          const holder = dom.rt.element(isInline ? "text" : "view");
           dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
           try { dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value))); dom.rt.append(current.node, holder); }
           catch (error) { dispose(); throw error; }
           let entries = current.renders.get(prop);
           if (!entries) current.renders.set(prop, entries = new Map());
-          entries.set(key, { holder, dispose, value: signal });
+          entries.set(key, { holder, dispose, value: signal, inline: isInline });
         });
       }));
     },

@@ -130,6 +130,10 @@ const copies = await Ledger.copies(); // Accessor<Copies>, once, at module level
 - Get the accessor once (module level, or a store module) and share it. Each call makes a Rust effect that lives
   until TSX lets that accessor go and Rust changes the value twice.
 
+**High-frequency numeric streams (meters, shaders, scrubbers): bridge `AnimatedValue`.** Pass TSX `AnimatedValue`s
+into Rust as `AnimatedRef` (or return a Rust `AnimatedValue` from a `cx` / `async` call) and drive them with
+`target.set(value)` / `target.stop()` inside core tasks so updates commit natively without waking JS per frame.
+
 **Per-instance state: mirror it with a listener.** Rust owns the balance. TSX keeps a signal that only mirrors it, updated by a listener, and writes only through
 methods. The mirror is the one permitted copy: Rust state is invisible to the reactive graph, so TSX needs a signal to
 re-render a binding.
@@ -424,6 +428,10 @@ nsh check                 # cargo check --all-targets for each crate, then tsc o
 See `examples/rust-exports/native/tests/rust_exports/`. Dev-dependencies: `nsh-core` with `declarations`, `nsh-engine`, and `nsh-testing` with `bundle`.
 
 To test TSX without the crate's side effects (a keychain, a device), give `open` stand-ins for the exports it imports: `open("./App.tsx", { modules: { "rust-exports/native": { "Ledger.format": "$9.99", "Ledger.fetchRate": async () => 0.25 } } })`. A value replaces the export (a function's stand-in returns it at once). A function answers each call with its arguments, and the app's call returns a promise of the answer. Headless runs only.
+
+Requests the crate makes with `nsh_core::fetch` use the engine's network, the one TS's `fetch` uses, so `open`'s `network` routes answer them while the real crate runs: `open("./App.tsx", { network: { "GET https://api.example.com/note": { body: "hi" } } })`. Stub the request, not the export, when the export's own parsing is worth testing.
+
+A stand-in cannot be an accessor: a value or a function's answer crosses as plain JSON, so an export returning `Promise<Accessor<T>>` (`Ledger.copies`) gives the app an object, and calling it throws `not a function`. Leave such exports to the real crate and change their state through the functions Rust offers for it (`Ledger.copy` updates `copies()`), as `examples/rust-exports/App.test.tsx` does.
 
 Test on a platform (`nsh test --target macos`) only what needs real input or a native component. Headless runs have no platform views, so a `#[native_components]` view is empty there.
 

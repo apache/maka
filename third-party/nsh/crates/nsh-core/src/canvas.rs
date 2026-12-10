@@ -56,7 +56,7 @@ impl Default for Num {
 
 /// One element of a path (`beginPath` … `closePath`, `Path2D`).
 #[derive(Debug, Clone, PartialEq, JsOps)]
-#[ops(cx = Drawing)]
+#[ops(cx = Recording)]
 pub enum PathOp {
     /// `moveTo(x, y)`: starts a subpath at (`x`, `y`).
     #[op(code = CV_MOVE_TO, method = "moveTo", params = "x, y")]
@@ -708,7 +708,7 @@ impl CanvasImage {
 /// `property` are written in `canvas.ts` (overloads, the state stack,
 /// gradients, images).
 #[derive(Debug, Clone, PartialEq, JsOps)]
-#[ops(cx = Drawing)]
+#[ops(cx = Recording)]
 pub enum CanvasOp {
     /// `save()`.
     #[op(code = CV_SAVE)]
@@ -898,6 +898,65 @@ pub struct Drawing {
     /// app's `fill-*` / `stroke-*` classes and the appearance without
     /// being recorded again.
     pub view_paints: Vec<(u32, ViewPaint)>,
+}
+
+/// The most animated values one drawing reads: a slot is a `u16`
+/// ([`Num::Slot`], [`Paint::Slot`]).
+const MAX_SLOTS: usize = u16::MAX as usize + 1;
+
+/// Finds the slots of the animated values a drawing being recorded reads
+/// ([`Drawing::slots`]), one slot per value however often it is read, for
+/// [`Painter`](crate::element::Painter) and the JS context's decoder. A
+/// value past the [`MAX_SLOTS`] cap gets none: recording happens away from
+/// the UI thread where values move, so it cannot read the value now, and
+/// the caller records what it records for a value it cannot read (0, or
+/// transparent).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SlotIndex {
+    /// The slot of each of the drawing's first `by_node.len()` slots' node,
+    /// filled once there are more than [`Self::SCAN`] (a plot's marks, each
+    /// with values of its own, read thousands).
+    by_node: rustc_hash::FxHashMap<crate::animation::NodeId, u16>,
+    /// A value past the cap was reported.
+    warned: bool,
+}
+
+impl SlotIndex {
+    /// Up to this many slots, scanning them finds one without hashing.
+    const SCAN: usize = 32;
+
+    /// The slot of `node` in `slots` (which only this index adds to),
+    /// adding it if new; `None` past the cap, which is logged once.
+    pub(crate) fn slot(
+        &mut self,
+        slots: &mut Vec<crate::animation::NodeId>,
+        node: crate::animation::NodeId,
+    ) -> Option<u16> {
+        let found = if slots.len() <= Self::SCAN {
+            slots.iter().position(|&n| n == node)
+        } else {
+            // Indexes the slots added since the last call.
+            for (i, &n) in slots.iter().enumerate().skip(self.by_node.len()) {
+                self.by_node.insert(n, i as u16);
+            }
+            debug_assert_eq!(self.by_node.len(), slots.len(), "a slot added elsewhere");
+            self.by_node.get(&node).map(|&s| s as usize)
+        };
+        if let Some(at) = found {
+            return Some(at as u16);
+        }
+        if slots.len() >= MAX_SLOTS {
+            if !std::mem::replace(&mut self.warned, true) {
+                log::warn!(
+                    "a canvas drawing reads more than {MAX_SLOTS} animated values: the others \
+                     draw as 0 (numbers) or transparent (paints)"
+                );
+            }
+            return None;
+        }
+        slots.push(node);
+        Some((slots.len() - 1) as u16)
+    }
 }
 
 /// An operation of a [`Drawing`] that takes its value from the canvas
@@ -1146,11 +1205,22 @@ impl Drawing {
         out
     }
 
-    /// The slot of animated value `node`, adding it if new.
+    /// The slot of animated value `node`, adding it if new. It scans the
+    /// slots; [`Painter`](crate::element::Painter) and the JS context's
+    /// recordings find them through an index instead.
+    ///
+    /// # Panics
+    ///
+    /// When `node` is new and the drawing reads 65 536 animated values
+    /// already, the most a slot can name.
     pub fn slot(&mut self, node: crate::animation::NodeId) -> u16 {
         match self.slots.iter().position(|&n| n == node) {
             Some(i) => i as u16,
             None => {
+                assert!(
+                    self.slots.len() < MAX_SLOTS,
+                    "a canvas drawing reads at most {MAX_SLOTS} animated values"
+                );
                 self.slots.push(node);
                 (self.slots.len() - 1) as u16
             }

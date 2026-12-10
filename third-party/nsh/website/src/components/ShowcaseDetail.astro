@@ -1,7 +1,7 @@
 ---
-// An App Stories detail page: the app's README from the catalog, rendered
-// by the catalog's own `renderReadme`, below its links and the screenshots
-// the README does not show itself.
+// An App Stories detail page, one for every app: its links, the screenshots
+// its README does not show itself, then the README from the catalog (when it
+// has one), rendered by the catalog's own `renderReadme`.
 import BaseLayout from '../layouts/BaseLayout.astro';
 import Nav from './Nav.astro';
 import SiteFooter from './SiteFooter.astro';
@@ -18,7 +18,7 @@ export interface Props {
 const { app, lang } = Astro.props;
 const zh = lang === 'zh-CN';
 const media = url(`apps/${app.id}`);
-const html = await getShowcaseReadme(app, media);
+const html = app.hasReadme ? await getShowcaseReadme(app, media) : '';
 // Screenshots the README places in its text appear there, not twice.
 const external = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg>';
 const previews = app.previews.filter((name) => !html.includes(`${media}/${name}`));
@@ -47,10 +47,10 @@ const previews = app.previews.filter((name) => !html.includes(`${media}/${name}`
         {app.source && <Button variant="secondary" size="sm" href={app.source} target="_blank" rel="noopener noreferrer">{zh ? '源码' : 'Source'}<Fragment set:html={external} /></Button>}
       </nav>
     </header>
-    <div class="showcase-detail__previews">
+    <div class:list={['showcase-detail__previews', { 'showcase-detail__previews--tall': previews.length > 1 && previews.every((name) => app.tall.includes(name)) }]}>
       {previews.map((name, index) => <img src={`${media}/${name}`} alt={`${app.name} — ${index + 1}`} loading={index ? 'lazy' : 'eager'} decoding="async" />)}
     </div>
-    <div class="showcase-detail__readme" lang="en" set:html={html} />
+    {html && <div class="showcase-detail__readme" lang="en" set:html={html} />}
   </main>
   <SiteFooter lang={lang} />
 </BaseLayout>
@@ -64,6 +64,9 @@ const previews = app.previews.filter((name) => !html.includes(`${media}/${name}`
   .showcase-detail header nav { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 1.25rem 0 2rem; }
   .showcase-detail__previews { display: grid; gap: 1.5rem; justify-items: center; }
   .showcase-detail__previews img, .showcase-detail__readme :global(img), .showcase-detail__readme :global(video) { display: block; max-width: 100%; max-height: 80vh; width: auto; height: auto; border: 1px solid var(--border); border-radius: var(--radius-card); }
+  /* Phone screenshots sit side by side, like on an App Store page. */
+  .showcase-detail__previews--tall { grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); align-items: start; }
+  .showcase-detail__previews--tall img { width: 100%; max-height: none; }
   .showcase-detail__readme { margin-top: 2.5rem; overflow-wrap: anywhere; }
   .showcase-detail__readme :global(h2) { margin: 2rem 0 0.8rem; font-size: 1.5rem; font-weight: 620; line-height: 1.3; }
   .showcase-detail__readme :global(h3), .showcase-detail__readme :global(h4) { margin: 1.5rem 0 0.6rem; font-size: 1.15rem; font-weight: 600; }

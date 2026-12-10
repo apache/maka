@@ -1499,3 +1499,298 @@ async fn live_host_join_rejects_a_host_started_with_relay_override() {
     .await
     .expect("relay-override live join rejection test timed out");
 }
+
+#[tokio::test]
+async fn co_located_local_peer_supports_bidirectional_cross_root_without_server() {
+    timeout(Duration::from_secs(90), async {
+        let a = Sandbox::new().await.unwrap();
+        let b = Sandbox::new().await.unwrap();
+        let executable = crate::maka_executable();
+        let command_a = || command_for_in(&executable, &a.home, &a.workspace, a.directory.path());
+        let command_b = || command_for_in(&executable, &b.home, &b.workspace, b.directory.path());
+
+        let mut first = Host::spawn_command(command_a(), &a.root).unwrap();
+        let mut second = Host::spawn_command(command_b(), &b.root).unwrap();
+        let (local_a, local_b) = tokio::join!(first.ready(), second.ready());
+        let (mut local_a, socket_a) = local_a.unwrap();
+        let (mut local_b, socket_b) = local_b.unwrap();
+
+        let root_a = local_a.source().state_domain.clone();
+        let root_b = local_b.source().state_domain.clone();
+
+        // Bind both Hosts as co-located peers over local IPC without any Maka Server or pairing.
+        let ipc_a = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
+        let ipc_b = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
+        let (peer_a, peer_b) = tokio::try_join!(
+            Client::attach_local_peer(
+                ipc_a,
+                Some(local_a.epoch()),
+                root_b.clone(),
+                "Ubuntu".into(),
+                true,
+            ),
+            Client::attach_local_peer(
+                ipc_b,
+                Some(local_b.epoch()),
+                root_a.clone(),
+                "Windows".into(),
+                false,
+            ),
+        )
+        .unwrap();
+        let hold_b_to_a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_reply_held = std::sync::Arc::new(tokio::sync::Notify::new());
+        let hold_flag = hold_b_to_a.clone();
+        let held_notify = b_reply_held.clone();
+        let pump = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut a_rd, mut a_wr) = tokio::io::split(peer_a);
+            let (mut b_rd, mut b_wr) = tokio::io::split(peer_b);
+            let a_to_b = async {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = a_rd.read(&mut buf).await {
+                    if n == 0 || b_wr.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let b_to_a = async {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = b_rd.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if hold_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        held_notify.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    if a_wr.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = a_to_b => {}
+                _ = b_to_a => {}
+            }
+        });
+
+        // Both sides immediately discover each other via SessionList peers.
+        let list_a = agent_call(&local_a, "sessionList", json!({}))
+            .await
+            .unwrap();
+        assert!(
+            list_a["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["rootId"] == root_b && p["name"] == "Ubuntu" && p["online"] == true),
+            "{list_a}"
+        );
+        let list_b = agent_call(&local_b, "sessionList", json!({}))
+            .await
+            .unwrap();
+        assert!(
+            list_b["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["rootId"] == root_a && p["name"] == "Windows" && p["online"] == true),
+            "{list_b}"
+        );
+
+        // Windows -> WSL: create, send, list, and read across the co-located peer link.
+        let created_on_b = agent_call(
+            &local_a,
+            "sessionCreate",
+            json!({
+                "title": "WSL Room from Windows",
+                "kind": "room",
+                "targetRoot": root_b,
+                "workspace": { "kind": "directory", "path": b.workspace },
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_on_b["kind"], "created", "{created_on_b}");
+        let session_b = created_on_b["session"]["id"].as_str().unwrap();
+        let sent_to_b = agent_call(
+            &local_a,
+            "sessionSend",
+            json!({
+                "rootId": root_b,
+                "sessionId": session_b,
+                "message": "Hello WSL from Windows",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent_to_b["kind"], "posted", "{sent_to_b}");
+
+        let remote_list = agent_call(
+            &local_a,
+            "sessionList",
+            json!({ "rootId": root_b, "kind": "room" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            remote_list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == session_b),
+            "{remote_list}"
+        );
+
+        // WSL -> Windows (reverse direction): create and send back to Windows Host.
+        let created_on_a = agent_call(
+            &local_b,
+            "sessionCreate",
+            json!({
+                "title": "Windows Room from WSL",
+                "kind": "room",
+                "targetRoot": root_a,
+                "workspace": { "kind": "directory", "path": a.workspace },
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_on_a["kind"], "created", "{created_on_a}");
+        let session_a = created_on_a["session"]["id"].as_str().unwrap();
+        let sent_to_a = agent_call(
+            &local_b,
+            "sessionSend",
+            json!({
+                "rootId": root_a,
+                "sessionId": session_a,
+                "message": "Hello Windows from WSL",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent_to_a["kind"], "posted", "{sent_to_a}");
+
+        let history_a = agent_call(
+            &local_a,
+            "history",
+            json!({ "sessionId": session_a, "position": { "kind": "tail" } }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            history_a["page"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == sent_to_a["messageId"]
+                    && m["content"]["text"] == "Hello Windows from WSL"),
+            "{history_a}"
+        );
+
+        // Hold generation 1's B->A reply path so an outbound call from A is proven in-flight
+        // and stalled waiting on generation 1's yamux reader before replacing the link.
+        let pump2 = {
+            hold_b_to_a.store(true, std::sync::atomic::Ordering::Release);
+            let stalled_call = agent_call(
+                &local_a,
+                "sessionList",
+                json!({ "rootId": root_b, "kind": "room" }),
+            );
+            tokio::pin!(stalled_call);
+
+            // Drive stalled_call until B's response bytes actually hit the held bridge.
+            let held_wait = b_reply_held.notified();
+            tokio::pin!(held_wait);
+            let mut early_result = None;
+            tokio::select! {
+                res = &mut stalled_call => { early_result = Some(res); }
+                _ = &mut held_wait => {}
+            }
+            assert!(
+                early_result.is_none(),
+                "stalled call must still be waiting while B->A is held"
+            );
+
+            // Replace generation 1 with generation 2 while the first link is still held open;
+            // dropping active generation 1 mux must wake stalled_call promptly, and generation 2
+            // must immediately serve new cross-root calls.
+            let ipc_a2 = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
+            let ipc_b2 = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
+            let (mut peer_a2, mut peer_b2) = tokio::try_join!(
+                Client::attach_local_peer(
+                    ipc_a2,
+                    Some(local_a.epoch()),
+                    root_b.clone(),
+                    "Ubuntu".into(),
+                    true,
+                ),
+                Client::attach_local_peer(
+                    ipc_b2,
+                    Some(local_b.epoch()),
+                    root_a.clone(),
+                    "Windows".into(),
+                    false,
+                ),
+            )
+            .unwrap();
+            let pump2 = tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut peer_a2, &mut peer_b2).await;
+            });
+
+            let stalled_outcome = timeout(Duration::from_secs(5), &mut stalled_call)
+                .await
+                .expect("replacing live peer link must promptly wake stalled generation-1 reader");
+            assert!(
+                stalled_outcome.is_err(),
+                "stalled generation-1 call should fail after link replacement: {stalled_outcome:?}"
+            );
+            pump2
+        };
+
+        let replaced_list = agent_call(
+            &local_a,
+            "sessionList",
+            json!({ "rootId": root_b, "kind": "room" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            replaced_list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == session_b),
+            "{replaced_list}"
+        );
+        pump.abort();
+        let _ = pump.await;
+        pump2.abort();
+        let _ = pump2.await;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let peers_a = agent_call(&local_a, "sessionList", json!({}))
+                    .await
+                    .unwrap();
+                let peers_b = agent_call(&local_b, "sessionList", json!({}))
+                    .await
+                    .unwrap();
+                let a_empty = peers_a["peers"].as_array().is_none_or(|a| a.is_empty());
+                let b_empty = peers_b["peers"].as_array().is_none_or(|b| b.is_empty());
+                if a_empty && b_empty {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("co-located peers should clear promptly after bridge disconnect");
+
+        first.quit(&mut local_a).await.unwrap();
+        second.quit(&mut local_b).await.unwrap();
+        a.directory.close().unwrap();
+        b.directory.close().unwrap();
+    })
+    .await
+    .expect("co-located local peer test timed out");
+}

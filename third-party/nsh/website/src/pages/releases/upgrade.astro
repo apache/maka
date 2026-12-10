@@ -1,0 +1,20 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Nav from '../../components/Nav.astro';
+import Releases from '../../components/Releases.astro';
+import SiteFooter from '../../components/SiteFooter.astro';
+import { url } from '../../lib/site';
+---
+
+<BaseLayout
+  lang="en"
+  title="Upgrade guide"
+  description="What to change when upgrading Native Shell: the Breaking Changes of every stable release, with their replacements."
+  alternates={{ en: '/releases/upgrade', 'zh-CN': '/zh-CN/releases/upgrade' }}
+>
+  <Nav lang="en" currentPath={Astro.url.pathname} langHref={url('zh-CN/releases/upgrade')} />
+  <main id="main">
+    <Releases lang="en" upgrade />
+  </main>
+  <SiteFooter lang="en" />
+</BaseLayout>

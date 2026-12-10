@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use nsh_core::time::Instant;
 use nsh_engine::{
     Clock, FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead, HttpRequest, Network,
 };
@@ -27,6 +28,12 @@ pub struct StubResponse {
     pub error: Option<String>,
     /// How long the response takes.
     pub delay: Duration,
+    /// Later parts of the body, sent after `body`: each its time after the
+    /// one before (on the network's clock), then its bytes.
+    pub parts: Vec<(Duration, Vec<u8>)>,
+    /// The body does not end after its last part: the response stays open
+    /// until the request is cancelled, or dropped with its app.
+    pub open: bool,
 }
 
 /// Gives the response to a request ([`StubRoute::Handler`]): `reply` takes
@@ -107,22 +114,43 @@ pub struct StubNetwork {
 
 /// The answers a [`StubNetwork`] still owes, by what they wait for: a
 /// manual clock settles a step at once when every one waits for the clock
-/// to move, and wakes when a route's function answers.
+/// to move or is held open, wakes when a route's function answers, and
+/// holds a move until a route's function has answered.
 #[derive(Debug, Default)]
 pub(crate) struct Awaited {
-    /// Responses waiting for their `delay` to pass on the clock.
+    /// Responses waiting for their `delay` (or a part's) to pass on the
+    /// clock.
     on_clock: std::sync::atomic::AtomicUsize,
+    /// Responses held open ([`StubResponse::open`]): nothing more comes for
+    /// them.
+    held: std::sync::atomic::AtomicUsize,
     /// Requests whose route function has not answered yet.
     elsewhere: std::sync::atomic::AtomicUsize,
+    /// Route functions' answers so far, counted once given or dropped
+    /// (before they leave `elsewhere`).
+    answered: std::sync::atomic::AtomicUsize,
     /// Told when a route function answers.
     wake: Mutex<Option<crossbeam_channel::Sender<()>>>,
 }
 
 impl Awaited {
-    /// Whether some answers wait for the clock and none for anything else.
-    pub(crate) fn only_on_clock(&self) -> bool {
+    /// Whether some route's function has not answered yet.
+    pub(crate) fn elsewhere(&self) -> bool {
+        self.elsewhere.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// How many route functions' answers came (or were dropped) so far:
+    /// one that came after a flush waits on the engine's queue.
+    pub(crate) fn answered(&self) -> usize {
+        self.answered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether no answer comes in real time: some wait for the clock or
+    /// are held open, and none waits for anything else.
+    pub(crate) fn none_in_real_time(&self) -> bool {
         use std::sync::atomic::Ordering;
-        self.elsewhere.load(Ordering::SeqCst) == 0 && self.on_clock.load(Ordering::SeqCst) > 0
+        !self.elsewhere()
+            && (self.on_clock.load(Ordering::SeqCst) > 0 || self.held.load(Ordering::SeqCst) > 0)
     }
 
     /// Hears each answer of a route's function on the returned receiver.
@@ -150,11 +178,77 @@ impl Elsewhere {
 impl Drop for Elsewhere {
     fn drop(&mut self) {
         self.0
+            .answered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0
             .elsewhere
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(wake) = self.0.wake.lock().expect("wake").as_ref() {
             let _ = wake.send(());
         }
+    }
+}
+
+/// A response held open ([`StubResponse::open`]): counted until its
+/// request is cancelled or dropped.
+struct Held(Arc<Awaited>);
+
+impl Held {
+    fn new(awaited: &Arc<Awaited>) -> Self {
+        awaited
+            .held
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(awaited.clone())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0
+            .held
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Where a request's answer goes, shared by its task and what answers it:
+/// emptied when the answer ends, or when the request is cancelled or
+/// dropped.
+#[derive(Default)]
+struct Answer {
+    /// Out of it while they are called ([`report`]).
+    events: Option<FetchEvents>,
+    /// While the response is held open.
+    held: Option<Held>,
+    /// The request was cancelled or dropped: events out of it while that
+    /// happened are not put back.
+    closed: bool,
+}
+
+type Shared = Arc<Mutex<Answer>>;
+
+/// Reports `event` with no lock held while the events run: what they set
+/// off may drop the request's task (a test on a device drops it as the
+/// answer ends). False when the request is cancelled or dropped, before or
+/// meanwhile.
+fn report(answer: &Shared, event: FetchEvent) -> bool {
+    let Some(mut events) = answer.lock().expect("answer").events.take() else {
+        return false;
+    };
+    events(event);
+    let mut slot = answer.lock().expect("answer");
+    if slot.closed {
+        drop(slot);
+        return false;
+    }
+    slot.events = Some(events);
+    true
+}
+
+/// Reports `event`, the answer's last (its end, or its failure).
+fn end(answer: &Shared, event: FetchEvent) {
+    let events = answer.lock().expect("answer").events.take();
+    if let Some(mut events) = events {
+        events(event);
     }
 }
 
@@ -221,13 +315,16 @@ impl Network for StubNetwork {
             events(FetchEvent::BodyWanted);
         }
         let task = StubTask {
-            events: Arc::new(Mutex::new(Some(events))),
+            answer: Arc::new(Mutex::new(Answer {
+                events: Some(events),
+                ..Answer::default()
+            })),
             pending: None,
         };
         let start = Pending {
             route,
             request,
-            events: task.events.clone(),
+            answer: task.answer.clone(),
             clock: self.clock.clone(),
             awaited: self.awaited.clone(),
         };
@@ -245,8 +342,7 @@ impl Network for StubNetwork {
 struct Pending {
     route: Option<StubRoute>,
     request: HttpRequest,
-    /// Taken by the answer (or a cancel).
-    events: Arc<Mutex<Option<FetchEvents>>>,
+    answer: Shared,
     clock: Clock,
     awaited: Arc<Awaited>,
 }
@@ -254,12 +350,12 @@ struct Pending {
 impl Pending {
     fn answer(self) {
         let url = self.request.url.clone();
-        let events = self.events;
+        let answer = self.answer;
         let clock = self.clock;
         let awaited = self.awaited;
         let send = {
             let awaited = awaited.clone();
-            move |response: StubResponse| deliver(&events, url, response, &clock, &awaited)
+            move |response: StubResponse| deliver(&answer, url, response, &clock, &awaited)
         };
         match self.route {
             Some(StubRoute::Response(response)) => send(response),
@@ -288,63 +384,129 @@ impl Pending {
 }
 
 /// Reports `response` (after its delay on `clock`) to the request whose
-/// events are `events`, unless it was cancelled.
+/// answer is `answer`, unless it was cancelled.
 fn deliver(
-    events: &Arc<Mutex<Option<FetchEvents>>>,
+    answer: &Shared,
     url: String,
     response: StubResponse,
     clock: &Clock,
     awaited: &Arc<Awaited>,
 ) {
     use std::sync::atomic::Ordering;
-    if !response.delay.is_zero() {
-        let events = events.clone();
-        let later = clock.clone();
-        let awaited = awaited.clone();
-        awaited.on_clock.fetch_add(1, Ordering::SeqCst);
-        clock.at(clock.now() + response.delay, move || {
-            let response = StubResponse {
-                delay: Duration::ZERO,
-                ..response
-            };
-            deliver(&events, url, response, &later, &awaited);
-            awaited.on_clock.fetch_sub(1, Ordering::SeqCst);
-        });
+    let at = clock.now() + response.delay;
+    if response.delay.is_zero() {
+        respond(answer, url, response, at, clock, awaited);
         return;
     }
-    let Some(mut events) = events.lock().expect("events").take() else {
-        return;
-    };
+    let answer = answer.clone();
+    let later = clock.clone();
+    let awaited = awaited.clone();
+    awaited.on_clock.fetch_add(1, Ordering::SeqCst);
+    clock.at(at, move || {
+        respond(&answer, url, response, at, &later, &awaited);
+        awaited.on_clock.fetch_sub(1, Ordering::SeqCst);
+    });
+}
+
+/// Reports `response`, due at `at`: its head and body, then its parts,
+/// each at its time after the one before.
+fn respond(
+    answer: &Shared,
+    url: String,
+    response: StubResponse,
+    at: Instant,
+    clock: &Clock,
+    awaited: &Arc<Awaited>,
+) {
     if let Some(message) = response.error {
-        events(FetchEvent::Failed(message));
+        end(answer, FetchEvent::Failed(message));
         return;
     }
-    events(FetchEvent::Head(HttpHead {
+    let head = FetchEvent::Head(HttpHead {
         status: response.status,
         status_text: String::new(),
         url,
         redirected: false,
         headers: response.headers,
-    }));
-    if !response.body.is_empty() {
-        events(FetchEvent::Data(response.body));
+    });
+    if !report(answer, head) {
+        return;
     }
-    events(FetchEvent::End);
+    if !response.body.is_empty() && !report(answer, FetchEvent::Data(response.body)) {
+        return;
+    }
+    send_parts(
+        answer,
+        response.parts.into_iter(),
+        at,
+        response.open,
+        clock,
+        awaited,
+    );
+}
+
+/// Reports the body's `parts` that follow the one sent at `from`, each
+/// once `clock` reaches its time, then ends the body, or holds it open.
+fn send_parts(
+    answer: &Shared,
+    mut parts: std::vec::IntoIter<(Duration, Vec<u8>)>,
+    mut from: Instant,
+    open: bool,
+    clock: &Clock,
+    awaited: &Arc<Awaited>,
+) {
+    use std::sync::atomic::Ordering;
+    while let Some((after, bytes)) = parts.next() {
+        let at = from + after;
+        // Later on the clock: sent when it gets there, the rest after it.
+        if at > clock.now() {
+            let answer = answer.clone();
+            let later = clock.clone();
+            let awaited = awaited.clone();
+            awaited.on_clock.fetch_add(1, Ordering::SeqCst);
+            clock.at(at, move || {
+                if send_part(&answer, bytes) {
+                    send_parts(&answer, parts, at, open, &later, &awaited);
+                }
+                awaited.on_clock.fetch_sub(1, Ordering::SeqCst);
+            });
+            return;
+        }
+        if !send_part(answer, bytes) {
+            return;
+        }
+        from = at;
+    }
+    if open {
+        let mut slot = answer.lock().expect("answer");
+        if slot.events.is_some() {
+            slot.held = Some(Held::new(awaited));
+        }
+    } else {
+        end(answer, FetchEvent::End);
+    }
+}
+
+/// Reports a part of the body: false if the request was cancelled or
+/// dropped.
+fn send_part(answer: &Shared, bytes: Vec<u8>) -> bool {
+    if bytes.is_empty() {
+        return answer.lock().expect("answer").events.is_some();
+    }
+    report(answer, FetchEvent::Data(bytes))
 }
 
 /// A request of [`StubNetwork`]: whose body JS still streams until
 /// `pending` answers it once the body is complete.
 struct StubTask {
-    events: Arc<Mutex<Option<FetchEvents>>>,
+    answer: Shared,
     pending: Option<Pending>,
 }
 
 impl FetchTask for StubTask {
     fn send(&mut self, _chunk: Vec<u8>) {
-        if self.pending.is_some()
-            && let Some(events) = self.events.lock().expect("events").as_mut()
-        {
-            events(FetchEvent::BodyWanted);
+        if self.pending.is_some() {
+            report(&self.answer, FetchEvent::BodyWanted);
         }
     }
 
@@ -356,8 +518,20 @@ impl FetchTask for StubTask {
 
     fn pause(&mut self, _paused: bool) {}
 
-    fn cancel(self: Box<Self>) {
-        self.events.lock().expect("events").take();
+    /// Its answer stops as it drops.
+    fn cancel(self: Box<Self>) {}
+}
+
+impl Drop for StubTask {
+    /// Cancelled, or dropped with its app: nothing more is reported, and a
+    /// response held open closes.
+    fn drop(&mut self) {
+        // Dropped once the lock is let go: they may hold what drops more.
+        let _gone = {
+            let mut slot = self.answer.lock().expect("answer");
+            slot.closed = true;
+            (slot.events.take(), slot.held.take())
+        };
     }
 }
 
@@ -403,6 +577,8 @@ impl Network for RecordingNetwork {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::{Receiver, TryRecvError};
+
     use super::*;
 
     fn fetch(network: &StubNetwork, request: HttpRequest) -> Vec<FetchEvent> {
@@ -531,5 +707,195 @@ mod tests {
             &fetch_within(&network, HttpRequest::get("https://api.test/todo"), wait)[0],
             FetchEvent::Failed(_)
         ));
+    }
+
+    /// A request's events as they come, and its task.
+    fn start(network: &StubNetwork, url: &str) -> (Box<dyn FetchTask>, Receiver<FetchEvent>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = network.fetch(
+            HttpRequest::get(url),
+            Box::new(move |e| {
+                let _ = tx.send(e);
+            }),
+        );
+        (task, rx)
+    }
+
+    fn came(rx: &Receiver<FetchEvent>) -> Vec<FetchEvent> {
+        rx.try_iter().collect()
+    }
+
+    fn data(bytes: &str) -> FetchEvent {
+        FetchEvent::Data(bytes.as_bytes().to_vec())
+    }
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    /// A response whose body comes in parts, on `clock`.
+    fn parted(clock: &Clock, open: bool) -> StubNetwork {
+        let feed = StubResponse {
+            status: 200,
+            body: b"a".to_vec(),
+            delay: ms(10),
+            parts: vec![(ms(100), b"b".to_vec()), (ms(50), b"c".to_vec())],
+            open,
+            ..StubResponse::default()
+        };
+        StubNetwork::new([("GET https://api.test/feed".to_owned(), feed)]).with_clock(clock.clone())
+    }
+
+    #[test]
+    fn parts_come_as_the_clock_reaches_them_then_the_body_ends() {
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = parted(&clock, false);
+        let start_at = clock.now();
+        let (_task, rx) = start(&network, "https://api.test/feed");
+        assert!(came(&rx).is_empty());
+        clock.advance_to(start_at + ms(10));
+        let events = came(&rx);
+        assert!(matches!(&events[0], FetchEvent::Head(h) if h.status == 200));
+        assert_eq!(events[1..], [data("a")]);
+        clock.advance_to(start_at + ms(109));
+        assert!(came(&rx).is_empty());
+        assert!(network.awaited.none_in_real_time());
+        clock.advance_to(start_at + ms(110));
+        assert_eq!(came(&rx), [data("b")]);
+        clock.advance_to(start_at + ms(160));
+        assert_eq!(came(&rx), [data("c"), FetchEvent::End]);
+        assert!(!network.awaited.none_in_real_time(), "nothing owed");
+
+        // A clock moved past them all at once sends them together, in
+        // order, as it gets there.
+        let (_task, rx) = start(&network, "https://api.test/feed");
+        clock.advance_to(clock.now() + ms(1000));
+        let events = came(&rx);
+        assert_eq!(
+            events[1..],
+            [data("a"), data("b"), data("c"), FetchEvent::End]
+        );
+    }
+
+    #[test]
+    fn an_open_response_holds_its_body_until_cancelled_or_dropped() {
+        use std::sync::atomic::Ordering;
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = parted(&clock, true);
+        let awaited = network.awaited.clone();
+        let (task, rx) = start(&network, "https://api.test/feed");
+        clock.advance_to(clock.now() + ms(1000));
+        let events = came(&rx);
+        assert_eq!(events[1..], [data("a"), data("b"), data("c")]);
+        // Held open: no end, and nothing a wait in real time brings.
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(awaited.held.load(Ordering::SeqCst), 1);
+        assert!(awaited.none_in_real_time());
+        // An abort closes it: its events are dropped with it.
+        task.cancel();
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(awaited.held.load(Ordering::SeqCst), 0);
+        assert!(!awaited.none_in_real_time());
+
+        // Dropped with its app, it closes too.
+        let (task, rx) = start(&network, "https://api.test/feed");
+        clock.advance_to(clock.now() + ms(1000));
+        assert_eq!(awaited.held.load(Ordering::SeqCst), 1);
+        drop(task);
+        assert_eq!(came(&rx).len(), 4);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(awaited.held.load(Ordering::SeqCst), 0);
+
+        // Cancelled before its parts came, it sends none of them.
+        let (task, rx) = start(&network, "https://api.test/feed");
+        clock.advance_to(clock.now() + ms(10));
+        assert_eq!(came(&rx).len(), 2);
+        task.cancel();
+        clock.advance_to(clock.now() + ms(1000));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(awaited.held.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_task_dropped_by_its_own_answer_does_not_hang() {
+        // A test on a device drops a request's task from its events as the
+        // answer ends: from the clock's alarm, a part's, or a route
+        // function's thread.
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(Some(gate));
+        let handler: StubHandler = Arc::new(move |_request, reply: StubReply| {
+            // Answered once the test keeps its task.
+            let gate = gate.lock().unwrap().take().unwrap();
+            std::thread::spawn(move || {
+                let _ = gate.recv();
+                reply.send(StubResponse::default());
+            });
+        });
+        let later = |response: StubResponse| {
+            StubRoute::Response(StubResponse {
+                delay: ms(10),
+                ..response
+            })
+        };
+        let network = StubNetwork::new([
+            (
+                "GET https://api.test/slow".to_owned(),
+                later(StubResponse {
+                    body: b"x".to_vec(),
+                    ..StubResponse::default()
+                }),
+            ),
+            (
+                "GET https://api.test/parts".to_owned(),
+                later(StubResponse {
+                    parts: vec![(ms(10), b"y".to_vec())],
+                    ..StubResponse::default()
+                }),
+            ),
+            (
+                "GET https://api.test/failing".to_owned(),
+                later(StubResponse {
+                    error: Some("offline".into()),
+                    ..StubResponse::default()
+                }),
+            ),
+            (
+                "GET https://api.test/handled".to_owned(),
+                StubRoute::Handler(handler),
+            ),
+        ])
+        .with_clock(clock.clone());
+        let (done, ended) = std::sync::mpsc::channel();
+        let kept: Vec<_> = ["slow", "parts", "failing", "handled"]
+            .into_iter()
+            .map(|name| {
+                let task: Arc<Mutex<Option<Box<dyn FetchTask>>>> = Arc::default();
+                let own = task.clone();
+                let done = done.clone();
+                let events = Box::new(move |event: FetchEvent| {
+                    if matches!(event, FetchEvent::End | FetchEvent::Failed(_)) {
+                        drop(own.lock().unwrap().take());
+                        let _ = done.send(name);
+                    }
+                });
+                let url = format!("https://api.test/{name}");
+                *task.lock().unwrap() = Some(network.fetch(HttpRequest::get(url), events));
+                task
+            })
+            .collect();
+        go.send(()).unwrap();
+        let mover = std::thread::spawn(move || clock.advance_to(clock.now() + ms(100)));
+        let mut ended: Vec<_> = (0..4)
+            .map(|_| {
+                ended
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("an answer hung")
+            })
+            .collect();
+        ended.sort_unstable();
+        assert_eq!(ended, ["failing", "handled", "parts", "slow"]);
+        mover.join().unwrap();
+        assert!(kept.iter().all(|task| task.lock().unwrap().is_none()));
     }
 }

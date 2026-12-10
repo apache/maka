@@ -3,7 +3,7 @@
 // the script checks the view's layout and that its children show over it;
 // the uniforms take every kind of value apps pass (a number, a color, a
 // list, an animated value) and `paused` stops its clock.
-import { Text, View, createAnimatedValue } from "nsh";
+import { Text, View, createAnimatedValue, signal } from "nsh";
 import { Shader } from "nsh";
 
 const SOURCE = `
@@ -16,6 +16,7 @@ fn shade(uv: vec2f) -> vec4f {
 
 function App() {
   const glow = createAnimatedValue(0.1);
+  const error = signal("");
   return (
     <View testID="root" style={{ flex: 1, paddingTop: 64 }}>
       <Shader
@@ -23,11 +24,13 @@ function App() {
         source={SOURCE}
         uniforms={{ level: 0.8, tint: "#3366ff", center: [0.5, 0.5], glow }}
         paused={false}
+        onError={({ message }) => error.set(message)}
         style={{ width: 200, height: 100, borderRadius: 12, padding: 10 }}
       >
         <Text testID="label">Over the shader</Text>
       </Shader>
       <Shader testID="still" source={SOURCE} paused style={{ width: 50, height: 50 }} />
+      <Text>{error()}</Text>
     </View>
   );
 }

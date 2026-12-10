@@ -13,14 +13,14 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "webview", "media"]
+default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "webview", "media", "webp"]
 # JS apps (bundles, signed packages); without it, the library only runs a
 # Rust app and links no QuickJS.
 js = ["nsh-engine/js-core"]
 # Hidden native RGBA surface and terminal transport contracts.
 terminal = ["dep:nsh-terminal"]
 # Development support: dev server client, log forwarding, error overlay.
-dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg", "net", "webview", "media"]
+dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg", "net", "webview", "media", "webp"]
 # Web views with WebView2 (webview2-com). Without it a web view fails at
 # once, as on a platform that shows none.
 webview = ["dep:webview2-com"]
@@ -65,6 +65,11 @@ svg = ["nsh-core/svg"]
 # HTTP: `fetch` and remote images (ureq, rustls). Without it `fetch`
 # rejects and an `<Image>` shows only files, assets and inline data.
 net = ["nsh-core/loader", "nsh-engine/net"]
+# WebP images decoded by the runtime (image-webp, about 350 kB). Without it
+# WIC alone reads a WebP: where Windows has a codec for it an image shows
+# and an animation shows its first frame; elsewhere the load fails with a
+# message naming the feature.
+webp = ["nsh-core/animation", "image/webp"]
 
 [dependencies]
 log.workspace = true
@@ -72,15 +77,16 @@ log.workspace = true
 # Empty off Windows (like the other platform crates off their targets).
 [target.'cfg(windows)'.dependencies]
 nsh-terminal = { workspace = true, optional = true }
-nsh-core = { workspace = true, features = ["animation"] }
+nsh-core = { workspace = true, features = ["animation-gif"] }
 nsh-engine.workspace = true
 nsh-base.workspace = true
 windows.workspace = true
 windows-core.workspace = true
 windows-numerics.workspace = true
 webview2-com = { workspace = true, optional = true }
-# GIF and WebP animations (WIC decodes the first frame of everything else).
-image = { workspace = true, features = ["gif", "webp"] }
+# GIF animations, and WebP's with the feature `webp` (WIC decodes the first
+# frame of everything else).
+image = { workspace = true, features = ["gif"] }
 rustc-hash.workspace = true
 sha2.workspace = true
 serde_json.workspace = true

@@ -151,11 +151,24 @@ fn cache_dir_in(os: &str, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathB
 #[cfg(test)]
 use crate::app_dir_name;
 
-fn read(path: &Path) -> Result<BTreeMap<String, String>, String> {
+/// Why [`read`] found no entries.
+#[derive(Debug)]
+enum ReadError {
+    /// The file could not be read: it may still hold the app's data, so it
+    /// is left alone.
+    Io(String),
+    /// The file was read but is no storage (not a JSON object of strings).
+    Parse(String),
+}
+
+/// The entries in `path`, none when there is no file. The file is read
+/// once, so whether it is set aside depends on that one read alone.
+fn read(path: &Path) -> Result<BTreeMap<String, String>, ReadError> {
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| ReadError::Parse(format!("{}: {e}", path.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(e) => Err(ReadError::Io(format!("{}: {e}", path.display()))),
     }
 }
 
@@ -163,24 +176,25 @@ fn read(path: &Path) -> Result<BTreeMap<String, String>, String> {
 /// rather than letting the next write replace what it held. The error says
 /// whether the file may be written: not when it is still there, unread.
 fn read_or_set_aside(path: &Path) -> Result<BTreeMap<String, String>, (String, bool)> {
-    read(path).map_err(|e| {
+    match read(path) {
+        Ok(entries) => Ok(entries),
         // Only a file that reads but does not parse is set aside: one that
-        // cannot be read now may hold the app's data.
-        if std::fs::read(path).is_err() {
-            return (format!("{e}; it is kept in memory"), false);
+        // cannot be read now, even for a moment, may hold the app's data.
+        Err(ReadError::Io(e)) => Err((format!("{e}; it is kept in memory"), false)),
+        Err(ReadError::Parse(e)) => {
+            let aside = path.with_extension("json.corrupt");
+            Err(match std::fs::rename(path, &aside) {
+                Ok(()) => (
+                    format!("{e}; it was set aside as {}", aside.display()),
+                    true,
+                ),
+                Err(rename) => (
+                    format!("{e}; it could not be set aside ({rename}), so it is kept in memory"),
+                    false,
+                ),
+            })
         }
-        let aside = path.with_extension("json.corrupt");
-        match std::fs::rename(path, &aside) {
-            Ok(()) => (
-                format!("{e}; it was set aside as {}", aside.display()),
-                true,
-            ),
-            Err(rename) => (
-                format!("{e}; it could not be set aside ({rename}), so it is kept in memory"),
-                false,
-            ),
-        }
-    })
+    }
 }
 
 fn write(path: &Path, entries: &BTreeMap<String, String>) -> std::io::Result<()> {
@@ -208,9 +222,15 @@ fn apply(entries: &mut BTreeMap<String, String>, change: StorageChange) {
     }
 }
 
-/// Applies the changes as they come, writing the file once per burst.
-fn run_writer(path: PathBuf, changes: Receiver<StorageChange>) {
-    let mut entries = read(&path).unwrap_or_default();
+/// Applies the changes as they come to `entries`, the entries
+/// [`FileStorage`] had before the first of them, writing the file once per
+/// burst. It never reads the file itself: a read failing here would turn
+/// into an empty storage written over the app's entries.
+fn run_writer(
+    path: PathBuf,
+    mut entries: BTreeMap<String, String>,
+    changes: Receiver<StorageChange>,
+) {
     while let Ok(change) = changes.recv() {
         apply(&mut entries, change);
         changes
@@ -222,25 +242,38 @@ fn run_writer(path: PathBuf, changes: Receiver<StorageChange>) {
     }
 }
 
+impl FileStorage {
+    /// The entries in `slot` (`self.entries`), read from the file the first
+    /// time: empty when it could not be, with the error, and kept in memory
+    /// from then on when the file may not be written.
+    fn established<'a>(
+        &self,
+        slot: &'a mut Option<BTreeMap<String, String>>,
+    ) -> (&'a mut BTreeMap<String, String>, Option<String>) {
+        let mut error = None;
+        if slot.is_none() {
+            *slot = Some(match read_or_set_aside(&self.path) {
+                Ok(read) => read,
+                Err((e, writable)) => {
+                    if !writable {
+                        self.in_memory
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    error = Some(e);
+                    BTreeMap::new()
+                }
+            });
+        }
+        (slot.get_or_insert_with(BTreeMap::new), error)
+    }
+}
+
 impl StorageBackend for FileStorage {
     fn load(&self) -> Result<BTreeMap<String, String>, String> {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entries) = &*entries {
-            return Ok(entries.clone());
-        }
-        match read_or_set_aside(&self.path) {
-            Ok(read) => {
-                *entries = Some(read.clone());
-                Ok(read)
-            }
-            Err((e, writable)) => {
-                *entries = Some(BTreeMap::new());
-                if !writable {
-                    self.in_memory
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                Err(e)
-            }
+        let mut slot = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match self.established(&mut slot) {
+            (_, Some(e)) => Err(e),
+            (entries, None) => Ok(entries.clone()),
         }
     }
 
@@ -248,22 +281,30 @@ impl StorageBackend for FileStorage {
     /// returns, so an error writing it is only logged, and the change stays
     /// in memory, written with the next.
     fn write(&self, change: StorageChange) -> Result<(), String> {
-        if let Some(entries) = &mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()) {
-            apply(entries, change.clone());
-        }
+        // Held until the change is sent, so the writer gets the changes in
+        // the order they were applied here.
+        let mut slot = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // A write before any load reads the file as a load would; what went
+        // wrong is the load's to report, and the write goes on from there.
+        let (entries, _) = self.established(&mut slot);
         if self.in_memory.load(std::sync::atomic::Ordering::Relaxed) {
+            apply(entries, change);
             return Ok(());
         }
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let (changes, _) = writer.get_or_insert_with(|| {
+            // The entries as established before this change, which the
+            // writer applies itself.
+            let initial = entries.clone();
             let (tx, rx) = crossbeam_channel::unbounded();
             let path = self.path.clone();
             let thread = std::thread::Builder::new()
                 .name("nsh-storage".into())
-                .spawn(move || run_writer(path, rx))
+                .spawn(move || run_writer(path, initial, rx))
                 .expect("the storage thread starts");
             (tx, thread)
         });
+        apply(entries, change.clone());
         // The writer only stops when this is dropped.
         let _ = changes.send(change);
         Ok(())
@@ -459,6 +500,85 @@ mod tests {
         std::fs::write(typed.join("storage.json"), br#"{"n": 1}"#).unwrap();
         assert!(FileStorage::open(&typed).load().is_err());
         assert!(typed.join("storage.json.corrupt").exists());
+    }
+
+    #[test]
+    fn reading_tells_a_damaged_file_from_one_that_cannot_be_read() {
+        let dir = scratch("read-errors");
+        let file = dir.join("storage.json");
+        assert!(read(&file).unwrap().is_empty());
+        std::fs::write(&file, b"{ not json").unwrap();
+        assert!(matches!(read(&file), Err(ReadError::Parse(_))));
+        std::fs::remove_file(&file).unwrap();
+        // A directory where the file should be reads as an I/O error.
+        std::fs::create_dir(&file).unwrap();
+        assert!(matches!(read(&file), Err(ReadError::Io(_))));
+        // Which is never set aside: it may hold the app's data.
+        let (error, writable) = read_or_set_aside(&file).unwrap_err();
+        assert!(!writable);
+        assert!(error.contains("kept in memory"), "{error}");
+        assert!(file.is_dir());
+        assert!(!dir.join("storage.json.corrupt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_writer_starts_from_the_loaded_entries() {
+        let dir = scratch("writer-start");
+        let file = dir.join("storage.json");
+        std::fs::write(&file, br#"{"a":"1","b":"2"}"#).unwrap();
+        let storage = FileStorage::open(&dir);
+        assert_eq!(storage.load().unwrap().len(), 2);
+        // The file changes under the storage after it was loaded: the writer
+        // goes on from what was loaded, never from an empty storage.
+        std::fs::write(&file, b"{ not json").unwrap();
+        storage
+            .write(StorageChange::Set("c".into(), "3".into()))
+            .unwrap();
+        storage
+            .write(StorageChange::Set("a".into(), "first".into()))
+            .unwrap();
+        storage
+            .write(StorageChange::Set("a".into(), "last".into()))
+            .unwrap();
+        storage.write(StorageChange::Remove("b".into())).unwrap();
+        drop(storage);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"a":"last","c":"3"}"#
+        );
+        assert!(!dir.join("storage.json.corrupt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_before_a_load_keeps_the_files_entries() {
+        let dir = scratch("write-first");
+        let file = dir.join("storage.json");
+        std::fs::write(&file, br#"{"a":"1"}"#).unwrap();
+        let storage = FileStorage::open(&dir);
+        storage
+            .write(StorageChange::Set("b".into(), "2".into()))
+            .unwrap();
+        assert_eq!(storage.load().unwrap().len(), 2);
+        drop(storage);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"a":"1","b":"2"}"#
+        );
+        // A damaged file found by a write is set aside as a load sets it.
+        std::fs::write(&file, b"{ not json").unwrap();
+        let storage = FileStorage::open(&dir);
+        storage
+            .write(StorageChange::Set("c".into(), "3".into()))
+            .unwrap();
+        drop(storage);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"c":"3"}"#);
+        assert_eq!(
+            std::fs::read(dir.join("storage.json.corrupt")).unwrap(),
+            b"{ not json"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

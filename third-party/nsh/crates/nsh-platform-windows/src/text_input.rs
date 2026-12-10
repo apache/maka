@@ -102,31 +102,33 @@ use windows::{
             },
             DirectWrite::{
                 DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_TEXT_ALIGNMENT,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_JUSTIFIED,
-                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-                DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
-                IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
+                DWRITE_FONT_WEIGHT, DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+                DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+                DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextFormat, IDWriteTextFormat1,
+                IDWriteTextLayout,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::ANSI_CHARSET,
         },
         UI::{
             Controls::RichEdit::{
-                CFE_ITALIC, CFM_BOLD, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID,
-                CFM_SIZE, CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL,
-                EM_GETLANGOPTIONS, EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE,
+                CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID, CFM_SIZE,
+                CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
+                EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE, EM_SETEDITSTYLEEX,
                 EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
                 EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
                 ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
                 IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
-                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_USECTF, TM_MULTICODEPAGE,
-                TM_MULTILEVELUNDO, TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL,
-                TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE,
-                TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
-                TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
-                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_EX_NOACETATESELECTION,
+                SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
+                TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
+                TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
+                TXTBIT_HIDESELECTION, TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE,
+                TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
+                TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -201,6 +203,7 @@ struct DrawnKey {
     text_params_ptr: usize,
     scale_bits: u32,
     size_px: (i32, i32),
+    inset_y_px: i32,
     use_gdi: bool,
     secure: bool,
     /// Tracked while focused so an outer scroll re-runs RichEdit at the new
@@ -212,6 +215,21 @@ struct DrawnKey {
 struct CachedDrawn {
     key: DrawnKey,
     list: ID2D1CommandList,
+}
+
+#[derive(Clone, Copy)]
+enum NativeLine {
+    Fresh(richedit::LineMetrics),
+    Stale(Option<richedit::LineMetrics>),
+}
+
+impl NativeLine {
+    fn last(self) -> Option<richedit::LineMetrics> {
+        match self {
+            Self::Fresh(line) => Some(line),
+            Self::Stale(last) => last,
+        }
+    }
 }
 
 /// The native side of an input view ([`crate::view::ViewState::input`]),
@@ -289,8 +307,8 @@ pub(crate) struct InputState {
     /// The text's format (the placeholder's and the line's height), made
     /// from the config's font at the recorded custom-font generation.
     format: RefCell<Option<(u64, IDWriteTextFormat)>>,
-    /// Cached single-line font height (points) at the recorded font generation.
-    line_height: Cell<Option<(u64, f32)>>,
+    font_line: Cell<Option<(u64, DWRITE_LINE_METRICS)>>,
+    native_line: Cell<NativeLine>,
     /// The custom-font generation last applied to RichEdit's character format.
     font_generation: Cell<u64>,
     /// The `LCID` last published to the current RichEdit editor (`None` when
@@ -418,7 +436,8 @@ impl InputState {
                 dragging: Cell::new(false),
                 select_on_up: Cell::new(false),
                 format: RefCell::new(None),
-                line_height: Cell::new(None),
+                font_line: Cell::new(None),
+                native_line: Cell::new(NativeLine::Stale(None)),
                 font_generation: Cell::new(crate::text::font_generation()),
                 applied_lcid: Cell::new(None),
                 pending_inserted: Cell::new(None),
@@ -569,7 +588,13 @@ impl InputState {
     fn set_size(&self, size: (f32, f32)) {
         if self.size.replace(size) != size {
             self.placeholder.borrow_mut().take();
+            self.invalidate_native_line();
         }
+    }
+
+    fn invalidate_native_line(&self) {
+        self.native_line
+            .set(NativeLine::Stale(self.native_line.get().last()));
     }
 
     /// Several lines too narrow for a character: the rich editor's sink, a
@@ -711,21 +736,30 @@ impl InputState {
         }
     }
 
-    /// The height of one line of the font (points), cached per font generation.
-    fn line_height(&self) -> f32 {
+    fn font_line(&self) -> DWRITE_LINE_METRICS {
         let generation = crate::text::font_generation();
-        if let Some((saved, height)) = self.line_height.get()
+        if let Some((saved, line)) = self.font_line.get()
             && saved == generation
         {
-            return height;
+            return line;
         }
-        let height = self
-            .make_layout(&[], DWRITE_TEXT_ALIGNMENT_LEADING, false)
-            .map_or(self.config.borrow().style.font_size.0 * 1.3, |l| {
-                metrics(&l).height
-            });
-        self.line_height.set(Some((generation, height)));
-        height
+        let mut line = DWRITE_LINE_METRICS::default();
+        let mut count = 0;
+        if let Some(layout) = self.make_layout(&[], DWRITE_TEXT_ALIGNMENT_LEADING, false) {
+            // SAFETY: the layout is live and the slice and line count are valid out parameters.
+            if let Err(err) =
+                unsafe { layout.GetLineMetrics(Some(std::slice::from_mut(&mut line)), &mut count) }
+            {
+                log::warn!("could not measure the input font line: {err}");
+            }
+        }
+        if count == 0 {
+            let size = self.config.borrow().style.font_size.0;
+            line.height = size * 1.3;
+            line.baseline = size;
+        }
+        self.font_line.set(Some((generation, line)));
+        line
     }
 
     /// The placeholder, laid out (trimmed with an ellipsis on one line),
@@ -734,15 +768,16 @@ impl InputState {
         if let Some((l, h)) = &*self.placeholder.borrow() {
             return Some((l.clone(), *h));
         }
-        let (text, align, multiline) = {
+        let (text, align, multiline, style) = {
             let c = self.config.borrow();
             if c.placeholder.is_empty() {
                 return None;
             }
             let text: Vec<u16> = c.placeholder.encode_utf16().collect();
-            (text, dwrite_align(&c), c.multiline)
+            (text, dwrite_align(&c), c.multiline, c.style)
         };
         let layout = self.make_layout(&text, align, multiline)?;
+        crate::text::apply_placeholder_typography(&layout, &style, text.len() as u32);
         if !multiline {
             let width = self.size.get().0.max(1.0);
             // SAFETY: COM calls on the new layout.
@@ -763,15 +798,6 @@ impl InputState {
         Some((layout, height))
     }
 
-    /// One line is centered vertically in the content box: how far down
-    /// its client rectangle starts (points).
-    fn inset(&self) -> f32 {
-        if self.multiline() {
-            return 0.0;
-        }
-        ((self.size.get().1 - self.line_height()) / 2.0).max(0.0)
-    }
-
     /// A multiline field's vertical scroll in pixels: where it is and the
     /// farthest it goes (the last line at the content box's bottom).
     /// Clamp the wheel to the text's height rather than scrolling past its end.
@@ -789,12 +815,27 @@ impl InputState {
         let (ox, oy) = self.origin.get();
         let s = self.scale.get().max(0.01);
         let (w, h) = self.size.get();
-        let top = oy + (self.inset() * s).round() as i32;
+        let height = (h * s).round() as i32;
+        let (top, extent) = if self.multiline() {
+            (oy, height)
+        } else {
+            let font = self.font_line();
+            let center = (h - font.height) / 2.0;
+            let top = oy + (center * s).round() as i32;
+            if let Some(native) = self.native_line.get().last() {
+                // RichEdit may enlarge the line ascent after a password mode change.
+                // Align the actual baseline to the same centered font box as the placeholder.
+                let baseline = (font.baseline * s).round() as i32;
+                (top + baseline - native.ascent, height.max(native.height))
+            } else {
+                (top, height)
+            }
+        };
         RECT {
             left: ox,
             top,
             right: ox + (w * s).round() as i32,
-            bottom: top + (h * s).round() as i32,
+            bottom: top + extent,
         }
     }
 
@@ -884,6 +925,29 @@ impl InputState {
     /// stops being narrow.
     fn update_client_on(&self, e: &Editor) {
         let transform_changed = e.set_client_transform(self.client_transform.get());
+        let bits = self.bits();
+        let bits_changed = e.props().bits != bits;
+        if bits_changed {
+            e.update(|p| p.bits = bits, 0);
+            self.invalidate_native_line();
+        }
+        let (w, h) = self.size.get();
+        // RichEdit cannot safely measure a line while its IME owns the edit.
+        if matches!(self.native_line.get(), NativeLine::Stale(_))
+            && !self.multiline()
+            && self.composing.get().is_none()
+            && !e.is_composing()
+        {
+            let s = self.scale.get().max(0.01);
+            let (width, height) = ((w * s).round() as i32, (h * s).round() as i32);
+            if width > 0 && height > 0 {
+                match e.line_metrics(width, height) {
+                    Ok(line) if line.height > 0 => self.native_line.set(NativeLine::Fresh(line)),
+                    Ok(_) => {}
+                    Err(err) => log::warn!("could not measure the RichEdit line: {err}"),
+                }
+            }
+        }
         let client = self.client();
         let old = e.props().client;
         if old != client {
@@ -906,9 +970,7 @@ impl InputState {
             // origin), but client-to-screen mapping changed for TSF/IME.
             e.update(|_| {}, TXTBIT_CLIENTRECTCHANGE);
         }
-        let bits = self.bits();
-        if e.props().bits != bits {
-            e.update(|p| p.bits = bits, 0);
+        if bits_changed {
             self.keep_left_on(e);
         }
     }
@@ -1063,6 +1125,7 @@ impl InputState {
         } else {
             target_lcid
         };
+        self.invalidate_native_line();
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -1080,12 +1143,14 @@ impl InputState {
                     | CFM_CHARSET
                     | CFM_SIZE
                     | CFM_WEIGHT
-                    | CFM_BOLD
                     | CFM_ITALIC
                     | CFM_COLOR
                     | CFM_SPACING
                     | CFM_LCID;
                 cf.Base.yHeight = (style.font_size.0 * s * twips).round() as i32;
+                // The weight alone: with CFM_BOLD in the mask too, RichEdit
+                // takes the bold effect over wWeight, and no CFE_BOLD meant
+                // every weight drew at 400 (#4715).
                 cf.wWeight = style.font_weight;
                 cf.Base.dwEffects = if style.italic {
                     CFE_ITALIC
@@ -1113,14 +1178,14 @@ impl InputState {
                 // make a line as tall as the tallest font in it (a fallback
                 // for Chinese is taller than the UI font), and the text
                 // would no longer fit the height the field was measured at.
-                // One line: the one [`InputState::inset`] centers. RichEdit's
+                // One line: the font box [`InputState::client`] centers. RichEdit's
                 // own is taller for some fonts (Maple Mono NF CN), which put
                 // the text and the caret below the center, cut off at the
                 // bottom, while the placeholder drawn here stayed centered.
                 let line = if config.multiline {
                     line_pitch(style)
                 } else {
-                    self.line_height()
+                    self.font_line().height
                 };
                 pf.bLineSpacingRule = 4;
                 pf.dyLineSpacing = (line * s * twips).round() as i32;
@@ -1139,6 +1204,21 @@ impl InputState {
         if self.use_gdi.get() == resolved.gdi_custom {
             self.font_generation.set(generation);
         }
+        // RichEdit blends an acetate selection (its default) from
+        // COLOR_HIGHLIGHT, so an explicit `selectionColor` would never show
+        // as set: turn acetate off for it, and restore it when the color
+        // goes away or is transparent (fields that draw their own
+        // selection, such as OTP boxes, set a transparent color).
+        let acetate_off = config.selection_color.is_some_and(|c| alpha(c) > 0.0);
+        e.send(
+            EM_SETEDITSTYLEEX,
+            if acetate_off {
+                SES_EX_NOACETATESELECTION as usize
+            } else {
+                0
+            },
+            SES_EX_NOACETATESELECTION as isize,
+        );
         // Spelling (and the touch keyboard's suggestions) where the app
         // wants corrections: never in a password, shown or not.
         let spell =
@@ -1384,7 +1464,7 @@ impl Hosted for InputState {
         let resolved = if fonts_changed || scale_changed || mode_pending {
             if fonts_changed {
                 self.format.borrow_mut().take();
-                self.line_height.set(None);
+                self.font_line.set(None);
                 self.placeholder.borrow_mut().take();
             }
             let (generation, resolved) = self.resolve_font();
@@ -1419,6 +1499,7 @@ impl Hosted for InputState {
                 (bounds.right - bounds.left).max(0),
                 (bounds.bottom - bounds.top).max(0),
             ),
+            inset_y_px: bounds.top - self.origin.get().1,
             use_gdi: self.use_gdi.get(),
             secure,
             focused_origin: self.focused.get().then(|| self.origin.get()),
@@ -1968,6 +2049,43 @@ pub(crate) fn focused_view(surface: &Surface) -> Option<NshView> {
     None
 }
 
+/// Updates RichEdit's client origin and IME placement when the surface's
+/// focused field lies inside `ancestor` (used on motion-cache hits where
+/// descendant `draw` calls are skipped).
+pub(crate) fn follow_focused_in(surface_key: u64, ancestor: &NshView) {
+    let field = FOCUS.with(|f| f.borrow().get(&surface_key).and_then(|f| f.view.clone()));
+    let Some(field) = field else {
+        return;
+    };
+    if field.attached()
+        && crate::input::holds(ancestor, &field)
+        && let Some(input) = input_of(&field)
+    {
+        input.follow(&field);
+    }
+}
+
+/// True while `view` hosts a text input with an active IME composition.
+pub(crate) fn is_composing(view: &NshView) -> bool {
+    input_of(view).is_some_and(|i| i.is_composing())
+}
+
+/// Toggles the blinking caret phase on `view` and invalidates it (shared
+/// between the system blink timer and unit tests).
+fn toggle_caret_phase(view: &NshView) {
+    if let Some(input) = input_of(view) {
+        input.caret_on.set(!input.caret_on.get());
+        view.changed();
+    }
+}
+
+/// Triggers one caret blink toggle on `view` through the production blink
+/// invalidation path (unit tests only).
+#[cfg(test)]
+pub(crate) fn blink_caret_for_test(view: &NshView) {
+    toggle_caret_phase(view);
+}
+
 /// `view` was removed ([`crate::input::removed`]): a field in it loses the
 /// focus without a blur, its `FOCUSED` state cleared.
 pub(crate) fn removed(surface: &Surface, view: &NshView) {
@@ -2402,6 +2520,31 @@ fn update_ime(surface: &Surface) {
     }
 }
 
+/// `Command::CommitComposition`: the IME finishes what it composes, as when
+/// the field loses the focus, and the end applies a value JS wrote during
+/// the composition. With such a value it drops it instead (`CPS_CANCEL`) and
+/// the value replaces it: the commit would be a newer edit, which leaves the
+/// value stale.
+pub(crate) fn commit_composition(view: &NshView) {
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    if !input.is_composing() {
+        return;
+    }
+    let Some(surface) = surface_of(view) else {
+        return;
+    };
+    let action = if input.pending.borrow().is_some() {
+        CPS_CANCEL
+    } else {
+        CPS_COMPLETE
+    };
+    notify_composition(&surface, action);
+    process(&surface, view, &input);
+    view.changed();
+}
+
 /// Tells the IME to finish (`CPS_COMPLETE`) or drop (`CPS_CANCEL`) what it
 /// composes.
 fn notify_composition(surface: &Surface, action: NOTIFY_IME_INDEX) {
@@ -2649,6 +2792,10 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         input.follow_limit();
     }
     input.keep_left();
+    if notes.changed || notes.composition_end {
+        input.invalidate_native_line();
+        input.with_editor(|e| input.update_client_on(e));
+    }
     if notes.changed || notes.selection {
         input.wake_caret();
         report_selection(surface, view, input);
@@ -2769,7 +2916,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     };
     if font_changed {
         input.format.borrow_mut().take();
-        input.line_height.set(None);
+        input.font_line.set(None);
     }
     if secure_changed {
         input.drawn.borrow_mut().take();
@@ -2892,6 +3039,7 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
         return;
     }
     input.record_retries.set(0);
+    input.invalidate_native_line();
     input.programmatic.set(true);
     // The app's value is never cut to `maxLength`, as on every platform.
     uncut(input, || {
@@ -3263,6 +3411,62 @@ pub(crate) fn scroll_to(view: &NshView, y: Points) {
     {
         report_caret(&surface, view, &input);
     }
+}
+
+/// Opens the edit menu of input `view` (`Command::OpenEditMenu`: a
+/// component drawing its own selection, `RichEditor`'s) at the origin of
+/// `bounds` (in the root view), offering `actions` with Windows' own
+/// labels. Paste is the input's own paste (`onPaste`, as Ctrl+V's); the
+/// others are reported as [`EventKind::EditAction`].
+pub(crate) fn open_edit_menu(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    bounds: nsh_core::Bounds<Points>,
+    actions: &[nsh_core::EditAction],
+) {
+    use nsh_core::{EditAction as A, desktop::MenuRole, element::PropEnum};
+
+    use crate::chrome::{Action, LocalItem};
+    crate::chrome::close_edit_menu(surface);
+    let items: Vec<LocalItem> = [A::Cut, A::Copy, A::Paste, A::SelectAll]
+        .into_iter()
+        .filter(|a| actions.contains(a))
+        .map(|a| {
+            let role = match a {
+                A::Cut => MenuRole::Cut,
+                A::Copy => MenuRole::Copy,
+                A::Paste => MenuRole::Paste,
+                _ => MenuRole::SelectAll,
+            };
+            let target = view.clone();
+            let action: Action = Rc::new(move |s: &Rc<Surface>| {
+                if a == A::Paste {
+                    if let Some(input) = input_of(&target) {
+                        paste(s, &target, &input);
+                    }
+                    return;
+                }
+                s.event(
+                    target.state().id,
+                    EventKind::EditAction,
+                    EventPayload::Map(vec![("action", PayloadValue::Str(a.js_name().into()))]),
+                );
+            });
+            LocalItem::Item {
+                role: Some(role),
+                label: String::new(),
+                enabled: true,
+                action,
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    // The menus are placed from the main window; an app window is a
+    // top-level window of its own.
+    let at = crate::keyboard::in_main_window(surface, view, (bounds.origin.x.0, bounds.origin.y.0));
+    crate::chrome::popup_edit_menu(surface, items, at);
 }
 
 /// A right click on field `view`, or the Menu key or Shift+F10 in it: it
@@ -3706,11 +3910,7 @@ mod blink {
             return;
         }
         for view in views {
-            let input = input_of(&view);
-            if let Some(input) = input {
-                input.caret_on.set(!input.caret_on.get());
-                view.changed();
-            }
+            toggle_caret_phase(&view);
         }
     }
 }
@@ -5257,6 +5457,33 @@ mod tests {
         (view, input, cfg)
     }
 
+    /// An explicit opaque `selectionColor` turns acetate selection off, so
+    /// RichEdit paints it as set instead of blending it toward the system
+    /// window color; without one (or a transparent one, as OTP fields set)
+    /// acetate keeps its default.
+    #[test]
+    fn an_explicit_selection_color_turns_acetate_selection_off() {
+        use windows::Win32::UI::Controls::RichEdit::EM_GETEDITSTYLEEX;
+        let surface = Surface::new(Default::default());
+        let (view, input, mut cfg) = make_input_with_family(&surface, 505, "Segoe UI", "ab");
+        let acetate_off = |input: &InputState| {
+            editor(input).send(EM_GETEDITSTYLEEX, 0, 0).0.0 as u32 & SES_EX_NOACETATESELECTION != 0
+        };
+        assert!(!acetate_off(&input));
+
+        cfg.selection_color = Some(Color(0x4772_b3ff));
+        config(&surface, &view, &cfg);
+        assert!(acetate_off(&input));
+
+        cfg.selection_color = Some(Color(0x0000_0000));
+        config(&surface, &view, &cfg);
+        assert!(!acetate_off(&input));
+
+        cfg.selection_color = None;
+        config(&surface, &view, &cfg);
+        assert!(!acetate_off(&input));
+    }
+
     #[test]
     fn families() {
         assert_eq!(family(Some("ui-monospace")), "Consolas");
@@ -5342,7 +5569,7 @@ mod tests {
         assert!(!input.use_gdi.get());
         assert_eq!(face_name(&input), "Consolas");
         assert_eq!(format_family(&input), "Consolas");
-        let line_height_before = input.line_height();
+        let line_height_before = input.font_line().height;
         let _ = input.placeholder_layout();
         let (pixels_before, ink_before) = render_input(&input);
         assert!(ink_before.is_some());
@@ -5367,7 +5594,7 @@ mod tests {
         );
         assert_eq!(face_name(&input), "PacifInp");
         assert_eq!(format_family(&input), "PacifInp");
-        let line_height_after = input.line_height();
+        let line_height_after = input.font_line().height;
         // Pacifico is over 1.5 ems tall (at 24 pt, > 36 pt), much taller than Consolas.
         assert!(
             line_height_after > 36.0 && line_height_after > line_height_before + 4.0,
@@ -6099,10 +6326,10 @@ mod tests {
 
     #[test]
     fn projected_ancestor_paint_preserves_ime_coordinates_in_both_directions() {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::Graphics::Gdi::ClientToScreen;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
         };
 
         let Ok(gfx) = crate::gfx::get() else {
@@ -6327,6 +6554,66 @@ mod tests {
         }
         // SAFETY: the layout this thread had.
         let _ = unsafe { ActivateKeyboardLayout(before, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)) };
+    }
+
+    #[test]
+    fn single_line_caret_stays_inside_a_compact_field_when_masking_changes() {
+        let surface = Surface::new(Default::default());
+        let size = (360, 80);
+        surface.resized(size, 1.0);
+        let view = NshView::new(25, nsh_core::ViewKind::Input);
+        view.state_mut().frame = crate::geom::rect(16.0, 18.0, 304.0, 28.0);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        let mut cfg = InputConfig {
+            auto_focus: true,
+            auto_correct: false,
+            secure: true,
+            ..Default::default()
+        };
+        cfg.style.font_family = Some(nsh_core::FontFamily::new("Consolas"));
+        cfg.style.font_size = Points(14.0);
+        cfg.style.color = Color::BLACK;
+        config(&surface, &view, &cfg);
+        const HEIGHT: f32 = 20.0;
+        content(&view, crate::geom::rect(10.0, 4.0, 269.0, HEIGHT));
+        char_input(&surface, "dummy-api-key");
+        let gfx = crate::gfx::get().expect("Direct2D");
+        let target = crate::render::target_bitmap(&gfx.dc, size, 1.0).expect("target");
+        let input = input_of(&view).expect("input");
+        for secure in [true, false, true] {
+            cfg.secure = secure;
+            config(&surface, &view, &cfg);
+            crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).expect("paint");
+            let caret = caret_bounds(&view, &input);
+            let y = caret.origin.y.0 - 4.0;
+            let height = caret.size.height.0;
+            assert!(
+                height > 0.0 && y >= 0.0 && y + height <= HEIGHT,
+                "caret ({y}..{}) is clipped in a {HEIGHT}pt content box (secure={secure})",
+                y + height
+            );
+        }
+        let before = caret_bounds(&view, &input);
+        let position = editor(&input).position(0);
+        editor(&input).start_composition();
+        process(&surface, &view, &input);
+        assert_eq!(caret_bounds(&view, &input).origin.y, before.origin.y);
+        assert_eq!(editor(&input).position(0).y, position.y);
+        replace_selection(&input, "ni");
+        process(&surface, &view, &input);
+        assert_eq!(caret_bounds(&view, &input).origin.y, before.origin.y);
+        assert_eq!(editor(&input).position(0).y, position.y);
+        config(&surface, &view, &cfg);
+        content(&view, crate::geom::rect(10.0, 4.0, 260.0, HEIGHT));
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).expect("preedit paint");
+        assert_eq!(caret_bounds(&view, &input).origin.y, before.origin.y);
+        assert_eq!(editor(&input).position(0).y, position.y);
+        editor(&input).end_composition();
+        process(&surface, &view, &input);
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).expect("commit paint");
+        assert_eq!(caret_bounds(&view, &input).origin.y, before.origin.y);
+        blur(&view);
     }
 
     #[test]
@@ -6569,6 +6856,7 @@ mod tests {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         };
         let esc_event = KeyEvent {
             vk: 0x1B, // VK_ESCAPE
@@ -6579,6 +6867,7 @@ mod tests {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         };
 
         // Consumed non-Escape shortcut fires KeyCommand and arms the focus fence.

@@ -35,7 +35,7 @@ nsh-dev = { workspace = true, optional = true, features = ["client"] }
 nsh-testing = { workspace = true, optional = true, features = ["agent"] }
 serde_json = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
-nsh-core = { workspace = true, features = ["loader", "svg"] }
+nsh-core = { workspace = true, features = ["loader", "svg", "terminal-layout"] }
 nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
 nsh-engine.workspace = true
 icy_sixel.workspace = true

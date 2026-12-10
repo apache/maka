@@ -135,7 +135,7 @@ fn track(s: &str) -> Option<TrackSizingFunction> {
         });
     }
     if let Some(arg) = s.strip_prefix("fit-content(") {
-        let max = match css::length_or_percent(arg.strip_suffix(')')?)? {
+        let max = match track_length(arg.strip_suffix(')')?)? {
             DefiniteLength::Absolute(a) => Max::fit_content_px(a.to_points(REM_SIZE).0),
             DefiniteLength::Fraction(f) => Max::fit_content_percent(f.0),
         };
@@ -160,7 +160,7 @@ fn min_track(s: &str) -> Option<Min> {
         "auto" => Min::auto(),
         "min-content" => Min::min_content(),
         "max-content" => Min::max_content(),
-        s => match css::length_or_percent(s)? {
+        s => match track_length(s)? {
             DefiniteLength::Absolute(a) => Min::length(a.to_points(REM_SIZE).0),
             DefiniteLength::Fraction(f) => Min::percent(f.0),
         },
@@ -170,16 +170,25 @@ fn min_track(s: &str) -> Option<Min> {
 fn max_track(s: &str) -> Option<Max> {
     let s = s.trim();
     if let Some(fr) = s.strip_suffix("fr") {
-        return Some(Max::fr(css::number(fr)?.max(0.0)));
+        return Some(Max::fr(css::number(fr).filter(|&n| n >= 0.0)?));
     }
     Some(match s {
         "auto" => Max::auto(),
         "min-content" => Max::min_content(),
         "max-content" => Max::max_content(),
-        s => match css::length_or_percent(s)? {
+        s => match track_length(s)? {
             DefiniteLength::Absolute(a) => Max::length(a.to_points(REM_SIZE).0),
             DefiniteLength::Fraction(f) => Max::percent(f.0),
         },
+    })
+}
+
+/// A track's length or percentage. CSS takes none below zero: taffy would
+/// lay the following tracks over the ones before.
+fn track_length(s: &str) -> Option<DefiniteLength> {
+    css::length_or_percent(s).filter(|length| match length {
+        DefiniteLength::Absolute(a) => a.to_points(REM_SIZE).0 >= 0.0,
+        DefiniteLength::Fraction(f) => f.0 >= 0.0,
     })
 }
 
@@ -314,6 +323,26 @@ mod tests {
         assert_eq!(t.len(), 4);
         assert!(template("none").unwrap().0.is_empty());
         assert!(template("1zz").is_none());
+    }
+
+    #[test]
+    fn negative_track_sizes_are_rejected() {
+        for s in [
+            "-100px 1fr",
+            "-25% 1fr",
+            "-1rem",
+            "-1fr",
+            "minmax(-10px, 1fr)",
+            "minmax(0, -1fr)",
+            "fit-content(-10px)",
+            "fit-content(-10%)",
+            "repeat(2, -10px)",
+        ] {
+            assert!(template(s).is_none(), "{s}");
+        }
+        assert!(auto_tracks("-10px").is_none());
+        // Zero is not negative, however it is written.
+        assert!(template("0 -0px 0% -0fr").is_some());
     }
 
     #[test]

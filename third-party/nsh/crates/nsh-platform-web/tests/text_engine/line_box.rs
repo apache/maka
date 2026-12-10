@@ -36,3 +36,16 @@ fn runs_carry_their_lines_height_when_it_is_not_their_own() {
     assert_eq!(line_heights(Some(25.5)), vec![Some(25.5); 3]);
     assert_eq!(line_heights(Some(12.0)), vec![Some(12.0); 3]);
 }
+
+#[test]
+fn a_fractional_line_height_is_measured_exactly() {
+    // Rounded up per label, a column of labels drifts down a point each.
+    let engine = WebTextEngine::default();
+    let mut t = AttributedText::default();
+    let mut style = ResolvedTextStyle::default();
+    style.line_height = Points(22.75);
+    t.push("one two three", style);
+    let p = engine.prepare(&t);
+    assert_eq!(engine.measure(&p, None).height, Points(22.75));
+    assert_eq!(engine.measure(&p, Some(Points(60.0))).height, Points(68.25));
+}

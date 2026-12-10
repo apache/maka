@@ -487,6 +487,10 @@ mount(App);
   `Application.quit()`.
 - `Window.open`, `Window.get`, `windows()`, `focusedWindow()`,
   `currentWindow()`, `keymap.bind` keep their names, with the changes above.
+- `level: "screenSaver"` maps to `NSScreenSaverWindowLevel` (1000) on AppKit and
+  `HWND_TOPMOST` on Win32. GPUI uses the same native mappings on its own windows.
+  List `"screenSaver"` in `capabilities.windows.levels` to select it. The `overlay`
+  kind defaults to `aboveDock`.
 
 ### nsh.json
 
@@ -574,8 +578,8 @@ migrations are documented by the app; this page records only the NSH contract.
 - Headless desktop tests: app host with zero, one and N windows; close any
   window; close the first window while others stay; last-window policy; app
   root state surviving window closure; per-window keymaps; per-window menu
-  models; an app that declares no top-level `<Window>` fails with a clear
-  error.
+  models; an app root that returns a plain view, or declares no top-level
+  `<Window>`, renders in the implicit first window (`main`).
 - macOS native tests: updated in this delivery (the host fixtures declare
   `<Window>`, and the native quit and title-bar tests expect app windows) but
   待平台验证: independent NSWindows, key-window menu roles, Window menu, Dock
@@ -607,9 +611,11 @@ Acceptance criteria:
 6. An example document app opens a document, closes it back to the launcher,
    opens two documents, quits with both, and never shows a hidden "main"
    window. (Example apps cover the model headlessly; native UI 待平台验证.)
-7. An app that declares no top-level `<Window>` fails with a clear error
-   instead of receiving an implicit window. (JS; Rust renders into the hidden
-   host as recorded above.)
+7. A released JS app whose root returns a plain view, or declares no
+   top-level `<Window>`, keeps running in the implicit first window (`main`);
+   a root that declares `<Window>` scenes gets only those. (Headless/TSX
+   tests pass; Rust has no implicit window and renders into the hidden host,
+   as recorded above.)
 
 ## Implementation phases
 
@@ -624,7 +630,7 @@ menu bars are deferred; phase 8 (release) is outside this delivery.
    window registry; move dialog roots to window roots; keep owned
    dialogs/panels; headless tests.
 2. **JS/Rust app root and scenes** — `mount` app root, explicit `<Window>`
-   scenes (no implicit window), `currentWindow`/`windows`/`focusedWindow`,
+   scenes (a plain JS root keeps the implicit first window), `currentWindow`/`windows`/`focusedWindow`,
    `Application` policy and events, window-scoped keymaps.
 3. **Menus** — application menu model, per-window menu bar, role resolution,
    Window menu, `nsh.json` application block.

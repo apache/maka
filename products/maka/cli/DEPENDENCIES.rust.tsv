@@ -346,7 +346,7 @@ get-size2@0.11.1		X										X
 gethostname@1.1.0		X																	
 getrandom@0.2.17		X										X							
 getrandom@0.3.4		X										X							
-getrandom@0.4.3		X										X							
+getrandom@0.4.4		X										X							
 ghash@0.5.1		X										X							
 ghash@0.6.0		X										X							
 gif@0.14.2		X										X							
@@ -695,23 +695,23 @@ noq@1.5.0		X										X
 normpath@1.5.2		X										X							
 notify-types@2.3.1		X										X							
 notify@9.0.0								X											
-nsh-base@0.8.0		X																	
-nsh-bundler@0.8.0		X																	
-nsh-core@0.8.0		X																	
-nsh-engine@0.8.0		X																	
-nsh-i18n@0.8.0		X																	
-nsh-js@0.8.0		X																	
-nsh-macros@0.8.0		X																	
-nsh-package@0.8.0		X																	
-nsh-platform-apple@0.8.0		X																	
-nsh-platform-ios@0.8.0		X																	
-nsh-platform-linux@0.8.0		X																	
-nsh-platform-macos@0.8.0		X																	
-nsh-platform-tui@0.8.0		X																	
-nsh-platform-windows@0.8.0		X																	
+nsh-base@0.9.0		X																	
+nsh-bundler@0.9.0		X																	
+nsh-core@0.9.0		X																	
+nsh-engine@0.9.0		X																	
+nsh-i18n@0.9.0		X																	
+nsh-js@0.9.0		X																	
+nsh-macros@0.9.0		X																	
+nsh-package@0.9.0		X																	
+nsh-platform-apple@0.9.0		X																	
+nsh-platform-ios@0.9.0		X																	
+nsh-platform-linux@0.9.0		X																	
+nsh-platform-macos@0.9.0		X																	
+nsh-platform-tui@0.9.0		X																	
+nsh-platform-windows@0.9.0		X																	
 nsh-system-controls@0.2.0		X																	
-nsh-terminal@0.8.0		X																	
-nsh-updater@0.8.0		X																	
+nsh-terminal@0.9.0		X																	
+nsh-updater@0.9.0		X																	
 ntapi@0.4.3		X										X							
 nu-ansi-term@0.50.3												X							
 num_enum_derive@0.7.6		X			X							X							
@@ -920,6 +920,7 @@ ref-cast@1.0.27		X										X
 referencing@0.46.10												X							
 referencing@0.63.1												X							
 regex-automata@0.4.19		X										X							
+regex-cursor@0.1.5		X										X							
 regex-lite@0.1.9		X										X							
 regex-syntax@0.8.12		X										X							
 regex@1.13.2		X										X							

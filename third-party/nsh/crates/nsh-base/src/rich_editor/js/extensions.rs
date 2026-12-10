@@ -1,5 +1,5 @@
-//! The JS face of the Link, CharacterCount and Suggestion plugins
-//! (`link(...)`, `characterCount(...)`, `suggestion(...)`): their options
+//! The JS face of the Link, CharacterCount, Suggestion and search plugins
+//! (`link(...)`, `characterCount(...)`, `suggestion(...)`, `search(...)`): their options
 //! as data, resolved into the kernel's plugins when the editor is made, and
 //! the queries the session answers for them (`suggestion(key)`,
 //! `characters(mode)`, `words()`).
@@ -10,6 +10,7 @@ use crate::rich_editor::{
     extensions::{
         character_count::{self, CharacterCountMode, CharacterCountOptions},
         link::{self, LinkOptions},
+        search::{self, SearchOptions, SearchQuery},
         suggestion::{self, SuggestionOptions, SuggestionTrigger},
     },
     model::Schema,
@@ -238,4 +239,106 @@ pub(crate) fn suggestion_of(state: &EditorState, key: Option<&str>) -> Option<Ri
         key_count: s.key_count as f64,
         open: s.open,
     })
+}
+
+/// What `search` finds and what replaces it: `prosemirror-search`'s
+/// `SearchQuery` config.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[prop(exact)]
+pub(crate) struct RichSearchQuery {
+    /// The text to find, or a regular expression.
+    pub(crate) search: String,
+    /// Match case exactly (false).
+    #[prop(skip_none)]
+    pub(crate) case_sensitive: Option<bool>,
+    /// Read `search` and `replace` as written: `\n`, `\r`, `\t` and `\\`
+    /// are not the characters they stand for (false).
+    #[prop(skip_none)]
+    pub(crate) literal: Option<bool>,
+    /// Read `search` as a regular expression (false).
+    #[prop(skip_none)]
+    pub(crate) regexp: Option<bool>,
+    /// What replaces a match; a regular expression's groups as `$1`, `$&`
+    /// (`""`).
+    #[prop(skip_none)]
+    pub(crate) replace: Option<String>,
+    /// Match whole words only (false).
+    #[prop(skip_none)]
+    pub(crate) whole_word: Option<bool>,
+}
+
+impl RichSearchQuery {
+    pub(crate) fn query(&self) -> SearchQuery {
+        SearchQuery::new(self.search.clone())
+            .case_sensitive(self.case_sensitive.unwrap_or(false))
+            .literal(self.literal.unwrap_or(false))
+            .regexp(self.regexp.unwrap_or(false))
+            .replace(self.replace.clone().unwrap_or_default())
+            .whole_word(self.whole_word.unwrap_or(false))
+    }
+
+    fn of(query: &SearchQuery) -> Self {
+        Self {
+            search: query.search.clone(),
+            case_sensitive: Some(query.case_sensitive),
+            literal: Some(query.literal),
+            regexp: Some(query.regexp),
+            replace: Some(query.replace.clone()),
+            whole_word: Some(query.whole_word),
+        }
+    }
+}
+
+/// How `search` starts and draws its matches.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[prop(exact)]
+pub(crate) struct RichSearchOptions {
+    /// The query the editor starts with.
+    pub(crate) initial_query: Option<RichSearchQuery>,
+    /// The range searched at first (the whole document).
+    pub(crate) initial_range: Option<RichRange>,
+    /// The class of a match (`bg-amber-400/30`), what
+    /// `ProseMirror-search-match` styles on the web.
+    pub(crate) match_class: Option<String>,
+    /// The class of the selected match (`bg-amber-400/70`), what
+    /// `ProseMirror-active-search-match` styles on the web.
+    pub(crate) active_match_class: Option<String>,
+}
+
+pub(crate) fn search_plugin(options: &RichSearchOptions) -> Plugin {
+    search::search(SearchOptions {
+        initial_query: options.initial_query.as_ref().map(RichSearchQuery::query),
+        initial_range: options.initial_range.as_ref().map(|r| (r.from, r.to)),
+        match_class: options.match_class.clone(),
+        active_match_class: options.active_match_class.clone(),
+    })
+}
+
+/// The search plugin's state, as the editor's `getSearchState()` gives it.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub(crate) struct RichSearchState {
+    /// The query.
+    pub(crate) query: RichSearchQuery,
+    /// The range searched, `null` for the whole document.
+    pub(crate) range: Option<RichRange>,
+}
+
+/// The search state, `null` without the plugin.
+pub(crate) fn search_state_of(state: &EditorState) -> Option<RichSearchState> {
+    let s = search::get_search_state(state)?;
+    Some(RichSearchState {
+        query: RichSearchQuery::of(&s.query),
+        range: s.range.map(|(from, to)| RichRange { from, to }),
+    })
+}
+
+/// The ranges of the matches the search plugin highlights.
+pub(crate) fn match_highlights_of(state: &EditorState) -> Vec<RichRange> {
+    search::get_match_highlights(state)
+        .into_iter()
+        .map(|m| RichRange {
+            from: m.from,
+            to: m.to,
+        })
+        .collect()
 }

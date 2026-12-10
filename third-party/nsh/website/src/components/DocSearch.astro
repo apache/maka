@@ -81,13 +81,14 @@ const copy = isZh
   trigger?.addEventListener('click', open);
   modal?.addEventListener('input', syncEmptyState);
   modal?.addEventListener('click', (event) => {
+    if (event.target !== modal) return;
     const box = modal.getBoundingClientRect();
     const outside = event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
     if (outside) modal.close();
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key !== '/' || modal?.open) return;
+    if (event.key !== '/' || event.metaKey || event.ctrlKey || modal?.open) return;
     const target = event.target as HTMLElement | null;
     if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return;
     event.preventDefault();
@@ -95,6 +96,7 @@ const copy = isZh
   });
 
   modal?.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
     const links = [...modal.querySelectorAll<HTMLAnchorElement>('.pagefind-ui__result-link')].filter((link) => link.getClientRects().length > 0);
     if (links.length === 0) return;

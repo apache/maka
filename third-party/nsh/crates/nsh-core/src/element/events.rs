@@ -10,7 +10,8 @@ use crate::{
     geometry::{DevicePixels, Radians},
 };
 
-/// Local files or directories dropped on an element (`on_file_drop`).
+/// Local files or directories, or web links, dropped on an element
+/// (`on_file_drop`).
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub struct FileDropEvent {
@@ -31,11 +32,16 @@ pub struct FileDropEvent {
     /// in the drop's order, directories left out, so not by index of
     /// `uris`. Each keeps its bytes after the listener returns.
     pub files: Vec<crate::picker::PickedFile>,
+    /// The `http:` and `https:` links dropped, such as a link or an image
+    /// dragged out of a web page, in the drag's order; never in `uris`.
+    /// An item the drag offers as a file too (a promised file, picture
+    /// data) arrives as that file only.
+    pub links: Vec<String>,
 }
 
-/// Local files or directories a drag offers to an element while it enters
-/// (`on_file_drag_enter`); nothing has been dropped yet, and no file has
-/// been read.
+/// Local files or directories, or web links, a drag offers to an element
+/// while it enters (`on_file_drag_enter`); nothing has been dropped yet,
+/// and no file has been read.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub struct FileDragEvent {
@@ -43,6 +49,8 @@ pub struct FileDragEvent {
     pub uris: Vec<String>,
     /// The MIME type of each of `uris`, as [`FileDropEvent::mime_types`].
     pub mime_types: Vec<String>,
+    /// The web links offered, as [`FileDropEvent::links`].
+    pub links: Vec<String>,
 }
 
 /// The MIME types of the files `uris` name, in their order.
@@ -50,6 +58,14 @@ fn mime_types(uris: &[String]) -> Vec<String> {
     uris.iter()
         .map(|uri| crate::platform::file_mime_type(uri).to_owned())
         .collect()
+}
+
+/// The MIME types of contents beside local files: the local files' by
+/// their names, then the types the platform reported for the contents.
+fn content_mime_types(c: &crate::FileContents) -> Vec<String> {
+    let mut types = mime_types(&c.uris);
+    types.extend(c.mime_types.iter().cloned());
+    types
 }
 
 /// A scroll view moved (`on_scroll`): the offset, and the sizes it moves in.
@@ -229,6 +245,14 @@ pub struct WebNavigation {
     pub can_go_back: bool,
     /// `go_forward` would do something.
     pub can_go_forward: bool,
+}
+
+/// A device refused a shader fill's pipeline ([`super::ShaderView::on_error`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShaderErrorEvent {
+    /// The refusal message, without driver diagnostics.
+    pub message: String,
 }
 
 /// A video loaded (`on_load`): its length in seconds and size in pixels.
@@ -421,6 +445,12 @@ pub enum HintReason {
     Escape,
     /// It left the view.
     View,
+    /// The pointer came to its anchor within the grace period of a hint it
+    /// showed, or inside the anchor of one still shown: it shows at once,
+    /// as a hint already up moving on, so without its entrance (`Tooltip`
+    /// skips its starting look, as the systems' toolbar tips do). It hides
+    /// with [`Self::Pointer`].
+    Instant,
 }
 
 impl HintReason {
@@ -431,6 +461,7 @@ impl HintReason {
             Self::Focus => "focus",
             Self::Escape => "escape",
             Self::View => "view",
+            Self::Instant => "instant",
         }
     }
 }
@@ -440,6 +471,7 @@ pub(crate) fn hint_reason(p: &EventPayload) -> Option<Cow<'_, HintReason>> {
         Some("focus") => HintReason::Focus,
         Some("escape") => HintReason::Escape,
         Some("view") => HintReason::View,
+        Some("instant") => HintReason::Instant,
         _ => HintReason::Pointer,
     }))
 }
@@ -567,6 +599,12 @@ pub(crate) fn message(p: &EventPayload) -> Option<Cow<'_, str>> {
         EventPayload::Error { message } => Some(Cow::Borrowed(message)),
         _ => string(p, "message").map(Cow::Borrowed),
     }
+}
+
+pub(crate) fn shader_error(p: &EventPayload) -> Option<Cow<'_, ShaderErrorEvent>> {
+    Some(Cow::Owned(ShaderErrorEvent {
+        message: message(p)?.into_owned(),
+    }))
 }
 
 pub(crate) fn data(p: &EventPayload) -> Option<Cow<'_, str>> {
@@ -857,6 +895,7 @@ pub(crate) fn file_drop(p: &EventPayload) -> Option<Cow<'_, FileDropEvent>> {
             mime_types: mime_types(uris),
             page_position: None,
             files: Vec::new(),
+            links: Vec::new(),
         })),
         EventPayload::FileDropAt {
             uris,
@@ -866,12 +905,14 @@ pub(crate) fn file_drop(p: &EventPayload) -> Option<Cow<'_, FileDropEvent>> {
             mime_types: mime_types(uris),
             page_position: Some(*page_position),
             files: Vec::new(),
+            links: Vec::new(),
         })),
         EventPayload::FileContents(c) => Some(Cow::Owned(FileDropEvent {
-            uris: Vec::new(),
-            mime_types: c.mime_types.clone(),
+            uris: c.uris.clone(),
+            mime_types: content_mime_types(c),
             page_position: c.page_position,
             files: c.files.clone(),
+            links: c.links.clone(),
         })),
         _ => None,
     }
@@ -883,11 +924,13 @@ pub(crate) fn file_drag(p: &EventPayload) -> Option<Cow<'_, FileDragEvent>> {
             Some(Cow::Owned(FileDragEvent {
                 uris: uris.clone(),
                 mime_types: mime_types(uris),
+                links: Vec::new(),
             }))
         }
         EventPayload::FileContents(c) => Some(Cow::Owned(FileDragEvent {
-            uris: Vec::new(),
-            mime_types: c.mime_types.clone(),
+            uris: c.uris.clone(),
+            mime_types: content_mime_types(c),
+            links: c.links.clone(),
         })),
         _ => None,
     }
@@ -967,6 +1010,101 @@ mod tests {
         let drag = super::file_drag(&payload).unwrap();
         assert!(drag.uris.is_empty());
         assert_eq!(drag.mime_types, ["text/plain"]);
+    }
+
+    #[test]
+    fn web_links_arrive_beside_local_files_and_contents() {
+        use crate::{
+            EventPayload, FileContents, ImageData, Points, geometry::point, picker::PickedFile,
+        };
+        let file = PickedFile::new("shot.png", "image/png", ImageData::new(b"png".to_vec()));
+        let uris = vec![
+            "file:///tmp/notes.txt".to_owned(),
+            "file:///tmp/dir/".to_owned(),
+        ];
+        let links = vec![
+            "https://example.com/a.png".to_owned(),
+            "http://example.org/page".to_owned(),
+        ];
+        let payload = EventPayload::FileContents(Box::new(
+            FileContents::new(
+                vec![file.clone()],
+                vec!["image/png".into()],
+                Some(point(Points(5.0), Points(6.0))),
+            )
+            .with_uris(uris.clone())
+            .with_links(links.clone()),
+        ));
+        let drop = super::file_drop(&payload).unwrap();
+        assert_eq!(drop.uris, uris);
+        assert_eq!(drop.mime_types, ["text/plain", "", "image/png"]);
+        assert_eq!(drop.files, vec![file]);
+        assert_eq!(drop.links, links);
+        assert_eq!(drop.page_position, Some(point(Points(5.0), Points(6.0))));
+        let drag = super::file_drag(&payload).unwrap();
+        assert_eq!(drag.uris, uris);
+        assert_eq!(drag.mime_types, ["text/plain", "", "image/png"]);
+        assert_eq!(drag.links, links);
+        let local = EventPayload::FileDrop(uris);
+        assert!(super::file_drop(&local).unwrap().links.is_empty());
+    }
+
+    #[test]
+    fn only_absolute_http_links_with_a_host_are_web_links() {
+        use crate::platform::web_link;
+        assert_eq!(
+            web_link("https://Example.COM/a%20b.png?w=80#top").as_deref(),
+            Some("https://example.com/a%20b.png?w=80#top")
+        );
+        assert_eq!(
+            web_link("http://example.org").as_deref(),
+            Some("http://example.org/")
+        );
+        for rejected in [
+            "file:///tmp/a.png",
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "ftp://example.com/a.png",
+            "/relative/a.png",
+            "example.com/a.png",
+            "https://",
+            "",
+        ] {
+            assert_eq!(web_link(rejected), None, "{rejected}");
+        }
+        let long = format!(
+            "https://example.com/{}",
+            "a".repeat(crate::open_url::MAX_URL_LEN)
+        );
+        assert_eq!(web_link(&long), None);
+        let expands = format!("https://example.com/{}x", " ".repeat(8000));
+        assert!(expands.len() <= crate::open_url::MAX_URL_LEN);
+        assert_eq!(web_link(&expands), None);
+        assert_eq!(
+            web_link(" https://example.com/a\u{a0}\r\n").as_deref(),
+            Some("https://example.com/a%C2%A0")
+        );
+    }
+
+    #[test]
+    fn dropped_urls_split_into_local_files_and_web_links() {
+        use crate::platform::split_dropped_urls;
+        let (files, links) = split_dropped_urls(vec![
+            "file:///tmp/a%20b.txt".into(),
+            "https://example.com/cat.png".into(),
+            "FILE:///tmp/notes.pdf".into(),
+            "HTTP://Example.org".into(),
+        ])
+        .unwrap();
+        assert_eq!(files, ["file:///tmp/a%20b.txt", "FILE:///tmp/notes.pdf"]);
+        assert_eq!(
+            links,
+            ["https://example.com/cat.png", "http://example.org/"]
+        );
+        for rejected in ["file://[", "/tmp/a.txt", "javascript:alert(1)", "ftp://x/a"] {
+            let err = split_dropped_urls(vec![rejected.into()]).unwrap_err();
+            assert!(err.contains(rejected), "{err}");
+        }
     }
 
     #[test]

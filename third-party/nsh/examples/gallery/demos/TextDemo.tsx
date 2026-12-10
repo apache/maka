@@ -191,6 +191,12 @@ function Fonts() {
       <Specimen label="Custom font" code="Pacifico-Regular.ttf" first>
         <Text style={{ fontFamily: pacifico, fontSize: 34, color: colors.accent, lineHeight: 52 }}>Custom fonts</Text>
       </Specimen>
+      <Specimen label="OpenType features" code="fontFeatureSettings">
+        <Text style={{ fontSize: 13, color: colors.muted }}>Ligatures enabled</Text>
+        <Text style={{ fontFamily: pacifico, fontSize: 28, color: colors.text, fontFeatureSettings: '"liga" on' }}>office ffi</Text>
+        <Text style={{ fontSize: 13, color: colors.muted }}>Ligatures disabled</Text>
+        <Text class="font-features-['liga'_off]" style={{ fontFamily: pacifico, fontSize: 28, color: colors.text }}>office ffi</Text>
+      </Specimen>
       <Specimen label="Weight, style, spacing" code="fontWeight, fontStyle">
         <Text style={{ fontSize: 17, color: colors.text }}>
           <Text style={{ fontWeight: "300" }}>Light </Text>

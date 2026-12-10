@@ -256,6 +256,10 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 
 `"audio": true` 允许应用出声（[`Sound` 和 `AudioPlayer`](../modules/nsh.md#sound)）。远程音源还需要 `network` 授权其主机。
 
+### `mediaLibrary`
+
+`"mediaLibrary": true` 允许图片、视频和声音的来源使用 Android MediaStore 条目（`content://media/…`），例如相册应用列出的照片和视频。Android 仍会按应用自己的媒体权限（`READ_MEDIA_*`）逐项检查，所以这项能力不会多给系统没有授予的访问。其他 `content://` 提供方仍被拒绝，因为它们可能暴露其他应用的文件。没有 `capabilities` 的应用本来就能加载这些条目。
+
 ### `notifications`
 
 `"notifications": true` 允许应用显示系统通知并设置应用图标的角标（[`Notifications`](../modules/nsh.md#notifications)）。需要询问的系统仍会向用户请求一次权限。
@@ -282,7 +286,7 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 | 键 | 类型 | 说明 |
 |---|---|---|
 | `kinds` | `string[]` | 可以打开的种类：`"normal"`、`"dialog"`、`"panel"`、`"popup"`、`"overlay"`。缺省：除 `"overlay"` 外的所有种类。 |
-| `levels` | `string[]` | 窗口可以使用的层级：`"normal"`、`"floating"`、`"aboveDock"`、`"desktopIcon"`。缺省：所有层级。 |
+| `levels` | `string[]` | 窗口可以使用的层级。省略或留空时允许 `"normal"`、`"floating"`、`"aboveDock"` 和 `"desktopIcon"`。使用 `"screenSaver"` 需要明确列出它。 |
 | `max` | `number` | 同时可以打开的自己的窗口数，包含第一个窗口。缺省：不限。 |
 | `overlay` | `boolean` | 浮层和点击穿透的窗口（`pointerEvents: "none"` 或 `"box-none"`）。只有声明了才会授予，没有 `"capabilities"` 的应用也不例外。 |
 

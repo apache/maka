@@ -26,9 +26,14 @@ thread_local! {
     static REQUESTS: RefCell<HashMap<u32, Rc<RefCell<Pending>>>> = RefCell::new(HashMap::new());
     static NEXT: Cell<u32> = const { Cell::new(1) };
 }
+/// Opens the app-private browser OPFS filesystem for `namespace`.
+pub(crate) fn open(namespace: String) -> std::sync::Arc<dyn FileSystem> {
+    std::sync::Arc::new(BrowserFileSystem { namespace })
+}
+
 /// The files of one app, under its persistent browser namespace.
-pub(crate) struct BrowserFileSystem {
-    pub(crate) namespace: String,
+struct BrowserFileSystem {
+    namespace: String,
 }
 impl FileSystem for BrowserFileSystem {
     fn execute(&self, request: FileRequest) -> Pin<Box<dyn Future<Output = Reply> + 'static>> {
@@ -97,22 +102,8 @@ impl Drop for Request {
     }
 }
 /// Receives an OPFS operation result and resumes the engine.
-///
-/// # Safety
-/// Both input regions are allocated by `nsh_alloc` and valid for their lengths.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsh_filesystem_reply(
-    id: u32,
-    p: *const u8,
-    l: usize,
-    bp: *const u8,
-    bl: usize,
-) -> f64 {
-    // SAFETY: guaranteed by the caller.
-    let json = unsafe { crate::string(p, l) };
-    // SAFETY: guaranteed by the caller.
-    let bytes = unsafe { crate::bytes(bp, bl) };
-    let result = serde_json::from_str::<serde_json::Value>(&json)
+pub(crate) fn reply(id: u32, json: &str, bytes: &[u8]) -> f64 {
+    let result = serde_json::from_str::<serde_json::Value>(json)
         .map_err(|e| JsError::Error(e.to_string()))
         .and_then(|v| {
             if let Some(message) = v["error"].as_str() {

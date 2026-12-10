@@ -272,7 +272,8 @@ impl Headless {
             (url_scheme::QUIET, PayloadValue::Bool(true)),
             (url_scheme::BASE, PayloadValue::Str(page.to_string())),
         ]);
-        let mut app = Self::launched_with(config, || nsh_core::ApproxTextEngine, Some(payload))?;
+        let mut app =
+            Self::launched_with(config, || nsh_core::ApproxTextEngine, Some(payload), false)?;
         app.history = Some(History::new(page));
         Ok(app)
     }

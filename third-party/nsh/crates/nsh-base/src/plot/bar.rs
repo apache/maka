@@ -326,9 +326,9 @@ pub(super) struct BarEntry {
     /// The y scale it is on: its stack is that scale's.
     scale: Prop<ValueScale>,
     base: Prop<BarBase>,
-    values: Signal<Option<Arc<[f64]>>>,
+    values: Memo<Option<Arc<[f64]>>>,
     /// The rows' bases, for a base per row (`None`: not read yet).
-    bases: Signal<Option<Arc<[f64]>>>,
+    bases: Memo<Option<Arc<[f64]>>>,
 }
 
 impl PartialEq for BarEntry {
@@ -542,6 +542,29 @@ struct Geometry {
     /// The rows the bands are laid out for (the appear's order).
     rows: usize,
     bars: Vec<BarRect>,
+    /// The place in `bars` of each row's bar, by row: each label looks its
+    /// bar up on each change, and a scan per label is quadratic in the
+    /// rows.
+    by_row: Vec<Option<u32>>,
+}
+
+impl Geometry {
+    /// Row `row`'s bar, if it has one.
+    fn bar(&self, row: usize) -> Option<&BarRect> {
+        let at = (*self.by_row.get(row)?)?;
+        self.bars.get(at as usize)
+    }
+}
+
+/// [`Geometry::by_row`] of `bars`: the first bar of each row, as a scan
+/// finds.
+fn bars_by_row(bars: &[BarRect]) -> Vec<Option<u32>> {
+    let len = bars.iter().map(|b| b.row + 1).max().unwrap_or(0);
+    let mut out = vec![None; len];
+    for (i, b) in bars.iter().enumerate() {
+        out[b.row].get_or_insert(i as u32);
+    }
+    out
 }
 
 /// A series of a [`Plot`](super::Plot) drawn as bars (`gpui-base`'s `Bar`):
@@ -646,12 +669,13 @@ pub fn Bar(props: BarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                         origin: value_map.tick(*place.origins.get(row)?)?,
                     })
                 })
-                .collect();
+                .collect::<Vec<_>>();
             Some(Geometry {
                 across: axis == Axis::X,
                 axis,
                 step: band.step(),
                 rows: band.len(),
+                by_row: bars_by_row(&bars),
                 bars,
             })
         })
@@ -880,7 +904,7 @@ fn bar_label(label: BarLabel<impl Fn() -> SharedString + 'static>) -> View {
     let bar = move || {
         geometry.with(|g| {
             let g = g.as_ref()?;
-            let bar = g.bars.iter().find(|b| b.row == row)?;
+            let bar = g.bar(row)?;
             Some((g.across, bar.origin, *bar))
         })
     };
@@ -946,10 +970,83 @@ fn bar_label(label: BarLabel<impl Fn() -> SharedString + 'static>) -> View {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::plot) mod tests {
+    use std::{
+        hint::black_box,
+        time::{Duration, Instant},
+    };
+
     use nsh_core::element::{Runtime, create_root, signal};
 
     use super::*;
+
+    /// A bar of `row`, told apart from others of its row by `start`.
+    fn rect(row: usize, start: f32) -> BarRect {
+        BarRect {
+            row,
+            start,
+            thick: 1.0,
+            center: row as f32 + 0.5,
+            from: 0.0,
+            to: row as f32,
+            origin: 0.0,
+        }
+    }
+
+    fn geometry(bars: Vec<BarRect>) -> Geometry {
+        Geometry {
+            across: false,
+            axis: Axis::Y,
+            step: 1.0,
+            rows: bars.len(),
+            by_row: bars_by_row(&bars),
+            bars,
+        }
+    }
+
+    /// A row's bar is found by its row as a scan finds it: the first of
+    /// the row, none for a row without one.
+    #[test]
+    fn a_bar_is_found_by_its_row() {
+        let rows = [5, 0, 2, 9, 2];
+        let g = geometry(
+            rows.iter()
+                .enumerate()
+                .map(|(i, &row)| rect(row, i as f32))
+                .collect(),
+        );
+        for row in 0..12 {
+            assert_eq!(
+                g.bar(row),
+                g.bars.iter().find(|b| b.row == row),
+                "row {row}"
+            );
+        }
+        assert_eq!(geometry(Vec::new()).bar(0), None);
+    }
+
+    /// Every label's lookup of its bar in a geometry of `n` bars: by row,
+    /// then scanning (`bench_plot_lookups`).
+    pub(in crate::plot) fn bench_lookups(n: usize) -> [Duration; 2] {
+        let g = geometry((0..n).map(|row| rect(row, 0.0)).collect());
+        let time = |f: &dyn Fn(usize) -> Option<BarRect>| {
+            let t = Instant::now();
+            for row in 0..n {
+                black_box(f(black_box(row)));
+            }
+            t.elapsed()
+        };
+        [
+            time(&|row| g.bar(row).copied()),
+            time(&|row| g.bars.iter().find(|b| b.row == row).copied()),
+        ]
+    }
+
+    /// A memo of `values`, as a bar's read of a field gives them.
+    fn fixed(values: &[f64]) -> Memo<Option<Arc<[f64]>>> {
+        let values: Arc<[f64]> = Arc::from(values);
+        computed(move || Some(values.clone()))
+    }
 
     fn entry(key: u64, stack: Option<&'static str>, base: f64, values: &[f64]) -> BarEntry {
         BarEntry {
@@ -957,8 +1054,8 @@ mod tests {
             stack: Prop::new(stack.map(SharedString::from)),
             scale: Prop::new(ValueScale::Y),
             base: Prop::new(BarBase::Value(base)),
-            values: signal(Some(Arc::from(values))),
-            bases: signal(None),
+            values: fixed(values),
+            bases: computed(|| None),
         }
     }
 
@@ -968,8 +1065,8 @@ mod tests {
             stack: Prop::new(stack.map(SharedString::from)),
             scale: Prop::new(ValueScale::Y),
             base: Prop::new(BarBase::Row("lo".into())),
-            values: signal(Some(Arc::from(values))),
-            bases: signal(Some(Arc::from(bases))),
+            values: fixed(values),
+            bases: fixed(bases),
         }
     }
 
@@ -1058,7 +1155,7 @@ mod tests {
                 ranged(1, Some("s"), &[10.0, 20.0], &[5.0, 5.0]),
                 entry(2, Some("s"), 0.0, &[1.0, 2.0, 3.0]),
                 BarEntry {
-                    bases: signal(None),
+                    bases: computed(|| None),
                     ..ranged(3, None, &[], &[1.0])
                 },
             ]);

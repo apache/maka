@@ -357,9 +357,10 @@ Trackpad tap-to-click briefly shows the app’s `active:` feedback even when the
 A zoomable scroll view zooms with a trackpad pinch or Control + wheel around the pointer, and scrolls both ways while
 zoomed.
 Selectable text is selected by dragging, double- and triple-clicking, and copied with Cmd+C. Escape, Option+Left,
-Cmd+[ and the mouse's back button close the newest dialog or go back in a stack (Escape in a focused field or web page
-only leaves it; a page gets these keys first, and keeps those it uses); a `Dialog` is a layer over the whole window
-that shows the app's popup and backdrop. Pages show their `header` at the top. A click anywhere in an `Input`, its padding too, puts the caret at the nearest
+Cmd+[ and the mouse's back button close the newest dialog or go back in a stack (in a focused field or web page, an
+unused Escape leaves it unless the window enables `closeOnEscape`, in which case it still goes back or closes the
+window; a page gets these keys first, and keeps those it uses); a `Dialog` is a layer over the whole window that shows
+the app's popup and backdrop. Pages show their `header` at the top. A click anywhere in an `Input`, its padding too, puts the caret at the nearest
 point. `AlertDialog` shows an `NSAlert`: a sheet of the window the user is in, and, while that window is out of sight
 (a tray app's hidden main window, the app hidden, the window minimized or off every screen), an alert of its own in
 front of every window, which takes the app's input until it is answered while the app goes on running. Up to two alert
@@ -383,7 +384,7 @@ press action and their row role, and labels and text children remain available t
 | Return, keypad Enter, Space | Activate a focused view with `onPress` once on key-down; auto-repeat is consumed |
 | Shift+Return, Option+Return, Ctrl+Return | A new line in a multiline input whose return submits |
 | Tab, Shift+Tab (Ctrl too) | The next / previous field or pressable view in screen order, within the newest dialog; Option+Tab types a tab in a multiline input |
-| Escape | Leaves the focused field; else clears a text selection, then closes the newest dialog or goes back |
+| Escape | Cancels an active composition; else in a focused field, goes back or closes the window when `closeOnEscape` is set, otherwise leaves the field; else clears a text selection, then closes the newest dialog or goes back |
 | Option+Left, Cmd+[, mouse back button | Go back (not while a field has the focus: there Option+Left moves the caret) |
 | Option / Cmd + arrows, with Shift; Option+Delete, Cmd+Delete; Ctrl+A / E / K | Move, select and delete by word and line in a field, as in every Mac app |
 | Cmd+Z, Shift+Cmd+Z, Cmd+X / C / V / A | Undo, redo, cut, copy, paste, select all (a `masked` field refuses cut and copy); Cmd+A / Cmd+C select and copy selectable text |
@@ -401,14 +402,18 @@ Shortcuts resume once the composition ends.
 
 Shortcuts work with any keyboard layout (on a Cyrillic or Greek one, Cmd+C is the key that types C on a US layout).
 A return that commits an input method's composition (Chinese, Japanese, ...) never submits. `onKeyPress` reports
-what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escape"`.
+what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escape"`; it is observational and does not
+prevent `closeOnEscape` dismissal (bind `Escape` via [`keymap`](../modules/nsh.md#keymap) to intercept it first).
 
 Not supported, or different:
 
-- **`brightness()`** above 1 is not drawn. **`mixBlendMode`** and **backdrops** are drawn by Core Animation:
+- **`brightness()`** above 1, or below 1 on a view without an opaque background, is drawn by Core Animation as CSS
+  multiplies the colors; the screenshot fallback, shader input pictures and page transitions do not show it.
+- **`mixBlendMode`** and **backdrops** are drawn by Core Animation:
   `mixBlendMode` as the view layer's compositing filter, `macos={{ backdrop: { material, blending, state } }}` as an
   `NSVisualEffectView` below the view (any AppKit material and state, whether or not a `backdropFilter` is set), and
-  `glassTintColor` as `glassEffect`'s tint on macOS 26; before macOS 26 the blur stands in for glass. These are
+  `glassTintColor` as `glassEffect`'s tint on macOS 26, and `glassEffect: "regular interactive"` as interactive Liquid Glass
+  (`NSGlassEffectView.effectIsInteractive`, clipping content to the glass shape) on macOS 27 and later; before macOS 26 the blur stands in for glass. These are
   compositor effects: the test agent's composited screenshots show them, but its in-process fallback cannot.
   A `behindWindow` material shows the desktop only through a see-through window, requested by window attributes
   or a custom host's `AppOptions::transparent`; the view's blending never enables transparency itself.

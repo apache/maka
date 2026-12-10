@@ -33,9 +33,9 @@ impl<M: TextEngine> Core<M> {
         insets: Option<Box<taffy::Rect<taffy::LengthPercentageAuto>>>,
     ) {
         let node = &mut self.nodes[key as usize];
-        let was = node.sticky.is_some();
-        node.sticky = insets;
-        let is = node.sticky.is_some();
+        let was = node.rare().sticky.is_some();
+        node.set_rare(insets, |r| &mut r.sticky);
+        let is = node.rare().sticky.is_some();
         if is && !was {
             self.sticky_nodes.push(key);
         } else if was && !is {
@@ -43,6 +43,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.sticky_changed = true;
         if was != is {
+            self.sync_reclaim_self(key);
             self.restack(key);
         }
     }
@@ -97,7 +98,7 @@ impl<M: TextEngine> Core<M> {
         if !node.created || node.frame.size.width.0.is_nan() {
             return None;
         }
-        let insets = **node.sticky.as_ref()?;
+        let insets = **node.rare().sticky.as_ref()?;
         let (view, horizontal) = self.sticky_scroller(key)?;
         let main = |x: f32, y: f32| if horizontal { x } else { y };
         let v = &self.nodes[view as usize];
@@ -113,10 +114,10 @@ impl<M: TextEngine> Core<M> {
         } else {
             AnimationProp::StickyTop
         };
-        let offset = (self.nodes[key as usize].animated.iter())
+        let offset = (self.nodes[key as usize].rare().animated.iter())
             .find(|(p, _)| *p == prop)
             .map(|&(_, n)| n);
-        let across = (self.nodes[key as usize].animated.iter()).any(|(p, _)| {
+        let across = (self.nodes[key as usize].rare().animated.iter()).any(|(p, _)| {
             matches!(p, AnimationProp::StickyTop | AnimationProp::StickyLeft) && *p != prop
         });
         if across && !self.inset_warned {

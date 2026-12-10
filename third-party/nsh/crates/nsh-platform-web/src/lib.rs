@@ -37,6 +37,7 @@ mod canvas;
 mod encode;
 mod event;
 mod ffi;
+#[cfg(feature = "browser-core")]
 mod filesystem;
 mod net;
 mod shader;
@@ -62,17 +63,27 @@ use nsh_engine::{
 
 use crate::{animation::UiAnimation, encode::Out, text::WebTextEngine};
 pub use crate::{
-    filesystem::nsh_filesystem_reply,
     net::{nsh_fetch_body_wanted, nsh_fetch_data, nsh_fetch_end, nsh_fetch_failed, nsh_fetch_head},
     storage::{nsh_storage_changed, nsh_storage_reply},
     websocket::{nsh_websocket_event, nsh_websocket_reply},
 };
+
+#[cfg(feature = "browser-core")]
+type FsRegistryFn = fn() -> Registry;
+#[cfg(feature = "browser-core")]
+type FsFactoryFn = fn(String) -> std::sync::Arc<dyn nsh_core::filesystem::FileSystem>;
+#[cfg(feature = "browser-core")]
+type FsReplyFn = fn(u32, &str, &[u8]) -> f64;
 
 thread_local! {
     static APP: RefCell<Option<Running>> = const { RefCell::new(None) };
     /// Batches submitted during a pump, applied after it (the sink cannot
     /// reach the running app while it pumps).
     static BATCHES: RefCell<Vec<MountBatch>> = const { RefCell::new(Vec::new()) };
+    /// Encoded DOM batches produced before `pump()` (animation ticks, shaders)
+    /// held until `flush()` so text measurements during `pump()` never force
+    /// a layout of freshly mutated DOM.
+    static PENDING_SUBMITS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The bytes of the asset JS hands over in `read_asset`.
     pub(crate) static ASSET: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     static FRAME_REQUESTED: Cell<bool> = const { Cell::new(false) };
@@ -109,6 +120,18 @@ thread_local! {
     /// What the last [`nsh_compile`] made: the module or the error.
     #[cfg(feature = "compiler")]
     static COMPILED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// `fs/promises`'s registry builder, installed by [`nsh_std_fs`].
+    #[cfg(feature = "browser-core")]
+    static FS_REGISTRY: Cell<Option<FsRegistryFn>> = const { Cell::new(None) };
+    /// Browser OPFS filesystem constructor, installed by [`nsh_std_fs`].
+    #[cfg(feature = "browser-core")]
+    static FS_FACTORY: Cell<Option<FsFactoryFn>> = const { Cell::new(None) };
+    /// OPFS reply handler, installed by [`nsh_std_fs`].
+    #[cfg(feature = "browser-core")]
+    static FS_REPLY: Cell<Option<FsReplyFn>> = const { Cell::new(None) };
+    /// The running app's persistent browser filesystem namespace (for lazy [`nsh_std_fs`]).
+    #[cfg(feature = "browser-core")]
+    static FS_NAMESPACE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// What [`ui_sets!`] gives.
@@ -156,7 +179,8 @@ pub fn add_ui_set_part(
 /// sets its sets before the page can start it, and a default would keep
 /// parts of `nsh/base` the app never uses in its module.
 fn ui_sets() -> Vec<Registry> {
-    UI_SETS
+    #[allow(unused_mut)]
+    let mut sets = UI_SETS
         .with(|s| s.borrow().clone())
         .map(with_gated_parts)
         .unwrap_or_else(|| {
@@ -166,7 +190,38 @@ fn ui_sets() -> Vec<Registry> {
             let mut sets = vec![base_set()];
             APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
             sets
-        })
+        });
+    #[cfg(feature = "browser-core")]
+    {
+        if let Some(fs) = fs_registry() {
+            sets.push(fs);
+        }
+        if let Some(audio) = audio_registry() {
+            sets.push(audio);
+        }
+    }
+    sets
+}
+
+/// The `fs/promises` runtime module registry when [`nsh_std_fs`] has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn fs_registry() -> Option<Registry> {
+    FS_REGISTRY.with(Cell::get).map(|build| build())
+}
+
+/// Opens the browser OPFS filesystem for `namespace` when [`nsh_std_fs`] has run.
+#[cfg(feature = "browser-core")]
+fn open_filesystem(
+    namespace: &str,
+) -> Option<std::sync::Arc<dyn nsh_core::filesystem::FileSystem>> {
+    FS_FACTORY
+        .with(Cell::get)
+        .map(|open| open(namespace.to_owned()))
+}
+
+#[cfg(feature = "browser-core")]
+fn open_current_filesystem() -> Option<std::sync::Arc<dyn nsh_core::filesystem::FileSystem>> {
+    FS_NAMESPACE.with(|n| n.borrow().as_deref().and_then(open_filesystem))
 }
 
 /// A Rust app's sets with the parts of `nsh/base` whose gates ran since
@@ -310,6 +365,164 @@ base_parts!(
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_feature_math() {
     nsh_base::text_view::install_math();
+}
+
+/// Links the decoder of WOFF and WOFF2 fonts (`wuff`, with brotli's
+/// dictionary). The page calls it, as every gate the module exports; a
+/// runtime published for an app keeps it in the main module when the app's
+/// first screen registers such a font, in a side module the page loads for
+/// the first one otherwise, or leaves it out ([`request_woff`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_woff() {
+    // `black_box`: as in `nsh_feature_shader`, without it LTO calls the one
+    // function the slot ever holds directly and keeps the decoder in a main
+    // module published without the gate.
+    nsh_core::woff::set_decoder(std::hint::black_box(
+        nsh_core::woff::decode as nsh_core::woff::Decode,
+    ));
+}
+
+/// Links image header inspection (`imagesize`) for `Natural::of` and
+/// `PickedFile`. The page calls it, as every gate the module exports; a
+/// runtime published for an app keeps it in the main module when the entry
+/// uses images, pickers, or file drop, in a side module when only a lazy
+/// chunk does, or leaves it out.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_imagesize() {
+    // `black_box`: as in `nsh_feature_woff`, without it LTO devirtualizes
+    // the slot and keeps `imagesize` in a main module published without the
+    // gate.
+    nsh_core::image_header::set_reader(
+        std::hint::black_box(nsh_core::image_header::read_size as nsh_core::image_header::ReadSize),
+        std::hint::black_box(nsh_core::image_header::sniff as nsh_core::image_header::Sniff),
+    );
+}
+
+/// Links the `fs/promises` runtime module and browser OPFS filesystem
+/// service. The page calls it as every gate the module exports; a runtime
+/// published for an app keeps it in the main module when the entry imports
+/// `fs/promises`, in a side module when only a lazy chunk imports named or
+/// default exports from `fs/promises`, or leaves it out.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_std_fs() {
+    // `black_box`: prevents LTO from devirtualizing the slots and keeping
+    // `runtime::fs` and `filesystem` in a main module published without the gate.
+    FS_REGISTRY.with(|slot| {
+        slot.set(Some(std::hint::black_box(
+            nsh_core::runtime::fs_registry as FsRegistryFn,
+        )));
+    });
+    FS_FACTORY.with(|slot| {
+        slot.set(Some(std::hint::black_box(filesystem::open as FsFactoryFn)));
+    });
+    FS_REPLY.with(|slot| {
+        slot.set(Some(std::hint::black_box(filesystem::reply as FsReplyFn)));
+    });
+}
+
+/// Receives an OPFS operation result and resumes the engine.
+///
+/// # Safety
+/// Both input regions are allocated by `nsh_alloc` and valid for their lengths.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_filesystem_reply(
+    id: u32,
+    p: *const u8,
+    l: usize,
+    bp: *const u8,
+    bl: usize,
+) -> f64 {
+    let Some(reply) = FS_REPLY.with(Cell::get) else {
+        return -1.0;
+    };
+    // SAFETY: guaranteed by the caller.
+    let json = unsafe { string(p, l) };
+    // SAFETY: guaranteed by the caller.
+    let bytes = unsafe { bytes(bp, bl) };
+    reply(id, &json, bytes)
+}
+
+/// Asks the page for the WOFF decoder, which a font needs and this runtime
+/// was published without: it loads the gate's side module (or runs the gate
+/// a module published whole has), then [`nsh_after_gate`]. Fonts registered
+/// until then wait in the core.
+fn request_woff() {
+    ffi::load_data("feature:woff");
+}
+
+#[cfg(feature = "browser-core")]
+type AudioRegistryFn = fn() -> Registry;
+#[cfg(feature = "browser-core")]
+type EncodeAudioFn = fn(&mut encode::Out, u32, &nsh_core::audio::AudioCommand);
+#[cfg(feature = "browser-core")]
+type AudioPayloadFn = fn(&serde_json::Value) -> nsh_core::EventPayload;
+
+#[cfg(feature = "browser-core")]
+thread_local! {
+    static AUDIO_REGISTRY: Cell<Option<AudioRegistryFn>> = const { Cell::new(None) };
+    static ENCODE_AUDIO: Cell<Option<EncodeAudioFn>> = const { Cell::new(None) };
+    static AUDIO_PAYLOAD: Cell<Option<AudioPayloadFn>> = const { Cell::new(None) };
+}
+
+/// Links `Sound` and `AudioPlayer` (`nsh_core::runtime::audio`) together with
+/// the web runtime's audio command encoder and event decoder. The page calls
+/// it, as every gate the module exports; a runtime published for an app keeps
+/// it in the main module when the entry imports `Sound` or `AudioPlayer`, in
+/// a side module when only a lazy chunk does, or leaves it out otherwise.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_audio() {
+    // `black_box`: as in `nsh_feature_shader`, without it LTO calls the one
+    // function each slot ever holds directly and keeps audio in a main module
+    // published without the gate.
+    AUDIO_REGISTRY.with(|s| {
+        s.set(Some(std::hint::black_box(
+            nsh_core::runtime::audio_registry as AudioRegistryFn,
+        )))
+    });
+    ENCODE_AUDIO.with(|s| {
+        s.set(Some(std::hint::black_box(
+            encode::encode_audio as EncodeAudioFn,
+        )))
+    });
+    AUDIO_PAYLOAD.with(|s| {
+        s.set(Some(std::hint::black_box(
+            event::audio_payload as AudioPayloadFn,
+        )))
+    });
+}
+
+/// The gated `Sound` and `AudioPlayer` registry when [`nsh_feature_audio`]
+/// has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn audio_registry() -> Option<Registry> {
+    AUDIO_REGISTRY.with(|s| s.get()).map(|build| build())
+}
+
+/// Encodes an audio command when audio is linked (always in Rust-only apps;
+/// after [`nsh_feature_audio`] in browser apps).
+pub(crate) fn encode_audio_command(
+    out: &mut encode::Out,
+    id: u32,
+    command: &nsh_core::audio::AudioCommand,
+) {
+    #[cfg(feature = "browser-core")]
+    if let Some(encode) = ENCODE_AUDIO.with(|s| s.get()) {
+        encode(out, id, command);
+    }
+    #[cfg(not(feature = "browser-core"))]
+    encode::encode_audio(out, id, command);
+}
+
+/// Decodes an `onAudio` event payload when [`nsh_feature_audio`] has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn decode_audio_payload(value: &serde_json::Value) -> nsh_core::EventPayload {
+    match AUDIO_PAYLOAD.with(|s| s.get()) {
+        Some(decode) => decode(value),
+        None => nsh_core::EventPayload::None,
+    }
 }
 
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls
@@ -490,13 +703,23 @@ impl log::Log for Logger {
 
 static LOGGER: Logger = Logger;
 
-/// Memory for JS to write strings and bytes into.
+/// Memory for JS to write strings and bytes into: freed by
+/// [`nsh_dealloc`], or taken over as a `Vec<u8>` ([`owned`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len.max(1));
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
+    let layout = alloc_layout(len);
+    // SAFETY: the layout is at least one byte.
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
     ptr
+}
+
+/// The layout of [`nsh_alloc`]'s `len` bytes: a `Vec<u8>` of capacity
+/// `len.max(1)`, which [`owned`] rebuilds.
+fn alloc_layout(len: usize) -> std::alloc::Layout {
+    std::alloc::Layout::array::<u8>(len.max(1)).expect("an allocation within the address space")
 }
 
 /// Frees what [`nsh_alloc`] returned.
@@ -507,7 +730,47 @@ pub extern "C" fn nsh_alloc(len: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_dealloc(ptr: *mut u8, len: usize) {
     // SAFETY: the caller passes what `nsh_alloc` returned for `len`.
-    drop(unsafe { Vec::from_raw_parts(ptr, 0, len.max(1)) });
+    unsafe { std::alloc::dealloc(ptr, alloc_layout(len)) };
+}
+
+/// The `len` bytes JS wrote into one [`nsh_alloc`]`(len)`, taken over
+/// without a copy: a file's bytes are as large as the files a pick or a
+/// drop reads, so they stay where JS put them.
+///
+/// # Safety
+///
+/// `ptr` comes from one [`nsh_alloc`]`(len)` call, all `len` bytes written,
+/// and is neither freed nor taken over again.
+unsafe fn owned(ptr: *mut u8, len: usize) -> Vec<u8> {
+    // SAFETY: `nsh_alloc` allocated `ptr` with the global allocator as an
+    // array of `len.max(1)` bytes (`alloc_layout`), the layout of a
+    // `Vec<u8>` of that capacity; the caller wrote `len` of them and hands
+    // the allocation over.
+    unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) }
+}
+
+/// The files `nsh.js` hands over in memory of their own (`withFiles`):
+/// `table..table + count * 8` holds each one's pointer and length as
+/// little-endian `u32`s, in order. Each is taken over ([`owned`]); the
+/// table stays the caller's.
+///
+/// # Safety
+///
+/// `table` is memory from [`nsh_alloc`] holding `count` pairs, each one
+/// an allocation [`owned`] may take over.
+unsafe fn owned_files(table: *const u8, count: usize) -> Vec<Vec<u8>> {
+    // SAFETY: guaranteed by the caller.
+    let table = unsafe { bytes(table, count * 8) };
+    let (pairs, _) = table.as_chunks::<8>();
+    pairs
+        .iter()
+        .map(|&[p0, p1, p2, p3, l0, l1, l2, l3]| {
+            let ptr = u32::from_le_bytes([p0, p1, p2, p3]) as usize as *mut u8;
+            let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+            // SAFETY: guaranteed by the caller.
+            unsafe { owned(ptr, len) }
+        })
+        .collect()
 }
 
 /// # Safety
@@ -767,6 +1030,11 @@ fn init() {
         }));
         // What this module leaves out (the syntaxes) comes from the page.
         nsh_core::runtime_data::set_loader(ffi::load_data);
+        // The WOFF decoder, when a font needs it and the gate has not run.
+        nsh_core::woff::set_requester(request_woff);
+        // URL parsing through the browser's `URL`, so a blank app leaves
+        // `url`, `idna` and ICU's normalization tables out.
+        nsh_core::url_host::set_parser(ffi::parse_url);
         // The parts of `nsh/base` a Rust app makes components of by name.
         #[cfg(feature = "rust-parts")]
         nsh_core::set_part_requester(request_part);
@@ -797,11 +1065,20 @@ pub unsafe extern "C" fn nsh_data(
 
 /// Starts `app` in the page's surface.
 fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limits) -> f64 {
+    // Whatever ran before defined classes for views this app does not have.
+    encode::forget_classes();
     let storage =
         BASE_URL.with(|b| storage::LocalStorage::open(app.app_id(), b.borrow().as_deref()));
-    let namespace = BASE_URL.with(|b| {
-        nsh_engine::local_storage_prefix(app.app_id(), b.borrow().as_deref().unwrap_or(""))
-    });
+    #[cfg(feature = "browser-core")]
+    let filesystem = {
+        let namespace = BASE_URL.with(|b| {
+            nsh_engine::local_storage_prefix(app.app_id(), b.borrow().as_deref().unwrap_or(""))
+        });
+        FS_NAMESPACE.with(|slot| *slot.borrow_mut() = Some(namespace.clone()));
+        open_filesystem(&namespace)
+    };
+    #[cfg(not(feature = "browser-core"))]
+    let filesystem = None;
     #[allow(unused_mut)]
     let mut config = EngineConfig {
         app,
@@ -822,9 +1099,7 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
         data_dir: None,
         // The browser keeps what it downloads in its HTTP cache.
         cache: nsh_engine::CacheOptions::off(),
-        filesystem: Some(std::sync::Arc::new(filesystem::BrowserFileSystem {
-            namespace,
-        })),
+        filesystem,
         storage: Some(storage),
         clock: Default::default(),
         context: Default::default(),
@@ -898,10 +1173,11 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
 /// `nsh_feature_*`, an app UI set's) ran once an app had started, as when
 /// a side module loads before a chunk that needs it: the running engine
 /// and its JavaScript host serve the UI sets as they are now to what is
-/// mounted and imported from then on. `gate` names it (for the log only);
-/// the standard modules and the shader compiler need nothing more, as
-/// their calls read what the gate set. Returns the delay (ms) until
-/// [`nsh_pump`] is due, or -1.
+/// mounted and imported from then on. `gate` names it (for the log and for
+/// gates that need post-load wiring: `nsh_feature_woff` registers waiting
+/// fonts, `nsh_feature_shader` submits waiting shaders on Rust apps, and
+/// `nsh_std_fs` attaches the browser OPFS filesystem before extending
+/// registries). Returns the delay (ms) until [`nsh_pump`] is due, or -1.
 ///
 /// # Safety
 ///
@@ -910,6 +1186,14 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
 pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
     // SAFETY: guaranteed by the caller.
     let gate = unsafe { string(ptr, len) };
+    // The fonts that waited for the WOFF decoder (`request_woff`): the core
+    // registers them now, or refuses them when the decoder did not load.
+    if gate == "nsh_feature_woff" {
+        if nsh_core::woff::take_request() {
+            return send(|app| app.control.fonts_changed());
+        }
+        return pump();
+    }
     // A Rust app's shaders that waited for their gate (`shader::note`).
     #[cfg(feature = "rust-parts")]
     if gate == "nsh_feature_shader" {
@@ -919,7 +1203,7 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
             for item in &waiting {
                 encode::encode(&mut out, item);
             }
-            ffi::submit(&out.finish());
+            queue_submit(out);
         }
         return pump();
     }
@@ -928,6 +1212,12 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
         return pump();
     }
     log::debug!(target: "nsh::perf", "{gate} registered after the app started");
+    // Attach the browser OPFS filesystem to the running host when `nsh_std_fs`
+    // loads lazily in a side module.
+    #[cfg(feature = "browser-core")]
+    if gate == "nsh_std_fs" {
+        browser::set_filesystem(open_current_filesystem());
+    }
     let sets = ui_sets();
     APP.with(|a| {
         if let Some(app) = a.borrow_mut().as_mut() {
@@ -1043,7 +1333,10 @@ pub extern "C" fn nsh_test_start() {
 /// `ptr`) from the app's model: the answer's length in bytes, its JSON at
 /// [`nsh_test_answer_ptr`]: `{"done": value}`, `{"failed": message}`, or
 /// `{"page": true}` when the page's views answer it (where a view is, the
-/// viewport, an input's text, a dialog's buttons).
+/// viewport, an input's text, a dialog's buttons). A clock step runs the
+/// engine first (a wait's, on a manual clock), so the page calls this
+/// under its guard against re-entering the engine (`call` in `nsh.js`):
+/// the batch it applies asks the engine for more (a screen's size, a focus).
 ///
 /// # Safety
 ///
@@ -1157,13 +1450,29 @@ pub extern "C" fn nsh_test_answer_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_stop() {
     APP.with(|a| a.borrow_mut().take());
+    encode::forget_classes();
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());
+    PENDING_SUBMITS.with(|p| p.borrow_mut().clear());
+    #[cfg(feature = "browser-core")]
+    FS_NAMESPACE.with(|n| n.borrow_mut().take());
+}
+
+/// Holds an encoded pre-pump DOM batch until [`flush`] so [`pump`] finishes
+/// all text measurements before the page's DOM is mutated.
+fn queue_submit(out: Out) {
+    if !out.is_empty() {
+        PENDING_SUBMITS.with(|p| p.borrow_mut().push(out.finish()));
+    }
 }
 
 /// Applies the submitted batches: animation items to the animator, the
 /// rest to the DOM.
 fn flush() {
+    let pending = PENDING_SUBMITS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for batch in &pending {
+        ffi::submit(batch);
+    }
     let batches = BATCHES.with(|b| std::mem::take(&mut *b.borrow_mut()));
     if batches.is_empty() {
         request_frames();
@@ -1207,9 +1516,9 @@ fn flush() {
         for uri in app.inline_images.prune() {
             ffi::release_image(&uri);
         }
-        // Bound properties follow the styles just applied: all of them, so
-        // what the batch inserted gets its values.
-        app.animation.outputs(&mut out, true);
+        // Bound properties follow the styles just applied: only changed,
+        // newly bound, restyled, or re-inserted views emit outputs.
+        app.animation.outputs(&mut out, false);
         if !out.is_empty() {
             ffi::submit(&out.finish());
         }
@@ -1287,9 +1596,7 @@ pub extern "C" fn nsh_frame(now: f64, drawn: u32) -> f64 {
             app.animation.tick(now / 1000.0, drawn != 0);
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
             finish_animations(app);
         }
         if std::mem::take(&mut app.js_frame) {
@@ -1344,30 +1651,28 @@ pub unsafe extern "C" fn nsh_event(
 }
 
 /// `onPaste` of input `id`: what the user pasted, as JSON `{ text, files:
-/// [{ name, type, size, read }], uris }` and the bytes of the files read
-/// one after the other (they never cross as JS strings); a file with
-/// `read: false` is larger than the input's `pasteMaxSize`.
+/// [{ name, type, size, read }], uris }`, and the bytes of the files read,
+/// in order, each in memory of its own taken over ([`owned_files`]: they
+/// never cross as JS strings, nor joined); a file with `read: false` is
+/// larger than the input's `pasteMaxSize`.
 ///
 /// # Safety
 ///
-/// `ptr..ptr + len` and `data..data + data_len` are memory from
-/// [`nsh_alloc`].
+/// `ptr..ptr + len` is memory from [`nsh_alloc`]; `files` and `count` are
+/// as [`owned_files`] takes them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_paste(
     id: u32,
     ptr: *const u8,
     len: usize,
-    data: *const u8,
-    data_len: usize,
+    files: *const u8,
+    count: usize,
 ) -> f64 {
+    // Taken over first: whatever the JSON says, every file is freed.
+    // SAFETY: guaranteed by the caller.
+    let mut read = unsafe { owned_files(files, count) }.into_iter();
     // SAFETY: guaranteed by the caller.
     let json = unsafe { string(ptr, len) };
-    // SAFETY: guaranteed by the caller.
-    let bytes: &[u8] = if data_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(data, data_len) }
-    };
     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
     let text = |v: &serde_json::Value, k: &str| {
         v.get(k)
@@ -1377,7 +1682,6 @@ pub unsafe extern "C" fn nsh_paste(
     };
     let mut paste = nsh_core::PasteEvent::new(text(&value, "text"));
     paste.html = text(&value, "html");
-    let mut at = 0usize;
     for file in value
         .get("files")
         .and_then(|f| f.as_array())
@@ -1394,15 +1698,13 @@ pub unsafe extern "C" fn nsh_paste(
             ));
             continue;
         }
-        let size = size as usize;
-        let Some(part) = bytes.get(at..at + size) else {
+        let Some(data) = read.next() else {
             break;
         };
-        at += size;
         paste.files.push(nsh_core::PastedFile::new(
             text(file, "name"),
             text(file, "type"),
-            part.to_vec(),
+            data,
         ));
     }
     paste.uris = value
@@ -1418,103 +1720,36 @@ pub unsafe extern "C" fn nsh_paste(
     })
 }
 
-/// A file drag over view `id` (`kind` 0: `onFileDragEnter`, 1:
+/// A file or web-link drag over view `id` (`kind` 0: `onFileDragEnter`, 1:
 /// `onFileDrop`): JSON `{ mimeTypes, x, y, files: [{ name, type, size,
-/// read, lastModified }] }` and the read files' bytes one after the other.
-/// The Web hands over contents, never paths: `uris` stays empty.
+/// read, lastModified }], links?, entered? }`, and the read files' bytes, in
+/// order, each in memory of its own taken over ([`owned_files`]).
+/// The Web hands over contents and web links, never local paths: `uris` stays
+/// empty.
 ///
 /// # Safety
 ///
-/// `ptr..ptr + len` and `data..data + data_len` are memory from
-/// [`nsh_alloc`].
+/// `ptr..ptr + len` is memory from [`nsh_alloc`]; `files` and `count` are
+/// as [`owned_files`] takes them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_file_drop(
     id: u32,
     kind: u32,
     ptr: *const u8,
     len: usize,
-    data: *const u8,
-    data_len: usize,
+    files: *const u8,
+    count: usize,
 ) -> f64 {
+    // Taken over first: whatever the JSON says, every file is freed.
+    // SAFETY: guaranteed by the caller.
+    let read = unsafe { owned_files(files, count) };
     // SAFETY: guaranteed by the caller.
     let json = unsafe { string(ptr, len) };
-    // SAFETY: guaranteed by the caller.
-    let bytes: &[u8] = if data_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(data, data_len) }
-    };
     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-    let (files, mime_types, page_position) = file_contents(&value, bytes);
-    let (kind, page_position) = match kind {
-        0 => (EventKind::FileDragEnter, None),
-        _ => (EventKind::FileDrop, Some(page_position)),
+    let Some((kind, payload)) = event::file_drop(kind == 0, &value, read) else {
+        return pump();
     };
-    let contents = nsh_core::FileContents::new(files, mime_types, page_position);
-    send(|app| {
-        app.control
-            .dispatch_event(id, kind, EventPayload::FileContents(Box::new(contents)))
-    })
-}
-
-/// The files, types and drop point of [`nsh_file_drop`]'s JSON over `bytes`.
-fn file_contents(
-    value: &serde_json::Value,
-    bytes: &[u8],
-) -> (
-    Vec<nsh_core::picker::PickedFile>,
-    Vec<String>,
-    nsh_core::geometry::Point<Points>,
-) {
-    let text = |v: &serde_json::Value, k: &str| {
-        v.get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let num = |v: &serde_json::Value, k: &str| v.get(k).and_then(|n| n.as_f64()).unwrap_or(0.0);
-    let mut files = Vec::new();
-    let mut at = 0usize;
-    for file in value
-        .get("files")
-        .and_then(|f| f.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let size = num(file, "size").max(0.0) as u64;
-        let read = file.get("read").and_then(|r| r.as_bool()).unwrap_or(false);
-        let mut picked = if read {
-            let Some(part) = bytes.get(at..at + size as usize) else {
-                break;
-            };
-            at += size as usize;
-            nsh_core::picker::PickedFile::new(
-                text(file, "name"),
-                text(file, "type"),
-                nsh_core::ImageData::new(part.to_vec()),
-            )
-        } else {
-            nsh_core::picker::PickedFile::too_large(text(file, "name"), text(file, "type"), size)
-        };
-        let modified = num(file, "lastModified");
-        if modified.is_finite() && modified > 0.0 {
-            picked.last_modified =
-                Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(modified as u64));
-        }
-        files.push(picked);
-    }
-    let mime_types = value
-        .get("mimeTypes")
-        .and_then(|m| m.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m.as_str().map(str::to_owned))
-        .collect();
-    let at = nsh_core::geometry::point(
-        Points(num(value, "x") as f32),
-        Points(num(value, "y") as f32),
-    );
-    (files, mime_types, at)
+    send(|app| app.control.dispatch_event(id, kind, payload))
 }
 
 thread_local! {
@@ -1522,13 +1757,15 @@ thread_local! {
     static PICKED: RefCell<Vec<nsh_core::picker::PickedFile>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A file picked for the pick `nsh.js` is answering (`Picker.pickImages`):
-/// its name, its type, its bytes, its size in pixels (0: unknown) and when
-/// it was last changed (ms since the Unix epoch). [`nsh_picked`] sends them.
+/// A file picked for the pick `nsh.js` is answering (`Picker.pickImages`,
+/// `Picker.pickFiles`): its name, its type, its bytes (taken over,
+/// [`owned`]), its size in pixels (0: unknown) and when it was last changed
+/// (ms since the Unix epoch). [`nsh_picked`] sends them.
 ///
 /// # Safety
 ///
-/// The three ranges are memory from [`nsh_alloc`].
+/// The name and type are memory from [`nsh_alloc`]; `ptr` and `len` are
+/// as [`owned`] takes them.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn nsh_picked_file(
@@ -1536,7 +1773,7 @@ pub unsafe extern "C" fn nsh_picked_file(
     name_len: usize,
     mime: *const u8,
     mime_len: usize,
-    ptr: *const u8,
+    ptr: *mut u8,
     len: usize,
     width: u32,
     height: u32,
@@ -1547,7 +1784,7 @@ pub unsafe extern "C" fn nsh_picked_file(
         (
             string(name, name_len),
             string(mime, mime_len),
-            bytes(ptr, len).to_vec(),
+            owned(ptr, len),
         )
     };
     let mut file = nsh_core::picker::PickedFile::new(name, mime, nsh_core::ImageData::new(data));
@@ -1969,8 +2206,9 @@ pub unsafe extern "C" fn nsh_key_typed_command(id: u32, text: *const u8, text_le
 /// `captureKeys`, the raw logical key `KeyboardEvent.key` names (`"A"`,
 /// `"é"`, `"ArrowLeft"`), and the DOM's own `KeyboardEvent.code` (`"KeyA"`,
 /// `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none), with
-/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta and `repeat` for an
-/// auto-repeat.
+/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, `repeat` for an
+/// auto-repeat and `time`, the event's `timeStamp` (milliseconds since the
+/// page's time origin, the clock of the touches' time).
 ///
 /// The core builds the event, decides from the mounted `captureKeys` rules
 /// of `id` and its enabled ancestors whether the policy took this
@@ -1999,6 +2237,7 @@ pub unsafe extern "C" fn nsh_key_event(
     code_len: usize,
     modifiers: u32,
     repeat: u32,
+    time: f64,
 ) -> f64 {
     // SAFETY: guaranteed by the caller.
     let key = unsafe { string(key, key_len) };
@@ -2017,6 +2256,7 @@ pub unsafe extern "C" fn nsh_key_event(
     event.code = nsh_core::element::SharedString::from(code);
     event.modifiers = modifiers;
     event.repeat = repeat != 0;
+    event.timestamp = time;
     let kind = if down != 0 {
         EventKind::KeyDown
     } else {
@@ -2069,9 +2309,7 @@ pub extern "C" fn nsh_scroll(id: u32, x: f32, y: f32, applied: u32) -> f64 {
         if app.animation.scrolled(id, x, y) {
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
         }
         app.control.scroll(id, point(px(x), px(y)), applied);
     })
@@ -2125,9 +2363,7 @@ pub extern "C" fn nsh_pull(id: u32, distance: f32) -> f64 {
         if app.animation.pulled(id, distance) {
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
         }
     })
 }
@@ -2178,9 +2414,7 @@ pub extern "C" fn nsh_pan(
         }
         let mut out = Out::new();
         app.animation.outputs(&mut out, false);
-        if !out.is_empty() {
-            ffi::submit(&out.finish());
-        }
+        queue_submit(out);
         let (value_x, value_y) = app.animation.pan_values(id);
         let origin = point(Points(ox), Points(oy));
         let payload = if phase == 3 {
@@ -2223,9 +2457,7 @@ pub extern "C" fn nsh_transform_gesture(id: u32, rotation: u32, phase: u32, amou
         }
         let mut out = Out::new();
         app.animation.outputs(&mut out, false);
-        if !out.is_empty() {
-            ffi::submit(&out.finish());
-        }
+        queue_submit(out);
         let key = if rotation { "rotation" } else { "scale" };
         let payload = EventPayload::Map(vec![
             (key, PayloadValue::Number(amount as f64)),

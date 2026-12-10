@@ -111,6 +111,21 @@ test("randomFill with a callback fills a whole ArrayBuffer", async () => {
   assert.ok(new Uint8Array(target).some(byte => byte !== 0));
 });
 
+test("randomUUID makes a version 4 UUID without a browser randomUUID", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  let next = 0;
+  Object.defineProperty(globalThis, "crypto", {
+    configurable: true,
+    value: { getRandomValues(target) { for (let i = 0; i < target.length; i++) target[i] = next++; return target; } },
+  });
+  try {
+    const { crypto } = setup();
+    assert.match(crypto.randomUUID(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  } finally {
+    Object.defineProperty(globalThis, "crypto", descriptor);
+  }
+});
+
 test("a hash update still decodes a string with an encoding", () => {
   assertBytes(hashUpdate("6869", "hex"), [0x68, 0x69]);
 });

@@ -233,6 +233,15 @@ impl AudioBackend for FakeAudio {
                     call.command = "close";
                     s.players.remove(&id);
                 }
+                // As the native platforms but Android: a URL (a MediaStore
+                // item) is not read here. Answered, so the load ends.
+                AudioCommand::LoadUrl { .. } => {
+                    events.send(AudioEvent::Failed {
+                        error: AudioError::NotSupported,
+                        message: "sounds are loaded from their bytes here".into(),
+                    });
+                    return;
+                }
                 other => {
                     log::warn!("the fake speaker does not know {other:?}");
                     return;

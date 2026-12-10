@@ -14,7 +14,7 @@ workspace = true
 [features]
 default = ["editor", "highlight", "plot", "rich-editor", "term"]
 # `Editor` and `DiffView`, which draws with the Editor's text measure.
-editor = ["dep:ropey", "dep:imara-diff", "dep:unicode-linebreak"]
+editor = ["dep:ropey", "dep:imara-diff", "dep:unicode-linebreak", "dep:regex-cursor", "dep:regex-syntax"]
 # `RichEditor` and its schema, session and plugin classes.
 rich-editor = []
 # `Terminal` and its emulator on `vte` (pure Rust, no C).
@@ -46,6 +46,8 @@ markdown.workspace = true
 html5ever.workspace = true
 markup5ever_rcdom.workspace = true
 regex.workspace = true
+regex-cursor = { workspace = true, optional = true }
+regex-syntax = { workspace = true, optional = true }
 ropey = { workspace = true, optional = true }
 unicode-segmentation.workspace = true
 unicode-linebreak = { workspace = true, optional = true }
@@ -74,8 +76,9 @@ syntect = { workspace = true, optional = true, features = ["regex-onig"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt"] }
-# The declarations tests read the specs' text (nsh-core `declarations`).
-nsh-core = { workspace = true, features = ["declarations"] }
+# The declarations tests read the specs' text (nsh-core `declarations`), and
+# dock/layout tests exercise terminal cell-grid layout (`terminal-layout`).
+nsh-core = { workspace = true, features = ["declarations", "terminal-layout"] }
 # The components' tests run them headless (`tests/base`), without QuickJS.
 # Path only, unlike the workspace's entries: `cargo publish` drops a
 # dev-dependency without a version, and these two depend on nsh-js, which

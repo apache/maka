@@ -208,8 +208,7 @@ export function StorageSettings(props: {
   onOpenStageUri?: (uri: string) => boolean;
 }) {
   const owner = props.owner;
-  const openStageUri = (uri: string) =>
-    props.onOpenStageUri ? props.onOpenStageUri(uri) : (props.runtime?.openStageUri(uri) ?? false);
+  const openStageUri = props.onOpenStageUri;
   return (
     <>
       <If
@@ -1096,7 +1095,7 @@ function SearchMemoryDetail(props: { owner: StorageSettingsOwner }) {
 function PluginStorageDetail(props: {
   owner: StorageSettingsOwner;
   runtime: UiRuntime<JSX.Element>;
-  onOpenStageUri: (uri: string) => boolean;
+  onOpenStageUri?: (uri: string) => boolean;
 }) {
   const selected = props.owner.selectedPlugin()!;
   return props.runtime.renderView(
@@ -1105,7 +1104,7 @@ function PluginStorageDetail(props: {
     {
       packageId: selected.packageId,
       refreshOverview: props.owner.refreshOverviewSilently,
-      openStageUri: props.onOpenStageUri,
+      ...(props.onOpenStageUri ? { openStageUri: props.onOpenStageUri } : {}),
     },
     {
       loading: () => (

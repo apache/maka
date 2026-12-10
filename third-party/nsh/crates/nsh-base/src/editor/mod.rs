@@ -633,7 +633,8 @@ impl EditorApi {
         }
     }
 
-    /// Scrolls line `line` (from 0) into view.
+    /// Scrolls line `line` (from 0) into view: before the first layout,
+    /// once the editor has a size.
     pub fn scroll_to_line(&self, line: u32) {
         if self.has_line("scrollToLine", line) {
             self.ed.scroll_to_line(line as usize);
@@ -699,13 +700,15 @@ impl EditorApi {
     }
 
     /// Scrolls `position` into view (unfolding what hides it), in the
-    /// middle of the viewport with `center`.
+    /// middle of the viewport with `center`: before the first layout, once
+    /// the editor has a size.
     pub fn reveal_position(&self, position: EditorPosition, center: bool) {
         self.ed.reveal_position(position, center);
     }
 
     /// Puts the caret at the start of line `line` (from 0) and scrolls it
-    /// to the middle of the viewport.
+    /// to the middle of the viewport (before the first layout, once the
+    /// editor has a size).
     pub fn go_to_line(&self, line: u32) {
         if self.has_line("goToLine", line) {
             self.ed.go_to_line(line);

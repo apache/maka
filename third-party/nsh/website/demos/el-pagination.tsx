@@ -8,8 +8,9 @@ import { desktop, Log, Panel, Segmented, Split, ui, wide, sectionSurface, pagina
 // dark text, with `transition-colors`, still with reduced motion; the ends
 // dimmed; 44 points tall on a touch screen, outlined in the compact pager),
 // and `paginationArrows` draws Previous and Next as chevrons, so each pager
-// fits one line of a phone. Five pages show in a narrow frame, seven in a
-// wide one.
+// fits one line of a phone. A wide frame shows seven pages; a narrow one
+// (a phone) shows no page numbers, only Previous, "Page n of N" and Next,
+// so the pager never wraps.
 const itemClass = paginationItemClass();
 
 const total = 238;
@@ -45,8 +46,8 @@ function App() {
         }
       >
         <View style={{ ...sectionSurface({ padded: true }), gap: 14 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-            <Text style={{ fontSize: 13, color: ui().muted }}>{`Showing ${first()}–${last()} of ${total} results`}</Text>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text style={{ flexShrink: 1, numberOfLines: 1, fontSize: 13, color: ui().muted }}>{`Showing ${first()}–${last()} of ${total} results`}</Text>
             <Segmented
               options={["10", "25"] as const}
               value={perPage()}
@@ -57,18 +58,35 @@ function App() {
               }}
             />
           </View>
-          <Pagination
-            page={page()}
-            totalPages={pages()}
-            visiblePages={wide() ? 7 : 5}
-            accessibilityLabel="Search results pages"
-            previousAccessibilityLabel="Previous"
-            nextAccessibilityLabel="Next"
-            class="gap-1 flex-wrap"
-            itemClass={itemClass}
-            renderItem={paginationArrows}
-            onChange={({ page: next }) => changed(next)}
-          />
+          {wide() ? (
+            <Pagination
+              page={page()}
+              totalPages={pages()}
+              visiblePages={7}
+              accessibilityLabel="Search results pages"
+              previousAccessibilityLabel="Previous"
+              nextAccessibilityLabel="Next"
+              class="gap-1"
+              itemClass={itemClass}
+              renderItem={paginationArrows}
+              onChange={({ page: next }) => changed(next)}
+            />
+          ) : (
+            <Pagination
+              compact
+              page={page()}
+              totalPages={pages()}
+              accessibilityLabel="Search results pages"
+              previousAccessibilityLabel="Previous"
+              nextAccessibilityLabel="Next"
+              class="items-center justify-between"
+              itemClass={paginationItemClass({ outlined: true })}
+              renderItem={paginationArrows}
+              onChange={({ page: next }) => changed(next)}
+            >
+              <Text style={{ fontSize: 13, color: ui().muted, fontVariant: ["tabular-nums"] }}>{`Page ${page()} of ${pages()}`}</Text>
+            </Pagination>
+          )}
           <View style={{ height: 1, backgroundColor: ui().line }} />
           <Pagination
             compact

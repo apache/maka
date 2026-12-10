@@ -402,7 +402,13 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                 continue;
             }
             if (capture != null) capture.sampleWebViews(child);
-            child.draw(canvas);
+            // `View.draw` leaves out the child's render node and with it its outline clip (`Decor.drawClipped`).
+            Decor.drawnWithoutNode = child;
+            try {
+                child.draw(canvas);
+            } finally {
+                Decor.drawnWithoutNode = null;
+            }
             canvas.restoreToCount(save);
         }
     }

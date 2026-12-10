@@ -277,7 +277,7 @@ pub(crate) fn write_icon(icon: &Path, to: &Path) -> anyhow::Result<()> {
     let image = if image.width() == ICON_SIZE && image.height() == ICON_SIZE {
         image
     } else {
-        image.resize_exact(ICON_SIZE, ICON_SIZE, image::imageops::FilterType::Lanczos3)
+        crate::icon_resize::resize_exact(&image, ICON_SIZE, ICON_SIZE).into()
     };
     image
         .save_with_format(to, image::ImageFormat::Png)

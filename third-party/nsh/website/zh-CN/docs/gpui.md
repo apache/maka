@@ -95,7 +95,7 @@ gpui_platform::application().run(|cx| {
             view
         })
     })
-    .unwrap();
+    .detach();
 });
 ```
 
@@ -127,7 +127,8 @@ view.read(cx).load(App::Js(Bundle::source(code)));
 `load` 之前或之后调用。`open_app_window` 和 `run_app` 会忽略 `inline_root`。
 
 - `open_app_window(source, options, cx)` 在运行中的 GPUI 应用里打开一个带 `AppView` 的宿主窗口，并在第一帧之前应用
-  nsh.json 中 `window` 的设置。普通 JS 根视图会在隐式的第一个窗口中显示（[应用宿主与第一个窗口](../modules/nsh-desktop.md#应用宿主与第一个窗口)）。
+  nsh.json 中 `window` 的设置。与 GPUI 的 `App::open_window` 一样，它返回一个带窗口句柄的 `Task`：等待它，或调用
+  `detach()` 在不需要句柄时打开窗口。普通 JS 根视图会在隐式的第一个窗口中显示（[应用宿主与第一个窗口](../modules/nsh-desktop.md#应用宿主与第一个窗口)）。
   GPUI 的宿主窗口仍然沿用旧的主窗口模型，不是 v2 的隐藏宿主。在 Linux 上，空白的宿主窗口会先于应用窗口显示。
   旧的 `"defaultVisible"` 键会被忽略并给出警告。该后端待平台验证。
 - `run_app(source, options)` 启动 GPUI，在一个窗口中运行一个应用直到窗口关闭（开发宿主就是这样做的）。

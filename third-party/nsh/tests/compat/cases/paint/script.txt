@@ -218,10 +218,16 @@ style id:cursor-row-resize cursor row-resize
 style id:cursor-none cursor none
 style id:cursor-nwse-resize cursor nwse-resize
 style id:cursor-nesw-resize cursor nesw-resize
-style id:cursor-nw-resize cursor nwse-resize
-style id:cursor-se-resize cursor nwse-resize
-style id:cursor-ne-resize cursor nesw-resize
-style id:cursor-sw-resize cursor nesw-resize
+style id:cursor-nw-resize cursor nw-resize
+style id:cursor-se-resize cursor se-resize
+style id:cursor-ne-resize cursor ne-resize
+style id:cursor-sw-resize cursor sw-resize
+style id:cursor-ew-resize cursor ew-resize
+style id:cursor-ns-resize cursor ns-resize
+style id:cursor-n-resize cursor n-resize
+style id:cursor-e-resize cursor e-resize
+style id:cursor-s-resize cursor s-resize
+style id:cursor-w-resize cursor w-resize
 style id:cursor-class-nwse cursor nwse-resize
 style id:cursor-class-nesw cursor nesw-resize
 style id:cursor-dynamic cursor crosshair
@@ -371,10 +377,10 @@ covers [styles] textShadow
 tap id:case-paint-text
 expect Plain
 frame id:plain 0 64 39 17
-frame id:big 0 81 53 39
+frame id:big 0 81 53 38
 style id:big fontSize 32
-frame id:tall 0 120 22 30
-frame id:tall-two 0 150 40 40
+frame id:tall 0 119 22 30
+frame id:tall-two 0 149 40 40
 style id:tall fontSize 10
 style id:tall lineHeight 30
 style id:tall-two lineHeight 20
@@ -387,6 +393,8 @@ style id:upright fontStyle normal
 style id:variant fontVariant small-caps, tabular-nums
 style id:variant-old fontVariant oldstyle-nums, proportional-nums
 style id:variant-lining fontVariant lining-nums
+style id:variant-lining fontFeatureSettings "liga" 0, "ss01" 2
+style id:features-class fontFeatureSettings "liga" 0, "ss01" 2
 style id:underline textDecorationLine underline
 style id:underline textDecorationColor #ff3b30ff
 style id:struck textDecorationLine line-through
@@ -450,14 +458,16 @@ style span:inner color #007affff
 # A hidden span keeps its characters and their place: as wide as shown.
 expect Seen unseen words
 # The mixed spans above use the largest font (20) and line height (24): three lines.
-frame id:spans 0 947 390 72
-frame id:hidden-span 0 1019 131 17
-frame id:shown-span 0 1036 131 17
+frame id:spans 0 940 390 72
+frame id:hidden-span 0 1012 131 17
+frame id:shown-span 0 1029 131 17
+expect Lighter default
 style span:inner fontSize 16
 covers [styles] fontFamily
 covers [styles] fontSize
 covers [styles] fontStyle
 covers [styles] fontVariant
+covers [styles] fontFeatureSettings
 covers [styles] letterSpacing
 covers [styles] lineHeight
 covers [styles] textAlign
@@ -477,7 +487,7 @@ expect Indented
 frame id:indent 0 64 73.6 16.8
 frame id:indent-em 0 80.8 108 24
 # A box 100 wide leaves the first line 80 for its 107.8 of text: two lines.
-frame id:indent-wrap 0 104.8 100 33.6
+frame id:indent-wrap 0 105 100 33
 covers [styles] textIndent
 # state-styles
 tap id:case-state-styles

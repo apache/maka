@@ -238,6 +238,10 @@ style id:material-surface glassTintColor #00ff0040
 tap id:tint-clear
 nostyle id:material-surface glassTintColor
 style id:material-surface glassEffect regular
+tap id:interactive-on
+style id:material-surface glassEffect regular interactive
+tap id:interactive-off
+style id:material-surface glassEffect regular
 covers [props] macos
 covers [props] macos.backdrop
 covers [styles] glassTintColor

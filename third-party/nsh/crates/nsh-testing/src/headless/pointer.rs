@@ -444,7 +444,9 @@ impl Headless {
     fn finger_touch(&mut self, phase: TouchPhase, finger: &Finger, activated: Option<NodeId>) {
         let event = TouchEvent {
             phase,
-            timestamp: finger.time,
+            // The app's clock now, as keys are timed: a drag's frames move
+            // it, and on the system's clock they take what they take.
+            timestamp: self.event_time(self.clock.now()),
             points: vec![TouchPoint {
                 id: 1,
                 target: finger.target,
@@ -728,7 +730,7 @@ impl Headless {
         let target = match self.screen.receives_pointer(target) {
             true => target,
             false => {
-                let hit = self.screen.hit_pointer(at, self.screen.window_of(target));
+                let hit = self.screen.hit_pointer_at(at, target);
                 match self.screen.chain(target).contains(&hit) {
                     true => target,
                     false => hit,

@@ -512,7 +512,11 @@ fn member_def(f: &ImplItemFn, class: &str) -> syn::Result<TokenStream2> {
                 #(#overload_refs)*
             },
             call: #call,
-            overloads: &[#(#overloads),*],
+            overloads: if #ui::DECLARATIONS {
+                &[#(#overloads),*]
+            } else {
+                &[]
+            },
         }
     })
 }

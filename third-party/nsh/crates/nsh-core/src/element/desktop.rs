@@ -1486,7 +1486,9 @@ impl MenuItem {
     /// On a keystroke that is not one, as TS's menus throw.
     #[track_caller]
     pub fn shortcut(mut self, keystroke: &str) -> Self {
-        if let Err(e) = Shortcut::parse(keystroke, false) {
+        // `mod` reads as the platform reads it (Command on macOS), as the
+        // menu and the keymap do: `ctrl+mod+s` is valid there (#5219).
+        if let Err(e) = Shortcut::parse(keystroke, cfg!(target_os = "macos")) {
             panic!("MenuItem::shortcut: {e}");
         }
         self.shortcut = Some(keystroke.into());
@@ -1723,10 +1725,12 @@ pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
 }
 
 /// Shows a context menu of `items` at the pointer (TS: `Menu.popup`). The
-/// chosen item's [`MenuItem::on_select`] runs under the current owner. The
-/// answer comes once the menu closes, chosen or dismissed (at once off
-/// desktops), so a button that opened it can look pressed until then; it
-/// need not be awaited.
+/// chosen item's [`MenuItem::on_select`] runs under the current owner; the
+/// menu closes, nothing chosen, if that owner goes while it is open (show
+/// it under a wider owner to keep it across a refresh of the view that
+/// opened it). The answer comes once the menu closes, chosen or dismissed
+/// (at once off desktops), so a button that opened it can look pressed
+/// until then; it need not be awaited.
 pub fn popup_menu(items: Vec<MenuItem>) -> Answer<()> {
     popup(items, None)
 }
@@ -1772,8 +1776,18 @@ fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>) -> Answer<()> {
             let mut m = menus.borrow_mut();
             if m.popup_generation == generation {
                 let old = std::mem::take(&mut m.popup);
+                // Still open: its choices can no longer run, so it closes
+                // rather than stay on screen, inert (#4484).
+                let open = m.closed.is_some();
+                m.settle_popup();
                 drop(m);
                 drop(old);
+                if open {
+                    super::ambient::act_if_running(super::task::Action::Command(
+                        crate::ROOT_ID,
+                        Command::Desktop(Box::new(DesktopCommand::ClosePopupMenu)),
+                    ));
+                }
             }
         }
     });
@@ -2045,6 +2059,18 @@ fn unregister_where(remove: impl Fn(&super::menus::Global) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mod` is Command on macOS, so `ctrl+mod+s` is Control-Command-S
+    /// there; elsewhere it is Control twice (#5219).
+    #[test]
+    fn menu_shortcut_reads_mod_as_the_platform_does() {
+        let item = || MenuItem::new("Sidebar").shortcut("ctrl+mod+s");
+        if cfg!(target_os = "macos") {
+            assert_eq!(item().shortcut.as_deref(), Some("ctrl+mod+s"));
+        } else {
+            assert!(std::panic::catch_unwind(item).is_err());
+        }
+    }
 
     /// A keystroke that is not one answers `false` where the call was
     /// made, instead of ending the component that took it from user

@@ -23,7 +23,9 @@ mod client;
 pub mod discovery;
 mod execution;
 mod lifecycle;
+mod local_peers;
 pub mod startup;
+pub use local_peers::call_root_client;
 pub mod websocket;
 pub use access::{Pairing, PeerPairingInvite, PeerPairingOptions, PeerPairingReceipt};
 pub mod protocol;
@@ -119,6 +121,7 @@ pub struct Host {
     access_grant: Mutex<String>,
     device_grant: String,
     root_ingress_grant: Option<RootIngressGrant>,
+    local_peers: Arc<local_peers::LocalPeerRouter>,
     access_gate: tokio::sync::Mutex<()>,
     native_relays: Mutex<Vec<RelayEndpoint>>,
     remote_access: remote_access::Runtime,
@@ -235,7 +238,7 @@ impl Host {
     pub async fn open_loaded_with_cleanup(
         store: Arc<RootStore>,
         loaded: maka_event_log::applications::LoadedDeployment,
-        native: NativeRegistry,
+        mut native: NativeRegistry,
         scripts: Option<Arc<dyn super::backend::Factory>>,
         configuration: Configuration,
         options: Options,
@@ -290,6 +293,13 @@ impl Host {
                     })?,
             ));
             let access = access_owner.as_ref().expect("configuration opened").clone();
+            let local_peers = Arc::new(local_peers::LocalPeerRouter::new());
+            if let Some(inner) = native.root_router.take() {
+                native.root_router = Some(local_peers::CombinedRootRouter::new(
+                    local_peers.clone(),
+                    inner,
+                ));
+            }
             let root_ingress_grant = native
                 .root_router
                 .as_ref()
@@ -324,6 +334,7 @@ impl Host {
                 access_grant: Mutex::new(access_grant),
                 device_grant,
                 root_ingress_grant,
+                local_peers,
                 access_gate: tokio::sync::Mutex::new(()),
                 native_relays: Mutex::new(Vec::new()),
                 remote_access: remote_access::Runtime::default(),
@@ -946,6 +957,33 @@ impl Host {
                 )
                 .await
             }
+            Request::AttachLocalPeer {
+                root_id,
+                name,
+                initiator,
+            } => {
+                authority.local()?;
+                if self.root_ingress_grant.is_none() {
+                    return Err("Cross-Root ingress is unavailable on this Host".into());
+                }
+                if root_id.is_empty() || root_id == self.root_id() {
+                    return Err("invalid co-located peer Root ID".into());
+                }
+                let name = name.trim().to_owned();
+                if name.is_empty() {
+                    return Err("co-located peer name cannot be empty".into());
+                }
+                wire::write(&mut output, &Response::LocalPeerAttached).await?;
+                tokio::io::AsyncWriteExt::flush(&mut output)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let stream = tokio::io::join(input.inner, output);
+                self.local_peers
+                    .clone()
+                    .run_link(self.clone(), root_id, name, initiator, stream)
+                    .await;
+                Ok(())
+            }
             Request::Retire {
                 interrupt,
                 allow_idle_connections,
@@ -1021,7 +1059,8 @@ impl Host {
                     Principal::AuthenticatedPeer {
                         grant: PeerGrant::Root(root),
                         ..
-                    } => Some(root),
+                    }
+                    | Principal::CoLocatedRoot { root_id: root, .. } => Some(root),
                     _ => None,
                 };
                 let (mode, peer, endpoints, consumers, source, ui, parent) = match request {
@@ -1367,7 +1406,10 @@ impl Host {
                 // Give a reading peer the reason before closing the anchor,
                 // but an unreading peer must not hold up session cleanup.
                 let mut output = Some(output);
-                let is_peer = matches!(authority, Authority::AuthenticatedPeer { .. });
+                let is_peer = matches!(
+                    authority,
+                    Authority::AuthenticatedPeer { .. } | Authority::CoLocatedRoot { .. }
+                );
                 let peer_half_close = matches!(result, Ok(AnchorExit::PeerEof));
                 let drop_peer_output = is_peer
                     && (session.revoked.load(Ordering::Acquire)
@@ -1541,6 +1583,7 @@ impl Host {
 
     async fn drain(&self) -> Result<()> {
         self.stop.cancel();
+        self.local_peers.close_all();
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         let mut errors = Vec::new();
         for session in sessions {

@@ -285,7 +285,7 @@ pub(crate) fn menu_keystroke(role: nsh_core::desktop::MenuRole) -> Option<Keystr
 /// Backspace deletes a letter of the composition, Return and Space
 /// commit it, arrows move through its candidates. A binding taking one
 /// first would leave the composition stuck.
-fn composing(window: &NSWindow) -> bool {
+pub(crate) fn composing(window: &NSWindow) -> bool {
     crate::popup::focus_window(window)
         .firstResponder()
         .is_some_and(|responder| {

@@ -108,6 +108,21 @@ pub enum AppSource {
     DevServer(String),
 }
 
+impl AppSource {
+    /// Whether this source connects to a `nsh run` dev server rather than a
+    /// standalone bundle or Rust root.
+    fn is_dev_server(&self) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            matches!(self, Self::DevServer(_))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            false
+        }
+    }
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -271,6 +286,15 @@ pub struct AppView {
 impl AppView {
     /// A view with no app yet.
     pub fn new(options: AppOptions) -> Rc<AppView> {
+        Self::new_inner(options, false)
+    }
+
+    /// Creates a view; when `defer_install` is true, initializes the
+    /// synchronous environment fields now and lets the caller invoke
+    /// [`crate::system::finish_watch_environment`] after starting the engine so
+    /// GTK style-sheet installation runs in parallel with the engine's first
+    /// commit.
+    fn new_inner(options: AppOptions, defer_install: bool) -> Rc<AppView> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
         let overlay = gtk::Overlay::new();
@@ -295,7 +319,11 @@ impl AppView {
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
         });
-        crate::system::watch_environment(&view.surface);
+        if defer_install {
+            crate::system::init_environment(&view.surface);
+        } else {
+            crate::system::watch_environment(&view.surface);
+        }
         if view.options.borrow().fps || nsh_engine::perf::enabled_by_env() {
             view.surface.enable_fps();
         }
@@ -654,9 +682,11 @@ fn quit_application(app: &gtk::Application) {
 
 /// Runs `source` in a window until it is closed.
 pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
+    let dev_host = source.is_dev_server();
     options.notifications = true;
     prefer_gl_on_nvidia();
     fill_data_dirs();
+    skip_idle_portal();
     // X11's WM_CLASS comes from the program name: the app's id, as the
     // `StartupWMClass` of the `.desktop` file `nsh package` writes (Wayland's
     // app id is the application id).
@@ -704,7 +734,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             }
         });
     });
-    app.connect_shutdown(|_| crate::session::end());
+    app.connect_shutdown(|_| {
+        release_prepared_renderer();
+        crate::session::end();
+    });
     if links {
         let mut mime_types: Vec<String> = Vec::new();
         for mime in options.file_types.iter().flat_map(|t| &t.mime_types) {
@@ -847,7 +880,12 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             .default_height(size.1.max(1))
             .build();
         window.add_css_class("nsh-window");
-        let view = AppView::new(options.clone());
+        window.connect_realize(|window| {
+            if window.renderer().is_some() {
+                release_prepared_renderer();
+            }
+        });
+        let view = AppView::new_inner(options.clone(), true);
         // Before the launch attributes apply: the main window is the app's.
         view.surface.standalone.set(true);
         window.set_child(Some(&view.widget()));
@@ -882,6 +920,13 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             #[cfg(not(feature = "dev"))]
             Err(_) => {}
         }
+        // The engine builds the first frame on its thread now: finish
+        // installing GTK style sheets, environment watchers, and the GPU
+        // renderer in parallel with the engine's first commit.
+        crate::system::finish_watch_environment(&view.surface);
+        if !held {
+            prepare_renderer();
+        }
         install_shortcuts(app, &window, &view.surface);
         *shown.borrow_mut() = Some((window.clone(), view.clone()));
         let surface = view.surface.clone();
@@ -899,7 +944,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     // restart starts it again.
     nsh_core::restart::run_at_exit();
     if RESTART.take() {
-        if cfg!(feature = "dev") {
+        if dev_host {
             // `nsh run` ends with its host and stops the dev server: a host
             // started again would be cut off from both, so it only quits.
             log::warn!("a development host quits on restart; restarting runs in a packaged app");
@@ -908,6 +953,69 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         }
     }
     code
+}
+
+thread_local! {
+    /// The renderer [`prepare_renderer`] realized, kept so the display's GPU
+    /// device it opened stays open for the windows.
+    static PREPARED: RefCell<Option<gtk::gsk::Renderer>> = const { RefCell::new(None) };
+}
+
+/// Realizes, for the display, the renderer GTK will draw the windows with,
+/// while the main thread waits for the engine's first frame: opening the
+/// GPU device (Vulkan's instance and device, or EGL's display) is the
+/// costliest part of realizing a window, ~15 ms of a cold start, and GDK
+/// keeps it per display, so the first window then realizes in ~2 ms. The
+/// renderer follows GTK's choice: `GSK_RENDERER`'s, else Vulkan (GTK's
+/// default since 4.16, unless `GDK_DISABLE` turns it off), else GL; any
+/// other (`cairo`) needs nothing. A guess GTK does not take costs only the
+/// time it took.
+fn prepare_renderer() {
+    unsafe extern "C" {
+        fn gsk_vulkan_renderer_get_type() -> glib::ffi::GType;
+        fn gsk_gl_renderer_get_type() -> glib::ffi::GType;
+    }
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let vulkan_off = gtk::minor_version() < 16
+        || std::env::var("GDK_DISABLE")
+            .is_ok_and(|v| v.split([',', ' ', ':']).any(|f| f == "vulkan"));
+    let candidates: &[bool] = match std::env::var("GSK_RENDERER").as_deref() {
+        Ok("gl" | "ngl" | "opengl") => &[false],
+        Ok("vulkan") => &[true],
+        Err(_) | Ok("") if !vulkan_off => &[true, false],
+        Err(_) | Ok("") => &[false],
+        _ => &[],
+    };
+    for &vulkan in candidates {
+        // SAFETY: GSK's type functions, which register the types on their
+        // first call.
+        let ty: glib::Type = unsafe {
+            glib::translate::from_glib(if vulkan {
+                gsk_vulkan_renderer_get_type()
+            } else {
+                gsk_gl_renderer_get_type()
+            })
+        };
+        let Ok(renderer) = glib::Object::with_type(ty).downcast::<gtk::gsk::Renderer>() else {
+            continue;
+        };
+        if renderer.realize_for_display(&display).is_ok() {
+            PREPARED.with(|p| *p.borrow_mut() = Some(renderer));
+            return;
+        }
+    }
+}
+
+/// Lets go of [`prepare_renderer`]'s surfaceless renderer once the first real
+/// window has realized its own renderer (which holds a reference to the
+/// display's shared GPU device), or on shutdown if no window realized.
+pub(crate) fn release_prepared_renderer() {
+    use gtk::prelude::*;
+    if let Some(renderer) = PREPARED.take() {
+        renderer.unrealize();
+    }
 }
 
 /// Draws with GSK's GL renderer instead of its Vulkan one (GTK's default
@@ -925,6 +1033,73 @@ fn prefer_gl_on_nvidia() {
     // only one reading the environment (the engine and the dev client start
     // with the window).
     unsafe { std::env::set_var("GSK_RENDERER", "ngl") };
+}
+
+/// Keeps GTK off the desktop portal for the run when none runs at start.
+/// GTK asks the portal synchronously while it starts (its settings, the
+/// version of the interfaces it registers the app id with and watches the
+/// session through), and when the portal is only activatable each ask
+/// waits for the bus to start it: ~70 ms of `gtk_init` where its start
+/// fails, and the portal's start time right after login, against ~4 ms
+/// with one running. Turning off single interfaces is not enough: the app
+/// id registration asks whatever portal GTK uses first.
+///
+/// Without it GTK uses its own file chooser, opens URIs through GIO and
+/// keeps its default font and cursor settings for the run. The color
+/// scheme still follows the portal: `crate::system` reads it, starting the
+/// portal, and follows its changes off the start's critical path; so do
+/// global shortcuts (`crate::global_shortcut`). `gtk_disable_portals` is
+/// GTK 4.18's: before it GTK waits as it did.
+fn skip_idle_portal() {
+    const PORTAL: &str = "org.freedesktop.portal.Desktop";
+    // A sandboxed app always reaches the portal through the sandbox's bus;
+    // `GDK_DEBUG` decides for GTK when it names the portals.
+    if std::path::Path::new("/.flatpak-info").exists()
+        || std::env::var("GDK_DEBUG").is_ok_and(|d| d.contains("portals"))
+    {
+        return;
+    }
+    let Ok(bus) = gtk::gio::bus_get_sync(gtk::gio::BusType::Session, gtk::gio::Cancellable::NONE)
+    else {
+        return;
+    };
+    // `NameHasOwner` answers from the bus itself, without starting anything.
+    let owned = bus
+        .call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            Some(&(PORTAL,).to_variant()),
+            Some(glib::VariantTy::new("(b)").unwrap()),
+            gtk::gio::DBusCallFlags::NONE,
+            1000,
+            gtk::gio::Cancellable::NONE,
+        )
+        .ok()
+        .and_then(|reply| reply.get::<(bool,)>())
+        .is_none_or(|(owned,)| owned);
+    if owned {
+        return;
+    }
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlsym(
+            handle: *mut std::ffi::c_void,
+            symbol: *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_void;
+    }
+    // SAFETY: a null handle is glibc's `RTLD_DEFAULT` (the process' loaded
+    // libraries, GTK's among them).
+    let disable = unsafe { dlsym(std::ptr::null_mut(), c"gtk_disable_portals".as_ptr()) };
+    if disable.is_null() {
+        return;
+    }
+    // SAFETY: `void gtk_disable_portals (void)`, called before GTK starts.
+    unsafe {
+        let disable: unsafe extern "C" fn() = std::mem::transmute(disable);
+        disable();
+    }
 }
 
 /// Gives the app the `XDG_DATA_DIRS` a desktop session would when whatever
@@ -1228,5 +1403,12 @@ mount(() => {
             assert!(standalone.login_item(&AppOptions::default()).is_none());
             STANDALONE.with(|s| s.borrow_mut().take());
         });
+    }
+
+    #[test]
+    fn only_dev_server_sources_count_as_dev_hosts() {
+        assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
+        #[cfg(feature = "dev")]
+        assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
     }
 }

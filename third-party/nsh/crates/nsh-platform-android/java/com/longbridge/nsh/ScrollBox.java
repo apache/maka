@@ -26,6 +26,13 @@ import android.widget.ScrollView;
  * effect) whose content box is sized by the core, plus pull to refresh,
  * paging and snapping, drag / momentum events and
  * `keyboardShouldPersistTaps`.
+ *
+ * Pull to refresh looks like Material's swipe-to-refresh: the content stays
+ * where it is and a round indicator (a spinner on a raised disc) comes down
+ * from the top edge with the pull, resting below it while refreshing. An app
+ * that draws its own indicator (`refreshIndicator`) gets the room for it
+ * instead: the content moves down with the pull and keeps that room while
+ * refreshing.
  */
 @SuppressLint("ViewConstructor")
 final class ScrollBox extends FrameLayout implements Node {
@@ -55,9 +62,14 @@ final class ScrollBox extends FrameLayout implements Node {
     int dismissMode; // 0 none, 1 on drag, 2 interactive
     private FrameLayout scroller;
     final Content content;
+    /** The platform's refresh indicator: a spinner on a raised disc ({@link #disc}). */
     private final ProgressBar spinner;
+    private final android.graphics.drawable.GradientDrawable disc = new android.graphics.drawable.GradientDrawable();
     private boolean refreshing;
-    /** Content offset while pulling or refreshing (px). */
+    /**
+     * How far it is pulled past its top, or the travel kept while refreshing (px): the platform's indicator comes
+     * down this far from above the top edge; an app's own indicator gets it as the content's offset.
+     */
     private float pull;
     private boolean pulling;
     private float startY;
@@ -119,6 +131,8 @@ final class ScrollBox extends FrameLayout implements Node {
     boolean unmounted;
     /** Hear every offset and content size change. */
     final java.util.List<NshScrollListener> hostListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** A transparent navigation header following this scroll view (`headerBackgroundOnScroll`). */
+    java.util.function.IntConsumer headerScrollListener;
     /** A smooth scroll of the host's may still be running. */
     private boolean hostAnimating;
 
@@ -147,7 +161,14 @@ final class ScrollBox extends FrameLayout implements Node {
         spinner = new ProgressBar(context);
         spinner.setIndeterminate(true);
         spinner.setVisibility(GONE);
-        int size = Math.round(28 * mounter.density);
+        float d = mounter.density;
+        int size = Math.round(DISC * d);
+        int padding = Math.round(DISC_PADDING * d);
+        disc.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        spinner.setBackground(disc);
+        spinner.setPadding(padding, padding, padding, padding);
+        // Raised above the content (drawn and touched over it), as Material's indicator is.
+        spinner.setElevation(DISC_ELEVATION * d);
         addView(spinner, new LayoutParams(size, size, android.view.Gravity.CENTER_HORIZONTAL | android.view.Gravity.TOP));
         content.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> payOwed());
         build();
@@ -156,6 +177,12 @@ final class ScrollBox extends FrameLayout implements Node {
     @Override
     public int nodeId() {
         return id;
+    }
+
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
     }
 
     private void build() {
@@ -201,8 +228,16 @@ final class ScrollBox extends FrameLayout implements Node {
             removeCallbacks(settled);
             postDelayed(settled, 120);
             if (x != ox || y != oy) for (NshScrollListener l : hostListeners) l.onScroll(x, y, x - ox, y - oy);
+            if (y != oy && headerScrollListener != null) headerScrollListener.accept(y);
         });
         addView(scroller, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        // Built again after this view was placed (its axis changed): Box.place
+        // runs only for a new frame, so nothing lays the new scroll view out
+        // and it stays zero-sized, hiding the content. Place it now.
+        if (getWidth() > 0 && getHeight() > 0) {
+            scroller.measure(MeasureSpec.makeMeasureSpec(getWidth(), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(getHeight(), MeasureSpec.EXACTLY));
+            scroller.layout(0, 0, getWidth(), getHeight());
+        }
     }
 
     void configure(boolean horizontal, boolean indicator, int dismissMode) {
@@ -242,6 +277,8 @@ final class ScrollBox extends FrameLayout implements Node {
     /** Sticky cells: node ids and their travel (px), from `StickyCells`. */
     private int[] stickyCells = new int[0];
     private float[] stickyStart = new float[0], stickyEnd = new float[0];
+    /** Marked by {@link Mounter} during a batch so {@link #frontSticky} runs once at its end. */
+    boolean stickyDirty;
 
     void setSticky(int[] cells, float[] start, float[] end) {
         for (int old : stickyCells) {
@@ -265,17 +302,31 @@ final class ScrollBox extends FrameLayout implements Node {
         stickyCells = cells;
         stickyStart = start;
         stickyEnd = end;
-        frontSticky();
         pinSticky();
     }
 
     /** Keeps sticky cells above the others (also after new cells arrive). */
     void frontSticky() {
+        stickyDirty = false;
+        int n = stickyCells.length;
+        if (n == 0) return;
+        int count = content.getChildCount();
+        if (count <= 1) return;
+        View[] direct = new View[n];
+        int directCount = 0;
         for (int c : stickyCells) {
             View v = mounter.view(c);
-            if (v != null && v.getParent() == content && content.indexOfChild(v) != content.getChildCount() - 1) {
-                v.bringToFront();
-            }
+            if (v != null && v.getParent() == content) direct[directCount++] = v;
+        }
+        if (directCount == 0) return;
+        int start = count - directCount;
+        boolean alreadyAtEnd = start >= 0;
+        for (int i = 0; alreadyAtEnd && i < directCount; i++) {
+            if (content.getChildAt(start + i) != direct[i]) alreadyAtEnd = false;
+        }
+        if (alreadyAtEnd) return;
+        for (int i = 0; i < directCount; i++) {
+            direct[i].bringToFront();
         }
     }
 
@@ -483,6 +534,10 @@ final class ScrollBox extends FrameLayout implements Node {
     private final class VScroll extends ScrollView {
         /** Its flings ({@link Glide}). */
         final Glide glide;
+        /** The sheet around the scroll that took this down, if it shares the drag. */
+        private Box sheet;
+        private float sheetDownX, sheetDownY, sheetStartY, sheetDragY, sheetVelocity;
+        private boolean sheetScrollStarted, sheetMoved, sheetTookTail;
 
         VScroll(Context context) {
             super(context);
@@ -495,37 +550,125 @@ final class ScrollBox extends FrameLayout implements Node {
             super.requestDisallowInterceptTouchEvent(disallow);
         }
 
+        private Box findSheet() {
+            for (ViewParent p = ScrollBox.this.getParent(); p instanceof View; p = p.getParent()) {
+                if (p instanceof ScrollBox) break;
+                if (p instanceof Box && ((Box) p).sharesSheetScroll()) return (Box) p;
+            }
+            return null;
+        }
+
+        private void startSheetTouch(MotionEvent e) {
+            sheet = enabled && !jsBlocked && !gateBlocked ? findSheet() : null;
+            sheetDownX = e.getRawX();
+            sheetDownY = e.getRawY();
+            sheetScrollStarted = sheetMoved = sheetTookTail = false;
+            sheetVelocity = 0;
+        }
+
+        private void endSheetTouch(boolean cancelled) {
+            Box panel = sheet;
+            sheet = null;
+            if (sheetMoved && panel != null && panel.isAttachedToWindow()) {
+                mounter.pan(panel.nodeId(), cancelled ? 3 : 2, 0, sheetDragY / mounter.density,
+                        0, sheetVelocity, panel, sheetDownX, sheetDownY);
+            }
+        }
+
         @Override
         public boolean dispatchTouchEvent(MotionEvent e) {
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) startSheetTouch(e);
             // A touch ends a glide, as it ends the platform's fling, and is a drag rather than a tap on what is under
             // it: the platform decides that from its own scroller, which a zero fling sets running (as `stop`)
-            if (e.getActionMasked() == MotionEvent.ACTION_DOWN && glide.running()) {
+            if (action == MotionEvent.ACTION_DOWN && glide.running()) {
                 glide.stop();
                 super.fling(0);
             }
-            if (!claim(this, e)) return super.dispatchTouchEvent(e);
+            if (!claim(this, e)) {
+                boolean handled = super.dispatchTouchEvent(e);
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    endSheetTouch(action == MotionEvent.ACTION_CANCEL);
+                }
+                return handled;
+            }
             // Handed over: the platform scroll view would start its own drag on this move and ask the
             // views around not to intercept again, so it ends its touch here.
             MotionEvent cancel = MotionEvent.obtain(e);
             cancel.setAction(MotionEvent.ACTION_CANCEL);
             super.dispatchTouchEvent(cancel);
             cancel.recycle();
+            endSheetTouch(true);
             return false;
         }
 
         @Override
         public boolean onInterceptTouchEvent(MotionEvent e) {
-            return enabled && !jsBlocked && !gateBlocked && super.onInterceptTouchEvent(e);
+            boolean intercept = enabled && !jsBlocked && !gateBlocked && super.onInterceptTouchEvent(e);
+            if (sheet != null && intercept) sheetScrollStarted = true;
+            return intercept;
         }
 
         @SuppressLint("ClickableViewAccessibility")
         @Override
         public boolean onTouchEvent(MotionEvent e) {
             if (!enabled || jsBlocked || gateBlocked) return false;
+            // When the scroll itself took DOWN, Android skips interception on MOVE. Start its
+            // drag past slop before pre-scroll can consume a whole delta on the sheet's behalf.
+            if (sheet != null && owning && !sheetScrollStarted && e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                sheetScrollStarted = super.onInterceptTouchEvent(e);
+            }
             boolean up = beforeTouch(e);
             boolean handled = super.onTouchEvent(e);
             if (up) released();
             return handled;
+        }
+
+        @Override
+        public boolean dispatchNestedPreScroll(int dx, int dy, int[] consumed, int[] offsetInWindow) {
+            Box panel = sheet;
+            if (panel != null && offsetInWindow != null) offsetInWindow[0] = offsetInWindow[1] = 0;
+            if (panel == null || !owning || dy == 0 || consumed == null || !panel.sharesSheetScroll()) {
+                return super.dispatchNestedPreScroll(dx, dy, consumed, offsetInWindow);
+            }
+            float before = panel.getTranslationY();
+            // Up expands the panel first. Down spends the scroll offset first, even if one MOVE
+            // crosses the top; the rest of that same delta belongs to the panel.
+            int take = dy > 0 ? Math.min(dy, Math.max(0, Math.round(before)))
+                    : Math.min(0, dy + Math.max(0, getScrollY()));
+            sheetTookTail = take != 0 && (dy < 0 || take == dy);
+            if (take == 0) return super.dispatchNestedPreScroll(dx, dy, consumed, offsetInWindow);
+
+            if (offsetInWindow != null) getLocationInWindow(offsetInWindow);
+            int x = offsetInWindow == null ? 0 : offsetInWindow[0];
+            int y = offsetInWindow == null ? 0 : offsetInWindow[1];
+            if (!sheetMoved) sheetStartY = before;
+            sheetDragY = Math.max(0, Math.min(panel.getHeight(), before - take)) - sheetStartY;
+            mounter.pan(panel.nodeId(), sheetMoved ? 1 : 0, 0, sheetDragY / mounter.density,
+                    0, 0, panel, sheetDownX, sheetDownY);
+            sheetMoved = true;
+            consumed[0] = 0;
+            // The sheet's graph can clamp at the smallest detent. Spend only its visible motion.
+            int moved = Math.round(before - panel.getTranslationY());
+            consumed[1] = take > 0 ? Math.max(0, Math.min(take, moved)) : Math.min(0, Math.max(take, moved));
+            if (offsetInWindow != null) {
+                // ScrollView uses the offset to keep its motion and velocity in window coordinates.
+                getLocationInWindow(offsetInWindow);
+                offsetInWindow[0] -= x;
+                offsetInWindow[1] -= y;
+            }
+            return true;
+        }
+
+        @Override
+        public boolean dispatchNestedPreFling(float velocityX, float velocityY) {
+            if (sheet != null && sheetMoved && sheetTookTail && sheet.sharesSheetScroll()) {
+                // This is the finger's release velocity, for the existing pan settle. No scroll
+                // fling starts here, and a scroll's own glide never drives the panel.
+                sheetVelocity = -velocityY / mounter.density;
+                return true;
+            }
+            return super.dispatchNestedPreFling(velocityX, velocityY);
         }
 
         @Override
@@ -543,6 +686,10 @@ final class ScrollBox extends FrameLayout implements Node {
             if (y != Integer.MIN_VALUE) {
                 scrollTo(getScrollX(), y);
                 if (glide.consumed(y, getScrollY())) postInvalidateOnAnimation();
+                // Run into the end: the platform's fling takes the velocity left, from the end, into its
+                // edge effect (the stretch, the glow before Android 12), as its own fling does
+                int left = glide.absorb(getScrollY());
+                if (left != 0) super.fling(left);
             }
         }
 
@@ -630,6 +777,10 @@ final class ScrollBox extends FrameLayout implements Node {
             if (x != Integer.MIN_VALUE) {
                 scrollTo(x, getScrollY());
                 if (glide.consumed(x, getScrollX())) postInvalidateOnAnimation();
+                // Run into the end: the platform's fling takes the velocity left, from the end, into its
+                // edge effect (the stretch, the glow before Android 12), as its own fling does
+                int left = glide.absorb(getScrollX());
+                if (left != 0) super.fling(left);
             }
         }
 
@@ -675,6 +826,7 @@ final class ScrollBox extends FrameLayout implements Node {
     private boolean claim(View scroller, MotionEvent e) {
         ViewParent parent = scroller.getParent();
         if (parent == null) return false;
+        VScroll vertical = scroller instanceof VScroll ? (VScroll) scroller : null;
         if (yielded) {
             int a = e.getActionMasked();
             if (a == MotionEvent.ACTION_DOWN) yielded = false;
@@ -695,6 +847,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 if (claiming) parent.requestDisallowInterceptTouchEvent(true);
                 break;
             case MotionEvent.ACTION_MOVE:
+                boolean sharesSheet = vertical != null && vertical.sheet != null && vertical.sheet.sharesSheetScroll();
                 if (owning) {
                     // Holding the drag: at the edge it moves towards, the rest of the drag goes to
                     // the views around (a pager's next page), as ZScroll does.
@@ -704,7 +857,7 @@ final class ScrollBox extends FrameLayout implements Node {
                     float along = horizontal ? mx : my;
                     boolean more = horizontal ? scroller.canScrollHorizontally(along < 0 ? 1 : -1)
                             : scroller.canScrollVertically(along < 0 ? 1 : -1);
-                    if (along != 0 && !more && aroundTakes(mx, my)) {
+                    if (!sharesSheet && along != 0 && !more && aroundTakes(mx, my)) {
                         owning = false;
                         parent.requestDisallowInterceptTouchEvent(false);
                         yielded = true;
@@ -720,6 +873,10 @@ final class ScrollBox extends FrameLayout implements Node {
                 // An inner scroll view claimed this touch on its down: it decides, and ending the touch
                 // here would cancel it under the finger (a horizontal pager in a vertical list).
                 if (childClaimed) break;
+                if (vertical != null && Math.abs(dy) <= Math.abs(dx)) {
+                    vertical.sheet = null;
+                    sharesSheet = false;
+                }
                 // A pan of a view the touch went to takes a drag this view has no content to move for (a card
                 // stack in a vertical list): it starts on this move, so ending the touch here would cancel it
                 // before it could. It goes before the scroll views around, as one that takes no user input still
@@ -738,7 +895,7 @@ final class ScrollBox extends FrameLayout implements Node {
                     }
                     break;
                 }
-                if (!scrolls(dx, dy) && aroundTakes(dx, dy)) {
+                if (!sharesSheet && !scrolls(dx, dy) && aroundTakes(dx, dy)) {
                     parent.requestDisallowInterceptTouchEvent(false);
                     yielded = true;
                     return true;
@@ -983,10 +1140,14 @@ final class ScrollBox extends FrameLayout implements Node {
      * many rows sped up and ran far past where it would have stopped.
      */
     private static final class Glide {
+        /** {@code OverScroller}'s default duration, which {@code ScrollView.smoothScrollBy} uses. */
+        private static final int SMOOTH_SCROLL_MS = 250;
         private final OverScroller curve;
         private int shift;
         private int last;
         private boolean bounded;
+        /** The bounded curve's end and direction. */
+        private int max, dir;
 
         Glide(Context context) {
             curve = new OverScroller(context);
@@ -994,6 +1155,8 @@ final class ScrollBox extends FrameLayout implements Node {
 
         void start(int pos, int velocity, int max, boolean bounces) {
             bounded = bounces;
+            this.max = Math.max(0, max);
+            dir = Integer.signum(velocity);
             shift = 0;
             last = 0;
             if (bounded) {
@@ -1007,6 +1170,20 @@ final class ScrollBox extends FrameLayout implements Node {
                 // A layout or anchor adjustment must not restart the curve.
                 curve.fling(0, 0, velocity, 0, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 0, 0, 0);
             }
+        }
+
+        /**
+         * An animated scroll command from {@code from} to {@code to}: the platform's smooth scroll
+         * ({@code ScrollView.smoothScrollTo}, the same curve and duration), run here so it moves with the core's
+         * anchoring scrolls ({@link #shift}) as a fling does. The platform's keeps its scroller private: an
+         * anchoring {@code ScrollBy} during it (a row measured at its real size while a list scrolls to it) lasted
+         * one frame, and the animation then went on to the target it had, short of the row by its growth.
+         */
+        void scrollTo(int from, int to) {
+            bounded = true;
+            shift = 0;
+            last = 0;
+            curve.startScroll(from, 0, to - from, 0, SMOOTH_SCROLL_MS);
         }
 
         void shift(int d) {
@@ -1029,6 +1206,25 @@ final class ScrollBox extends FrameLayout implements Node {
             int target = current + (pos - last);
             last = pos;
             return target;
+        }
+
+        /**
+         * The velocity (px/s, signed) left when a bounded glide runs into
+         * the end it heads for, at {@code actual}, ending the glide; else 0.
+         * The curve stops dead there (no overfling, see {@link #start}).
+         */
+        int absorb(int actual) {
+            // Called right after a frame of the curve: the frame that reaches the end also finishes it
+            if (!bounded || dir == 0) return 0;
+            int pos = curve.getCurrX();
+            if (dir > 0 ? pos < max : pos > 0) return 0;
+            int velocity = Math.round(curve.getCurrVelocity()) * dir;
+            stop();
+            dir = 0;
+            // Content shifted under it (anchoring): the view is not where the curve is, so not at its end. Content
+            // that grew at the end lets the platform fling carry on into it, as a platform fling would
+            if (actual != pos + shift) return 0;
+            return velocity;
         }
 
         boolean consumed(int target, int actual) {
@@ -1068,7 +1264,15 @@ final class ScrollBox extends FrameLayout implements Node {
         int toX = Math.max(0, Math.min(x, maxX)), toY = Math.max(0, Math.min(y, maxY));
         owedX = x - toX;
         owedY = y - toY;
-        if (scroller instanceof ScrollView) {
+        // A glide in flight (a fling, an earlier command) gives way to the command.
+        Glide glide = scroller instanceof VScroll ? ((VScroll) scroller).glide
+                : scroller instanceof HScroll ? ((HScroll) scroller).glide : null;
+        if (glide != null) glide.stop();
+        if (animated && glide != null) {
+            if (horizontal) glide.scrollTo(scroller.getScrollX(), toX);
+            else glide.scrollTo(scroller.getScrollY(), toY);
+            scroller.postInvalidateOnAnimation();
+        } else if (scroller instanceof ScrollView) {
             if (animated) ((ScrollView) scroller).smoothScrollTo(toX, toY);
             else scroller.scrollTo(toX, toY);
         } else {
@@ -1180,24 +1384,34 @@ final class ScrollBox extends FrameLayout implements Node {
     private boolean zooms, bouncesZoom = true, pinch = true, centerContent;
     private float minZoom = 1, maxZoom = 1;
 
-    /** Pull to refresh: whether the spinner shows, where (dp) a pull refreshes and the room kept while refreshing. */
+    /**
+     * The platform's indicator (Material's swipe-to-refresh, dp): the disc's size, the room around its spinner, its
+     * elevation, where its top rests below the top edge while refreshing, and how far past that a pull drags it.
+     */
+    private static final float DISC = 40, DISC_PADDING = 8, DISC_ELEVATION = 6, DISC_REST = 24, DISC_STRETCH = 32;
+
+    /**
+     * Pull to refresh: whether the platform's indicator shows, where (dp) a pull refreshes and the travel kept while
+     * refreshing (the disc's rest; an app's own indicator, the room above the content).
+     */
     private boolean refreshIndicator = true;
-    private float refreshThreshold = 64, refreshInset = 56;
+    private float refreshThreshold = DISC + DISC_REST, refreshInset = DISC + DISC_REST;
 
     /** `refreshIndicator`: the app draws its own, {@code height} dp tall, in place of the spinner. */
     void setRefresh(boolean own, float height) {
-        float inset = own ? height : 56;
+        float inset = own ? height : DISC + DISC_REST;
         boolean changed = refreshIndicator == own || inset != refreshInset;
         refreshIndicator = !own;
-        refreshThreshold = own ? height : 64;
+        refreshThreshold = own ? height : DISC + DISC_REST;
         refreshInset = inset;
         if (!changed) return;
         if (own) {
             spinner.setVisibility(GONE);
         } else if (refreshing) {
-            spinner.setVisibility(VISIBLE);
-            spinner.setAlpha(1);
+            showSpinner(1);
         }
+        // The content moves only for an app's own indicator.
+        place();
         // A refresh in progress keeps the room of the indicator now showing.
         if (refreshing && !pulling) animatePull(inset * mounter.density, null);
     }
@@ -1792,14 +2006,13 @@ final class ScrollBox extends FrameLayout implements Node {
             case MotionEvent.ACTION_MOVE:
                 // Resistance like a rubber band.
                 setPull(Math.max(0, (e.getY() - startY) * 0.5f));
-                if (refreshIndicator) {
-                    spinner.setVisibility(VISIBLE);
-                    spinner.setAlpha(Math.min(1, pull / (refreshThreshold * d)));
-                }
+                if (refreshIndicator) showSpinner(Math.min(1, pull / (refreshThreshold * d)));
                 return true;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 pulling = false;
+                // The disc stops short of a long pull: let go, it heads back from where it is, not after a pause.
+                if (refreshIndicator) setPull(Math.min(pull, discTravel()));
                 if (pull >= refreshThreshold * d) {
                     setRefreshing(true);
                     mounter.event(id, Native.REFRESH);
@@ -1816,10 +2029,7 @@ final class ScrollBox extends FrameLayout implements Node {
         refreshing = on;
         float d = mounter.density;
         if (on) {
-            if (refreshIndicator) {
-                spinner.setVisibility(VISIBLE);
-                spinner.setAlpha(1);
-            }
+            if (refreshIndicator) showSpinner(1);
             animatePull(refreshInset * d, null);
         } else {
             animatePull(0, () -> spinner.setVisibility(GONE));
@@ -1829,10 +2039,50 @@ final class ScrollBox extends FrameLayout implements Node {
     private void setPull(float px) {
         if (px == pull) return;
         pull = px;
-        scroller.setTranslationY(px);
-        spinner.setTranslationY(Math.max(0, px / 2 - spinner.getHeight() / 2f));
-        // The pull is a translation, not a scroll: the offset stays 0.
+        place();
+        // The pull is not a scroll: the offset stays 0.
         mounter.pull(id, px / mounter.density);
+    }
+
+    /**
+     * Places the pull: the platform's disc comes down from just above the top edge (below the content inset, where
+     * the content starts) as far as the pull, up to a little past where it rests, and the content stays; for an app's
+     * own indicator the content moves down by the pull instead.
+     */
+    private void place() {
+        float d = mounter.density;
+        if (refreshIndicator) {
+            scroller.setTranslationY(0);
+            spinner.setTranslationY(insetTop - DISC * d + Math.min(pull, discTravel()));
+        } else {
+            scroller.setTranslationY(pull);
+        }
+    }
+
+    /** How far (px) a pull takes the platform's disc down: a little past where it rests. */
+    private float discTravel() {
+        return (refreshInset + DISC_STRETCH) * mounter.density;
+    }
+
+    /** Shows the platform's indicator at {@code alpha}, in the colors of the current light or dark appearance. */
+    private void showSpinner(float alpha) {
+        if (spinner.getVisibility() != VISIBLE) {
+            boolean dark = mounter.night();
+            // Material 3's indicator: the primary color on a high surface container.
+            disc.setColor(systemColor(dark ? 0xff2b2930 : 0xfff7f2fa,
+                    dark ? android.R.color.system_neutral1_800 : android.R.color.system_neutral1_10));
+            spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(systemColor(
+                    dark ? 0xffd0bcff : 0xff6750a4,
+                    dark ? android.R.color.system_accent1_200 : android.R.color.system_accent1_600)));
+            spinner.setVisibility(VISIBLE);
+        }
+        spinner.setAlpha(alpha);
+    }
+
+    /** A system color (Android 12's dynamic colors), or {@code baseline} before them. */
+    private int systemColor(int baseline, int res) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return getContext().getColor(res);
+        return baseline;
     }
 
     private void animatePull(float to, Runnable end) {

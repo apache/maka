@@ -231,7 +231,7 @@ the props' snake-case names.
 | `headerTransparent` | `.header_transparent(..)` | `boolean` | `false` | iOS and Android: the content extends under a transparent system header. |
 | `headerShadowVisible` | `.header_shadow_visible(..)` | `boolean` | `true` | iOS: the hairline under the system header. `false` draws a bar without it, as iOS 26's own bars. Android's header has none. |
 | `headerTitleAlign` | `.header_title_align(..)` | `"left" \| "center"` | `"left"` | Android: the title at the start of the system header, or centered between the items on either side. iOS: the system bar always centers the title and ignores this value. |
-| `headerBackgroundOnScroll` | `.header_background_on_scroll(..)` | `boolean` | `false` | iOS: with `headerTransparent`, the system header stays clear while the content rests at its top and shows its background once the content scrolls under it, as UIKit's own bars. It follows the largest visible scroll view that starts at the top of the page. Ignored elsewhere. |
+| `headerBackgroundOnScroll` | `.header_background_on_scroll(..)` | `boolean` | `false` | iOS and Android: with `headerTransparent`, the system header stays clear while the content rests at its top and shows its background once the content scrolls under it. It follows the largest visible scroll view that starts at the top of the page. Ignored elsewhere. |
 | `hidesBottomBarWhenPushed` | `.hides_bottom_bar_when_pushed(..)` | `boolean` | `false` | iOS and Android: the system tab bar leaves while this page is on top, moving in the transition, and comes back when the page pops. On iOS, the animation follows interactive swipes and the bar is never rebuilt. |
 | `contentBackground` | `.content_background(..)` | `boolean` | `true` | The desktops (macOS, Windows, Linux, GPUI): the opaque background in the window's color under the page's content, which hides the page below it. `false` draws none, so what is under the stack (a window's glass or `backdrop` material) shows through the page, as does the page below it while a transition runs. |
 | `headerLargeTitle` | `.header_large_title(..)` | `boolean` | `false` | iOS: a large title that shrinks into the bar as the content scrolls; the content scrolls under the header. |
@@ -291,8 +291,8 @@ fn profile(edit: impl Fn() + 'static) -> NavPage {
 ```
 
 The page's content starts below the header: below an opaque system header on iOS and Android, below `header` on the
-desktops and the web. With `headerTransparent`, `headerLargeTitle` or `headerVisible={false}`, it starts at the top of
-the page on iOS and Android; use [`env(safe-area-inset-top)`](./safe-area.md) or `safeAreaInsets()` to keep it clear of the
+desktops and the web. With `headerTransparent` or `headerVisible={false}` on iOS and Android, or `headerLargeTitle` on
+iOS, it starts at the top of the page; Android has no large title, so `headerLargeTitle` changes nothing there. Use [`env(safe-area-inset-top)`](./safe-area.md) or `safeAreaInsets()` to keep it clear of the
 header and the status bar.
 
 On iOS, `headerVisible={false}` keeps swipe back enabled while `popOnSwipe` and `popOnBack` are true.

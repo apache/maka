@@ -98,7 +98,7 @@ platform: a press from a pointer (a mouse, a trackpad, a pen hovering: anything 
 it), and every press on the desktop OSes (a touchscreen laptop's finger too), drags once it moves `DRAG_SLOP` (4
 points) from where it went down; a finger's press on iOS and Android only after a long press armed it, so a swipe
 over the tabs scrolls them: a bar's tabs are a row in a horizontal scroll view (`tab_group.rs` `tab_strip`), and the
-tab that becomes the displayed one reveals itself there. An iPad with a trackpad, or a phone-width browser window driven by a mouse, drags as a
+tab that becomes the displayed one reveals itself there, and again when the strip narrows (the strip's laid-out width is a signal its tabs track; a strip that widens is left where the user scrolled it). An iPad with a trackpad, or a phone-width browser window driven by a mouse, drags as a
 desktop does. In a terminal a tab also claims with `TouchClaim::on_pan`, and only there: a terminal's pointer scrolls a
 scroll view by dragging it and would take the tabs' before the `claim_touches(on_move)` above is answered, so the
 platform has to recognize the drag itself. The desktops' pointers do not drag a scroll view, so they keep the one
@@ -128,8 +128,10 @@ region's outer Cells, over what the group shows, which is not cleared; it has no
 indicator parts, and it jumps from Cell to Cell instead of easing (`tab_group.rs` `drop_indicator`).
 
 The rules of what may move are `Area::groups`', as `gpui-base`'s: a locked or zoomed area rearranges nothing, and a
-group with nothing beside it in its tree cannot give its last visible panel away (dragging or closing it would empty
-the region). Selecting tabs, resizing and toggling docks work in a locked area.
+group with nothing beside it in its tree cannot close its last visible panel, nor drag it out of the center (that would
+empty the center). Unlike `gpui-base`, a dock's last panel can be dragged out, as an editor's panel gives its last view
+away: the dock keeps its `open` and size but takes no room while it is empty (`Area::is_dock_empty`, the dock frame and
+the compact drawer hide), and shows again when a panel is added to it. Selecting tabs, resizing and toggling docks work in a locked area.
 
 ## Docks
 

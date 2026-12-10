@@ -41,6 +41,8 @@ compiler = ["browser", "dep:nsh-bundler"]
 # `nsh/base` and the standard modules the app does not use. Never served
 # as it is.
 linkable = []
+# The prebuilt runtime for TSX pages. Rust apps can also construct their own cores.
+published-page = ["browser", "linkable", "nsh-core/web-page-layout"]
 # The development host's (`nsh-dev.wasm`): development bundles with hot
 # module replacement, and the model of the app that `nsh test --target web`
 # asks about (`nsh_testing::agent`).
@@ -51,7 +53,13 @@ crate-type = ["cdylib", "rlib"]
 
 # Empty off WebAssembly (like the other platform crates off their targets).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-nsh-core = { workspace = true, features = ["glsl"] }
+# `woff-gate`: the WOFF decoder comes from the gate `nsh_feature_woff`.
+# `url-host`: `nsh-core` parses URLs through the browser's `URL` (`ffi::parse_url`).
+# `imagesize-gate`: `imagesize` comes from the gate `nsh_feature_imagesize`.
+# `fs-gate`: `fs/promises` comes from the gate `nsh_std_fs`.
+# `audio-gate`: `Sound` and `AudioPlayer` come from `nsh_feature_audio`.
+# `webview-no-downloads`: browser `<iframe>` web views never report or stage native downloads.
+nsh-core = { workspace = true, features = ["glsl", "woff-gate", "url-host", "imagesize-gate", "fs-gate", "audio-gate", "webview-no-downloads"] }
 nsh-engine.workspace = true
 nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-bundler = { workspace = true, optional = true }
@@ -74,9 +82,10 @@ skrifa.workspace = true
 unicode-bidi.workspace = true
 
 # The text rules (`src/text/css.rs`, `src/text/wrap.rs`), the event
-# payloads (`src/event.rs`) and the bound animated values
-# (`src/animation.rs`) depend on nothing of the browser: `tests/text`
-# builds them on the host and tests them there.
+# payloads (`src/event.rs`), the bound animated values
+# (`src/animation.rs`) and the browser bridge's handle tables
+# (`src/browser/handles.rs`) depend on nothing of the browser:
+# `tests/text` builds them on the host and tests them there.
 [dev-dependencies]
 nsh-core.workspace = true
 rustc-hash.workspace = true

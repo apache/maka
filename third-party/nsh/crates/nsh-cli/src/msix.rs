@@ -245,14 +245,11 @@ pub(crate) fn manifest(identity: &Identity) -> String {
 
 /// The logos, made from the app's icon.
 fn logos(icon: &Path) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
-    use image::imageops::FilterType;
-
     let source = image::open(icon).with_context(|| format!("read {}", icon.display()))?;
     let mut logos = Vec::new();
     for (file, size) in LOGOS {
         let mut png = Vec::new();
-        source
-            .resize_exact(size, size, FilterType::Lanczos3)
+        crate::icon_resize::resize_exact(&source, size, size)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .context("encode a logo")?;
         logos.push((format!("Assets/{file}"), png));

@@ -1,10 +1,14 @@
 //! System UI driven from JS: the status bar and alerts / action sheets.
+//! Also the process's memory: when the app goes to the background and under
+//! memory warnings it lets go of every surface's image caches, then of those
+//! the surfaces share (`observe_memory`).
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     ptr::NonNull,
-    rc::Rc,
+    rc::{Rc, Weak},
+    sync::Once,
     time::{Duration, Instant},
 };
 
@@ -30,13 +34,24 @@ use objc2_ui_kit::{
     NSAttributedStringDocumentFormats, NSDocumentTypeDocumentAttribute,
     NSDocumentTypeDocumentOption, NSHTMLTextDocumentType, NSRTFDTextDocumentType,
     NSRTFTextDocumentType, UIAlertAction, UIAlertActionStyle, UIAlertController,
-    UIAlertControllerStyle, UIApplication, UIDevice, UIDeviceOrientation, UIInterfaceOrientation,
-    UIInterfaceOrientationMask, UIPopoverArrowDirection, UIStatusBarAnimation, UIStatusBarStyle,
-    UITextField, UITextFieldTextDidChangeNotification, UITextInput, UIUserInterfaceIdiom,
-    UIUserInterfaceStyle, UIView, UIViewController, UIWindowSceneGeometryPreferencesIOS,
+    UIAlertControllerStyle, UIApplication, UIApplicationDidEnterBackgroundNotification,
+    UIApplicationDidReceiveMemoryWarningNotification, UIDevice, UIDeviceOrientation,
+    UIInterfaceOrientation, UIInterfaceOrientationMask, UIPopoverArrowDirection,
+    UIStatusBarAnimation, UIStatusBarStyle, UITextField, UITextFieldTextDidChangeNotification,
+    UITextInput, UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewController,
+    UIWindowSceneGeometryPreferencesIOS,
 };
 
+use crate::image::{ImageCaches, Trim};
+
+/// A surface's image caches while its app runs, which the process's memory
+/// observer trims ([`observe_memory`]).
+pub(crate) type SurfaceImages = Rc<RefCell<Option<ImageCaches>>>;
+
 thread_local! {
+    /// The image caches of the surfaces made on this thread (the main
+    /// thread's), as [`observe_memory`] registered them.
+    static SURFACE_IMAGES: RefCell<Vec<Weak<RefCell<Option<ImageCaches>>>>> = const { RefCell::new(Vec::new()) };
     /// The status bar the app asked for (one per process, like the bar).
     static STATUS_BAR: Cell<StatusBarConfig> = Cell::new(StatusBarConfig::default());
     /// The appearance the app asked for last (`setColorScheme`), for what
@@ -62,6 +77,81 @@ thread_local! {
 
 /// How long a turn asked for may take before the scene shows it.
 const TURN_TIME: Duration = Duration::from_secs(2);
+
+/// Lets go of the image caches of every surface, then of those they share,
+/// when the app goes to the background (`UIApplicationDidEnterBackgroundNotification`:
+/// it is in the background once all its scenes are, so every surface is)
+/// and under memory pressure (`UIApplicationDidReceiveMemoryWarningNotification`).
+/// Registers `images`, a new surface's; observes once per process, with
+/// its first surface.
+pub(crate) fn observe_memory(images: &SurfaceImages) {
+    SURFACE_IMAGES.with(|surfaces| {
+        let mut surfaces = surfaces.borrow_mut();
+        surfaces.retain(|s| s.strong_count() > 0);
+        surfaces.push(Rc::downgrade(images));
+    });
+    static OBSERVED: Once = Once::new();
+    OBSERVED.call_once(|| {
+        let center = NSNotificationCenter::defaultCenter();
+        let background = RcBlock::new(|_: NonNull<NSNotification>| trim_background_caches());
+        let pressure = RcBlock::new(|_: NonNull<NSNotification>| trim_on_memory_pressure());
+        // SAFETY: immutable UIKit constants.
+        let names = unsafe {
+            [
+                (UIApplicationDidEnterBackgroundNotification, &background),
+                (UIApplicationDidReceiveMemoryWarningNotification, &pressure),
+            ]
+        };
+        for (name, block) in names {
+            // No queue: the block runs where UIKit posts, the main thread,
+            // so the memory is free before the system looks again; the
+            // caches it clears lock for themselves. The center holds the
+            // registration for the process's life.
+            // SAFETY: the blocks capture nothing; they touch thread-safe
+            // caches and the surfaces registered on the thread they run on.
+            let _ = unsafe {
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, block)
+            };
+        }
+    });
+}
+
+/// Lets go of what is kept only to draw faster once the app is in the
+/// background: each surface's decoded images, then the decoded images and
+/// drawings no view holds (L4). Clearing the budget last hands the freed
+/// memory back to the system (`Budget::clear`) with the surfaces' included.
+fn trim_background_caches() {
+    trim_surface_images(Trim::Background);
+    nsh_core::image::budget().clear();
+}
+
+/// Lets go of every rebuildable image cache under memory pressure: each
+/// surface's decoded images and fetched bytes, the encoded bytes and
+/// remembered failures (L3), then the decoded images and drawings no view
+/// holds (L4). The budget clears last, as in the background, so the memory
+/// it hands back includes everything freed before it.
+fn trim_on_memory_pressure() {
+    trim_surface_images(Trim::Pressure);
+    nsh_core::image::loader::loader().clear();
+    nsh_core::image::budget().clear();
+}
+
+/// Trims the image caches of this thread's surfaces: UIKit posts the
+/// memory and background notifications on the main thread, where the
+/// surfaces register their caches.
+fn trim_surface_images(trim: Trim) {
+    let caches: Vec<_> = SURFACE_IMAGES.with(|surfaces| {
+        let mut surfaces = surfaces.borrow_mut();
+        surfaces.retain(|s| s.strong_count() > 0);
+        surfaces
+            .iter()
+            .filter_map(|s| s.upgrade()?.borrow().clone())
+            .collect()
+    });
+    for caches in caches {
+        caches.trim(trim);
+    }
+}
 
 /// The tint of a surface's alerts and action sheets for its design tokens
 /// ([`nsh_core::Command::Tokens`]): the theme's `primary` when the app has
@@ -559,9 +649,11 @@ pub(crate) fn show_dialog(
         );
         alert.addAction(&action);
     }
-    if let Some(popover) = alert.popoverPresentationController() {
-        // iPad and Mac: an action sheet is a popover; anchor it at the
-        // bottom center of the surface, without an arrow.
+    // iPad and Mac: an action sheet is a popover; anchor it at the bottom
+    // center of the surface, without an arrow. Not on iPhone: since iOS 26
+    // an iPhone sheet has a popover controller too, and once it has a source
+    // it is drawn as a popover from it, without its cancel action.
+    if !phone && let Some(popover) = alert.popoverPresentationController() {
         let bounds = view.bounds();
         popover.setSourceView(Some(view));
         popover.setSourceRect(CGRect::new(
@@ -633,7 +725,11 @@ pub(crate) fn dialog_point(
         .downcast::<UIAlertController>()
         .map_err(|_| "no dialog is shown")?;
     let Some(text) = button else {
-        if alert.popoverPresentationController().is_some() {
+        // Only an anchored sheet is a popover (`show_dialog`).
+        if alert
+            .popoverPresentationController()
+            .is_some_and(|popover| popover.sourceView().is_some())
+        {
             return Ok((2.0, 2.0));
         }
         return Err("the dialog can only be answered with a button".into());
@@ -820,9 +916,10 @@ pub(crate) fn read_clipboard_image(id: u32, has_only: bool) -> EventPayload {
 }
 
 /// What `board` holds, read as the user pastes into an input (`onPaste`):
-/// its text, the same content as HTML ([`pasted_html`]), its images (as
-/// they are in [`IMAGE_TYPES`], else PNG), its local files' `file:` URLs
-/// (Mac Catalyst) and the other files it holds as data ([`pasted_files`]).
+/// its text ([`pasted_text`]), the same content as HTML ([`pasted_html`]),
+/// its images ([`pasted_images`]), its local files'
+/// `file:` URLs (Mac Catalyst) and the other files it holds as data
+/// ([`pasted_files`]).
 /// A file larger than `max_size` (`pasteMaxSize`) is not copied out of the
 /// pasteboard's data: only its name, type and size are reported.
 pub(crate) fn pasted(
@@ -832,10 +929,7 @@ pub(crate) fn pasted(
     // SAFETY: plain getters of the pasteboard, read on the user's paste.
     unsafe {
         let mut paste = nsh_core::PasteEvent::new(
-            board
-                .hasStrings()
-                .then(|| board.string())
-                .flatten()
+            pasted_text(board)
                 .map(|s| s.to_string())
                 .unwrap_or_default(),
         );
@@ -845,20 +939,18 @@ pub(crate) fn pasted(
             Pasted::TooLarge(file) => paste.too_large.push(file),
         };
         if board.hasImages() {
-            let first = IMAGE_TYPES
-                .iter()
-                .find_map(|(_, kind)| board.dataForPasteboardType(&NSString::from_str(kind)));
-            match first {
-                Some(data) if board.numberOfItems() <= 1 => {
-                    add(pasted_data(&data, max_size, nsh_core::PastedFile::image));
-                }
-                _ => {
-                    for image in board.images().map(|i| i.to_vec()).unwrap_or_default() {
-                        if let Some(png) = image.png_representation() {
-                            add(pasted_data(&png, max_size, nsh_core::PastedFile::image));
-                        }
+            let images = pasted_images(board, max_size);
+            if images.is_empty() {
+                // Images held only as objects, with no data of an image
+                // type: as PNG.
+                for image in board.images().map(|i| i.to_vec()).unwrap_or_default() {
+                    if let Some(png) = image.png_representation() {
+                        add(pasted_data(&png, max_size, nsh_core::PastedFile::image));
                     }
                 }
+            }
+            for image in images {
+                add(image);
             }
         }
         for file in pasted_files(board, max_size) {
@@ -907,18 +999,73 @@ fn pasted_data(
     Pasted::TooLarge(nsh_core::PastedFile::too_large(file.name, file.mime, len))
 }
 
-/// The files `board` holds as data: an item that is no text, link or image
-/// (a document copied in Files offers `com.adobe.pdf` or
-/// `org.openxmlformats.spreadsheetml.sheet`, no file URL) gives its first
-/// file type's data, named as its item provider suggests and typed by its
-/// uniform type's MIME type ([`pasted_data`] with `max_size`). Text, links
-/// and images are read above.
-fn pasted_files(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Vec<Pasted> {
-    let other = |kind: &NSString| {
-        crate::file_drop::conforms(kind, "public.text")
-            || crate::file_drop::conforms(kind, "public.url")
-            || crate::file_drop::conforms(kind, "public.image")
-    };
+/// `board`'s images, one per item that holds one, in its order, named as
+/// their item providers suggest ([`pasted_data`] with `max_size`). An image
+/// of a type in [`IMAGE_TYPES`] is its item's bytes as copied: one that does
+/// not decode still reaches the app, which can tell the person it cannot
+/// open it, and a JPEG or an animated GIF is not re-encoded. Other image
+/// types (HEIC, TIFF) become PNG through `UIImage`; one that does not
+/// decode is left out.
+fn pasted_images(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Vec<Pasted> {
+    use crate::file_drop::conforms;
+    items(board)
+        .into_iter()
+        .filter_map(|item| {
+            let raw = IMAGE_TYPES.iter().find_map(|(_, kind)| {
+                item.types
+                    .iter()
+                    .find(|offered| offered.to_string() == *kind)
+            });
+            let kind = raw.clone().or_else(|| {
+                item.types
+                    .iter()
+                    .find(|kind| conforms(kind, "public.image"))
+            })?;
+            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
+            // user's paste.
+            let data: Option<Retained<NSArray<NSData>>> =
+                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
+            let data = data?.firstObject()?;
+            let data = match raw {
+                Some(_) => data,
+                None => objc2_ui_kit::UIImage::imageWithData(&data)?.png_representation()?,
+            };
+            let suggested = item.suggested;
+            Some(pasted_data(&data, max_size, |bytes| {
+                let mut file = nsh_core::PastedFile::image(bytes);
+                if let Some(suggested) = suggested {
+                    // The suggested name, with the extension of the bytes
+                    // when it has none or they were re-encoded.
+                    let extension = file.name.rsplit_once('.').map(|(_, e)| e.to_owned());
+                    let name = match (&raw, extension) {
+                        (None, Some(extension)) => std::path::Path::new(&suggested)
+                            .with_extension(extension)
+                            .to_string_lossy()
+                            .into_owned(),
+                        (_, extension) => {
+                            crate::file_drop::pasted_name(Some(&suggested), extension.as_deref())
+                        }
+                    };
+                    file.name = name;
+                }
+                file
+            }))
+        })
+        .collect()
+}
+
+/// One item of a pasteboard.
+struct Item {
+    /// The index set that selects it, for the pasteboard's `…inItemSet:` getters.
+    set: Retained<AnyObject>,
+    /// The types it offers, in its order.
+    types: Retained<NSArray<NSString>>,
+    /// The name its item provider suggests (a file copied in Files).
+    suggested: Option<String>,
+}
+
+/// `board`'s items, in its order.
+fn items(board: &objc2_ui_kit::UIPasteboard) -> Vec<Item> {
     // SAFETY: UIPasteboard's documented getters (iOS 3, 11) and
     // NSItemProvider's `suggestedName` (iOS 11), read on the user's paste.
     unsafe {
@@ -933,31 +1080,135 @@ fn pasted_files(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Ve
                 let types: Option<Retained<NSArray<NSArray<NSString>>>> =
                     msg_send![board, pasteboardTypesForItemSet: &*set];
                 let types = types?.firstObject()?;
-                if types.iter().any(|kind| other(&kind)) {
-                    return None;
-                }
-                let kind = types
-                    .iter()
-                    .find(|kind| crate::file_drop::is_file_type(kind))?;
-                let data: Option<Retained<NSArray<NSData>>> =
-                    msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*set];
-                let data = data?.firstObject()?;
                 let suggested: Option<Retained<NSString>> = providers
                     .as_ref()
                     .filter(|providers| index < providers.count())
                     .and_then(|providers| {
                         msg_send![&providers.objectAtIndex(index), suggestedName]
                     });
-                let (mime, extension) = crate::file_drop::mime_and_extension(&kind);
-                let name = crate::file_drop::pasted_name(
-                    suggested.map(|s| s.to_string()).as_deref(),
-                    extension.as_deref(),
-                );
-                Some(pasted_data(&data, max_size, |bytes| {
-                    nsh_core::PastedFile::new(name, mime, bytes)
-                }))
+                let suggested = suggested
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.trim().is_empty());
+                Some(Item {
+                    set,
+                    types,
+                    suggested,
+                })
             })
             .collect()
+    }
+}
+
+impl Item {
+    /// The type of the file this item is, if it is one: an item that is no
+    /// text, link or image gives its first file type (a document copied in
+    /// Files offers `com.adobe.pdf` or `org.openxmlformats.spreadsheetml.sheet`,
+    /// no file URL); one whose provider suggests a name is a file even when
+    /// its type is text (a `.csv` or `.txt` copied in Files offers
+    /// `public.comma-separated-values-text` or `public.plain-text`), and
+    /// gives its first type that is data but no link. Images are read apart.
+    fn file_type(&self) -> Option<Retained<NSString>> {
+        use crate::file_drop::conforms;
+        let link_or_image =
+            |kind: &NSString| conforms(kind, "public.url") || conforms(kind, "public.image");
+        if self.types.iter().any(|kind| link_or_image(&kind)) {
+            return None;
+        }
+        if self.suggested.is_some() {
+            return self.types.iter().find(|kind| conforms(kind, "public.data"));
+        }
+        if self.types.iter().any(|kind| conforms(&kind, "public.text")) {
+            return None;
+        }
+        self.types
+            .iter()
+            .find(|kind| crate::file_drop::is_file_type(kind))
+    }
+
+    /// Whether this item is a text file ([`Item::file_type`]).
+    fn is_text_file(&self) -> bool {
+        self.file_type()
+            .is_some_and(|kind| crate::file_drop::conforms(&kind, "public.text"))
+    }
+}
+
+/// The files `board` holds as data ([`Item::file_type`]), named as their
+/// item providers suggest and typed by their uniform types' MIME types
+/// ([`pasted_data`] with `max_size`). Text, links and images are read above.
+fn pasted_files(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Vec<Pasted> {
+    items(board)
+        .into_iter()
+        .filter_map(|item| {
+            let kind = item.file_type()?;
+            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
+            // user's paste.
+            let data: Option<Retained<NSArray<NSData>>> =
+                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
+            let data = data?.firstObject()?;
+            let (mime, extension) = crate::file_drop::mime_and_extension(&kind);
+            let name =
+                crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
+            Some(pasted_data(&data, max_size, |bytes| {
+                nsh_core::PastedFile::new(name, mime, bytes)
+            }))
+        })
+        .collect()
+}
+
+/// Whether `board` holds a text file ([`Item::file_type`]), whose text is
+/// no text of the paste ([`pasted_text`]).
+pub(crate) fn holds_text_files(board: &objc2_ui_kit::UIPasteboard) -> bool {
+    items(board).iter().any(Item::is_text_file)
+}
+
+/// The text of a paste from `board`, as `string` reads it, without the text
+/// files' ([`Item::file_type`]): those are files, never text to insert.
+/// When `board` holds such a file, the text is the first other item's plain
+/// text.
+pub(crate) fn pasted_text(board: &objc2_ui_kit::UIPasteboard) -> Option<Retained<NSString>> {
+    let items = items(board);
+    if !items.iter().any(Item::is_text_file) {
+        // SAFETY: plain getters, read on the user's paste.
+        return unsafe { board.hasStrings().then(|| board.string()).flatten() };
+    }
+    items
+        .iter()
+        .filter(|item| item.file_type().is_none())
+        .find_map(|item| {
+            let kind = item
+                .types
+                .iter()
+                .find(|kind| crate::file_drop::conforms(kind, "public.plain-text"))?;
+            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
+            // user's paste.
+            let data: Option<Retained<NSArray<NSData>>> =
+                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
+            let bytes = data?.firstObject()?.to_vec();
+            Some(
+                archived_string(&bytes)
+                    .unwrap_or_else(|| NSString::from_str(&decode_text(&bytes, None))),
+            )
+        })
+}
+
+/// The string a keyed archive holds: a string put on the pasteboard as an
+/// object (`NSItemProvider initWithItem:typeIdentifier:`) is stored
+/// archived, so its data is not the text. `None` for any other data.
+fn archived_string(bytes: &[u8]) -> Option<Retained<NSString>> {
+    if !bytes.starts_with(b"bplist") {
+        return None;
+    }
+    let class = objc2::runtime::AnyClass::get(c"NSKeyedUnarchiver")?;
+    let data = NSData::with_bytes(bytes);
+    // SAFETY: NSKeyedUnarchiver's documented secure decoder (iOS 11), asked
+    // for a string only; a failure returns nil and sets no exception.
+    unsafe {
+        msg_send![
+            class,
+            unarchivedObjectOfClass: NSString::class(),
+            fromData: &*data,
+            error: std::ptr::null_mut::<*mut AnyObject>()
+        ]
     }
 }
 
@@ -1108,7 +1359,7 @@ pub(crate) fn accessibility_focus(view: &UIView) {
 mod tests {
     use nsh_core::element::AdaptiveColor;
 
-    use super::{alert_tint, alert_tint_color};
+    use super::{alert_tint, alert_tint_color, observe_memory};
 
     /// A surface's alert tint comes from its own tokens alone (each
     /// `Mounter` keeps its own): a themed surface tints with its `primary`,
@@ -1142,5 +1393,104 @@ mod tests {
         assert_eq!(alert_tint_color(tint, true, true), None);
         assert_eq!(alert_tint_color(blue, true, true), Some(blue.dark));
         assert_eq!(alert_tint_color(tint, true, false), Some(tint.dark));
+    }
+
+    /// Posted as UIKit posts them, the background lets go of each surface's
+    /// decoded images and of the shared decoded images no view holds, and
+    /// keeps fetched and encoded bytes; a memory warning lets go of those
+    /// too. What a view holds (leased) stays through both.
+    #[test]
+    fn background_and_memory_warnings_reclaim_unleased_images_and_keep_leased_ones() {
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+        use nsh_core::image::{
+            MemoryCache, budget,
+            loader::{Context, Location, Priority, loader},
+        };
+        use objc2_foundation::NSNotificationCenter;
+        use objc2_ui_kit::{
+            UIApplicationDidEnterBackgroundNotification,
+            UIApplicationDidReceiveMemoryWarningNotification,
+        };
+
+        let post = |name| {
+            // SAFETY: an immutable UIKit constant, posted with no object.
+            unsafe { NSNotificationCenter::defaultCenter().postNotificationName_object(name, None) }
+        };
+        // A surface's own caches, registered as `Surface::new` does.
+        let surface = crate::image::ImageLoader::new(
+            None,
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(nsh_engine::Access::default()),
+        )
+        .caches();
+        surface.fill("ios-system-surface");
+        let images = Rc::new(RefCell::new(Some(surface.clone())));
+        observe_memory(&images);
+
+        let cache = MemoryCache::new(budget());
+        let shown = cache.insert("ios-system-shown", 1_u8, 4096);
+        drop(cache.insert("ios-system-unshown-bg", 2_u8, 4096));
+        assert!(cache.contains(&"ios-system-unshown-bg"));
+
+        let path =
+            std::env::temp_dir().join(format!("nsh-ios-pressure-l3-{}.bin", std::process::id()));
+        std::fs::write(&path, b"encoded-image-bytes").unwrap();
+        let location = Location::File(path.clone());
+        let key = location.key();
+        let (tx, rx) = mpsc::channel();
+        let ticket = loader().read(
+            location,
+            &Context::default(),
+            Priority::Visible,
+            None,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        );
+        let bytes = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader read completed")
+            .expect("file read succeeded");
+        drop(ticket);
+        assert_eq!(bytes.bytes(), b"encoded-image-bytes");
+        assert!(loader().encoded(&key).is_some());
+
+        // The observers have no queue: they run where the notification is
+        // posted, before it returns.
+        // SAFETY: an immutable UIKit constant.
+        post(unsafe { UIApplicationDidEnterBackgroundNotification });
+        assert_eq!(
+            surface.holds("ios-system-surface"),
+            (false, true),
+            "the background lets go of a surface's decoded images and keeps its fetched bytes"
+        );
+        assert!(cache.contains(&"ios-system-shown"));
+        assert!(!cache.contains(&"ios-system-unshown-bg"));
+        assert!(loader().encoded(&key).is_some(), "the background keeps L3");
+
+        surface.fill("ios-system-surface");
+        drop(cache.insert("ios-system-unshown-warning", 3_u8, 4096));
+        // SAFETY: as above.
+        post(unsafe { UIApplicationDidReceiveMemoryWarningNotification });
+        assert_eq!(
+            surface.holds("ios-system-surface"),
+            (false, false),
+            "a warning lets go of a surface's decoded images and fetched bytes"
+        );
+        assert!(cache.contains(&"ios-system-shown"));
+        assert!(!cache.contains(&"ios-system-unshown-warning"));
+        assert!(loader().encoded(&key).is_none(), "a warning lets go of L3");
+
+        // A surface whose app stopped is not trimmed any more.
+        images.borrow_mut().take();
+        surface.fill("ios-system-surface");
+        // SAFETY: as above.
+        post(unsafe { UIApplicationDidReceiveMemoryWarningNotification });
+        assert_eq!(surface.holds("ios-system-surface"), (true, true));
+
+        drop(shown);
+        cache.clear();
+        let _ = std::fs::remove_file(path);
     }
 }

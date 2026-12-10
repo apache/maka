@@ -40,11 +40,13 @@ pub struct Completion {
 fn owner_prefix(owner: &str) -> String {
     format!("v1/{}/", hex::encode(owner))
 }
+fn worker_prefix(owner: &str, worker: &str) -> String {
+    format!("{}{}/", owner_prefix(owner), hex::encode(worker))
+}
 fn recipient_prefix(owner: &str, session: &str, recipient: &str) -> String {
     format!(
-        "{}{}/{}/",
-        owner_prefix(owner),
-        hex::encode(session),
+        "{}{}/",
+        worker_prefix(owner, session),
         hex::encode(recipient)
     )
 }
@@ -60,6 +62,41 @@ fn read(db: &Connection, key: &str) -> Result<Option<Completion>, StoreError> {
             Ok(entry)
         })
         .transpose()
+}
+fn has_message_completions(
+    db: &Connection,
+    owner: &str,
+    session: &str,
+    recipient: &str,
+) -> Result<bool, StoreError> {
+    let prefix = recipient_prefix(owner, session, recipient);
+    let upper = format!("{prefix}g");
+    Ok(db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM plugin_data WHERE package_id=? AND scope_id='profile' AND key>=? AND key<?)",
+    )?.query_row(rusqlite::params![PACKAGE, prefix, upper], |r| r.get(0))?)
+}
+
+pub fn any_message_completion(
+    db: &Connection,
+    owner: &str,
+    worker: &str,
+    mut matches: impl FnMut(&str, &str) -> Result<bool, StoreError>,
+) -> Result<bool, StoreError> {
+    let prefix = worker_prefix(owner, worker);
+    let upper = format!("{prefix}g");
+    let mut statement = db.prepare_cached(
+        "SELECT value_json->>'$.recipient', value_json->>'$.message_id'
+         FROM plugin_data WHERE package_id=? AND scope_id='profile' AND key>=? AND key<?",
+    )?;
+    let mut rows = statement.query(rusqlite::params![PACKAGE, prefix, upper])?;
+    while let Some(row) = rows.next()? {
+        let recipient: String = row.get(0)?;
+        let message: String = row.get(1)?;
+        if matches(&recipient, &message)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 impl RootStore {
     /// Called after message admission. Failure must not resend or reject that task.
@@ -113,12 +150,12 @@ impl RootStore {
         recipient: &str,
     ) -> Result<bool, StoreError> {
         self.require_open()?;
-        let prefix = recipient_prefix(owner, session, recipient);
-        let upper = format!("{prefix}g"); // Next component is hexadecimal.
-        self.log.connection.read(move |db| Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM plugin_data WHERE package_id=? AND scope_id='profile' AND key>=? AND key<?)",
-            rusqlite::params![PACKAGE, prefix, upper], |r| r.get(0),
-        )?)).await
+        let (owner, session, recipient) =
+            (owner.to_owned(), session.to_owned(), recipient.to_owned());
+        self.log
+            .connection
+            .read(move |db| has_message_completions(db, &owner, &session, &recipient))
+            .await
     }
     /// Range scans read only outstanding subscriptions, bounded by count and bytes.
     pub async fn message_completions(

@@ -154,13 +154,14 @@ impl<M: TextEngine> Core<M> {
         };
         // A bar from its first render: never one of the view's children.
         let made = self.make_component(el, |core, id| {
-            if let Ok(bar) = core.key(id) {
-                let bar = &mut core.nodes[bar as usize];
+            if let Ok(bar_key) = core.key(id) {
+                let bar = &mut core.nodes[bar_key as usize];
                 bar.decoration = true;
                 if input {
-                    bar.beside = key;
+                    bar.set_rare(key, |r| &mut r.beside);
                     bar.z_index = z_index;
                 }
+                core.sync_reclaim_self(bar_key);
             }
         });
         let Some(id) = made else {
@@ -242,7 +243,7 @@ impl<M: TextEngine> Core<M> {
             }
             // An input's bar follows the input where it moves.
             let bar_node = &self.nodes[bar as usize];
-            let moved = (bar_node.beside != NO_KEY && bar_node.frame.origin != origin)
+            let moved = (bar_node.rare().beside != NO_KEY && bar_node.frame.origin != origin)
                 || self.layout.unrounded_layout(layout).location != at;
             if restyled || moved || self.layout.dirty(layout) {
                 self.layout_root(

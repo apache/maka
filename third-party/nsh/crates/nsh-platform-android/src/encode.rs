@@ -254,7 +254,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 resize_mode,
                 options,
             } => {
-                let image_flags = i32::from(
+                let transient_flags = i32::from(
                     source
                         .as_ref()
                         .and_then(|s| s.data.as_ref())
@@ -265,8 +265,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                         .as_ref()
                         .and_then(|s| s.data.as_ref())
                         .is_some_and(|d| d.rgba().is_some()),
-                ) << 1)
-                    | (i32::from(options.retain_previous) << 2);
+                ) << 1);
                 e.int(IMAGE);
                 e.int(id as i32);
                 match source {
@@ -294,7 +293,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(i32::from(axis.from_end) | fraction);
                     e.float(value);
                 }
-                e.int(image_flags);
+                e.int(transient_flags);
             }
             MountItem::ScrollConfig {
                 id,
@@ -635,7 +634,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                         e.float(seconds as f32);
                     }
                     Command::CaptureFrame { request, time } => {
-                        e.int(70);
+                        e.int(71);
                         e.string(request);
                         e.float(time.map_or(-1.0, |t| t as f32));
                     }
@@ -876,6 +875,9 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                         e.int(65);
                         e.string(text);
                     }
+                    // `InputBox.commitComposition`: the composing text stays,
+                    // committed, and a value held for its end applies.
+                    Command::CommitComposition => e.int(70),
                     // `SystemUi.openPath`: the file at the path, a `content:`
                     // URI the app's FilesProvider serves, to the system's
                     // viewer (`ACTION_VIEW`); open dialogs use `Picker.java`
@@ -1006,10 +1008,11 @@ const DIALOG_TOKENS: [&str; 5] = [
 ];
 
 /// An audio command after its opcode (47), as `Audio.command` reads it:
-/// 0 load (id, bytes, hint, max duration in ms), 1 load from a URL (id),
-/// 2 play (id, volume, rate), 3 stop (id), 4 unload (id), 5 open (id, src,
-/// volume, rate, loop), 6 preload (id), 7 resume (id), 8 pause (id), 9 seek
-/// (id, ms), 10 set (id, volume, rate, loop), 11 close (id).
+/// 0 load (id, bytes, hint, max duration in ms), 1 load from a MediaStore
+/// item (id, URL, max bytes, max duration in ms), 2 play (id, volume,
+/// rate), 3 stop (id), 4 unload (id), 5 open (id, src, volume, rate, loop),
+/// 6 preload (id), 7 resume (id), 8 pause (id), 9 seek (id, ms), 10 set
+/// (id, volume, rate, loop), 11 close (id).
 fn audio_command(e: &mut Encoded, command: AudioCommand) {
     let ms = |d: std::time::Duration| d.as_millis().min(i32::MAX as u128) as i32;
     match command {
@@ -1027,9 +1030,17 @@ fn audio_command(e: &mut Encoded, command: AudioCommand) {
             e.string(hint);
             e.int(ms(max_duration));
         }
-        AudioCommand::LoadUrl { id, .. } => {
+        AudioCommand::LoadUrl {
+            id,
+            url,
+            max_bytes,
+            max_duration,
+        } => {
             e.int(1);
             e.int(id as i32);
+            e.string(url);
+            e.int(max_bytes.min(i32::MAX as usize) as i32);
+            e.int(ms(max_duration));
         }
         AudioCommand::Play { id, volume, rate } => {
             e.int(2);
@@ -1348,11 +1359,13 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::NotAllowed => 11,
         Cursor::ZoomIn => 12,
         Cursor::ZoomOut => 13,
-        Cursor::ColResize => 14,
-        Cursor::RowResize => 15,
+        // Android's pointer icons have no single-arrow or barred resize
+        // shapes: each resize cursor shows its axis's double arrow.
+        Cursor::ColResize | Cursor::EwResize | Cursor::EResize | Cursor::WResize => 14,
+        Cursor::RowResize | Cursor::NsResize | Cursor::NResize | Cursor::SResize => 15,
         Cursor::None => 16,
-        Cursor::NwseResize => 17,
-        Cursor::NeswResize => 18,
+        Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
+        Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
@@ -1480,6 +1493,7 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
     e.bool(c.header_visible);
     e.bool(c.large_title);
     e.bool(c.header_transparent);
+    e.bool(c.header_background_on_scroll);
     opt_color(e, c.tint_color);
     opt_color(e, c.background_color);
     opt_color(e, c.title_color);
@@ -1643,6 +1657,7 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     // `key_parent` (Mounter.java `keyParents`): a portaled view's logical
     // keyboard ancestor; -1 leaves the native/mounted parent.
     e.int(p.key_parent.map_or(-1, |parent| parent as i32));
+    e.bool(p.sheet_scroll_handoff);
 }
 
 /// `Mounter.java` `viewProps`: the focused view's `captureKeys` policy, as
@@ -1717,6 +1732,7 @@ fn role_index(role: AccessibilityRole) -> i32 {
         AlertDialog => 44,
         Textbox => 45,
         TabPanel => 46,
+        Status => 47,
     }
 }
 
@@ -1858,8 +1874,8 @@ fn input(e: &mut Encoded, c: &InputConfig) {
     e.bool(c.caret_hidden);
     // `pasteBehavior`: whether a paste inserts its text.
     e.bool(c.paste_behavior == nsh_core::PasteBehavior::Insert);
-    // `pasteMaxSize` in bytes (-1: none); a Java array holds at most
-    // `i32::MAX` bytes, so a larger limit reads what the heap holds.
+    // `pasteMaxSize` in bytes (-1: none), an `int`: a larger limit, as
+    // none, reads at most `i32::MAX` bytes.
     e.int(
         c.paste_max_size
             .map_or(-1, |max| max.min(i32::MAX as u64) as i32),
@@ -1868,7 +1884,10 @@ fn input(e: &mut Encoded, c: &InputConfig) {
     // its text scrolled (a bar of the app's follows it).
     e.bool(c.scrollbar_visible);
     e.bool(c.report_scroll);
-    e.int(s.font_variant.0 as i32);
+    match crate::text::font_features(s) {
+        Some(features) => e.string(features),
+        None => e.int(-1),
+    }
 }
 
 // --- Canvas drawings (`CanvasPainter.java`) ---------------------------------
@@ -2215,6 +2234,15 @@ mod tests {
         );
     }
 
+    /// A status element follows the roles `A11y.java` already names.
+    #[test]
+    fn a_status_follows_the_roles_a11y_java_names() {
+        assert_eq!(
+            role_index(AccessibilityRole::Status),
+            role_index(AccessibilityRole::TabPanel) + 1
+        );
+    }
+
     /// `drawImage(uri, 1, 2)` encoded for `CanvasPainter.java`: the URI,
     /// no source, the source's four floats, the file name's density, then
     /// the destination with its missing size NaN.
@@ -2419,9 +2447,9 @@ mod tests {
             .map(|chunk| i32::from_le_bytes(*chunk))
             .collect();
         // The tail `Mounter.java` reads: mode, count, (key, modifiers)*,
-        // `focusable` (-1 unset), then `key_parent` (-1 none).
+        // `focusable` (-1 unset), `key_parent` (-1 none), then `sheet_scroll_handoff`.
         assert_eq!(
-            &ints[ints.len() - 8..],
+            &ints[ints.len() - 9..],
             &[
                 2,
                 2,
@@ -2430,7 +2458,8 @@ mod tests {
                 crate::keymap::capture_key(Key::Left),
                 4,
                 -1,
-                -1
+                -1,
+                0,
             ]
         );
 
@@ -2455,8 +2484,8 @@ mod tests {
                 .iter()
                 .map(|chunk| i32::from_le_bytes(*chunk))
                 .collect();
-            assert_eq!(ints[ints.len() - 2], expected);
-            assert_eq!(ints[ints.len() - 1], -1);
+            assert_eq!(ints[ints.len() - 3], expected);
+            assert_eq!(ints[ints.len() - 2], -1);
         }
 
         let props = ViewProps {
@@ -2479,11 +2508,30 @@ mod tests {
             .iter()
             .map(|chunk| i32::from_le_bytes(*chunk))
             .collect();
-        assert_eq!(ints[ints.len() - 1], 7);
+        assert_eq!(ints[ints.len() - 2], 7);
     }
 
     #[test]
-    fn inputs_carry_text_layout_align_letter_spacing_and_font_variant() {
+    fn view_props_encode_only_the_sheet_opt_in_for_android_scroll_handoff() {
+        for (pan_scroll_handoff, sheet_scroll_handoff, expected) in
+            [(true, false, 0), (false, true, 1)]
+        {
+            let props = ViewProps {
+                pan_scroll_handoff,
+                sheet_scroll_handoff,
+                ..ViewProps::default()
+            };
+            let mut encoded = Encoded::default();
+            view_props(&mut encoded, &props);
+            assert_eq!(
+                encoded.bytes.as_chunks::<4>().0.last(),
+                Some(&i32::to_le_bytes(expected)),
+            );
+        }
+    }
+
+    #[test]
+    fn inputs_carry_text_layout_align_letter_spacing_and_font_features() {
         use nsh_core::{FontVariant, InputConfig, Points, ResolvedTextStyle, TextAlign};
 
         let config = InputConfig {
@@ -2494,8 +2542,8 @@ mod tests {
             },
             ..InputConfig::default()
         };
-        let ints_for = |cfg: InputConfig| {
-            let encoded = encode(
+        let encode_for = |cfg: InputConfig| {
+            encode(
                 MountBatch {
                     items: vec![MountItem::Input {
                         id: 5,
@@ -2503,8 +2551,10 @@ mod tests {
                     }],
                 },
                 0,
-            );
-            encoded
+            )
+        };
+        let ints_for = |cfg: InputConfig| {
+            encode_for(cfg)
                 .bytes
                 .as_chunks::<4>()
                 .0
@@ -2532,47 +2582,25 @@ mod tests {
 
         let with_variant = ints_for(config.clone());
         assert_eq!(with_variant[7], 2.5f32.to_bits() as i32);
-        assert_eq!(
-            *with_variant.last().unwrap(),
-            (FontVariant::TABULAR_NUMS | FontVariant::SMALL_CAPS) as i32
+        let encoded = encode_for(config.clone());
+        assert!(
+            matches!(&encoded.objects[*with_variant.last().unwrap() as usize],
+            Obj::Str(s) if s == "'smcp' 1, 'tnum' 1")
         );
 
-        let mut reset = config;
+        let mut explicit = config.clone();
+        explicit.style.font_feature_settings =
+            nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3").unwrap();
+        let index = *ints_for(explicit.clone()).last().unwrap() as usize;
+        assert!(matches!(&encode_for(explicit.clone()).objects[index],
+            Obj::Str(s) if s == "'smcp' 1, 'ss01' 3, 'tnum' 0"));
+
+        let mut reset = explicit;
         reset.style.letter_spacing = Points(0.0);
         reset.style.font_variant = FontVariant(0);
+        reset.style.font_feature_settings = Default::default();
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
-        assert_eq!(*reset_ints.last().unwrap(), 0);
-    }
-
-    #[test]
-    fn image_flags_pack_transient_bits_and_retain_previous() {
-        let flags_for = |retain_previous: bool| {
-            let batch = MountBatch {
-                items: vec![MountItem::Image {
-                    id: 9,
-                    source: Some(nsh_core::ImageSource {
-                        uri: "https://example.test/a.png".into(),
-                        ..Default::default()
-                    }),
-                    resize_mode: ResizeMode::Cover,
-                    options: nsh_core::ImageOptions {
-                        retain_previous,
-                        ..Default::default()
-                    },
-                }],
-            };
-            let encoded = encode(batch, 0);
-            let ints: Vec<i32> = encoded
-                .bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| i32::from_le_bytes(*chunk))
-                .collect();
-            *ints.last().unwrap()
-        };
-        assert_eq!(flags_for(false), 0);
-        assert_eq!(flags_for(true), 4);
+        assert_eq!(*reset_ints.last().unwrap(), -1);
     }
 }

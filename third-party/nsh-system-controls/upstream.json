@@ -1,0 +1,21 @@
+{
+  "repository": "https://github.com/native-shell/nsh-system-controls",
+  "revision": "3d984f8e4168a101c70ef0860537c8d8621edae4",
+  "registry_version": "0.2.0",
+  "files": {
+    "Cargo.toml": "1f9b61516ca61a930705ba2498b3d443d58ae7cf002c1e0e21c58feca87c7d32",
+    "LICENSE-APACHE": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
+    "README.md": "ea4183e706f46b110ce82a3185d415578caf6ffe9b3f6bd33d425b713da383c6",
+    "src/lib.rs": "bdb77cc4d186b2dca6e385c6c906571f3b7e7784e341a601a5972c8bae53df26",
+    "src/android.rs": "3198b31aca0c7de553eb4848ad7566f0d83280d03c0059a6f61484384ba1e54b",
+    "src/date_time_picker.rs": "9906af82e3183c74422e26360b233b6709e8681ed3527bff49b8744e365be48c",
+    "src/ios.rs": "506aafdc486acb7900a0d69ae99d71f8338898a169112bcf45b9f32c38f5260f",
+    "src/ios/date_time_picker.rs": "e1ee2b8dd9fffa37fc5c100b433a9d554663548c0173a0816733c14ad68759ac",
+    "src/ios/segmented_control.rs": "a3733d1f26a3ffc152a2de8b8364d3a4d8835ba946ac61a25b219e275288dde7",
+    "src/ios/switch.rs": "026ebd12ad4cbe6214efd8ac691019954d54af20fa50e2ded550581e414ad39a",
+    "src/segmented_control.rs": "b682b323522d99942194369ac76fa74e847758130f54acf3505961478bd97b71",
+    "src/switch.rs": "21b9ccd2b5c84699f896f9c7a89b0004613ed1437c2881fac89be7c8e6566330",
+    "tests/headless.rs": "75673479885e134b707e8a564e59e4b4cec9111769129e5e9f5b363644ecaa6c"
+  },
+  "registry_checksum": "0a7f5b2ee99e12ae4538a0515a480a1f5374fa1c2b2fea6cb356ef822268483f"
+}

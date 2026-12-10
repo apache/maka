@@ -69,8 +69,16 @@ impl Manifest {
             // A platform nshm's crate builds the platform's binary and may
             // give the app no module of its own.
             let platform = config.as_ref().is_some_and(|c| c.get("platform").is_some());
-            module = rust_app::specifier_of(dir);
-            if module.is_none() && !platform {
+            // A crate that only carries TSX `"exports"` to a registry (no
+            // `#[native_module]`, or an entry that registers nothing) is a
+            // TSX nshm: linking it would build a host for nothing.
+            let exports = config
+                .as_ref()
+                .and_then(|c| c.get("exports")?.as_object())
+                .is_some_and(|e| !e.is_empty());
+            module = rust_app::specifier_of(dir)
+                .filter(|_| !(exports && !platform && rust_app::registers_nothing(dir)));
+            if module.is_none() && !platform && !exports {
                 bail!("{what}: no #[native_module(\"...\")] at the crate's root: is this an nshm?");
             }
             let req = match nsh_core_requirement(&text, "dependencies") {
@@ -501,6 +509,57 @@ mod tests {
         .unwrap();
         fs::write(d.join("nsh.json"), r#"{ "name": "other", "exports": {} }"#).unwrap();
         assert!(Manifest::read(&d, "acme-gauge").is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A crate that only carries TSX to crates.io (nsmetry 0.1.1: an entry
+    /// that registers nothing, or no `#[native_module]` at all) is a TSX
+    /// nshm: no module, so the app links no Rust for it.
+    #[test]
+    fn a_crate_carrying_only_tsx_is_a_tsx_nshm() {
+        let d = dir("carrier");
+        fs::create_dir_all(d.join("native/src")).unwrap();
+        fs::write(
+            d.join("Cargo.toml"),
+            "[package]\nname = \"acme-stats\"\nversion = \"0.1.1\"\n\n[lib]\npath = \"native/src/lib.rs\"\n\n[dependencies]\nnsh-core = \">=0.7\"\n",
+        )
+        .unwrap();
+        fs::write(d.join("src/index.ts"), "export const track = () => {};\n").unwrap();
+        fs::write(
+            d.join("nsh.json"),
+            r#"{ "name": "acme-stats", "version": "0.1.1", "exports": { "acme-stats": "src/index.ts" } }"#,
+        )
+        .unwrap();
+        let lib = d.join("native/src/lib.rs");
+        for root in [
+            "use nsh_core::prelude::*;\n\n#[native_module(\"acme-stats/native\")]\nfn native(_registry: &mut Registry) {}\n",
+            "//! Only the carrier of the TSX.\n",
+        ] {
+            fs::write(&lib, root).unwrap();
+            let m = Manifest::read(&d, "acme-stats").unwrap();
+            assert_eq!(m.module, None, "{root}");
+            assert_eq!(m.exports["acme-stats"], "src/index.ts");
+        }
+        // An entry that registers something keeps it a Rust nshm.
+        fs::write(
+            &lib,
+            "#[native_module(\"acme-stats/native\")]\nfn native(r: &mut Registry) { r.module::<Stats>(); }\n",
+        )
+        .unwrap();
+        let m = Manifest::read(&d, "acme-stats").unwrap();
+        assert_eq!(m.module.as_deref(), Some("acme-stats/native"));
+        // Without exports, an empty entry is all it has: still its module.
+        fs::remove_file(d.join("nsh.json")).unwrap();
+        fs::write(
+            &lib,
+            "#[native_module(\"acme-stats/native\")]\nfn native(_r: &mut Registry) {}\n",
+        )
+        .unwrap();
+        let m = Manifest::read(&d, "acme-stats").unwrap();
+        assert_eq!(m.module.as_deref(), Some("acme-stats/native"));
+        // And with neither, it is no nshm.
+        fs::write(&lib, "pub fn x() {}\n").unwrap();
+        assert!(Manifest::read(&d, "acme-stats").is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 

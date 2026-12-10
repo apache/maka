@@ -112,10 +112,12 @@ pub enum AudioCommand {
         /// How much to decode at most.
         max_duration: Duration,
     },
-    /// Fetch sound `id`'s bytes from `url` (an `asset:/` URI, or an
-    /// `http(s)` URL the core checked) and decode them as
-    /// [`Self::Load`] does: where the platform fetches and the core reads
-    /// nothing (the web). More than `max_bytes` fails with
+    /// Fetch sound `id`'s bytes from `url`, which the core checked, and
+    /// decode them as [`Self::Load`] does: where the platform fetches and
+    /// the core reads nothing. On the web an `asset:/` URI or an `http(s)`
+    /// URL; elsewhere an Android MediaStore item (`content://media/…`),
+    /// which only Android reads (other platforms fail with
+    /// [`AudioError::NotSupported`]). More than `max_bytes` fails with
     /// [`AudioError::QuotaExceeded`].
     LoadUrl {
         /// The sound.

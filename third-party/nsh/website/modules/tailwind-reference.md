@@ -49,7 +49,7 @@ view()
 ## How classes combine
 
 - **Later wins.** Among utilities of the same variant level, the one later in the string wins: `"p-4 p-2"` is `p-2`. A component can take a `class` prop and append it to its own classes without `tailwind-merge`.
-- **Variants apply after plain utilities**, in Tailwind's variant order: `group-*:` (by their state, then by group name), `selection:`, `placeholder:`, position (`first:` ...), `checked:`, `indeterminate:`, `selected:`, `focus-within:`, `hover:`, `focus:`, `focus-visible:`, `active:`, `enabled:`, `disabled:`, `aria-busy:`, `aria-checked:`, `aria-expanded:`, `aria-pressed:`, `aria-selected:`, `data-*:` (by name), motion, `max-*:` breakpoints widest first, then breakpoints ascending, orientation, direction, `dark:`, `pointer-coarse:`, `pointer-fine:`, then platform (`terminal:` last). A class's highest variant decides, then its next highest, and one more variant comes later (`dark:hover:` after `dark:`), as Tailwind sorts them. So `"active:bg-red-500 bg-blue-500"` is red while pressed.
+- **Variants apply after plain utilities**, in Tailwind's variant order: `group-*:` (by their state, then by group name), `selection:`, `placeholder:`, position (`first:` ...), `checked:`, `indeterminate:`, `selected:`, `focus-within:`, `hover:`, `focus:`, `focus-visible:`, `active:`, `enabled:`, `disabled:`, `aria-busy:`, `aria-checked:`, `aria-expanded:`, `aria-pressed:`, `aria-selected:`, `data-*:` (by name), motion, `max-*:` breakpoints widest first, then breakpoints ascending, `@max-*:` container queries widest first, then container queries ascending, orientation, direction, `dark:`, `pointer-coarse:`, `pointer-fine:`, then platform (`terminal:` last). A class's highest variant decides, then its next highest, and one more variant comes later (`dark:hover:` after `dark:`), as Tailwind sorts them. So `"active:bg-red-500 bg-blue-500"` is red while pressed.
 - **`style` wins over classes.** The inline `style` is applied on top of the resolved classes. A style key is the CSS property of its name, the one the utilities set, so it replaces that property and nothing else: `style={{ paddingLeft: 8 }}` beats `pl-4` and keeps `pr-4`. An important utility (`!p-4` or `p-4!`) wins over the inline style too.
 - **Text styles inherit.** Text utilities on a view (`text-white`, `font-bold`, `text-center`, ...) pass to the `<Text>` and `<Input>` elements inside it, as in CSS.
 - **Display is CSS's.** `flex` and `inline-flex` make a row unless a direction utility says otherwise, wherever it is in the string (`flex-col flex` is a column). A style's `display: "flex"` is a row in the same way; views that set no display keep NSH's column default.
@@ -205,6 +205,7 @@ Container widths (points): `3xs` 256, `2xs` 288, `xs` 320, `sm` 384, `md` 448, `
 | `font-[<weight>]`, `font-[<family>]` | a numeric weight, otherwise a family: `font-[650]`, `font-[Inter]` |
 | `italic`, `not-italic` | `fontStyle` |
 | `normal-nums`, `small-caps`, `oldstyle-nums`, `lining-nums`, `tabular-nums`, `proportional-nums` | `fontVariant` (they combine; `normal-nums` resets the number forms) |
+| `antialiased`, `subpixel-antialiased` | `fontSmoothing: "antialiased"` / `"auto"`, as Tailwind's `-webkit-font-smoothing` |
 
 ### Size, color and line height
 
@@ -370,6 +371,7 @@ Shadows, rings and inset shadows combine into one `boxShadow` list, as in CSS. A
 | `backdrop-blur`, `backdrop-blur-<size>`, `backdrop-blur-[<length>]` | blurs what is behind the view |
 | `backdrop-brightness-<n>`, `backdrop-contrast-<n>`, `backdrop-grayscale`, `backdrop-hue-rotate-<deg>`, `backdrop-invert`, `backdrop-opacity-<n>`, `backdrop-saturate-<n>`, `backdrop-sepia` | backdrop filters |
 | `backdrop-filter-none` | removes them |
+| `glass`, `glass-clear`, `glass-none` | `glassEffect`: `"regular"`, `"clear"`, `"none"` (Liquid Glass on iOS 26 and macOS 26; pair with `backdrop-blur-*` for other systems) |
 
 > [!WARNING]
 > iOS applies only `opacity`, `brightness` up to 1 and `drop-shadow` to views; `<Image>` takes every color filter and `blur`. Android needs API 31 for `blur`, `drop-shadow` and backdrop blur. See the [Style reference](./style-reference.md#filters-and-blending).
@@ -396,7 +398,7 @@ Transform utilities compose like CSS: `translate-*`, `rotate-*` and `scale-*` se
 | Class | Sets |
 |---|---|
 | `transition` | colors, opacity, shadow and transform; 150 ms, `cubic-bezier(0.4, 0, 0.2, 1)` |
-| `transition-all`, `transition-colors`, `transition-opacity`, `transition-shadow`, `transition-transform` | the animated properties |
+| `transition-all`, `transition-colors`, `transition-opacity`, `transition-shadow`, `transition-transform`, `transition-[…]` | the animated properties (`transition-[transform,box-shadow]`) |
 | `transition-none` | no transition |
 | `duration-<ms>`, `duration-[<time>]` | `transitionDuration`: `duration-300`, `duration-[0.4s]` |
 | `delay-<ms>`, `delay-[<time>]` | `transitionDelay` |
@@ -432,7 +434,7 @@ Transitions run on the UI thread when a value changes, including when a variant 
 
 ## Accepted without effect
 
-These utilities are rendering hints, or what every native view already is; they parse without a warning and change nothing: `antialiased`, `subpixel-antialiased`, `isolation-auto`, `box-border`, `appearance-none`, `appearance-auto`, `will-change-auto`, `will-change-scroll`, `will-change-contents`, `will-change-transform`, `will-change-[<value>]`, `transform`, `transform-gpu`, `transform-cpu`, `transform-flat`. Scrolling, snapping and overscroll are props of [scroll](../elements/scroll.md).
+These utilities are rendering hints, or what every native view already is; they parse without a warning and change nothing: `isolation-auto`, `box-border`, `appearance-none`, `appearance-auto`, `will-change-auto`, `will-change-scroll`, `will-change-contents`, `will-change-transform`, `will-change-[<value>]`, `transform`, `transform-gpu`, `transform-cpu`, `transform-flat`. Scrolling, snapping and overscroll are props of [scroll](../elements/scroll.md).
 
 ## Not supported
 
@@ -475,6 +477,16 @@ Breakpoints compare the window width in points.
 | `max-[<length>]:` | `max-[400px]:text-sm` | width < the length |
 
 A phone in portrait (390 points wide) matches none of the default breakpoints; a tablet or a phone in landscape matches several. In Rust, a breakpoint is a condition on the window: `.style_when(move || window().width >= px(768.0), |s| s.p_8())` is `md:p-8`.
+
+Container queries compare against the content width of the nearest ancestor marked `@container` (`@container/name` names it) instead of the window ([Tailwind](../docs/tailwind.md#container-queries)):
+
+| Form | Example | Applies when |
+|---|---|---|
+| `@<size>:` | `@md:flex-row` | container ≥ size (`@3xs` 256 … `@7xl` 1280 points) |
+| `@max-<size>:` | `@max-md:flex-col` | container < size |
+| `@[<length>]:`, `@min-[<length>]:` | `@[480px]:gap-4` | container ≥ the length |
+| `@max-[<length>]:` | `@max-[320px]:hidden` | container < the length |
+| `…/<name>:` | `@md/sidebar:p-4` | the same, against `@container/sidebar` |
 
 ### Interaction states
 

@@ -15,10 +15,32 @@ use super::emulator::{
     TerminalModes, TerminalRun, TerminalSize, TerminalStyle,
 };
 
-/// One cell: a character, or the right half of a wide one (`'\0'`).
+/// How much of a character a cell holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Width {
+    /// A character one column wide, or a blank.
+    #[default]
+    Narrow,
+    /// The left half of a wide character: the next cell is its
+    /// [`Width::SpacerTail`].
+    Wide,
+    /// The right half of a wide character, drawn by the cell before it.
+    SpacerTail,
+    /// The last column, left blank because the wide character printed
+    /// there did not fit and wrapped to the next row.
+    SpacerHead,
+}
+
+/// One cell. Every [`Width::Wide`] cell is followed by a
+/// [`Width::SpacerTail`] and every tail follows a wide cell
+/// ([`wide_cells_intact`]): an edge of a write, an erase or a shift that
+/// falls between the halves first blanks both ([`clear_wide_at`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Cell {
     ch: char,
+    // One byte, which the cell's padding has room for: a cell stays the
+    // size of a character and a style.
+    width: Width,
     style: TerminalStyle,
 }
 
@@ -26,6 +48,7 @@ impl Default for Cell {
     fn default() -> Self {
         Self {
             ch: ' ',
+            width: Width::Narrow,
             style: TerminalStyle::default(),
         }
     }
@@ -33,13 +56,67 @@ impl Default for Cell {
 
 type Row = Vec<Cell>;
 
-fn blank(cols: usize, style: TerminalStyle) -> Row {
+fn blank_cell(style: TerminalStyle) -> Cell {
     // Erased cells keep only the background, as xterm's do.
-    let style = TerminalStyle {
-        bg: style.bg,
-        ..TerminalStyle::default()
-    };
-    vec![Cell { ch: ' ', style }; cols]
+    Cell {
+        style: TerminalStyle {
+            bg: style.bg,
+            ..TerminalStyle::default()
+        },
+        ..Cell::default()
+    }
+}
+
+fn blank(cols: usize, style: TerminalStyle) -> Row {
+    vec![blank_cell(style); cols]
+}
+
+/// Repairs the wide character that the edge before column `x` splits:
+/// when cell `x` is the right half of one, both halves become blanks
+/// (keeping their style), as xterm's do. Every write, erase and shift
+/// calls it at both edges of its range, so no half is left without the
+/// other (an orphaned left half draws a glyph over its neighbor, an
+/// orphaned right half hides the cell's text). An edge at either end of
+/// the row splits nothing.
+fn clear_wide_at(row: &mut [Cell], x: usize) {
+    if x == 0 || row.get(x).is_none_or(|c| c.width != Width::SpacerTail) {
+        return;
+    }
+    for cell in &mut row[x - 1..=x] {
+        cell.ch = ' ';
+        cell.width = Width::Narrow;
+    }
+}
+
+/// A wrap's spacer that is no longer in the last column (cells deleted
+/// before it, or the row widened) is a plain blank.
+fn unmark_wrap_spacer(row: &mut [Cell]) {
+    if let Some(last) = row.last_mut()
+        && last.width == Width::SpacerHead
+    {
+        last.width = Width::Narrow;
+    }
+}
+
+/// Fits a row to `cols` columns, blanking a wide character the new edge
+/// cuts.
+fn resize_row(row: &mut Row, cols: usize) {
+    clear_wide_at(row, cols);
+    if cols > row.len() {
+        unmark_wrap_spacer(row);
+    }
+    row.resize(cols, Cell::default());
+}
+
+/// Whether every wide character in `row` has both halves, and a wrap's
+/// spacer is in the last column.
+fn wide_cells_intact(row: &[Cell]) -> bool {
+    row.iter().enumerate().all(|(x, c)| match c.width {
+        Width::Narrow => true,
+        Width::Wide => row.get(x + 1).is_some_and(|t| t.width == Width::SpacerTail),
+        Width::SpacerTail => x > 0 && row[x - 1].width == Width::Wide,
+        Width::SpacerHead => x + 1 == row.len(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -162,7 +239,7 @@ fn runs(row: &Row) -> TerminalLine {
         .map_or(0, |i| i + 1);
     let mut out: Vec<TerminalRun> = Vec::new();
     for cell in &row[..end] {
-        if cell.ch == '\0' {
+        if cell.width == Width::SpacerTail {
             continue;
         }
         match out.last_mut() {
@@ -179,7 +256,7 @@ impl State {
             return;
         }
         for row in self.screen.iter_mut() {
-            row.resize(cols, Cell::default());
+            resize_row(row, cols);
         }
         // Shrinking keeps the rows up to the cursor: those above go to the
         // scrollback, as terminals do.
@@ -197,7 +274,7 @@ impl State {
         }
         if let Some((primary, _)) = &mut self.primary {
             for row in primary.iter_mut() {
-                row.resize(cols, Cell::default());
+                resize_row(row, cols);
             }
             primary.resize(rows, blank(cols, TerminalStyle::default()));
         }
@@ -208,6 +285,20 @@ impl State {
         self.x = self.x.min(cols - 1);
         self.y = self.y.min(rows - 1);
         self.wrap_pending = false;
+        debug_assert!(
+            self.screen.iter().all(|row| wide_cells_intact(row)),
+            "a resize split a wide character"
+        );
+    }
+
+    /// Checks, in debug builds, that row `y` holds no orphaned half of a
+    /// wide character.
+    fn check_row(&self, y: usize) {
+        debug_assert!(
+            wide_cells_intact(&self.screen[y]),
+            "row {y} splits a wide character: {:?}",
+            self.screen[y]
+        );
     }
 
     fn push_scrollback(&mut self, row: Row) {
@@ -220,7 +311,8 @@ impl State {
         self.scrollback.push_back(row);
     }
 
-    /// Scrolls the region up `n` rows.
+    /// Scrolls the region up `n` rows. Scrolling moves whole rows, so it
+    /// splits no wide character.
     fn scroll_up(&mut self, n: usize) {
         let blank_row = blank(self.cols, self.style);
         for _ in 0..n.min(self.bottom + 1 - self.top) {
@@ -257,11 +349,16 @@ impl State {
     }
 
     fn erase(&mut self, y: usize, from: usize, to: usize) {
-        let cell = blank(1, self.style)[0];
-        let row = &mut self.screen[y];
-        for c in row.iter_mut().take(to.min(self.cols)).skip(from) {
-            *c = cell;
+        let to = to.min(self.cols);
+        if from >= to {
+            return;
         }
+        let cell = blank_cell(self.style);
+        let row = &mut self.screen[y];
+        clear_wide_at(row, from);
+        clear_wide_at(row, to);
+        row[from..to].fill(cell);
+        self.check_row(y);
     }
 
     fn sgr(&mut self, params: &Params) {
@@ -394,21 +491,48 @@ impl Perform for State {
             self.linefeed();
         }
         if width == 2 && self.x + 1 >= self.cols && self.cols > 1 {
-            // A wide character that does not fit wraps whole (a one-column
-            // screen, where it never fits, gives it its one cell).
-            if self.auto_wrap {
-                self.x = 0;
-                self.linefeed();
-            } else {
+            // A wide character that does not fit wraps whole, the last
+            // column left as a wrap spacer (a one-column screen, where it
+            // never fits, gives it its one cell).
+            if !self.auto_wrap {
                 return;
             }
+            let (x, y) = (self.x, self.y);
+            let spacer = Cell {
+                width: Width::SpacerHead,
+                ..blank_cell(self.style)
+            };
+            let row = &mut self.screen[y];
+            clear_wide_at(row, x);
+            row[x] = spacer;
+            self.check_row(y);
+            self.x = 0;
+            self.linefeed();
         }
-        let style = self.style;
-        let row = &mut self.screen[self.y];
-        row[self.x] = Cell { ch, style };
-        if width == 2 && self.x + 1 < self.cols {
-            row[self.x + 1] = Cell { ch: '\0', style };
+        let (x, y, style) = (self.x, self.y, self.style);
+        let wide = width == 2 && x + 1 < self.cols;
+        let row = &mut self.screen[y];
+        clear_wide_at(row, x);
+        clear_wide_at(row, x + if wide { 2 } else { 1 });
+        if wide {
+            row[x] = Cell {
+                ch,
+                width: Width::Wide,
+                style,
+            };
+            row[x + 1] = Cell {
+                ch: ' ',
+                width: Width::SpacerTail,
+                style,
+            };
+        } else {
+            row[x] = Cell {
+                ch,
+                width: Width::Narrow,
+                style,
+            };
         }
+        self.check_row(y);
         if self.x + width >= self.cols {
             self.x = self.cols - 1;
             self.wrap_pending = true;
@@ -499,22 +623,30 @@ impl Perform for State {
                 self.erase(y, x, x + n);
             }
             '@' => {
-                let cell = blank(1, self.style)[0];
-                let (x, cols) = (self.x, self.cols);
-                let row = &mut self.screen[self.y];
-                for _ in 0..n.min(cols - x) {
-                    row.pop();
-                    row.insert(x, cell);
-                }
+                // Cells from the cursor move right; those past the last
+                // column (from `cols - n`) are gone.
+                let (x, y, cols) = (self.x, self.y, self.cols);
+                let n = n.min(cols - x);
+                let cell = blank_cell(self.style);
+                let row = &mut self.screen[y];
+                clear_wide_at(row, x);
+                clear_wide_at(row, cols - n);
+                row[x..].rotate_right(n);
+                row[x..x + n].fill(cell);
+                self.check_row(y);
             }
             'P' => {
-                let cell = blank(1, self.style)[0];
-                let (x, cols) = (self.x, self.cols);
-                let row = &mut self.screen[self.y];
-                for _ in 0..n.min(cols - x) {
-                    row.remove(x);
-                    row.push(cell);
-                }
+                // Cells `x..x + n` are gone; those after them move left.
+                let (x, y, cols) = (self.x, self.y, self.cols);
+                let n = n.min(cols - x);
+                let cell = blank_cell(self.style);
+                let row = &mut self.screen[y];
+                clear_wide_at(row, x);
+                clear_wide_at(row, x + n);
+                unmark_wrap_spacer(row);
+                row[x..].rotate_left(n);
+                row[cols - n..].fill(cell);
+                self.check_row(y);
             }
             'L' | 'M' if (self.top..=self.bottom).contains(&self.y) => {
                 let top = self.top;
@@ -697,5 +829,112 @@ mod tests {
         t.feed(b"\x1b[?1h\x1b[?2004h\x1b[?25l");
         assert!(t.modes().application_cursor && t.modes().bracketed_paste);
         assert_eq!(t.cursor(), None);
+    }
+
+    /// The screen's text after `bytes`, each row checked for orphaned
+    /// halves of wide characters.
+    fn after(t: &mut VtEmulator, bytes: &str) -> Vec<String> {
+        t.feed(bytes.as_bytes());
+        for row in &t.state.screen {
+            assert!(wide_cells_intact(row), "{bytes:?} split {row:?}");
+        }
+        screen(t)
+    }
+
+    fn widths(t: &VtEmulator, y: usize) -> Vec<Width> {
+        t.state.screen[y].iter().map(|c| c.width).collect()
+    }
+
+    #[test]
+    fn a_cell_is_the_size_of_a_character_and_a_style() {
+        assert_eq!(
+            std::mem::size_of::<Cell>(),
+            std::mem::size_of::<(char, TerminalStyle)>()
+        );
+    }
+
+    #[test]
+    fn overwriting_either_half_of_a_wide_character_blanks_the_other() {
+        // The left half.
+        assert_eq!(after(&mut term(6, 1), "中文\x1b[1Ga"), ["a 文"]);
+        // The right half.
+        assert_eq!(after(&mut term(6, 1), "中文\x1b[2Gb"), [" b文"]);
+        // A wide character over the right half of one and the left of
+        // the next.
+        let mut t = term(6, 1);
+        assert_eq!(after(&mut t, "中文\x1b[2G字"), [" 字"]);
+        assert_eq!(
+            widths(&t, 0),
+            [
+                Width::Narrow,
+                Width::Wide,
+                Width::SpacerTail,
+                Width::Narrow,
+                Width::Narrow,
+                Width::Narrow
+            ]
+        );
+        // An emoji over the right half of another.
+        assert_eq!(after(&mut term(6, 1), "😀😀\x1b[2G🎉"), [" 🎉"]);
+    }
+
+    #[test]
+    fn erasing_either_half_of_a_wide_character_erases_it_whole() {
+        // ECH on the right half, then on the left half.
+        assert_eq!(after(&mut term(6, 1), "中文\x1b[2G\x1b[X"), ["  文"]);
+        assert_eq!(after(&mut term(6, 1), "中文\x1b[3G\x1b[X"), ["中"]);
+        // EL to the end from a right half, and to the cursor on a left half.
+        assert_eq!(after(&mut term(6, 1), "😀x\x1b[2G\x1b[K"), [""]);
+        assert_eq!(after(&mut term(6, 1), "a中b\x1b[2G\x1b[1K"), ["   b"]);
+        // ED below from a right half.
+        assert_eq!(after(&mut term(4, 2), "中\x1b[2G\x1b[J"), ["", ""]);
+    }
+
+    #[test]
+    fn inserting_cells_shifts_a_wide_character_whole_or_blanks_it() {
+        // At the left half, the character moves right whole.
+        assert_eq!(after(&mut term(6, 1), "中文\x1b[1G\x1b[@"), [" 中文"]);
+        // At the right half, the cursor splits it.
+        assert_eq!(after(&mut term(6, 1), "中文\x1b[2G\x1b[@"), ["   文"]);
+        // A character half pushed past the last column goes whole.
+        assert_eq!(after(&mut term(5, 1), "a中文\x1b[1G\x1b[@"), [" a中"]);
+    }
+
+    #[test]
+    fn deleting_cells_shifts_a_wide_character_whole_or_blanks_it() {
+        // At the right half.
+        assert_eq!(after(&mut term(6, 1), "中文\x1b[2G\x1b[P"), [" 文"]);
+        // Only the left half.
+        assert_eq!(after(&mut term(6, 1), "中文\x1b[1G\x1b[P"), [" 文"]);
+        // Both halves.
+        assert_eq!(after(&mut term(6, 1), "中文\x1b[1G\x1b[2P"), ["文"]);
+        // A wide character after the deleted cells moves left whole.
+        assert_eq!(after(&mut term(6, 1), "ab😀\x1b[1G\x1b[P"), ["b😀"]);
+    }
+
+    #[test]
+    fn a_wide_character_that_wraps_leaves_a_spacer_in_the_last_column() {
+        let mut t = term(3, 2);
+        assert_eq!(after(&mut t, "ab中"), ["ab", "中"]);
+        assert_eq!(widths(&t, 0)[2], Width::SpacerHead);
+        // Deleting cells before it moves it out of the last column, where
+        // it is a plain blank.
+        assert_eq!(after(&mut t, "\x1b[1;1H\x1b[P"), ["b", "中"]);
+        assert_eq!(widths(&t, 0), [Width::Narrow; 3]);
+    }
+
+    #[test]
+    fn resizing_blanks_a_wide_character_the_edge_cuts() {
+        let mut t = term(4, 1);
+        t.feed("a中".as_bytes());
+        t.resize(TerminalSize::new(2, 1));
+        assert_eq!(after(&mut t, ""), ["a"]);
+
+        // A wrap's spacer is a plain blank once the row widens.
+        let mut t = term(3, 2);
+        t.feed("ab中".as_bytes());
+        t.resize(TerminalSize::new(5, 2));
+        assert_eq!(after(&mut t, ""), ["ab", "中"]);
+        assert_eq!(widths(&t, 0), [Width::Narrow; 5]);
     }
 }

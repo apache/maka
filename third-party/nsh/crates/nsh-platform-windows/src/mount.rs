@@ -6,7 +6,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use nsh_core::{
-    Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind, desktop::DesktopCommand,
+    Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, Transform, TransformKind, ViewKind,
+    ViewStyle, desktop::DesktopCommand,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -25,6 +26,27 @@ impl Views {
     /// The view of node `id`.
     pub(crate) fn get(&self, id: NodeId) -> Option<NshView> {
         self.0.borrow().get(&id).cloned()
+    }
+
+    /// The view of node `id`, `None` outer while the tree is borrowed.
+    pub(crate) fn try_get(&self, id: NodeId) -> Option<Option<NshView>> {
+        self.0
+            .try_borrow()
+            .ok()
+            .map(|views| views.get(&id).cloned())
+    }
+
+    /// The live shader views (including the root for a screen effect) at
+    /// device readiness. None if an outer callback still borrows the tree;
+    /// the caller installs nothing until the whole snapshot can be taken.
+    pub(crate) fn try_shader_views(&self) -> Option<Vec<NshView>> {
+        let mut shaders = Vec::new();
+        for view in self.0.try_borrow().ok()?.values() {
+            if view.try_state_mut()?.shader.is_some() {
+                shaders.push(view.clone());
+            }
+        }
+        Some(shaders)
     }
 
     fn insert(&self, id: NodeId, view: NshView) {
@@ -57,6 +79,9 @@ pub(crate) struct Mounter {
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
     stale_values: Vec<NodeId>,
+    /// Scroll views whose children or sticky list changed in this batch and
+    /// need [`crate::scroll::front_sticky`] once the batch is applied.
+    dirty_sticky: FxHashSet<NodeId>,
 }
 
 impl Mounter {
@@ -70,6 +95,7 @@ impl Mounter {
             layout_animation: None,
             rtl: false,
             stale_values: Vec::new(),
+            dirty_sticky: FxHashSet::default(),
         }
     }
 
@@ -87,13 +113,24 @@ impl Mounter {
         // A screen effect's or transition's layer is the root's: it goes
         // with the views that mounted it.
         root.state_mut().shader = None;
+        if root.has_motion_cache() {
+            crate::render::drop_view_motion_cache(&root);
+        }
         self.views.insert(ROOT_ID, root);
         self.terminal_windows.clear();
         self.layout_animation = None;
+        self.dirty_sticky.clear();
     }
 
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
+        if !self.dirty_sticky.is_empty() {
+            for id in self.dirty_sticky.drain() {
+                if let Some(view) = self.views.get(id) {
+                    crate::scroll::front_sticky(&view);
+                }
+            }
+        }
         self.layout_animation = None;
         crate::text_input::end_batch(surface);
         self.stale_values.clear();
@@ -151,7 +188,8 @@ impl Mounter {
                 child,
                 before,
             } => {
-                let (Some(parent), Some(child)) = (&self.get(*parent), &self.get(*child)) else {
+                let parent_id = *parent;
+                let (Some(parent), Some(child)) = (&self.get(parent_id), &self.get(*child)) else {
                     return;
                 };
                 match child.kind() {
@@ -172,8 +210,8 @@ impl Mounter {
                 if parent.kind() == ViewKind::Stack {
                     crate::navigation::stack_changed(surface, parent, Some(child));
                 }
-                if parent.kind() == ViewKind::Scroll {
-                    crate::scroll::child_inserted(parent);
+                if parent.kind() == ViewKind::Scroll && crate::scroll::has_sticky(parent) {
+                    self.dirty_sticky.insert(parent_id);
                 }
             }
             MountItem::Remove { id } => {
@@ -228,7 +266,12 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
-                view.moved();
+                let same_size = old.size == frame.size;
+                if same_size {
+                    view.moved_translation_only();
+                } else {
+                    view.moved();
+                }
                 crate::transition::frame_changed(
                     surface,
                     view,
@@ -238,7 +281,7 @@ impl Mounter {
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Scroll => crate::scroll::resized(surface, view),
-                    ViewKind::Canvas => view.changed(),
+                    ViewKind::Canvas if !same_size => view.changed(),
                     ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
                         crate::native::resized(view)
                     }
@@ -261,7 +304,13 @@ impl Mounter {
                 }
                 crate::transition::style_changed(surface, view, &old);
                 crate::access::style_changed(view, &old);
-                view.moved();
+                let pure_translation_only = only_pure_translation_style_changed(&old, style)
+                    && only_pure_translation_style_changed(&old, &view.state().style);
+                if pure_translation_only {
+                    view.moved_translation_only();
+                } else {
+                    view.moved();
+                }
             }
             MountItem::Text {
                 id,
@@ -342,8 +391,10 @@ impl Mounter {
                 }
             }
             MountItem::StickyCells { id, cells } => {
-                if let Some(view) = &self.get(*id) {
-                    crate::scroll::sticky(surface, view, cells.clone());
+                if let Some(view) = &self.get(*id)
+                    && crate::scroll::sticky(surface, view, cells.clone())
+                {
+                    self.dirty_sticky.insert(*id);
                 }
             }
             MountItem::ScrollBehavior { id, behavior } => {
@@ -542,6 +593,11 @@ impl Mounter {
                     crate::text_input::insert_text(view, text);
                 }
             }
+            Command::CommitComposition => {
+                if let Some(view) = view {
+                    crate::text_input::commit_composition(view);
+                }
+            }
             Command::ScrollTo { y, .. } if view.is_some_and(|v| v.kind() == ViewKind::Input) => {
                 crate::text_input::scroll_to(view.expect("an input"), *y);
             }
@@ -560,6 +616,12 @@ impl Mounter {
                     crate::access::focus(surface, view);
                 }
             }
+            Command::OpenEditMenu { bounds, actions } => {
+                if let Some(view) = view.filter(|v| v.kind() == ViewKind::Input) {
+                    crate::text_input::open_edit_menu(surface, view, *bounds, actions);
+                }
+            }
+            Command::CloseEditMenu => crate::chrome::close_edit_menu(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
                 crate::input::command(surface, id, command);
@@ -602,6 +664,29 @@ impl Mounter {
     }
 }
 
+/// True when `t` evaluates to a pure 2D translation (no scale, rotation,
+/// skew, perspective, or unresolved size fractions).
+fn is_pure_2d_translation(t: &Transform) -> bool {
+    t.ops().iter().all(|op| {
+        matches!(
+            op.kind,
+            TransformKind::TranslateX | TransformKind::TranslateY
+        ) || op.value == op.kind.identity()
+    })
+}
+
+/// True when `a` and `b` differ at most in `transform` (both pure 2D
+/// translations) and `transition` metadata.
+fn only_pure_translation_style_changed(a: &ViewStyle, b: &ViewStyle) -> bool {
+    if !is_pure_2d_translation(&a.transform) || !is_pure_2d_translation(&b.transform) {
+        return false;
+    }
+    let mut normalized = b.clone();
+    normalized.transform = a.transform;
+    normalized.transition = a.transition;
+    *a == normalized
+}
+
 /// What a mount item may change on screen.
 enum Redraw {
     Nothing,
@@ -635,10 +720,12 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::ProjectStates { .. }
         | MountItem::Shader { .. }
         | MountItem::GpuView { .. }
-        | MountItem::NavShader { .. } => Redraw::Nothing,
-        MountItem::Frame { id, .. }
-        | MountItem::ViewStyle { id, .. }
-        | MountItem::Text { id, .. }
+        | MountItem::NavShader { .. }
+        // `Frame` and `ViewStyle` call `moved()` or `moved_translation_only()`
+        // themselves so pure 2D translations keep `content_changes` intact.
+        | MountItem::Frame { .. }
+        | MountItem::ViewStyle { .. } => Redraw::Nothing,
+        MountItem::Text { id, .. }
         | MountItem::Image { id, .. }
         | MountItem::ScrollConfig { id, .. }
         | MountItem::ScrollContent { id, .. }

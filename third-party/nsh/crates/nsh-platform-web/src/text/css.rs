@@ -15,8 +15,17 @@ pub(crate) fn css_font(style: &ResolvedTextStyle) -> String {
         _ => SYSTEM_FONT.to_owned(),
     };
     format!(
-        "{}{} {}px {family}",
+        "{}{}{} {}px {family}",
         if style.italic { "italic " } else { "" },
+        // CSS can synthesize small caps even if `smcp` is explicitly off.
+        // With an explicit tag, request only the OpenType feature instead.
+        if style.font_variant.has(FontVariant::SMALL_CAPS)
+            && style.font_feature_settings.get(*b"smcp").is_none()
+        {
+            "small-caps "
+        } else {
+            ""
+        },
         style.font_weight,
         style.font_size.0
     )

@@ -50,6 +50,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private float contentX, contentY, contentWidth, contentHeight;
     /** How far down the text draws: the content box, or the last line a line limit shows if that is higher. */
     private float shownHeight;
+    /**
+     * Whether lines are cut (a line limit, or lines past the box): only then
+     * is the text clipped. Otherwise glyphs draw past their line boxes, as in
+     * CSS, where a line height under the font's (`lineHeight` equal to
+     * `fontSize`) leaves descenders and accents outside the box.
+     */
+    private boolean cut;
 
     /** Press handling, once the view has press listeners. */
     Pressable press;
@@ -69,6 +76,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
     @Override
     public int nodeId() {
         return id;
+    }
+
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
     }
 
     /** Attachments are placed by the core (`Box.place`). */
@@ -602,15 +615,26 @@ final class TextBox extends android.view.ViewGroup implements Node {
         this.shownHeight = shown < layout.getLineCount()
                 ? Math.min(height, shown > 0 ? layout.getLineBottom(shown - 1) : 0)
                 : height;
+        // Measured heights are exact (a fractional line height), the layout's
+        // lines whole pixels: up to a pixel taller than the box is no cut.
+        this.cut = shown < layout.getLineCount() || layout.getLineTop(layout.getLineCount()) > height + 1;
         invalidate();
     }
 
-    /** Whether {@link #onDraw}'s text clip rect intersects {@code [rx0, ry0, rx1, ry1]} in local coords. */
+    /**
+     * Whether {@link #onDraw}'s text may draw in {@code [rx0, ry0, rx1, ry1]} in local coords: its clip rect (an em
+     * above the box to the last shown line), or, when the text is not cut, its lines and an em above and below them.
+     */
     boolean textIntersects(float rx0, float ry0, float rx1, float ry1) {
         if (layout == null) return false;
         float x0 = contentX, y0 = contentY;
         float x1 = x0 + Math.max(contentWidth, layout.getWidth());
         float y1 = y0 + shownHeight;
+        float em = layout.getPaint().getTextSize();
+        y0 -= em;
+        if (!cut) {
+            y1 = Math.max(y1, contentY + layout.getLineTop(layout.getLineCount())) + em;
+        }
         return x1 > rx0 && x0 < rx1 && y1 > ry0 && y0 < ry1;
     }
 
@@ -620,8 +644,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
         canvas.save();
         canvas.translate(contentX, contentY);
         // Lines past the box, and past `numberOfLines` (`text-clip`, which
-        // StaticLayout lays out), do not draw.
-        canvas.clipRect(0, 0, Math.max(contentWidth, layout.getWidth()), shownHeight);
+        // StaticLayout lays out), do not draw. Text that is not cut is not
+        // clipped: its glyphs may reach past the box (see `cut`). Lines are
+        // cut at the bottom only: the first line's accents may rise past the top.
+        if (cut) {
+            canvas.clipRect(0, -layout.getPaint().getTextSize(), Math.max(contentWidth, layout.getWidth()), shownHeight);
+        }
         drawBackgrounds(canvas);
         if (selStart >= 0) highlight(canvas, selStart, selEnd);
         else if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),
@@ -629,8 +657,11 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (colored || transitioning) {
             // An animated `color`, or a transition of the text's color: the
             // text drawn as is into a layer, then painted over in the color
-            // where it drew (antialiasing kept).
-            int saved = canvas.saveLayer(null, null);
+            // where it drew (antialiasing kept). The layer reaches an em past
+            // the lines, as far as `textIntersects` counts glyphs drawing.
+            float em = layout.getPaint().getTextSize();
+            int saved = canvas.saveLayer(-em, -em, Math.max(contentWidth, layout.getWidth()) + em,
+                    Math.max(shownHeight, layout.getLineTop(layout.getLineCount())) + em, null);
             layout.draw(canvas);
             drawDecorations(canvas);
             canvas.drawColor(colored ? color : transitionColor, android.graphics.PorterDuff.Mode.SRC_IN);

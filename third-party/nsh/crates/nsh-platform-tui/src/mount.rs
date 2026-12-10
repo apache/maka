@@ -612,6 +612,7 @@ impl Mounter {
                 } if matches!(
                     **desktop,
                     nsh_core::desktop::DesktopCommand::PopupMenu { .. }
+                        | nsh_core::desktop::DesktopCommand::ClosePopupMenu
                         | nsh_core::desktop::DesktopCommand::SetMenu(_)
                         | nsh_core::desktop::DesktopCommand::SetMenuBar(_)
                 ) =>
@@ -619,6 +620,9 @@ impl Mounter {
                     match &**desktop {
                         nsh_core::desktop::DesktopCommand::PopupMenu { items, at } => {
                             self.menus.popup(items, *at);
+                        }
+                        nsh_core::desktop::DesktopCommand::ClosePopupMenu => {
+                            self.menus.close_popup();
                         }
                         nsh_core::desktop::DesktopCommand::SetMenu(items) => {
                             self.menus.set_application_menu(items.as_deref());

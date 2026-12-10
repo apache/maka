@@ -119,6 +119,12 @@ impl Key {
             0x41..=0x5A => Key::Char(char::from(vk as u8).to_ascii_lowercase()),
             // The keypad's digits.
             0x60..=0x69 => Key::Char(char::from(b'0' + (vk - 0x60) as u8)),
+            // The keypad's operators and decimal point.
+            0x6A => Key::Char('*'),
+            0x6B => Key::Char('+'),
+            0x6D => Key::Char('-'),
+            0x6E => Key::Char('.'),
+            0x6F => Key::Char('/'),
             // F1 to F24.
             0x70..=0x87 => Key::F((vk - 0x6F) as u8),
             _ => {
@@ -159,7 +165,8 @@ impl Key {
 
     /// The key of USB HID keyboard usage `usage` (usage page 7, which
     /// UIKit's `UIKey.keyCode` is): the key's place on the US layout,
-    /// whatever layout types on it; the keypad's digits and Enter too.
+    /// whatever layout types on it; the keypad's digits, operators and
+    /// Enter too.
     pub fn from_hid_usage(usage: u16) -> Option<Key> {
         Some(match usage {
             4..=29 => Key::Char(char::from(b'a' + (usage - 4) as u8)),
@@ -181,8 +188,15 @@ impl Key {
             80 => Key::Left,
             81 => Key::Down,
             82 => Key::Up,
+            // The keypad's operators.
+            84 => Key::Char('/'),
+            85 => Key::Char('*'),
+            86 => Key::Char('-'),
+            87 => Key::Char('+'),
             89..=97 => Key::Char(char::from(b'1' + (usage - 89) as u8)),
             98 => Key::Char('0'),
+            // The keypad's decimal point.
+            99 => Key::Char('.'),
             104..=115 => Key::F((usage - 91) as u8),
             _ => {
                 return HID_KEYS
@@ -223,7 +237,8 @@ impl Key {
     }
 
     /// The key of Android key code `code` (`KeyEvent.KEYCODE_*`); the
-    /// keypad's digits and Enter, and the D-pad's center (Enter), too.
+    /// keypad's digits, operators and Enter, and the D-pad's center
+    /// (Enter), too.
     pub fn from_android_keycode(code: i32) -> Option<Key> {
         Some(match code {
             7..=16 => Key::Char(char::from(b'0' + (code - 7) as u8)),
@@ -245,6 +260,12 @@ impl Key {
             124 => Key::Insert,
             131..=142 => Key::F((code - 130) as u8),
             144..=153 => Key::Char(char::from(b'0' + (code - 144) as u8)),
+            // The keypad's operators and decimal point.
+            154 => Key::Char('/'),
+            155 => Key::Char('*'),
+            156 => Key::Char('-'),
+            157 => Key::Char('+'),
+            158 => Key::Char('.'),
             _ => {
                 return ANDROID_KEYS
                     .iter()
@@ -1385,7 +1406,13 @@ mod tests {
         assert_eq!(Key::from_virtual_key(0xBF), Some(Key::Char('/')));
         assert_eq!(Key::from_virtual_key(0x62), Some(Key::Char('2')));
         assert_eq!(Key::from_virtual_key(0x10), None);
-        for vk in (0..=0xFF).filter(|vk| !(0x60..=0x69).contains(vk)) {
+        assert_eq!(Key::from_virtual_key(0x6B), Some(Key::Char('+')));
+        assert_eq!(Key::from_virtual_key(0x6D), Some(Key::Char('-')));
+        assert_eq!(Key::from_virtual_key(0x6A), Some(Key::Char('*')));
+        assert_eq!(Key::from_virtual_key(0x6F), Some(Key::Char('/')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's code.
+        for vk in (0..=0xFF).filter(|vk| !(0x60..=0x6F).contains(vk)) {
             if let Some(key) = Key::from_virtual_key(vk) {
                 assert_eq!(key.virtual_key(), Some(vk), "{key:?}");
             }
@@ -1403,8 +1430,14 @@ mod tests {
         assert_eq!(Key::from_hid_usage(88), Some(Key::Enter));
         assert_eq!(Key::from_hid_usage(104), Some(Key::F(13)));
         assert_eq!(Key::from_hid_usage(225), None);
-        // The keypad's keys have the main keyboard's usages back.
-        for usage in (0..=0xFF).filter(|u| !(88..=98).contains(u)) {
+        assert_eq!(Key::from_hid_usage(84), Some(Key::Char('/')));
+        assert_eq!(Key::from_hid_usage(85), Some(Key::Char('*')));
+        assert_eq!(Key::from_hid_usage(86), Some(Key::Char('-')));
+        assert_eq!(Key::from_hid_usage(87), Some(Key::Char('+')));
+        assert_eq!(Key::from_hid_usage(99), Some(Key::Char('.')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's usage.
+        for usage in (0..=0xFF).filter(|u| !(84..=99).contains(u)) {
             if let Some(key) = Key::from_hid_usage(usage) {
                 assert_eq!(key.hid_usage(), Some(usage), "{key:?}");
             }
@@ -1416,7 +1449,14 @@ mod tests {
         assert_eq!(Key::from_android_keycode(160), Some(Key::Enter));
         assert_eq!(Key::from_android_keycode(23), Some(Key::Enter));
         assert_eq!(Key::from_android_keycode(59), None);
-        for code in (0..=300).filter(|c| *c != 23 && *c != 160 && !(144..=153).contains(c)) {
+        assert_eq!(Key::from_android_keycode(154), Some(Key::Char('/')));
+        assert_eq!(Key::from_android_keycode(155), Some(Key::Char('*')));
+        assert_eq!(Key::from_android_keycode(156), Some(Key::Char('-')));
+        assert_eq!(Key::from_android_keycode(157), Some(Key::Char('+')));
+        assert_eq!(Key::from_android_keycode(158), Some(Key::Char('.')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's code.
+        for code in (0..=300).filter(|c| *c != 23 && *c != 160 && !(144..=158).contains(c)) {
             if let Some(key) = Key::from_android_keycode(code) {
                 assert_eq!(key.android_keycode(), Some(code), "{key:?}");
             }

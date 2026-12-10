@@ -1066,6 +1066,18 @@ impl JsHost for CallHost<'_> {
         to_raw(crate::dom::node_value(self.cx, id))
     }
 
+    fn animated_value(&self, v: JsRaw) -> Option<nsh_core::animation::NodeId> {
+        crate::animated::value_id(self.cx, from_raw(v))
+    }
+
+    fn wrap_animated_value(
+        &self,
+        id: nsh_core::animation::NodeId,
+        keep: Rc<dyn std::any::Any>,
+    ) -> Result<JsRaw, PropError> {
+        Ok(to_raw(crate::animated::wrap_value(self.cx, id, keep)))
+    }
+
     fn instance(&self, v: JsRaw) -> Option<Rc<dyn ClassInstance>> {
         instance_of(self.cx, from_raw(v))
     }

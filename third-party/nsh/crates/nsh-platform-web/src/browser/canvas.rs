@@ -265,6 +265,17 @@ pub(super) fn call(host: &Bindings, op: u32, args: &Value) -> Result<Value, Prop
             host.json(&serde_json::Value::Array(effective))
                 .map(|v| Value(v.0[0] as u32))
         }
+        // `measureText`'s `fontBoundingBoxAscent` / `fontBoundingBoxDescent`:
+        // the line's extents in the font, as text lays it out.
+        606 => {
+            let font = args
+                .index(0)?
+                .as_string()
+                .and_then(|v| nsh_core::canvas::CanvasFont::parse(&v))
+                .unwrap_or_default();
+            let (ascent, descent) = crate::text::canvas_extent(&font);
+            Value::array([Value::number(ascent.into()), Value::number(descent.into())])
+        }
         _ => Err(PropError("unknown canvas operation".into())),
     }
 }

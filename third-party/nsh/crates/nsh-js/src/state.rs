@@ -143,6 +143,7 @@ pub(crate) fn uninstall(cx: &Ctx<'_>) {
         state.modules.free_all(raw);
         state.menus.free_all(raw);
         state.windows.free_all(raw);
+        state.touches.free_all(raw);
         state.lists.free_all(raw);
         state.components.free_all(raw);
         state.env.free_all(raw);

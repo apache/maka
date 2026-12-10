@@ -142,6 +142,21 @@ pub(super) fn run() {
     until("the app's menu", || {
         titles(mtm) == (Some("Copy".into()), Some("Paste".into()))
     });
+    // The app menu holds the Services menu AppKit fills, as every AppKit
+    // app's does.
+    let services = app.servicesMenu().expect("the app's Services menu");
+    let app_menu = app
+        .mainMenu()
+        .and_then(|menu| menu.itemArray().firstObject())
+        .and_then(|item| item.submenu())
+        .expect("the app menu");
+    assert!(
+        app_menu
+            .itemArray()
+            .iter()
+            .any(|item| item.submenu().is_some_and(|sub| sub == services)),
+        "the Services menu is in the app menu"
+    );
     LANGUAGE.store(1, Ordering::SeqCst);
     until("the Japanese label", || {
         titles(mtm) == (Some("コピー".into()), Some("ペースト".into()))

@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use rustc_hash::FxHashSet;
 use serde_json::{Value, json};
 
 use super::{
@@ -42,9 +43,76 @@ pub struct CellSelection {
     anchor_cell: ResolvedPos,
     head_cell: ResolvedPos,
     ranges: Vec<SelectionRange>,
+    map: Arc<TableMap>,
+    table_start: usize,
+    rect: Rect,
+    positions: Vec<usize>,
 }
 
 impl CellSelection {
+    /// The cells from `anchor_cell` to `head_cell` using `table`,
+    /// `table_start`, and a precomputed `map` for that table.
+    pub(crate) fn new_in(
+        anchor_cell: ResolvedPos,
+        head_cell: ResolvedPos,
+        table: &Node,
+        table_start: usize,
+        map: Arc<TableMap>,
+    ) -> Option<Self> {
+        if !points_at_cell(&anchor_cell)
+            || !points_at_cell(&head_cell)
+            || !in_same_table(&anchor_cell, &head_cell)
+        {
+            return None;
+        }
+        let rect = rect_between(
+            &map,
+            anchor_cell.pos - table_start,
+            head_cell.pos - table_start,
+        )?;
+        let doc = anchor_cell.doc().clone();
+        let head = head_cell.pos - table_start;
+        let rel_cells = map.cells_in_rect(rect);
+        // Capture reading-order absolute positions before moving `head` to `ranges[0]`.
+        let mut positions = Vec::with_capacity(rel_cells.len());
+        let mut head_idx = None;
+        for (i, &pos) in rel_cells.iter().enumerate() {
+            positions.push(table_start + pos);
+            if pos == head {
+                head_idx = Some(i);
+            }
+        }
+        if !positions.windows(2).all(|w| w[0] < w[1]) {
+            positions.sort_unstable();
+        }
+        // The head cell's range first: the selection's main part.
+        let mut ranges = Vec::with_capacity(rel_cells.len());
+        let mut push_range = |pos: usize| -> Option<()> {
+            let cell = table.node_at(pos)?;
+            let from = table_start + pos + 1;
+            ranges.push(SelectionRange::new(
+                resolve(&doc, from)?,
+                resolve(&doc, from + cell.content().size())?,
+            ));
+            Some(())
+        };
+        push_range(head)?;
+        for (i, &pos) in rel_cells.iter().enumerate() {
+            if Some(i) != head_idx {
+                push_range(pos)?;
+            }
+        }
+        Some(Self {
+            anchor_cell,
+            head_cell,
+            ranges,
+            map,
+            table_start,
+            rect,
+            positions,
+        })
+    }
+
     /// The cells from the one `anchor_cell` points at to the one
     /// `head_cell` points at (both in one table), none when they are not
     /// cells of one table.
@@ -57,34 +125,7 @@ impl CellSelection {
         }
         let (table, table_start) = table_of(&anchor_cell);
         let map = TableMap::get(&table);
-        let rect = rect_between(
-            &map,
-            anchor_cell.pos - table_start,
-            head_cell.pos - table_start,
-        )?;
-        let doc = anchor_cell.doc().clone();
-        let head = head_cell.pos - table_start;
-        let mut cells: Vec<usize> = map
-            .cells_in_rect(rect)
-            .into_iter()
-            .filter(|&pos| pos != head)
-            .collect();
-        // The head cell's range first: the selection's main part.
-        cells.insert(0, head);
-        let mut ranges = Vec::with_capacity(cells.len());
-        for pos in cells {
-            let cell = table.node_at(pos)?;
-            let from = table_start + pos + 1;
-            ranges.push(SelectionRange::new(
-                resolve(&doc, from)?,
-                resolve(&doc, from + cell.content().size())?,
-            ));
-        }
-        Some(Self {
-            anchor_cell,
-            head_cell,
-            ranges,
-        })
+        Self::new_in(anchor_cell, head_cell, &table, table_start, map)
     }
 
     /// The cells from the cell at `anchor` to the cell at `head` (the
@@ -111,10 +152,7 @@ impl CellSelection {
     /// The table's map, where its content starts, and the rectangle
     /// selected.
     pub fn rect(&self) -> (Arc<TableMap>, usize, Rect) {
-        let (table, start) = table_of(&self.anchor_cell);
-        let map = TableMap::get(&table);
-        let rect = map.rect_between(self.anchor_cell.pos - start, self.head_cell.pos - start);
-        (map, start, rect)
+        (self.map.clone(), self.table_start, self.rect)
     }
 
     /// The table the cells are in.
@@ -124,27 +162,27 @@ impl CellSelection {
 
     /// Calls `f` with each selected cell and the position before it.
     pub fn for_each_cell(&self, mut f: impl FnMut(&Node, usize)) {
-        let (map, start, rect) = self.rect();
         let table = self.table();
-        for pos in map.cells_in_rect(rect) {
-            if let Some(cell) = table.node_at(pos) {
-                f(&cell, start + pos);
+        for &pos in &self.positions {
+            if let Some(cell) = table.node_at(pos - self.table_start) {
+                f(&cell, pos);
             }
         }
     }
 
+    /// The positions before the selected cells, in reading order (borrowed).
+    pub(crate) fn positions(&self) -> &[usize] {
+        &self.positions
+    }
+
     /// The positions before the selected cells, in reading order.
     pub fn cell_positions(&self) -> Vec<usize> {
-        let (map, start, rect) = self.rect();
-        map.cells_in_rect(rect)
-            .into_iter()
-            .map(|pos| start + pos)
-            .collect()
+        self.positions.clone()
     }
 
     /// Whether the cell at `pos` (the position before it) is selected.
     pub fn contains_cell(&self, pos: usize) -> bool {
-        self.cell_positions().contains(&pos)
+        self.positions.binary_search(&pos).is_ok()
     }
 
     /// Whether it selects whole columns: from the table's first row to its
@@ -165,26 +203,32 @@ impl CellSelection {
     /// Whether it selects whole rows: from the table's first column to its
     /// last.
     pub fn is_row_selection(&self) -> bool {
-        let (map, start, _) = self.rect();
         let (Some(anchor), Some(head)) = (
-            map.try_find_cell(self.anchor_cell.pos - start),
-            map.try_find_cell(self.head_cell.pos - start),
+            self.map
+                .try_find_cell(self.anchor_cell.pos - self.table_start),
+            self.map
+                .try_find_cell(self.head_cell.pos - self.table_start),
         ) else {
             return false;
         };
         if anchor.left.min(head.left) > 0 {
             return false;
         }
-        anchor.right.max(head.right) == map.width
+        anchor.right.max(head.right) == self.map.width
     }
 
-    /// The whole columns from the anchor cell's to the head cell's.
-    pub fn col_selection(anchor_cell: ResolvedPos, head_cell: ResolvedPos) -> Option<Self> {
+    /// The whole columns from `anchor_cell`'s to `head_cell`'s, using a
+    /// precomputed `map` for `table` at `start`.
+    pub(crate) fn col_selection_in(
+        anchor_cell: ResolvedPos,
+        head_cell: ResolvedPos,
+        table: &Node,
+        start: usize,
+        map: Arc<TableMap>,
+    ) -> Option<Self> {
         if !points_at_cell(&anchor_cell) || !in_same_table(&anchor_cell, &head_cell) {
             return None;
         }
-        let (table, start) = table_of(&anchor_cell);
-        let map = TableMap::get(&table);
         let anchor_rect = map.try_find_cell(anchor_cell.pos - start)?;
         let head_rect = map.try_find_cell(head_cell.pos - start)?;
         let doc = anchor_cell.doc().clone();
@@ -205,16 +249,31 @@ impl CellSelection {
                 anchor_cell = resolve(&doc, start + map.map[last_row + anchor_rect.right - 1])?;
             }
         }
-        Self::new(anchor_cell, head_cell)
+        Self::new_in(anchor_cell, head_cell, table, start, map)
     }
 
-    /// The whole rows from the anchor cell's to the head cell's.
-    pub fn row_selection(anchor_cell: ResolvedPos, head_cell: ResolvedPos) -> Option<Self> {
+    /// The whole columns from the anchor cell's to the head cell's.
+    pub fn col_selection(anchor_cell: ResolvedPos, head_cell: ResolvedPos) -> Option<Self> {
         if !points_at_cell(&anchor_cell) || !in_same_table(&anchor_cell, &head_cell) {
             return None;
         }
         let (table, start) = table_of(&anchor_cell);
         let map = TableMap::get(&table);
+        Self::col_selection_in(anchor_cell, head_cell, &table, start, map)
+    }
+
+    /// The whole rows from `anchor_cell`'s to `head_cell`'s, using a
+    /// precomputed `map` for `table` at `start`.
+    pub(crate) fn row_selection_in(
+        anchor_cell: ResolvedPos,
+        head_cell: ResolvedPos,
+        table: &Node,
+        start: usize,
+        map: Arc<TableMap>,
+    ) -> Option<Self> {
+        if !points_at_cell(&anchor_cell) || !in_same_table(&anchor_cell, &head_cell) {
+            return None;
+        }
         let anchor_rect = map.try_find_cell(anchor_cell.pos - start)?;
         let head_rect = map.try_find_cell(head_cell.pos - start)?;
         let doc = anchor_cell.doc().clone();
@@ -235,7 +294,17 @@ impl CellSelection {
                     resolve(&doc, start + map.map[map.width * (anchor_rect.top + 1) - 1])?;
             }
         }
-        Self::new(anchor_cell, head_cell)
+        Self::new_in(anchor_cell, head_cell, table, start, map)
+    }
+
+    /// The whole rows from the anchor cell's to the head cell's.
+    pub fn row_selection(anchor_cell: ResolvedPos, head_cell: ResolvedPos) -> Option<Self> {
+        if !points_at_cell(&anchor_cell) || !in_same_table(&anchor_cell, &head_cell) {
+            return None;
+        }
+        let (table, start) = table_of(&anchor_cell);
+        let map = TableMap::get(&table);
+        Self::row_selection_in(anchor_cell, head_cell, &table, start, map)
     }
 
     /// Reads its JSON form (`{type: "cell", anchor, head}`) in `doc`.
@@ -256,8 +325,9 @@ impl CellSelection {
     /// selected.
     pub fn cells_content(&self) -> Slice {
         let table = self.table();
-        let (map, _, rect) = self.rect();
-        let mut seen = std::collections::HashSet::new();
+        let map = &self.map;
+        let rect = self.rect;
+        let mut seen = FxHashSet::default();
         let mut rows = Vec::new();
         for row in rect.top..rect.bottom {
             let mut row_content = Vec::new();
@@ -369,14 +439,37 @@ impl CustomSelection for CellSelection {
         };
         if points_at_cell(&anchor) && points_at_cell(&head) && in_same_table(&anchor, &head) {
             let old_table = &self.anchor_cell.node(self.anchor_cell.depth - 1);
-            let new_table = &anchor.node(anchor.depth - 1);
-            let changed = !old_table.ptr_eq(new_table);
-            let made = if changed && self.is_row_selection() {
-                Self::row_selection(anchor.clone(), head.clone())
-            } else if changed && self.is_col_selection() {
-                Self::col_selection(anchor.clone(), head.clone())
+            let (new_table, table_start) = table_of(&anchor);
+            let changed = !old_table.ptr_eq(&new_table);
+            let made = if !changed {
+                Self::new_in(
+                    anchor.clone(),
+                    head.clone(),
+                    &new_table,
+                    table_start,
+                    self.map.clone(),
+                )
             } else {
-                Self::new(anchor.clone(), head.clone())
+                let map = TableMap::get(&new_table);
+                if self.is_row_selection() {
+                    Self::row_selection_in(
+                        anchor.clone(),
+                        head.clone(),
+                        &new_table,
+                        table_start,
+                        map,
+                    )
+                } else if self.is_col_selection() {
+                    Self::col_selection_in(
+                        anchor.clone(),
+                        head.clone(),
+                        &new_table,
+                        table_start,
+                        map,
+                    )
+                } else {
+                    Self::new_in(anchor.clone(), head.clone(), &new_table, table_start, map)
+                }
             };
             if let Some(made) = made {
                 return made.into();
@@ -416,7 +509,7 @@ impl CustomSelection for CellSelection {
     fn replace(&self, tr: &mut Transaction, content: &Slice) -> bool {
         let map_from = tr.steps.len();
         for (i, range) in self.ranges.iter().enumerate() {
-            let mapping = tr.mapping.slice_from(map_from);
+            let mapping = tr.mapping.slice_from_ref(map_from);
             let from = mapping.map(range.from.pos, 1);
             let to = mapping.map(range.to.pos, 1);
             let slice = if i == 0 {
@@ -428,7 +521,7 @@ impl CustomSelection for CellSelection {
         }
         let to = tr
             .mapping
-            .slice_from(map_from)
+            .slice_from_ref(map_from)
             .map(self.ranges[0].to.pos, 1);
         if let Some(pos) = resolve(tr.doc(), to.min(tr.doc().content().size()))
             && let Some(selection) = Selection::find_from(&pos, -1, false)
@@ -493,7 +586,9 @@ pub fn cell_selection_between(
     if anchor_cell.pos == head_cell.pos {
         return None;
     }
-    CellSelection::new(anchor_cell, head_cell).map(Into::into)
+    let (table, table_start) = table_of(&anchor_cell);
+    let map = state.table_map(&table);
+    CellSelection::new_in(anchor_cell, head_cell, &table, table_start, map).map(Into::into)
 }
 
 // The cells around `a` and `b` (or around their tables) in one table.

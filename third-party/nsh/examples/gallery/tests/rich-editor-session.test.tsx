@@ -6,7 +6,8 @@ import { type App, expect, open, test } from "nsh/test";
 const PARAGRAPH = "text:/^Type Markdown as you go/";
 
 async function openDemo() {
-  const app = await open("../App.tsx");
+  // Desktop triple-clicks select blocks without mounting touch-selection handles over the text.
+  const app = await open("../App.tsx", { platform: "macos", width: 1200, height: 900 });
   await app.press("role:button[RichEditor]");
   await app.waitFor("Tab indents an item, Shift-Tab outdents it");
   return app;

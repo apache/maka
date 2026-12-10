@@ -9,7 +9,7 @@ order: 2.1
 `nsh` 导出 `List`：一个基于原生滚动视图的虚拟化列表。只有视口附近的行才真正存在，滚动时单元格会被复用。哪些行存在、它们的位置、多列布局、吸顶标题和可见性都在原生侧计算，因此滚动一个上万条目的列表时，除了单元格被复用时变化的行绑定之外，不会运行任何 JS。
 
 ```ts
-import { List, type ListProps, type ViewToken, type ViewabilityConfig } from "nsh";
+import { List, type ListProps, type ReadonlyListSource, type ViewToken, type ViewabilityConfig } from "nsh";
 ```
 
 教程见[列表](../docs/lists.md)，元素的属性见 [`<List>`](../elements/list.md)。
@@ -60,7 +60,7 @@ mount(() => (
 
 | 属性 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `each` | `readonly T[]` | （必填） | 条目数组。传入 signal 的值（`each={items()}`）即可跟随变化；在可见行之上插入条目时，可见行保持不动。 |
+| `each` | `readonly T[] \| ReadonlyListSource<T>` | （必填） | 条目数组，或不可变索引快照（`{ length, at(index), spliceFrom?(previous) }`），仅按需读取渲染中或可见的行而不全量扫描 key。传入 signal 的值（`each={items()}`）即可跟随变化；在可见行之上插入条目时，可见行保持不动。 |
 | `children` | `(item: () => T, index: () => number) => JSX.Element` | （必填） | 渲染一行（见上文）。 |
 | `estimatedItemSize` | `number` | `50` | 尚未测量的行沿列表方向的尺寸（点）。估计越准，滚动条和 `scrollToIndex` 越准确。 |
 | `numColumns` | `number` | `1` | 每行的条目数（纵向列表）：即网格。 |
@@ -81,6 +81,16 @@ mount(() => (
 | `ref` | `ListRef \| ((node: ListRef) => void)` | | 见 [ref 方法](#ref-方法)。 |
 
 `ListSlot` 是一个组件（`Header`）或一个元素（`<Header />`）。
+
+```ts
+interface ReadonlyListSource<T> {
+  /** 行数：`[0, 4194304]`（2^22）范围内的整数。低于 `u32::MAX` 的上限用于避免常驻体积很小的快照对象触发原生列表每行约 12 字节稠密几何数组的超大内存分配。 */
+  readonly length: number;
+  at(index: number): T;
+  /** 相对前一个非空快照的变化区间 `[at, removed, inserted]`，返回 `undefined` 则整段替换。 */
+  spliceFrom?(previous: readonly T[] | ReadonlyListSource<T>): readonly [at: number, removed: number, inserted: number] | undefined;
+}
+```
 
 ### 加载、刷新与可见性
 

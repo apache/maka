@@ -32,7 +32,7 @@ colored with the theme's tokens; the app restyles each part over it.
   recursion, and markdown-rs's tree, as deep as the input nests, is dropped without it (`mdast_tree.rs`, which
   `RichEditor`'s Markdown format uses too), so a reply of thousands of nested quotes or lists cannot run the stack
   out. Streaming repair removes trailing marker runs (`a * * *`) in a loop for the same reason.
-- **Blocks are rows of an `Each`, keyed by position and kind** (`(index, block.kind())`). A streamed reply grows at its
+- **Blocks are rows of an `Each`, keyed by position and kind** (`BlockKey`, avoiding heap allocations for built-in blocks). A streamed reply grows at its
   end: the blocks before it parse to equal values and keep their nodes, the block being written keeps its row (same
   position, same kind) and only that row is made again. A block that changes kind mid-stream (a paragraph becoming a
   table once its delimiter row arrives) gets a new row. A row's item (`Row`) is its block (shared), its position,
@@ -204,8 +204,8 @@ compiles its regexes (with fancy-regex: 22 and 139 ms, 2-3x for the first block)
 millisecond more. So the engine thread parses only what is cheap:
 
 - The last 64 blocks are kept (one cache for the process, behind a mutex) with the parser's state at the start of their
-  last line: a block shown again costs a few µs, and a block that grew (an AI reply streaming its code) is parsed only
-  from its last line on (0.08-0.4 ms per line).
+  last line, their tokens handed out shared (`Arc`), not copied: a block shown again costs a few µs, and a block that
+  grew (an AI reply streaming its code) is parsed only from its last line on (0.08-0.4 ms per line).
 - Each syntax's speed (ns per byte) is measured as it parses; a fresh block, or what a block grew by, is parsed on the
   spot only when its expected cost is under 2 ms. A syntax not measured yet, or syntaxes not loaded yet, never are.
 - Otherwise the code shows at once (plain, or with the colors of the part it starts with) and is highlighted on a
@@ -219,6 +219,17 @@ millisecond more. So the engine thread parses only what is cheap:
   `nsh package --target web` publishes it as `nsh-syntaxes.<digest>.bin` and names it in the page's `data`). The
   first block with a language asks for it (`syntax::load_async`, `nsh_core::runtime_data`), the page fetches it once
   and every block waiting is highlighted when it arrives. A page that cannot serve it keeps code plain (one warning).
+- In a streaming view a top-level code block whose tokens the built-in highlighter has at once keeps its frame
+  (actions, scroll view) while its code arrives (`Cx::streaming_code`), as a streaming table keeps its grid. Its code
+  is still one text, whose spans are three runs made again on their own (`highlight::CodeParts`): its lines in whole
+  256s, then in whole 16s, then the rest. A token streamed in makes again the spans of the last few lines only, the
+  run before them every 16 lines and the first every 256 (a run made again is reconciled in place, so its spans that
+  stay send nothing). A run is kept while it and every line before it read the same: its tokens are then the same.
+  Runs are not an `Each` inside the text: an `Each` in a scroll view makes rows past its first 32 as they come near,
+  and culling never reaches into a text. Its actions get the block as it is when pressed. Blocks the app highlights
+  or renders, annotated blocks, terminals and blocks whose tokens are not ready yet are made whole on each change.
+  `bench_streamed_code` (ignored: `cargo test --release -p nsh-base --lib bench_streamed_code -- --ignored
+  --nocapture`) prints the spans made both ways.
 
 `bench_highlight` (ignored: `cargo test --release -p nsh-base bench_highlight -- --ignored --nocapture`) prints these
 numbers.
@@ -302,7 +313,7 @@ The whole text is parsed, as before, when a later line can change any block or t
 
 | When | Until |
 |---|---|
-| A link or footnote definition is in the text (references before it resolve, footnotes are numbered by first reference) | The text is replaced (a definition in the block still being written may yet stop being one: then the boundary moves again) |
+| A link or footnote definition is in the text (references before it resolve, footnotes are numbered by first reference) | The text is replaced (a definition in the block still being written may yet stop being one: then the boundary moves again). Meanwhile a change of it, more text at its end included, is read around the change (`Edit`, below) |
 | Plugins that turn a construct on or off (`configure`), a declared `:::` container, `options.mdx` | They are gone |
 | Front matter is open (`---` first with `options.frontmatter`, its closing line not arrived) | It closes: nothing is kept before |
 | The repair holds back a line at the start of the tail (it then repairs the block before the boundary) | That update only |
@@ -318,16 +329,18 @@ is converted as it is, footnotes too. A definition that arrives in a tail drops 
 text read from its start, in that update and the ones after it.
 
 A text read whole for its definitions keeps where each of its top-level blocks came from (`Edit`), so a text that
-replaces a part of it (an edit in a preview or an editor, not more text at its end) is read around what changed: the
-top-level blocks from the last paragraph and blank line before the first change to the first paragraph and blank line
-after the last one, parsed with the document's definitions after them, as a part a container cut apart is read. The
-blocks before and after are kept (shared, compared by pointer) when nothing they depend on changed: the region
-defines nothing, before or after the edit; its headings have the same texts, so the anchors after it stay; it
-refers to the same footnotes in the same order, so their numbers stay. Its anchors and footnote numbers continue
-those before it. Any of that not holding, an HTML block or a definition below the top level in the text, has the
-whole text read, as before. A 40 KB text whose one word changes reads a few hundred bytes plus its definitions;
-what is left grows with the document is the edit's copy of its block list and the scans that find the change
-(`performance.md` "`TextView` edits").
+replaces a part of it (an edit in a preview or an editor) or adds to its end (a reply streaming on after a definition)
+is read around what changed: the top-level blocks from the last paragraph and blank line before the first change to the
+first paragraph and blank line after the last one, parsed with the document's definitions after them, as a part a
+container cut apart is read. The blocks before and after are kept (shared, compared by pointer) when nothing they
+depend on changed: the region defines nothing, before or after the edit; its headings have the same texts, so the
+anchors after it stay (a region at the end has none after it, so its headings may be new, unless a footnote has
+headings: footnotes are slugged after every block); it refers to the same footnotes in the same order, so their numbers
+stay. Its anchors and footnote numbers continue those before it. Any of that not holding, an HTML block or a definition
+below the top level in the text, has the whole text read, as before. A 40 KB text whose one word changes reads a few
+hundred bytes plus its definitions; what is left grows with the document is the edit's copy of its block list and the
+scans that find the change (`performance.md` "`TextView` edits"). A change not read this way reads the whole text from
+its start, which keeps the `Edit` for the next one.
 
 So that the tail is not read first, only for its tree to be dropped, a tail with a line that looks like a
 definition is not read at all (`may_define`): outside fenced code, where a block can start (after a blank line,
@@ -420,8 +433,8 @@ module, which has everything.
   as at 40 KB), and compares the kept blocks by pointer. What still grows with the document is the pass over its
   blocks: a pointer copied and compared per block in the document's and the rows' memos, then `Each`'s own pass over
   its rows and the commit (`nsh-core`), about 1.2 µs a block in all (0.8 ms an update at 640 blocks).
-  Eligible streaming tables also reuse parsed and mounted rows. Replaced text,
-  definitions, containers and MDX are parsed whole on each change; with plugins each change reads the text from its
+  Eligible streaming tables also reuse parsed and mounted rows. Replaced text, containers and MDX are parsed whole on
+  each change, a text with definitions around the change (`Edit`); with plugins each change reads the text from its
   start, in parts when it is long. Baselines: `performance.md` "`TextView` streaming".
 - A long text given at once is read in parts ("Reading only what can change"), with plugins too: 1.9 MB of short
   sections in about 0.3 s instead of 2.1 s. Baselines: `performance.md` "`TextView` long text".

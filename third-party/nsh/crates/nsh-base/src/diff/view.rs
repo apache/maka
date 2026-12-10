@@ -108,8 +108,12 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
                     // Lines scrolled into view far past the parse are guessed.
                     scroll_dv.schedule_highlight();
                     scroll_dv.scrolled_to(y);
+                    scroll_dv.jump_pending();
                 })
-                .on_layout(move |b: &Bounds<Points>| layout_dv.viewport.set(b.size))
+                .on_layout(move |b: &Bounds<Points>| {
+                    layout_dv.viewport.set(b.size);
+                    layout_dv.jump_pending();
+                })
                 .child(
                     view()
                         .flex_shrink_0()

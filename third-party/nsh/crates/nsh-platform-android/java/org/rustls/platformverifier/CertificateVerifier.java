@@ -197,7 +197,10 @@ final class CertificateVerifier {
                 parameters.setRevocationEnabled(false);
                 validator.validate(certFactory().generateCertPath(validChain), parameters);
             } catch (CertPathValidatorException e) {
-                return new VerificationResult(REVOKED, e.toString());
+                if (revocationStatus(e) == REVOKED) {
+                    return new VerificationResult(REVOKED, e.toString());
+                }
+                Log.w(TAG, "revocation status unknown: " + e);
             } catch (Exception e) {
                 // Upstream lets these escape to JNI, failing the handshake.
                 return new VerificationResult(UNKNOWN_CERT, e.toString());
@@ -207,6 +210,19 @@ final class CertificateVerifier {
         }
 
         return new VerificationResult(OK, null);
+    }
+
+    /**
+     * What a failed revocation check says: revoked only when it found the
+     * certificate revoked. Any other failure leaves the status unknown, which
+     * passes, as revocation is best effort and the chain is trusted above. A
+     * certificate without an OCSP responder (Let's Encrypt's since 2025) fails
+     * this way when its CRL cannot be fetched either: a release package allows
+     * no plain HTTP, and CRLs are served over it
+     * (rustls/rustls-platform-verifier#221).
+     */
+    static int revocationStatus(CertPathValidatorException e) {
+        return e.getReason() == CertPathValidatorException.BasicReason.REVOKED ? REVOKED : OK;
     }
 
     private static boolean verifyCertUsage(X509Certificate certificate, String[] allowedEkus) {

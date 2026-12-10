@@ -130,7 +130,7 @@ fn mail() -> impl IntoElement {
 
 Each column is a `NavStack`: its pages, its header, its back button and its state are the stack's, and pushing and
 popping one column leaves the others as they are. The columns' widths are the platform's: on iOS UIKit's, which
-follow the window; elsewhere iPadOS's defaults, the sidebar and the content column 320 points wide and the detail the
+follow the window; elsewhere the sidebar starts 200 points wide, the content column 320 points wide and the detail the
 rest to start, which the user resizes by dragging. The look is the app's: the pages draw the columns' content and backgrounds, the borders between them included.
 
 ## Which columns show

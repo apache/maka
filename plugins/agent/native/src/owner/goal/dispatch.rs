@@ -36,6 +36,7 @@ impl Owner {
             };
             let mut queue = owner.store.subscribe_topic(maka_event_log::CommitTopic::Queue);
             let mut runs = owner.store.subscribe_topic(maka_event_log::CommitTopic::RunScheduling);
+            let mut completions = owner.store.subscribe_topic(maka_event_log::CommitTopic::MessageCompletions);
             let mut previous_error = None;
             let mut retry: Option<Retry> = None;
             let mut reconciled = false;
@@ -43,6 +44,7 @@ impl Owner {
                 changes.borrow_and_update();
                 queue.borrow_and_update();
                 runs.borrow_and_update();
+                completions.borrow_and_update();
                 let Some(producer) = owner.producer().await else {
                     return;
                 };
@@ -93,6 +95,7 @@ impl Owner {
                     changed = changes.changed() => if changed.is_err() { return; },
                     changed = queue.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
                     changed = runs.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
+                    changed = completions.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
                     () = async {
                         if let Some(at) = deadline {
                             tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))).await;
@@ -231,6 +234,9 @@ impl Owner {
                                 saved.goal.pending = None;
                                 return self.goals.save(saved).await;
                             }
+                            if !self.goal_session_tree_idle(&session).await? {
+                                return Ok(());
+                            }
                             let basis = match self.prepare_goal_continuation(&saved.goal).await {
                                 Ok(basis) => basis,
                                 Err(error) => {
@@ -324,7 +330,7 @@ impl Owner {
             }
             return Ok(());
         }
-        if saved.goal.status != Status::Active || !self.goal_session_idle(&session).await? {
+        if saved.goal.status != Status::Active || !self.goal_session_tree_idle(&session).await? {
             return Ok(());
         }
         saved.goal.meter(self.goal_meter(&session).await?)?;

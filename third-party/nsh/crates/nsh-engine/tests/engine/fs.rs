@@ -368,6 +368,36 @@ const absoluteLink = ABSOLUTE;
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
+#[test]
+fn mkdir_mode_sets_permission_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, app) = support_dir("mkdir-mode");
+    let (_engine, rx) = start(
+        r#"
+import { mkdir } from "fs/promises";
+(async () => {
+  await mkdir("private", { mode: 0o700 });
+  await mkdir("deep/er", { recursive: true, mode: 0o700 });
+  await mkdir("deep/er", { recursive: true, mode: 0o700 });
+  report("ok");
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(shown(&rx, "done"), "done ok");
+    for dir in ["private", "deep", "deep/er"] {
+        let mode = std::fs::metadata(app.join(dir))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{dir}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn stats_and_dirents_have_node_s_shape() {
     let (root, app) = support_dir("shapes");

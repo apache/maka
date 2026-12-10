@@ -1,6 +1,7 @@
 //! A module: functions of the three kinds, `Ledger.format(..)`,
-//! `Ledger.copy(..)`, `Ledger.fetchRate()`, and state Rust owns that TS
-//! reads, `Ledger.copies()`.
+//! `Ledger.copy(..)`, `Ledger.fetchRate()`, a request made from Rust,
+//! `Ledger.fetchText(..)`, and state Rust owns that TS reads,
+//! `Ledger.copies()`.
 
 use std::time::Duration;
 
@@ -56,6 +57,14 @@ impl Ledger {
     pub async fn fetch_rate() -> f64 {
         timer(Duration::from_millis(300)).await;
         0.05
+    }
+
+    /// The body of `url`, fetched from Rust with the engine's network
+    /// stack, the one TS's `fetch` uses (so `nsh test`'s `network` routes
+    /// answer it too).
+    pub async fn fetch_text(url: String) -> Result<String, String> {
+        let response = fetch(url).await?;
+        Ok(String::from_utf8_lossy(&response.body).into_owned())
     }
 }
 

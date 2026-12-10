@@ -229,10 +229,10 @@ fn open_notes() {
 
 ## 在网页上登录
 
-登录会话（打开 OAuth 2 授权页、再跳回应用）已从 NSH core 移到 [nsh-oauth2](https://github.com/longbridge/nsh-oauth2) 这个 nshm。Rust 和 TSX 都能用：iOS 用 `ASWebAuthenticationSession`，Android 用 Custom Tab，桌面端用系统浏览器。
+登录会话（打开 OAuth 2 授权页、再跳回应用）已从 NSH core 移到 [nsh-oauth2](https://github.com/native-shell/nsh-oauth2) 这个 nshm。Rust 和 TSX 都能用：iOS 用 `ASWebAuthenticationSession`，Android 用 Custom Tab，桌面端用系统浏览器。
 
 ```sh
-nsh add github:longbridge/nsh-oauth2
+nsh add github:native-shell/nsh-oauth2
 ```
 
 core 已删除 `nsh_core::element::open_auth_session` 和 `close_auth_session`。请改用 `nsh_oauth2::open_auth_session` 和 `nsh_oauth2::close_auth_session`，请求、结果和错误类型与原来一致。
@@ -384,7 +384,7 @@ Rust 中；TSX 传入 props、接收事件。类型不对的 prop（`u32` 类型
 或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。由 Rust 持有、全应用共享的状态（会话、同步引擎的状态）
 用带 `cx`（或 `async`）的函数返回 `Signal<T>` 或 `Memo<T>`，常见写法是 `global::<T>()`：TSX 得到 `Accessor<T>`
 （`const copies = await Ledger.copies()`），一个只读的 `() => T`，会被 TSX 的响应图追踪，Rust 改值后
-`{copies().count}` 在下一个 JS 轮次更新；TSX 通过模块的函数写入。事件处理函数
+`{copies().count}` 在下一个 JS 轮次更新；TSX 通过模块的函数写入。高频数值流（音频电平、Shader uniform、平滑进度）可以通过 `AnimatedRef`（接收 TSX 传入的 `AnimatedValue`，在 `cx` 或 `async` 任务中直接调用 `.set(v)` / `.stop()` 驱动核心动画图）或从带 `cx` / `async` 的函数返回 Rust `AnimatedValue`，完全绕过 JS 轮次。事件处理函数
 接收一个对象：变体的值是它的字段 `value`，在变体上写 `#[args(price)]` 可以给它命名（`onSelect({ price })`），
 有多个值的变体用 `#[args(open, reason)]` 给各个字段命名。类型不对的参数在调用中抛出 `TypeError`，
 返回 Promise 的调用则以它 reject；`Err` 以其消息抛出（或 reject）。类的对象拥有它的
@@ -578,7 +578,7 @@ fn the_module_formats_money() {
 - 你的主题叠加在默认主题之上，只需列出要修改的部分。`light` 设置而 `dark` 省略的值在两种外观中都使用。
 - 值按 CSS 的写法书写。颜色可以是任意 CSS 颜色（`#7c3aed`、`rgb(…)`、`hsl(…)`、`oklch(…)`、`white`）、
   `color-mix(in oklab, var(--primary) 80%, white)`，或同一外观的另一个令牌 `var(--primary)`（可带后备值：`var(--brand, #7c3aed)`）。
-  长度使用 `rem`（16 点）或 `px`（点）。字体是字体族列表：使用其中第一个非通用的字体族，第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。
+  数值和长度使用 `rem`（16 点）、`px`（点）、纯数字、`var(--radius)`（可带后备值：`var(--radius-sm, 4px)`），或使用 `+`、`-`、`*`、`/` 和比较函数 `min()`、`max()`、`clamp()` 的 `calc()`（例如 `calc(var(--radius) - 4px)`，或减到零为止的 `max(var(--radius) - 8px, 0px)`）。`font-*` 名称是字体，`font-weight-*` 除外：它和 Tailwind 4 一样是数值（`"font-weight-medium": "500"`）。字体是字体族列表：使用其中第一个非通用的字体族，第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。
 - **应用自己的令牌。** 其他任何名称都是应用的令牌，就像 Tailwind `@theme` 中的变量：上例的 `"up"` 在 Rust 中是 `theme().color("up")`，
   在类名中是 `bg-up` / `text-up/70`，在 TSX 中是 `token("up")`（[主题 token](./tailwind.md#主题-token)）。数值如 `"radius-card": "14px"`
   是 `theme().number("radius-card")` 和 `rounded-(--radius-card)`。

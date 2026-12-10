@@ -204,7 +204,11 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                 let backdrop = (!desktop).then(|| {
                     overlay()
                         .inset_0()
+                        // The pointer's alone: no stop of Tab, and nothing for
+                        // assistive technologies (an unnamed button), which close
+                        // the popover with Escape, back or its own controls.
                         .focusable(false)
+                        .accessibility_elements_hidden(true)
                         .pointer_events(move || {
                             if open.get() && props.close_on_press_outside.get() {
                                 PointerEvents::Auto
@@ -215,15 +219,13 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                         .on_press(move || cancel(OpenChangeReason::PressOutside, true))
                         .into_element()
                 });
-                let popup = overlay()
+                let popup = presence
+                    .part(overlay())
                     .anchor_or_trigger(props.anchor, &anchor)
                     .placement(props.placement)
                     .align(props.align)
                     .offset(props.offset)
                     .margin(props.margin)
-                    .element_ref(&presence.popup())
-                    .app_class(move || presence.class())
-                    .state_inline_style(move || presence.style())
                     .on_position(move |p: &OverlayPosition| {
                         cx.emit(PopoverEvent::Position(p.placement, p.bounds, p.available))
                     })

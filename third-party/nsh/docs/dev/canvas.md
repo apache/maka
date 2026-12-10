@@ -39,6 +39,14 @@
   into the `drawRect:` context, keeping its own transform and path in view space; Android `CanvasPainter.java` interprets an `int[]` (`encode.rs`) for `CanvasBox.java` and offscreen renders. Not
   supported: `getImageData` / `putImageData`, filters.
 
+QuickJS's `new Path2D(svg)` keeps the SVG source and parses it on the path's first use (a fill, stroke, clip or hit
+test) into an immutable `Path`, cached and shared by the path's recording snapshots, copies and `addPath` segments; a
+path that is never drawn is never parsed. A drawing using that SVG path alone keeps the same geometry; a composite
+path (the SVG plus other operations) copies the cached segment into a new path for each drawing, without parsing the
+SVG again. Animated path arguments still decode for each drawing, because their slot indices belong to that drawing.
+The browser runtime's recorded SVG strings remain supported by the same decoder. This shares parsed geometry, not
+platform drawing resources such as `CGPath`.
+
 **Offscreen canvases** (`OffscreenCanvas` of `nsh`, `nsh-js` `canvas/offscreen.rs`; Rust:
 `Painter::render` with `canvas::render::RenderOptions`). An object of a size of its own whose `getContext("2d")` is
 a context recording as `<Canvas draw>`'s does (`new_recording`, never closed); `convertToBlob` decodes what it

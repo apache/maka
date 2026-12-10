@@ -375,15 +375,22 @@ fn cstr(key: &str) -> CString {
     CString::new(key).unwrap_or_default()
 }
 
-/// `obj[key]`.
-pub(crate) fn get(cx: Ctx, obj: Raw, key: &str) -> R<V> {
-    // The atom from the key's bytes, not a C string: decoding a long list
-    // of objects reads their fields this way, an allocation each.
+/// The atom of `key` (owned): from the key's bytes, not a C string, so
+/// no allocation, and a key with a NUL in it keeps all of its name.
+fn new_atom(cx: Ctx, key: &str) -> R<qjs::JSAtom> {
     // SAFETY: QuickJS copies the bytes.
     let atom = unsafe { qjs::JS_NewAtomLen(cx, key.as_ptr().cast(), key.len() as _) };
     if atom == qjs::JS_ATOM_NULL {
-        return Err(Throw);
+        Err(Throw)
+    } else {
+        Ok(atom)
     }
+}
+
+/// `obj[key]`.
+pub(crate) fn get(cx: Ctx, obj: Raw, key: &str) -> R<V> {
+    // Decoding a long list of objects reads their fields this way.
+    let atom = new_atom(cx, key)?;
     // SAFETY: a live object (getters may run JS); the atom is ours to free.
     unsafe {
         let value = qjs::JS_GetProperty(cx, obj, atom);
@@ -400,14 +407,17 @@ pub(crate) fn get_atom(cx: Ctx, obj: Raw, atom: qjs::JSAtom) -> R<V> {
 
 /// Defines data property `key` (writable, configurable; `enumerable`).
 pub(crate) fn define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -> R<()> {
-    let k = cstr(key);
     let mut flags = qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE;
     if enumerable {
         flags |= qjs::JS_PROP_ENUMERABLE;
     }
-    // SAFETY: the property takes the value.
+    // `value` is dropped (freed) when the atom cannot be made.
+    let atom = new_atom(cx, key)?;
+    // SAFETY: the property takes the value; the atom is ours to free.
     let r = unsafe {
-        qjs::JS_DefinePropertyValueStr(cx, obj, k.as_ptr(), value.take(), flags as c_int)
+        let r = qjs::JS_DefinePropertyValue(cx, obj, atom, value.take(), flags as c_int);
+        qjs::JS_FreeAtom(cx, atom);
+        r
     };
     if r < 0 { Err(Throw) } else { Ok(()) }
 }
@@ -1022,4 +1032,107 @@ pub(crate) fn is_detached(cx: Ctx, buffer: Raw) -> bool {
 pub(crate) fn opaque(v: Raw, class: qjs::JSClassID) -> *mut c_void {
     // SAFETY: reading the opaque of a live value (null for other classes).
     unsafe { qjs::JS_GetOpaque(v, class) }
+}
+
+#[cfg(test)]
+mod tests {
+    use rquickjs::{Context, Runtime};
+
+    use super::*;
+
+    /// `define` names a property by all of its key: a NUL in a key (data
+    /// from outside, such as a native component's event fields) is part
+    /// of the name, a key of digits is an index and UTF-8 stays itself.
+    #[test]
+    fn define_keeps_the_whole_key() {
+        let rt = Runtime::new().unwrap();
+        let context = Context::full(&rt).unwrap();
+        context.with(|ctx| {
+            let cx = ctx.as_raw().as_ptr();
+            let o = new_object(cx).unwrap();
+            for (key, n, enumerable) in [
+                ("a\0b", 1.0, true),
+                ("plain", 2.0, false),
+                ("", 3.0, true),
+                ("0", 4.0, true),
+                ("é", 5.0, true),
+            ] {
+                assert!(
+                    define(cx, o.raw(), key, V::num(n), enumerable).is_ok(),
+                    "{key:?}"
+                );
+            }
+            assert!(define(cx, global(cx).raw(), "o", o, true).is_ok());
+            let ok: bool = ctx
+                .eval(
+                    r#"
+                    const d = k => Object.getOwnPropertyDescriptor(o, k);
+                    JSON.stringify(Reflect.ownKeys(o))
+                        === JSON.stringify(["0", "a\u0000b", "plain", "", "é"])
+                        && o["a\u0000b"] === 1 && o.plain === 2 && o[""] === 3
+                        && o[0] === 4 && o["é"] === 5
+                        && d("a\u0000b").enumerable && d("a\u0000b").writable
+                        && d("a\u0000b").configurable
+                        && !d("plain").enumerable && d("plain").writable
+                        && d("plain").configurable
+                    "#,
+                )
+                .unwrap();
+            assert!(ok);
+        });
+    }
+
+    /// Release microbenchmark for `define` against the C string it made
+    /// per key before (`cargo test --release -p nsh-js --lib bench_define
+    /// -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_define() {
+        use std::time::{Duration, Instant};
+
+        const OBJECTS: usize = 100_000;
+        let keys = ["value", "done", "type", "unit", "written"];
+        let rt = Runtime::new().unwrap();
+        let context = Context::full(&rt).unwrap();
+        context.with(|ctx| {
+            let cx = ctx.as_raw().as_ptr();
+            let flags = (qjs::JS_PROP_WRITABLE
+                | qjs::JS_PROP_CONFIGURABLE
+                | qjs::JS_PROP_ENUMERABLE) as c_int;
+            let (mut old, mut new) = (Duration::MAX, Duration::MAX);
+            for _ in 0..5 {
+                let t = Instant::now();
+                for i in 0..OBJECTS {
+                    let o = new_object(cx).unwrap();
+                    for key in keys {
+                        let k = CString::new(key).unwrap_or_default();
+                        let value = V::num(i as f64).take();
+                        // SAFETY: the property takes the value.
+                        let r = unsafe {
+                            qjs::JS_DefinePropertyValueStr(cx, o.raw(), k.as_ptr(), value, flags)
+                        };
+                        assert!(r >= 0);
+                    }
+                    std::hint::black_box(&o);
+                }
+                old = old.min(t.elapsed());
+                let t = Instant::now();
+                for i in 0..OBJECTS {
+                    let o = new_object(cx).unwrap();
+                    for key in keys {
+                        assert!(define(cx, o.raw(), key, V::num(i as f64), true).is_ok());
+                    }
+                    std::hint::black_box(&o);
+                }
+                new = new.min(t.elapsed());
+            }
+            let per_key = |d: Duration| d.as_nanos() as f64 / (OBJECTS * keys.len()) as f64;
+            println!(
+                "define {} keys: C string {:.1}ns/key, atom {:.1}ns/key",
+                OBJECTS * keys.len(),
+                per_key(old),
+                per_key(new)
+            );
+        });
+    }
 }

@@ -15,6 +15,7 @@ demo: guide-device
 | Rust | TSX | 值 |
 |---|---|---|
 | `window()` | `windowSize()`（`nsh`） | surface 的宽和高，单位为点。 |
+| `horizontal_size_class()`、`vertical_size_class()` | `horizontalSizeClass()`、`verticalSizeClass()`（`nsh`） | 窗口在每个方向上的空间是紧凑（`compact`）还是充裕（`regular`）（[尺寸类别](#尺寸类别)）。 |
 | `dark()` | `colorScheme()`（`nsh`） | 深色或浅色：系统的外观，或应用自己设置的外观（`set_color_scheme`、`setColorScheme`）。 |
 | `font_scale()` | `fontScale()`（`nsh`） | 用户偏好的文字大小相对于默认值的比例（1 为默认）。 |
 | `safe_area()` | `safeArea()`（`nsh`） | surface 中未被系统 UI 遮挡的 inset：上、右、下、左。 |
@@ -113,6 +114,12 @@ fn gallery() -> impl IntoElement {
 ```
 
 很多时候 flexbox、百分比和 `aspect_ratio`（`aspectRatio`）就能完成任务，根本不需要读取尺寸；见[布局](./layout.md)。Rust 中 `style_when(|| window().width.0 >= 640.0, |s| s.flex_row())` 随宽度切换样式；TSX 中使用 Tailwind 时，断点变体（`sm:`、`md:`、`lg:`、`xl:`、`2xl:`、`max-*:`、`min-[…]:`）和 `portrait:` / `landscape:` 同样跟随窗口：`class="grid grid-cols-2 md:grid-cols-4"`。
+
+### 尺寸类别
+
+`horizontalSizeClass()` 和 `verticalSizeClass()`（Rust：`horizontal_size_class()`、`vertical_size_class()`）告诉布局：窗口在某个方向上是 `"compact"` 还是 `"regular"`，不必自己选一个宽度。在 iOS 上它们跟随 UIKit 的 size class，所以 iPad 的窗口在分屏或台前调度中缩放时，类别会在 UIKit 决定的位置变化。其他平台由 `windowSize()` 得出：宽度或高度小于 600 点为 `compact`，600 点及以上为 `regular`。读取方只在类别改变时更新，而不是每次缩放都更新。
+
+想沿用系统自己的紧凑／宽松判断时用尺寸类别，[`SplitView`](../elements/split-view.md) 就是这样做的。布局有自己的断点时（如上面画廊示例中的 700），则直接拿 `windowSize()` 与它比较。签名见 [`horizontalSizeClass`](../modules/nsh.md#horizontalsizeclass--verticalsizeclass)。
 
 ## 深色模式
 

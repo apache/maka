@@ -283,6 +283,7 @@ impl JsValue for WindowFrame {
 
 /// How high a window floats (its `level`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
 pub enum WindowLevel {
     /// The normal level.
     #[default]
@@ -296,6 +297,9 @@ pub enum WindowLevel {
     /// the current z-order (later activation can raise the window).
     #[prop(rename = "desktopIcon")]
     DesktopIcon,
+    /// Above other apps' popup menus on macOS. Topmost on Windows.
+    #[prop(rename = "screenSaver")]
+    ScreenSaver,
 }
 
 /// Whether a window has the system's frame (its `frame`).
@@ -680,9 +684,11 @@ pub enum MenuRole {
     ShowAll,
     /// Quits the app.
     Quit,
-    /// Undo in the focused text field.
+    /// Undo in the focused text field, or what the focused view binds to
+    /// the key (`mod+z`; an editor's or an app canvas's own history).
     Undo,
-    /// Redo in the focused text field.
+    /// Redo in the focused text field, or what the focused view binds to
+    /// the key (`mod+shift+z` on macOS).
     Redo,
     /// Cut the focused text field's selection.
     Cut,
@@ -1479,6 +1485,12 @@ pub enum DesktopCommand {
         /// Where its top left corner goes.
         at: Option<Point<Points>>,
     },
+    /// Closes the context menu [`DesktopCommand::PopupMenu`] showed, if
+    /// it is still open, with nothing chosen. The core sends it when the
+    /// owner that showed the menu goes, so its choices could no longer
+    /// run; it settles the menu's answer itself, so the platform need not
+    /// report this close. Nothing happens without an open context menu.
+    ClosePopupMenu,
     /// Shows the app's icon in the system tray (the notification area on
     /// Windows, the menu bar's status items on macOS, a StatusNotifierItem
     /// on Linux), or changes it; `None` removes it. One per app: the last

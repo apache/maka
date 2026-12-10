@@ -208,6 +208,12 @@ pub enum Request {
     FinalizeAccessForRoot {
         expected_root_id: String,
     },
+    /// Trusted current-account owner only; binds a co-located Host peer tunnel (e.g. Windows <-> WSL).
+    AttachLocalPeer {
+        root_id: String,
+        name: String,
+        initiator: bool,
+    },
 }
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -248,6 +254,7 @@ pub enum Response {
     PeerPairingInfo(Option<maka_remote_pairing::HostPlatform>),
     PeerPairingReceipt(Result<super::PeerPairingReceipt>),
     Finalized(Result<()>),
+    LocalPeerAttached,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

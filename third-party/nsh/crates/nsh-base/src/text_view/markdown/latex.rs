@@ -13,7 +13,7 @@ use std::borrow::Cow;
 
 use super::{
     cjk::is_cjk,
-    container::{fence_closes, fence_opens, strip_containers},
+    container::{fence_closes, fence_opens, is_blank_line, strip_containers},
     mapped::{Source, Writer},
     streaming::{spans, tex_end},
 };
@@ -66,7 +66,7 @@ fn rewrite_lines(source: Source, blank: &mut dyn FnMut(usize, usize)) -> Source 
             continue;
         }
         let display = content.starts_with("\\[");
-        if (fence_opens(content).is_some() || content.trim().is_empty() || display)
+        if (fence_opens(content).is_some() || is_blank_line(content) || display)
             && let Some(from) = text.take()
         {
             inline(&source[from..start], &mut out);
@@ -77,7 +77,7 @@ fn rewrite_lines(source: Source, blank: &mut dyn FnMut(usize, usize)) -> Source 
             display_formula(&source, &lines, i, last, &mut out);
             i = last + 1;
             continue;
-        } else if !content.trim().is_empty() {
+        } else if !is_blank_line(content) {
             text.get_or_insert(start);
             i += 1;
             continue;

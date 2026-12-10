@@ -70,62 +70,72 @@ impl Mark {
 pub(super) fn values(
     rows: impl Fn() -> Rows + 'static,
     accessor: impl Fn() -> Option<RowAccessor> + 'static,
-) -> Signal<Option<Arc<[f64]>>> {
-    let out = signal(None::<Arc<[f64]>>);
-    // A newer run wins over the answers of an older one.
-    let generation = stored(0u64);
-    effect(move || {
-        let (rows, accessor) = (rows(), accessor());
-        let run = generation.get() + 1;
-        generation.replace(run);
-        let Some(accessor) = accessor else {
-            out.set(None);
-            return;
-        };
-        match accessor.values_now(&rows) {
-            Some(values) => out.set(Some(values)),
-            None => {
-                spawn(async move {
-                    let values = accessor.values(&rows).await;
-                    if generation.get() == run {
-                        out.set(Some(values));
-                    }
-                });
-            }
-        }
-    });
-    out
+) -> Memo<Option<Arc<[f64]>>> {
+    read_rows(
+        rows,
+        accessor,
+        RowAccessor::values_now,
+        |accessor, rows| async move { accessor.values(&rows).await },
+    )
 }
 
 /// The texts `text` reads of `rows`, once known (as [`values`]).
 pub(super) fn texts(
     rows: impl Fn() -> Rows + 'static,
     text: impl Fn() -> Option<RowText> + 'static,
-) -> Signal<Option<Arc<[SharedString]>>> {
-    let out = signal(None::<Arc<[SharedString]>>);
-    // A newer run wins over the answers of an older one.
-    let generation = stored(0u64);
-    effect(move || {
-        let (rows, text) = (rows(), text());
-        let run = generation.get() + 1;
-        generation.replace(run);
-        let Some(text) = text else {
-            out.set(None);
-            return;
-        };
-        match text.texts_now(&rows) {
-            Some(texts) => out.set(Some(texts)),
-            None => {
-                spawn(async move {
-                    let texts = text.texts(&rows).await;
-                    if generation.get() == run {
-                        out.set(Some(texts));
-                    }
-                });
-            }
+) -> Memo<Option<Arc<[SharedString]>>> {
+    read_rows(rows, text, RowText::texts_now, |text, rows| async move {
+        text.texts(&rows).await
+    })
+}
+
+/// What `read` reads of `rows`, once known: `now` when it reads them at
+/// once (in the same pass as what draws them, so nothing draws the new
+/// rows with what it read of the old ones), else the answer of `later`
+/// (the app's function, in the next JS turn), what it read before showing
+/// until that comes. A newer read wins over the answer of an older one.
+pub(super) fn read_rows<A: 'static, T: Clone + PartialEq + 'static, F>(
+    rows: impl Fn() -> Rows + 'static,
+    read: impl Fn() -> Option<A> + 'static,
+    now: impl Fn(&A, &Rows) -> Option<T> + 'static,
+    later: impl Fn(A, Rows) -> F + 'static,
+) -> Memo<Option<T>>
+where
+    F: Future<Output = T> + 'static,
+{
+    // The app's function's answer and the read it answers.
+    let answer = signal(None::<(u64, T)>);
+    let reads = stored(0u64);
+    // What reads now, or the read whose answer is coming.
+    let read_now = computed(move || -> Result<Option<T>, u64> {
+        let (rows, read) = (rows(), read());
+        let run = reads.get() + 1;
+        reads.replace(run);
+        let Some(read) = read else { return Ok(None) };
+        if let Some(out) = now(&read, &rows) {
+            return Ok(Some(out));
         }
+        let out = later(read, rows);
+        spawn(async move {
+            let out = out.await;
+            if reads.get() == run {
+                answer.set(Some((run, out)));
+            }
+        });
+        Err(run)
     });
-    out
+    let shown = stored(None::<T>);
+    computed(move || {
+        let out = match read_now.get() {
+            Ok(out) => out,
+            Err(run) => answer.with(|a| match a {
+                Some((of, out)) if *of == run => Some(out.clone()),
+                _ => shown.get(),
+            }),
+        };
+        shown.replace(out.clone());
+        out
+    })
 }
 
 /// The color of each of `rows` (`None`: none of the plot's) that the
@@ -165,8 +175,8 @@ pub(super) struct Series {
     /// The bottom edge's points, one at each of `points`' x; empty without
     /// a `low` accessor.
     pub(super) lows: Memo<Arc<[Point<Points>]>>,
-    pub(super) ys: Signal<Option<Arc<[f64]>>>,
-    low_values: Signal<Option<Arc<[f64]>>>,
+    pub(super) ys: Memo<Option<Arc<[f64]>>>,
+    low_values: Memo<Option<Arc<[f64]>>>,
     /// The y scale it is placed on.
     pub(super) scale: Prop<ValueScale>,
 }

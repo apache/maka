@@ -169,6 +169,7 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) {
                 extended: false,
                 sys: false,
                 translated: false,
+                time: None,
             },
         );
         // Unhandled printable keys type their character, as
@@ -283,7 +284,12 @@ pub(crate) fn window_screenshot(surface: &Rc<Surface>, window: NodeId) -> Result
 /// window's tree).
 fn picture(surface: &Rc<Surface>, hwnd: HWND, root: Option<&NshView>) -> Result<Vec<u8>, String> {
     let (rgba, w, h) = match capture(hwnd) {
-        Ok(captured) => captured,
+        Ok((mut rgba, w, h)) => {
+            // What shows over the window out of its own picture: the popups
+            // of its overlays shown beyond it.
+            overlays(surface, hwnd, &mut rgba, w, h);
+            (rgba, w, h)
+        }
         Err(err) => {
             log::debug!("windows: PrintWindow: {err}; drawing the window offscreen");
             drawn(surface, hwnd, root)?
@@ -295,6 +301,51 @@ fn picture(surface: &Rc<Surface>, hwnd: HWND, root: Option<&NshView>) -> Result<
         .write_to(&mut png, image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
     Ok(png.into_inner())
+}
+
+/// Into the picture of window `hwnd`'s client area (`rgba`: `w × h` pixels
+/// of straight RGBA rows), what shows over it from outside the window: the
+/// popups of its overlays shown beyond it ([`crate::popup`]), each as its
+/// window shows it, over the part of it that lies over the window (the rest
+/// is past the picture).
+///
+/// A captured picture is of the window alone ([`capture`]): the system
+/// composes these popup windows over it on screen, and what it composes of
+/// the window leaves them out. A picture drawn offscreen ([`drawn`]) has
+/// them in it already, as it draws the whole tree.
+fn overlays(surface: &Rc<Surface>, hwnd: HWND, rgba: &mut [u8], w: u32, h: u32) {
+    let popups = crate::popup::shown_past(surface, hwnd);
+    if popups.is_empty() {
+        return;
+    }
+    let origin = crate::popup::client_origin(hwnd);
+    for (over, rect) in popups {
+        // The popup's top left in the picture's pixels.
+        compose(rgba, w, h, &over, rect.left - origin.x, rect.top - origin.y);
+    }
+}
+
+/// `over` (a popup's picture: premultiplied BGRA) over the picture `rgba`
+/// (`w × h` pixels of straight RGBA rows), with its top left `dx` and `dy`
+/// pixels from the picture's: as the system composes the popup's window over
+/// the window the picture is of. What lies past the picture is left out.
+fn compose(rgba: &mut [u8], w: u32, h: u32, over: &crate::render::Pixels, dx: i32, dy: i32) {
+    let (pw, ph) = (over.width as i32, over.height as i32);
+    let left = dx.max(0);
+    let top = dy.max(0);
+    let right = (dx + pw).min(w as i32);
+    let bottom = (dy + ph).min(h as i32);
+    for y in top..bottom {
+        for x in left..right {
+            let s = ((y - dy) as usize * pw as usize + (x - dx) as usize) * 4;
+            let d = (y as usize * w as usize + x as usize) * 4;
+            let clear = 255 - over.data[s + 3] as u32;
+            // (Premultiplied BGRA over straight RGBA.)
+            rgba[d] = (over.data[s + 2] as u32 + rgba[d] as u32 * clear / 255) as u8;
+            rgba[d + 1] = (over.data[s + 1] as u32 + rgba[d + 1] as u32 * clear / 255) as u8;
+            rgba[d + 2] = (over.data[s] as u32 + rgba[d + 2] as u32 * clear / 255) as u8;
+        }
+    }
 }
 
 /// The window's client area as DWM composes it: straight RGBA rows.
@@ -389,4 +440,73 @@ fn drawn(
         px[2] = b;
     }
     Ok((rgba, pixels.width, pixels.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compose;
+    use crate::render::Pixels;
+
+    fn pixels(w: u32, h: u32, data: Vec<u8>) -> Pixels {
+        Pixels {
+            width: w,
+            height: h,
+            data,
+        }
+    }
+
+    /// A 2 × 2 picture of opaque red, straight RGBA.
+    fn red() -> Vec<u8> {
+        (0..4).flat_map(|_| [255u8, 0, 0, 255]).collect()
+    }
+
+    #[test]
+    fn a_popup_covers_the_window_where_it_is_opaque_and_shows_it_where_it_is_clear() {
+        // A 2 × 2 picture of red, and a popup of two pixels: blue, and clear.
+        let mut rgba = red();
+        let over = pixels(2, 1, vec![255, 0, 0, 255, 0, 0, 0, 0]);
+        compose(&mut rgba, 2, 2, &over, 0, 0);
+        assert_eq!(
+            rgba,
+            vec![
+                0, 0, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255
+            ]
+        );
+    }
+
+    #[test]
+    fn a_half_clear_popup_blends_with_what_is_under_it() {
+        // Half blue over red, straight RGBA: (127, 0, 128).
+        let mut rgba = red();
+        let over = pixels(1, 1, vec![128, 0, 0, 128]);
+        compose(&mut rgba, 2, 2, &over, 1, 1);
+        assert_eq!(
+            rgba,
+            vec![
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 127, 0, 128, 255
+            ]
+        );
+    }
+
+    #[test]
+    fn what_lies_past_the_picture_is_left_out() {
+        // Two opaque blue pixels a row down and a column left: only their second lies over the
+        // picture, on its bottom left.
+        let over = pixels(2, 1, vec![255, 0, 0, 255, 255, 0, 0, 255]);
+        let mut rgba = red();
+        compose(&mut rgba, 2, 2, &over, -1, 1);
+        assert_eq!(
+            rgba,
+            vec![
+                255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255
+            ]
+        );
+        // One wholly past it, on any side, changes nothing.
+        let mut rgba = red();
+        compose(&mut rgba, 2, 2, &over, -2, 0);
+        compose(&mut rgba, 2, 2, &over, 2, 0);
+        compose(&mut rgba, 2, 2, &over, 0, -1);
+        compose(&mut rgba, 2, 2, &over, 0, 2);
+        assert_eq!(rgba, red());
+    }
 }

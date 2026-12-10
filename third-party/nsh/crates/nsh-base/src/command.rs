@@ -1197,7 +1197,13 @@ fn header_row(entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
                 return dynamic(move || {
                     let render = parts.render_group.get()?;
                     let (heading, first) = group.get()?;
-                    Some(render.render(format!("group:{first}"), CommandGroup { heading }))
+                    // In the header's box, as a child of its own: it fills and
+                    // shrinks to the header (a view's default is `shrink-0`).
+                    Some(
+                        render
+                            .render(format!("group:{first}"), CommandGroup { heading })
+                            .flex_auto(),
+                    )
                 });
             }
             text(move || group.get().map(|(heading, _)| heading).unwrap_or_default()).into_element()
@@ -1290,7 +1296,13 @@ fn item_row(p: Palette, entry: Memo<Option<Row>>, parts: Parts, at: Position) ->
                 return dynamic(move || {
                     let render = parts.render_item.get()?;
                     let entry = item.get()?;
-                    Some(render.render(format!("item:{}", entry.id), entry))
+                    // In the row's content box: it fills the row and shrinks to
+                    // it, so the app's `min-w-0` / `flex-1` / a clamped text hold.
+                    Some(
+                        render
+                            .render(format!("item:{}", entry.id), entry)
+                            .flex_auto(),
+                    )
                 });
             }
             text(label).into_element()

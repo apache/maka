@@ -1,7 +1,9 @@
 //! `nsh/mobile`'s `TabBar` on iOS: a `UITabBar` with the system appearance.
 //! The app places it and decides what each tab shows; the component reports
 //! its intrinsic height while its container owns its frame. SVG icons are
-//! rasterized off the main thread and tinted by UIKit as template images.
+//! rasterized off the main thread and tinted by UIKit as template images. A
+//! tab's selected icon is its item's `selectedImage`, which UIKit swaps in as
+//! the selection moves, so selecting a tab never sets the items again.
 
 use std::{
     cell::{Cell, RefCell},
@@ -20,10 +22,11 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
-    UIColor, UIImage, UIImageOrientation, UIImageRenderingMode, UIResponder, UIScreen, UITabBar,
-    UITabBarDelegate, UITabBarItem, UITraitEnvironment, UIView,
+    NSFontAttributeName, NSForegroundColorAttributeName, UIColor, UIControlState, UIFont, UIImage,
+    UIImageOrientation, UIImageRenderingMode, UIResponder, UIScreen, UITabBar, UITabBarDelegate,
+    UITabBarItem, UITraitEnvironment, UIView,
 };
 
 use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
@@ -35,10 +38,10 @@ struct BarIvars {
     selected: Cell<usize>,
     /// Identifies the list an outstanding icon batch belongs to.
     icon_generation: Cell<u64>,
-    /// The drawn SVG icons of the current tabs, by markup and display scale
-    /// (`None`: it could not be drawn): a new list reuses them at once, so a
-    /// change of a badge or a title does not blank them while they are drawn
-    /// again.
+    /// The drawn SVG icons of the current tabs, selected ones included, by
+    /// markup and display scale (`None`: it could not be drawn): a new list
+    /// reuses them at once, so a change of a badge or a title does not blank
+    /// them while they are drawn again.
     svg_icons: RefCell<SvgIcons>,
     /// The size the items were last laid out at: an element is made before
     /// the layout that sizes it, so the first `setItems:` lands at width 0
@@ -76,6 +79,13 @@ define_class!(
         #[unsafe(method(nshSetBottomHidden:))]
         fn set_bottom_hidden(&self, hidden: bool) {
             self.put_bottom_hidden(hidden);
+        }
+
+        /// Hides the bar once it has moved out of sight (see
+        /// `hide_when_out_of_sight`).
+        #[unsafe(method(nshHideWhenOutOfSight))]
+        fn nsh_hide_when_out_of_sight(&self) {
+            self.hide_when_out_of_sight();
         }
 
         /// A bar makes its item views once it is in a window: the items set
@@ -158,6 +168,14 @@ impl NshTabBar {
     fn apply_bottom_hidden(&self) {
         let hidden = self.bottom_bar_hidden();
         self.ivars().applied.set(hidden);
+        // The offset alone does not hide everything: a host the app
+        // collapsed leaves the bar no height to move by, and UIKit draws a
+        // tab's badge outside the bar's bounds, so the badge stays on screen
+        // (#5147). Show the bar before it slides back in; hide it once it is
+        // out of sight.
+        if !hidden {
+            self.setHidden(false);
+        }
         // Far enough to clear whatever inset the app left below the bar.
         let offset = if hidden {
             self.bounds().size.height + 200.0
@@ -176,6 +194,9 @@ impl NshTabBar {
             ty: offset,
         };
         self.setTransform(transform);
+        if hidden {
+            self.hide_when_out_of_sight();
+        }
         // Back in place: the frame may have been left stale while hidden.
         if !hidden
             && let Some(host) = self.superview()
@@ -183,6 +204,34 @@ impl NshTabBar {
         {
             self.setFrame(host.bounds());
         }
+    }
+
+    /// Hides a bar that is to stay out of sight, once it no longer moves:
+    /// hiding it in the middle of the navigation stack's slide (or a swipe
+    /// back the finger is still scrubbing) would cut the slide short.
+    fn hide_when_out_of_sight(&self) {
+        if !self.bottom_bar_hidden() {
+            return;
+        }
+        let moving = UIView::inheritedAnimationDuration(self.mtm()) > 0.0
+            || self
+                .layer()
+                .animationKeys()
+                .is_some_and(|keys| keys.count() > 0);
+        if !moving {
+            self.setHidden(true);
+            return;
+        }
+        // SAFETY: this zero-argument selector is defined on this class above.
+        // NSObject retains the receiver until the main run loop invokes it.
+        let _: () = unsafe {
+            msg_send![
+                self,
+                performSelector: sel!(nshHideWhenOutOfSight),
+                withObject: std::ptr::null::<NSObject>(),
+                afterDelay: 0.1f64
+            ]
+        };
     }
 
     fn new(
@@ -220,7 +269,8 @@ fn lays_out_items_again(last: (f64, f64), size: (f64, f64)) -> bool {
 /// markup that could not be drawn.
 type SvgIcons = HashMap<(String, u64), Option<Retained<UIImage>>>;
 
-/// One tab as the app gave it (`TabBarItem`: `{ title, icon, svg, badge }`).
+/// One tab as the app gave it (`TabBarItem`:
+/// `{ title, icon, svg, selectedIcon, selectedSvg, badge }`).
 #[derive(Debug, Default, PartialEq)]
 struct Tab {
     title: String,
@@ -228,6 +278,10 @@ struct Tab {
     icon: String,
     /// SVG markup, empty for none.
     svg: String,
+    /// The selected state's SF Symbol, empty for none.
+    selected_icon: String,
+    /// The selected state's SVG markup, empty for none.
+    selected_svg: String,
     /// Its badge: a text, `""` for one with no text, `None` for none.
     badge: Option<String>,
 }
@@ -246,6 +300,8 @@ fn parse_items(items: &[JsonValue]) -> Vec<Tab> {
             title: text(item, "title"),
             icon: text(item, "icon"),
             svg: text(item, "svg"),
+            selected_icon: text(item, "selectedIcon"),
+            selected_svg: text(item, "selectedSvg"),
             badge: item
                 .get("badge")
                 .and_then(|v| v.as_str())
@@ -279,6 +335,41 @@ fn parse_tint(value: Option<&JsonValue>) -> Option<nsh_core::Color> {
     nsh_core::Hsla::parse_hex(hex)
         .ok()
         .map(nsh_core::Color::from)
+}
+
+/// Which of a tab's images an SVG drawn in the background fills in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// `image`.
+    Normal,
+    /// `selectedImage`.
+    Selected,
+}
+
+/// A tab's image from its symbol and SVG (either may be empty): the drawn
+/// SVG from `drawn` or `cached` (keeping it in `drawn`), else the symbol.
+/// An SVG not drawn yet is queued in `pending` for `slot` of tab `index`,
+/// the symbol standing in meanwhile.
+fn tab_image(
+    symbol: &str,
+    svg: String,
+    scale: f64,
+    (index, slot): (usize, Slot),
+    cached: &SvgIcons,
+    drawn: &mut SvgIcons,
+    pending: &mut Vec<(usize, Slot, String)>,
+) -> Option<Retained<UIImage>> {
+    if svg.is_empty() {
+        return symbol_image(symbol);
+    }
+    let key = (svg, scale.to_bits());
+    if let Some(image) = drawn.get(&key).or(cached.get(&key)).cloned() {
+        drawn.insert(key, image.clone());
+        image.or_else(|| symbol_image(symbol))
+    } else {
+        pending.push((index, slot, key.0));
+        symbol_image(symbol)
+    }
 }
 
 /// Shows `items` on `bar`, with `selected` chosen.
@@ -332,6 +423,33 @@ impl TabDelegate {
     }
 }
 
+/// The size of the dot's glyph: a 7 pt dot, as small as Android's.
+const DOT_FONT_SIZE: f64 = 9.0;
+
+/// Shows a badge with no text as a small dot. UIKit draws an empty badge as
+/// large as a one-digit one whatever its font, but sizes a badge with text
+/// to the text: the dot is a glyph in the badge's red on a clear badge, in
+/// the place UIKit gives badges.
+fn set_dot_badge(item: &UITabBarItem) {
+    item.setBadgeValue(Some(&NSString::from_str("\u{25CF}")));
+    item.setBadgeColor(Some(&UIColor::clearColor()));
+    // SAFETY: immutable UIKit constants.
+    let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+    let font = UIFont::systemFontOfSize(DOT_FONT_SIZE);
+    let color = UIColor::systemRedColor();
+    let attributes = NSDictionary::from_retained_objects(
+        &keys,
+        &[
+            Retained::into_super(Retained::into_super(font)),
+            Retained::into_super(Retained::into_super(color)),
+        ],
+    );
+    for state in [UIControlState::Normal, UIControlState::Selected] {
+        // SAFETY: a valid text attributes dictionary.
+        unsafe { item.setBadgeTextAttributes_forState(Some(&attributes), state) };
+    }
+}
+
 /// The tab bar of one `TabBar` element.
 pub(crate) struct SystemTabBar {
     bar: Retained<NshTabBar>,
@@ -359,32 +477,46 @@ impl SystemTabBar {
                     title,
                     icon,
                     svg,
+                    selected_icon,
+                    selected_svg,
                     badge,
                 } = tab;
-                let image = if svg.is_empty() {
-                    symbol_image(&icon)
-                } else {
-                    let key = (svg, scale.to_bits());
-                    if let Some(image) = drawn.get(&key).or(cached.get(&key)).cloned() {
-                        drawn.insert(key, image.clone());
-                        image.or_else(|| symbol_image(&icon))
-                    } else {
-                        let fallback = symbol_image(&icon);
-                        pending.push((index, key.0));
-                        fallback
-                    }
-                };
+                let image = tab_image(
+                    &icon,
+                    svg,
+                    scale,
+                    (index, Slot::Normal),
+                    &cached,
+                    &mut drawn,
+                    &mut pending,
+                );
+                // None: UIKit shows `image` for the selected state too, also
+                // while a selected SVG with no named fallback is being drawn.
+                let selected_image = tab_image(
+                    &selected_icon,
+                    selected_svg,
+                    scale,
+                    (index, Slot::Selected),
+                    &cached,
+                    &mut drawn,
+                    &mut pending,
+                );
                 let item = UITabBarItem::initWithTitle_image_tag(
                     UITabBarItem::alloc(self.mtm),
                     Some(&NSString::from_str(&title)),
                     image.as_deref(),
                     index as isize,
                 );
-                // The system's badge, in its color (an empty text is its
-                // badge with no text, as large as a one-digit one);
-                // VoiceOver says it with the tab.
-                if let Some(badge) = badge {
-                    item.setBadgeValue(Some(&NSString::from_str(&badge)));
+                // Drawn as a template, tinted as `image` is.
+                if let Some(selected_image) = selected_image {
+                    item.setSelectedImage(Some(&selected_image));
+                }
+                // The system's badge, in its color; VoiceOver says it with
+                // the tab. An empty text is a small dot.
+                match badge.as_deref() {
+                    Some("") => set_dot_badge(&item),
+                    Some(badge) => item.setBadgeValue(Some(&NSString::from_str(badge))),
+                    None => {}
                 }
                 item
             })
@@ -407,9 +539,9 @@ impl SystemTabBar {
         .exec_async(move || {
             let images: Vec<_> = pending
                 .into_iter()
-                .map(|(index, svg)| {
+                .map(|(index, slot, svg)| {
                     let image = svg_image(&svg, scale);
-                    (index, svg, image)
+                    (index, slot, svg, image)
                 })
                 .collect();
             DispatchQueue::main().exec_async(move || {
@@ -423,9 +555,12 @@ impl SystemTabBar {
                 }
                 let items = ivars.items.borrow();
                 let mut cache = ivars.svg_icons.borrow_mut();
-                for (index, svg, image) in images {
+                for (index, slot, svg, image) in images {
                     if let Some(image) = image.as_deref() {
-                        items[index].setImage(Some(image));
+                        match slot {
+                            Slot::Normal => items[index].setImage(Some(image)),
+                            Slot::Selected => items[index].setSelectedImage(Some(image)),
+                        }
                     }
                     cache.insert((svg, scale.to_bits()), image);
                 }
@@ -513,7 +648,10 @@ pub(crate) fn factory() -> ComponentFactory {
 mod tests {
     use serde_json::json;
 
-    use super::{Tab, lays_out_items_again, parse_items, parse_tint, svg_image, symbol_image};
+    use super::{
+        Slot, SvgIcons, Tab, lays_out_items_again, parse_items, parse_tint, svg_image,
+        symbol_image, tab_image,
+    };
 
     /// The items are laid out again for every new size once the bar has a
     /// width: a bar left to its intrinsic height grows from the height it
@@ -534,6 +672,7 @@ mod tests {
         let tabs = parse_items(&[
             json!({ "title": "Records", "icon": "list.bullet", "svg": svg, "badge": "3" }),
             json!({ "title": "Stats", "svg": false, "badge": "" }),
+            json!({ "title": "Home", "icon": "house", "selectedIcon": "house.fill", "selectedSvg": svg }),
         ]);
         assert_eq!(
             tabs,
@@ -543,12 +682,19 @@ mod tests {
                     icon: "list.bullet".into(),
                     svg: svg.into(),
                     badge: Some("3".into()),
+                    ..Tab::default()
                 },
                 Tab {
                     title: "Stats".into(),
-                    icon: String::new(),
-                    svg: String::new(),
                     badge: Some(String::new()),
+                    ..Tab::default()
+                },
+                Tab {
+                    title: "Home".into(),
+                    icon: "house".into(),
+                    selected_icon: "house.fill".into(),
+                    selected_svg: svg.into(),
+                    ..Tab::default()
                 },
             ]
         );
@@ -568,6 +714,54 @@ mod tests {
             assert_eq!(image.scale(), 3.0);
             assert_eq!(image.renderingMode(), UIImageRenderingMode::AlwaysTemplate);
         }
+    }
+
+    /// A tab's selected SVG is drawn and cached as its icon's is; one already
+    /// drawn is shown at once and kept for the next list, a new one is
+    /// queued for `selectedImage` with its symbol meanwhile.
+    #[test]
+    fn selected_svgs_are_cached_and_queued_beside_the_icons() {
+        let scale = 2.0f64;
+        let drawn_svg = "<svg drawn/>".to_string();
+        let mut cached = SvgIcons::new();
+        cached.insert((drawn_svg.clone(), scale.to_bits()), symbol_image("house"));
+        let (mut drawn, mut pending) = (SvgIcons::new(), Vec::new());
+
+        let image = tab_image(
+            "",
+            drawn_svg.clone(),
+            scale,
+            (0, Slot::Normal),
+            &cached,
+            &mut drawn,
+            &mut pending,
+        );
+        assert!(image.is_some());
+        let selected = tab_image(
+            "house.fill",
+            "<svg new/>".into(),
+            scale,
+            (0, Slot::Selected),
+            &cached,
+            &mut drawn,
+            &mut pending,
+        );
+        // SAFETY: the property is read on the thread that fetched the image.
+        assert!(unsafe { selected.unwrap().isSymbolImage() });
+        assert!(
+            tab_image(
+                "",
+                String::new(),
+                scale,
+                (1, Slot::Selected),
+                &cached,
+                &mut drawn,
+                &mut pending
+            )
+            .is_none()
+        );
+        assert_eq!(pending, [(0, Slot::Selected, "<svg new/>".to_string())]);
+        assert!(drawn.contains_key(&(drawn_svg, scale.to_bits())));
     }
 
     #[test]

@@ -809,8 +809,28 @@ pub fn keymap(schema: &Schema) -> Vec<(String, BoxCommand)> {
     )
 }
 
+/// Built-in input and paste rule patterns are few and fixed, so their
+/// compiled expressions are kept per thread rather than recompiled on every
+/// editor mount.
 pub(super) fn regex(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("a valid expression")
+    thread_local! {
+        static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<String, Regex>> =
+            std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(re) = cache.get(pattern) {
+            return re.clone();
+        }
+        // Bound the cache in case dynamic heading levels or fence variants
+        // ever produce many distinct patterns.
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        let re = Regex::new(pattern).expect("a valid expression");
+        cache.insert(pattern.to_owned(), re.clone());
+        re
+    })
 }
 
 // Tiptap's expressions refuse delimiters around nothing but white space
@@ -908,4 +928,18 @@ pub fn plugins(schema: &Schema) -> Vec<Plugin> {
         plugins.extend(extension.plugins(schema, commands()));
     }
     plugins
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_rule_regex_cache_returns_matching_patterns() {
+        let a = regex("`([^`]+)`$");
+        let b = regex("`([^`]+)`$");
+        assert_eq!(a.as_str(), b.as_str());
+        assert!(a.is_match("`code`"));
+        assert!(b.is_match("`code`"));
+    }
 }

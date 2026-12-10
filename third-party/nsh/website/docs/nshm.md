@@ -12,11 +12,11 @@ An **nshm** (NSH module) is a package that gives Native Shell apps components, m
 - A **Rust nshm** is a Rust crate, published on crates.io or Git. An app uses it from Rust and from TSX: the same implementation, native on every platform.
 - A **TSX nshm** is TSX published as a Git repository with version tags. The app's bundle includes it, so an app that uses only TSX nshm needs no Rust, and the nshm ships with the app's packages and over-the-air updates.
 
-[nsh-omarchy](https://github.com/huacnlee/nsh-omarchy), for example, gives an app [Omarchy](https://omarchy.org)'s look: buttons, fields, menus, dialogs, tables and charts that follow the system's Omarchy theme as it changes.
+[nsh-omarchy](https://github.com/native-shell/nsh-omarchy), for example, gives an app [Omarchy](https://omarchy.org)'s look: buttons, fields, menus, dialogs, tables and charts that follow the system's Omarchy theme as it changes.
 
 ```sh
 nsh add nsh-omarchy                  # from crates.io
-nsh add github:huacnlee/nsh-omarchy  # or from GitHub
+nsh add github:native-shell/nsh-omarchy  # or from GitHub
 ```
 
 Then use it from the language the app is written in. **In a TSX app**, an nshm that exports components, modules or classes to TSX is ready to use once `nsh add` installs it: import them by its specifier, here `nsh-omarchy`. The app needs no newer NSH and no Rust code of its own, since `nsh` builds the app's hosts with the crate.
@@ -93,8 +93,8 @@ An nshm is how a feature reaches the apps that need it without being part of NSH
 
 ```sh
 nsh add nsh-omarchy                                             # crates.io: the newest version
-nsh add github:huacnlee/nsh-omarchy                             # GitHub: the default branch, or @<tag>
-nsh add https://github.com/huacnlee/nsh-omarchy.git --rev main  # any Git URL
+nsh add github:native-shell/nsh-omarchy                             # GitHub: the default branch, or @<tag>
+nsh add https://github.com/native-shell/nsh-omarchy.git --rev main  # any Git URL
 nsh add --path ../nsh-omarchy                                   # a local directory, as it is
 ```
 
@@ -840,7 +840,7 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 
 The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-core = "0.6"`, or its workspace's with `nsh-core.workspace = true`), which `nsh add` checks against the running `nsh` before anything compiles. An nshm developed in a Cargo workspace takes its version and this requirement from the workspace as Cargo does, its own manifest's when it is the workspace's root package. Its TypeScript declarations are generated from its Rust types, so apps check their TSX against it as they do against their own crate.
 
-[nsh-omarchy's `src/lib.rs`](https://github.com/huacnlee/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
+[nsh-omarchy's `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
 
 ### What the packaged app needs
 

@@ -185,15 +185,15 @@ expect Mouse: none
 event id:hover onMouseEnter position.x=4 position.y=3
 expect Mouse: in 4,3
 event id:hover onMouseMove position.x=5 position.y=7 modifiers.shift=true
-expect Mouse: move 5,7 page 294 shift
+expect Mouse: move 5,7 page 292 shift
 event id:hover onMouseMove position.x=6.5 position.y=1 pressedButton=left
-expect Mouse: move 6.5,1 page 288 left down
+expect Mouse: move 6.5,1 page 286 left down
 event id:hover onMouseLeave position.x=-2 position.y=0
-expect Mouse: move 6.5,1 page 288 left down out -2,0
+expect Mouse: move 6.5,1 page 286 left down out -2,0
 # A context menu asked for over it, where the page puts a menu.
 listens id:hover onContextMenu
 event id:hover onContextMenu position.x=5 position.y=7 pointerType=mouse
-expect Mouse: menu at 5,294
+expect Mouse: menu at 5,292
 # `busy`: screen readers say its action is running, following a signal;
 # presses still count.
 prop id:save accessibilityState {}
@@ -543,7 +543,7 @@ expect Routes: home
 expect Depth: 1
 expect Renders: 1
 expect Page home at 0
-frame id:stack 0 292 390 300
+frame id:stack 0 289 390 300
 # A page keeps its state while covered.
 tap text:Bump home
 expect Bumps of home: 1
@@ -663,11 +663,11 @@ expect Keyboard: 5, duration a number
 frame id:avoid-padding-inner 0 0 390 5
 frame id:avoid-height-inner 0 0 390 30
 frame id:avoid-off-inner 0 0 390 30
-frame id:avoid-off 0 210 390 30
+frame id:avoid-off 0 209 390 30
 # It hides: no room again.
 keyboard 0 0
 frame id:avoid-padding-inner 0 0 390 30
-frame id:avoid-off 0 185 390 30
+frame id:avoid-off 0 184 390 30
 tap text:Dismiss the keyboard
 expect Dismiss: called
 # No region reserved headless.
@@ -740,8 +740,9 @@ expect From a document
 # Streaming: the `**` left open shows closed, the caret after the text.
 style span:stream-bold fontWeight 600
 expect CARET
-# An extension of each kind, shown by `renderCustom`.
-expect Mention maya
+# An extension of each kind, shown by `renderCustom`: an inline one's
+# `<Text>` flows with its paragraph, a block one stands on its own.
+expect Hi Mention maya!
 expect Chart 1 2 3
 expect Callout tip
 expect Note Heads up
@@ -1002,7 +1003,7 @@ touch end
 absent PropTip
 tap text:TipTrigger
 expect TipText
-frame parent:text:TipText 30 321 60 17
+frame parent:text:TipText 30 320 60 17
 style parent:text:TipText backgroundColor #333333ff
 tap text:TipTrigger
 absent TipText
@@ -1191,7 +1192,7 @@ prop id:wifi role switch
 prop id:wifi accessibilityState checked=false
 nostyle id:wifi backgroundColor
 frame id:wifi 0 20 390 24
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 listens id:wifi onPress
 # A press reports the next value; the app sets it: `checkedStyle`, and
 # `checked:` of the track (12 on the left) and thumb (30 wide).
@@ -1199,17 +1200,17 @@ tap text:Wi-Fi
 expect Changes: 1
 prop id:wifi accessibilityState checked=true
 style id:wifi backgroundColor #00ff00ff
-frame text:Wi-Fi 52 4 39 17
+frame text:Wi-Fi 52 4 39 16
 tap id:wifi
 expect Changes: 2
 prop id:wifi accessibilityState checked=false
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 # Held down, wherever on it: `active:` of the parts follows the switch
 # (the thumb 24 wide at once puts the label at 36), until it is released.
 state id:wifi pressed
-frame text:Wi-Fi 36 4 39 17
+frame text:Wi-Fi 36 4 39 16
 state id:wifi none
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 # The app owns the value: a switch it keeps on asks for off and stays on.
 prop id:lights accessibilityLabel Lights
 prop id:lights accessibilityState checked=true
@@ -1219,11 +1220,11 @@ prop id:lights accessibilityState checked=true
 # `disabled`: dimmed for screen readers, `disabled:` on the thumb (10
 # wide), presses do nothing (the platform gets no press to report).
 prop id:locked accessibilityState disabled=true checked=false
-frame text:Locked 22 4 47 17
+frame text:Locked 22 3 47 17
 expect Changes: 2
 tap id:enable
 prop id:locked accessibilityState checked=false
-frame text:Locked 32 4 47 17
+frame text:Locked 32 3 47 17
 listens id:locked onPress
 tap text:Locked
 expect Changes: 12
@@ -1262,7 +1263,7 @@ expect Mark: some
 prop id:all role checkbox
 prop id:all accessibilityState checked=mixed
 style id:all backgroundColor #ffff00ff
-frame text:All 32 2 24 17
+frame text:All 32 2 24 16
 listens id:all onPress
 # A press from indeterminate asks for checked; the app sets it:
 # `checkedStyle`, `checked:` of the indicator (30 wide) and the mark.
@@ -1271,13 +1272,13 @@ expect Changes: 1
 expect Mark: all
 prop id:all accessibilityState checked=true
 style id:all backgroundColor #00ff00ff
-frame text:All 38 2 24 17
+frame text:All 38 2 24 16
 # From checked it asks for unchecked.
 tap id:all
 expect Changes: 2
 expect Mark: none
 prop id:all accessibilityState checked=false
-frame text:All 28 2 24 17
+frame text:All 28 2 24 16
 # The app owns the value: a checkbox it keeps checked asks for
 # unchecked and stays checked.
 prop id:kept accessibilityLabel Kept
@@ -1291,11 +1292,11 @@ prop id:menu accessibilityState checked=false
 # `disabled`: dimmed for screen readers, `disabled:` on the indicator
 # (10 wide), presses do nothing (the platform gets no press to report).
 prop id:locked accessibilityState disabled=true checked=false
-frame text:Locked 18 2 47 17
+frame text:Locked 18 1 47 17
 expect Changes: 2
 tap id:enable
 prop id:locked accessibilityState checked=false
-frame text:Locked 28 2 47 17
+frame text:Locked 28 1 47 17
 listens id:locked onPress
 tap text:Locked
 expect Changes: 12
@@ -1330,11 +1331,11 @@ prop id:plans accessibilityLabel Plan
 prop id:basic role radio
 prop id:basic accessibilityState selected=true checked=true
 style id:basic backgroundColor #00ff00ff
-frame text:Basic 38 2 39 17
+frame text:Basic 38 2 39 16
 prop id:pro role radio
 prop id:pro accessibilityState checked=false
 nostyle id:pro backgroundColor
-frame text:Pro 28 2 24 17
+frame text:Pro 28 2 24 16
 listens id:pro onPress
 # The group is one stop of the keyboard focus: the checked radio.
 prop id:basic focusable true
@@ -1346,9 +1347,9 @@ expect Changes: 1
 expect Plan: pro
 prop id:pro accessibilityState selected=true checked=true
 style id:pro backgroundColor #00ff00ff
-frame text:Pro 38 2 24 17
+frame text:Pro 38 2 24 16
 prop id:basic accessibilityState checked=false
-frame text:Basic 28 2 39 17
+frame text:Basic 28 2 39 16
 # The stop follows the checked radio.
 prop id:pro focusable true
 prop id:basic focusable false
@@ -1360,10 +1361,10 @@ expect Plan: pro
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:team accessibilityLabel Team plan
 prop id:team accessibilityState disabled=true checked=false
-frame text:Team 18 2 31 17
+frame text:Team 18 2 31 16
 tap id:enable
 prop id:team accessibilityState checked=false
-frame text:Team 28 2 31 17
+frame text:Team 28 2 31 16
 tap label:Team plan
 expect Changes: 2
 expect Plan: team
@@ -1395,11 +1396,11 @@ prop id:sections accessibilityLabel Sections
 prop id:overview role tab
 prop id:overview accessibilityState selected=true
 style id:overview backgroundColor #00ff00ff
-frame text:Overview 38 2 62 17
+frame text:Overview 38 2 62 16
 prop id:activity role tab
 prop id:activity accessibilityState {}
 nostyle id:activity backgroundColor
-frame text:Activity 28 2 62 17
+frame text:Activity 28 2 62 16
 listens id:activity onPress
 # A description, read after the tab's name; a tab without one has none.
 prop id:activity accessibilityDescription Updates every minute
@@ -1418,9 +1419,9 @@ expect Presses: 1
 expect Showing: activity
 prop id:activity accessibilityState selected=true
 style id:activity backgroundColor #00ff00ff
-frame text:Activity 38 2 62 17
+frame text:Activity 38 2 62 16
 prop id:overview accessibilityState {}
-frame text:Overview 28 2 62 17
+frame text:Overview 28 2 62 16
 # The stop follows the selection, and so does the indicator: Activity is
 # 4 below Overview.
 prop id:activity focusable true
@@ -1434,10 +1435,10 @@ expect Showing: activity
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:billing accessibilityLabel Billing section
 prop id:billing accessibilityState disabled=true
-frame text:Billing 18 2 54 17
+frame text:Billing 18 2 54 16
 tap id:enable
 prop id:billing accessibilityState {}
-frame text:Billing 28 2 54 17
+frame text:Billing 28 2 54 16
 tap label:Billing section
 expect Presses: 3
 expect Showing: billing
@@ -1499,9 +1500,9 @@ prop id:marks role toolbar
 prop id:bold role button
 prop id:italic role button
 style id:italic backgroundColor #00ff00ff
-frame text:Italic 38 2 47 17
+frame text:Italic 38 2 47 16
 nostyle id:bold backgroundColor
-frame text:Bold 28 2 31 17
+frame text:Bold 28 2 31 16
 listens id:bold onPress
 # The group is one stop of the keyboard focus: the pressed toggle.
 prop id:italic focusable true
@@ -1512,12 +1513,12 @@ tap text:Bold
 expect Changes: 1
 expect Marks: bold,italic
 style id:bold backgroundColor #00ff00ff
-frame text:Bold 38 2 31 17
+frame text:Bold 38 2 31 16
 tap id:italic
 expect Changes: 2
 expect Marks: bold
 nostyle id:italic backgroundColor
-frame text:Italic 28 2 47 17
+frame text:Italic 28 2 47 16
 # The stop follows the first pressed toggle.
 prop id:bold focusable true
 prop id:italic focusable false
@@ -1542,9 +1543,9 @@ expect Favorite: false
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:underline accessibilityLabel Underline text
 prop id:underline accessibilityState disabled=true
-frame text:Underline 18 2 70 17
+frame text:Underline 18 2 70 16
 tap id:enable
-frame text:Underline 28 2 70 17
+frame text:Underline 28 2 70 16
 tap label:Underline text
 expect Changes: 3
 expect Marks: bold,underline
@@ -1553,11 +1554,11 @@ expect Marks: bold,underline
 # whose `group-aria-pressed:` comes later among Tailwind's variants and
 # wins (30 wide), as in a browser.
 tap id:lock
-frame text:Bold 38 2 31 17
-frame text:Italic 18 2 47 17
+frame text:Bold 38 2 31 16
+frame text:Italic 18 2 47 16
 prop id:bold focusable false
 tap id:lock
-frame text:Bold 38 2 31 17
+frame text:Bold 38 2 31 16
 # `hitSlop`: presses count this far outside the toggle, one number for
 # every side or the sides named, following a signal; none without it.
 prop id:pin hitSlop top=12 right=12 bottom=12 left=12
@@ -3425,8 +3426,14 @@ prop label:Alpha accessibilityValue min=0 max=100 now=99 text=99
 # `disabled`: the parts take nothing.
 tap id:disable
 prop label:Hue accessibilityState disabled=true
-tap label:Blue
+prop label:Blue accessibilityState disabled=true
+prop id:preview accessibilityState disabled=true
+event label:Alpha onAccessibilityAction actionName=decrement
 expect Color #304040fc
+tap id:disable
+prop label:Blue accessibilityState {}
+prop id:preview accessibilityState {}
+listens label:Blue onPress
 # A picker of its own color (`defaultValue`), a drag of its
 # brightness to half, reported in OKLCH.
 touch start label:Brightness 5 5
@@ -3950,9 +3957,9 @@ drawing id:dual-area lineTo 150 35.875
 drawing id:dual-rule moveTo 50 100
 drawing id:dual-rule lineTo 50 71.5
 drawing id:dual-dots arc 50 71.5 3 0 6.283
-frame parent:text:b12 50 72 0 0
+frame parent:text:b12 50 71 0 0
 drawing id:dual-grid moveTo 0 52.5
-frame parent:text:y2-label 50 53 0 0
+frame parent:text:y2-label 50 52 0 0
 frame parent:parent:parent:text:y2-r40 200 -95 0 200
 # Automatic domains aligned in two steps of each: y 0 to 200, y2 10 to
 # 30; the right axis ticks every step, the grid d3's ticks of 0 to 200.
@@ -4337,6 +4344,11 @@ state id:token-press none
 style id:token-ring boxShadow 0 0 0 3 #138a5aff
 style id:token-ring-offset boxShadow 0 0 0 2 #ffffffff, 0 0 0 4 #138a5aff
 style id:token-inset-ring boxShadow inset 0 0 0 3 #138a5aff
+style id:token-calc-mul borderRadius 7
+style id:token-calc-add borderRadius 16
+style id:token-calc-sub borderRadius 10
+style id:literal-calc borderRadius 8
+expect Calc text
 covers [nsh] token
 
 # base-set-theme
@@ -4346,6 +4358,8 @@ tap id:case-base-set-theme
 expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
+style id:themed borderRadius 10
+style id:themed-calc borderRadius 5
 prop id:page headerStyle backgroundColor=#138a5aff
 # `token()` reads it at once and classes follow. nsh.json's theme is not
 # under it (`radius-card` is gone), the default is (`primary`).
@@ -4386,11 +4400,23 @@ tap id:bad-suffix
 expect theme result bad-suffix refused TypeError
 expect theme up #2563ebff
 style id:themed backgroundColor #2563ebff
+tap id:bad-calc
+expect theme result bad-calc refused TypeError
+expect theme up #2563ebff
+style id:themed backgroundColor #2563ebff
+tap id:set-derived
+expect theme result derived 12 0
+expect theme radius-card 12
+style id:themed borderRadius 12
+expect theme font-weight-medium 500
+style id:themed-calc borderRadius 6
 tap id:built
 expect theme result built
 expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
+style id:themed borderRadius 10
+style id:themed-calc borderRadius 5
 covers [nsh] setTheme
 
 # base-resizable
@@ -4403,7 +4429,7 @@ tap id:case-base-resizable
 expect Grip 0 horizontal idle
 expect Reported: none
 frame id:sidebar 0 0 150 100
-frame id:main 150 0 250 100
+frame id:main 151 0 249 100
 frame id:aside 0 0 0 0
 prop label:Resize role adjustable
 frame label:Resize 146 0 9 100
@@ -4417,11 +4443,11 @@ expect Grip 0 horizontal pressed
 touch move 34 50
 expect Grip 0 horizontal dragging
 frame id:sidebar 0 0 180 100
-frame id:main 180 0 220 100
+frame id:main 181 0 219 100
 expect Reported: none
 touch end
 expect Grip 0 horizontal idle
-expect Reported: 180, 220
+expect Reported: 180, 219
 expect Sidebar: 180
 frame label:Resize 176 0 9 100
 # Past its `maxSize` the sidebar stops at 200, below its `minSize` at
@@ -4429,26 +4455,26 @@ frame label:Resize 176 0 9 100
 touch start label:Resize 4 50
 touch move 64 50
 touch end
-expect Reported: 200, 200
+expect Reported: 200, 199
 expect Sidebar: 200
-frame id:main 200 0 200 100
+frame id:main 201 0 199 100
 touch start label:Resize 4 50
 touch move -146 50
 touch end
-expect Reported: 120, 280
+expect Reported: 120, 279
 expect Sidebar: 120
 frame id:sidebar 0 0 120 100
 # The aside shown (`visible`) takes its 100 from the main panel, which
 # has no size of its own. A second handle comes.
 tap id:aside-toggle
 frame id:aside 300 0 100 100
-frame id:main 120 0 180 100
+frame id:main 121 0 178 100
 expect Grip 1 horizontal idle
 # The group 100 wider: the panels with a size keep it, the main panel
 # takes the rest.
 tap id:widen
 frame id:sidebar 0 0 120 100
-frame id:main 120 0 280 100
+frame id:main 121 0 278 100
 frame id:aside 400 0 100 100
 # Too narrow for them all (300): the sidebar (120) and the main panel
 # (100) are at their minimums, and the aside, `fixed`, does not shrink
@@ -4456,35 +4482,35 @@ frame id:aside 400 0 100 100
 # yields.
 tap id:narrow
 frame id:sidebar 0 0 120 100
-frame id:main 120 0 100 100
-frame id:aside 220 0 100 100
+frame id:main 121 0 100 100
+frame id:aside 222 0 100 100
 # Hidden again, it gives its space back to the main panel.
 tap id:aside-toggle
 frame id:sidebar 0 0 120 100
-frame id:main 120 0 180 100
+frame id:main 121 0 179 100
 absent Grip 1 horizontal idle
 # None of that was a drag: nothing was reported.
-expect Reported: 120, 280
+expect Reported: 120, 279
 # `disabled`: a drag does nothing.
 tap id:lock
 touch start label:Resize 4 50
 touch move 54 50
 touch end
 frame id:sidebar 0 0 120 100
-expect Reported: 120, 280
+expect Reported: 120, 279
 # A screen reader's increment does nothing while it is disabled either;
 # once enabled, it moves the handle by 10, reported as a drag's end.
 event label:Resize onAccessibilityAction actionName=increment
 frame id:sidebar 0 0 120 100
 tap id:lock
 event label:Resize onAccessibilityAction actionName=increment
-expect Reported: 130, 170
+expect Reported: 130, 169
 expect Sidebar: 130
 frame id:sidebar 0 0 130 100
-frame id:main 130 0 170 100
+frame id:main 131 0 169 100
 # A vertical group stacks its panels, sharing the height.
 frame id:top 0 0 100 100
-frame id:bottom 0 100 100 100
+frame id:bottom 0 101 100 99
 covers [nsh/base] ResizablePanelGroup
 covers [nsh/base] ResizablePanel
 covers [props] ResizablePanelGroup.axis
@@ -4554,6 +4580,7 @@ expect Count: 0 0 true false
 # present after the motion's 100 ms.
 tap text:PushA
 expect Log: pushed a replaced none
+prop parent:text:TitleA role alert
 style parent:text:TitleA opacity 0.5
 expect Log: presented a
 style parent:text:TitleA backgroundColor #123456ff
@@ -4569,6 +4596,7 @@ absent TitleB
 # becomes the newest.
 tap text:PushC
 expect TitleC
+prop parent:text:TitleC role status
 tap text:ReplaceA
 expect Log: pushed a replaced TitleA
 expect TitleA2
@@ -4612,6 +4640,7 @@ covers [props] Toast.endingClass
 covers [props] Toast.swipingClass
 covers [props] Toast.swipeDirection
 covers [props] Toast.swipeThreshold
+covers [props] role
 covers [events] Toast.onDismissRequest
 covers [props] ToastStack.motion
 covers [props] ToastStack.placement
@@ -5156,6 +5185,7 @@ tap id:case-base-rich-editor-session
 tap text:RunSession
 expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
+expect References: [Guide](/guide)
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
@@ -5327,6 +5357,45 @@ covers [nsh/base] exitSuggestion
 covers [nsh/base] setSuggestionOpen
 covers [nsh/base] insertMention
 
+# base-rich-editor-search
+tap id:case-base-rich-editor-search
+tap text:RunSearch
+expect Query: true TWO false all 5-8,14-17
+expect FindNext: true 5-8 14-17 5-8
+expect FindPrev: 14-17 5-8
+expect NoWrap: 14-17 false false
+expect ReplaceNext: true true one 2 one|two 12-15
+expect ReplaceCurrent: true false one 2 one|2 []
+expect ReplaceNoWrap: true 0ne 2 one|2 7-8
+expect ReplaceAll: true 1 two 1|1 0 one two one|one
+expect Regexp: 1-3,4-6 ba dc efg
+expect Invalid: true 0 false false
+expect Literal: 1 true
+expect Without: true 0
+covers [nsh/base] search
+covers [nsh/base] setSearchState
+covers [nsh/base] findNext
+covers [nsh/base] findNextNoWrap
+covers [nsh/base] findPrev
+covers [nsh/base] findPrevNoWrap
+covers [nsh/base] replaceNext
+covers [nsh/base] replaceNextNoWrap
+covers [nsh/base] replaceCurrent
+covers [nsh/base] replaceAll
+
+# base-rich-editor-details
+tap id:case-base-rich-editor-details
+tap text:RunDetails
+expect Extension: details node
+expect HTML: <details><summary>More</summary><div><p>Inside</p></div></details>
+expect Open: true
+expect Text: More Inside
+expect Closed: detailsSummary,detailsContent
+expect Without: threw
+covers [nsh/base] Details
+covers [nsh/base] createRichEditor
+covers [nsh/base] StarterKit
+
 # base-rich-editor-kit
 tap id:case-base-rich-editor-kit
 tap text:RunKit
@@ -5429,6 +5498,15 @@ prop label:AccessoryNotes inputAccessoryViewID format
 prop label:AccessoryNotes inputAccessoryView true
 covers [props] RichEditor.inputAccessoryViewID
 
+# base-rich-editor-corrections
+tap id:case-base-rich-editor-corrections
+# The input each editor types with says what the keyboard corrects and capitalizes: unset, nothing.
+expect Rendered
+prop label:CorrectedNotes autoCorrect true
+prop label:CorrectedNotes autoCapitalize sentences
+prop label:UncorrectedNotes autoCorrect false
+prop label:UncorrectedNotes autoCapitalize none
+
 # base-rich-editor-node-view
 tap id:case-base-rich-editor-node-view
 # The app's component renders the atom with its props, once.
@@ -5489,8 +5567,8 @@ expect CellD
 # An editor without a height is as tall as its two lines; one with a
 # `maxHeight` stops there.
 expect AutoTwo
-frame id:rich-auto 20 329 370 34
-frame id:rich-capped 20 367 370 40
+frame id:rich-auto 20 329 370 33
+frame id:rich-capped 20 366 370 40
 # base-rich-editor-task-checkmark
 tap id:case-base-rich-editor-task-checkmark
 # Without the part a done item's box holds no mark, as before it was added.
@@ -5661,6 +5739,21 @@ expect Width: true
 covers [events] onContentSizeChange
 covers [nsh/base] createRichEditor
 
+# base-rich-editor-scroll
+tap id:case-base-rich-editor-scroll
+expect Viewport 280 × 120
+expect Scrollable true
+expect Offset 0
+scroll scroll:text:"Block 0" 0 96
+expect Offset 96
+tap text:Read offset
+expect Read offset 0,96, target unmounted true
+tap text:Resize editor
+expect Viewport 280 × 156
+tap text:Grow document
+expect Document grew true
+covers [events] onScroll
+
 # base-dock-tab-scroll
 # The tabs do not fit the bar: they are in a scroll view as wide as the
 # bar, and the tab the ref displays stays the displayed one.
@@ -5775,6 +5868,20 @@ expect year:2029
 absent year:2019
 absent year:2030
 covers [props] Calendar.yearRange
+# base-calendar-default-month
+tap id:case-base-calendar-default-month
+# Without a value the calendar starts on `defaultMonth`, not on today's month.
+expect A2027-03-20
+expect AyearToggle:2027
+# A value's month comes before it.
+expect B2026-12-17
+absent B2027-03-20
+covers [props] Calendar.defaultMonth
+# The picker's calendar opens on it too.
+tap id:month-trigger
+expect P2028-02-01
+expect PyearToggle:2028
+covers [props] DatePicker.defaultMonth
 # base-time-field-parts
 tap id:case-base-time-field-parts
 # Down to the second on a twelve-hour clock, each segment the app's.
@@ -5796,3 +5903,29 @@ covers [props] TimeField.segmentClass
 covers [props] TimeField.segmentStyle
 covers [props] TimeField.separatorClass
 covers [props] TimeField.separatorStyle
+# base-menu-presentation
+tap id:case-base-menu-presentation
+expect Mode: sheet
+tap text:PresTrigger
+expect PresItem
+expect MenuGrabberMark
+expect Positioned: none
+frame id:menu-grabber-pill 0 0 36 5
+style label:"Menu grabber" backgroundColor #123456ff
+style label:"Menu grabber" opacity 0.75
+tap text:PresItem
+absent PresItem
+tap id:toggle-mode
+expect Mode: popover
+tap text:PresTrigger
+expect PresItem
+expect Positioned: bottom
+absent MenuGrabberMark
+covers [props] Menu.grabberClass
+covers [props] Menu.grabberStyle
+covers [props] Menu.grabberContent
+covers [props] Menu.grabberAccessibilityLabel
+covers [props] ContextMenu.grabberClass
+covers [props] ContextMenu.grabberStyle
+covers [props] ContextMenu.grabberContent
+covers [props] ContextMenu.grabberAccessibilityLabel

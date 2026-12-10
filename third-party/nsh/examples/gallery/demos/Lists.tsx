@@ -29,7 +29,7 @@ function Action(props: { label: string; icon?: IconName; onPress: () => void }) 
         }}
       >
         {props.icon && !terminal ? <Icon name={props.icon} size={14} tint={colors.text} /> : null}
-        <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>{props.label}</Text>
+        <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>{props.label}</Text>
       </View>
     </Press>
   );
@@ -77,7 +77,7 @@ function Grid() {
           <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>
             <View style={{ flex: 1, gap: terminal ? 0 : 2 }}>
               <Text style={{ fontSize: 13, color: colors.muted }}>Viewable items (at least half shown)</Text>
-              <Text style={{ fontSize: 30, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"], letterSpacing: -0.5 }}>
+              <Text style={{ fontSize: 30, fontWeight: "500", color: colors.text, fontVariant: ["tabular-nums"], letterSpacing: -0.5 }}>
                 {first() < 0 ? "—" : `${first()}–${last()}`}
                 <Text style={{ fontSize: 15, fontWeight: "500", color: colors.accent }}>
                   {first() < 0 ? "" : `  ${last() - first() + 1} visible`}

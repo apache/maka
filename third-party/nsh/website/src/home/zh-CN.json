@@ -15,7 +15,7 @@
   "numbersTitle": "TSX 写的客户端，和 Rust 站在一起",
   "numbersLead": "在 NSH 里，只有你的应用代码是 JS。响应式图、渲染器、布局和所有模块都是 Rust，TSX 和 Rust 应用共享同一套原生执行管线。",
   "stats": [
-    "22 条实时走势线、盘口和成交明细同时刷新，帧耗时 p95 不到 4 ms",
+    "22 条实时走势线、盘口和成交明细同时刷新，帧耗时 p95 约 7 ms",
     "引擎启动（75–155 µs）",
     "计数器应用的首帧",
     "一次点击，从事件到提交",
@@ -50,7 +50,7 @@
     "Web"
   ],
   "sizeWeb": "~1.1 MB 下载",
-  "numbersNote": "发布版构建，内存为静止时：macOS 在 Apple M3 上测 footprint（计数器应用与 Rust 模板，1200 × 800；系统窗口只有一个标签，480 × 640）；Linux 在 NVIDIA RTX 3060 Ti 上测私有脏页（nsh init 的 TSX 与 Rust 模板，和只有一个标签的 GTK 窗口，同为 480 × 640）；Windows 为私有工作集。各平台口径和 RSS、USS 见性能报告。体积：nsh package 的发布构建（链接时优化并去除符号），TSX 的可执行文件包含 QuickJS 运行时，应用代码不到 1 KB；发布包为 macOS 的 .app zip、Linux 的 .tar.gz、Windows 的 .zip；Web 为浏览器下载的运行时与应用。",
+  "numbersNote": "发布版构建，内存为静止时：macOS 在 Mac mini（Apple M6）上用 0.8.1 测 footprint（计数器应用用它自己的窗口尺寸；Rust 模板与只有一个标签的系统窗口为 480 × 640）；Linux 在 NVIDIA RTX 3060 Ti 上测私有脏页（nsh init 的 TSX 与 Rust 模板，和只有一个标签的 GTK 窗口，同为 480 × 640）；Windows 为私有工作集。各平台口径和 RSS、USS 见性能报告。体积：nsh package 的发布构建（链接时优化并去除符号），TSX 的可执行文件包含 QuickJS 运行时，应用代码不到 1 KB；发布包为 macOS 的 .app zip、Linux 的 .tar.gz、Windows 的 .zip；Web 为浏览器下载的运行时与应用。",
   "numbersCta": "完整的性能报告",
   "zeroTitle": "TSX 开发，0 依赖",
   "zeroLead": "一个应用就是下面这几个文件。nsh 一个命令行自带打包器和工具链，模块都是 Native 的，代码里只需 import。",
@@ -60,7 +60,7 @@
     "nsh check 用 TypeScript 7 的原生 tsc 做类型检查"
   ],
   "viewsTitle": "8 个平台，每个都是系统自己的控件",
-  "viewsLead": "NSH 用每个平台已有的东西构建界面，文本输入、选区、输入法和无障碍都来自系统，新系统版本带来的改进应用直接获得。",
+  "viewsLead": "NSH 用每个平台已有的东西构建界面，在各个操作系统上，文本输入、选区、输入法和无障碍都来自系统，新系统版本带来的改进应用直接获得。",
   "cols": [
     "平台",
     "视图",
@@ -86,7 +86,7 @@
   "fastLead": "每个元素都是平台保留着的视图。一次变化只重新运行读到那个 signal 的表达式，每帧一次批量提交；主线程从不等待 JS，Native 动画不经过 JS 逐帧计算。滚动和动画稳定在 120 FPS，静止时几乎不占 CPU。",
   "fastPress": "点一次 +1",
   "fastLegend": "读到 signal 的两个 Text 更新，历史多出一行，其余视图不动。",
-  "fastIdle": "24 个节点，静止",
+  "fastIdle": "18 个节点，静止",
   "fastTouched": "这次更新的视图",
   "fastKept": "没被碰到的视图",
   "fastStat": "1 次提交 · 7 个 mount item",
@@ -118,7 +118,7 @@
   "kitNote": [
     "只做桌面应用？同一 Longbridge 团队打造的 ",
     "GPUI Kit",
-    " 提供一套开箱即用的 UI 组件库，覆盖 macOS、Windows 和 Linux。NSH 的许多设计正源自 GPUI Kit，用 NSH 开发的应用也可以直接嵌入 GPUI Kit 应用。"
+    " 提供一套开箱即用的 UI 组件库，覆盖 macOS、Windows 和 Linux。NSH 的许多设计正源自 GPUI Kit，用 NSH 开发的应用也可以直接嵌入 GPUI 与 GPUI Kit 应用。"
   ],
   "closeTitle": [
     "原生视图与交互，",
@@ -131,7 +131,7 @@
   "terminalLabel": "终端里的聊天",
   "surfaces": {
     "Windows": {
-      "input": "NSH 编辑器，IMM32"
+      "input": "RichEdit，TSF"
     },
     "Web": {
       "text": "浏览器",
@@ -146,8 +146,8 @@
     },
     "GPUI": {
       "text": "GPUI 文本系统",
-      "input": "NSH 编辑器",
-      "needs": "嵌入 GPUI Kit 应用"
+      "input": "NSH 自带编辑器",
+      "needs": "嵌入 GPUI 与 GPUI Kit 应用"
     }
   },
   "ways": [

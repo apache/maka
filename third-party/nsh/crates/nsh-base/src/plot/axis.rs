@@ -436,8 +436,18 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                                     .flex_none()
                                     .on_layout(move |b: &Bounds<Points>| {
                                         let h = b.size.height.0;
-                                        let known =
-                                            heights.with_untracked(|all| all.contains(&(i, h)));
+                                        // Layout snaps a label's edges to
+                                        // pixels where the inset puts it,
+                                        // so a fractional text height lays
+                                        // out a pixel taller or shorter as
+                                        // the inset it feeds moves it:
+                                        // followed exactly, the two would
+                                        // chase each other without end.
+                                        let known = heights.with_untracked(|all| {
+                                            all.iter().any(|&(at, was)| {
+                                                at == i && (was - h).abs() <= LABEL_SNAP
+                                            })
+                                        });
                                         if !known {
                                             heights.update(|all| {
                                                 all.retain(|(at, _)| *at != i);
@@ -458,6 +468,10 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         },
     ))
 }
+
+/// How far a label's laid-out height moves with where pixel snapping puts
+/// it (a pixel at 1x) before the insets follow it.
+const LABEL_SNAP: f32 = 1.0;
 
 /// How far a label's share of the range moves before the insets follow
 /// it: far above f32's rounding of a share recomputed over a new range,

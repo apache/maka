@@ -242,6 +242,24 @@ pub trait JsHost {
     fn node(&self, v: JsRaw) -> Option<crate::NodeId>;
     /// Node `id`'s JS object (`null` when JS let it go), owned.
     fn node_value(&self, id: crate::NodeId) -> JsRaw;
+    /// The animation node id of a settable JS `AnimatedValue` (`None`: not
+    /// one, including derived `AnimatedNode`s).
+    fn animated_value(&self, _v: JsRaw) -> Option<crate::animation::NodeId> {
+        None
+    }
+    /// Wraps a Rust-owned animation node `id` as a JS `AnimatedValue` keeping
+    /// `keep` alive until JS collects the object (which drops `keep` instead of
+    /// emitting a duplicate release op). A host without JS animation objects
+    /// refuses.
+    fn wrap_animated_value(
+        &self,
+        _id: crate::animation::NodeId,
+        _keep: Rc<dyn std::any::Any>,
+    ) -> Result<JsRaw, PropError> {
+        Err(PropError(
+            "an animated value cannot cross to JS here".into(),
+        ))
+    }
     /// The instance of a class `v` holds (any class's).
     fn instance(&self, v: JsRaw) -> Option<Rc<dyn ClassInstance>>;
     /// The JS function `v` is, as a callback Rust keeps.

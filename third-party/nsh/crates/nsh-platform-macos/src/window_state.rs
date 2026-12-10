@@ -383,6 +383,7 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             // Shown, hidden, minimized, covered, on another screen or the
             // key one: the display link follows a window that shows.
             surface.follow_windows();
+            crate::system::sync_lifecycle();
         }
     });
     let settling_block = RcBlock::new(move |_: NonNull<NSNotification>| {

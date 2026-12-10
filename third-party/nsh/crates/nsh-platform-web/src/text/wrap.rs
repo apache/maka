@@ -3,17 +3,26 @@
 //! greedy filling of lines. It depends on nothing of the browser, so its
 //! tests run off WebAssembly too (`tests/text`).
 //!
-//! Lines break after spaces and between pieces, except where the line
-//! start and line end rules (kinsoku, a common subset of UAX #14 and JIS X
-//! 4051) forbid it: closing brackets and quotes, full stops, commas and
-//! similar punctuation never start a line, opening brackets and quotes
-//! never end one. Small kana and the prolonged sound mark may start a line,
-//! as with CSS `line-break: normal`.
+//! Lines break after spaces, around CJK characters and attachments and
+//! after a hyphen inside a word, except where the line start and line end
+//! rules (kinsoku, a common subset of UAX #14 and JIS X 4051) forbid it:
+//! closing brackets and quotes, full stops, commas and similar punctuation
+//! never start a line, opening brackets and quotes never end one. Small
+//! kana and the prolonged sound mark may start a line, as with CSS
+//! `line-break: normal`. No-break spaces and word joiners hold on both
+//! sides, also where a styled run ends.
+//!
+//! A word whose style changes inside it (a highlighted or bold part) is
+//! cut into several pieces, one per style; the line never breaks between
+//! them, as it does not inside the word in one style.
+
+use std::ops::Range;
 
 /// What a piece of text is, for line breaking.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Piece {
-    /// Text; the line may break after it.
+    /// Text; the line may break after it where the characters on either
+    /// side allow ([`breaks_between`]).
     Text,
     /// Spaces (do not count at the end of a line).
     Space,
@@ -30,6 +39,12 @@ pub(crate) trait Item {
     fn width(&self) -> f32;
     /// Its text (empty for a newline or an attachment).
     fn text(&self) -> &str;
+    /// Whether it is a character of a word wider than a line, which is
+    /// cut into characters: the line may break between it and the texts
+    /// beside it (except around punctuation and glue).
+    fn in_wide_word(&self) -> bool {
+        false
+    }
 }
 
 /// A line: items `start..end`, its width without trailing spaces, and how
@@ -138,30 +153,131 @@ pub(crate) fn no_break_after(c: char) -> bool {
     )
 }
 
+/// Characters a line never breaks on either side of: the no-break spaces,
+/// the non-breaking hyphen and the other glue of UAX #14 (GL, Unicode 17)
+/// and the word joiners (WJ). Inside a piece they hold already; this keeps
+/// them holding where the text is cut into pieces anyway: at the edge of a
+/// styled run, or beside a CJK character.
+pub(crate) fn glue(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}'
+            | '\u{035C}'..='\u{0362}'
+            | '\u{0F08}'
+            | '\u{0F0C}'
+            | '\u{0F12}'
+            | '\u{0FD9}'..='\u{0FDA}'
+            | '\u{180E}'
+            | '\u{1AEB}'
+            | '\u{1DCD}'
+            | '\u{1DFC}'
+            | '\u{2007}'
+            | '\u{2011}'
+            | '\u{202F}'
+            | '\u{2060}'
+            | '\u{FE20}'
+            | '\u{FE22}'
+            | '\u{FE24}'
+            | '\u{FE26}'..='\u{FE27}'
+            | '\u{FE29}'
+            | '\u{FE2B}'
+            | '\u{FE2D}'..='\u{FE2E}'
+            | '\u{FEFF}'
+            | '\u{1107F}'
+            | '\u{13430}'..='\u{13436}'
+            | '\u{13439}'..='\u{1343B}'
+            | '\u{16FE4}'
+    )
+}
+
 /// Whether a line may break between `before` and `after`, two neighbouring
 /// pieces. After spaces it always may (before them never: spaces end the
-/// line); around attachments too.
+/// line). Around attachments too, except beside [`glue`] or the line start
+/// and end rules' punctuation, as beside a word: a comma or a full stop
+/// after an inline formula stays on its line (UAX #14 too puts its rules for
+/// glue and for opening and closing punctuation before the break around an
+/// object). Between two texts only where they are cut apart for a break
+/// ([`cut_between`]), under the same rules.
 pub(crate) fn breaks_between(before: &impl Item, after: &impl Item) -> bool {
     match (before.piece(), after.piece()) {
         (_, Piece::Space | Piece::Newline) => false,
         (Piece::Space | Piece::Newline, _) => true,
-        (Piece::Object, _) | (_, Piece::Object) => true,
+        (Piece::Object, Piece::Object) => true,
+        (Piece::Object, Piece::Text) => !holds_before(after),
+        (Piece::Text, Piece::Object) => !holds_after(before),
         (Piece::Text, Piece::Text) => {
-            !before
-                .text()
-                .chars()
-                .next_back()
-                .is_some_and(no_break_after)
-                && !after.text().chars().next().is_some_and(no_break_before)
+            !holds_after(before) && !holds_before(after) && cut_between(before, after)
         }
     }
+}
+
+/// Whether `item` holds on to what follows it: it ends in punctuation that
+/// never ends a line, or in [`glue`].
+fn holds_after(item: &impl Item) -> bool {
+    item.text()
+        .chars()
+        .next_back()
+        .is_some_and(|c| no_break_after(c) || glue(c))
+}
+
+/// Whether `item` holds on to what precedes it: it starts with punctuation
+/// that never starts a line, or with [`glue`].
+fn holds_before(item: &impl Item) -> bool {
+    item.text()
+        .chars()
+        .next()
+        .is_some_and(|c| no_break_before(c) || glue(c))
+}
+
+/// Whether two neighbouring texts are cut apart for a break, rather than
+/// being one word whose style changes between them: beside a CJK character
+/// (a piece of its own), after a hyphen followed by a letter or digit, or
+/// inside a word wider than a line.
+fn cut_between(before: &impl Item, after: &impl Item) -> bool {
+    let last = before.text().chars().next_back();
+    let first = after.text().chars().next();
+    before.in_wide_word()
+        || after.in_wide_word()
+        || before.text().chars().next().is_some_and(is_cjk)
+        || first.is_some_and(is_cjk)
+        || (last == Some('-') && first.is_some_and(char::is_alphanumeric))
+}
+
+/// The words of `items` wider than `max`, as ranges of items: texts the
+/// line may not break between ([`breaks_between`]), such as a word whose
+/// style changes inside it, are one word.
+pub(crate) fn wide_words(items: &[impl Item], max: f32) -> Vec<Range<usize>> {
+    let mut wide = Vec::new();
+    let mut start = 0;
+    let mut width = 0.0f32;
+    for (i, item) in items.iter().enumerate() {
+        let joined = i > start && !breaks_between(&items[i - 1], item);
+        if item.piece() != Piece::Text || !joined {
+            if width > max + 0.01 {
+                wide.push(start..i);
+            }
+            start = i;
+            width = 0.0;
+        }
+        if item.piece() == Piece::Text {
+            width += item.width();
+        } else {
+            start = i + 1;
+        }
+    }
+    if width > max + 0.01 {
+        wide.push(start..items.len());
+    }
+    wide
 }
 
 /// The lines of `items` at `max` width (unbounded: `None`), filled
 /// greedily. A piece that does not fit starts the next line; when the line
 /// may not break before it, the line breaks at its last opportunity
-/// instead, and only a line without one breaks there anyway. A newline
-/// ends its line and belongs to none.
+/// instead, and only a line without one breaks at its last cut between
+/// pieces anyway. Inside a word whose style changes there is no cut: the
+/// word overflows the line as it does in one style. A newline ends its
+/// line and belongs to none.
 #[allow(
     dead_code,
     reason = "the engine fills from a line on (`fill_from`); tests/text fill whole texts"
@@ -234,11 +350,15 @@ pub(crate) fn fill_from(
                 if let Some(fit) = limit
                     && start < i
                     && advance + item.width() > fit + 0.01
-                {
-                    let at = (start + 1..=i)
+                    && let Some(at) = (start + 1..=i)
                         .rev()
                         .find(|&j| breaks_between(&items[j - 1], &items[j]))
-                        .unwrap_or(i);
+                        .or_else(|| {
+                            (start + 1..=i)
+                                .rev()
+                                .find(|&j| cut_between(&items[j - 1], &items[j]))
+                        })
+                {
                     if at < i {
                         width = content_width(&items[start..at]);
                     }

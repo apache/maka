@@ -100,12 +100,17 @@ checklist are in [docs/dev/gpui.md](docs/dev/gpui.md#scope).
 
 ### What NSH does not accept
 
-A quick test: NSH helps apps draw, lay out, animate, take input and get delivered. If a feature is about what an
-app does for its users (signs them in, takes payments, speaks text, tracks uploads), it belongs in the app or in an
+A quick test: NSH helps apps draw, lay out, animate, take input and get delivered. If a feature is not about the
+GUI, or is about what an app does for its users (signs them in, takes payments, speaks text, tracks uploads), it belongs in the app or in an
 nshm, however many apps would use it.
 
 These are not accepted in NSH. Most of them make a good nshm:
 
+- **Capabilities outside the GUI.** NSH focuses on the GUI. Secret and credential storage (keychains, keystores,
+  encrypted vaults), general-purpose background computation and threading (such as Web Workers or shared-memory
+  threads on the web target), databases, networking clients and similar services are not NSH's goal or
+  responsibility. Apps choose their own solution for these, using a crate or platform API directly from their Rust
+  code. NSH does not ship them and its maintainers do not build them as nshm either.
 - **App and business features.** Sign-in flows and OAuth 2, accounts, payments, analytics, clients for push or
   cloud services, text-to-speech, upload progress and similar. A popular protocol or service is still an app
   feature: OAuth 2 is everywhere, and it is still an nshm, not part of a UI framework.

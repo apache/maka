@@ -147,9 +147,13 @@ pub fn decode_data_uri(uri: &str) -> Option<(&str, Vec<u8>)> {
 /// `\\server\share\a` is `file://server/share/a`), its bytes outside the
 /// unreserved ones and `/` percent-encoded as UTF-8.
 pub fn file_url(path: &str) -> String {
-    let windows = path.starts_with("\\\\")
-        || path.starts_with("//")
-        || path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic();
+    let has_drive =
+        |p: &str| matches!(p.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    let path = path
+        .strip_prefix(r"\\?\")
+        .filter(|p| has_drive(p) && matches!(p.as_bytes().get(2), None | Some(b'\\' | b'/')))
+        .unwrap_or(path);
+    let windows = path.starts_with("\\\\") || path.starts_with("//") || has_drive(path);
     let path = if windows {
         path.replace('\\', "/")
     } else {
@@ -402,11 +406,24 @@ mod tests {
             "file://nas/share/dir/a.txt"
         );
         assert_eq!(file_url("/tmp/中/"), "file:///tmp/%E4%B8%AD/");
-        assert_eq!(file_url(r"C:\Users\a b.txt"), "file:///C:/Users/a%20b.txt");
+        assert_eq!(file_url(r"C:\Docs\a b.txt"), "file:///C:/Docs/a%20b.txt");
         assert_eq!(
-            file_url(r"\\server\share\a.txt"),
-            "file://server/share/a.txt"
+            file_url(r"\\server\share\a b.txt"),
+            "file://server/share/a%20b.txt"
         );
+    }
+
+    #[test]
+    fn file_urls_normalize_only_verbatim_drive_roots() {
+        assert_eq!(
+            file_url(r"\\?\C:\Docs\a b.txt"),
+            file_url(r"C:\Docs\a b.txt")
+        );
+        assert_eq!(file_url(r"\\?\d:/a"), "file:///d:/a");
+        assert_eq!(file_url(r"\\?\C:"), "file:///C:");
+        assert_eq!(file_url(r"\\?\C:relative"), "file://?/C:relative");
+        assert_eq!(file_url(r"\\?\1:\a"), "file://?/1:/a");
+        assert_eq!(file_url(r"\\?\Volume{x}\a"), "file://?/Volume%7Bx%7D/a");
     }
 
     #[test]

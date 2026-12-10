@@ -11,6 +11,16 @@
     "compactShort": [[4, "万"], [8, "亿"], [12, "万亿"]],
     "compactLong": []
   },
+  "currencies": {"AFN": ["AFN", "؋"], "ARS": ["ARS", "$"], "AUD": ["AU$", "$"], "BRL": "R$", "CAD": ["CA$", "$"], "CHF": ["CHF", "Fr."], "CLP": ["CLP", "$"], "CNY": "¥", "COP": ["COP", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": "£", "HKD": ["HK$", "$"], "IDR": ["IDR", "Rp"], "ILS": "₪", "INR": "₹", "JPY": ["JP¥", "¥"], "KRW": "₩", "MXN": ["MX$", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["NZ$", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["SGD", "$"], "THB": ["THB", "฿"], "TRY": ["TRY", "₺"], "TWD": "NT$", "UAH": ["UAH", "₴"], "USD": ["US$", "$"], "VND": "₫", "ZAR": ["ZAR", "R"]},
+  "currencyRegions": {
+    "TW": {"CNY": ["CN¥", "¥"], "JPY": "¥", "KRW": ["￦", "₩"], "TWD": "$"},
+    "HK": {"CNY": ["CN¥", "¥"], "JPY": "¥", "TWD": ["NT$", "$"]},
+    "MO": {"CNY": ["CN¥", "¥"], "JPY": "¥", "TWD": ["NT$", "$"]},
+    "SG": {"CNY": ["CN¥", "¥"], "SGD": "$"}
+  },
+  "numberingSystems": {
+    "arab": {"currencyBefore": true, "currencySpace": ""}
+  },
   "dates": {
     "hour12": false,
     "padHour24": true,
@@ -30,7 +40,9 @@
       "months": ["", "", "", "", "", "", "", "", "", "", "", ""],
       "monthsShort": ["", "", "", "", "", "", "", "", "", "", "", ""],
       "weekdays": ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"],
-      "weekdaysShort": ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+      "weekdaysShort": ["周日", "周一", "周二", "周三", "周四", "周五", "周六"],
+      "monthsNarrow": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"],
+      "monthsAlone": ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"]
     },
     "cjk": true
   },
@@ -84,14 +96,26 @@
     }
   },
   "regions": {
-    "TW": {
-      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]]},
+    "SG": {
       "dates": {
         "names": {
           "months": ["", "", "", "", "", "", "", "", "", "", "", ""],
           "monthsShort": ["", "", "", "", "", "", "", "", "", "", "", ""],
           "weekdays": ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"],
-          "weekdaysShort": ["週日", "週一", "週二", "週三", "週四", "週五", "週六"]
+          "weekdaysShort": ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        }
+      }
+    },
+    "TW": {
+      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]], "nan": "非數值"},
+      "numberingSystems": {"arab": {"minus": "-", "currencyBefore": false, "currencySpace": " "}, "arabext": {"plus": "+‎"}},
+      "dates": {
+        "names": {
+          "months": ["", "", "", "", "", "", "", "", "", "", "", ""],
+          "monthsShort": ["", "", "", "", "", "", "", "", "", "", "", ""],
+          "weekdays": ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"],
+          "weekdaysShort": ["週日", "週一", "週二", "週三", "週四", "週五", "週六"],
+          "monthsNarrow": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]
         },
         "hour12": true,
         "padHour24": false,
@@ -99,13 +123,15 @@
       }
     },
     "HK": {
-      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]]},
+      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]], "nan": "非數值"},
+      "numberingSystems": {"arab": {"minus": "-", "currencyBefore": false, "currencySpace": " "}, "arabext": {"plus": "+‎"}},
       "dates": {
         "names": {
           "months": ["", "", "", "", "", "", "", "", "", "", "", ""],
           "monthsShort": ["", "", "", "", "", "", "", "", "", "", "", ""],
           "weekdays": ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"],
-          "weekdaysShort": ["週日", "週一", "週二", "週三", "週四", "週五", "週六"]
+          "weekdaysShort": ["週日", "週一", "週二", "週三", "週四", "週五", "週六"],
+          "monthsNarrow": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]
         },
         "hour12": true,
         "padHour24": false,
@@ -113,13 +139,15 @@
       }
     },
     "MO": {
-      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]]},
+      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]], "nan": "非數值"},
+      "numberingSystems": {"arab": {"minus": "-", "currencyBefore": false, "currencySpace": " "}, "arabext": {"plus": "+‎"}},
       "dates": {
         "names": {
           "months": ["", "", "", "", "", "", "", "", "", "", "", ""],
           "monthsShort": ["", "", "", "", "", "", "", "", "", "", "", ""],
           "weekdays": ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"],
-          "weekdaysShort": ["週日", "週一", "週二", "週三", "週四", "週五", "週六"]
+          "weekdaysShort": ["週日", "週一", "週二", "週三", "週四", "週五", "週六"],
+          "monthsNarrow": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]
         },
         "hourSuffix": "時"
       }

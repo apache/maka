@@ -37,9 +37,136 @@ use nsh_core::{
     Accessibility, AccessibilityRole as Role, AttributedText, Checked, EventKind, EventMask,
     LiveRegion, MountBatch, MountItem, NodeId, ViewKind, ViewStyle,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{surface::Surface, view::NshView};
+
+/// Views with `accessibilityControls` relations on one surface, applied at
+/// the end of each batch once every widget and input editor exists.
+#[derive(Default)]
+pub(crate) struct Relations {
+    /// Views whose `accessibilityControls` is currently non-empty.
+    controllers: FxHashSet<NodeId>,
+    /// Controllers whose GTK `CONTROLS` relation needs to be re-applied.
+    changed: FxHashSet<NodeId>,
+    /// Targets created, deleted, or whose input editor changed in this batch.
+    rebound: FxHashSet<NodeId>,
+    /// Any subtree visibility or mount change requires re-evaluating controllers.
+    refresh_all: bool,
+}
+
+/// Whether `view` is mounted and visible to assistive technologies as a
+/// `CONTROLS` target.
+fn is_target_exposed(view: &NshView) -> bool {
+    if view.id() != nsh_core::ROOT_ID && view.parent().is_none() {
+        return false;
+    }
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        let Ok(s) = v.try_state() else {
+            return false;
+        };
+        if !v.is_visible()
+            || s.style.hidden
+            || s.props.accessibility.hidden
+            || s.live.as_ref().is_some_and(|live| live.dying())
+            || (v == *view && s.props.accessibility.accessible == Some(false))
+        {
+            return false;
+        }
+        drop(s);
+        at = v.parent_view();
+    }
+    true
+}
+
+/// Applies the `CONTROLS` relations changed in the batch.
+pub(crate) fn end_batch(surface: &Surface, views: &FxHashMap<NodeId, NshView>) {
+    let changed = {
+        let mut rel_guard = surface.relations.borrow_mut();
+        let rel = &mut *rel_guard;
+        if std::mem::take(&mut rel.refresh_all) {
+            rel.rebound.clear();
+            rel.changed.extend(rel.controllers.iter().copied());
+        } else if !rel.rebound.is_empty() {
+            let rebound = std::mem::take(&mut rel.rebound);
+            let matched: Vec<NodeId> = rel
+                .controllers
+                .iter()
+                .copied()
+                .filter(|id| {
+                    !rel.changed.contains(id)
+                        && views.get(id).is_some_and(|v| {
+                            v.state()
+                                .props
+                                .accessibility
+                                .controls
+                                .iter()
+                                .any(|t| rebound.contains(t))
+                        })
+                })
+                .collect();
+            rel.changed.extend(matched);
+        }
+        if rel.changed.is_empty() {
+            return;
+        }
+        rel.changed.drain().collect::<Vec<_>>()
+    };
+    let accessible = |view: &NshView| -> gtk::Accessible {
+        crate::text_input::editor(view)
+            .map_or_else(|| view.clone().upcast(), |editor| editor.upcast())
+    };
+    for id in changed {
+        if let Some(view) = views.get(&id) {
+            let source = accessible(view);
+            let targets: Vec<_> = view
+                .state()
+                .props
+                .accessibility
+                .controls
+                .iter()
+                .filter_map(|target| {
+                    views
+                        .get(target)
+                        .filter(|v| is_target_exposed(v))
+                        .map(accessible)
+                })
+                .collect();
+            if targets.is_empty() {
+                source.reset_relation(gtk::AccessibleRelation::Controls);
+            } else {
+                let refs: Vec<_> = targets.iter().collect();
+                source.update_relation(&[accessible::Relation::Controls(&refs)]);
+            }
+        }
+    }
+}
+
+/// Marks tracked controllers for refresh after a subtree mount, removal, or
+/// visibility change.
+pub(crate) fn tree_changed(surface: &Surface) {
+    let mut rel = surface.relations.borrow_mut();
+    if !rel.controllers.is_empty() {
+        rel.refresh_all = true;
+    }
+}
+
+/// Forgets a deleted view's pending `CONTROLS` tracking and marks any
+/// controllers targeting it for refresh.
+pub(crate) fn deleted(surface: &Surface, id: NodeId) {
+    let mut rel = surface.relations.borrow_mut();
+    rel.controllers.remove(&id);
+    rel.changed.remove(&id);
+    if !rel.controllers.is_empty() {
+        rel.rebound.insert(id);
+    }
+}
+
+/// Clears all tracked `CONTROLS` relations when the surface stops.
+pub(crate) fn reset(surface: &Surface) {
+    *surface.relations.borrow_mut() = Relations::default();
+}
 
 /// What was last given to GTK for one view.
 #[derive(Debug, Default)]
@@ -52,6 +179,10 @@ pub(crate) struct Applied {
     text: Option<Arc<AttributedText>>,
     /// The `testID` set as the widget name.
     test_id: Option<Arc<str>>,
+    /// Controlled views last queued for GTK's `CONTROLS` relation.
+    controls: Vec<NodeId>,
+    /// Last `accessible` flag observed for `CONTROLS` target exposure refreshes.
+    accessible: Option<bool>,
 }
 
 /// Everything set on a view's `GtkAccessible`.
@@ -228,20 +359,47 @@ pub(crate) fn prepare(batch: &MountBatch) {
     });
 }
 
-/// A view was created: gives it the role [`prepare`] found.
-pub(crate) fn created(view: &NshView) {
+/// A view was created: gives it the role [`prepare`] found and refreshes
+/// controllers already targeting its id (recreated under the same `NodeId`).
+pub(crate) fn created(surface: &Surface, view: &NshView) {
     let id = view.id();
     if let Some(role) = PENDING.with_borrow_mut(|p| p.remove(&id)) {
         view.set_accessible_role(role);
+    }
+    let mut rel = surface.relations.borrow_mut();
+    if !rel.controllers.is_empty() {
+        rel.rebound.insert(id);
     }
 }
 
 /// The view's props changed.
 pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
+    // Read before borrowing the state mutably: `id()` borrows it too.
+    let id = view.id();
     let test_id = {
-        let s = view.state();
-        let id = &s.props.test_id;
-        (*id != s.access.test_id).then(|| id.clone())
+        let mut s = view.state_mut();
+        let s = &mut *s;
+        let mut rel = surface.relations.borrow_mut();
+        let controls = &s.props.accessibility.controls;
+        if s.access.controls != *controls {
+            s.access.controls.clone_from(controls);
+            if !controls.is_empty() {
+                rel.controllers.insert(id);
+                rel.changed.insert(id);
+            } else if rel.controllers.remove(&id) {
+                rel.changed.insert(id);
+            }
+        }
+        let was_hidden = s.access.spec.as_deref().is_some_and(|spec| spec.hidden);
+        let is_hidden = s.props.accessibility.hidden || s.style.hidden;
+        if (was_hidden != is_hidden || s.access.accessible != s.props.accessibility.accessible)
+            && !rel.controllers.is_empty()
+        {
+            rel.refresh_all = true;
+        }
+        s.access.accessible = s.props.accessibility.accessible;
+        let test_id = &s.props.test_id;
+        (*test_id != s.access.test_id).then(|| test_id.clone())
     };
     if let Some(id) = test_id {
         // The type name is what GTK shows for unnamed widgets.
@@ -343,9 +501,10 @@ fn activate(surface: &Rc<Surface>, view: &NshView) {
 }
 
 /// The view's style changed: `visibility` hides or shows its subtree.
-pub(crate) fn style_changed(view: &NshView, old: &ViewStyle) {
+pub(crate) fn style_changed(surface: &Surface, view: &NshView, old: &ViewStyle) {
     if view.state().style.hidden != old.hidden {
         update(view);
+        tree_changed(surface);
     }
 }
 
@@ -569,10 +728,19 @@ fn host_spec(spec: &Spec) -> Spec {
 
 /// An input's editor was replaced (single line to several, or back):
 /// gives the new one everything the old one had.
-pub(crate) fn editor_replaced(view: &NshView, editor: &gtk::Widget) {
+pub(crate) fn editor_replaced(surface: &Surface, view: &NshView, editor: &gtk::Widget) {
     let spec = view.state().access.spec.clone();
     if let Some(spec) = spec {
         apply(editor.upcast_ref(), None, &spec);
+    }
+    // GTK exposes an input through its editor, as source or target.
+    let id = view.id();
+    let mut rel = surface.relations.borrow_mut();
+    if rel.controllers.contains(&id) {
+        rel.changed.insert(id);
+    }
+    if !rel.controllers.is_empty() {
+        rel.rebound.insert(id);
     }
 }
 
@@ -843,7 +1011,7 @@ fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Gtk {
         Role::Text => Gtk::Label,
         Role::Adjustable => Gtk::Slider,
         Role::Header => Gtk::Heading,
-        Role::Summary => Gtk::Status,
+        Role::Summary | Role::Status => Gtk::Status,
         Role::Alert => Gtk::Alert,
         Role::Checkbox => Gtk::Checkbox,
         Role::Combobox => Gtk::ComboBox,
@@ -935,6 +1103,120 @@ mod tests {
     use nsh_core::{AccessibilityState, AccessibilityValue, EventPayload};
 
     use super::*;
+
+    #[test]
+    fn gtk_controls_names_the_direct_rows() {
+        use gtk::glib::translate::from_glib_full;
+
+        use crate::gtk_test::{apply, run, surface};
+        run(|| {
+            let s = surface();
+            for (id, role, controls) in [
+                (2, Role::Button, &[4, 6][..]),
+                (4, Role::Row, &[6]),
+                (6, Role::Row, &[]),
+            ] {
+                let mut props = nsh_core::ViewProps::default();
+                (props.accessibility.role, props.accessibility.controls) =
+                    (role, controls.to_vec());
+                let mk = MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                };
+                let ins = MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                };
+                apply(
+                    &s,
+                    &[
+                        mk,
+                        ins,
+                        MountItem::ViewProps {
+                            id,
+                            props: Box::new(props),
+                        },
+                    ],
+                );
+            }
+            s.mounter.borrow_mut().end_batch(&s);
+            {
+                let views = &s.mounter.borrow().views;
+                let ptr = |id| views[&id].upcast_ref::<gtk::Accessible>().as_ptr();
+                // SAFETY: GTK reads a NULL-terminated list of live GtkAccessible pointers.
+                let check = |src: *mut gtk::ffi::GtkAccessible,
+                             a: *mut gtk::ffi::GtkAccessible,
+                             b: *mut gtk::ffi::GtkAccessible| unsafe {
+                    let rel = gtk::ffi::GTK_ACCESSIBLE_RELATION_CONTROLS;
+                    let end = std::ptr::null::<gtk::ffi::GtkAccessible>();
+                    let res = gtk::ffi::gtk_test_accessible_check_relation(src, rel, a, b, end);
+                    from_glib_full::<_, Option<gtk::glib::GString>>(res)
+                };
+                assert_eq!(check(ptr(2), ptr(4), ptr(6)), None);
+                assert_eq!(check(ptr(4), ptr(6), std::ptr::null_mut()), None);
+            }
+
+            // Recreating target 4 under the same NodeId refreshes controller 2
+            // without a new ViewProps on 2.
+            apply(
+                &s,
+                &[
+                    MountItem::Remove { id: 4 },
+                    MountItem::Delete { id: 4 },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 4,
+                        before: None,
+                    },
+                ],
+            );
+            s.mounter.borrow_mut().end_batch(&s);
+            let check_rel = |a: Option<NodeId>, b: Option<NodeId>| {
+                let views = &s.mounter.borrow().views;
+                let ptr = |id: Option<NodeId>| {
+                    id.map_or(std::ptr::null_mut(), |id| {
+                        views[&id].upcast_ref::<gtk::Accessible>().as_ptr()
+                    })
+                };
+                // SAFETY: GTK reads a NULL-terminated list of live GtkAccessible pointers.
+                unsafe {
+                    let rel = gtk::ffi::GTK_ACCESSIBLE_RELATION_CONTROLS;
+                    let end = std::ptr::null::<gtk::ffi::GtkAccessible>();
+                    from_glib_full::<_, Option<gtk::glib::GString>>(
+                        gtk::ffi::gtk_test_accessible_check_relation(
+                            ptr(Some(2)),
+                            rel,
+                            ptr(a),
+                            ptr(b),
+                            end,
+                        ),
+                    )
+                }
+            };
+            assert_eq!(check_rel(Some(4), Some(6)), None);
+
+            // Hiding target 4 drops it from controller 2 without a new ViewProps on 2.
+            for (hidden, want_a, want_b) in [(true, Some(6), None), (false, Some(4), Some(6))] {
+                let mut props = nsh_core::ViewProps::default();
+                props.accessibility.role = Role::Row;
+                props.accessibility.hidden = hidden;
+                apply(
+                    &s,
+                    &[MountItem::ViewProps {
+                        id: 4,
+                        props: Box::new(props),
+                    }],
+                );
+                s.mounter.borrow_mut().end_batch(&s);
+                assert_eq!(check_rel(want_a, want_b), None);
+            }
+        });
+    }
 
     #[test]
     fn activation_tracks_current_listeners_and_props() {
@@ -2666,6 +2948,7 @@ mod tests {
             (Role::Tablist, Gtk::TabList),
             (Role::Search, Gtk::SearchBox),
             (Role::Textbox, Gtk::TextBox),
+            (Role::Status, Gtk::Status),
             (Role::Progressbar, Gtk::ProgressBar),
             (Role::List, Gtk::List),
             (Role::Listbox, Gtk::ListBox),
