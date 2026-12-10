@@ -116,15 +116,24 @@ export const controlShapes: ControlShape[] = ['pill', 'rounded'];
 /** How strongly a look draws its lines, state layers and secondary text. */
 export type Contrast = 'standard' | 'high';
 export const contrasts: Contrast[] = ['standard', 'high'];
+/** What a look fills its main buttons with (send, confirm): its ink, or its accent. */
+export type ButtonFill = 'ink' | 'accent';
+export const buttonFills: ButtonFill[] = ['ink', 'accent'];
 /** The keys of a look's theme that name one of a few choices, with the choices and the app's
  * default. */
 const choiceKeys = {
   depth: [depths, 'lifted'],
   'control-shape': [controlShapes, 'pill'],
   contrast: [contrasts, 'standard'],
+  'button-fill': [buttonFills, 'ink'],
 } as const;
 type ChoiceKey = keyof typeof choiceKeys;
-type Choices = { depth?: Depth; 'control-shape'?: ControlShape; contrast?: Contrast };
+type Choices = {
+  depth?: Depth;
+  'control-shape'?: ControlShape;
+  contrast?: Contrast;
+  'button-fill'?: ButtonFill;
+};
 /** A look's choice for `key`, the app's default where it has none. */
 export const lookChoice = <K extends ChoiceKey>(look: Look, key: K) =>
   (look.cssVars.theme[key] ?? choiceKeys[key][1]) as NonNullable<Choices[K]>;
@@ -268,6 +277,7 @@ export const presetLooks: Record<LookId, Look> = {
       'letter-spacing': 0.3,
       depth: 'flat',
       'control-shape': 'rounded',
+      'button-fill': 'accent',
     },
   ),
   brutalist: look(
@@ -289,7 +299,14 @@ export const presetLooks: Record<LookId, Look> = {
       'shadow-color': '#55555e',
     },
     undefined,
-    { radius: 6, 'border-width': 2, ...hardShadow, depth: 'flat', 'control-shape': 'rounded' },
+    {
+      radius: 6,
+      'border-width': 2,
+      ...hardShadow,
+      depth: 'flat',
+      'control-shape': 'rounded',
+      'button-fill': 'accent',
+    },
   ),
   // Text and secondary text at 7:1 or more, lines and state layers drawn strongly.
   contrast: look(
@@ -331,7 +348,8 @@ export const sameAppearance = (a: Look, b: Look) =>
   lookShadow(a, true) === lookShadow(b, true) &&
   lookElevation(a) === lookElevation(b) &&
   lookChoice(a, 'control-shape') === lookChoice(b, 'control-shape') &&
-  lookChoice(a, 'contrast') === lookChoice(b, 'contrast');
+  lookChoice(a, 'contrast') === lookChoice(b, 'contrast') &&
+  lookChoice(a, 'button-fill') === lookChoice(b, 'button-fill');
 /** Whether two looks, or the absence of one, are the same. */
 export const sameLook = (a: Look | null, b: Look | null) =>
   a === b || (!!a && !!b && a.base === b.base && sameAppearance(a, b));
@@ -612,19 +630,21 @@ export type LookTokens = {
 
 // A look's colors are never changed in place, so each set is derived once however many views
 // read it: the window, the theme preview and the editor's rows during a drag.
-const derived = {
-  standard: new WeakMap<LookColors, LookTokens>(),
-  high: new WeakMap<LookColors, LookTokens>(),
-};
-/** The tokens of one appearance's colors. Regions follow whether its background is dark: the
- * content sits on `background` in a light window, on `surface` in a dark one. The sidebar is
- * the picked `card`, else the step below the content. */
-export function lookTokens(colors: LookColors, level: Contrast = 'standard'): LookTokens {
-  let tokens = derived[level].get(colors);
-  if (!tokens) derived[level].set(colors, (tokens = deriveTokens(colors, level === 'high')));
+const derived = new Map<string, WeakMap<LookColors, LookTokens>>();
+/** The tokens of one appearance's colors, with the contrast and button fill `look` chooses. Regions
+ * follow whether its background is dark: the content sits on `background` in a light window, on
+ * `surface` in a dark one. The sidebar is the picked `card`, else the step below the content. */
+export function lookTokens(colors: LookColors, look?: Look): LookTokens {
+  const high = !!look && lookChoice(look, 'contrast') === 'high';
+  const fill = look ? lookChoice(look, 'button-fill') : 'ink';
+  const key = `${high}:${fill}`;
+  let cache = derived.get(key);
+  if (!cache) derived.set(key, (cache = new WeakMap()));
+  let tokens = cache.get(colors);
+  if (!tokens) cache.set(colors, (tokens = deriveTokens(colors, high, fill)));
   return tokens;
 }
-function deriveTokens(colors: LookColors, high: boolean): LookTokens {
+function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): LookTokens {
   const { background: content, foreground: text, primary: accent } = colors;
   const dark = darkBackground(content);
   // High contrast holds secondary and accent text to 7:1.
@@ -654,8 +674,8 @@ function deriveTokens(colors: LookColors, high: boolean): LookTokens {
     accentHover: lighten(accent, dark ? 0.08 : -0.07),
     accentText: readable(accent, content, minimum),
     onAccent: contrast('#ffffff', accent) >= contrast('#111111', accent) ? '#ffffff' : '#111111',
-    // A look leads with its ink, as the default does, and marks itself with its own accent.
-    ...actionTokens(text, content),
+    // A look leads with its ink, as the default does, unless it fills its buttons with its accent.
+    ...actionTokens(fill === 'accent' ? accent : text, content),
     brand: accent,
     // Light along a lifted surface's top edge: on a tinted background a tint of it, so the edge
     // reads as lit rather than as a white line.
@@ -663,19 +683,19 @@ function deriveTokens(colors: LookColors, high: boolean): LookTokens {
   };
 }
 
-/** The action fill (`text`), its label and its hover fill, each pair at least 4.5:1. The label is
- * whichever of the background, white and near black reads best on the ink. The hover steps toward
+/** The action fill (the ink or the accent), its label and its hover fill, each pair at least 4.5:1.
+ * The label is whichever of the background, white and near black reads best on the fill. The hover steps toward
  * the background, as the default's does, unless that would fade the label; then it steps away.
  * Keyboard focus never changes the fill: it draws `actionFocusStyle()`'s ring. */
-function actionTokens(text: string, content: string) {
+function actionTokens(fill: string, content: string) {
   const onAction = [content, '#ffffff', '#111111'].reduce((best, color) =>
-    contrast(color, text) > contrast(best, text) ? color : best,
+    contrast(color, fill) > contrast(best, fill) ? color : best,
   );
-  let actionHover = mix(text, content, 0.16);
+  let actionHover = mix(fill, content, 0.16);
   if (contrast(onAction, actionHover) < 4.5) {
     const away =
       contrast(onAction, '#000000') >= contrast(onAction, '#ffffff') ? '#000000' : '#ffffff';
-    actionHover = readable(mix(text, away, 0.16), onAction, 4.5);
+    actionHover = readable(mix(fill, away, 0.16), onAction, 4.5);
   }
-  return { action: text, actionHover, onAction };
+  return { action: fill, actionHover, onAction };
 }

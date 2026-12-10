@@ -239,7 +239,7 @@ export function RoomHeaderControls(props: {
                 minWidth: 22,
                 height: 22,
                 paddingHorizontal: overflowCount() > 0 ? 5 : 0,
-                borderRadius: 11,
+                borderRadius: radius(PILL),
                 backgroundColor: C.surface,
                 borderWidth: 1.5,
                 borderColor: C.background,
@@ -672,7 +672,7 @@ export function RoomDeliveryStrip(props: {
                   gap: 5,
                   paddingHorizontal: 8,
                   paddingVertical: 3,
-                  borderRadius: 999,
+                  borderRadius: radius(PILL),
                   backgroundColor: color() + '16',
                 }}
                 hoverStyle={{ backgroundColor: color() + '24' }}
@@ -793,7 +793,7 @@ export function RoomEmptySeating(props: {
                   style={{
                     width: 38,
                     height: 38,
-                    borderRadius: 19,
+                    borderRadius: radius(PILL),
                     borderWidth: lineWidth(),
                     borderStyle: 'dashed',
                     borderColor: C.line,

@@ -1,6 +1,6 @@
 ---
 name: maka-theme
-description: Make a theme (colors, contrast, corners, button shape, lines, depth, shadow, font) for the Maka app from what the person describes, or change one, as a maka-theme block they can apply. Use when the person asks for a theme, a color scheme, a look, a palette, dark or light colors, or how Maka looks.
+description: Make a theme (colors, contrast, button color, corners, button shape, lines, depth, shadow, font) for the Maka app from what the person describes, or change one, as a maka-theme block they can apply. Use when the person asks for a theme, a color scheme, a look, a palette, dark or light colors, or how Maka looks.
 license: Apache-2.0
 ---
 
@@ -55,8 +55,8 @@ Values that are not valid are left out, and the card says so. Keep to the names 
 | `morandi` | Muted gray-green, lifted, round corners |
 | `terminal` | Retro amber and green, monospace, square, green glow |
 | `blueprint` | Blue paper, monospace, flat, rounded controls |
-| `bauhaus` | Off-white, black lines 2 pt, red or yellow accent, geometric font, square, flat |
-| `brutalist` | Cream, black lines 2 pt, yellow accent, hard offset shadow, rounded controls |
+| `bauhaus` | Off-white, black lines 2 pt, red or yellow accent on its buttons, geometric font, square, flat |
+| `brutalist` | Cream, black lines 2 pt, yellow accent on its buttons, hard offset shadow, rounded controls |
 | `contrast` | High contrast: black and white, strong lines, a blue accent |
 
 ## Colors
@@ -85,6 +85,7 @@ optional colors. Use `null` for an optional color to use its derived value or a 
 | `letter-spacing` | -0.5 to 1.5 (pt) | 0 |
 | `control-shape` | `"pill"` or `"rounded"` (buttons, chips and fields as rectangles with the corner radius) | `"pill"` |
 | `contrast` | `"standard"` or `"high"` (stronger lines, hover and selection; secondary text at 7:1) | `"standard"` |
+| `button-fill` | `"ink"` or `"accent"`: what the main buttons (Send, a dialog's confirm) are filled with; their label is picked to read on it | `"ink"` |
 | `depth` | `"flat"` (lines alone) or `"lifted"` (messages, the composer and menus raised with a soft shadow); applies when there is no shadow | `"lifted"` |
 | `shadow-x`, `shadow-y` | -12 to 12 (pt) | 0 |
 | `shadow-blur` | 0 to 32 (pt) | 0 |

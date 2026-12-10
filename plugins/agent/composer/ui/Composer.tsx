@@ -569,7 +569,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       style={{
         ...composerIconSlot,
         backgroundColor: C.action,
-        borderRadius: composerIconSlot.height / 2,
+        borderRadius: radius(PILL),
         ...raisedShadow(),
       }}
       hoverStyle={{ backgroundColor: C.actionHover }}
@@ -1263,7 +1263,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   }
                   style={{
                     ...composerIconSlot,
-                    borderRadius: composerIconSlot.height / 2,
+                    borderRadius: radius(PILL),
                   }}
                   hoverStyle={{ backgroundColor: stateLayer('hover') }}
                   activeStyle={{ backgroundColor: stateLayer('press') }}
@@ -1382,7 +1382,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                     }}
                     style={{
                       ...composerIconSlot,
-                      borderRadius: composerIconSlot.height / 2,
+                      borderRadius: radius(PILL),
                     }}
                   >
                     <Icon name="mic" size={composerToolbarIconSize} color={C.secondary} />

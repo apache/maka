@@ -46,6 +46,7 @@ import {
   isDark,
   radius,
   textTooltip,
+  PILL,
 } from './ui';
 
 export type ViewerImage = { uri: string; width: number; height: number; title: string };
@@ -65,7 +66,7 @@ const darkControlStyle = () =>
   ({
     ...controlStyle(),
     height: 36,
-    borderRadius: 18,
+    borderRadius: radius(PILL),
     alignItems: 'center',
   }) as const;
 const darkHoverStyle = { backgroundColor: DARK.line };
@@ -551,7 +552,7 @@ export function ImageViewer(props: {
               justifyContent: 'center',
               gap: 4,
               padding: 4,
-              borderRadius: 24,
+              borderRadius: radius(24),
               backgroundColor: DARK.raised,
             }}
           >

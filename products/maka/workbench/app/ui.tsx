@@ -271,7 +271,7 @@ export function lookColors(look: () => Look | null, appearanceDark?: boolean): C
       made = {
         look: value,
         dark,
-        tokens: lookTokens(picked, lookChoice(value, 'contrast')),
+        tokens: lookTokens(picked, value),
         darkBackground: darkBackground(picked.background),
       };
     }
@@ -607,7 +607,9 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
      * look with its own shadow draws it under the ring. */
     raisedControlStyle: () => {
       if (terminal) return { backgroundColor: colors.raised };
-      const ring = `inset 0 0 0 1px ${inked(0.07)}`;
+      const value = look();
+      const high = !!value && lookChoice(value, 'contrast') === 'high';
+      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(0.07)}`;
       const own = raisedShadow();
       const boxShadow =
         'boxShadow' in own
@@ -658,11 +660,13 @@ export const composerTrayStyle = (corner: number) =>
         ...sheetElevation(),
       };
 /** The composer's field. A focused composer darkens its ring (`line`) rather than drawing the accent:
- * pass `focused`. */
+ * pass `focused`. Where a look draws heavy lines (wider than a point, or high contrast) the tray's
+ * line frames the field alone, so the two do not read as a double frame; focus still draws `line`. */
 export const composerFieldStyle = (focused = false) => ({
   backgroundColor: C.sheet,
-  borderWidth: lineWidth(),
-  borderColor: focused ? C.line : C.lineSoft,
+  ...(lineWidth() > 1 || highContrast()
+    ? { borderWidth: 1, borderColor: focused ? C.line : 'transparent' }
+    : { borderWidth: lineWidth(), borderColor: focused ? C.line : C.lineSoft }),
   ...(() => {
     const highlight = fieldHighlight();
     return highlight ? { boxShadow: `inset 0 1px 0 ${highlight}` } : {};

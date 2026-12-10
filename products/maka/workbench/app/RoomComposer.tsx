@@ -1571,7 +1571,7 @@ export function RoomComposer(props: {
                 height: 34,
                 alignItems: 'center',
                 justifyContent: 'center',
-                borderRadius: 17,
+                borderRadius: radius(PILL),
                 backgroundColor: canSend() ? C.action : stateLayer('hover'),
               }}
               hoverStyle={actionHoverStyle()}

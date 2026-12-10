@@ -59,6 +59,7 @@ import {
   shapeValue,
   unchanged,
   writeThemeBlock,
+  type ButtonFill,
   type Contrast,
   type ControlShape,
   type Depth,
@@ -85,7 +86,7 @@ import {
 } from './SettingsPage';
 import { errorText, renderText } from './text';
 import { SettingsPreset, SettingsPresetGrid } from './SettingsPreset';
-import { Specimen } from './ThemeSpecimen';
+import { MiniWindow, Specimen } from './ThemeSpecimen';
 import {
   Button,
   C,
@@ -165,7 +166,7 @@ function effective(look: Look, key: LookColor): string {
   const colors = look.cssVars[mode()];
   const picked = colors[key];
   if (picked !== undefined) return picked;
-  const tokens = lookTokens(colors, lookChoice(look, 'contrast'));
+  const tokens = lookTokens(colors, look);
   return key === 'card' ? tokens.sidebar : key === 'border' ? tokens.line : tokens.muted;
 }
 
@@ -227,7 +228,7 @@ export function ThemeEditor() {
       </SettingsSection>
       <If when={layout().kind === 'inline'}>
         <SettingsSection title={tr('Preview')}>
-          <Specimen look={previewLook} />
+          <MiniWindow look={previewLook} />
         </SettingsSection>
       </If>
       <SettingsSection title={tr('Colors')}>
@@ -243,6 +244,17 @@ export function ThemeEditor() {
           ]}
           change={(value) =>
             appearance.changeLook(withTheme({ contrast: value as Contrast }), true)
+          }
+        />
+        <SettingsSelect
+          label={tr('Button color')}
+          value={lookChoice(appearance.shown(), 'button-fill')}
+          choices={[
+            { value: 'ink', title: tr('Text') },
+            { value: 'accent', title: tr('Accent') },
+          ]}
+          change={(value) =>
+            appearance.changeLook(withTheme({ 'button-fill': value as ButtonFill }), true)
           }
         />
       </SettingsSection>
@@ -279,7 +291,7 @@ export function ThemeEditor() {
         >
           <View style={settingsColumnStyle()}>
             <View style={{ borderRadius: radius(12), overflow: 'hidden' }}>
-              <Specimen look={previewLook} compact />
+              <Specimen look={previewLook} />
             </View>
           </View>
         </View>
@@ -306,7 +318,9 @@ export function ThemeEditor() {
               }}
             >
               <SettingsSection title={tr('Preview')}>
-                <Specimen look={previewLook} compact={column().compact} />
+                <If when={column().compact} else={<MiniWindow look={previewLook} />}>
+                  <Specimen look={previewLook} />
+                </If>
               </SettingsSection>
             </View>
           )}
@@ -450,7 +464,7 @@ function ThemeStatus() {
 function PresetCard(props: { id: LookId }) {
   const preset = presetLooks[props.id];
   const colors = () => preset.cssVars[mode()];
-  const tokens = () => lookTokens(colors(), lookChoice(preset, 'contrast'));
+  const tokens = () => lookTokens(colors(), preset);
   const corner = (n: number) => lookRadius(preset, n);
   const selected = () => appearance.shown().base === props.id;
   return (

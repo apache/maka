@@ -98,7 +98,7 @@ export function UpdateCountdownBanner() {
           style={{
             width: 26,
             height: 26,
-            borderRadius: 13,
+            borderRadius: radius(13),
             flexShrink: 0,
             alignItems: 'center',
             justifyContent: 'center',
