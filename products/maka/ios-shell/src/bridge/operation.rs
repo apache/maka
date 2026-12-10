@@ -511,7 +511,7 @@ fn credential_attachments(rpc: &Rpc, secret: Option<String>) -> Result<Attachmen
         operation,
         (
             "settings",
-            "saveCredential" | "saveUsageCredential" | "updateNetwork"
+            "saveCredential" | "saveUsageCredential" | "updateNetwork" | "channelSave"
         ) | ("web", "saveKey")
     ) && !rpc.input.is_object()
     {
@@ -526,9 +526,17 @@ fn credential_attachments(rpc: &Rpc, secret: Option<String>) -> Result<Attachmen
                 _ => return Err("settings network credential action is invalid".into()),
             }
         }
+        ("settings", "channelSave") => match rpc.input.get("credential").and_then(Value::as_str) {
+            Some("replace") => true,
+            Some("keep" | "delete") => false,
+            _ => return Err("settings channel credential action is invalid".into()),
+        },
         _ => false,
     };
     match (required, secret) {
+        (true, Some(secret)) if operation == ("settings", "channelSave") && secret.is_empty() => {
+            Err("this mutation requires a nonempty secret attachment".into())
+        }
         (true, Some(secret)) => Ok(Attachments::from([(
             "secret".into(),
             ReadResource::utf8(secret),

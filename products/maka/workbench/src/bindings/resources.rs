@@ -46,6 +46,14 @@ pub(super) fn settings(
             },
             "settings.updateNetwork accepts a required secret only when replacing its credential",
         ),
+        ("settings", "channelSave") => (
+            match input.get("credential").and_then(Value::as_str) {
+                Some("replace") => true,
+                Some("keep" | "delete") => false,
+                _ => return Err("settings channel credential action is invalid".into()),
+            },
+            "settings.channelSave accepts a required secret only when replacing its credential",
+        ),
         _ => (
             endpoint == "settings" && matches!(method, "saveCredential" | "saveUsageCredential"),
             "only Settings credential mutations accept a required secret",
@@ -110,5 +118,58 @@ impl ReadResource for Text {
             .get(range)
             .map(|text| text.as_bytes().to_vec())
             .ok_or_else(|| "text resource range is not on UTF-8 boundaries".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_save_allows_secret_only_when_replacing() {
+        let replace = json!({ "credential": "replace" });
+        let keep = json!({ "credential": "keep" });
+        let delete = json!({ "credential": "delete" });
+
+        let attached = settings(
+            "settings",
+            "channelSave",
+            &replace,
+            Some("secret-val".into()),
+        )
+        .expect("replace with secret must succeed");
+        let resource = attached.get("secret").expect("secret attachment present");
+        assert_eq!(resource.read(0..resource.bytes()).unwrap(), b"secret-val");
+
+        assert!(settings("settings", "channelSave", &replace, None).is_err());
+        assert!(
+            settings("settings", "channelSave", &keep, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(settings("settings", "channelSave", &keep, Some("secret-val".into())).is_err());
+        assert!(
+            settings("settings", "channelSave", &delete, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            settings(
+                "settings",
+                "channelSave",
+                &delete,
+                Some("secret-val".into())
+            )
+            .is_err()
+        );
+        assert!(
+            settings(
+                "settings",
+                "channelSave",
+                &json!({ "credential": "bogus" }),
+                None
+            )
+            .is_err()
+        );
     }
 }

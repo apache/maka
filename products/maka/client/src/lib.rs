@@ -127,7 +127,7 @@ impl ServiceOwner {
         serde_json::json!({"kind":kind,"owner":self})
     }
 }
-const SETTINGS_METHODS: [&str; 11] = [
+const SETTINGS_METHODS: [&str; 12] = [
     "create",
     "update",
     "remove",
@@ -139,6 +139,7 @@ const SETTINGS_METHODS: [&str; 11] = [
     "updateAssistantPreferences",
     "updateNetwork",
     "storageCleanup",
+    "channelSave",
 ];
 fn settings_route(endpoint: &str, method: &str) -> bool {
     (endpoint == "settings" && SETTINGS_METHODS.contains(&method))
@@ -806,6 +807,29 @@ impl Client {
                     return Err("settings mutation does not accept resources".into());
                 }
                 _ => return Err("settings network credential action is invalid".into()),
+            }
+        } else if endpoint == "settings" && method == "channelSave" {
+            match input.get("credential").and_then(Value::as_str) {
+                Some("replace") => {
+                    if resources.len() != 1
+                        || !resources.get("secret").is_some_and(|secret| {
+                            let bytes = secret.bytes();
+                            secret.resource_type() == text_resource_type()
+                                && secret.encoding() == ResourceEncoding::Utf8
+                                && bytes > 0
+                                && secret.read(0..bytes).is_ok_and(|value| {
+                                    value.len() == bytes && std::str::from_utf8(&value).is_ok()
+                                })
+                        })
+                    {
+                        return Err("settings channel credential requires one nonempty UTF-8 secret resource".into());
+                    }
+                }
+                Some("keep" | "delete") if resources.is_empty() => {}
+                Some("keep" | "delete") => {
+                    return Err("settings mutation does not accept resources".into());
+                }
+                _ => return Err("settings channel credential action is invalid".into()),
             }
         } else if endpoint == "decisions_api" && method == "credential" {
             match input.get("change").and_then(Value::as_str) {
@@ -2205,5 +2229,285 @@ mod tests {
             "unexpected refresh error: {refresh_error}"
         );
         server.await.unwrap();
+    }
+
+    struct Utf8Secret(String);
+    impl ReadResource for Utf8Secret {
+        fn encoding(&self) -> ResourceEncoding {
+            ResourceEncoding::Utf8
+        }
+        fn resource_type(&self) -> maka_plugin_core::contract::ResourceType {
+            text_resource_type()
+        }
+        fn bytes(&self) -> usize {
+            self.0.len()
+        }
+        fn metadata(&self) -> Value {
+            json!({})
+        }
+        fn read(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>> {
+            self.0
+                .get(range)
+                .map(|s| s.as_bytes().to_vec())
+                .ok_or_else(|| "out of bounds".into())
+        }
+    }
+
+    fn channel_save_secret(value: &str) -> Attachments {
+        Attachments::from([(
+            "secret".into(),
+            Arc::new(Utf8Secret(value.to_owned())) as Arc<dyn ReadResource>,
+        )])
+    }
+
+    fn settings_channel_save_contract() -> maka_plugin_core::contract::Contract {
+        serde_json::from_value(json!({
+            "name": "maka.settings.Settings",
+            "version": 1,
+            "transport": "remote",
+            "interface": {
+                "kind": "service",
+                "methods": {
+                    "channelSave": {
+                        "mode": "mutation",
+                        "input": { "type": "object" },
+                        "output": { "type": "object" },
+                        "resources": {
+                            "secret": {
+                                "type": { "name": "maka.text.utf8", "version": 1 },
+                                "optional": true
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn settings_mutation_channel_save_validates_attachments_and_routes_on_ui_child() {
+        use maka_host_runtime::application::host::protocol::UiConnection;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let root_session = Uuid::new_v4();
+        let ui_session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let ui_instance: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let source = DeploymentRef {
+            state_domain: "1".repeat(64),
+            deployment,
+            revision: 1,
+        };
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                },
+                "settings": {
+                    "provider": provider,
+                    "export": "Settings",
+                    "contract": settings_channel_save_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let root_connected = Connected {
+            version: VERSION,
+            epoch,
+            session: root_session,
+            source: source.clone(),
+            consumers: BTreeMap::from([
+                ("receipts".into(), consumer.clone()),
+                ("settings".into(), consumer),
+            ]),
+            catalogue: catalogue.clone(),
+            ui: None,
+        };
+        let ui_catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "settings": {
+                    "provider": provider,
+                    "export": "Settings",
+                    "contract": settings_channel_save_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let ui_connected = Connected {
+            version: VERSION,
+            epoch,
+            session: ui_session,
+            source: source.clone(),
+            consumers: BTreeMap::from([("settings".into(), ui_instance.clone())]),
+            catalogue: ui_catalogue,
+            ui: Some(UiConnection {
+                instance: ui_instance.clone(),
+                imports: BTreeMap::from([("settings".into(), vec!["settings".into()])]),
+            }),
+        };
+
+        let received_sessions = Arc::new(std::sync::Mutex::new(Vec::<Uuid>::new()));
+        let server_sessions = received_sessions.clone();
+        let server = tokio::spawn(async move {
+            let mut root_anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = root_anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut root_anchor.inner, &Response::Connected(root_connected))
+                .await
+                .unwrap();
+
+            // Accept ConnectUi for UI child session.
+            let mut ui_anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let ui_open: Opening = ui_anchor.read().await.unwrap();
+            assert!(matches!(ui_open.request, Request::ConnectUi { .. }));
+            wire::write(&mut ui_anchor.inner, &Response::Connected(ui_connected))
+                .await
+                .unwrap();
+
+            // Accept 4 valid channelSave calls (3 on root session, 1 on UI child session).
+            for _ in 0..4 {
+                let mut call_conn = wire::Reader::new(listener.accept().await.unwrap());
+                let call_open: Opening = call_conn.read().await.unwrap();
+                match call_open.request {
+                    Request::Call { session } => {
+                        server_sessions.lock().unwrap().push(session);
+                    }
+                    _ => panic!("expected Request::Call"),
+                }
+                wire::write(&mut call_conn.inner, &Response::Accepted)
+                    .await
+                    .unwrap();
+            }
+            drop(ui_anchor);
+            drop(root_anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        // Validation rejections happen before opening a call.
+        assert!(
+            client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "channelSave",
+                    json!({ "credential": "replace" }),
+                    Attachments::new(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "channelSave",
+                    json!({ "credential": "replace" }),
+                    channel_save_secret(""),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "channelSave",
+                    json!({ "credential": "keep" }),
+                    channel_save_secret("should-reject"),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "channelSave",
+                    json!({ "credential": "delete" }),
+                    channel_save_secret("should-reject"),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .settings_mutation(
+                    Uuid::new_v4(),
+                    "settings",
+                    "channelSave",
+                    json!({ "credential": "bogus" }),
+                    Attachments::new(),
+                )
+                .await
+                .is_err()
+        );
+
+        // Bind a UI child session (ApplicationClient::Ui path) before opening valid mutations.
+        let (ui_client, imports) = client.bind_ui(source, ui_instance).await.unwrap();
+        assert_eq!(imports.get("settings"), Some(&vec!["settings".to_owned()]));
+
+        // Root client: replace (with nonempty secret), keep (no secret), delete (no secret).
+        for (input, resources) in [
+            (
+                json!({ "credential": "replace" }),
+                channel_save_secret(r#"{"v":1,"token":"123:AAH_valid_token_123456"}"#),
+            ),
+            (json!({ "credential": "keep" }), Attachments::new()),
+            (json!({ "credential": "delete" }), Attachments::new()),
+        ] {
+            let op_id = Uuid::new_v4();
+            let mutation = client
+                .settings_mutation(op_id, "settings", "channelSave", input, resources)
+                .await
+                .expect("valid channelSave must open cleanly");
+            drop(mutation);
+            client.abandon_unprepared(op_id).await.unwrap();
+        }
+
+        // UI child client: replace with nonempty secret routes cleanly on the bound UI session.
+        let ui_op_id = Uuid::new_v4();
+        let ui_mutation = ui_client
+            .settings_mutation(
+                ui_op_id,
+                "settings",
+                "channelSave",
+                json!({ "credential": "replace" }),
+                channel_save_secret(r#"{"v":1,"token":"123:AAH_ui_child_token_123456"}"#),
+            )
+            .await
+            .expect("UI child channelSave must route cleanly");
+        drop(ui_mutation);
+        client.abandon_unprepared(ui_op_id).await.unwrap();
+
+        server.await.unwrap();
+        let sessions = received_sessions.lock().unwrap();
+        assert_eq!(
+            *sessions,
+            vec![root_session, root_session, root_session, ui_session]
+        );
     }
 }
