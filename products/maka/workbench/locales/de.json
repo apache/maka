@@ -3707,6 +3707,7 @@
   "Usage limit": "Nutzungslimit",
   "Usage limits": "Nutzungslimits",
   "Usage limits unavailable": "Nutzungslimits nicht verfügbar",
+  "Use \"{query}\" with…": "„{query}“ verwenden mit…",
   "Use 90% ({count})": "90 % verwenden ({count})",
   "Use 90% compaction threshold ({count} tokens)": "90 % Komprimierungsschwelle verwenden ({count} Tokens)",
   "Use Host default": "Host-Standard verwenden",
