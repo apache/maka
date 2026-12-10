@@ -86,6 +86,7 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         .build();
     let start = RefCell::new(Some((config, placement, endpoint, epoch, root, requests)));
     let closing = detach.clone();
+    let updating_exit = updating_rx.clone();
     app.connect_activate(move |app| {
         let Some((config, placement, endpoint, epoch, root, requests)) = start.take() else {
             if let Some(window) = app.active_window() {
@@ -145,7 +146,7 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
     updater_exit.wait_for_in_flight_swap();
     // Run host::quit only after GTK exits and any in-flight update swap settles,
     // matching AppKit and Direct2D so closing never races the live UI.
-    glib::MainContext::default().block_on(detach.start(!*updating_rx.borrow()));
+    glib::MainContext::default().block_on(detach.start(!*updating_exit.borrow()));
     if result == glib::ExitCode::SUCCESS {
         Ok(())
     } else {

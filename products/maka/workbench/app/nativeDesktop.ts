@@ -48,7 +48,7 @@ export function nativeDesktop() {
       menu: [
         { label: tr('Open Maka'), onSelect: () => main.focus() },
         { type: 'separator' },
-        { label: tr('Quit Maka'), onSelect: () => desktopQuit.requestQuit() },
+        { label: tr('Quit Maka'), onSelect: () => void desktopQuit.requestQuit() },
       ],
     });
   });

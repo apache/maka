@@ -30,7 +30,7 @@ export * from './expectedDisconnectCore';
 export const desktopQuit = createDesktopQuitStateWithSignal(
   {
     on: (event, listener) => shell.on(event, listener),
-    post: (method, payload) => shell.post(method, payload ?? {}),
+    call: (method, payload) => shell.call(method, payload ?? {}),
   },
   platform.idiom !== 'terminal' && platform.os !== 'web',
   signal,

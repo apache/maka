@@ -125,10 +125,12 @@ test('isExpectedDisconnect matches only installing updates or intentional quit',
   }
 });
 
-test('desktopQuit listens to desktop.willQuit and marks willQuit synchronously on requestQuit', () => {
+test('desktopQuit syncs desktop.willQuit bidirectionally and rolls back on rejected desktop.quit', async () => {
   const { createSignal } = createReactiveRuntime();
   const listeners = new Map();
-  const posted = [];
+  const calls = [];
+  let rejectQuit = false;
+  let emitBeforeReject = false;
   const bridge = {
     on(event, listener) {
       listeners.set(event, listener);
@@ -136,8 +138,16 @@ test('desktopQuit listens to desktop.willQuit and marks willQuit synchronously o
         if (listeners.get(event) === listener) listeners.delete(event);
       };
     },
-    post(method, payload) {
-      posted.push({ method, payload });
+    async call(method, payload) {
+      calls.push({ method, payload });
+      if (method === 'desktop.quit') {
+        if (rejectQuit) {
+          if (emitBeforeReject) listeners.get(DESKTOP_WILL_QUIT_EVENT)?.(true);
+          throw new Error('no desktop.quit handler');
+        }
+        listeners.get(DESKTOP_WILL_QUIT_EVENT)?.(true);
+      }
+      return null;
     },
   };
 
@@ -147,33 +157,45 @@ test('desktopQuit listens to desktop.willQuit and marks willQuit synchronously o
   const off = quit.init();
   assert.ok(listeners.has(DESKTOP_WILL_QUIT_EVENT));
 
+  // Bidirectional event sync: true enables suppression, false explicitly resets it.
+  listeners.get(DESKTOP_WILL_QUIT_EVENT)(true);
+  assert.equal(quit.willQuit(), true);
   listeners.get(DESKTOP_WILL_QUIT_EVENT)(false);
   assert.equal(quit.willQuit(), false);
 
-  listeners.get(DESKTOP_WILL_QUIT_EVENT)(true);
+  // Rejected desktop.quit (e.g. nsh dev with no handler) never latches willQuit.
+  rejectQuit = true;
+  await quit.requestQuit();
+  assert.equal(quit.willQuit(), false);
+
+  // Even if desktop.willQuit fired before desktop.quit rejected, rejection resets willQuit.
+  emitBeforeReject = true;
+  await quit.requestQuit();
+  assert.equal(quit.willQuit(), false);
+
+  // Accepted desktop.quit with host-emitted desktop.willQuit enables suppression.
+  rejectQuit = false;
+  await quit.requestQuit();
   assert.equal(quit.willQuit(), true);
+  assert.equal(calls.filter((c) => c.method === 'desktop.quit').length, 3);
 
   off();
   assert.equal(listeners.has(DESKTOP_WILL_QUIT_EVENT), false);
-
-  const quitByMenu = createDesktopQuitStateWithSignal(bridge, true, createSignal);
-  quitByMenu.requestQuit();
-  assert.equal(quitByMenu.willQuit(), true);
-  assert.deepEqual(posted, [{ method: 'desktop.quit', payload: undefined }]);
 });
 
-test('unsupported desktopQuit does not subscribe or mask unexpected disconnects', () => {
+test('unsupported desktopQuit does not subscribe or mask unexpected disconnects', async () => {
   const { createSignal } = createReactiveRuntime();
   let subscribed = false;
-  const posted = [];
+  const called = [];
   const quit = createDesktopQuitStateWithSignal(
     {
       on() {
         subscribed = true;
         return () => {};
       },
-      post(method) {
-        posted.push(method);
+      async call(method) {
+        called.push(method);
+        return null;
       },
     },
     false,
@@ -182,19 +204,24 @@ test('unsupported desktopQuit does not subscribe or mask unexpected disconnects'
 
   quit.init();
   assert.equal(subscribed, false);
-  quit.requestQuit();
+  await quit.requestQuit();
   assert.equal(quit.willQuit(), false);
-  assert.deepEqual(posted, ['desktop.quit']);
+  assert.deepEqual(called, ['desktop.quit']);
 });
 
-test('reactive state closure: installing suppresses disconnect and failed rollback immediately restores notice', async () => {
+test('reactive state closure: installing and willQuit suppress disconnects and rollback immediately restores notice', async () => {
   const { createSignal, effect } = createReactiveRuntime();
   const listeners = new Map();
+  let rejectQuit = false;
   const bridge = {
     async call(method) {
       if (method === 'updater.state') return makeSnapshot({ status: 'ready' });
       if (method === 'updater.installAndRestart') {
         throw new Error('Could not stop Host');
+      }
+      if (method === 'desktop.quit') {
+        listeners.get(DESKTOP_WILL_QUIT_EVENT)?.(true);
+        if (rejectQuit) throw new Error('quit failed');
       }
       return null;
     },
@@ -216,6 +243,9 @@ test('reactive state closure: installing suppresses disconnect and failed rollba
   const updateError = createSignal(null);
   const rawGoalError = createSignal('');
   const rawDiscoveryError = createSignal('');
+  const rawRoomError = createSignal('');
+  const rawTerminalError = createSignal('');
+  const rawAutomationError = createSignal('');
   const toastVisible = [];
 
   const expected = () => {
@@ -231,16 +261,25 @@ test('reactive state closure: installing suppresses disconnect and failed rollba
 
   const visibleGoalError = () => (expected() ? '' : rawGoalError());
   const visibleDiscoveryError = () => (expected() ? '' : rawDiscoveryError());
+  const visibleRoomError = () => (expected() ? '' : rawRoomError());
+  const visibleTerminalError = () => (expected() ? '' : rawTerminalError());
+  const visibleAutomationError = () => (expected() ? '' : rawAutomationError());
 
   // 1. Update starts installing -> Host stops -> all disconnect warnings suppressed
   listeners.get('updater.state')(makeSnapshot({ status: 'installing' }));
   updateError.set(new Error('Host stream closed'));
   rawGoalError.set('Goal updates disconnected. Reconnecting…');
   rawDiscoveryError.set('Discovery updates disconnected');
+  rawRoomError.set('Room updates disconnected');
+  rawTerminalError.set('Terminal list disconnected');
+  rawAutomationError.set('Could not load automations.');
 
   assert.equal(toastVisible.at(-1), false);
   assert.equal(visibleGoalError(), '');
   assert.equal(visibleDiscoveryError(), '');
+  assert.equal(visibleRoomError(), '');
+  assert.equal(visibleTerminalError(), '');
+  assert.equal(visibleAutomationError(), '');
 
   // 2. Update fails and rolls back to ready / error / idle while still disconnected -> notice immediately restored
   for (const fallbackStatus of ['ready', 'error', 'idle']) {
@@ -260,6 +299,9 @@ test('reactive state closure: installing suppresses disconnect and failed rollba
     );
     assert.equal(visibleGoalError(), 'Goal updates disconnected. Reconnecting…');
     assert.equal(visibleDiscoveryError(), 'Discovery updates disconnected');
+    assert.equal(visibleRoomError(), 'Room updates disconnected');
+    assert.equal(visibleTerminalError(), 'Terminal list disconnected');
+    assert.equal(visibleAutomationError(), 'Could not load automations.');
   }
 
   // 3. RPC rejection during installAndRestart never leaves status stuck on installing
@@ -271,9 +313,23 @@ test('reactive state closure: installing suppresses disconnect and failed rollba
   assert.equal(updater.snapshot()?.status, 'error');
   assert.equal(toastVisible.at(-1), true);
 
-  // 4. Intentional quit suppresses disconnect notice
+  // 4. desktop.willQuit=true suppresses disconnect; desktop.willQuit=false restores it immediately
   listeners.get(DESKTOP_WILL_QUIT_EVENT)(true);
   assert.equal(toastVisible.at(-1), false);
-  assert.equal(visibleGoalError(), '');
-  assert.equal(visibleDiscoveryError(), '');
+  assert.equal(visibleRoomError(), '');
+  assert.equal(visibleTerminalError(), '');
+  assert.equal(visibleAutomationError(), '');
+
+  listeners.get(DESKTOP_WILL_QUIT_EVENT)(false);
+  assert.equal(toastVisible.at(-1), true);
+  assert.equal(visibleRoomError(), 'Room updates disconnected');
+  assert.equal(visibleTerminalError(), 'Terminal list disconnected');
+  assert.equal(visibleAutomationError(), 'Could not load automations.');
+
+  // 5. Rejected desktop.quit rolls back willQuit and immediately restores disconnect notice
+  rejectQuit = true;
+  await quit.requestQuit();
+  assert.equal(quit.willQuit(), false);
+  assert.equal(toastVisible.at(-1), true);
+  assert.equal(visibleGoalError(), 'Goal updates disconnected. Reconnecting…');
 });

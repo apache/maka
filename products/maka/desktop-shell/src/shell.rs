@@ -125,9 +125,13 @@ impl Shell {
             .with(maka_workbench::Foreground(self.foreground.clone()));
         let exit = self.exit.clone();
         let quit_events = Arc::clone(&self.events);
-        config.host.handle("desktop.quit", move |_| {
+        config.host.handle("desktop.quit", move |call| {
             emit_will_quit(&quit_events);
-            let _ = exit.send(());
+            if exit.send(()).is_ok() {
+                call.resolve(JsonValue::Null);
+            } else {
+                call.reject("the window is closing");
+            }
         });
         let folder = self.folder.clone();
         config.host.handle("workspace.chooseFolder", move |call| {
@@ -322,10 +326,72 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{WILL_QUIT_EVENT, emit_will_quit, parse_font_weight_offset};
-    use nsh_engine::HostChannel;
+    use super::{Shell, WILL_QUIT_EVENT, emit_will_quit, parse_font_weight_offset};
+    use nsh_core::{ApproxTextEngine, JsonValue, MountBatch, MountItem, element::Root, prelude::*};
+    use nsh_engine::{App, Engine, EngineConfig, HostChannel, MountSink};
     use serde_json::json;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    use tokio::sync::watch;
+
+    struct ChannelSink(mpsc::Sender<MountBatch>);
+
+    impl MountSink for ChannelSink {
+        fn submit(&self, batch: MountBatch) {
+            let _ = self.0.send(batch);
+        }
+    }
+
+    #[component]
+    fn WillQuitEventProbe() -> impl IntoElement {
+        let heard = signal(String::from("none"));
+        on_host_event(WILL_QUIT_EVENT, move |payload: &JsonValue| {
+            heard.set(payload.to_string());
+        });
+        view().child(text(move || format!("willQuit={}", heard.get())))
+    }
+
+    #[component]
+    fn DesktopQuitCallProbe() -> impl IntoElement {
+        let heard = signal(String::from("none"));
+        let call_result = signal(String::from("pending"));
+        on_host_event(WILL_QUIT_EVENT, move |payload: &JsonValue| {
+            heard.set(payload.to_string());
+        });
+        spawn(async move {
+            let outcome = match host_call("desktop.quit", JsonValue::Null).await {
+                Ok(value) => format!("ok:{value}"),
+                Err(error) => format!("err:{error}"),
+            };
+            call_result.set(outcome);
+        });
+        view().child(text(move || {
+            format!("willQuit={};call={}", heard.get(), call_result.get())
+        }))
+    }
+
+    fn wait_for_text(rx: &mpsc::Receiver<MountBatch>, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(batch) => {
+                    for item in batch.items {
+                        if let MountItem::Text { text, .. } = item {
+                            let value = text.text.to_string();
+                            if value.contains(expected) {
+                                return;
+                            }
+                            seen.push(value);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        panic!("timed out waiting for {expected:?}; saw {seen:?}");
+    }
 
     #[test]
     fn parse_font_weight_offset_validates_integer_bounds() {
@@ -361,11 +427,32 @@ mod tests {
     }
 
     #[test]
-    fn emit_will_quit_sends_event_when_channel_attached() {
+    fn emit_will_quit_delivers_event_and_payload_to_attached_app() {
         assert_eq!(WILL_QUIT_EVENT, "desktop.willQuit");
-        let channel = HostChannel::new();
-        let events = Mutex::new(Some(channel.clone()));
-        emit_will_quit(&events);
-        assert!(events.lock().unwrap().is_some());
+        let (_fg_tx, fg_rx) = watch::channel(true);
+        let (shell, _requests) = Shell::new(fg_rx);
+        let root =
+            Root::of::<WillQuitEventProbe>().capabilities_json(r#"{ "host": ["desktop.*"] }"#);
+        let config = shell.attach(EngineConfig::new(App::Rust(root)));
+        let (tx, rx) = mpsc::channel();
+        let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+        wait_for_text(&rx, "willQuit=none");
+        emit_will_quit(&shell.events);
+        wait_for_text(&rx, "willQuit=true");
+        drop(engine);
+    }
+
+    #[test]
+    fn desktop_quit_handler_emits_will_quit_notifies_exits_and_resolves_call() {
+        let (_fg_tx, fg_rx) = watch::channel(true);
+        let (shell, mut requests) = Shell::new(fg_rx);
+        let root =
+            Root::of::<DesktopQuitCallProbe>().capabilities_json(r#"{ "host": ["desktop.*"] }"#);
+        let config = shell.attach(EngineConfig::new(App::Rust(root)));
+        let (tx, rx) = mpsc::channel();
+        let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+        wait_for_text(&rx, "willQuit=true;call=ok:null");
+        assert_eq!(requests.exits.try_recv(), Ok(()));
+        drop(engine);
     }
 }

@@ -39,7 +39,7 @@ export function isUnexpectedDisconnect(
 
 export type DesktopQuitBridge = {
   on: (event: string, listener: (payload: unknown) => void) => () => void;
-  post?: (method: string, payload?: unknown) => void;
+  call?: (method: string, payload?: unknown) => Promise<unknown>;
 };
 
 export function createDesktopQuitStateWithSignal(
@@ -49,8 +49,8 @@ export function createDesktopQuitStateWithSignal(
 ) {
   const willQuit = createSignal(false);
 
-  const markWillQuit = () => {
-    if (!willQuit()) willQuit.set(true);
+  const setWillQuit = (next: boolean) => {
+    if (willQuit() !== next) willQuit.set(next);
   };
 
   // NSH ties host.on() cleanup to the active reactive owner, so each mounted
@@ -58,20 +58,26 @@ export function createDesktopQuitStateWithSignal(
   const init = () => {
     if (!supported) return () => {};
     return bridge.on(DESKTOP_WILL_QUIT_EVENT, (payload) => {
-      if (payload !== false) markWillQuit();
+      setWillQuit(payload !== false);
     });
   };
 
-  const requestQuit = () => {
-    if (supported) markWillQuit();
-    bridge.post?.('desktop.quit');
+  // Do not optimistically latch willQuit: desktop-shell is the sole authority
+  // via desktop.willQuit, and a rejected desktop.quit RPC resets it so dev
+  // hosts without a quit handler never silence future real disconnects.
+  const requestQuit = async () => {
+    if (!bridge.call) return;
+    try {
+      await bridge.call('desktop.quit');
+    } catch {
+      setWillQuit(false);
+    }
   };
 
   return {
     supported,
     willQuit,
     init,
-    markWillQuit,
     requestQuit,
   };
 }
