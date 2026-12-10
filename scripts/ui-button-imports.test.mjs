@@ -47,9 +47,9 @@ test('ignores comments, strings, templates, JSX text, and type-only imports whil
   assert.equal(hasBareButtonImport("const re = /'/;\nimport { Button } from 'nsh/base';"), true);
   assert.equal(hasBareButtonImport("const re = /`/;\nimport { Button } from 'nsh/base';"), true);
 
-  // Real repo file containing a regex literal with a backtick (SkillMessage.tsx:39).
+  // Real repo file containing a regex literal with a backtick (skillMessageCore.ts).
   const skillMsg = readFileSync(
-    fileURLToPath(new URL('../products/maka/workbench/app/SkillMessage.tsx', import.meta.url)),
+    fileURLToPath(new URL('../products/maka/workbench/app/skillMessageCore.ts', import.meta.url)),
     'utf8',
   );
   assert.equal(hasBareButtonImport(skillMsg), false);

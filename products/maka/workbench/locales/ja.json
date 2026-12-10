@@ -4359,5 +4359,14 @@
   "Extra VPN IPs or domains bundled into invitations and certificates.": "招待リンクと証明書に含める追加の VPN IP やドメイン。",
   "LAN": "LAN",
   "VPN": "VPN",
-  "Public": "公開"
+  "Public": "公開",
+  "Select messages": "複数のメッセージを選択",
+  "Select message": "メッセージを選択",
+  "Deselect message": "メッセージの選択を解除",
+  "Markdown": "Markdown",
+  "Plain text": "プレーンテキスト",
+  "Copy image": "画像をコピー",
+  "Save image": "画像を保存",
+  "messageExport.selectedCount": "{count, plural, =0 {メッセージ未選択} other {# 件のメッセージを選択中}}",
+  "messageExport.cardMessageCount": "{count, plural, other {# 件のメッセージ}}"
 }

@@ -59,6 +59,14 @@ import {
 
 export type MessageExportFormat = 'markdown' | 'text' | 'copy_image' | 'save_image';
 
+export type MessageExportOutcome = 'completed' | 'cancelled' | 'failed';
+
+export interface MessageExportSelectMultiple {
+  active?: () => boolean;
+  available(): boolean;
+  enter(): void;
+}
+
 export function isMessageExportSupported(): boolean {
   return platform.idiom !== 'terminal';
 }
@@ -142,7 +150,7 @@ async function prepareExportRenderers(
   return { renderMermaidSvg, renderMathSvg };
 }
 
-export async function resolveHistoryExportMessages(
+export async function resolveHistoryRowExportMessage(
   host: Host,
   row: Row,
   options: {
@@ -152,7 +160,7 @@ export async function resolveHistoryExportMessages(
     conversationTitle?: string;
     current: () => boolean;
   },
-): Promise<ExportMessage[] | null> {
+): Promise<ExportMessage | null> {
   const original: OriginalMessage | null =
     row.field === 'body' &&
     row.position &&
@@ -174,14 +182,27 @@ export async function resolveHistoryExportMessages(
     fullText = read;
   }
 
-  return [
-    exportMessageFromHistoryRow(row, {
-      fullText,
-      userLabel: tr('You'),
-      assistantLabel: tr('Assistant'),
-      conversationTitle: options.conversationTitle,
-    }),
-  ];
+  return exportMessageFromHistoryRow(row, {
+    fullText,
+    userLabel: tr('You'),
+    assistantLabel: tr('Assistant'),
+    conversationTitle: options.conversationTitle,
+  });
+}
+
+export async function resolveHistoryExportMessages(
+  host: Host,
+  row: Row,
+  options: {
+    sessionId: string;
+    ownerKey: string;
+    through: number;
+    conversationTitle?: string;
+    current: () => boolean;
+  },
+): Promise<ExportMessage[] | null> {
+  const resolved = await resolveHistoryRowExportMessage(host, row, options);
+  return resolved ? [resolved] : null;
 }
 
 export function resolveBotExportMessages(
@@ -217,6 +238,9 @@ export function createMessageExporter(
     alive: () => boolean,
   ) => Promise<ExportMessage[] | null> | ExportMessage[] | null,
   conversationTitle?: () => string | undefined,
+  options?: {
+    selectMultiple?: MessageExportSelectMultiple;
+  },
 ) {
   const host = useHost();
   const busy = signal(false);
@@ -225,12 +249,13 @@ export function createMessageExporter(
     alive = false;
   });
 
-  const run = async (format: MessageExportFormat) => {
-    if (!alive || busy()) return;
+  const run = async (format: MessageExportFormat): Promise<MessageExportOutcome> => {
+    if (!alive || busy()) return 'cancelled';
     busy.set(true);
+    let outcome: MessageExportOutcome = 'cancelled';
     try {
       const messages = await resolveMessages(() => alive);
-      if (!alive || !messages || !hasExportableMessages(messages)) return;
+      if (!alive || !messages || !hasExportableMessages(messages)) return 'cancelled';
 
       const title = conversationTitle?.();
       const suggestedTitle = buildSuggestedExportTitle(messages, title);
@@ -254,8 +279,9 @@ export function createMessageExporter(
             suggestedTitle,
             content,
           );
-          if (!alive) return;
+          if (!alive) return 'cancelled';
           if (res.saved) {
+            outcome = 'completed';
             toast.show({
               id: 'message.export',
               tone: 'info',
@@ -268,23 +294,30 @@ export function createMessageExporter(
           const ext = isMarkdown ? 'md' : 'txt';
           const mime = isMarkdown ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8';
           if (triggerWebDownload(`${downloadStem}.${ext}`, content, mime)) {
+            outcome = 'completed';
             toast.show({
               id: 'message.export',
               tone: 'info',
               message: isMarkdown ? tr('Exported Markdown file.') : tr('Exported text file.'),
             });
+          } else {
+            outcome = 'failed';
           }
         }
-        return;
+        return outcome;
       }
 
       const dark = isDark();
       const { renderMermaidSvg, renderMathSvg } = await prepareExportRenderers(messages, dark);
-      if (!alive) return;
+      if (!alive) return 'cancelled';
 
       const html = buildMessageExportHtml(messages, {
         theme: dark ? 'dark' : 'light',
         conversationTitle: title,
+        messageCountLabel:
+          messages.length > 1
+            ? tr('messageExport.cardMessageCount', { count: messages.length })
+            : undefined,
         renderMermaidSvg,
         renderMathSvg,
       });
@@ -302,15 +335,17 @@ export function createMessageExporter(
           suggestedTitle,
           html,
         );
-        if (!alive) return;
+        if (!alive) return 'cancelled';
         if (format === 'copy_image') {
           if (res.browserUnavailable) {
+            outcome = 'failed';
             toast.show({
               id: 'message.export',
               tone: 'info',
               message: tr('No supported browser found to render an image.'),
             });
           } else if (res.copied) {
+            outcome = 'completed';
             toast.show({
               id: 'message.export',
               tone: res.truncated ? 'warning' : 'info',
@@ -322,6 +357,7 @@ export function createMessageExporter(
             });
           }
         } else if (res.saved) {
+          outcome = 'completed';
           toast.show({
             id: 'message.export',
             tone: res.truncated ? 'warning' : 'info',
@@ -333,6 +369,7 @@ export function createMessageExporter(
               : tr('Saved image to {path}', { path: res.path ?? '' }),
           });
         } else if (res.openedFallback) {
+          outcome = 'completed';
           toast.show({
             id: 'message.export',
             tone: 'info',
@@ -343,6 +380,7 @@ export function createMessageExporter(
         }
       } else if (format === 'save_image') {
         if (triggerWebDownload(`${downloadStem}.html`, html, 'text/html;charset=utf-8')) {
+          outcome = 'completed';
           toast.show({
             id: 'message.export',
             tone: 'info',
@@ -350,15 +388,20 @@ export function createMessageExporter(
               'Saving as an image requires the desktop app — downloaded an HTML file instead.',
             ),
           });
+        } else {
+          outcome = 'failed';
         }
       } else {
+        outcome = 'failed';
         toast.show({
           id: 'message.export',
           tone: 'info',
           message: tr('Copying as an image requires the desktop app.'),
         });
       }
+      return outcome;
     } catch (reason) {
+      outcome = 'failed';
       if (alive) {
         toast.show({
           id: 'message.export',
@@ -366,12 +409,13 @@ export function createMessageExporter(
           message: renderText(errorText(reason, 'Could not export message.')),
         });
       }
+      return outcome;
     } finally {
       if (alive) busy.set(false);
     }
   };
 
-  return { busy, run };
+  return { busy, run, selectMultiple: options?.selectMultiple };
 }
 
 export type MessageExporter = ReturnType<typeof createMessageExporter>;
@@ -379,6 +423,7 @@ export type MessageExporter = ReturnType<typeof createMessageExporter>;
 function ExportMenuItems(props: {
   busy(): boolean;
   minWidth?: number;
+  selectMultiple?: MessageExportSelectMultiple;
   onSelect(format: MessageExportFormat): void;
 }) {
   const minWidth = props.minWidth ?? 176;
@@ -430,6 +475,20 @@ function ExportMenuItems(props: {
       >
         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Save as image')}</Text>
       </MenuItem>
+      <If when={Boolean(props.selectMultiple?.available())}>
+        <MenuSeparator style={menuSeparatorStyle()} />
+        <MenuItem
+          accessibilityLabel={tr('Select messages')}
+          disabled={props.busy()}
+          onSelect={() => props.selectMultiple?.enter()}
+          style={itemStyle}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Select messages')}</Text>
+        </MenuItem>
+      </If>
     </>
   );
 }
@@ -480,6 +539,7 @@ export function MessageExportSubmenu(props: { exporter: MessageExporter; minWidt
     >
       <ExportMenuItems
         busy={props.exporter.busy}
+        selectMultiple={props.exporter.selectMultiple}
         onSelect={(format) => void props.exporter.run(format)}
       />
     </Submenu>
@@ -522,6 +582,7 @@ export function MessageExportButton(props: {
     >
       <ExportMenuItems
         busy={props.exporter.busy}
+        selectMultiple={props.exporter.selectMultiple}
         onSelect={(format) => void props.exporter.run(format)}
       />
     </Menu>
