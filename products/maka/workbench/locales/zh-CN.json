@@ -4350,5 +4350,11 @@
   "Could not export message.": "无法导出消息。",
   "Rendering image…": "正在生成图片…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "已复制图片，但消息过长导致内容已截断，完整内容建议导出为 Markdown。",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "已保存图片到 {path}，但消息过长导致内容已截断，完整内容建议导出为 Markdown。"
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "已保存图片到 {path}，但消息过长导致内容已截断，完整内容建议导出为 Markdown。",
+  "Reachable addresses": "可达地址",
+  "Additional addresses (optional)": "额外地址（可选）",
+  "Extra VPN IPs or domains bundled into invitations and certificates.": "打包进邀请链接和证书的额外 VPN IP 或域名。",
+  "LAN": "局域网",
+  "VPN": "VPN",
+  "Public": "公网"
 }

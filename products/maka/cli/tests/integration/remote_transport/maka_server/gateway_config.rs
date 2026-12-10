@@ -80,7 +80,7 @@ async fn invite_cli_prints_an_enrollable_link_and_preserves_the_receipt() {
         "server",
         "invite",
         "--server",
-        server.control.server_url(),
+        &server.control.server_url(),
         "--admin-token",
         &server.admin,
         "--role",
@@ -303,7 +303,7 @@ impl Server {
         join.args([
             "host",
             "join",
-            self.control.server_url(),
+            &self.control.server_url(),
             "--cert-sha256",
             &self.pin,
             "--token",
@@ -1022,7 +1022,7 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
                 "config",
                 "publish",
                 "--server",
-                server.control.server_url(),
+                &server.control.server_url(),
                 "--token",
                 &server.admin,
                 "--cert-sha256",
@@ -1039,7 +1039,7 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
             "config",
             "show",
             "--server",
-            server.control.server_url(),
+            &server.control.server_url(),
             "--token",
             &server.admin,
             "--cert-sha256",
@@ -1919,6 +1919,7 @@ async fn storage_management_enforces_retention_pause_exclusions_orphans_and_comp
             api_http: Some("127.0.0.1:0".parse().unwrap()),
             api_https: None,
             advertise_host: None,
+            extra_advertise_hosts: Vec::new(),
             credentials: None,
             publish_pin: false,
             relay_auth_token: None,
@@ -2674,6 +2675,7 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                     api_http: Some("127.0.0.1:0".parse().unwrap()),
                     api_https: None,
                     advertise_host: None,
+                    extra_advertise_hosts: Vec::new(),
                     credentials: None,
                     publish_pin: false,
                     relay_auth_token: None,
@@ -3532,6 +3534,7 @@ async fn unified_companion_enrollment_cascade_revoke_builtin_invite_and_leave() 
             api_http: Some("127.0.0.1:0".parse().unwrap()),
             api_https: None,
             advertise_host: None,
+            extra_advertise_hosts: Vec::new(),
             credentials: None,
             publish_pin: false,
             relay_auth_token: None,
@@ -3698,6 +3701,7 @@ async fn unified_companion_enrollment_cascade_revoke_builtin_invite_and_leave() 
             epoch,
             JoinServer {
                 server_url: ready.server_url.clone(),
+                server_urls: Vec::new(),
                 invite: host_invite.token.clone(),
                 name: Some("Live Desktop".into()),
                 trust: ServerTrust::System,
@@ -3938,4 +3942,818 @@ body";
     })
     .await
     .expect("unified companion enrollment test timed out");
+}
+
+#[tokio::test]
+async fn multi_channel_relay_projection_and_unspecified_host_rejection() {
+    use maka_remote_pairing::RelayEndpoint;
+    use maka_remote_transport::maka_server::{
+        HeartbeatRequest, InviteRequest, InviteRole, MakaServer, MakaServerConfig,
+        MakaServerLimits, WebGatewayLimits,
+    };
+    use maka_remote_transport::server::RelayTls;
+
+    // 1. Boundary validation: unspecified wildcard IPs must be rejected everywhere.
+    assert!(
+        RelayEndpoint {
+            url: "http://0.0.0.0:3340/".into(),
+            quic_port: None,
+            cert_sha256: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        RelayEndpoint {
+            url: "http://[::]:3340/".into(),
+            quic_port: None,
+            cert_sha256: None,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let bad = MakaServer::bind(MakaServerConfig {
+        state_dir: dir.path().join("bad-server"),
+        relay_http: Some(([0, 0, 0, 0], 0).into()),
+        relay_https: None,
+        quic: None,
+        api_http: Some(([0, 0, 0, 0], 0).into()),
+        api_https: None,
+        advertise_host: Some("0.0.0.0".into()),
+        extra_advertise_hosts: Vec::new(),
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: MakaServerLimits::default(),
+        web_origins: Vec::new(),
+        web_limits: WebGatewayLimits::default(),
+        web_ui: None,
+        allow_insecure_http: true,
+    })
+    .await;
+    assert!(bad.is_err(), "0.0.0.0 advertise_host must be rejected");
+
+    // 2. Dual-listener HTTPS + loopback HTTP server with multiple advertised channels.
+    let tls = RelayTls::self_signed(vec![
+        "127.0.0.1".into(),
+        "localhost".into(),
+        "vpn.maka.test".into(),
+        "lan.maka.test".into(),
+    ])
+    .unwrap();
+    let (server, ready) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir.path().join("multi-server"),
+        relay_http: Some(([127, 0, 0, 1], 0).into()),
+        relay_https: Some(([127, 0, 0, 1], 0).into()),
+        quic: None,
+        api_http: Some(([127, 0, 0, 1], 0).into()),
+        api_https: Some(([127, 0, 0, 1], 0).into()),
+        advertise_host: Some("lan.maka.test".into()),
+        extra_advertise_hosts: vec!["vpn.maka.test".into()],
+        credentials: Some(tls),
+        publish_pin: true,
+        relay_auth_token: Some("secret-token-multi-channel".into()),
+        admin_token: None,
+        notify_webhook: None,
+        limits: MakaServerLimits::default(),
+        web_origins: Vec::new(),
+        web_limits: WebGatewayLimits::default(),
+        web_ui: None,
+        allow_insecure_http: false,
+    })
+    .await
+    .unwrap();
+
+    let api_http_addr = ready.api_http_addr.expect("loopback HTTP API");
+    let api_https_addr = ready.api_https_addr.expect("HTTPS API");
+    let relay_http_addr = ready.relay_http_addr.expect("loopback HTTP relay");
+    let relay_https_addr = ready.relay_https_addr.expect("HTTPS relay");
+    let expected_local_relay = format!("http://{relay_http_addr}/");
+    let expected_vpn_relay = format!("https://vpn.maka.test:{}/", relay_https_addr.port());
+    let expected_lan_relay = format!("https://lan.maka.test:{}/", relay_https_addr.port());
+
+    assert_eq!(ready.server_urls.len(), 2);
+    assert!(
+        ready
+            .server_urls
+            .iter()
+            .any(|u| u.contains("lan.maka.test"))
+    );
+    assert!(
+        ready
+            .server_urls
+            .iter()
+            .any(|u| u.contains("vpn.maka.test"))
+    );
+
+    // 3. Local loopback caller gets loopback HTTP relay + full server_urls list.
+    let local_client =
+        MakaServerClient::new(&format!("http://{api_http_addr}/"), TlsTrust::System).unwrap();
+    let local_health = local_client.health().await.unwrap();
+    assert_eq!(local_health.relay_urls.len(), 1);
+    assert_eq!(local_health.relay_urls[0].url, expected_local_relay);
+    assert_eq!(local_health.server_urls, ready.server_urls);
+
+    // 4. Local Host joins via in-process loopback and heartbeats using loopback relay;
+    //    server normalizes loopback relay to canonical public relay in DB.
+    let host_identity = DeviceIdentity::generate().unwrap();
+    let root_id: maka_remote_transport::maka_server::RegisteredRootId =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .parse()
+            .unwrap();
+    let joined_local = server
+        .join_local_host(&host_identity, root_id.clone(), "Mac".into())
+        .await
+        .unwrap();
+    assert_eq!(joined_local.relay_urls[0].url, expected_local_relay);
+    let hb = local_client
+        .heartbeat(
+            &joined_local.host_token,
+            &HeartbeatRequest {
+                relay_urls: joined_local.relay_urls.clone(),
+                capabilities: vec!["native-peer".into()],
+                since_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hb.relay_urls[0].url, expected_local_relay);
+    assert_eq!(hb.server_urls, ready.server_urls);
+
+    // 5. External callers reaching the same server via Tailscale vs LAN Host headers
+    //    receive their own projected relay URLs on /health and /directory (never 127.0.0.1!).
+    let mut pin = [0u8; 32];
+    hex::decode_to_slice(ready.cert_sha256.as_deref().unwrap(), &mut pin).unwrap();
+    let vpn_client = MakaServerClient::new_with_local_override(
+        &format!("https://vpn.maka.test:{}/", api_https_addr.port()),
+        TlsTrust::LeafSha256(pin),
+        false,
+        Some(api_https_addr),
+    )
+    .unwrap();
+    let lan_client = MakaServerClient::new_with_local_override(
+        &format!("https://lan.maka.test:{}/", api_https_addr.port()),
+        TlsTrust::LeafSha256(pin),
+        false,
+        Some(api_https_addr),
+    )
+    .unwrap();
+
+    let vpn_health = vpn_client.health().await.unwrap();
+    assert_eq!(vpn_health.relay_urls[0].url, expected_vpn_relay);
+    assert_eq!(vpn_health.relay_urls[0].cert_sha256, ready.cert_sha256);
+
+    let lan_health = lan_client.health().await.unwrap();
+    assert_eq!(lan_health.relay_urls[0].url, expected_lan_relay);
+
+    let inv = server
+        .inviter()
+        .create_invite(InviteRequest {
+            role: InviteRole::Device,
+            label: Some("Win".into()),
+            ttl_secs: 300,
+            max_uses: 1,
+            control: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(inv.server_urls, ready.server_urls);
+    let dev_id = DeviceIdentity::generate().unwrap();
+    let dev_joined = vpn_client
+        .join_device(&inv.token, &dev_id, "Win".into())
+        .await
+        .unwrap();
+
+    // Directory seen by Tailscale caller projects Mac Host to Tailscale relay.
+    let vpn_dir = vpn_client
+        .directory(&dev_joined.device_token)
+        .await
+        .unwrap();
+    assert_eq!(vpn_dir.hosts.len(), 1);
+    assert_eq!(vpn_dir.hosts[0].relay_urls[0].url, expected_vpn_relay);
+
+    // Directory seen by LAN caller projects Mac Host to LAN relay.
+    let lan_dir = lan_client
+        .directory(&dev_joined.device_token)
+        .await
+        .unwrap();
+    assert_eq!(lan_dir.hosts.len(), 1);
+    assert_eq!(lan_dir.hosts[0].relay_urls[0].url, expected_lan_relay);
+
+    // Directory seen by local loopback caller projects Mac Host to loopback HTTP relay.
+    let local_dir = local_client
+        .directory(&dev_joined.device_token)
+        .await
+        .unwrap();
+    assert_eq!(local_dir.hosts.len(), 1);
+    assert_eq!(local_dir.hosts[0].relay_urls[0].url, expected_local_relay);
+
+    server.shutdown().await.unwrap();
+
+    // 6. Dual-stack IPv6 companion listener: binding 0.0.0.0:0 also accepts IPv6 connections
+    //    on the exact same port (when IPv6 loopback is enabled on the host OS).
+    let (v6_server, v6_ready) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir.path().join("dual-stack-server"),
+        relay_http: Some(([0, 0, 0, 0], 0).into()),
+        relay_https: None,
+        quic: None,
+        api_http: Some(([0, 0, 0, 0], 0).into()),
+        api_https: None,
+        advertise_host: Some("192.168.124.8".into()),
+        extra_advertise_hosts: vec!["fd7a:115c:a1e0::42".into()],
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: MakaServerLimits::default(),
+        web_origins: Vec::new(),
+        web_limits: WebGatewayLimits::default(),
+        web_ui: None,
+        allow_insecure_http: true,
+    })
+    .await
+    .unwrap();
+    let v6_api_port = v6_ready.api_http_addr.unwrap().port();
+    let v6_relay_port = v6_ready.relay_http_addr.unwrap().port();
+    assert!(
+        v6_ready
+            .server_urls
+            .iter()
+            .any(|u| u.contains("[fd7a:115c:a1e0::42]")),
+        "HTTP multi-channel server_urls must advertise bracketed IPv6 origins: {:?}",
+        v6_ready.server_urls
+    );
+    if std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok() {
+        let v6_client =
+            MakaServerClient::new(&format!("http://[::1]:{v6_api_port}/"), TlsTrust::System)
+                .unwrap();
+        let v6_health = v6_client.health().await.unwrap();
+        assert!(v6_health.ok);
+        assert_eq!(
+            v6_health.relay_urls[0].url,
+            format!("http://127.0.0.1:{v6_relay_port}/")
+        );
+        // Verify IPv6 companion relay listener is also accepting connections on the same port.
+        assert!(
+            tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, v6_relay_port))
+                .await
+                .is_ok(),
+            "companion IPv6 relay listener must accept connections on [::1]:{v6_relay_port}"
+        );
+    }
+    v6_server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_endpoint_enrollment_happy_eyeballs_and_roaming_failover() {
+    use maka_remote_client::{ServerConnection, ServerEnrollment};
+    use maka_remote_transport::maka_server::{
+        InviteRequest, InviteRole, MakaServer, MakaServerConfig, MakaServerLimits, WebGatewayLimits,
+    };
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let (server, ready) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir.path().join("roam-server"),
+        relay_http: Some(([127, 0, 0, 1], 0).into()),
+        relay_https: None,
+        quic: None,
+        api_http: Some(([127, 0, 0, 1], 0).into()),
+        api_https: None,
+        advertise_host: None,
+        extra_advertise_hosts: Vec::new(),
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: MakaServerLimits::default(),
+        web_origins: Vec::new(),
+        web_limits: WebGatewayLimits::default(),
+        web_ui: None,
+        allow_insecure_http: false,
+    })
+    .await
+    .unwrap();
+    let live_addr = ready.api_http_addr.unwrap();
+    let live_url = format!("http://{live_addr}/");
+
+    // 1. Happy-Eyeballs enrollment: primary URL is unreachable, fallback URL is live.
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}/", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+
+    let inv1 = server
+        .inviter()
+        .create_invite(InviteRequest {
+            role: InviteRole::Device,
+            label: Some("Roamer1".into()),
+            ttl_secs: 300,
+            max_uses: 1,
+            control: false,
+        })
+        .await
+        .unwrap();
+    let id1 = DeviceIdentity::generate().unwrap();
+    let conn1 = ServerConnection::enroll(
+        &dir.path().join("server1.json"),
+        &id1,
+        ServerEnrollment {
+            server_url: dead_url.clone(),
+            server_urls: vec![dead_url.clone(), live_url.clone()],
+            invite_token: inv1.token,
+            cert_sha256: None,
+            device_name: "Roamer1".into(),
+            allow_insecure_http: false,
+        },
+        None,
+    )
+    .await
+    .expect("Happy-Eyeballs enrollment must select the reachable fallback URL");
+    assert_eq!(conn1.server_url(), live_url);
+    assert!(conn1.directory().await.is_ok());
+
+    // 2. Live roaming failover: start a TCP proxy on port B forwarding to live_addr,
+    //    enroll via port B with fallback live_url, then tear down port B and verify
+    //    directory() seamlessly fails over to live_url and persists the new active URL.
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}/", proxy_listener.local_addr().unwrap());
+    let proxy_stop = tokio_util::sync::CancellationToken::new();
+    let proxy_cancel = proxy_stop.clone();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = proxy_cancel.cancelled() => break,
+                accepted = proxy_listener.accept() => {
+                    let Ok((mut inbound, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(live_addr).await {
+                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let inv2 = server
+        .inviter()
+        .create_invite(InviteRequest {
+            role: InviteRole::Device,
+            label: Some("Roamer2".into()),
+            ttl_secs: 300,
+            max_uses: 1,
+            control: false,
+        })
+        .await
+        .unwrap();
+    let id2 = DeviceIdentity::generate().unwrap();
+    let membership_path = dir.path().join("server2.json");
+    let conn2_token = MakaServerClient::new(&proxy_url, TlsTrust::System)
+        .unwrap()
+        .join_device(&inv2.token, &id2, "Roamer2".into())
+        .await
+        .unwrap()
+        .device_token;
+    let conn2 = ServerConnection::save_membership(
+        &membership_path,
+        &proxy_url,
+        vec![proxy_url.clone(), live_url.clone()],
+        None,
+        conn2_token.clone(),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(conn2.server_url(), proxy_url);
+    assert!(conn2.directory().await.is_ok());
+
+    // Drop channel B (simulating LAN disconnecting while Tailscale stays reachable).
+    proxy_stop.cancel();
+    let _ = proxy_task.await;
+
+    assert!(
+        conn2.directory().await.is_ok(),
+        "directory() must seamlessly roam to live_url after primary channel drops"
+    );
+    assert_eq!(conn2.server_url(), live_url);
+
+    // Reload from disk and verify the roamed URL was persisted forward in place.
+    let reloaded = ServerConnection::load(&membership_path)
+        .await
+        .unwrap()
+        .expect("persisted membership");
+    assert_eq!(reloaded.server_url(), live_url);
+
+    // 3. Concurrent server switch race: an in-flight reprobe on old connection A
+    //    finishing AFTER connection B commits to the same path must never overwrite B.
+    let dir_b = tempfile::tempdir().unwrap();
+    let (server_b, ready_b) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir_b.path().to_path_buf(),
+        relay_http: Some("127.0.0.1:0".parse().unwrap()),
+        relay_https: None,
+        quic: None,
+        api_http: Some("127.0.0.1:0".parse().unwrap()),
+        api_https: None,
+        advertise_host: None,
+        extra_advertise_hosts: Vec::new(),
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: Default::default(),
+        web_origins: Vec::new(),
+        web_limits: Default::default(),
+        web_ui: None,
+        allow_insecure_http: false,
+    })
+    .await
+    .unwrap();
+    let server_b_url = ready_b.server_url.clone();
+
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_proxy_url = format!("http://{}/", slow_listener.local_addr().unwrap());
+    let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let accepted_tx = accepted.clone();
+    let release_rx = release.clone();
+    let slow_proxy_task = tokio::spawn(async move {
+        let mut released = false;
+        while let Ok((mut inbound, _)) = slow_listener.accept().await {
+            if !released {
+                accepted_tx.notify_one();
+                release_rx.notified().await;
+                released = true;
+            }
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(live_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
+    let switch_dir = tempfile::tempdir().unwrap();
+    let switch_path = switch_dir.path().join("maka-server.json");
+    let conn_a = ServerConnection::save_membership(
+        &switch_path,
+        &dead_url,
+        vec![dead_url.clone(), slow_proxy_url.clone()],
+        None,
+        conn2_token,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Start a stale read on A (e.g. ios.readMirror or Desktop reprobe) whose primary
+    // fails immediately and enters reprobe_fastest() against slow_proxy_url.
+    let stale_a = conn_a.clone();
+    let stale_task = tokio::spawn(async move { stale_a.directory().await });
+    tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+        .await
+        .expect("stale reprobe must reach slow_proxy_url");
+
+    // While A's reprobe is mid-flight, enroll on server B replacing A on the same file.
+    let inv_b = server_b
+        .inviter()
+        .create_invite(InviteRequest {
+            role: InviteRole::Device,
+            label: Some("SwitchedB".into()),
+            ttl_secs: 300,
+            max_uses: 1,
+            control: false,
+        })
+        .await
+        .unwrap();
+    let id_b = DeviceIdentity::generate().unwrap();
+    let conn_b = ServerConnection::enroll(
+        &switch_path,
+        &id_b,
+        ServerEnrollment {
+            server_url: server_b_url.clone(),
+            server_urls: vec![server_b_url.clone()],
+            invite_token: inv_b.token,
+            cert_sha256: None,
+            device_name: "SwitchedB".into(),
+            allow_insecure_http: false,
+        },
+        Some(&conn_a),
+    )
+    .await
+    .unwrap();
+
+    // Let A's reprobe finish AFTER B has committed.
+    release.notify_one();
+    assert!(
+        stale_task.await.unwrap().is_ok(),
+        "stale A read should still complete over slow_proxy_url"
+    );
+    slow_proxy_task.abort();
+
+    // Disk must still hold B, never reverted to A.
+    let reloaded_b = ServerConnection::load(&switch_path)
+        .await
+        .unwrap()
+        .expect("server B membership must persist");
+    assert_eq!(reloaded_b.server_url(), server_b_url);
+    assert!(reloaded_b.directory().await.is_ok());
+
+    // 4. Failed remove must not retire the live writer; subsequent remove succeeds cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let orig_mode = std::fs::metadata(switch_dir.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(switch_dir.path(), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let failed_remove = ServerConnection::remove(&switch_path, Some(&conn_b)).await;
+        std::fs::set_permissions(
+            switch_dir.path(),
+            std::fs::Permissions::from_mode(orig_mode),
+        )
+        .unwrap();
+        if failed_remove.is_err() {
+            assert!(
+                switch_path.exists(),
+                "failed remove must leave maka-server.json untouched"
+            );
+        }
+    }
+    ServerConnection::remove(&switch_path, Some(&conn_b))
+        .await
+        .unwrap();
+    assert!(!switch_path.exists());
+    ServerConnection::remove(&membership_path, Some(&conn2))
+        .await
+        .unwrap();
+    assert!(!membership_path.exists());
+
+    server_b.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn builtin_server_rejects_unspecified_hosts_and_bundles_multi_channel_invite() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerInviteRequest,
+        BuiltinServerInviteRole, BuiltinServerState,
+    };
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready, client) = start_host(&sandbox).await;
+        let socket = Path::new(ready["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        // 0.0.0.0 / :: must be rejected on UpdateBuiltinServer.
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Network,
+                    advertise_host: Some("0.0.0.0".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Network,
+                    extra_hosts: vec!["::".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // Multi-channel built-in server with an extra userspace VPN IP alongside detected LAN.
+        let started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                extra_hosts: vec!["100.72.168.38".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.state, BuiltinServerState::Running);
+        assert!(
+            started
+                .reachable_addresses
+                .iter()
+                .any(|addr| addr.host == "100.72.168.38"),
+            "reachable_addresses must include configured extra_hosts: {:?}",
+            started.reachable_addresses
+        );
+
+        let inv = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Host,
+                label: Some("Windows".into()),
+                ttl_secs: 3600,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: started.instance_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            inv.server_urls.iter().any(|u| u.contains("100.72.168.38")),
+            "invite must include extra host URL: {:?}",
+            inv.server_urls
+        );
+        if inv.server_urls.len() > 1 {
+            assert!(
+                inv.invite_uri.contains("&alt=") || inv.invite_uri.contains("?alt="),
+                "multi-channel invite URI must bundle alt= parameters: {}",
+                inv.invite_uri
+            );
+        }
+
+        // Custom loopback (127.0.0.1 behind a reverse proxy) + Custom PEM with extra_hosts
+        // (matching Workbench save shape where advertise_host is cleared and moved into extra_hosts):
+        // must validate PEM SAN coverage and advertise the proxy domain instead of 127.0.0.1.
+        let pem_dir = tempfile::tempdir().unwrap();
+        let wrong_cert =
+            rcgen::generate_simple_self_signed(vec!["other.maka.test".to_owned()]).unwrap();
+        let wrong_cert_path = pem_dir.path().join("wrong-cert.pem");
+        let wrong_key_path = pem_dir.path().join("wrong-key.pem");
+        std::fs::write(&wrong_cert_path, wrong_cert.cert.pem()).unwrap();
+        std::fs::write(&wrong_key_path, wrong_cert.signing_key.serialize_pem()).unwrap();
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Custom,
+                    bind_ip: Some("127.0.0.1".into()),
+                    advertise_host: None,
+                    extra_hosts: vec!["proxy.maka.test".into()],
+                    tls_cert_path: Some(wrong_cert_path.display().to_string()),
+                    tls_key_path: Some(wrong_key_path.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "Custom loopback with mismatched PEM SAN must fail instead of falling back to 127.0.0.1"
+        );
+
+        let proxy_cert =
+            rcgen::generate_simple_self_signed(vec!["proxy.maka.test".to_owned()]).unwrap();
+        let proxy_cert_path = pem_dir.path().join("proxy-cert.pem");
+        let proxy_key_path = pem_dir.path().join("proxy-key.pem");
+        std::fs::write(&proxy_cert_path, proxy_cert.cert.pem()).unwrap();
+        std::fs::write(&proxy_key_path, proxy_cert.signing_key.serialize_pem()).unwrap();
+        let proxy_started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Custom,
+                bind_ip: Some("127.0.0.1".into()),
+                advertise_host: None,
+                extra_hosts: vec!["proxy.maka.test".into()],
+                tls_cert_path: Some(proxy_cert_path.display().to_string()),
+                tls_key_path: Some(proxy_key_path.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(proxy_started.state, BuiltinServerState::Running);
+        let expected_proxy_url = format!("https://proxy.maka.test:{api_port}/");
+        assert_eq!(
+            proxy_started.server_url.as_deref(),
+            Some(expected_proxy_url.as_str())
+        );
+        assert!(
+            proxy_started
+                .local_api_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("http://127.0.0.1:")),
+            "Custom loopback PEM must keep private loopback HTTP API for local host/client"
+        );
+        let proxy_inv = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Host,
+                label: Some("ProxyPeer".into()),
+                ttl_secs: 3600,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: proxy_started.instance_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(proxy_inv.server_url, expected_proxy_url);
+        assert_eq!(proxy_inv.server_urls, vec![expected_proxy_url]);
+
+        // Plaintext HTTP with Custom non-loopback bind IP + explicit VPN host must NOT
+        // auto-append the LAN bind IP into invites or reachable addresses.
+        if let Some(lan_ip) = maka_remote_transport::network::detect_reachable_addresses()
+            .into_iter()
+            .find_map(|addr| {
+                addr.host
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .filter(|ip| ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified())
+                    .map(|ip| ip.to_string())
+            })
+        {
+            let plain_vpn = Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Custom,
+                    bind_ip: Some(lan_ip.clone()),
+                    allow_insecure_http: true,
+                    advertise_host: None,
+                    extra_hosts: vec!["vpn.maka.internal".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(plain_vpn.state, BuiltinServerState::Running);
+            let expected_vpn_url = format!("http://vpn.maka.internal:{api_port}/");
+            assert_eq!(
+                plain_vpn.server_url.as_deref(),
+                Some(expected_vpn_url.as_str())
+            );
+            let vpn_inv = Client::builtin_server_invite(
+                socket,
+                epoch,
+                BuiltinServerInviteRequest {
+                    role: BuiltinServerInviteRole::Host,
+                    label: Some("VpnPeer".into()),
+                    ttl_secs: 3600,
+                    max_uses: 1,
+                    control: false,
+                    expected_instance_id: plain_vpn.instance_id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(vpn_inv.server_urls, vec![expected_vpn_url]);
+            assert!(
+                !vpn_inv.server_urls.iter().any(|u| u.contains(&lan_ip)),
+                "plaintext Custom bind must not leak LAN bind IP {lan_ip} alongside explicit VPN host: {:?}",
+                vpn_inv.server_urls
+            );
+        }
+
+        drop(client);
+        stop(host_child).await;
+    })
+    .await
+    .expect("builtin_server_rejects_unspecified_hosts_and_bundles_multi_channel_invite timed out");
 }

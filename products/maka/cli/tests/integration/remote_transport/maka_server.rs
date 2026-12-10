@@ -761,6 +761,7 @@ fn local_options(path: &Path) -> MakaServerConfig {
         api_http: Some("127.0.0.1:0".parse().unwrap()),
         api_https: None,
         advertise_host: None,
+        extra_advertise_hosts: Vec::new(),
         credentials: None,
         publish_pin: false,
         relay_auth_token: None,

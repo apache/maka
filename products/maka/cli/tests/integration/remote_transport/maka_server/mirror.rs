@@ -927,7 +927,7 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 "server",
                 "search",
                 "--server",
-                client.server_url(),
+                &client.server_url(),
                 "--token",
                 &device_token,
                 "orchardquill",
@@ -1149,7 +1149,7 @@ async fn join(
         .args([
             "host",
             "join",
-            client.server_url(),
+            &client.server_url(),
             "--token",
             &invite.token,
             "--name",
