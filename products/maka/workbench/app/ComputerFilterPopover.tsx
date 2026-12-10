@@ -18,8 +18,8 @@
  */
 
 import { Text, View, platform, signal } from 'nsh';
-import { Popover } from 'nsh/base';
 import { wslStateCaption } from './ComputerModals';
+import { Popover } from './Workbench';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import type { RootCatalog } from './rootCatalog';

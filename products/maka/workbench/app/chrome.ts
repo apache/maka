@@ -20,7 +20,7 @@
 // The window around the workbench on a graphical desktop: the headers along
 // the top edge are its title bar, and the application menu holds the
 // workbench's commands. Terminals keep their own title and menus.
-import { computed, effect, host, platform } from 'nsh';
+import { cleanup, computed, effect, host, platform } from 'nsh';
 import { currentWindow, isAvailable, Menu, type MenuItem, titleBar } from 'nsh/desktop';
 import { appUpdater } from './appUpdater';
 import { tr } from './locale';
@@ -101,9 +101,10 @@ export function headerShowsSidebarToggle(browser: {
 export interface TopChromeSidebarTarget {
   shown(): boolean;
   toggle(): void;
+  hover?(entered: boolean, unmounted?: boolean): void;
 }
 
-/** Routes the global top chrome bar's sidebar toggle to the active workspace surface. */
+/** Routes the global top chrome bar's sidebar toggle and hover-peek to the active workspace surface. */
 export function createTopChromeSidebar(options: {
   mode(): 'conversations' | 'rooms';
   blocked(): boolean;
@@ -115,11 +116,34 @@ export function createTopChromeSidebar(options: {
     if (options.mode() === 'rooms') return options.rooms() ?? options.fallback;
     return options.conversations() ?? options.fallback;
   };
+  let hovered: ((entered: boolean, unmounted?: boolean) => void) | null = null;
+  const releaseHover = (unmounted = false) => {
+    const previous = hovered;
+    if (!previous) return;
+    hovered = null;
+    previous(false, unmounted);
+  };
+  effect(() => {
+    const current = target().hover ?? null;
+    if (hovered && hovered !== current) releaseHover();
+  });
+  cleanup(() => releaseHover());
   return {
     shown: () => target().shown(),
     toggle() {
       if (options.blocked()) return;
       target().toggle();
+    },
+    hover(entered, unmounted = false) {
+      const current = target().hover ?? null;
+      if (!entered) {
+        releaseHover(unmounted);
+        return;
+      }
+      if (hovered && hovered !== current) releaseHover();
+      if (!current) return;
+      hovered = current;
+      current(true);
     },
   };
 }

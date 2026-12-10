@@ -22,6 +22,7 @@ import { Text, View } from 'nsh';
 import type { JSX, ViewRef, ViewStyle } from 'nsh';
 import { Button as BaseButton, Menu, MenuItem, TitleBar, Tooltip } from 'nsh/base';
 import {
+  cleanup,
   colorScheme,
   computed,
   keymap,
@@ -1020,29 +1021,58 @@ export type BrowserHeader = {
   expanded: boolean;
   hidden: boolean;
   toggle(): void;
+  /** Drives the collapsed sidebar's desktop hover-peek. */
+  sidebarHover?(entered: boolean, unmounted?: boolean): void;
   /** A pane beside another closes from its header instead of toggling the browser. */
   close?(): void;
 };
-/** Position the toggle from the window controls in every sidebar state. */
-export function SidebarTitleRow(props: { toggle(): void }) {
+/** Position the toggle from the window controls in every sidebar state. `pin` is set while the
+ * sidebar floats on hover, and pressing the toggle docks it there. */
+export function SidebarTitleRow(props: {
+  toggle(): void;
+  pin?: (() => void) | undefined;
+  hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
+}) {
   return (
     <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
       {/* TitleBar sits at x=12 inside the sidebar and clears L; match the collapsed header at max(16, L). */}
       <View style={{ paddingLeft: Math.max(0, 16 - Math.max(12, controlsLeft(true))) }}>
-        <SidebarToggle expanded toggle={props.toggle} />
+        <SidebarToggle
+          expanded={!props.pin}
+          toggle={props.pin ?? props.toggle}
+          hover={props.pin ? undefined : props.hover}
+        />
       </View>
     </TitleBar>
   );
 }
 
 /** Shows or hides the session browser; its icon previews the change on hover. */
-export function SidebarToggle(props: { expanded: boolean; toggle(): void }) {
+export function SidebarToggle(props: {
+  expanded: boolean;
+  toggle(): void;
+  hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
+}) {
   const label = () =>
     props.expanded ? tr('Collapse session browser') : tr('Expand session browser');
+  let hovered = false;
+  const setHovered = (entered: boolean) => {
+    if (hovered === entered) return;
+    hovered = entered;
+    props.hover?.(entered);
+  };
+  // NSH skips onMouseLeave when a hovered node is removed; notify the core so hover state stays true.
+  cleanup(() => {
+    if (!hovered) return;
+    hovered = false;
+    props.hover?.(false, true);
+  });
   return (
     <Button
       class="group/sidebar-toggle"
       onPress={props.toggle}
+      onMouseEnter={props.hover ? () => setHovered(true) : undefined}
+      onMouseLeave={props.hover ? () => setHovered(false) : undefined}
       accessibilityLabel={label()}
       tooltip={textTooltip(label, 'bottom')}
       selected={props.expanded}
@@ -1224,7 +1254,11 @@ export function Header(props: {
       }}
     >
       <If when={toggle()}>
-        <SidebarToggle expanded={props.browser.expanded} toggle={props.browser.toggle} />
+        <SidebarToggle
+          expanded={props.browser.expanded}
+          toggle={props.browser.toggle}
+          hover={props.browser.sidebarHover}
+        />
       </If>
       <If when={!desktop}>
         <Button

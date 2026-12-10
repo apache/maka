@@ -34,7 +34,7 @@ import {
   type JSX,
   type ScrollRef,
 } from 'nsh';
-import { ContextMenu, Input, MenuItem } from 'nsh/base';
+import { MenuItem } from 'nsh/base';
 import type {
   AgentCreated,
   AgentRoomHistoryPage,
@@ -98,6 +98,7 @@ import {
 } from './ui';
 import { inlineTitleBar, topChromeBar } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
+import { ContextMenu, Input } from './Workbench';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
 import { sessionIdFromLink } from './skillTokenText';
@@ -607,7 +608,12 @@ export function createRoomWorkspace(options: {
     </>
   );
 
-  const navigationView = (modeSwitch: JSX.Element) => {
+  let navigationScrollY = 0;
+  const navigationView = (
+    modeSwitch: JSX.Element,
+    pin?: () => void,
+    hover?: (entered: boolean, unmounted?: boolean) => void,
+  ) => {
     const searchHovered = signal(false);
     const searchFocused = signal(false);
     let searchInput: InputRef | undefined;
@@ -623,8 +629,8 @@ export function createRoomWorkspace(options: {
             gap: 8,
           }}
         >
-          <If when={inlineTitleBar && options.browser().navigationDocked}>
-            <SidebarTitleRow toggle={options.browser().toggle} />
+          <If when={inlineTitleBar && (options.browser().navigationDocked || Boolean(pin))}>
+            <SidebarTitleRow toggle={options.browser().toggle} pin={pin} hover={hover} />
           </If>
           {modeSwitch}
           <View style={{ gap: 2 }}>
@@ -717,7 +723,14 @@ export function createRoomWorkspace(options: {
               </Text>
             </Button>
           </If>
-          <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: 2, paddingTop: 2 }}>
+          <Scroll
+            contentOffset={navigationScrollY > 0 ? { y: navigationScrollY } : undefined}
+            onScroll={({ offset }) => {
+              navigationScrollY = offset.y;
+            }}
+            style={{ flex: 1, minHeight: 0 }}
+            contentStyle={{ gap: 2, paddingTop: 2 }}
+          >
             <If when={Boolean(browser.error()) && filteredRooms().length > 0}>
               <InlineCallout
                 surface="chrome"

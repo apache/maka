@@ -19,22 +19,43 @@
 
 import {
   cleanup,
+  context,
   effect,
   inputAction,
   keyboardFrame,
   keymap,
   safeArea,
   signal,
+  split,
   View,
   platform,
   windowSize,
   type JSX,
 } from 'nsh';
-import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
-import { C, lineWidth, radius } from './ui';
+import {
+  ContextMenu as BaseContextMenu,
+  Input as BaseInput,
+  Menu as BaseMenu,
+  Popover as BasePopover,
+  ResizablePanel,
+  ResizablePanelGroup,
+} from 'nsh/base';
+import { C, floatingElevation, lineWidth, radius } from './ui';
 import { tr } from './locale';
-import { dialogTop, inlineTitleBar, PANEL_INSET, topChromeBar, windowDrag } from './chrome';
+import {
+  dialogTop,
+  inlineTitleBar,
+  ownTitleBar,
+  PANEL_INSET,
+  topChromeBar,
+  windowDrag,
+} from './chrome';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
+import {
+  createHoldRegistry,
+  createSidebarHoverCore,
+  supportsSidebarHoverPeek,
+} from './sidebarHoverCore';
 
 const CELL = 8;
 const CENTER_DOCK_WIDTH = 72 * CELL;
@@ -94,7 +115,154 @@ export function createPreviewDialog(props: {
   return open;
 }
 
+type SidebarHoverAcquireHold = (onCleanup: (release: () => void) => void) => void;
+type SidebarHoverHoldContext = ReturnType<typeof context<SidebarHoverAcquireHold | null>>;
+const SIDEBAR_HOVER_HOLD_CONTEXTS_KEY = Symbol.for('maka.workbench.sidebarHoverHoldContexts');
+type GlobalWithSidebarHoverHoldContexts = typeof globalThis & {
+  [SIDEBAR_HOVER_HOLD_CONTEXTS_KEY]?: WeakMap<typeof context, SidebarHoverHoldContext>;
+};
+// Plugin views can bundle their own copy of this module in the same NSH runtime, while separate
+// app instances/HMR create distinct `context` functions; keying by `context` shares one provider
+// across bundles without reusing a disposed instance's reactive graph.
+const sidebarHoverHoldContext = (): SidebarHoverHoldContext => {
+  const host = globalThis as GlobalWithSidebarHoverHoldContexts;
+  const contexts = (host[SIDEBAR_HOVER_HOLD_CONTEXTS_KEY] ??= new WeakMap());
+  let current = contexts.get(context);
+  if (!current) {
+    current = context<SidebarHoverAcquireHold | null>(null);
+    contexts.set(context, current);
+  }
+  return current;
+};
+
+const sidebarHoverSupported = supportsSidebarHoverPeek(platform.idiom, ownTitleBar);
+
+/** Keeps the floating sidebar open while `active`: e.g. a drag or native folder picker it started. */
+export function holdSidebarHover(active: () => boolean) {
+  if (!sidebarHoverSupported) return;
+  const acquire = sidebarHoverHoldContext()();
+  if (!acquire) return;
+  effect(() => {
+    if (!active()) return;
+    acquire(cleanup);
+  });
+}
+
+/** `Popover` that automatically holds a floating hover-peek sidebar open while open. */
+export function Popover(props: Parameters<typeof BasePopover>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BasePopover {...props} />;
+  const [own, rest] = split(props, ['onOpenChange']);
+  const open = signal(Boolean(rest.defaultOpen));
+  holdSidebarHover(() => rest.open ?? open());
+  return (
+    <BasePopover
+      {...rest}
+      onOpenChange={(event) => {
+        open.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+/** `Menu` that automatically holds a floating hover-peek sidebar open while open. */
+export function Menu(props: Parameters<typeof BaseMenu>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseMenu {...props} />;
+  const [own, rest] = split(props, ['onOpenChange']);
+  const open = signal(Boolean(rest.defaultOpen));
+  holdSidebarHover(() => rest.open ?? open());
+  return (
+    <BaseMenu
+      {...rest}
+      onOpenChange={(event) => {
+        open.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+/** `ContextMenu` that automatically holds a floating hover-peek sidebar open while open. */
+export function ContextMenu(props: Parameters<typeof BaseContextMenu>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseContextMenu {...props} />;
+  const [own, rest] = split(props, ['onOpenChange']);
+  const open = signal(false);
+  holdSidebarHover(() => rest.open ?? open());
+  return (
+    <BaseContextMenu
+      {...rest}
+      onOpenChange={(event) => {
+        open.set(event.open);
+        own.onOpenChange?.(event);
+      }}
+    />
+  );
+}
+
+/** `Input` that automatically holds a floating hover-peek sidebar open while focused. */
+export function Input(props: Parameters<typeof BaseInput>[0]) {
+  if (!sidebarHoverSupported || !sidebarHoverHoldContext()()) return <BaseInput {...props} />;
+  const [own, rest] = split(props, ['onFocus', 'onBlur']);
+  const focused = signal(Boolean(rest.autoFocus));
+  holdSidebarHover(focused);
+  return (
+    <BaseInput
+      {...rest}
+      onFocus={() => {
+        focused.set(true);
+        own.onFocus?.();
+      }}
+      onBlur={() => {
+        focused.set(false);
+        own.onBlur?.();
+      }}
+    />
+  );
+}
+
+export type SidebarHover = {
+  shown(): boolean;
+  waitingForExit(): boolean;
+  hover(entered: boolean, unmounted?: boolean): void;
+  hoverOverlay(entered: boolean): void;
+  notePointerOutside(): void;
+  acquireHold: SidebarHoverAcquireHold;
+  close(): void;
+};
+
+/** The collapsed sidebar's hover-peek on native desktops; `null` on Web, touch idioms and terminals. */
+export function createSidebarHover(available: () => boolean): SidebarHover | null {
+  const shown = signal(false);
+  const waitingForExit = signal(false);
+  const core = createSidebarHoverCore(
+    { idiom: platform.idiom, ownTitleBar },
+    shown.set,
+    waitingForExit.set,
+  );
+  if (!core) return null;
+  const holdCount = signal(0);
+  const holds = createHoldRegistry(holdCount.set);
+  effect(() => core.setAvailable(available() && !isCompactViewport()));
+  effect(() => core.setHeld(holdCount() > 0 || hasOpenModalSurface()));
+  cleanup(() => {
+    holds.clear();
+    core.dispose();
+  });
+  return {
+    shown,
+    waitingForExit,
+    hover: core.hover,
+    hoverOverlay: core.hoverOverlay,
+    notePointerOutside: core.notePointerOutside,
+    acquireHold: (onCleanup) => {
+      holds.acquire(onCleanup);
+    },
+    close: core.close,
+  };
+}
+
 export function Workbench(props: {
+  sidebarHover?: SidebarHover | null;
   expanded(): boolean;
   closeDrawer?(): void;
   previewShown(): boolean;
@@ -103,7 +271,7 @@ export function Workbench(props: {
   floatingComposer?(): JSX.Element | null;
   previewDialog(): boolean;
   closePreview(): void;
-  navigation(): JSX.Element;
+  navigation(peek?: boolean): JSX.Element;
   preview(docked: boolean): JSX.Element;
   /** Stable pane objects keep their mounted conversations through reorder and resize. */
   sides?(): readonly { render(): JSX.Element }[];
@@ -212,10 +380,15 @@ export function Workbench(props: {
     inset() * (browser() ? 1 : 2);
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
+  const SidebarHoverHoldProvider = sidebarHoverHoldContext().Provider;
   return (
     <View
       onFocusIn={() => focused.set(true)}
       onFocusOut={() => focused.set(false)}
+      onMouseMove={
+        props.sidebarHover?.waitingForExit() ? props.sidebarHover.notePointerOutside : undefined
+      }
+      onMouseLeave={props.sidebarHover ? props.sidebarHover.notePointerOutside : undefined}
       style={{
         flex: 1,
         flexDirection: 'row',
@@ -322,6 +495,29 @@ export function Workbench(props: {
             }}
           />
         </View>
+      </If>
+      <If when={props.sidebarHover?.shown() && !browser() && !fullscreen()}>
+        <SidebarHoverHoldProvider value={props.sidebarHover!.acquireHold}>
+          <View
+            onMouseEnter={() => props.sidebarHover?.hoverOverlay(true)}
+            onMouseLeave={() => props.sidebarHover?.hoverOverlay(false)}
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              bottom: 0,
+              zIndex: 20,
+              width: Math.min(preferredWidth(), available()),
+              backgroundColor: C.chrome,
+              borderRightWidth: lineWidth(),
+              borderRightColor: C.lineSoft,
+              boxShadow: floatingElevation(),
+              overflow: 'hidden',
+            }}
+          >
+            {props.navigation(true)}
+          </View>
+        </SidebarHoverHoldProvider>
       </If>
       <If when={props.previewDialog()}>
         <WindowDialog

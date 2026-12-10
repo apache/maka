@@ -55,6 +55,8 @@ export interface ConversationShell {
   openSession(sessionId: string | null): Promise<boolean>;
   openSettings(model?: ModelSelection, page?: string): void;
   sidebarShown(): boolean;
+  /** Drives the collapsed sidebar's hover-peek, where the shell floats one on the desktop. */
+  sidebarHover?(entered: boolean, unmounted?: boolean): void;
   sidebarDocked(): boolean;
   previewDocked(): boolean;
   showSidebar(): void;
@@ -95,12 +97,14 @@ export interface SideQuestionRequest {
   discard(sessionId: string): Promise<void>;
 }
 
-/** Active workspace's sidebar visibility and toggle controls for the global chrome bar. */
+/** Active workspace's sidebar visibility, toggle, and hover-peek controls for the global chrome bar. */
 export interface SidebarControl {
   /** True when the sidebar is currently shown (docked or as a floating drawer). */
   shown(): boolean;
   /** Toggles the sidebar (docks/collapses when room allows, else toggles the floating drawer). */
   toggle(): void;
+  /** Drives the collapsed sidebar's hover-peek, where the workspace floats one on the desktop. */
+  hover?(entered: boolean, unmounted?: boolean): void;
 }
 
 export interface ConversationSessionHandle {
@@ -301,6 +305,8 @@ export interface ConversationNavigationInput<Element = unknown> {
   modeSwitch?: (() => Element) | undefined;
   /** Multi-computer fleet source owned by the workbench shell. */
   fleet?: unknown;
+  /** Present while the navigation floats on hover over a collapsed sidebar: docks the sidebar. */
+  pinSidebar?: (() => void) | undefined;
   /** Reserved generic type parameter kept for source compatibility with older callers. */
   readonly _element?: Element;
 }

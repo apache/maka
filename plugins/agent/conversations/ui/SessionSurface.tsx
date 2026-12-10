@@ -2769,6 +2769,7 @@ export function createConversationUi(
     expanded: sidebarShown(),
     hidden: overlay()?.kind === 'sessions' && !foreground,
     toggle: inputAction(toggleSidebar, { sessionId, expanded: sidebarShown() }),
+    sidebarHover: shell()?.sidebarHover,
     close: shell()?.closePane,
   });
   // The bindings above take the same keys first; the menu shows and offers them.
@@ -3130,11 +3131,16 @@ export function createConversationUi(
       : undefined;
     runMarkRead(botRow ? [...summary.sessions, botRow] : summary.sessions, summary.bot);
   };
+  let sidebarScrollY = 0;
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
     docked: navigationDocked,
     browsing,
     selected,
+    initialScrollY: () => sidebarScrollY,
+    onScrollYChange: (y) => {
+      sidebarScrollY = y;
+    },
     switching: () => switching() || busy(),
     focusRequest: browserFocus,
     focusHandled: () => browserFocus.set(false),
@@ -3144,6 +3150,9 @@ export function createConversationUi(
     },
     close: closeSidebar,
     collapse: (sessionId) => toggleSidebar({ sessionId, expanded: true }),
+    get sidebarHover() {
+      return shell()?.sidebarHover;
+    },
     selectSession: selectBrowsed,
     changeSession: async (action, origin) => {
       if (action.kind === 'fork' && automationsOpen() && automationsLeaveGuard) {
@@ -3418,6 +3427,9 @@ export function createConversationUi(
           sessionId: selected(),
           expanded: sidebarShown(),
         }),
+      get hover() {
+        return shell()?.sidebarHover;
+      },
     },
     appendToDraft(text) {
       const owner = handle();
@@ -3663,6 +3675,7 @@ export function createConversationUi(
           openRooms={input.openRooms}
           modeSwitch={input.modeSwitch}
           fleet={nextFleet}
+          pinSidebar={input.pinSidebar}
         />
       );
     },

@@ -51,7 +51,7 @@ import {
   reduceMotion,
 } from 'nsh';
 import type { JSX, ListRef, Signal, ViewRef } from 'nsh';
-import { ContextMenu, Menu, MenuItem, Popover, Switch, Tab, Tabs } from 'nsh/base';
+import { MenuItem, Switch, Tab, Tabs } from 'nsh/base';
 import logo from './assets/maka.png';
 import { keymap } from 'nsh';
 import {
@@ -144,12 +144,17 @@ import {
 import { sessionStatusCaption } from './sessionStatus';
 import { inlineTitleBar, ownTitleBar, TITLE_BAR_HEIGHT, topChromeBar, windowDrag } from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
+import { ContextMenu, Menu, Popover, holdSidebarHover } from './Workbench';
 
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
   modeSwitch?: (() => JSX.Element) | undefined;
   fleet?: WorkspaceBrowserFleet | undefined;
-
+  /** Present while the browser floats on hover over the collapsed sidebar: docks it. */
+  pinSidebar?: (() => void) | undefined;
+  sidebarHover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
+  initialScrollY?: (() => number) | undefined;
+  onScrollYChange?: ((y: number) => void) | undefined;
   docked(): boolean;
   connectionLost(): boolean;
   browsing: Browsing;
@@ -351,7 +356,7 @@ function branchCaption(session: { title: string; branch?: AgentSession['branch']
 }
 
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
-  const titleBarRow = () => inlineTitleBar && props.docked();
+  const titleBarRow = () => inlineTitleBar && (props.docked() || Boolean(props.pinSidebar));
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
     fontSize: fontSizes.body,
@@ -813,6 +818,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const active = sessionDrop.state();
     draggingGroupedSession.set(Boolean(active?.item.groupId));
   });
+  holdSidebarHover(
+    () => addingProject() || Boolean(props.projectActionBusy?.()) || sessionDrop.state() !== null,
+  );
   const isDropTargetHovered = (id: string) => sessionDrop.hoveredTargetId() === id;
   const activeResolvedDropTarget = computed(() => {
     const target = sessionDrop.state()?.target;
@@ -1186,7 +1194,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </View>
       </If>
       <If when={platform.idiom !== 'terminal' && titleBarRow()}>
-        <SidebarTitleRow toggle={inputAction(props.collapse, props.selected())} />
+        <SidebarTitleRow
+          toggle={inputAction(props.collapse, props.selected())}
+          pin={props.pinSidebar}
+          hover={props.sidebarHover}
+        />
       </If>
       <If when={roomsSwitch()}>{props.modeSwitch?.()}</If>
       <View style={{ gap: platform.idiom === 'terminal' ? 8 : 2 }}>
@@ -1828,7 +1840,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           list = node;
           sessionDrop.registerClip('list')(node);
         }}
-        onScroll={() => sessionDrop.invalidate()}
+        contentOffset={
+          (props.initialScrollY?.() ?? 0) > 0 ? { y: props.initialScrollY!() } : undefined
+        }
+        onScroll={({ offset }) => {
+          props.onScrollYChange?.(offset.y);
+          sessionDrop.invalidate();
+        }}
         each={rowIds()}
         // The scrollbar floats over the list's trailing edge; reach into the
         // sidebar padding so it runs there, clear of the rows' times and buttons,
