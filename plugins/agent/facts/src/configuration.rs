@@ -32,6 +32,7 @@ pub use model_catalog::ModelCatalogEntry;
 pub use model_info::{ImageInput, ModelCapabilities, ModelInfo, ModelServiceTier};
 mod model_validation;
 pub mod policy;
+pub mod quick_tools;
 pub use model_override::{
     ApiProtocol, CatalogModelReference, ModelModalities, ModelModality, ModelOverride,
     ModelOverrideCapabilities, RelayServiceTier,
@@ -50,7 +51,7 @@ where
 }
 pub use vault::*;
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Patch<T> {
     #[default]
     Keep,

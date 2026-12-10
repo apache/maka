@@ -32,6 +32,12 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
+import {
+  QUICK_QA_HISTORY_DETAIL_CHARS,
+  previewQuickQaQuote,
+  quickQaSelection,
+  type QuickQaQuote,
+} from '../../../../products/maka/workbench/app/quickQaSelection';
 import { afterKeyword, matchOf } from '../../../shared/quick-search';
 import { QuickQuestionPanel } from './panel';
 import { QuickQaSettings, quickQaSettingsSearch } from './settings';
@@ -39,6 +45,8 @@ import { createQuickQaStore, type QuickQaStore } from './store';
 
 interface PanelParams {
   readonly fromHistory?: boolean;
+  readonly fromSelection?: boolean;
+  readonly quote?: QuickQaQuote;
 }
 
 const keywords = () =>
@@ -61,6 +69,14 @@ function QuickQaTool(props: {
       store.cancelHistoryLoad();
     }
   });
+
+  const openFromSelection = (quote: QuickQaQuote): boolean => {
+    const opened = input.openPanel('question', {
+      params: { fromSelection: true, quote } satisfies PanelParams,
+    });
+    return opened !== false;
+  };
+  cleanup(quickQaSelection.register({ open: openFromSelection }));
 
   let creating = false;
   const openHistorySession = async (id: string) => {
@@ -128,6 +144,14 @@ function QuickQaTool(props: {
           {
             id: 'history/' + item.id,
             title: item.title,
+            ...(item.local?.turns[0]?.quote
+              ? {
+                  detail: previewQuickQaQuote(
+                    item.local.turns[0].quote.text,
+                    QUICK_QA_HISTORY_DETAIL_CHARS,
+                  ),
+                }
+              : {}),
             icon: 'note' as const,
             source: tr('Quick Q&A'),
             action: tr('Open'),
@@ -158,22 +182,34 @@ function QuickQaPanelView(props: {
   host: ReturnType<typeof createHost>;
   panelOpen: Signal<boolean>;
 }) {
+  const params = props.input.params as PanelParams | undefined;
+  const fromHistory = params?.fromHistory === true;
+  const fromSelection = params?.fromSelection === true;
+  // Reset only once the panel actually commits and mounts so a rejected openPanel leaves active runs intact.
+  if (fromSelection) props.store.question.reset();
   effect(() => {
     props.panelOpen.set(true);
     cleanup(() => props.panelOpen.set(false));
   });
-  const fromHistory = (props.input.params as PanelParams | undefined)?.fromHistory === true;
   return (
     <HostProvider value={props.host}>
       <QuickQuestionPanel
         question={props.store.question}
+        initialQuote={fromSelection ? params?.quote : undefined}
+        closeOnBack={fromSelection}
         promoting={props.store.promoting}
         promote={() =>
           void props.store.promote((id) => props.input.openSession(id, { target: 'main' }))
         }
         back={() => {
-          if (fromHistory) props.input.back();
-          else props.input.enter('history');
+          if (fromSelection) {
+            if (props.input.close) props.input.close();
+            else props.input.back();
+          } else if (fromHistory) {
+            props.input.back();
+          } else {
+            props.input.enter('history');
+          }
         }}
       />
     </HostProvider>

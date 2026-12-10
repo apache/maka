@@ -101,7 +101,8 @@ import { inlineTitleBar, topChromeBar } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
 import { ContextMenu, Input } from './Workbench';
 import { ModalDialog, DialogHeader, DialogFooter, hasOpenModalSurface } from './ModalDialog';
-import { LoadingIndicator } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { sessionIdFromLink } from './skillTokenText';
 import { ImageViewer } from './ImageViewer';
 import type { ImagePreview } from './ImageThumbnail';
@@ -319,6 +320,7 @@ export function createRoomWorkspace(options: {
 }) {
   const host = options.host;
   const browser = createBrowsing(host, 'room');
+  const showRoomsLoading = delayed(browser.loading, LOADING_DELAY_MS);
   const selected = options.selected;
   const { known, remember, rememberParticipants, name, resolveNames, searchSessions } =
     createRoomPeople(host, options.directory);
@@ -815,7 +817,7 @@ export function createRoomWorkspace(options: {
                 </ContextMenu>
               )}
             </Each>
-            <If when={browser.loading()}>
+            <If when={showRoomsLoading()}>
               <View style={{ padding: 12 }}>
                 <LoadingIndicator />
               </View>
@@ -1242,6 +1244,7 @@ export function RoomTimeline(props: {
   const highlightTick = signal(0);
   const reactionBursts = signal(new Map<string, number>());
   const ready = signal(false);
+  const showTimelineLoading = delayed(() => !ready(), LOADING_DELAY_MS);
   const error = signal('');
   const streamBroken = signal(false);
   const loadingEarlier = signal(false);
@@ -2224,7 +2227,7 @@ export function RoomTimeline(props: {
               </Button>
             </If>
 
-            <If when={!ready()}>
+            <If when={showTimelineLoading()}>
               <View style={{ padding: 24, alignItems: 'center' }}>
                 <LoadingIndicator />
               </View>

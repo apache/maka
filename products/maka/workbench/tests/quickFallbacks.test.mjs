@@ -22,12 +22,14 @@ import test from 'node:test';
 import { buildSearchSections, collectFallbacks, fallbackKey } from '../app/quick-fallbacks.ts';
 import { selectedRowIndex } from '../app/quick-results.ts';
 
-test('collectFallbacks preserves registration order across multiple tools and separates bar/row/mod+enter', () => {
+test('collectFallbacks separates bar/row/mod+enter and keeps deterministic default tool order', () => {
   const seenQueries = [];
   const collected = collectFallbacks(
     [
       {
         toolPath: 'quick-chat-ui/tool',
+        packageId: 'maka.quick-chat',
+        toolId: 'tool',
         tool: { name: 'Quick Chat' },
         fallbacks: (q) => {
           seenQueries.push(['chat', q]);
@@ -36,6 +38,8 @@ test('collectFallbacks preserves registration order across multiple tools and se
       },
       {
         toolPath: 'web-search-ui/tool',
+        packageId: 'community.web-search',
+        toolId: 'tool',
         tool: { name: 'Web Search' },
         fallbacks: (q) => {
           seenQueries.push(['web', q]);
@@ -61,6 +65,8 @@ test('collectFallbacks preserves registration order across multiple tools and se
       },
       {
         toolPath: 'quick-qa-ui/tool',
+        packageId: 'maka.quick-qa',
+        toolId: 'tool',
         tool: { name: 'Quick Q&A' },
         fallbacks: (q) => {
           seenQueries.push(['qa', q]);
@@ -82,8 +88,8 @@ test('collectFallbacks preserves registration order across multiple tools and se
 
   assert.deepEqual(seenQueries, [
     ['chat', 'rust ownership'],
-    ['web', 'rust ownership'],
     ['qa', 'rust ownership'],
+    ['web', 'rust ownership'],
   ]);
   assert.deepEqual(
     collected.row.map((entry) => entry.key),
@@ -175,4 +181,62 @@ test('buildSearchSections appends fallbacks after regular results and preserves 
   assert.equal(promoted.length, 1);
   assert.equal(promoted[0].start, 0);
   assert.equal(selectedRowIndex(promoted[0].rows, null), 0);
+});
+
+test('collectFallbacks always ranks Ask Maka before quick-library and third-party tools regardless of attached order', () => {
+  const quickLibrary = {
+    toolPath: 'quick-library-ui/links',
+    packageId: 'maka.quick-library',
+    toolId: 'links',
+    tool: { name: 'Quick Links' },
+    fallbacks: () => [
+      { id: 'google', title: 'Google', icon: 'link', placement: 'row', run() {} },
+      { id: 'github', title: 'GitHub', icon: 'link', placement: 'row', run() {} },
+    ],
+  };
+  const thirdPartyA = {
+    toolPath: 'acme-search-ui/search',
+    packageId: 'acme.search',
+    toolId: 'search',
+    tool: { name: 'Acme Search' },
+    fallbacks: () => [{ id: 'acme', title: 'Acme', icon: 'link', placement: 'row', run() {} }],
+  };
+  const thirdPartyZ = {
+    toolPath: 'zebra-search-ui/search',
+    packageId: 'zebra.search',
+    toolId: 'search',
+    tool: { name: 'Zebra Search' },
+    fallbacks: () => [{ id: 'zebra', title: 'Zebra', icon: 'link', placement: 'row', run() {} }],
+  };
+  const quickChat = {
+    toolPath: 'quick-chat-ui/tool',
+    packageId: 'maka.quick-chat',
+    toolId: 'tool',
+    tool: { name: 'Quick Chat' },
+    fallbacks: () => [{ id: 'ask-maka', title: 'Ask Maka', placement: 'row', run() {} }],
+  };
+
+  const expectedKeys = [
+    'quick-chat-ui/tool/fallback/ask-maka',
+    'quick-library-ui/links/fallback/google',
+    'quick-library-ui/links/fallback/github',
+    'acme-search-ui/search/fallback/acme',
+    'zebra-search-ui/search/fallback/zebra',
+  ];
+
+  const orders = [
+    [quickLibrary, thirdPartyZ, thirdPartyA, quickChat],
+    [thirdPartyA, quickLibrary, quickChat, thirdPartyZ],
+    [quickChat, quickLibrary, thirdPartyA, thirdPartyZ],
+  ];
+
+  for (const sources of orders) {
+    const collected = collectFallbacks(sources, 'rust async');
+    assert.deepEqual(
+      collected.row.map((entry) => entry.key),
+      expectedKeys,
+    );
+    assert.equal(selectedRowIndex(collected.row, null), 0);
+    assert.equal(collected.row[0].fallback.id, 'ask-maka');
+  }
 });

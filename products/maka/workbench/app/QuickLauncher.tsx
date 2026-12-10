@@ -40,6 +40,8 @@ import {
 } from 'nsh';
 import { Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
 import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand';
+import { registerQuickToolsShortcutReconciler } from './quickToolsSettingsBus';
+import { createShortcutCoordinator, type ShortcutBindingTarget } from './quickToolsSettingsCore';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
@@ -615,6 +617,8 @@ export function Launcher(props: {
         if (!getFallbacks) continue;
         sources.push({
           toolPath: toolStoragePath(attached.tool),
+          packageId: attached.tool.instance.package.id,
+          toolId: attached.tool.id,
           tool: attached,
           fallbacks: (value) => getFallbacks.call(attached.handle, value),
         });
@@ -1541,6 +1545,7 @@ function QuickToolPanel(props: {
   viewId: string;
   params?: unknown;
   back(): void;
+  close(): void;
   enter(entryId: string, query?: string): void;
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
 }) {
@@ -1554,6 +1559,7 @@ function QuickToolPanel(props: {
         {
           params: props.params,
           back: props.back,
+          close: props.close,
           enter: props.enter,
           openSession: props.openSession,
         },
@@ -1677,7 +1683,8 @@ export function QuickLauncher(
       untracked(() => leave());
     }
   });
-  type Panel = { tool: UiContributionRef; viewId: string; params?: unknown };
+  type Panel = { id: number; tool: UiContributionRef; viewId: string; params?: unknown };
+  let panelGeneration = 0;
   const panel = signal<Panel | null>(null);
   const back = () => panel.set(null);
   // Drop open tool panels or settings pages if their tool is disabled or reloaded away.
@@ -1762,19 +1769,18 @@ export function QuickLauncher(
     target: UiContributionRef,
     viewId: string,
     options?: QuickPanelOptions,
-  ) => {
-    void openQuickToolPanel(
+  ): boolean | Promise<boolean> =>
+    openQuickToolPanel(
       target,
       viewId,
       {
         ...surfaceHost,
         canOpen: (current, id) =>
           quick.enabled() && hasActiveTool(current) && hasPanelContribution(current, id),
-        setPanel: (next) => panel.set(next),
+        setPanel: (next) => panel.set({ ...next, id: ++panelGeneration }),
       },
       options,
     );
-  };
   const openToolSession = async (
     target: UiContributionRef,
     sessionId: string,
@@ -1844,6 +1850,10 @@ export function QuickLauncher(
         viewId={current.viewId}
         params={current.params}
         back={back}
+        close={() => {
+          back();
+          void props.close();
+        }}
         enter={(id, text) =>
           batch(() => {
             back();
@@ -1938,45 +1948,91 @@ export function QuickLauncher(
     show(found);
     void frontmost.currentOrCapture().then((app) => usage.record(key, { app }));
   };
-  const register = (shortcut: string, onPress: () => void) => {
-    let active = true;
-    cleanup(() => {
-      active = false;
-      GlobalShortcut.unregister(shortcut);
-    });
-    void (async () => {
-      try {
-        const registered = await GlobalShortcut.register(shortcut, onPress);
-        if (active) commands.registered(shortcut, registered ? null : 'Taken by another app');
-      } catch (reason) {
-        console.warn('Quick tools shortcut registration failed:', reason);
-        if (active) commands.registered(shortcut, 'Could not register shortcut');
-      }
-    })();
+  const shortcutCoordinator = createShortcutCoordinator(GlobalShortcut);
+  const buildShortcutTargets = (
+    enabled: boolean,
+    launcherShortcut: string,
+    commandList: readonly { key: string; shortcut: string }[],
+  ): ShortcutBindingTarget[] => {
+    if (!enabled) return [];
+    const targets: ShortcutBindingTarget[] = [
+      {
+        shortcut: launcherShortcut,
+        field: 'launcherShortcut',
+        ownerId: 'launcher',
+        onPress: toggle,
+      },
+    ];
+    for (const item of commandList) {
+      targets.push({
+        shortcut: item.shortcut,
+        field: `commands.${item.key}.shortcut`,
+        ownerId: `command:${item.key}`,
+        onPress: () => launch(item.key),
+      });
+    }
+    return targets;
   };
+  cleanup(
+    registerQuickToolsShortcutReconciler((next, changedFields) => {
+      const attachedKeys = new Set(untracked(quick.entries).map((item) => item.key));
+      const enabledTools = untracked(() => quick.tools().filter(quick.toolEnabled));
+      const allAttached =
+        untracked(quick.ready) && untracked(quick.attached).length >= enabledTools.length;
+      const commandTargets = Object.entries(next.commands ?? {}).flatMap(([key, choice]) =>
+        choice?.shortcut &&
+        !untracked(() => commands.disabled(key)) &&
+        (!allAttached || attachedKeys.has(key))
+          ? [{ key, shortcut: choice.shortcut }]
+          : [],
+      );
+      const requiredFields =
+        !changedFields || changedFields.has('toolsEnabled') ? undefined : changedFields;
+      return shortcutCoordinator.applyTransactional(
+        buildShortcutTargets(next.toolsEnabled, next.launcherShortcut, commandTargets),
+        (shortcut, problem) => commands.registered(shortcut, problem),
+        requiredFields,
+      );
+    }),
+  );
+  cleanup(() => {
+    void shortcutCoordinator.clearAll();
+  });
   // Only a change of the shortcuts themselves registers them again.
-  const bound = computed(() =>
-    (quick.enabled() ? quick.entries() : [])
+  const bound = computed(() => {
+    if (!quick.enabled()) return '';
+    const enabledTools = quick.tools().filter(quick.toolEnabled);
+    const allAttached = quick.ready() && quick.attached().length >= enabledTools.length;
+    if (!allAttached) {
+      // Keep non-disabled shortcuts registered while newly enabled tool views are still mounting.
+      return commands
+        .boundShortcuts()
+        .map(({ key, shortcut }) => `${shortcut}\t${key}`)
+        .join('\n');
+    }
+    return quick
+      .entries()
       .flatMap(({ key }) => {
         const shortcut = commands.choice(key)?.shortcut;
         return shortcut ? [`${shortcut}\t${key}`] : [];
       })
-      .join('\n'),
-  );
+      .join('\n');
+  });
   effect(() => {
-    const list = bound()
+    if (!quick.enabled() && untracked(props.opened)) {
+      void props.close();
+    }
+    const commandTargets = bound()
       .split('\n')
       .filter(Boolean)
-      .map((line) => line.split('\t') as [string, string]);
-    for (const [shortcut, key] of list) register(shortcut, () => launch(key));
-  });
-  // The whole launcher is off until the user turns it on: no shortcut, no popup.
-  effect(() => {
-    if (!quick.enabled()) {
-      if (untracked(props.opened)) void props.close();
-      return;
-    }
-    register(commands.launcher(), toggle);
+      .map((line) => {
+        const [shortcut, key] = line.split('\t') as [string, string];
+        return { key, shortcut };
+      });
+    void shortcutCoordinator.sync(
+      buildShortcutTargets(quick.enabled(), commands.launcher(), commandTargets),
+      (shortcut, problem) => commands.registered(shortcut, problem),
+    );
   });
   effect(() => {
     if (props.opened() && quick.enabled()) void quick.ensureStarted();
@@ -2054,7 +2110,9 @@ export function QuickLauncher(
                   />
                 }
               >
-                {renderPanel(panel()!)}
+                <Each of={panel() ? [panel()!] : []} key={(current) => String(current.id)}>
+                  {(current) => renderPanel(current())}
+                </Each>
               </If>
             }
           >

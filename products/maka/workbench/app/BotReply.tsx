@@ -44,6 +44,8 @@ import {
 import { botSelectionId, isBotMessageExportable } from './messageExportSelectionCore';
 import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
 import { createMessageSelection } from './messageSelection';
+import { isQuickQaSelectionAvailable } from './quickQaAvailability';
+import { quickQaSelection } from './quickQaSelection';
 import {
   Button,
   C,
@@ -122,6 +124,14 @@ export function BotReply(props: {
                     const copySelection = () => {
                       const passage = selection.current();
                       return passage ? () => copyText(passage) : null;
+                    };
+                    const askQuickQa = () => {
+                      if (!isQuickQaSelectionAvailable()) return null;
+                      const passage = selection.current();
+                      if (!passage || !/\S/.test(passage)) return null;
+                      return () => {
+                        if (quickQaSelection.open(passage)) selection.clear();
+                      };
                     };
                     const initialSeg = seg();
                     const toc =
@@ -241,6 +251,19 @@ export function BotReply(props: {
                               >
                                 <Text style={{ ...captionTextStyle, color: C.text }}>
                                   {tr('Copy selection')}
+                                </Text>
+                              </MenuItem>
+                            </If>
+                            <If when={askQuickQa() !== null}>
+                              <MenuItem
+                                accessibilityLabel={tr('Quick Q&A')}
+                                onSelect={() => askQuickQa()?.()}
+                                style={{ ...menuRowStyle(), minWidth: 160 }}
+                                hoverStyle={menuRowHoverStyle()}
+                                focusStyle={menuRowHoverStyle()}
+                              >
+                                <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  {tr('Quick Q&A')}
                                 </Text>
                               </MenuItem>
                             </If>

@@ -24,13 +24,22 @@ import { InteractionAction } from './InteractionComposer';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { HeroMark } from './QuickBar';
 import { tr } from './locale';
-import type { ConnectRoot } from './rootClient';
+import { SettingsConsentCheck } from './SettingsPage';
+import {
+  defaultConnectionMethod,
+  prepareComputerConnection,
+  type ComputerConnection,
+  type ConnectionMethod,
+} from './computerConnection';
 import type { ProjectCheckout, RootInfo, WslEnvironmentInfo } from './scopedRoots';
 import { errorText, renderText } from './text';
 import {
   Button,
   C,
+  ViewSegment,
+  ViewSegmentGroup,
   bodyTextStyle,
+  captionTextStyle,
   compact,
   controlDisabledStyle,
   controlHoverStyle,
@@ -297,17 +306,38 @@ export function RootEmptyState(props: {
 }
 
 export function ConnectComputer(props: {
-  initial: { rootId?: string; name?: string };
-  connect(input: ConnectRoot): Promise<void>;
+  sshAvailable: boolean;
+  connect(request: ComputerConnection): Promise<void>;
   close(): void;
 }) {
-  const id = signal(props.initial.rootId ?? '');
+  const method = signal(defaultConnectionMethod(props.sshAvailable));
+  const target = signal('');
+  const copyModelConfig = signal(false);
+  const id = signal('');
   const address = signal('');
   const bearer = signal('');
-  const name = signal(props.initial.name ?? '');
+  const name = signal('');
   const busy = signal(false);
   const failure = signal('');
-  const ready = () => id().trim() && address().trim() && bearer().trim();
+  const request = () =>
+    prepareComputerConnection(
+      method() === 'ssh'
+        ? { method: 'ssh', input: { target: target(), copyModelConfig: copyModelConfig() } }
+        : {
+            method: 'server',
+            input: {
+              rootId: id(),
+              endpoint: address(),
+              bearer: bearer(),
+              name: name(),
+            },
+          },
+    );
+  const selectMethod = (next: ConnectionMethod) => {
+    if (busy() || next === method()) return;
+    failure.set('');
+    method.set(next);
+  };
 
   const fieldStyle = () => ({
     height: 32,
@@ -329,16 +359,12 @@ export function ConnectComputer(props: {
   });
 
   const connect = async () => {
-    if (!ready() || busy()) return;
+    const input = request();
+    if (!input || busy()) return;
     busy.set(true);
     failure.set('');
     try {
-      await props.connect({
-        rootId: id().trim(),
-        endpoint: address().trim(),
-        bearer: bearer().trim(),
-        name: name().trim() || undefined,
-      });
+      await props.connect(input);
       bearer.set('');
       props.close();
     } catch (reason) {
@@ -355,53 +381,105 @@ export function ConnectComputer(props: {
       }}
     >
       <DialogHeader title={tr('Connect computer')} />
-      <View style={{ gap: 12 }}>
-        <View style={{ gap: 4 }}>
-          <Text style={labelStyle()}>{tr('Computer name')}</Text>
-          <Input
-            accessibilityLabel={tr('Computer name')}
-            value={name()}
-            onChange={({ value }) => name.set(value)}
-            style={fieldStyle()}
-            focusStyle={{ borderColor: C.accent }}
+      <If when={props.sshAvailable}>
+        <ViewSegmentGroup accessibilityLabel={tr('Connection method')}>
+          <ViewSegment
+            label={tr('SSH')}
+            selected={method() === 'ssh'}
+            disabled={busy()}
+            onPress={() => selectMethod('ssh')}
           />
-        </View>
-        <View style={{ gap: 4 }}>
-          <Text style={labelStyle()}>{tr('Root ID')}</Text>
-          <Input
-            accessibilityLabel={tr('Root ID')}
-            value={id()}
-            onChange={({ value }) => id.set(value)}
-            style={fieldStyle()}
-            focusStyle={{ borderColor: C.accent }}
+          <ViewSegment
+            label={tr('Direct WebSocket')}
+            selected={method() === 'server'}
+            disabled={busy()}
+            onPress={() => selectMethod('server')}
           />
+        </ViewSegmentGroup>
+      </If>
+      <If
+        when={method() === 'server'}
+        else={
+          <View style={{ gap: 12 }}>
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              {tr('Use SSH to add a Linux computer to your Built-in Maka Server.')}
+            </Text>
+            <View style={{ gap: 4 }}>
+              <Text style={labelStyle()}>{tr('SSH target')}</Text>
+              <Input
+                accessibilityLabel={tr('SSH target')}
+                placeholder={tr('SSH alias or user@host')}
+                autoCapitalize="none"
+                autoComplete="off"
+                readonly={busy()}
+                value={target()}
+                onChange={({ value }) => target.set(value)}
+                onSubmit={() => void connect()}
+                style={fieldStyle()}
+                focusStyle={{ borderColor: C.accent }}
+              />
+            </View>
+            <SettingsConsentCheck
+              label={tr('Copy local model configuration and API keys to this computer')}
+              checked={copyModelConfig()}
+              disabled={busy()}
+              onChange={() => copyModelConfig.set(!copyModelConfig())}
+            />
+          </View>
+        }
+      >
+        <View style={{ gap: 12 }}>
+          <View style={{ gap: 4 }}>
+            <Text style={labelStyle()}>{tr('Computer name')}</Text>
+            <Input
+              accessibilityLabel={tr('Computer name')}
+              readonly={busy()}
+              value={name()}
+              onChange={({ value }) => name.set(value)}
+              style={fieldStyle()}
+              focusStyle={{ borderColor: C.accent }}
+            />
+          </View>
+          <View style={{ gap: 4 }}>
+            <Text style={labelStyle()}>{tr('Root ID')}</Text>
+            <Input
+              accessibilityLabel={tr('Root ID')}
+              readonly={busy()}
+              value={id()}
+              onChange={({ value }) => id.set(value)}
+              style={fieldStyle()}
+              focusStyle={{ borderColor: C.accent }}
+            />
+          </View>
+          <View style={{ gap: 4 }}>
+            <Text style={labelStyle()}>{tr('WebSocket endpoint')}</Text>
+            <Input
+              accessibilityLabel={tr('WebSocket endpoint')}
+              placeholder="wss://…"
+              autoCapitalize="none"
+              readonly={busy()}
+              value={address()}
+              onChange={({ value }) => address.set(value)}
+              style={fieldStyle()}
+              focusStyle={{ borderColor: C.accent }}
+            />
+          </View>
+          <View style={{ gap: 4 }}>
+            <Text style={labelStyle()}>{tr('Access token')}</Text>
+            <Input
+              accessibilityLabel={tr('Access token')}
+              masked
+              autoComplete="off"
+              readonly={busy()}
+              value={bearer()}
+              onChange={({ value }) => bearer.set(value)}
+              onSubmit={() => void connect()}
+              style={fieldStyle()}
+              focusStyle={{ borderColor: C.accent }}
+            />
+          </View>
         </View>
-        <View style={{ gap: 4 }}>
-          <Text style={labelStyle()}>{tr('WebSocket endpoint')}</Text>
-          <Input
-            accessibilityLabel={tr('WebSocket endpoint')}
-            placeholder="wss://…"
-            autoCapitalize="none"
-            value={address()}
-            onChange={({ value }) => address.set(value)}
-            style={fieldStyle()}
-            focusStyle={{ borderColor: C.accent }}
-          />
-        </View>
-        <View style={{ gap: 4 }}>
-          <Text style={labelStyle()}>{tr('Access token')}</Text>
-          <Input
-            accessibilityLabel={tr('Access token')}
-            masked
-            autoComplete="off"
-            value={bearer()}
-            onChange={({ value }) => bearer.set(value)}
-            onSubmit={() => void connect()}
-            style={fieldStyle()}
-            focusStyle={{ borderColor: C.accent }}
-          />
-        </View>
-      </View>
+      </If>
       <If when={failure()}>
         <Text
           role="alert"
@@ -414,12 +492,19 @@ export function ConnectComputer(props: {
           {failure()}
         </Text>
       </If>
+      <If when={method() === 'ssh' && failure().includes('Host key verification failed')}>
+        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+          {tr(
+            'First time connecting? Verify the host key with SSH in a terminal, and unlock your key in your SSH agent.',
+          )}
+        </Text>
+      </If>
       <DialogFooter>
         <InteractionAction label={tr('Cancel')} disabled={busy()} onPress={props.close} />
         <InteractionAction
           label={busy() ? tr('Connecting…') : tr('Connect computer')}
           primary
-          disabled={!ready() || busy()}
+          disabled={request() === null || busy()}
           onPress={() => void connect()}
         />
       </DialogFooter>
