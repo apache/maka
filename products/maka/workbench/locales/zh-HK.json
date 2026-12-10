@@ -554,6 +554,15 @@
   "Command shortcut · {command}": "命令快捷鍵 · {command}",
   "Quick launcher shortcut": "快捷啟動器快捷鍵",
   "This request targets another desktop device.": "此請求針對另一部桌面裝置。",
+  "Tab": "跳格字元",
+  "No data rows": "無資料行",
+  "This table file is empty.": "此表格檔案為空。",
+  "View source": "查看原始碼",
+  "Showing the first {rows} rows. Switch to Source to view the full file.": "只顯示前 {rows} 行。切換到原始碼可查看完整檔案。",
+  "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "只顯示前 {cols} 欄（已略過其餘 {omitted} 欄）。切換到原始碼可查看完整檔案。",
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "已達預覽大小上限，只顯示前 {rows} 行。切換到原始碼可查看完整檔案。",
+  "{rows} rows × {cols} columns · {delimiter}": "{rows} 行 × {cols} 欄 · {delimiter}",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分儲存格超出預覽長度上限並已縮短。切換到原始碼可查看完整檔案。",
   "Reset default order": "重設預設次序",
   "No fallback commands.": "暫無可用的回退命令。"
 }
