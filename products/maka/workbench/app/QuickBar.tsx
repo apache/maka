@@ -97,6 +97,8 @@ export function QuickSectionTitle(props: { title: string }) {
         height: QUICK_SECTION_HEIGHT,
         lineHeight: QUICK_SECTION_HEIGHT,
         paddingHorizontal: 8,
+        numberOfLines: 1,
+        textOverflow: 'ellipsis',
       }}
     >
       {props.title}

@@ -91,6 +91,15 @@ import { SettingsButton } from './SettingsPage';
 import { toolStoragePath, type ToolEntry } from './QuickCommands';
 import { entryMatch } from './quick-commands';
 import {
+  buildSearchSections,
+  collectFallbacks,
+  formatFallbackQuery,
+  normalizeFallbackDetail,
+  packLauncherSections,
+  resolveFallbackIcon,
+  type LauncherSection,
+} from './quick-fallbacks';
+import {
   quickPluginName,
   QuickToolSettings,
   createToolNavigation,
@@ -260,12 +269,7 @@ type Row = {
   run(): void;
 };
 
-type Section = {
-  key: string;
-  title: string | null;
-  rows: readonly Row[];
-  start: number;
-};
+type Section = LauncherSection<Row>;
 
 function LauncherRow(props: {
   row: Row;
@@ -278,7 +282,7 @@ function LauncherRow(props: {
   return (
     <QuickRow
       label={[
-        props.row.action,
+        props.row.action === props.row.title ? undefined : props.row.action,
         props.row.title,
         props.row.pluginName,
         props.row.unread ? props.row.detail : undefined,
@@ -598,23 +602,34 @@ export function Launcher(props: {
     }),
   );
   const home = computed(() => query().trim() === '' && props.scope() === null);
-  const fallbacks = computed(() => {
-    const text = query().trim();
-    if (props.scope() !== null || !text) return [];
-    return quick.attached().flatMap(({ tool, handle }) =>
-      (handle.fallbacks?.(text) ?? []).map((fallback) => ({
-        key: `${tool.key}/fallback/${fallback.id}`,
+  const collectedFallbacks = computed(() =>
+    collectFallbacks(
+      quick.attached().map(({ tool, handle }) => ({
+        key: tool.key,
         tool,
-        handle,
-        fallback,
+        defaultIcon: handle.entries()[0]?.icon ?? 'app',
+        fallbacks: handle.fallbacks ? (text) => handle.fallbacks!(text) : undefined,
       })),
-    );
-  });
-  const barFallbacks = computed(() =>
-    fallbacks().filter(({ fallback }) => (fallback.placement ?? 'bar') === 'bar'),
+      query(),
+      props.scope() !== null,
+    ),
   );
-  const modEnterFallback = computed(() =>
-    fallbacks().find(({ fallback }) => fallback.shortcut === 'mod+enter'),
+  const barFallbacks = computed(() => collectedFallbacks().bar);
+  const modEnterFallback = computed(() => collectedFallbacks().modEnter);
+  const rowFallbacks = computed((): Row[] =>
+    collectedFallbacks().row.map((entry) => ({
+      key: entry.key,
+      icon: resolveFallbackIcon(entry.fallback, entry.defaultIcon),
+      title: entry.fallback.title,
+      pluginName: quickPluginName(entry.tool),
+      detail: normalizeFallbackDetail(entry.fallback.detail),
+      action: entry.fallback.title,
+      tool: quick.configurable(entry.tool) ? entry.tool : undefined,
+      run: () => {
+        const text = query().trim();
+        if (text) entry.fallback.run(text);
+      },
+    })),
   );
   const results = (): Row[] => {
     const text = query();
@@ -656,13 +671,9 @@ export function Launcher(props: {
       };
     });
   };
-  const sections = computed(() => {
-    const groups: {
-      key: string;
-      title: string | null;
-      rows: readonly Row[];
-    }[] = home()
-      ? [
+  const sections = computed((): Section[] =>
+    home()
+      ? packLauncherSections([
           {
             key: 'recommended',
             title: tr('Recommended'),
@@ -674,31 +685,14 @@ export function Launcher(props: {
             ),
           },
           { key: 'tools', title: tr('Tools'), rows: entries() },
-        ]
-      : [{ key: 'results', title: null, rows: results() }];
-    let start = 0;
-    return groups.flatMap((group): Section[] => {
-      if (group.rows.length === 0) return [];
-      const section = { ...group, start };
-      start += group.rows.length;
-      return [section];
-    });
-  });
-  const listed = computed(() => sections().flatMap((section) => section.rows));
-  const pinned = computed((): Row | null => {
-    const found = fallbacks().find(({ fallback }) => fallback.placement === 'row');
-    if (!found) return null;
-    return {
-      key: found.key,
-      icon: found.handle.entries()[0]?.icon ?? 'app',
-      title: found.fallback.title,
-      pluginName: quickPluginName(found.tool),
-      action: found.fallback.title,
-      tool: quick.configurable(found.tool) ? found.tool : undefined,
-      run: () => found.fallback.run(query().trim()),
-    };
-  });
-  const rows = computed(() => [...listed(), ...(pinned() ? [pinned()!] : [])]);
+        ])
+      : buildSearchSections({
+          results: results(),
+          fallbacks: rowFallbacks(),
+          fallbackTitle: tr('Use "{query}" with…', { query: formatFallbackQuery(query()) }),
+        }),
+  );
+  const rows = computed(() => sections().flatMap((section) => section.rows));
   const selected = computed(() => selectedRowIndex(rows(), selection()));
   const select = (index: number) => {
     const row = rows()[index];
@@ -1322,24 +1316,6 @@ export function Launcher(props: {
                 )}
               </Each>
             </Scroll>
-            <If when={pinned() !== null}>
-              <View
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 4,
-                  borderTopWidth: sections().length ? lineWidth() : 0,
-                  borderTopColor: C.lineSoft,
-                }}
-              >
-                <LauncherRow
-                  row={pinned()!}
-                  shortcut={menuOpen() ? undefined : shortcut(listed().length)}
-                  selected={selected() === listed().length}
-                  pressed={refocus}
-                  activate={executeRow}
-                />
-              </View>
-            </If>
           </View>
           <If when={previewer() !== undefined}>
             <ResultPreview value={preview()} />

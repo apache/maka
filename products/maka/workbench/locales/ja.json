@@ -3704,6 +3704,7 @@
   "Usage limit": "利用上限",
   "Usage limits": "利用上限",
   "Usage limits unavailable": "利用上限を取得できません",
+  "Use \"{query}\" with…": "「{query}」を次で使用…",
   "Use 90% ({count})": "90% を使用（{count}）",
   "Use 90% compaction threshold ({count} tokens)": "90% の圧縮しきい値を使用（{count} トークン）",
   "Use Host default": "ホストのデフォルトを使用",
