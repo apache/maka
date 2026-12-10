@@ -59,6 +59,8 @@ pub struct CompanionDeviceJoin {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JoinServer {
     pub server_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
     pub invite: String,
     pub name: Option<String>,
     pub trust: ServerTrust,
@@ -78,6 +80,8 @@ pub struct JoinedServer {
     pub root_id: maka_remote_pairing::directory::RegisteredRootId,
     pub peer_id: maka_remote_pairing::directory::ServerPeerId,
     pub server_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
     pub relay_urls: Vec<maka_remote_pairing::RelayEndpoint>,
     pub mirror_enabled: bool,
     pub config_sync_enabled: bool,
@@ -134,6 +138,8 @@ fn default_invite_max_uses() -> u32 {
 pub struct BuiltinServerInvite {
     pub instance_id: String,
     pub server_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
     pub local_api_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_web_url: Option<String>,
@@ -176,6 +182,10 @@ pub struct BuiltinServerConfig {
     pub bind_ip: Option<String>,
     #[serde(default)]
     pub advertise_host: Option<String>,
+    /// Additional reachable hostnames or IPs (e.g. userspace VPN IP or public domain)
+    /// embedded in auto-generated TLS SANs and multi-channel invitations.
+    #[serde(default)]
+    pub extra_hosts: Vec<String>,
     #[serde(default)]
     pub allow_insecure_http: bool,
     #[serde(default)]
@@ -211,6 +221,7 @@ impl Default for BuiltinServerConfig {
             bind_mode: BuiltinServerBindMode::Network,
             bind_ip: None,
             advertise_host: None,
+            extra_hosts: Vec::new(),
             allow_insecure_http: false,
             quic_port: None,
             tls_cert_path: None,
@@ -244,6 +255,23 @@ pub enum BuiltinServerBlockedReason {
     CliOverride,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuiltinServerAddressKind {
+    Lan,
+    Vpn,
+    Public,
+    Custom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinServerAddress {
+    pub host: String,
+    pub url: String,
+    pub kind: BuiltinServerAddressKind,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuiltinServerStatus {
@@ -257,6 +285,8 @@ pub struct BuiltinServerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_api_url: Option<String>,
     pub server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachable_addresses: Vec<BuiltinServerAddress>,
     pub cert_sha256: Option<String>,
     pub admin_token: Option<String>,
     pub error: Option<String>,

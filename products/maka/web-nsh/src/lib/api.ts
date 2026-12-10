@@ -65,6 +65,7 @@ export interface DirectorySnapshot {
 
 export interface IssuedInvite {
   serverUrl: string;
+  serverUrls?: string[];
   token: string;
   certSha256?: string | null;
   role: 'host' | 'device' | 'any';
