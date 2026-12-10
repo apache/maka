@@ -31,6 +31,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod blocks;
 pub(in crate::maka_server) mod storage;
 mod transcript;
 
@@ -419,7 +420,7 @@ impl Store {
 }
 
 fn open_database(path: &Path) -> Result<Connection> {
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
     let open = || -> rusqlite::Result<Option<Connection>> {
         let db = Connection::open(path)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
@@ -452,8 +453,12 @@ fn open_database(path: &Path) -> Result<Connection> {
     db.pragma_update(None, "journal_mode", "DELETE")?;
     db.pragma_update(None, "foreign_keys", true)?;
     db.pragma_update(None, "secure_delete", true)?;
+    db.pragma_update(None, "temp_store", "FILE")?;
+    db.pragma_update(None, "cache_size", -16384)?;
     let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
     if version != VERSION {
+        db.pragma_update(None, "page_size", 16384)?;
+        db.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         let tx = db.transaction()?;
         tx.execute_batch(include_str!("mirror/schema.sql"))?;
         tx.commit()?;
@@ -554,6 +559,7 @@ pub(in crate::maka_server) fn apply_push(
             if previous_cursor != current {
                 return Ok(MirrorPushed::CursorMismatch { cursor: current });
             }
+            blocks::delete_root_fts(db, root)?;
             let removed = db.execute("DELETE FROM mirror_roots WHERE root_id=?1", [root])?;
             db.execute(
                 "INSERT INTO mirror_roots (root_id,synced_cursor,last_synced_at_ms,mirror_enabled,list_revision)
@@ -618,12 +624,15 @@ fn advance_list_revision(db: &Connection, root: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn session_row_id(db: &Connection, root: &str, session: &str) -> DbResult<Option<i64>> {
+    Ok(db
+        .prepare_cached("SELECT id FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
+        .query_row(params![root, session], |row| row.get::<_, i64>(0))
+        .optional()?)
+}
+
 fn session_exists(db: &Connection, root: &str, session: &str) -> DbResult<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mirror_sessions WHERE root_id=?1 AND session_id=?2)",
-        params![root, session],
-        |row| row.get::<_, bool>(0),
-    )?)
+    Ok(session_row_id(db, root, session)?.is_some())
 }
 
 fn apply_removals(
@@ -634,6 +643,7 @@ fn apply_removals(
 ) -> DbResult<bool> {
     let mut list_changed = false;
     for session in removed_session_ids {
+        blocks::delete_session_fts(db, root, &session)?;
         list_changed |= db
             .prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
             .execute(params![root, session])?
@@ -713,6 +723,7 @@ fn apply_delta(
             session.updated_at_ms,
             now,
         ) {
+            blocks::delete_session_fts(db, root, &session.session_id)?;
             let deleted = db
                 .prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
                 .execute(params![root, session.session_id])?
@@ -750,39 +761,26 @@ fn apply_delta(
             session.kind as u8, session.activity as u8, session.archived, session.updated_at_ms])? != 0;
     }
     if let Some(history) = delta.history {
-        let present = session_exists(db, root, &history.session_id)?;
-        if !present {
-            if !has_filters {
-                return Err(Error::Invalid("mirror session does not exist"));
+        match session_row_id(db, root, &history.session_id)? {
+            None => {
+                if !has_filters {
+                    return Err(Error::Invalid("mirror session does not exist"));
+                }
             }
-        } else {
-            let mut history_changed = false;
-            for MirrorMessagePart { message, offset } in history.messages {
-                history_changed |= db.prepare_cached(
-                    "INSERT INTO mirror_messages (root_id,session_id,sequence,source_message_id,body_offset,role,body_text,created_at_ms)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-                     ON CONFLICT(root_id,session_id,sequence) DO UPDATE SET
-                         source_message_id=excluded.source_message_id,body_offset=excluded.body_offset,
-                         role=excluded.role,body_text=excluded.body_text,created_at_ms=excluded.created_at_ms
-                     WHERE source_message_id!=excluded.source_message_id OR body_offset!=excluded.body_offset
-                        OR body_text!=excluded.body_text OR role!=excluded.role
-                        OR created_at_ms IS NOT excluded.created_at_ms",
-                )?.execute(params![root, history.session_id, message.sequence, message.message_id, offset, message.role,
-                    message.body_text, message.created_at_ms])? != 0;
-            }
-            if let Some(after) = history.truncate_after {
-                history_changed |= db.prepare_cached(
-                    "DELETE FROM mirror_messages WHERE root_id=?1 AND session_id=?2 AND sequence>?3",
-                )?
-                .execute(params![root, history.session_id, after])?
-                    != 0;
-            }
-            if history_changed {
-                db.prepare_cached(
-                    "UPDATE mirror_sessions SET history_revision=lower(hex(randomblob(16)))
-                     WHERE root_id=?1 AND session_id=?2",
-                )?
-                .execute(params![root, history.session_id])?;
+            Some(sid) => {
+                let history_changed = blocks::upsert_history_parts(
+                    db,
+                    sid,
+                    history.messages,
+                    history.truncate_after,
+                )?;
+                if history_changed {
+                    db.prepare_cached(
+                        "UPDATE mirror_sessions SET history_revision=lower(hex(randomblob(16)))
+                         WHERE id=?1",
+                    )?
+                    .execute([sid])?;
+                }
             }
         }
     }
@@ -1041,31 +1039,90 @@ pub(in crate::maka_server) fn search(
     hosts: Vec<MirrorHost>,
 ) -> DbResult<MirrorSearch> {
     let coverage = coverage(db, hosts)?;
+    // FTS5 `detail=none` rejects multi-token phrase queries, so split on unicode61
+    // token boundaries before quoting each term.
     let literal = query
-        .split(|character: char| character.is_whitespace() || character.is_control())
+        .split(|character: char| !character.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" AND ");
     let mut hits = Vec::new();
+    let max_hits = limit(requested_limit) as usize;
     if !literal.is_empty() {
+        let terms = blocks::query_terms(query);
         let mut statement = db.prepare_cached(
-            "SELECT f.root_id,f.session_id,s.kind,s.title,snippet(mirror_messages_fts,-1,'[',']','…',24)
-             FROM mirror_messages_fts f JOIN mirror_sessions s USING(root_id,session_id)
+            "SELECT rowid FROM mirror_messages_fts
              WHERE mirror_messages_fts MATCH ?1
-             ORDER BY rank,f.rowid LIMIT ?2",
+             ORDER BY rank, rowid",
         )?;
-        let mut rows = statement.query(params![literal, limit(requested_limit)])?;
-        while let Some(row) = rows.next()? {
-            let root: String = row.get(0)?;
-            if let Some(source) = coverage.get(&root) {
-                hits.push(MirrorSearchHit {
-                    root_id: source.root_id.clone(),
-                    session_id: row.get(1)?,
-                    kind: session_kind(row.get(2)?)?,
-                    title: row.get(3)?,
-                    snippet: row.get(4)?,
-                });
+        let mut rows = statement.query([literal])?;
+        while hits.len() < max_hits
+            && let Some(row) = rows.next()?
+        {
+            let rowid: i64 = row.get(0)?;
+            if rowid < 0 {
+                let sid = -rowid;
+                let Some((root, session_id, kind, title)) = db
+                    .prepare_cached(
+                        "SELECT root_id, session_id, kind, title FROM mirror_sessions WHERE id=?1",
+                    )?
+                    .query_row([sid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, u8>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                    .optional()?
+                else {
+                    continue;
+                };
+                if let Some(source) = coverage.get(&root) {
+                    let snippet = blocks::build_snippet(&title, &terms);
+                    hits.push(MirrorSearchHit {
+                        root_id: source.root_id.clone(),
+                        session_id,
+                        kind: session_kind(kind)?,
+                        title,
+                        snippet,
+                    });
+                }
+            } else {
+                let Some((root, session_id, kind, title, encoding, logical_bytes, payload)) = db
+                    .prepare_cached(
+                        "SELECT s.root_id, s.session_id, s.kind, s.title, b.encoding, b.logical_bytes, b.payload
+                         FROM mirror_message_blocks b
+                         JOIN mirror_sessions s ON s.id = b.session_row_id
+                         WHERE b.id = ?1",
+                    )?
+                    .query_row([rowid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, u8>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                            r.get::<_, Vec<u8>>(6)?,
+                        ))
+                    })
+                    .optional()?
+                else {
+                    continue;
+                };
+                if let Some(source) = coverage.get(&root) {
+                    let parts = blocks::decode_block(payload, encoding, logical_bytes)?;
+                    let snippet = blocks::snippet_from_parts(&parts, &terms);
+                    hits.push(MirrorSearchHit {
+                        root_id: source.root_id.clone(),
+                        session_id,
+                        kind: session_kind(kind)?,
+                        title,
+                        snippet,
+                    });
+                }
             }
         }
     }

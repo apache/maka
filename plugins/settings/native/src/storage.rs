@@ -361,6 +361,9 @@ fn is_contents_storage_object(name: &str) -> bool {
     name == "contents"
         || name.starts_with("sqlite_autoindex_contents")
         || name == "content_payload_sizes"
+        || name == "content_packs"
+        || name == "contents_pack_id"
+        || name == "content_pack_state"
 }
 
 fn should_measure_dbstat_table(name: &str) -> bool {

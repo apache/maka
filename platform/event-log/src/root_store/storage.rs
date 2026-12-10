@@ -43,9 +43,10 @@ use std::{
 };
 
 const DEFAULT_COMPACT_BATCHES: usize = 64;
-const DEFAULT_COMPACT_RELEASE_LIMIT: usize = 256;
-const DEFAULT_COMPACT_VACUUM_STEPS: usize = 32;
-const DEFAULT_COMPACT_VACUUM_PAGES: u32 = 512;
+const DEFAULT_COMPACT_RELEASE_LIMIT: usize = 1024;
+const DEFAULT_COMPACT_VACUUM_STEPS: usize = 256;
+const DEFAULT_COMPACT_VACUUM_PAGES: u32 = 8192;
+const DEFAULT_COMPACT_PACK_STEPS: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -285,6 +286,23 @@ impl RootStore {
                 break;
             }
             released_content_rows = released_content_rows.saturating_add(deleted);
+        }
+
+        for _ in 0..DEFAULT_COMPACT_PACK_STEPS {
+            let report = self
+                .log
+                .connection
+                .run(|connection| {
+                    crate::content::packs::pack_one_step_sync(
+                        connection,
+                        crate::content::packs::PACK_MIN_ROWS_COMPACT,
+                        crate::content::packs::PACK_MIN_LOGICAL_COMPACT,
+                    )
+                })
+                .await?;
+            if report.done {
+                break;
+            }
         }
 
         let mut vacuumed_pages = 0u64;

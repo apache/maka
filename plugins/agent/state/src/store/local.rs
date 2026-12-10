@@ -236,7 +236,7 @@ fn target_has_local_result(c: &Connection, run: RunId, fact: &Fact) -> Result<bo
         Fact::LocalToolReturned { tool, .. } => {
             let body: Option<String> = c
                 .query_row(
-                    "SELECT body FROM agent_tools WHERE run=? AND key=?",
+                    "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
                     params![run.to_string(), crate::fold::tool_key(tool)],
                     |row| row.get(0),
                 )

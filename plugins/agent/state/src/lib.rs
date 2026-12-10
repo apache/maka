@@ -24,12 +24,14 @@ pub mod cells;
 pub mod computer;
 pub mod cross_root;
 pub mod diagnostics;
+mod ephemeral_prompts;
 pub mod external_effects;
 pub mod external_publication;
 pub mod external_steering;
 pub mod fold;
 pub mod interactions;
 pub mod memory;
+mod migrate_v90;
 mod namespace;
 pub mod operation;
 pub mod queue;
@@ -561,6 +563,27 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         sql: include_str!("../migrations/0087_archive_former_bot_descendants.sql"),
         configure: None,
         data: Some(migrate_archive_former_bot_descendants),
+    },
+    maka_event_log::migration::Migration {
+        version: 88,
+        description: "reclaim ephemeral step-preparation FrozenPrompt blobs on terminated runs",
+        sql: include_str!("../migrations/0088_reclaim_ephemeral_prompts.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(ephemeral_prompts::migrate_reclaim_all_terminated),
+    },
+    maka_event_log::migration::Migration {
+        version: 89,
+        description: "compress agent_recall_messages payloads and compact FTS5 gram tokens",
+        sql: include_str!("../migrations/0089_compress_recall_store.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(recall::migrate_v89::run),
+    },
+    maka_event_log::migration::Migration {
+        version: 90,
+        description: "drop redundant indexes and compress agent_tools and agent_attempts",
+        sql: include_str!("../migrations/0090_normalize_runtime_storage.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(migrate_v90::migrate_normalize_runtime_storage),
     },
 ];
 

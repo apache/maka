@@ -82,7 +82,7 @@ impl Query for Read {
 
     fn execute(self, c: &Connection) -> Result<Inspection, StoreError> {
         let (tail, missing_admission): (Option<i64>, bool) = c.query_row(
-            "SELECT MAX((SELECT f.sequence FROM agent_facts f INDEXED BY agent_facts_diagnostics_tail WHERE f.run=s.run ORDER BY f.revision DESC LIMIT 1)),COALESCE(MAX(NOT EXISTS(SELECT 1 FROM agent_facts a WHERE a.run=s.run AND a.revision=1)),0) FROM agent_run_specs s INDEXED BY agent_run_specs_session WHERE s.session=?",
+            "SELECT MAX((SELECT f.sequence FROM agent_facts f WHERE f.run=s.run ORDER BY f.revision DESC LIMIT 1)),COALESCE(MAX(NOT EXISTS(SELECT 1 FROM agent_facts a WHERE a.run=s.run AND a.revision=1)),0) FROM agent_run_specs s INDEXED BY agent_run_specs_session WHERE s.session=?",
             [&self.session],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;

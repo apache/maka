@@ -54,6 +54,10 @@
         "version": 85,
         "sha384": "48c512fcf85106aabc0f9fb75e3cbfb1fcfc53f3b4d5cbe56f32a98c604c659cd46c04288f0da7d0572dbc3b8990ee95"
       },
+      "platform/event-log/migrations/0091_content_packs.sql": {
+        "version": 91,
+        "sha384": "f12a51626225340cc94687c55c377dacd4e9b8a88abe8f6aa351782f9c29e71252f9335b1807f08474f7198aa90483b0"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"
@@ -345,6 +349,18 @@
       "plugins/agent/state/migrations/0087_archive_former_bot_descendants.sql": {
         "version": 87,
         "sha384": "f699d2dea911d536efacfc4e20b80a90d0cb7d10aa6ef6e3e2f88950a81a0a9d92e908de027aaebdea3da543f3de5fec"
+      },
+      "plugins/agent/state/migrations/0088_reclaim_ephemeral_prompts.sql": {
+        "version": 88,
+        "sha384": "7d761dc51f3b9384fd55851bcb21d69ab7d17dc9991d4b4a9c305ebc78bbe916feee80cbf9cf71d29072f6dfd70b4f8a"
+      },
+      "plugins/agent/state/migrations/0089_compress_recall_store.sql": {
+        "version": 89,
+        "sha384": "083d49b1b628d18ddb6606f7b6037e11d4546dc927de3e0223bd760b6dd7d13a8accb08e98bcd0899270d2b712a61601"
+      },
+      "plugins/agent/state/migrations/0090_normalize_runtime_storage.sql": {
+        "version": 90,
+        "sha384": "fc944d08af52a398c542237808b4a35dcec2b7da9b6096faf1fbded422615ab870fdada0ccb1f989d9bf0490259c2a18"
       }
     },
     "checkpoint-repository": {

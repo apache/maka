@@ -79,6 +79,7 @@ enum StepAction {
     Done,
     Continue,
     Recompress(crate::content::RecompressCandidates),
+    Pack(crate::content::packs::PackCandidates),
 }
 
 async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, crate::StoreError> {
@@ -96,7 +97,7 @@ async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, 
                     rusqlite::TransactionBehavior::Immediate,
                 )?;
                 tx.execute(
-                    "WITH batch AS MATERIALIZED (SELECT content_id FROM pending_content_releases ORDER BY content_id LIMIT 128)
+                    "WITH batch AS MATERIALIZED (SELECT content_id FROM pending_content_releases ORDER BY content_id LIMIT 512)
                      DELETE FROM pending_content_releases WHERE content_id IN (SELECT content_id FROM batch)",
                     [],
                 )?;
@@ -110,7 +111,7 @@ async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, 
                 if mode != 2 {
                     return Err(crate::StoreError::UnsupportedDatabase);
                 }
-                incremental_vacuum(connection, 512)?;
+                incremental_vacuum(connection, 2048)?;
                 let remaining: i64 =
                     connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
                 if remaining < free {
@@ -118,14 +119,42 @@ async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, 
                 }
             }
             match fetch_recompress_candidates(connection, RECOMPRESS_DEFAULT_BATCH_BYTES)? {
-                Some(candidates) => Ok(StepAction::Recompress(candidates)),
+                Some(candidates) => return Ok(StepAction::Recompress(candidates)),
+                None => {}
+            }
+            if crate::content::packs::sweep_orphan_packs(connection)? > 0 {
+                return Ok(StepAction::Continue);
+            }
+            match crate::content::packs::fetch_pack_candidates(
+                connection,
+                crate::content::packs::PACK_MIN_ROWS_BACKGROUND,
+                crate::content::packs::PACK_MIN_LOGICAL_BACKGROUND,
+            )? {
+                Some(candidates) => Ok(StepAction::Pack(candidates)),
                 None => Ok(StepAction::Done),
             }
         })
         .await?;
 
-    let StepAction::Recompress(candidates) = action else {
-        return Ok(matches!(action, StepAction::Continue));
+    let candidates = match action {
+        StepAction::Recompress(candidates) => candidates,
+        StepAction::Pack(candidates) => {
+            let advance_cursor = candidates.next_cursor;
+            let prepared = tokio::task::spawn_blocking(move || {
+                crate::content::packs::build_pack(candidates)
+            })
+            .await
+            .map_err(|err| crate::StoreError::Io(std::io::Error::other(err)))??;
+            let report = log
+                .connection
+                .run(move |connection| {
+                    crate::content::packs::apply_pack(connection, prepared, advance_cursor)
+                })
+                .await?;
+            return Ok(!report.done || report.packed_rows > 0);
+        }
+        StepAction::Continue => return Ok(true),
+        StepAction::Done => return Ok(false),
     };
 
     // Compress outside the SQLite writer actor so live reads/writes never stall.

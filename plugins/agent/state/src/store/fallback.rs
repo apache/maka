@@ -88,7 +88,7 @@ impl Query for ReadFallback {
         let revision = revision
             .filter(|r| *r > 0)
             .ok_or_else(|| invalid("compaction fallback Run projection is missing"))?;
-        let tail:Option<(i64,u32)>=c.query_row("SELECT revision,schema_version FROM agent_facts INDEXED BY agent_facts_diagnostics_tail WHERE run=? ORDER BY revision DESC LIMIT 1",[self.0.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let tail:Option<(i64,u32)>=c.query_row("SELECT revision,schema_version FROM agent_facts WHERE run=? ORDER BY revision DESC LIMIT 1",[self.0.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if tail != Some((revision, SCHEMA_VERSION)) {
             return Err(invalid(
                 "compaction fallback Run projection is not at its canonical head",
@@ -760,7 +760,7 @@ impl Query for ReadProgress {
     type Output = Option<FactId>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let view = sql::load(c, self.0, &[], false)?;
-        let tail: (i64, u32) = c.query_row("SELECT revision,schema_version FROM agent_facts INDEXED BY agent_facts_diagnostics_tail WHERE run=? ORDER BY revision DESC LIMIT 1",[self.0.to_string()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let tail: (i64, u32) = c.query_row("SELECT revision,schema_version FROM agent_facts WHERE run=? ORDER BY revision DESC LIMIT 1",[self.0.to_string()],|r|Ok((r.get(0)?,r.get(1)?)))?;
         if tail.0 <= 0 || tail.0 as u64 != view.revision || tail.1 != SCHEMA_VERSION {
             return Err(invalid(
                 "compaction progress projection is not at its actual canonical head",
@@ -974,7 +974,7 @@ pub(crate) fn progress_in_snapshot(
                     {
                         (attempt.step, attempt.semantic, attempt.has_tools)
                     } else {
-                        let (step,semantic,tools):(String,bool,bool)=c.query_row("SELECT json_extract(body,'$.step'),json_extract(body,'$.semantic'),json_extract(body,'$.hasTools') FROM agent_attempts WHERE run=? AND key=?",params![view.run.to_string(),marker.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+                        let (step,semantic,tools):(String,bool,bool)=c.query_row("SELECT json_extract(doc,'$.step'),json_extract(doc,'$.semantic'),json_extract(doc,'$.hasTools') FROM (SELECT jsonb(maka_content_text(body,body_encoding)) AS doc FROM agent_attempts WHERE run=? AND key=?)",params![view.run.to_string(),marker.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
                         (
                             serde_json::from_value(serde_json::Value::String(step))?,
                             semantic,

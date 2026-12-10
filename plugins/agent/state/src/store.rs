@@ -1979,7 +1979,7 @@ impl Query for RunToolReturned {
         let run = self.run.to_string();
         let direct: bool = c
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM agent_tools WHERE run=?1 AND pending=0 AND json_extract(body,'$.accepted.outcome.kind') IN ('succeeded','failed') AND json_extract(body,'$.call.name') NOT IN (SELECT value FROM json_each(?2)) AND (?3 IS NULL OR json_extract(body,'$.key.attempt')<>?3))",
+                "SELECT EXISTS(SELECT 1 FROM (SELECT jsonb(maka_content_text(body,body_encoding)) AS doc FROM agent_tools WHERE run=?1 AND pending=0) WHERE json_extract(doc,'$.accepted.outcome.kind') IN ('succeeded','failed') AND json_extract(doc,'$.call.name') NOT IN (SELECT value FROM json_each(?2)) AND (?3 IS NULL OR json_extract(doc,'$.key.attempt')<>?3))",
             )?
             .query_row(
                 rusqlite::params![run, serde_json::to_string(&self.except)?, self.current],

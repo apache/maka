@@ -160,7 +160,7 @@ fn run_fact_through(
     bound: u64,
 ) -> Result<Option<(u64, u64)>, StoreError> {
     let mut seek = c.prepare_cached(
-        "SELECT sequence,revision FROM agent_facts INDEXED BY agent_facts_diagnostics_tail WHERE run=? ORDER BY revision DESC LIMIT 1",
+        "SELECT sequence,revision FROM agent_facts WHERE run=? ORDER BY revision DESC LIMIT 1",
     )?;
     let Some((sequence, revision)) = seek
         .query_row([run], |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)))
@@ -174,7 +174,7 @@ fn run_fact_through(
     // Revisions are contiguous and their canonical sequences increase.
     // Old cuts must not scan an arbitrarily long future tail of this Run.
     let mut point = c.prepare_cached(
-        "SELECT sequence FROM agent_facts INDEXED BY agent_facts_diagnostics_tail WHERE run=? AND revision=?",
+        "SELECT sequence FROM agent_facts WHERE run=? AND revision=?",
     )?;
     let (mut low, mut high, mut selected) = (1, revision, None);
     while low <= high {
@@ -1150,7 +1150,36 @@ fn index_refs(
             if request.schema_version != SCHEMA_VERSION || request.step != *step {
                 return Err(invalid("original Step request schema/identity differs"));
             }
-            references.extend(request.content_refs().into_iter().cloned());
+            references.extend(request.durable_content_refs().into_iter().cloned());
+            let terminated: bool = c
+                .prepare_cached("SELECT terminal IS NOT NULL FROM agent_runs WHERE run=?1")?
+                .query_row([record.run.to_string()], |r| r.get(0))
+                .optional()?
+                .unwrap_or(false);
+            if !terminated {
+                references.extend(request.ephemeral_prompt_refs().iter().cloned());
+            } else {
+                // Rebuilding history on a terminated Run skips already-reclaimed ephemeral
+                // FrozenPrompt chunks while still retaining any still-pinned refs (e.g. an
+                // active unconsumed proactive_summary step).
+                let run_id = record.run.to_string();
+                let mut check = c.prepare_cached(
+                    "SELECT 1 FROM agent_run_content p JOIN contents b ON b.id=p.content_id
+                     WHERE p.run=?1 AND b.content_sha256=?2 AND COALESCE(b.logical_bytes,length(b.payload))=?3",
+                )?;
+                for reference in request.ephemeral_prompt_refs() {
+                    if check
+                        .query_row(
+                            params![&run_id, &reference.digest, bind_u64(reference.bytes)?],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some()
+                    {
+                        references.push(reference.clone());
+                    }
+                }
+            }
         }
         Fact::ContextCompacted { baseline } => {
             let compacted: maka_agent_facts::context::CompactedContext =

@@ -43,10 +43,13 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(crate) mod packs;
+
 pub const ENCODING_RAW: i64 = 0;
 pub const ENCODING_ZSTD: i64 = 1;
 pub const ENCODING_ZSTD_SEEKABLE: i64 = 2;
 pub const ENCODING_ZSTD_DICT_V1: i64 = 3;
+pub use packs::ENCODING_PACKED;
 pub const DICT_MIN_BYTES: usize = 128;
 pub const DICT_MAX_BYTES: usize = 4 * 1024;
 pub const COMPRESS_THRESHOLD_BYTES: usize = 256;
@@ -270,6 +273,34 @@ pub struct EncodedContent<'a> {
 /// - `256 B..=64 KiB`: single zstd frame (`ENCODING_ZSTD`) if strictly smaller, else raw.
 /// - `> 64 KiB`: independent `64 KiB` zstd frames + standard Zstd Seekable Format footer
 ///   (`ENCODING_ZSTD_SEEKABLE`) if strictly smaller, else raw.
+/// Compress bytes into a single solid zstd frame at the requested level without 64 KiB
+/// frame resets, preserving raw bytes when below COMPRESS_THRESHOLD_BYTES or incompressible.
+pub fn encode_solid(bytes: &[u8], level: i32) -> Result<EncodedContent<'_>, StoreError> {
+    if bytes.len() < COMPRESS_THRESHOLD_BYTES {
+        return Ok(EncodedContent {
+            payload: Cow::Borrowed(bytes),
+            encoding: ENCODING_RAW,
+            logical_bytes: None,
+        });
+    }
+    let logical = i64::try_from(bytes.len())
+        .map_err(|_| StoreError::InvalidTransition("content byte length overflow".into()))?;
+    let compressed = zstd::bulk::compress(bytes, level)?;
+    if compressed.len() < bytes.len() {
+        Ok(EncodedContent {
+            payload: Cow::Owned(compressed),
+            encoding: ENCODING_ZSTD,
+            logical_bytes: Some(logical),
+        })
+    } else {
+        Ok(EncodedContent {
+            payload: Cow::Borrowed(bytes),
+            encoding: ENCODING_RAW,
+            logical_bytes: None,
+        })
+    }
+}
+
 pub fn encode(bytes: &[u8]) -> Result<EncodedContent<'_>, StoreError> {
     if bytes.len() < DICT_MIN_BYTES {
         return Ok(EncodedContent {
@@ -800,6 +831,10 @@ fn decode_zstd_dict_v1(payload: &[u8], expected_len: Option<usize>) -> io::Resul
     Ok(out)
 }
 
+pub(crate) fn decode_zstd_into(compressed: &[u8], out: &mut [u8]) -> io::Result<usize> {
+    with_decompressor(|decompressor| decompressor.decompress_to_buffer(compressed, out))
+}
+
 fn decode_payload(
     payload: &[u8],
     encoding: i64,
@@ -881,8 +916,10 @@ pub fn decode_inline_text(value: ValueRef<'_>, encoding: i64) -> Result<String, 
 /// Safe to call multiple times on the same connection.
 pub fn register_sql_functions(connection: &rusqlite::Connection) -> Result<(), StoreError> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    let pack_reader_bytes = Arc::new(packs::PackReader::for_connection(connection));
+    let pack_reader_text = Arc::clone(&pack_reader_bytes);
 
-    connection.create_scalar_function("maka_content_bytes", 2, flags, |ctx| {
+    connection.create_scalar_function("maka_content_bytes", 2, flags, move |ctx| {
         let encoding = ctx.get::<Option<i64>>(1)?;
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
@@ -890,6 +927,12 @@ pub fn register_sql_functions(connection: &rusqlite::Connection) -> Result<(), S
                 Some(ENCODING_RAW) => Ok(Value::Blob(bytes.to_vec())),
                 Some(enc @ (ENCODING_ZSTD | ENCODING_ZSTD_SEEKABLE | ENCODING_ZSTD_DICT_V1)) => {
                     let decoded = decode_payload(bytes, enc, None)
+                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                    Ok(Value::Blob(decoded))
+                }
+                Some(ENCODING_PACKED) => {
+                    let decoded = pack_reader_bytes
+                        .decode_slice(bytes)
                         .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
                     Ok(Value::Blob(decoded))
                 }
@@ -921,7 +964,7 @@ pub fn register_sql_functions(connection: &rusqlite::Connection) -> Result<(), S
         }
     })?;
 
-    connection.create_scalar_function("maka_content_text", 2, flags, |ctx| {
+    connection.create_scalar_function("maka_content_text", 2, flags, move |ctx| {
         let encoding = ctx.get::<Option<i64>>(1)?;
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
@@ -936,6 +979,17 @@ pub fn register_sql_functions(connection: &rusqlite::Connection) -> Result<(), S
                 }
                 Some(enc @ (ENCODING_ZSTD | ENCODING_ZSTD_SEEKABLE | ENCODING_ZSTD_DICT_V1)) => {
                     let decoded = decode_payload(bytes, enc, None)
+                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                    let text = String::from_utf8(decoded).map_err(|err| {
+                        rusqlite::Error::UserFunctionError(
+                            io::Error::new(io::ErrorKind::InvalidData, err).into(),
+                        )
+                    })?;
+                    Ok(Value::Text(text))
+                }
+                Some(ENCODING_PACKED) => {
+                    let decoded = pack_reader_text
+                        .decode_slice(bytes)
                         .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
                     let text = String::from_utf8(decoded).map_err(|err| {
                         rusqlite::Error::UserFunctionError(
@@ -1061,6 +1115,16 @@ pub fn read(
                     )
                 })?;
             Ok(decode_single_frame_cached(&payload, encoding, Some(expected))?.to_vec())
+        }
+        ENCODING_PACKED => {
+            let expected = logical_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidTransition(
+                        "packed content row missing valid logical_bytes".into(),
+                    )
+                })?;
+            packs::decode_packed_with_conn(connection, &payload, Some(expected))
         }
         _ => decode(payload, encoding, logical_bytes),
     })
@@ -1258,7 +1322,7 @@ pub fn open_by_id<'c>(
 ) -> Result<ContentReader<'c>, StoreError> {
     let (encoding, payload, logical_bytes): (i64, Option<Vec<u8>>, Option<i64>) = connection
         .prepare_cached(
-            "SELECT encoding, CASE WHEN encoding IN (1, 3) THEN payload ELSE NULL END, logical_bytes FROM contents WHERE id = ?1",
+            "SELECT encoding, CASE WHEN encoding IN (1, 3, 4) THEN payload ELSE NULL END, logical_bytes FROM contents WHERE id = ?1",
         )?
         .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     match encoding {
@@ -1284,6 +1348,20 @@ pub fn open_by_id<'c>(
                 })?;
             let decoded = decode_single_frame_cached(&bytes, encoding, Some(expected))?;
             Ok(ContentReader::Decoded(Cursor::new(decoded)))
+        }
+        ENCODING_PACKED => {
+            let bytes = payload.ok_or_else(|| {
+                StoreError::InvalidTransition("packed content row payload is missing".into())
+            })?;
+            let expected = logical_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidTransition(
+                        "packed content row missing valid logical_bytes".into(),
+                    )
+                })?;
+            let decoded = packs::decode_packed_with_conn(connection, &bytes, Some(expected))?;
+            Ok(ContentReader::Decoded(Cursor::new(Arc::from(decoded))))
         }
         ENCODING_ZSTD_SEEKABLE => {
             let blob = connection.blob_open("main", "contents", "payload", id, true)?;
