@@ -566,15 +566,22 @@ impl ServerConnection {
             cert_sha256: cert_sha256.clone(),
             allow_insecure_http,
         };
-        let mut previous_guard = match replacing {
-            Some(old) => Some(old.persist_guard.lock().await),
+        let previous_guard = match replacing {
+            Some(old) => Some(old.persist_guard.clone().lock_owned().await),
             None => None,
         };
-        write_membership_atomic(path.to_owned(), membership).await?;
-        if let Some(disposed) = previous_guard.as_mut() {
-            **disposed = true;
-        }
-        drop(previous_guard);
+        let write_path = path.to_owned();
+        // Hold the owned guard inside the blocking thread through persist + retirement so
+        // cancelling the outer future cannot release the lock while rename is still in flight.
+        tokio::task::spawn_blocking(move || -> Result<(), ServerReadError> {
+            let mut previous_guard = previous_guard;
+            write_membership_atomic_sync(&write_path, &membership)?;
+            if let Some(disposed) = previous_guard.as_mut() {
+                **disposed = true;
+            }
+            Ok(())
+        })
+        .await??;
         Ok(Self {
             state: std::sync::Arc::new(std::sync::RwLock::new(ActiveServerState {
                 client,
@@ -589,7 +596,7 @@ impl ServerConnection {
     }
 
     async fn maybe_persist_current(&self) {
-        let disposed = self.persist_guard.lock().await;
+        let disposed = self.persist_guard.clone().lock_owned().await;
         if *disposed {
             return;
         }
@@ -609,7 +616,11 @@ impl ServerConnection {
             })
         };
         if let Some((path, membership)) = snapshot {
-            let _ = write_membership_atomic(path, membership).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = disposed;
+                let _ = write_membership_atomic_sync(&path, &membership);
+            })
+            .await;
         }
     }
 
@@ -712,20 +723,24 @@ impl ServerConnection {
         path: &Path,
         retiring: Option<&ServerConnection>,
     ) -> Result<(), ServerReadError> {
-        let mut previous_guard = match retiring {
-            Some(old) => Some(old.persist_guard.lock().await),
+        let previous_guard = match retiring {
+            Some(old) => Some(old.persist_guard.clone().lock_owned().await),
             None => None,
         };
         let path = path.to_owned();
-        tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(ServerReadError::Storage(error)),
+        tokio::task::spawn_blocking(move || -> Result<(), ServerReadError> {
+            let mut previous_guard = previous_guard;
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ServerReadError::Storage(error)),
+            }
+            if let Some(disposed) = previous_guard.as_mut() {
+                **disposed = true;
+            }
+            Ok(())
         })
         .await??;
-        if let Some(disposed) = previous_guard.as_mut() {
-            **disposed = true;
-        }
         Ok(())
     }
 
@@ -910,20 +925,17 @@ async fn mirror_once(
     }
 }
 
-async fn write_membership_atomic(
-    path: std::path::PathBuf,
-    membership: Membership,
+fn write_membership_atomic_sync(
+    path: &Path,
+    membership: &Membership,
 ) -> Result<(), ServerReadError> {
-    tokio::task::spawn_blocking(move || {
-        let parent = path.parent().expect("membership path has a parent");
-        std::fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut file, &membership)?;
-        file.as_file().sync_all()?;
-        file.persist(&path).map_err(|error| error.error)?;
-        Ok::<_, ServerReadError>(())
-    })
-    .await?
+    let parent = path.parent().expect("membership path has a parent");
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut file, membership)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn merge_raw_candidates(primary: &str, extras: &[String]) -> Vec<String> {

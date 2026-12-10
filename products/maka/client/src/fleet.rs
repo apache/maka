@@ -686,6 +686,29 @@ impl FleetClient {
             .await
     }
 
+    async fn current_external_connection(&self) -> Option<ServerConnection> {
+        let cell = self.server().await.ok()?;
+        cell.lock()
+            .unwrap()
+            .as_ref()
+            .map(|ext| ext.connection.clone())
+    }
+
+    async fn set_external_attachment(&self, attachment: Option<ExternalAttachment>) {
+        if let Some(cell) = self.server.get() {
+            *cell.lock().unwrap() = attachment;
+            return;
+        }
+        let mut pending = Some(attachment);
+        let cell = self
+            .server
+            .get_or_init(|| async { StdMutex::new(pending.take().unwrap()) })
+            .await;
+        if let Some(remaining) = pending {
+            *cell.lock().unwrap() = remaining;
+        }
+    }
+
     async fn device_identity(&self) -> Result<DeviceIdentity> {
         let path = self.local.0.journal.path().with_extension("device.ed25519");
         tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path).map_err(error))
@@ -810,22 +833,17 @@ impl FleetClient {
     pub async fn enroll_server(&self, input: ServerEnrollment) -> Result<()> {
         let _update = self.server_update.lock().await;
         let identity = self.device_identity().await?;
-        let previous = self
-            .server()
-            .await?
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|ext| ext.connection.clone());
+        let previous = self.current_external_connection().await;
         let server =
             ServerConnection::enroll(&self.server_path(), &identity, input, previous.as_ref())
                 .await
                 .map_err(error)?;
         self.clear_server_managed_remotes();
-        *self.server().await?.lock().unwrap() = Some(ExternalAttachment {
+        self.set_external_attachment(Some(ExternalAttachment {
             instance_id: Uuid::new_v4().to_string(),
             connection: server,
-        });
+        }))
+        .await;
         Ok(())
     }
 
@@ -838,13 +856,7 @@ impl FleetClient {
         allow_insecure_http: bool,
     ) -> Result<()> {
         let _update = self.server_update.lock().await;
-        let previous = self
-            .server()
-            .await?
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|ext| ext.connection.clone());
+        let previous = self.current_external_connection().await;
         let server = ServerConnection::save_membership(
             &self.server_path(),
             &server_url,
@@ -857,10 +869,11 @@ impl FleetClient {
         .await
         .map_err(error)?;
         self.clear_server_managed_remotes();
-        *self.server().await?.lock().unwrap() = Some(ExternalAttachment {
+        self.set_external_attachment(Some(ExternalAttachment {
             instance_id: Uuid::new_v4().to_string(),
             connection: server,
-        });
+        }))
+        .await;
         Ok(())
     }
 
@@ -949,17 +962,11 @@ impl FleetClient {
 
     pub async fn leave_server(&self) -> Result<()> {
         let _update = self.server_update.lock().await;
-        let previous = self
-            .server()
-            .await?
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|ext| ext.connection.clone());
+        let previous = self.current_external_connection().await;
         ServerConnection::remove(&self.server_path(), previous.as_ref())
             .await
             .map_err(error)?;
-        *self.server().await?.lock().unwrap() = None;
+        self.set_external_attachment(None).await;
         if matches!(
             *self.ephemeral_server.lock().unwrap(),
             EphemeralState::Detached
