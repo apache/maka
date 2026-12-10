@@ -667,3 +667,41 @@ fn composer_hero_keeps_position_when_missing_connection_arrives() {
         app.wait_for("text:settings:1").unwrap();
     }
 }
+
+#[test]
+fn delayed_signal_does_not_starve_under_high_frequency_object_churn() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/delayed-signal.tsx",
+        Size::new(px(720.0), px(720.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    app.wait_for("text:delayed-shown:false").unwrap();
+
+    // A short active burst that settles before 200ms must not flash after settling.
+    app.press("role:button[Churn Working Frame]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("text:delayed-shown:false"), Ok(true));
+    app.press("role:button[Set Worker Idle]").unwrap();
+    app.run_for(Duration::from_millis(250)).unwrap();
+    assert_eq!(app.screen().matches("text:delayed-shown:false"), Ok(true));
+
+    // Emit fresh { activity: 'working', seq } objects every 50ms across 250ms (> 200ms delay).
+    // Boolean memoization via computed() must prevent effect re-runs from restarting the timer.
+    for step in 0..5 {
+        app.press("role:button[Churn Working Frame]").unwrap();
+        app.run_for(Duration::from_millis(50)).unwrap();
+        if step < 3 {
+            assert_eq!(app.screen().matches("text:delayed-shown:false"), Ok(true));
+        }
+    }
+    app.wait_for("text:delayed-shown:true").unwrap();
+
+    // Turning inactive clears delayed() immediately without waiting.
+    app.press("role:button[Set Worker Idle]").unwrap();
+    app.wait_for("text:delayed-shown:false").unwrap();
+}

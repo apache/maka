@@ -27,6 +27,10 @@ import {
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { currentLocale, localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { search } from '../../shared/quick-search';
+import {
+  notifyQuickToolsLocalChange,
+  subscribeQuickToolsExternalApply,
+} from '../../../products/maka/workbench/app/quickToolsSettingsBus';
 import { DEFAULT_LIMIT, LIMITS, remember, type HistoryEntry, type Limit } from './history';
 import { HistorySettings, type History } from './settings';
 
@@ -48,6 +52,12 @@ function createHistory(): History {
     },
     (reason) => failure.set(reason),
   );
+  const stopExternal = subscribeQuickToolsExternalApply((next) => {
+    chosen = true;
+    limit.set(next.clipboardHistoryLimit);
+    entries.set(entries().slice(0, next.clipboardHistoryLimit));
+  });
+  cleanup(stopExternal);
   let saving: Promise<void> = Promise.resolve();
   return {
     entries,
@@ -59,7 +69,10 @@ function createHistory(): History {
       entries.set(entries().slice(0, next));
       const value = String(next);
       saving = saving
-        .then(() => Storage.setItem(LIMIT_KEY, value))
+        .then(async () => {
+          await Storage.setItem(LIMIT_KEY, value);
+          notifyQuickToolsLocalChange('clipboardHistoryLimit');
+        })
         .catch((reason) => failure.set(reason));
     },
     clear: () => entries.set([]),

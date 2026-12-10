@@ -94,6 +94,10 @@ import {
   settingsInset,
 } from './SettingsPage';
 import { ActionPending, errorText, renderText, UiError } from './text';
+import {
+  notifyQuickToolsLocalChange,
+  subscribeQuickToolsExternalApply,
+} from './quickToolsSettingsBus';
 
 export type { QuickToolsDeployment, QuickToolsInventory };
 
@@ -411,8 +415,15 @@ export function createQuickTools(
     if (stopRecoveryError) cleanup(stopRecoveryError);
   }
 
+  const stopExternalApply = subscribeQuickToolsExternalApply((next) => {
+    if (!alive) return;
+    chosen = true;
+    enabled.set(next.toolsEnabled);
+  });
+
   cleanup(() => {
     alive = false;
+    stopExternalApply();
     watchGeneration += 1;
     for (const cancel of [...activeTimers]) cancel();
     const current = watchSubscription;
@@ -577,6 +588,7 @@ export function createQuickTools(
       void track(async () => {
         try {
           await Storage.setItem(ENABLED_KEY, value);
+          notifyQuickToolsLocalChange('toolsEnabled');
         } catch (reason) {
           if (alive) setFailure(reason);
         }

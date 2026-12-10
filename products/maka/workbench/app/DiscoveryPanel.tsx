@@ -70,7 +70,8 @@ import {
 import { formatScheduleCaption } from './Automations';
 import { localTimeZone } from './automationsCore';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
-import { LoadingIndicator } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { readSettingsModels, settingsModelKey } from './settings';
 import { accessLabel } from './SessionPermissionsSelect';
 import {
@@ -243,6 +244,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     busy = signal(false),
     editing = signal(false),
     watching = signal(false);
+  const showLoading = delayed(loading, LOADING_DELAY_MS);
   // Editing is based on the revision the user opened, not a later watch update.
   const editingPlan = signal<AgentScheduledDetail | null>(null);
   const minutes = signal('30'),
@@ -846,7 +848,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         </If>
       </View>
       <Scroll style={{ minHeight: 0, flexShrink: 1 }} contentStyle={{ gap: 12, paddingRight: 4 }}>
-        <If when={loading()}>
+        <If when={showLoading()}>
           <LoadingIndicator label={tr('Loading…')} color={C.muted} />
         </If>
         <If when={!editing() && visibleTasks().length > 0}>

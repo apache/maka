@@ -119,7 +119,7 @@ impl Owner {
             .await
             .map_err(|error| RestorationError {
                 stage: None,
-                cause: RunError::InvalidInput(error),
+                cause: RunError::InvalidInput(error.to_string()),
             })?;
         let current = self
             .mutable_session(&view.spec.session_id)
@@ -289,8 +289,15 @@ impl Owner {
         let live_tools =
             super::mcp::tools::bind_for_run(owner.clone(), access.clone(), &self.tools, live_tools)
                 .map_err(RunError::InvalidInput)?;
+        let live_tools = super::settings_tools::bind_for_run(
+            owner.clone(),
+            access.clone(),
+            &self.tools,
+            live_tools,
+        )
+        .map_err(RunError::InvalidInput)?;
         let live_tools =
-            super::settings_tools::bind_for_run(owner, access, &self.tools, live_tools)
+            super::quick_tools_tools::bind_for_run(owner, access, &self.tools, live_tools)
                 .map_err(RunError::InvalidInput)?;
         // Keep the admitted tool declarations across Host activations.
         let direct_only: std::collections::BTreeSet<_> =
@@ -376,7 +383,9 @@ impl Owner {
             if claim.run() != view.run || claim.purpose() != maka_agent_state::DriverPurpose::Business {
                 return Err(RunError::InvalidInput("not the admitted business driver claim".into()));
             }
-            self.require_execution_spec(&view.spec).await.map_err(RunError::InvalidInput)?;
+            self.require_execution_spec(&view.spec)
+                .await
+                .map_err(|error| RunError::InvalidInput(error.to_string()))?;
             let current = match self.mutable_session(&view.spec.session_id).await {
                 Ok(current) => current,
                 Err(error) => {

@@ -41405,6 +41405,690 @@ export const contracts: {
           },
           resources: {},
         },
+        quickToolsApplyResult: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentQuickToolsApplyReply',
+            description:
+              'Reports the local CAS + shortcut registration result for a direct apply event.',
+            type: 'object',
+            properties: {
+              clientId: {
+                type: 'string',
+                minLength: 1,
+              },
+              requestId: {
+                type: 'string',
+                minLength: 1,
+              },
+              result: {
+                $ref: '#/$defs/QuickToolsSettingsAnswer',
+              },
+            },
+            additionalProperties: false,
+            required: ['clientId', 'requestId', 'result'],
+            $defs: {
+              QuickToolsSettingsAnswer: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      status: {
+                        type: 'string',
+                        const: 'applied',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      settings: {
+                        $ref: '#/$defs/QuickToolsPreferences',
+                      },
+                      changes: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/QuickToolsPreferenceChange',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['status', 'revision', 'settings', 'changes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      status: {
+                        type: 'string',
+                        const: 'conflict',
+                      },
+                      expectedRevision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      actualRevision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      settings: {
+                        $ref: '#/$defs/QuickToolsPreferences',
+                      },
+                      conflictingFields: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['status', 'expectedRevision', 'actualRevision', 'settings'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      status: {
+                        type: 'string',
+                        const: 'shortcut_failed',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      settings: {
+                        $ref: '#/$defs/QuickToolsPreferences',
+                      },
+                      failures: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/QuickToolsShortcutFailure',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['status', 'revision', 'settings', 'failures'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      status: {
+                        type: 'string',
+                        const: 'failed',
+                      },
+                      message: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['status', 'message'],
+                  },
+                ],
+              },
+              QuickToolsPreferences: {
+                type: 'object',
+                properties: {
+                  toolsEnabled: {
+                    type: 'boolean',
+                  },
+                  launcherShortcut: {
+                    type: 'string',
+                  },
+                  commands: {
+                    type: 'object',
+                    additionalProperties: {
+                      $ref: '#/$defs/QuickCommandChoice',
+                    },
+                    default: {},
+                  },
+                  clipboardHistoryLimit: {
+                    $ref: '#/$defs/ClipboardHistoryLimit',
+                  },
+                  quickQaSyncQuestions: {
+                    type: 'boolean',
+                  },
+                  screenshot: {
+                    $ref: '#/$defs/QuickToolsScreenshotPreferences',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'toolsEnabled',
+                  'launcherShortcut',
+                  'clipboardHistoryLimit',
+                  'quickQaSyncQuestions',
+                  'screenshot',
+                ],
+              },
+              QuickCommandChoice: {
+                type: 'object',
+                properties: {
+                  shortcut: {
+                    type: ['string', 'null'],
+                  },
+                  alias: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ClipboardHistoryLimit: {
+                type: 'integer',
+                enum: [20, 50, 100, 200],
+              },
+              QuickToolsScreenshotPreferences: {
+                type: 'object',
+                properties: {
+                  color: {
+                    $ref: '#/$defs/ScreenshotInkColor',
+                  },
+                  size: {
+                    $ref: '#/$defs/ScreenshotInkSize',
+                  },
+                  pictureBoxes: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['color', 'size', 'pictureBoxes'],
+              },
+              ScreenshotInkColor: {
+                type: 'string',
+                enum: ['#FF3B30', '#FFCC00', '#34C759', '#2A8FFF', '#FFFFFF', '#1C1C1E'],
+              },
+              ScreenshotInkSize: {
+                type: 'string',
+                enum: ['small', 'medium', 'large'],
+              },
+              QuickToolsPreferenceChange: {
+                type: 'object',
+                properties: {
+                  field: {
+                    type: 'string',
+                  },
+                  before: true,
+                  after: true,
+                },
+                additionalProperties: false,
+                required: ['field', 'before', 'after'],
+              },
+              QuickToolsShortcutFailure: {
+                type: 'object',
+                properties: {
+                  field: {
+                    type: 'string',
+                  },
+                  shortcut: {
+                    type: 'string',
+                  },
+                  reason: {
+                    $ref: '#/$defs/QuickToolsShortcutFailureReason',
+                  },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['field', 'shortcut', 'reason'],
+              },
+              QuickToolsShortcutFailureReason: {
+                type: 'string',
+                enum: ['taken_by_another_app', 'registration_failed'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentQuickToolsApplyAck',
+            type: 'object',
+            properties: {
+              accepted: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['accepted'],
+          },
+          resources: {},
+        },
+        quickToolsConnect: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentQuickToolsConnect',
+            description:
+              "Opens a desktop-client lifetime subscription that registers the client's in-memory\nQuickTools snapshot and receives direct apply commands when permitted.",
+            type: 'object',
+            properties: {
+              clientId: {
+                type: 'string',
+                minLength: 1,
+              },
+              platform: {
+                $ref: '#/$defs/QuickToolsPlatform',
+              },
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              settings: {
+                $ref: '#/$defs/QuickToolsPreferences',
+              },
+              commands: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/QuickToolCommandInfo',
+                },
+                default: [],
+              },
+            },
+            additionalProperties: false,
+            required: ['clientId', 'platform', 'revision', 'settings'],
+            $defs: {
+              QuickToolsPlatform: {
+                type: 'string',
+                enum: ['macos', 'windows', 'linux'],
+              },
+              QuickToolsPreferences: {
+                type: 'object',
+                properties: {
+                  toolsEnabled: {
+                    type: 'boolean',
+                  },
+                  launcherShortcut: {
+                    type: 'string',
+                  },
+                  commands: {
+                    type: 'object',
+                    additionalProperties: {
+                      $ref: '#/$defs/QuickCommandChoice',
+                    },
+                    default: {},
+                  },
+                  clipboardHistoryLimit: {
+                    $ref: '#/$defs/ClipboardHistoryLimit',
+                  },
+                  quickQaSyncQuestions: {
+                    type: 'boolean',
+                  },
+                  screenshot: {
+                    $ref: '#/$defs/QuickToolsScreenshotPreferences',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'toolsEnabled',
+                  'launcherShortcut',
+                  'clipboardHistoryLimit',
+                  'quickQaSyncQuestions',
+                  'screenshot',
+                ],
+              },
+              QuickCommandChoice: {
+                type: 'object',
+                properties: {
+                  shortcut: {
+                    type: ['string', 'null'],
+                  },
+                  alias: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ClipboardHistoryLimit: {
+                type: 'integer',
+                enum: [20, 50, 100, 200],
+              },
+              QuickToolsScreenshotPreferences: {
+                type: 'object',
+                properties: {
+                  color: {
+                    $ref: '#/$defs/ScreenshotInkColor',
+                  },
+                  size: {
+                    $ref: '#/$defs/ScreenshotInkSize',
+                  },
+                  pictureBoxes: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['color', 'size', 'pictureBoxes'],
+              },
+              ScreenshotInkColor: {
+                type: 'string',
+                enum: ['#FF3B30', '#FFCC00', '#34C759', '#2A8FFF', '#FFFFFF', '#1C1C1E'],
+              },
+              ScreenshotInkSize: {
+                type: 'string',
+                enum: ['small', 'medium', 'large'],
+              },
+              QuickToolCommandInfo: {
+                type: 'object',
+                properties: {
+                  key: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  keywords: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                },
+                additionalProperties: false,
+                required: ['key', 'title'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentQuickToolsClientEvent',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'connected',
+                  },
+                  clientId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'clientId', 'revision'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'apply',
+                  },
+                  requestId: {
+                    type: 'string',
+                  },
+                  expectedRevision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  expectedBefore: {
+                    $ref: '#/$defs/QuickToolsPreferences',
+                  },
+                  changes: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/QuickToolsPreferenceChange',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'requestId', 'expectedRevision', 'expectedBefore', 'changes'],
+              },
+            ],
+            $defs: {
+              QuickToolsPreferences: {
+                type: 'object',
+                properties: {
+                  toolsEnabled: {
+                    type: 'boolean',
+                  },
+                  launcherShortcut: {
+                    type: 'string',
+                  },
+                  commands: {
+                    type: 'object',
+                    additionalProperties: {
+                      $ref: '#/$defs/QuickCommandChoice',
+                    },
+                    default: {},
+                  },
+                  clipboardHistoryLimit: {
+                    $ref: '#/$defs/ClipboardHistoryLimit',
+                  },
+                  quickQaSyncQuestions: {
+                    type: 'boolean',
+                  },
+                  screenshot: {
+                    $ref: '#/$defs/QuickToolsScreenshotPreferences',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'toolsEnabled',
+                  'launcherShortcut',
+                  'clipboardHistoryLimit',
+                  'quickQaSyncQuestions',
+                  'screenshot',
+                ],
+              },
+              QuickCommandChoice: {
+                type: 'object',
+                properties: {
+                  shortcut: {
+                    type: ['string', 'null'],
+                  },
+                  alias: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ClipboardHistoryLimit: {
+                type: 'integer',
+                enum: [20, 50, 100, 200],
+              },
+              QuickToolsScreenshotPreferences: {
+                type: 'object',
+                properties: {
+                  color: {
+                    $ref: '#/$defs/ScreenshotInkColor',
+                  },
+                  size: {
+                    $ref: '#/$defs/ScreenshotInkSize',
+                  },
+                  pictureBoxes: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['color', 'size', 'pictureBoxes'],
+              },
+              ScreenshotInkColor: {
+                type: 'string',
+                enum: ['#FF3B30', '#FFCC00', '#34C759', '#2A8FFF', '#FFFFFF', '#1C1C1E'],
+              },
+              ScreenshotInkSize: {
+                type: 'string',
+                enum: ['small', 'medium', 'large'],
+              },
+              QuickToolsPreferenceChange: {
+                type: 'object',
+                properties: {
+                  field: {
+                    type: 'string',
+                  },
+                  before: true,
+                  after: true,
+                },
+                additionalProperties: false,
+                required: ['field', 'before', 'after'],
+              },
+            },
+          },
+          resources: {},
+        },
+        quickToolsSync: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentQuickToolsSync',
+            description:
+              'Refreshes the in-memory QuickTools snapshot for an already connected desktop client.',
+            type: 'object',
+            properties: {
+              clientId: {
+                type: 'string',
+                minLength: 1,
+              },
+              platform: {
+                $ref: '#/$defs/QuickToolsPlatform',
+              },
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              settings: {
+                $ref: '#/$defs/QuickToolsPreferences',
+              },
+              commands: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/QuickToolCommandInfo',
+                },
+                default: [],
+              },
+            },
+            additionalProperties: false,
+            required: ['clientId', 'platform', 'revision', 'settings'],
+            $defs: {
+              QuickToolsPlatform: {
+                type: 'string',
+                enum: ['macos', 'windows', 'linux'],
+              },
+              QuickToolsPreferences: {
+                type: 'object',
+                properties: {
+                  toolsEnabled: {
+                    type: 'boolean',
+                  },
+                  launcherShortcut: {
+                    type: 'string',
+                  },
+                  commands: {
+                    type: 'object',
+                    additionalProperties: {
+                      $ref: '#/$defs/QuickCommandChoice',
+                    },
+                    default: {},
+                  },
+                  clipboardHistoryLimit: {
+                    $ref: '#/$defs/ClipboardHistoryLimit',
+                  },
+                  quickQaSyncQuestions: {
+                    type: 'boolean',
+                  },
+                  screenshot: {
+                    $ref: '#/$defs/QuickToolsScreenshotPreferences',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'toolsEnabled',
+                  'launcherShortcut',
+                  'clipboardHistoryLimit',
+                  'quickQaSyncQuestions',
+                  'screenshot',
+                ],
+              },
+              QuickCommandChoice: {
+                type: 'object',
+                properties: {
+                  shortcut: {
+                    type: ['string', 'null'],
+                  },
+                  alias: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ClipboardHistoryLimit: {
+                type: 'integer',
+                enum: [20, 50, 100, 200],
+              },
+              QuickToolsScreenshotPreferences: {
+                type: 'object',
+                properties: {
+                  color: {
+                    $ref: '#/$defs/ScreenshotInkColor',
+                  },
+                  size: {
+                    $ref: '#/$defs/ScreenshotInkSize',
+                  },
+                  pictureBoxes: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['color', 'size', 'pictureBoxes'],
+              },
+              ScreenshotInkColor: {
+                type: 'string',
+                enum: ['#FF3B30', '#FFCC00', '#34C759', '#2A8FFF', '#FFFFFF', '#1C1C1E'],
+              },
+              ScreenshotInkSize: {
+                type: 'string',
+                enum: ['small', 'medium', 'large'],
+              },
+              QuickToolCommandInfo: {
+                type: 'object',
+                properties: {
+                  key: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  keywords: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                },
+                additionalProperties: false,
+                required: ['key', 'title'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentQuickToolsSyncResult',
+            type: 'object',
+            properties: {
+              accepted: {
+                type: 'boolean',
+              },
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['accepted', 'revision'],
+          },
+          resources: {},
+        },
         readFile: {
           mode: 'subscription',
           input: {

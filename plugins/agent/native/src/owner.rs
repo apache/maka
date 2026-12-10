@@ -84,11 +84,14 @@ mod roles;
 pub use roles::role_model_availability;
 mod projects;
 mod queue;
+pub(crate) mod quick_tools_tools;
 mod recall;
 mod runs;
 pub(crate) mod sample;
 mod scheduler;
 mod session_groups;
+#[cfg(test)]
+pub(in crate::owner) mod settings_test_support;
 pub(crate) mod settings_tools;
 pub(crate) mod setup;
 mod skills;
@@ -251,6 +254,39 @@ pub(super) fn intersect_tools(
     }
 }
 
+/// Why observing persisted admission state cannot proceed.
+pub(super) enum AdmissionError {
+    /// A later observation may see a state that this one cannot.
+    Retry(String),
+    /// The persisted request itself is inconsistent; retrying it changes nothing.
+    Permanent(String),
+}
+impl From<String> for AdmissionError {
+    fn from(message: String) -> Self {
+        Self::Retry(message)
+    }
+}
+impl From<&str> for AdmissionError {
+    fn from(message: &str) -> Self {
+        Self::Retry(message.into())
+    }
+}
+impl From<AdmissionError> for String {
+    fn from(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::Retry(message) | AdmissionError::Permanent(message) => message,
+        }
+    }
+}
+impl std::fmt::Display for AdmissionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::Retry(message) | Self::Permanent(message) => message,
+        };
+        formatter.write_str(message)
+    }
+}
+
 pub(crate) struct Owner {
     model_reader_process: maka_process::lifetime::ProcessIdentity,
     pub store: Arc<RootStore>,
@@ -265,6 +301,7 @@ pub(crate) struct Owner {
     wake_notify: tokio::sync::Notify,
     physical_changes: tokio::sync::watch::Sender<()>,
     pub(crate) progress: worker_progress::Registry,
+    pub(crate) quick_tools: Arc<quick_tools_tools::QuickToolsRegistry>,
     pub recall: Arc<recall::Recall>,
     scheduler: Arc<scheduler::Scheduler>,
     todo: Arc<todo::Todo>,
@@ -326,11 +363,16 @@ impl Owner {
             .is_none_or(|execution| execution.grant().binding.source.session == session)
     }
 
-    pub(super) async fn require_execution_spec(&self, spec: &RunSpec) -> Result<(), String> {
+    pub(super) async fn require_execution_spec(
+        &self,
+        spec: &RunSpec,
+    ) -> Result<(), AdmissionError> {
         self.require_execution(&spec.session_id).await?;
         if let Some(execution) = self.store.checkpoint_execution() {
             if !matches!(spec.backend, BackendSpec::Model { .. }) {
-                return Err("execution_grant_requires_native_model_backend".into());
+                return Err(AdmissionError::Permanent(
+                    "execution_grant_requires_native_model_backend".into(),
+                ));
             }
             if !execution
                 .grant()
@@ -339,7 +381,9 @@ impl Owner {
                 .contains(&spec.approval_ceiling())
                 .map_err(|error| error.to_string())?
             {
-                return Err("restored_run_exceeds_execution_grant".into());
+                return Err(AdmissionError::Permanent(
+                    "restored_run_exceeds_execution_grant".into(),
+                ));
             }
         }
         Ok(())
@@ -626,6 +670,7 @@ impl Owner {
         additional.push(image_generation::declaration());
         additional.extend(mcp::tools::declarations());
         additional.extend(settings_tools::declarations());
+        additional.extend(quick_tools_tools::declarations());
         let mut mcp = match crate::mcp::Servers::open(&settings.mcp_servers, &configuration).await {
             Ok(mcp) => mcp,
             Err(error) => {
@@ -767,6 +812,7 @@ impl Owner {
             todo,
             bot,
             progress: Default::default(),
+            quick_tools: Arc::default(),
             scheduler,
             recall,
             store: persistence.store().clone(),

@@ -17,13 +17,49 @@
  * under the License.
  */
 
+export interface QuickToolsPreferenceChangeInput {
+  readonly field: string;
+  readonly before: unknown;
+  readonly after: unknown;
+}
+
 export interface SettingsApprovalChange {
   readonly field: string;
   readonly before: string;
   readonly after: string;
 }
 
-const FIELD_PATTERN = /^[a-zA-Z0-9_.]+$/;
+export interface FormattedQuickToolsChange {
+  readonly field: string;
+  readonly label: string;
+  readonly before: string;
+  readonly after: string;
+  readonly swatchBefore?: string;
+  readonly swatchAfter?: string;
+}
+
+export interface QuickToolsDiffFormatters {
+  readonly translate: (key: string, values?: Record<string, string>) => string;
+  readonly formatShortcut?: (shortcut: string) => string;
+  readonly resolveCommandTitle?: (entryKey: string) => string | undefined;
+}
+
+const FIELD_PATTERN = /^[a-zA-Z0-9_.:/-]+$/;
+
+const SCREENSHOT_COLOR_NAMES: Readonly<Record<string, string>> = {
+  '#FF3B30': 'Red',
+  '#FFCC00': 'Yellow',
+  '#34C759': 'Green',
+  '#2A8FFF': 'Blue',
+  '#FFFFFF': 'White',
+  '#1C1C1E': 'Black',
+};
+
+const SCREENSHOT_SIZE_NAMES: Readonly<Record<string, string>> = {
+  small: 'Thin',
+  medium: 'Medium',
+  large: 'Thick',
+};
 
 function scanJsonStringEnd(source: string, start: number): number {
   let index = start + 1;
@@ -96,7 +132,7 @@ function scanStrictJsonValueEnd(source: string, start: number, stopAtArrow: bool
 
 /**
  * Parse the Host-generated `update[field: before -> after, ...]` summary from a
- * `SettingsUpdate` `service_approval` method string into structured diff rows.
+ * `SettingsUpdate` or `QuickToolsSettingsUpdate` approval string into structured diff rows.
  * Each value must be a valid JSON literal (matching Host `serde_json::to_string`);
  * malformed or trailing-token inputs return null so callers fall back safely.
  */
@@ -144,4 +180,137 @@ export function parseSettingsApprovalChanges(method: string): SettingsApprovalCh
   }
 
   return changes.length > 0 ? changes : null;
+}
+
+function parseCommandField(field: string): { entryKey: string; kind: 'shortcut' | 'alias' } | null {
+  if (!field.startsWith('commands.')) return null;
+  const rest = field.slice('commands.'.length);
+  if (rest.endsWith('.shortcut')) {
+    return { entryKey: rest.slice(0, -'.shortcut'.length), kind: 'shortcut' };
+  }
+  if (rest.endsWith('.alias')) {
+    return { entryKey: rest.slice(0, -'.alias'.length), kind: 'alias' };
+  }
+  return null;
+}
+
+function fallbackCommandLabel(entryKey: string): string {
+  const parts = entryKey.split('/').filter(Boolean);
+  return parts[parts.length - 1] ?? entryKey;
+}
+
+function formatQuickToolsValue(
+  field: string,
+  value: unknown,
+  formatters: QuickToolsDiffFormatters,
+): { text: string; swatch?: string } {
+  const { translate, formatShortcut } = formatters;
+  if (value === null || value === undefined || value === '') {
+    return { text: translate('None') };
+  }
+  if (
+    field === 'toolsEnabled' ||
+    field === 'quickQaSyncQuestions' ||
+    field === 'screenshot.pictureBoxes'
+  ) {
+    return { text: value ? translate('On') : translate('Off') };
+  }
+  if (field === 'launcherShortcut' || field.endsWith('.shortcut')) {
+    const raw = String(value);
+    return { text: formatShortcut ? formatShortcut(raw) : raw };
+  }
+  if (field === 'screenshot.color') {
+    const hex = String(value);
+    const colorKey = SCREENSHOT_COLOR_NAMES[hex];
+    return { text: colorKey ? translate(colorKey) : hex, swatch: hex };
+  }
+  if (field === 'screenshot.size') {
+    const raw = String(value);
+    const sizeKey = SCREENSHOT_SIZE_NAMES[raw];
+    return { text: sizeKey ? translate(sizeKey) : raw };
+  }
+  if (typeof value === 'number' || typeof value === 'string') {
+    return { text: String(value) };
+  }
+  return { text: JSON.stringify(value) };
+}
+
+function formatQuickToolsFieldLabel(field: string, formatters: QuickToolsDiffFormatters): string {
+  const { translate, resolveCommandTitle } = formatters;
+  switch (field) {
+    case 'toolsEnabled':
+      return translate('Quick tools');
+    case 'launcherShortcut':
+      return translate('Quick launcher shortcut');
+    case 'clipboardHistoryLimit':
+      return translate('Clipboard history limit');
+    case 'quickQaSyncQuestions':
+      return translate('Sync quick questions');
+    case 'screenshot.color':
+      return translate('Screenshot mark color');
+    case 'screenshot.size':
+      return translate('Screenshot line width');
+    case 'screenshot.pictureBoxes':
+      return translate('Snap to boxes in the picture');
+    default: {
+      const command = parseCommandField(field);
+      if (command) {
+        const title =
+          resolveCommandTitle?.(command.entryKey) || fallbackCommandLabel(command.entryKey);
+        return command.kind === 'shortcut'
+          ? translate('Command shortcut · {command}', { command: title })
+          : translate('Command alias · {command}', { command: title });
+      }
+      return field;
+    }
+  }
+}
+
+/**
+ * Format structured `QuickToolsSettingsUpdate` diff items into user-friendly,
+ * localized before/after rows with zero internal storage or protocol jargon.
+ */
+const QUICK_TOOLS_BINDING_PREFIX = 'quick_tools:update:';
+
+export function parseQuickToolsBindingClientId(binding: string): string | null {
+  if (!binding.startsWith(QUICK_TOOLS_BINDING_PREFIX)) return null;
+  const rest = binding.slice(QUICK_TOOLS_BINDING_PREFIX.length);
+  const colon = rest.indexOf(':');
+  if (colon <= 0) return null;
+  const revision = rest.slice(0, colon);
+  if (!/^\d+$/.test(revision)) return null;
+  const clientId = rest.slice(colon + 1);
+  return clientId.length > 0 ? clientId : null;
+}
+
+export function formatQuickToolsApprovalRows(
+  changes: readonly QuickToolsPreferenceChangeInput[],
+  formatters: QuickToolsDiffFormatters,
+): FormattedQuickToolsChange[] {
+  return changes.map((change) => {
+    const before = formatQuickToolsValue(change.field, change.before, formatters);
+    const after = formatQuickToolsValue(change.field, change.after, formatters);
+    return {
+      field: change.field,
+      label: formatQuickToolsFieldLabel(change.field, formatters),
+      before: before.text,
+      after: after.text,
+      ...(before.swatch ? { swatchBefore: before.swatch } : {}),
+      ...(after.swatch ? { swatchAfter: after.swatch } : {}),
+    };
+  });
+}
+
+export function parseQuickToolsApprovalRows(
+  method: string,
+  formatters: QuickToolsDiffFormatters,
+): FormattedQuickToolsChange[] | null {
+  const parsed = parseSettingsApprovalChanges(method);
+  if (!parsed) return null;
+  const changes: QuickToolsPreferenceChangeInput[] = parsed.map((item) => ({
+    field: item.field,
+    before: JSON.parse(item.before),
+    after: JSON.parse(item.after),
+  }));
+  return formatQuickToolsApprovalRows(changes, formatters);
 }
