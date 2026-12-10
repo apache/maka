@@ -4382,5 +4382,6 @@
   "{rows} rows × {cols} columns · {delimiter}": "{rows} 行 × {cols} 列 · {delimiter}",
   "Showing the first {rows} rows. Switch to Source to view the full file.": "仅显示前 {rows} 行。切换到源码可查看完整文件。",
   "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "仅显示前 {cols} 列（已省略其余 {omitted} 列）。切换到源码可查看完整文件。",
-  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "已达预览体积上限，仅显示前 {rows} 行。切换到源码可查看完整文件。"
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "已达预览体积上限，仅显示前 {rows} 行。切换到源码可查看完整文件。",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分单元格超出预览长度上限并已截断。切换到源码可查看完整文件。"
 }

@@ -4382,5 +4382,6 @@
   "{rows} rows × {cols} columns · {delimiter}": "{rows} строк × {cols} столбцов · {delimiter}",
   "Showing the first {rows} rows. Switch to Source to view the full file.": "Показаны первые {rows} строк. Переключитесь на исходник, чтобы открыть весь файл.",
   "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Показаны первые {cols} столбцов (скрыто ещё {omitted}). Переключитесь на исходник, чтобы открыть весь файл.",
-  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Предпросмотр остановлен из-за ограничения размера после {rows} строк. Переключитесь на исходник, чтобы открыть весь файл."
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Предпросмотр остановлен из-за ограничения размера после {rows} строк. Переключитесь на исходник, чтобы открыть весь файл.",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Некоторые ячейки превысили ограничение длины предпросмотра и были сокращены. Переключитесь на исходник, чтобы открыть весь файл."
 }

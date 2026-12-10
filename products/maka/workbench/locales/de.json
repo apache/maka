@@ -4382,5 +4382,6 @@
   "{rows} rows × {cols} columns · {delimiter}": "{rows} Zeilen × {cols} Spalten · {delimiter}",
   "Showing the first {rows} rows. Switch to Source to view the full file.": "Es werden die ersten {rows} Zeilen angezeigt. Wechsle zu Quelltext, um die gesamte Datei anzuzeigen.",
   "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Es werden die ersten {cols} Spalten angezeigt ({omitted} weitere ausgelassen). Wechsle zu Quelltext, um die gesamte Datei anzuzeigen.",
-  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Vorschau nach {rows} Zeilen am Größenlimit angehalten. Wechsle zu Quelltext, um die gesamte Datei anzuzeigen."
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Vorschau nach {rows} Zeilen am Größenlimit angehalten. Wechsle zu Quelltext, um die gesamte Datei anzuzeigen.",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Einige Zellen überschreiten das Vorschau-Längenlimit und wurden gekürzt. Wechsle zu Quelltext, um die gesamte Datei anzuzeigen."
 }

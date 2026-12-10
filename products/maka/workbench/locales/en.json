@@ -4382,5 +4382,6 @@
   "{rows} rows × {cols} columns · {delimiter}": "{rows} rows × {cols} columns · {delimiter}",
   "Showing the first {rows} rows. Switch to Source to view the full file.": "Showing the first {rows} rows. Switch to Source to view the full file.",
   "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.",
-  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file."
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file."
 }

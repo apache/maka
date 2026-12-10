@@ -102,8 +102,19 @@ fn csv_opens_as_table_by_default_switches_to_source_and_preserves_mode_on_reload
     app.wait_for("text:2 rows × 2 columns · Comma").unwrap();
     app.wait_for("text:EMEA").unwrap();
 
-    // Opening a CSV with an explicit line anchor defaults to Source view.
+    // Pressing Find while in Table view safely switches to Source without reading a stale editorRef.
+    app.press("role:button[Find in file]").unwrap();
+    app.wait_for_gone("text:2 rows × 2 columns · Comma", gone_timeout)
+        .unwrap();
+    app.press("role:button[Close find]").unwrap();
+
+    // Opening a CSV with an explicit line anchor defaults to Source view and toggles Table -> Source cleanly.
     app.press("role:button[Open Anchored CSV]").unwrap();
+    app.wait_for_gone("text:2 rows × 2 columns · Comma", gone_timeout)
+        .unwrap();
+    app.press("role:tab[Table]").unwrap();
+    app.wait_for("text:2 rows × 2 columns · Comma").unwrap();
+    app.press("role:tab[Source]").unwrap();
     app.wait_for_gone("text:2 rows × 2 columns · Comma", gone_timeout)
         .unwrap();
 

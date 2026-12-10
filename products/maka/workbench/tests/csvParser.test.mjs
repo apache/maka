@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createStringLineSource,
+  DEFAULT_CSV_MAX_FIELD_CHARS,
   detectCsvDelimiter,
   parseCsvLines,
   parseCsvText,
@@ -216,6 +217,73 @@ test('enforces maxBytes budget both across lines and inside a single oversized l
   const singleCut = parseCsvText(hugeLine, { delimiter: ',', maxBytes: 20, maxCols: 50 });
   assert.equal(singleCut.truncated?.reason, 'max_bytes');
   assert.ok(singleCut.columnCount > 0 && singleCut.columnCount <= 20);
+});
+
+test('does not misclassify single-column CSV whose header contains semicolon or tab', () => {
+  const semiHeader = 'Item; Note\nApple\nBanana\nCherry\nDate\n';
+  const parsedSemi = parseCsvText(semiHeader, { fileName: 'items.csv' });
+  assert.equal(parsedSemi.delimiter, ',');
+  assert.deepEqual(parsedSemi.headers, ['Item; Note']);
+  assert.deepEqual(parsedSemi.rows, [['Apple'], ['Banana'], ['Cherry'], ['Date']]);
+
+  const twoLineSemi = 'Item; Note\nApple\n';
+  const parsedTwoLine = parseCsvText(twoLineSemi, { fileName: 'two.csv' });
+  assert.equal(parsedTwoLine.delimiter, ',');
+  assert.deepEqual(parsedTwoLine.headers, ['Item; Note']);
+  assert.deepEqual(parsedTwoLine.rows, [['Apple']]);
+
+  const tabHeader = 'Item\tNote\nApple\nBanana\n';
+  const parsedTab = parseCsvText(tabHeader, { fileName: 'tabs.csv' });
+  assert.equal(parsedTab.delimiter, ',');
+  assert.deepEqual(parsedTab.headers, ['Item\tNote']);
+  assert.deepEqual(parsedTab.rows, [['Apple'], ['Banana']]);
+
+  // Single-row header-only semicolon CSV still detects ';'.
+  const headerOnlySemi = 'a;b;c\n';
+  const parsedHeaderOnly = parseCsvText(headerOnlySemi, { fileName: 'header-only.csv' });
+  assert.equal(parsedHeaderOnly.delimiter, ';');
+  assert.deepEqual(parsedHeaderOnly.headers, ['a', 'b', 'c']);
+});
+
+test('reuses sampled lines without double-materializing line 0 and caps oversized fields safely', () => {
+  // Exact maxFieldChars boundary is not truncated; +1 is truncated with ellipsis and reports max_field_chars.
+  const exact = parseCsvText('k,v\n1,0123456789\n', { maxFieldChars: 10 });
+  assert.equal(exact.rows[0][1], '0123456789');
+  assert.equal(exact.truncated, null);
+
+  const over = parseCsvText('k,v\n1,0123456789abcdef\n', { maxFieldChars: 10 });
+  assert.equal(over.rows[0][1], '012345678…');
+  assert.equal(over.rows[0][1].length, 10);
+  assert.deepEqual(over.truncated, {
+    reason: 'max_field_chars',
+    parsedRows: 1,
+    totalLines: 2,
+    truncatedCells: 1,
+  });
+
+  // 20 MB single-line file without newlines or commas: reads line 0 only once, caps cell length,
+  // stops at byte budget, and finishes quickly without hanging.
+  const hugeLine = 'x'.repeat(20 * 1024 * 1024);
+  let lineZeroReads = 0;
+  const hugeSource = {
+    length: 1,
+    at(index) {
+      if (index === 0) lineZeroReads += 1;
+      return { text: hugeLine };
+    },
+  };
+  const startedAt = Date.now();
+  const hugeParsed = parseCsvLines(hugeSource, { fileName: 'huge.csv' });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(lineZeroReads, 1);
+  assert.equal(hugeParsed.columnCount, 1);
+  assert.equal(hugeParsed.rowCount, 0);
+  assert.equal(hugeParsed.headers[0].length, DEFAULT_CSV_MAX_FIELD_CHARS);
+  assert.ok(hugeParsed.headers[0].endsWith('…'));
+  assert.equal(hugeParsed.truncated?.reason, 'max_bytes');
+  assert.equal(hugeParsed.truncated?.truncatedCells, 1);
+  assert.ok(elapsedMs < 5000, `expected fast bounded parse, took ${elapsedMs}ms`);
 });
 
 test('matches built-in file viewers and selects default view mode respecting line anchors', () => {

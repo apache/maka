@@ -556,5 +556,7 @@
   "View source": "查看原始碼",
   "Showing the first {rows} rows. Switch to Source to view the full file.": "只顯示前 {rows} 行。切換到原始碼可查看完整檔案。",
   "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "只顯示前 {cols} 欄（已略過其餘 {omitted} 欄）。切換到原始碼可查看完整檔案。",
-  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "已達預覽大小上限，只顯示前 {rows} 行。切換到原始碼可查看完整檔案。"
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "已達預覽大小上限，只顯示前 {rows} 行。切換到原始碼可查看完整檔案。",
+  "{rows} rows × {cols} columns · {delimiter}": "{rows} 行 × {cols} 欄 · {delimiter}",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分儲存格超出預覽長度上限並已縮短。切換到原始碼可查看完整檔案。"
 }

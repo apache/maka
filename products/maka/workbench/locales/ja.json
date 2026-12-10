@@ -4382,5 +4382,6 @@
   "{rows} rows × {cols} columns · {delimiter}": "{rows} 行 × {cols} 列 · {delimiter}",
   "Showing the first {rows} rows. Switch to Source to view the full file.": "先頭 {rows} 行のみ表示しています。ファイル全体を見るにはソースに切り替えてください。",
   "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "先頭 {cols} 列のみ表示しています（他 {omitted} 列省略）。ファイル全体を見るにはソースに切り替えてください。",
-  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "プレビューサイズの上限に達したため {rows} 行で停止しました。ファイル全体を見るにはソースに切り替えてください。"
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "プレビューサイズの上限に達したため {rows} 行で停止しました。ファイル全体を見るにはソースに切り替えてください。",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "プレビューの長さ上限を超えたセルは短縮されました。ファイル全体を見るにはソースに切り替えてください。"
 }

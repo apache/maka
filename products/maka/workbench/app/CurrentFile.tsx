@@ -970,24 +970,30 @@ function SourceEditorView(props: {
     flashTimer = setTimeout(() => flashRange.set(null), 2200);
   };
 
-  let lastHandledAnchor = model.anchor();
+  let appliedAnchor: WorkspaceFileAnchor | undefined;
+  let pendingAnchor: WorkspaceFileAnchor | undefined = model.anchor();
+
+  const consumePendingAnchor = () => {
+    const anchor = pendingAnchor;
+    if (!anchor || !editorRef) return;
+    if (formatted() || showingPreview()) return;
+    pendingAnchor = undefined;
+    appliedAnchor = anchor;
+    applyAnchor(anchor);
+  };
+
   effect(() => {
     const currentAnchor = model.anchor();
-    const _ver = props.view().version;
-    void _ver;
-    if (currentAnchor) {
-      const isNewAnchor = currentAnchor !== lastHandledAnchor;
-      lastHandledAnchor = currentAnchor;
-      formatted.set(false);
-      if (isNewAnchor) {
-        viewMode.set('source');
-      }
-      if (!showingPreview()) {
-        setTimeout(() => applyAnchor(currentAnchor), 0);
-      }
-    } else {
-      lastHandledAnchor = undefined;
+    if (!currentAnchor) {
+      pendingAnchor = undefined;
+      appliedAnchor = undefined;
+      return;
     }
+    if (currentAnchor === appliedAnchor) return;
+    pendingAnchor = currentAnchor;
+    formatted.set(false);
+    viewMode.set('source');
+    setTimeout(() => consumePendingAnchor(), 0);
   });
 
   const extractExcerpt = (startLine: number, endLine: number): string => {
@@ -1008,11 +1014,12 @@ function SourceEditorView(props: {
   };
 
   const openFind = async () => {
+    const editorMounted = !formatted() && !showingPreview();
     formatted.set(false);
     if (showingPreview()) {
       viewMode.set('source');
     }
-    const raw = editorRef ? await editorRef.selectedText() : '';
+    const raw = editorMounted && editorRef ? await editorRef.selectedText() : '';
     const selected = raw.trim();
     if (selected && !selected.includes('\n')) findQuery.set(selected);
     finding.set(true);
@@ -1461,7 +1468,7 @@ function SourceEditorView(props: {
               <Editor
                 ref={(node) => {
                   editorRef = node;
-                  if (node && model.anchor()) applyAnchor(model.anchor());
+                  if (node) consumePendingAnchor();
                 }}
                 readOnly={model.readOnly}
                 value={fullText().replace(/\r\n?/g, '\n')}

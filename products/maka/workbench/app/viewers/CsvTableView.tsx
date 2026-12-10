@@ -93,6 +93,10 @@ function truncationMessage(parsed: ParsedCsv, info: CsvTruncationInfo): string {
           rows: formatCount(info.parsedRows),
         },
       );
+    case 'max_field_chars':
+      return tr(
+        'Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.',
+      );
   }
 }
 
