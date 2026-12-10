@@ -4396,5 +4396,19 @@
   "Yellow": "Жёлтый",
   "Waiting for the desktop app to reconnect…": "Ожидание повторного подключения настольного приложения…",
   "This request targets another desktop device.": "Этот запрос относится к другому настольному устройству.",
-  "This request targets a connected Maka desktop device.": "Этот запрос относится к подключённому настольному устройству Maka."
+  "This request targets a connected Maka desktop device.": "Этот запрос относится к подключённому настольному устройству Maka.",
+  "fileViewer.source": "Исходник",
+  "Comma": "Запятая",
+  "Semicolon": "Точка с запятой",
+  "Tab": "Табуляция",
+  "Column {index}": "Столбец {index}",
+  "CSV table": "Таблица CSV",
+  "No data rows": "Нет строк данных",
+  "This table file is empty.": "Этот файл таблицы пуст.",
+  "View source": "Открыть исходник",
+  "{rows} rows × {cols} columns · {delimiter}": "{rows} строк × {cols} столбцов · {delimiter}",
+  "Showing the first {rows} rows. Switch to Source to view the full file.": "Показаны первые {rows} строк. Переключитесь на исходник, чтобы открыть весь файл.",
+  "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Показаны первые {cols} столбцов (скрыто ещё {omitted}). Переключитесь на исходник, чтобы открыть весь файл.",
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Предпросмотр остановлен из-за ограничения размера после {rows} строк. Переключитесь на исходник, чтобы открыть весь файл.",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Некоторые ячейки превысили ограничение длины предпросмотра и были сокращены. Переключитесь на исходник, чтобы открыть весь файл."
 }

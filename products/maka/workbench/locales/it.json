@@ -4396,5 +4396,19 @@
   "Yellow": "Giallo",
   "Waiting for the desktop app to reconnect…": "In attesa della riconnessione dell'app desktop…",
   "This request targets another desktop device.": "Questa richiesta è destinata a un altro dispositivo desktop.",
-  "This request targets a connected Maka desktop device.": "Questa richiesta è destinata a un dispositivo desktop Maka connesso."
+  "This request targets a connected Maka desktop device.": "Questa richiesta è destinata a un dispositivo desktop Maka connesso.",
+  "fileViewer.source": "Sorgente",
+  "Comma": "Virgola",
+  "Semicolon": "Punto e virgola",
+  "Tab": "Tabulazione",
+  "Column {index}": "Colonna {index}",
+  "CSV table": "Tabella CSV",
+  "No data rows": "Nessuna riga di dati",
+  "This table file is empty.": "Questo file di tabella è vuoto.",
+  "View source": "Visualizza sorgente",
+  "{rows} rows × {cols} columns · {delimiter}": "{rows} righe × {cols} colonne · {delimiter}",
+  "Showing the first {rows} rows. Switch to Source to view the full file.": "Visualizzazione delle prime {rows} righe. Passa a Sorgente per vedere il file completo.",
+  "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Visualizzazione delle prime {cols} colonne ({omitted} altre omesse). Passa a Sorgente per vedere il file completo.",
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Anteprima interrotta al limite di dimensione dopo {rows} righe. Passa a Sorgente per vedere il file completo.",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Alcune celle superavano il limite di lunghezza dell'anteprima e sono state accorciate. Passa a Sorgente per vedere il file completo."
 }

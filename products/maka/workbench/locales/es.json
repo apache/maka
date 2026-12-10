@@ -4396,5 +4396,19 @@
   "Yellow": "Amarillo",
   "Waiting for the desktop app to reconnect…": "Esperando a que la aplicación de escritorio vuelva a conectarse…",
   "This request targets another desktop device.": "Esta solicitud está dirigida a otro dispositivo de escritorio.",
-  "This request targets a connected Maka desktop device.": "Esta solicitud está dirigida a un dispositivo de escritorio de Maka conectado."
+  "This request targets a connected Maka desktop device.": "Esta solicitud está dirigida a un dispositivo de escritorio de Maka conectado.",
+  "fileViewer.source": "Código fuente",
+  "Comma": "Coma",
+  "Semicolon": "Punto y coma",
+  "Tab": "Tabulación",
+  "Column {index}": "Columna {index}",
+  "CSV table": "Tabla CSV",
+  "No data rows": "Sin filas de datos",
+  "This table file is empty.": "Este archivo de tabla está vacío.",
+  "View source": "Ver código fuente",
+  "{rows} rows × {cols} columns · {delimiter}": "{rows} filas × {cols} columnas · {delimiter}",
+  "Showing the first {rows} rows. Switch to Source to view the full file.": "Se muestran las primeras {rows} filas. Cambia a Código fuente para ver el archivo completo.",
+  "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Se muestran las primeras {cols} columnas ({omitted} más omitidas). Cambia a Código fuente para ver el archivo completo.",
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "La vista previa se detuvo en el límite de tamaño tras {rows} filas. Cambia a Código fuente para ver el archivo completo.",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "Algunas celdas superaron el límite de longitud de la vista previa y se acortaron. Cambia a Código fuente para ver el archivo completo."
 }

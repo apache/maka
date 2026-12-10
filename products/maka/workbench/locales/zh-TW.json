@@ -4396,5 +4396,19 @@
   "Yellow": "黃色",
   "Waiting for the desktop app to reconnect…": "正在等待桌面端重新連線…",
   "This request targets another desktop device.": "此請求針對另一台桌面裝置。",
-  "This request targets a connected Maka desktop device.": "此請求針對已連線的 Maka 桌面裝置。"
+  "This request targets a connected Maka desktop device.": "此請求針對已連線的 Maka 桌面裝置。",
+  "fileViewer.source": "原始碼",
+  "Comma": "逗號",
+  "Semicolon": "分號",
+  "Tab": "定位字元",
+  "Column {index}": "第 {index} 欄",
+  "CSV table": "CSV 表格",
+  "No data rows": "沒有資料列",
+  "This table file is empty.": "此表格檔案是空的。",
+  "View source": "檢視原始碼",
+  "{rows} rows × {cols} columns · {delimiter}": "{rows} 列 × {cols} 欄 · {delimiter}",
+  "Showing the first {rows} rows. Switch to Source to view the full file.": "僅顯示前 {rows} 列。切換至原始碼以檢視完整檔案。",
+  "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "僅顯示前 {cols} 欄（已省略其餘 {omitted} 欄）。切換至原始碼以檢視完整檔案。",
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "已達預覽大小上限，僅顯示前 {rows} 列。切換至原始碼以檢視完整檔案。",
+  "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分儲存格超出預覽長度上限並已縮短。切換至原始碼以檢視完整檔案。"
 }
