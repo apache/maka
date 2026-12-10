@@ -14593,16 +14593,6 @@ export const contracts: {
                   usageLimits: {
                     type: 'boolean',
                   },
-                  acp: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/AgentCustomAcpAgent',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
                 },
                 additionalProperties: false,
                 required: ['id', 'name', 'kind', 'enabled', 'usageLimits'],
@@ -14610,39 +14600,6 @@ export const contracts: {
               AgentExternalRuntimeKind: {
                 type: 'string',
                 enum: ['native', 'acp'],
-              },
-              AgentCustomAcpAgent: {
-                type: 'object',
-                properties: {
-                  name: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  enabled: {
-                    type: 'boolean',
-                    default: true,
-                  },
-                  executable: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  args: {
-                    type: 'array',
-                    items: {
-                      type: 'string',
-                    },
-                    default: [],
-                  },
-                  env: {
-                    type: 'object',
-                    additionalProperties: {
-                      type: 'string',
-                    },
-                    default: {},
-                  },
-                },
-                additionalProperties: false,
-                required: ['name', 'executable'],
               },
               AgentExternalAgentsState: {
                 oneOf: [

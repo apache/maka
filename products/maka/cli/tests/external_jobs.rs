@@ -4011,3 +4011,276 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
     run_scenario(vec![], true).await;
     run_scenario(vec![("agy_cli_disable_auto_update", "true".into())], false).await;
 }
+
+#[tokio::test]
+async fn custom_acp_v2_and_v1_persistent_stdio_agents_complete_and_redact_env() {
+    let mut rig = Rig::new().await.expect("rig");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start Host", rig.start()).await?;
+        let node = node_executable().await?;
+
+        // Persistent stdio ACP v2 CLI: keeps listening after session/close and writes >128 KiB to stderr.
+        let v2_script = rig.sandbox.workspace.join("custom-acp-v2-persistent.cjs");
+        tokio::fs::write(
+            &v2_script,
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const keepAlive = setInterval(() => {}, 60000);
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 2,
+        info: { name: 'persistent-v2', version: '2.0.0' },
+        capabilities: { session: {} },
+        authMethods: [],
+      },
+    });
+  } else if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 's_v2_live', configOptions: [] } });
+  } else if (method === 'session/prompt') {
+    // Write >128 KiB to stderr to prove stderr draining does not deadlock the protocol.
+    process.stderr.write('diag-line\n'.repeat(16000));
+    send({ jsonrpc: '2.0', id, result: { messageId: 'u_v2_1' } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'running' } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm_v2_1', content: { type: 'text', text: 'persistent-v2-ok' } } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+  } else if (method === 'session/close') {
+    send({ jsonrpc: '2.0', id, result: {} });
+    // Intentionally stay alive after session/close (standard persistent stdio ACP server).
+  }
+});
+"#,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+        // Persistent stdio ACP v1 CLI: downgrades from v2 on OneShotStdio and keeps listening after prompt.
+        let v1_script = rig.sandbox.workspace.join("custom-acp-v1-persistent.cjs");
+        tokio::fs::write(
+            &v1_script,
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const keepAlive = setInterval(() => {}, 60000);
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'persistent-v1', version: '1.0.0' },
+        agentCapabilities: { loadSession: false, mcpCapabilities: { http: false } },
+        authMethods: [],
+      },
+    });
+  } else if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 's_v1_live', configOptions: [] } });
+  } else if (method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v1_live', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'persistent-v1-ok' } } } });
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+    // Intentionally stay alive after completing prompt.
+  }
+});
+"#,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+        let external =
+            query(&bootstrap, "agent", "externalAgents", json!({"inspect": true})).await?;
+        assert_eq!(external["configured"], false);
+        let source = query(&bootstrap, "management", "read", json!({})).await?;
+        let revision = source["source"]["reference"]["revision"]
+            .as_u64()
+            .ok_or("missing deployment revision")?;
+        let target_namespace = external["target"]["source"]["namespace"].clone();
+        let target_path: Vec<String> = serde_json::from_value(external["target"]["path"].clone())
+            .map_err(|error| error.to_string())?;
+
+        // 1. Schema boundary rejects reserved runtime IDs atomically before commit.
+        let mut bad_path = target_path.clone();
+        bad_path.extend(["acpAgents".into(), "codex".into()]);
+        let rejected = mutate(
+            &bootstrap,
+            "management",
+            "configureBatch",
+            json!({
+                "expectedRevision": revision,
+                "edits": [{
+                    "instance": target_namespace,
+                    "changes": [
+                        {"path": target_path},
+                        {
+                            "path": bad_path,
+                            "value": {
+                                "kind": "json",
+                                "value": {
+                                    "name": "Bad",
+                                    "enabled": true,
+                                    "executable": node,
+                                    "args": [],
+                                    "env": {}
+                                }
+                            }
+                        }
+                    ]
+                }]
+            }),
+        )
+        .await?;
+        assert_eq!(rejected["status"], "rejected", "{rejected}");
+
+        // 2. First-time add from external: null succeeds with configureBatch.
+        let original_epoch = anchor.catalogue().describe("agent")?.registration_epoch;
+        let mut v2_path = target_path.clone();
+        v2_path.extend(["acpAgents".into(), "mock-v2".into()]);
+        let mut v1_path = target_path.clone();
+        v1_path.extend(["acpAgents".into(), "mock-v1".into()]);
+        let secret = "SECRET_ACP_TOKEN_VALUE_98765";
+        let committed = mutate(
+            &bootstrap,
+            "management",
+            "configureBatch",
+            json!({
+                "expectedRevision": revision,
+                "edits": [{
+                    "instance": target_namespace,
+                    "changes": [
+                        {"path": target_path},
+                        {
+                            "path": v2_path,
+                            "value": {
+                                "kind": "json",
+                                "value": {
+                                    "name": "Persistent V2",
+                                    "enabled": true,
+                                    "executable": node,
+                                    "args": [v2_script],
+                                    "env": {"API_SECRET_TOKEN": secret}
+                                }
+                            }
+                        },
+                        {
+                            "path": v1_path,
+                            "value": {
+                                "kind": "json",
+                                "value": {
+                                    "name": "Persistent V1",
+                                    "enabled": true,
+                                    "executable": node,
+                                    "args": [v1_script],
+                                    "env": {}
+                                }
+                            }
+                        }
+                    ]
+                }]
+            }),
+        )
+        .await?;
+        assert_eq!(committed["status"], "committed", "{committed}");
+        let new_source_ref = committed["value"].clone();
+        loop {
+            anchor.refresh().await?;
+            let current = anchor.catalogue().describe("agent")?.registration_epoch;
+            if current.is_some() && current != original_epoch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+
+        // 3. Ordinary agent.externalAgents status query must never expose env secrets.
+        let status = query(&sdk, "agent", "externalAgents", json!({"inspect": true})).await?;
+        assert!(
+            !status.to_string().contains(secret),
+            "externalAgents leaked env secret: {status}"
+        );
+        // Authorized management.readSettings path returns the env value for the editor.
+        let mut env_path = target_path.clone();
+        env_path.extend(["acpAgents".into(), "mock-v2".into(), "env".into()]);
+        let settings_env = query(
+            &sdk,
+            "management",
+            "readSettings",
+            json!({
+                "source": new_source_ref,
+                "instance": target_namespace,
+                "path": env_path,
+                "after": null
+            }),
+        )
+        .await?;
+        assert!(
+            settings_env.to_string().contains(secret),
+            "management.readSettings must return configured env for editor: {settings_env}"
+        );
+
+        // 4. Execute a real turn on persistent stdio ACP v2 agent (must not hang on settlement).
+        let (session_v2, run_v2) = phase(
+            "run custom ACP v2 turn",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "v2",
+                "Custom ACP v2",
+                false,
+                "mock-v2",
+            ),
+        )
+        .await?;
+        phase(
+            "custom ACP v2 turn settles cleanly",
+            terminal_state(&sdk, &session_v2, &run_v2, "completed"),
+        )
+        .await?;
+
+        // 5. Execute a real turn on persistent stdio ACP v1 agent (one-shot downgrade + settlement).
+        let (session_v1, run_v1) = phase(
+            "run custom ACP v1 turn",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "v1",
+                "Custom ACP v1",
+                false,
+                "mock-v1",
+            ),
+        )
+        .await?;
+        phase(
+            "custom ACP v1 turn settles cleanly",
+            terminal_state(&sdk, &session_v1, &run_v1, "completed"),
+        )
+        .await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("quit Host cleanly", rig.hosts[0].quit(&mut anchor)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}

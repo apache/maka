@@ -22,7 +22,9 @@ import type {
   AgentExternalAgents,
   AgentExternalRuntime,
   DeploymentRef,
+  InstanceSettingsPage,
   SettingChange,
+  SettingField,
   ManagementResultForDeploymentRef,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { Host } from './host';
@@ -54,6 +56,8 @@ export type CustomAcpEditorState = {
   executable: string;
   argsText: string;
   envText: string;
+  originalEnv: Record<string, string>;
+  envDirty: boolean;
   enabled: boolean;
   wasEnabled: boolean;
   acknowledged: boolean;
@@ -75,11 +79,31 @@ export function parseCommandArgs(input: string): { args: string[]; error: string
   let quote: '"' | "'" | null = null;
   for (let i = 0; i < input.length; i += 1) {
     const ch = input[i]!;
-    if (quote) {
-      if (ch === '\\' && quote === '"' && i + 1 < input.length) {
-        current += input[i + 1]!;
-        i += 1;
-      } else if (ch === quote) {
+    if (quote === '"') {
+      if (ch === '\\') {
+        let count = 1;
+        while (i + count < input.length && input[i + count] === '\\') count += 1;
+        if (i + count < input.length && input[i + count] === '"') {
+          current += '\\'.repeat(Math.floor(count / 2));
+          if (count % 2 === 1) {
+            current += '"';
+          } else {
+            quote = null;
+          }
+          i += count;
+        } else {
+          current += '\\'.repeat(count);
+          i += count - 1;
+        }
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
         quote = null;
       } else {
         current += ch;
@@ -91,7 +115,7 @@ export function parseCommandArgs(input: string): { args: string[]; error: string
       inToken = true;
       continue;
     }
-    if (ch === '\\' && i + 1 < input.length) {
+    if (ch === '\\' && i + 1 < input.length && /[\s"']/.test(input[i + 1]!)) {
       current += input[i + 1]!;
       i += 1;
       inToken = true;
@@ -117,11 +141,11 @@ export function parseCommandArgs(input: string): { args: string[]; error: string
 
 export function formatCommandArgs(args: readonly string[]): string {
   return args
-    .map((arg) =>
-      arg.length === 0 || /[\s"'\\]/.test(arg)
-        ? `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-        : arg,
-    )
+    .map((arg) => {
+      if (arg.length > 0 && !/[\s"']/.test(arg)) return arg;
+      const escaped = arg.replace(/(\\*)(")/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
+      return `"${escaped}"`;
+    })
     .join(' ');
 }
 
@@ -132,9 +156,10 @@ export function parseEnvLines(input: string): {
   const env: Record<string, string> = {};
   const lines = input.split(/\r?\n/);
   for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]!.trim();
-    if (!line || line.startsWith('#')) continue;
-    const eq = line.indexOf('=');
+    const rawLine = lines[index]!;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = rawLine.indexOf('=');
     if (eq <= 0) {
       return {
         env: {},
@@ -143,8 +168,8 @@ export function parseEnvLines(input: string): {
         }),
       };
     }
-    const key = line.slice(0, eq).trim();
-    const value = line.slice(eq + 1);
+    const key = rawLine.slice(0, eq).trim();
+    const value = rawLine.slice(eq + 1);
     if (!key || /[=\u0000-\u001f\u007f]/.test(key)) {
       return {
         env: {},
@@ -497,6 +522,22 @@ export function createExternalAgentSettings(
     view.set(view() + 1);
     confirmation.set(null);
   };
+  const readSettingsFields = async (original: Basis, path: string[]): Promise<SettingField[]> => {
+    const all: SettingField[] = [];
+    let after: string | null = null;
+    for (;;) {
+      const page: InstanceSettingsPage = await host.query('management', 'readSettings', {
+        source: original.source,
+        instance: original.target.instance.source.namespace,
+        path,
+        after,
+      });
+      all.push(...page.fields);
+      if (!page.next) break;
+      after = page.next;
+    }
+    return all;
+  };
   const openAddAcp = (request: ExternalAgentAction) => {
     if (!current(request) || disabled() || !basis()) return;
     view.set(view() + 1);
@@ -508,6 +549,8 @@ export function createExternalAgentSettings(
       executable: '',
       argsText: '',
       envText: '',
+      originalEnv: {},
+      envDirty: false,
       enabled: true,
       wasEnabled: false,
       acknowledged: false,
@@ -515,28 +558,67 @@ export function createExternalAgentSettings(
     });
   };
   const openEditAcp = (request: ExternalAgentAction & { runtime: string }) => {
-    if (!current(request) || disabled() || !basis()) return;
+    const original = basis();
+    if (!current(request) || disabled() || !original) return;
     const item = runtimes().find((r) => r.id === request.runtime && r.kind === 'acp');
-    if (!item?.acp) return;
-    view.set(view() + 1);
-    editor.set({
-      mode: 'edit',
-      basis: basis()!,
-      id: item.id,
-      name: item.acp.name,
-      executable: item.acp.executable,
-      argsText: formatCommandArgs(item.acp.args ?? []),
-      envText: formatEnvLines(item.acp.env),
-      enabled: item.acp.enabled ?? true,
-      wasEnabled: item.acp.enabled ?? true,
-      acknowledged: item.acp.enabled ?? true,
-      error: null,
-    });
+    if (!item) return;
+    void (async () => {
+      try {
+        readFailure.set(null);
+        const agentPath = original.target.instance.path.concat('acpAgents', item.id);
+        const fields = await readSettingsFields(original, agentPath);
+        const byKey = new Map(fields.map((field) => [field.key, field]));
+        const readText = (key: string) => {
+          const val = byKey.get(key)?.value;
+          return val?.kind === 'text' ? val.text : '';
+        };
+        const enabledVal = byKey.get('enabled')?.value;
+        const enabled = enabledVal?.kind === 'boolean' ? enabledVal.value : item.enabled;
+        const args: string[] = [];
+        if (byKey.get('args')?.kind === 'array') {
+          const argFields = await readSettingsFields(original, agentPath.concat('args'));
+          for (const f of argFields) {
+            if (f.value?.kind === 'text') args.push(f.value.text);
+          }
+        }
+        const env: Record<string, string> = {};
+        if (byKey.get('env')?.kind === 'object') {
+          const envFields = await readSettingsFields(original, agentPath.concat('env'));
+          for (const f of envFields) {
+            if (f.value?.kind === 'text') env[f.key] = f.value.text;
+          }
+        }
+        if (!current(request)) return;
+        view.set(view() + 1);
+        editor.set({
+          mode: 'edit',
+          basis: original,
+          id: item.id,
+          name: readText('name') || item.name,
+          executable: readText('executable'),
+          argsText: formatCommandArgs(args),
+          envText: formatEnvLines(env),
+          originalEnv: env,
+          envDirty: false,
+          enabled,
+          wasEnabled: enabled,
+          acknowledged: enabled,
+          error: null,
+        });
+      } catch (error) {
+        if (current(request)) readFailure.set(errorMessage(error));
+      }
+    })();
   };
-  const updateEditor = (patch: Partial<Omit<CustomAcpEditorState, 'mode' | 'basis' | 'id' | 'wasEnabled'>>) => {
+  const updateEditor = (
+    patch: Partial<
+      Omit<CustomAcpEditorState, 'mode' | 'basis' | 'id' | 'wasEnabled' | 'originalEnv'>
+    >,
+  ) => {
     const currentEditor = editor();
     if (!currentEditor || busy()) return;
-    editor.set({ ...currentEditor, ...patch, error: null });
+    const envDirty = patch.envText !== undefined ? true : currentEditor.envDirty;
+    editor.set({ ...currentEditor, ...patch, envDirty, error: null });
   };
   const closeEditor = () => {
     if (!editor() && !removeTarget()) return;
@@ -562,10 +644,16 @@ export function createExternalAgentSettings(
       editor.set({ ...draft, error: parsedArgs.error });
       return;
     }
-    const parsedEnv = parseEnvLines(draft.envText);
-    if (parsedEnv.error) {
-      editor.set({ ...draft, error: parsedEnv.error });
-      return;
+    let env: Record<string, string>;
+    if (draft.mode === 'edit' && !draft.envDirty) {
+      env = draft.originalEnv;
+    } else {
+      const parsedEnv = parseEnvLines(draft.envText);
+      if (parsedEnv.error) {
+        editor.set({ ...draft, error: parsedEnv.error });
+        return;
+      }
+      env = parsedEnv.env;
     }
     const needsConsent = draft.enabled && !draft.wasEnabled;
     if (needsConsent && !draft.acknowledged) {
@@ -582,25 +670,32 @@ export function createExternalAgentSettings(
     return operations.run(async () => {
       readFailure.set(null);
       if (!(await verify(original, request))) return;
-      const { instance } = original.target;
-      const changes: SettingChange[] = [
-        {
-          path: instance.path.concat('acpAgents', id) as [string, ...string[]],
+      const { instance, configured } = original.target;
+      const changes: SettingChange[] = [];
+      if (!configured) changes.push({ path: instance.path as [string, ...string[]] });
+      changes.push({
+        path: instance.path.concat('acpAgents', id) as [string, ...string[]],
+        value: {
+          kind: 'json',
           value: {
-            kind: 'json',
-            value: {
-              name,
-              enabled: draft.enabled,
-              executable,
-              args: parsedArgs.args,
-              env: parsedEnv.env,
-            },
+            name,
+            enabled: draft.enabled,
+            executable,
+            args: parsedArgs.args,
+            env,
           },
         },
-      ];
-      editor.set(null);
-      view.set(view() + 1);
-      await commitChanges(original, changes, draft.enabled ? id : undefined);
+      });
+      try {
+        await commitChanges(original, changes, draft.enabled ? id : undefined);
+        editor.set(null);
+        view.set(view() + 1);
+      } catch (error) {
+        if (editor()) {
+          editor.set({ ...editor()!, error: errorMessage(error) });
+        }
+        throw error;
+      }
     });
   };
   const requestRemoveAcp = (request: ExternalAgentAction & { runtime: string }) => {

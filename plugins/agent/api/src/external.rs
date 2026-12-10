@@ -20,7 +20,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::executor::{CustomAcpAgent, NativeRuntime};
+use crate::executor::NativeRuntime;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -59,8 +59,6 @@ pub struct RuntimeOption {
     pub kind: RuntimeKind,
     pub enabled: bool,
     pub usage_limits: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acp: Option<CustomAcpAgent>,
 }
 
 pub fn runtime_options(
@@ -75,7 +73,6 @@ pub fn runtime_options(
             enabled: configuration
                 .is_some_and(|configuration| configuration.runtimes.enabled(runtime)),
             usage_limits: runtime.reports_usage_limits(),
-            acp: None,
         })
         .collect();
     if let Some(configuration) = configuration {
@@ -86,7 +83,6 @@ pub fn runtime_options(
                 kind: RuntimeKind::Acp,
                 enabled: agent.enabled,
                 usage_limits: false,
-                acp: Some(agent.clone()),
             });
         }
     }

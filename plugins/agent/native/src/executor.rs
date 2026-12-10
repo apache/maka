@@ -194,7 +194,11 @@ impl Executors {
         }
         Ok(Self(result))
     }
-    pub fn active_delivery(&self, accepted: &Accepted) -> ActiveDelivery {
+    pub fn active_delivery(
+        &self,
+        accepted: &Accepted,
+        run_id: maka_agent_facts::durable::RunId,
+    ) -> ActiveDelivery {
         let Ok(backend) = self.restore(accepted) else {
             return ActiveDelivery::Queue;
         };
@@ -204,8 +208,10 @@ impl Executors {
         match accepted.selection.settings.runtime.as_deref() {
             Some("codex" | "claude") => ActiveDelivery::Steer,
             Some("antigravity") => ActiveDelivery::InterruptResume,
-            Some(other) if owner.supports_acp_steer(other) => ActiveDelivery::Steer,
-            Some(other) if owner.has_acp_runtime(other) => ActiveDelivery::InterruptResume,
+            Some(other) if owner.has_acp_runtime(other) => match owner.active_acp_protocol(run_id) {
+                Some(2) => ActiveDelivery::Steer,
+                _ => ActiveDelivery::InterruptResume,
+            },
             _ => ActiveDelivery::Queue,
         }
     }

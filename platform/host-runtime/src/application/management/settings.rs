@@ -385,6 +385,7 @@ pub(super) fn at<'a>(
             schema = schema
                 .get("properties")
                 .and_then(|p| p.get(part))
+                .or_else(|| schema.get("additionalProperties").filter(|s| s.is_object()))
                 .unwrap_or(&Value::Null);
         }
         if value.is_none() && schema.is_null() {

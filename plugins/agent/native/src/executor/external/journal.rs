@@ -93,7 +93,14 @@ impl ProtocolSession {
     pub async fn closed(&self, outcome: Outcome) -> Result<(), Error> {
         self.observation.closed(outcome).await
     }
+    pub fn run_id(&self) -> RunId {
+        self.run
+    }
     pub async fn bind_task(&mut self, task: NativeTask) -> Result<(), Error> {
+        self.bind_task_record(task).await?;
+        self.confirm_delivery().await
+    }
+    pub async fn bind_task_record(&mut self, task: NativeTask) -> Result<(), Error> {
         self.observation
             .binding
             .bound(NativeBinding {
@@ -109,7 +116,9 @@ impl ProtocolSession {
                 snapshot: self.snapshot.clone(),
                 task,
             })
-            .await?;
+            .await
+    }
+    pub async fn confirm_delivery(&mut self) -> Result<(), Error> {
         self.session.last_delivered_run = Some(self.run);
         self.revision = Some(self.save(&self.session).await?);
         Ok(())

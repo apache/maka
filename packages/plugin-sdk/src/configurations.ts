@@ -351,6 +351,15 @@ export const configurations = {
               $ref: '#/$defs/AgentCustomAcpAgent',
             },
             default: {},
+            propertyNames: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 64,
+              pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]*$',
+              not: {
+                enum: ['antigravity', 'codex', 'claude'],
+              },
+            },
           },
         },
         additionalProperties: false,
@@ -442,6 +451,8 @@ export const configurations = {
           name: {
             type: 'string',
             minLength: 1,
+            pattern:
+              '^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$',
           },
           enabled: {
             type: 'boolean',
@@ -450,11 +461,14 @@ export const configurations = {
           executable: {
             type: 'string',
             minLength: 1,
+            pattern:
+              '^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$',
           },
           args: {
             type: 'array',
             items: {
               type: 'string',
+              pattern: '^[^\\u0000]*$',
             },
             default: [],
           },
@@ -462,8 +476,14 @@ export const configurations = {
             type: 'object',
             additionalProperties: {
               type: 'string',
+              pattern: '^[^\\u0000]*$',
             },
             default: {},
+            propertyNames: {
+              type: 'string',
+              pattern:
+                '^[^=\\u0000-\\u001f\\u007f]*[^\\s=\\u0000-\\u001f\\u007f][^=\\u0000-\\u001f\\u007f]*$',
+            },
           },
         },
         additionalProperties: false,

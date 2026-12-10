@@ -432,6 +432,30 @@ async fn foreground_codex(
     Ok(command)
 }
 
+pub(super) struct DeferredHistory {
+    pub delivery: history::HistoryDelivery,
+    pub inputs: Arc<dyn history::Inputs>,
+    pub task_id: maka_agent_facts::durable::ExternalTaskId,
+    pub material_root: PathBuf,
+}
+impl DeferredHistory {
+    pub async fn apply(
+        &self,
+        last_delivered: Option<maka_agent_facts::durable::RunId>,
+        message: &mut String,
+    ) -> Result<(), Error> {
+        self.delivery
+            .apply(
+                self.inputs.as_ref(),
+                self.task_id,
+                last_delivered,
+                &self.material_root,
+                message,
+            )
+            .await
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one invocation owns the protocol, durable identity and Host bridge"
@@ -445,6 +469,7 @@ pub(super) async fn execute(
     output: Arc<dyn OutputSink>,
     bridge: Arc<mcp::Bridge>,
     steering: &mut steering::Steering,
+    deferred_history: Option<DeferredHistory>,
     owner: TaskOwner,
 ) -> Result<Outcome, Error> {
     let observation = journal.observation();
@@ -462,6 +487,7 @@ pub(super) async fn execute(
             bridge.clone(),
             stopped,
             steering,
+            deferred_history,
             owner,
         )
         .await;
@@ -485,6 +511,7 @@ async fn execute_observed(
     bridge: Arc<mcp::Bridge>,
     cancellation: CancellationToken,
     steering: &mut steering::Steering,
+    deferred_history: Option<DeferredHistory>,
     owner: TaskOwner,
 ) -> Result<Outcome, Error> {
     let observation = journal.observation();
@@ -507,6 +534,7 @@ async fn execute_observed(
                 bridge,
                 cancellation.clone(),
                 steering,
+                deferred_history.as_ref(),
                 owner,
             )
             .await

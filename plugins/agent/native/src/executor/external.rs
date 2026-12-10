@@ -78,6 +78,7 @@ pub(crate) enum NativeTask {
         prompt_id: u64,
     },
     CustomAcp {
+        agent_id: String,
         session: String,
         protocol_version: u8,
     },
@@ -184,7 +185,7 @@ struct AgyUpdateState {
 pub(crate) struct External {
     commands: BTreeMap<ExternalRuntime, NativeCommand>,
     names: BTreeMap<ExternalRuntime, String>,
-    acp_protocols: std::sync::RwLock<BTreeMap<String, u8>>,
+    active_acp_protocols: std::sync::RwLock<BTreeMap<maka_agent_facts::durable::RunId, u8>>,
     queries: Arc<maka_plugin_core::work::resources::Resources>,
     catalog: tokio::sync::Mutex<Catalog>,
     catalog_changes: tokio::sync::watch::Sender<()>,
@@ -232,9 +233,9 @@ impl External {
                 names.insert(key, agent.name.clone());
             }
         }
-        let basis_commands: BTreeMap<&str, (&str, &NativeCommand)> = commands
+        let basis_commands: BTreeMap<&str, &NativeCommand> = commands
             .iter()
-            .map(|(k, cmd)| (k.as_str(), (names[k].as_str(), cmd)))
+            .map(|(k, cmd)| (k.as_str(), cmd))
             .collect();
         let root = persistence
             .store()
@@ -272,7 +273,7 @@ impl External {
         Ok(Arc::new(Self {
             commands,
             names,
-            acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
+            active_acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
             sessions,
             queries: Arc::default(),
             catalog: tokio::sync::Mutex::new(Catalog::default()),
@@ -358,12 +359,9 @@ impl External {
             | NativeTask::ClaudeStream { .. } => {
                 request.settings.runtime.as_deref() == Some(NativeRuntime::Claude.as_str())
             }
-            NativeTask::CustomAcp { .. } => request
-                .settings
-                .runtime
-                .as_deref()
-                .and_then(|id| ExternalRuntime::parse(id).ok())
-                .is_some_and(|rt| matches!(rt, ExternalRuntime::Acp(_))),
+            NativeTask::CustomAcp { agent_id, .. } => {
+                request.settings.runtime.as_deref() == Some(agent_id.as_str())
+            }
         };
         if !binding.supported() || !runtime_matches {
             return Ok(blocked(
@@ -459,23 +457,35 @@ impl External {
             .cloned()
             .unwrap_or_else(|| runtime.as_str().to_owned())
     }
-    pub(super) fn record_acp_protocol(&self, id: &str, version: u8) {
-        self.acp_protocols
+    pub(super) fn set_active_acp_protocol(
+        &self,
+        run_id: maka_agent_facts::durable::RunId,
+        version: u8,
+    ) {
+        self.active_acp_protocols
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(id.to_owned(), version);
+            .insert(run_id, version);
+    }
+    pub(super) fn clear_active_acp_protocol(&self, run_id: maka_agent_facts::durable::RunId) {
+        self.active_acp_protocols
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&run_id);
     }
     pub(super) fn has_acp_runtime(&self, id: &str) -> bool {
         self.commands
             .contains_key(&ExternalRuntime::Acp(id.to_owned()))
     }
-    pub(super) fn supports_acp_steer(&self, id: &str) -> bool {
-        self.acp_protocols
+    pub(super) fn active_acp_protocol(
+        &self,
+        run_id: maka_agent_facts::durable::RunId,
+    ) -> Option<u8> {
+        self.active_acp_protocols
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(id)
+            .get(&run_id)
             .copied()
-            == Some(2)
     }
     pub(super) fn require_runtime(&self, runtime: Option<&str>) -> Result<ExternalRuntime, Error> {
         let runtime = ExternalRuntime::parse(
@@ -576,13 +586,6 @@ impl External {
                         owner.stop.child_token(),
                     )
                     .await;
-                if let ExternalRuntime::Acp(id) = &runtime
-                    && let Ok(value) = &result
-                    && let Some(proto) = value.get("protocolVersion").and_then(Value::as_str)
-                {
-                    let version = if proto.contains("v2") { 2 } else { 1 };
-                    owner.record_acp_protocol(id, version);
-                }
                 owner
                     .catalog
                     .lock()
@@ -1219,15 +1222,26 @@ impl Call {
             let _ = root_resources
                 .pipes
                 .set(journal.observation().resources.clone());
-            history::HistoryDelivery::for_tools(&host_tools)
-                .apply(
-                    inputs.as_ref(),
-                    request.task_id,
-                    journal.last_delivered_run(),
-                    &material_root,
-                    &mut materials.message,
-                )
-                .await?;
+            let history_delivery = history::HistoryDelivery::for_tools(&host_tools);
+            let deferred_history = if matches!(runtime, ExternalRuntime::Acp(_)) {
+                Some(runtime::DeferredHistory {
+                    delivery: history_delivery,
+                    inputs: inputs.clone(),
+                    task_id: request.task_id,
+                    material_root: material_root.clone(),
+                })
+            } else {
+                history_delivery
+                    .apply(
+                        inputs.as_ref(),
+                        request.task_id,
+                        journal.last_delivered_run(),
+                        &material_root,
+                        &mut materials.message,
+                    )
+                    .await?;
+                None
+            };
             if cancellation.is_cancelled() || binding.observation_retired().is_cancelled() {
                 return Err(PrelaunchError::Other(Error::ObservationRetired));
             }
@@ -1244,10 +1258,10 @@ impl Call {
             let bridge = owner
                 .bridge(&request, host_tools, material_root.join("mcp"))
                 .await?;
-            Ok((runtime, materials, journal, steering, bridge))
+            Ok((runtime, materials, journal, steering, bridge, deferred_history))
         }
         .await;
-        let (runtime, mut materials, mut journal, mut steering, bridge) = match prepared {
+        let (runtime, mut materials, mut journal, mut steering, bridge, deferred_history) = match prepared {
             Ok(prepared) => prepared,
             Err(PrelaunchError::Rejected { code, message })
                 if !cancellation.is_cancelled()
@@ -1289,6 +1303,8 @@ impl Call {
         if let Some(dir) = materials.handoff() {
             root_resources.record_materialized_dir(dir);
         }
+        #[cfg(windows)]
+        let is_antigravity = runtime == ExternalRuntime::Native(NativeRuntime::Antigravity);
         let result = runtime::execute(
             runtime,
             &owner,
@@ -1298,11 +1314,12 @@ impl Call {
             output,
             bridge,
             &mut steering,
+            deferred_history,
             isolated,
         )
         .await;
         #[cfg(windows)]
-        if runtime == ExternalRuntime::Native(NativeRuntime::Antigravity)
+        if is_antigravity
             && matches!(result, Ok(Outcome::Completed { .. }))
             && !cancellation.is_cancelled()
             && !binding.observation_retired().is_cancelled()

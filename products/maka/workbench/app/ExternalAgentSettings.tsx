@@ -48,7 +48,12 @@ function attention(value: AgentExternalRuntime) {
   if (value.installation.kind === 'error') return tr('Could not check installation');
   if (value.authentication.kind === 'unauthenticated') return tr('Sign in required');
   if (value.models.kind === 'ready') return null;
-  if (value.models.kind === 'unsupported' && value.installation.kind === 'available') return null;
+  if (
+    value.models.kind === 'unsupported' &&
+    value.installation.kind === 'available' &&
+    (value.authentication.kind === 'authenticated' || value.authentication.kind === 'unsupported')
+  )
+    return null;
   if (value.authentication.kind === 'error' || value.authentication.kind === 'unknown')
     return tr('Could not verify sign-in');
   if (value.models.kind === 'unauthenticated') return tr('Sign in required');
@@ -59,14 +64,13 @@ function runtimeDescription(
   owner: ExternalAgentSettingsOwner,
   id: string,
   enabled: boolean,
-  commandSummary?: string,
 ) {
-  if (!enabled) return commandSummary ? `${tr('Disabled')} · ${commandSummary}` : tr('Disabled');
+  if (!enabled) return tr('Disabled');
   const status = owner.status(id);
   if (!status) {
     return owner.catalog()?.state.kind === 'workspace_required'
       ? tr('Choose a workspace to check status')
-      : commandSummary;
+      : undefined;
   }
   if (status.installation.kind === 'not_found')
     return tr('Install and sign in using the native CLI.');
@@ -113,7 +117,6 @@ export function ExternalAgentSection(props: {
           (item) =>
             item.name.toLowerCase().includes(query) ||
             item.id.toLowerCase().includes(query) ||
-            (item.acp?.executable.toLowerCase().includes(query) ?? false) ||
             (item.kind === 'acp' && 'acp'.includes(query)),
         )
       : visible;
@@ -157,11 +160,6 @@ export function ExternalAgentSection(props: {
           >
             <Each of={filtered()} key={(runtime) => runtime.id}>
               {(runtime) => {
-                const commandSummary = () => {
-                  const acp = runtime().acp;
-                  if (!acp) return undefined;
-                  return [acp.executable, ...(acp.args ?? [])].join(' ');
-                };
                 const supportsUsage = () =>
                   runtime().enabled &&
                   (runtime().usageLimits || !!owner.status(runtime().id)?.usageLimits);
@@ -170,12 +168,7 @@ export function ExternalAgentSection(props: {
                     label={runtime().name}
                     tone={runtime().enabled ? undefined : 'muted'}
                     leading={<BrandIcon agent id={runtime().id} muted={!runtime().enabled} />}
-                    description={runtimeDescription(
-                      owner,
-                      runtime().id,
-                      runtime().enabled,
-                      commandSummary(),
-                    )}
+                    description={runtimeDescription(owner, runtime().id, runtime().enabled)}
                     status={
                       runtime().enabled && owner.status(runtime().id)
                         ? (attention(owner.status(runtime().id)!) ?? undefined)
@@ -286,7 +279,7 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
           <SettingsInput
             label={tr('Name')}
             value={draft().name}
-            placeholder="oi"
+            placeholder={tr('ACP agent')}
             autoFocus
             disabled={owner.writeBlocked()}
             change={(name) => owner.updateEditor({ name })}
@@ -294,14 +287,14 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
           <SettingsInput
             label={tr('Executable')}
             value={draft().executable}
-            placeholder="oi"
+            placeholder="/path/to/agent"
             disabled={owner.writeBlocked()}
             change={(executable) => owner.updateEditor({ executable })}
           />
           <SettingsInput
             label={tr('Arguments')}
             value={draft().argsText}
-            placeholder="rpc"
+            placeholder="--acp"
             disabled={owner.writeBlocked()}
             change={(argsText) => owner.updateEditor({ argsText })}
           />

@@ -344,6 +344,13 @@ export function watchUsageLimits(
     entries.set(key, entry);
   } else {
     entry.host = host;
+    if (
+      target.kind === 'external' &&
+      entry.target.kind === 'external' &&
+      target.sourceName
+    ) {
+      entry.target.sourceName = target.sourceName;
+    }
   }
 
   if (target.kind === 'connection' && target.basis) {

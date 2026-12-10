@@ -6636,7 +6636,6 @@ export interface AgentExternalRuntimeOption {
   kind: AgentExternalRuntimeKind;
   enabled: boolean;
   usageLimits: boolean;
-  acp?: AgentCustomAcpAgent | null;
 }
 export interface AgentExternalRuntime {
   id: string;
