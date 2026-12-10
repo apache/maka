@@ -43,6 +43,8 @@ export const UPDATER_ARCHIVE_MAP = {
   'macos-aarch64': 'Maka-nightly-macos-arm64.tar.gz',
   'linux-x86_64': 'Maka-nightly-linux-x64.tar.gz',
   'linux-aarch64': 'Maka-nightly-linux-arm64.tar.gz',
+  'linux-x86_64-headless': 'Maka-nightly-linux-x64-headless.tar.gz',
+  'linux-aarch64-headless': 'Maka-nightly-linux-arm64-headless.tar.gz',
   'windows-x86_64': 'Maka-nightly-windows-x64.zip',
 };
 
@@ -349,6 +351,13 @@ export async function generateNightlyMetadata({
     if (!info.isFile()) continue;
     digests.set(name, await sha256File(full));
     sizes.set(name, info.size);
+  }
+
+  for (const platform of ['linux-x86_64', 'linux-aarch64']) {
+    const headless = archiveMap[`${platform}-headless`];
+    if (digests.has(archiveMap[platform]) && !digests.has(headless)) {
+      throw new Error(`Missing Linux SSH runtime archive: ${headless}`);
+    }
   }
 
   const checksumLines = [...digests.entries()].map(([name, hex]) => hex + '  ' + name);

@@ -101,7 +101,8 @@ export async function compileCli({
   profile,
   target,
   timings = false,
-  desktop = true,
+  headless = false,
+  desktop = !headless,
   repositoryRoot = root,
   env = process.env,
   platform = process.platform,
@@ -128,7 +129,9 @@ export async function compileCli({
     '-p',
     'maka-python-runtime',
   ];
-  if (!isRelease && triple === host) args.push(...developmentFeatures(env, platform, releaseName));
+  if (headless) args.push('--no-default-features', '--bin', 'maka', '--bin', 'maka-python-worker');
+  else if (!isRelease && triple === host)
+    args.push(...developmentFeatures(env, platform, releaseName));
   if (profile) args.push('--profile', profile);
   else if (release) args.push('--release');
   if (timings) args.push('--timings');
