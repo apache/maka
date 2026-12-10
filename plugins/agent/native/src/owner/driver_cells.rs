@@ -693,40 +693,66 @@ impl RunCells {
             .children
             .get(&operation)
             .ok_or_else(|| persistence("Cell child not recorded"))?;
-        let (reply, material) = maka_agent_state::operation::prepare_reply(reply)
+        let classified_error = crate::tools::workspace_operation_is_error(&reply);
+        let (recorded, material) = maka_agent_state::operation::prepare_reply(reply)
             .await
             .map_err(persistence)?;
-        if child.reference.as_ref() == Some(&reply.reference)
-            && child.reply.as_ref() == Some(&reply)
-        {
+        let observed_same = child.reference.as_ref() == Some(&recorded.reference)
+            && child.reply.as_ref() == Some(&recorded);
+        let host_result = match classified_error {
+            Some(is_error) if child.provider_result.is_none() => {
+                let blob = maka_agent_state::operation::recovered_cell_return(&recorded, is_error)
+                    .map_err(persistence)?;
+                Some((is_error, blob))
+            }
+            _ => None,
+        };
+        if observed_same && host_result.is_none() {
             return Ok(());
         }
         let at = self.now();
         let mut changes = Vec::new();
+        let mut contents = Vec::new();
         if child.reference.is_none() {
             changes.push(Change::new(
                 Fact::Cell {
                     event: CellEvent::ChildBound {
                         cell,
                         operation,
-                        reference: reply.reference.clone(),
+                        reference: recorded.reference.clone(),
                     },
                 },
                 at,
             ));
         }
-        changes.push(Change::new(
-            Fact::Cell {
-                event: CellEvent::ChildObserved {
-                    cell,
-                    operation,
-                    reply,
+        if !observed_same {
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::ChildObserved {
+                        cell,
+                        operation,
+                        reply: recorded,
+                    },
                 },
-            },
-            at,
-        ));
-        self.publish(changes, material.into_iter().collect(), vec![])
-            .await?;
+                at,
+            ));
+            contents.extend(material);
+        }
+        if let Some((is_error, blob)) = host_result {
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::ChildResultRecorded {
+                        cell,
+                        operation,
+                        result: blob.reference().clone(),
+                        is_error,
+                    },
+                },
+                at,
+            ));
+            contents.push(blob);
+        }
+        self.publish(changes, contents, vec![]).await?;
         Ok(())
     }
     /// Observation always uses the actual current scope. A historical operation
@@ -980,7 +1006,17 @@ impl RunCells {
                         "local Cell return cannot contain a Host operation",
                     ));
                 };
-                return output(body.output, body.is_error).map(ChildToolOutput::from);
+                if result.settlement == ToolSettlement::Failed {
+                    let message = match body.output {
+                        ToolOutput::Text(text) => text,
+                        other => other
+                            .into_code_value()
+                            .map_err(ToolError::Failed)?
+                            .to_string(),
+                    };
+                    return Err(ToolError::Failed(message));
+                }
+                return Ok(ChildToolOutput::from(body.output));
             }
             if child.reply.is_none() {
                 return Err(persistence("Cell Host result lost original receipt"));
@@ -2211,7 +2247,7 @@ impl NativeCellPort {
                 *reply,
                 tool_provider_images.map(OperationImageProjection::Prepared),
             ),
-            value => output(value, is_error).map(ChildToolOutput::from),
+            value => Ok(ChildToolOutput::from(value)),
         }
     }
 }
@@ -2435,17 +2471,6 @@ impl ChildAdmissionCommitError {
 
 fn persistence(error: impl std::fmt::Display) -> ToolError {
     ToolError::Persistence(error.to_string())
-}
-fn output(output: ToolOutput, is_error: bool) -> Result<ToolOutput, ToolError> {
-    if is_error {
-        return Err(ToolError::Failed(
-            output
-                .into_code_value()
-                .map_err(ToolError::Failed)?
-                .to_string(),
-        ));
-    }
-    Ok(output)
 }
 #[cfg(test)]
 pub(super) fn operation_output(

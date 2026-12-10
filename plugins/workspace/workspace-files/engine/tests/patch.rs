@@ -53,8 +53,10 @@ async fn create_update_delete_preserves_file_identity_and_refuses_unsafe_targets
     let executor = executor(&root);
     let path = root.join("text");
     let create = "*** Begin Patch\r\n*** Add File: text\r\n+one\r\n+two\r\n*** End Patch\r\n";
+    let created = apply(&executor, create).await.unwrap();
+    assert!(!maka_fs_tools::patch_result_is_error(&created));
     assert_eq!(
-        apply(&executor, create).await.unwrap(),
+        created,
         json!({
             "status": "completed",
             "applied": [{"type": "create_file", "path": "text"}],
@@ -180,6 +182,7 @@ async fn envelope_preserves_known_prefix_on_failure_and_stop_without_faking_tran
     fs::write(root.join("later"), "untouched").unwrap();
     let result = apply(&executor, patch).await.unwrap();
     assert_eq!(result["status"], "failed");
+    assert!(maka_fs_tools::patch_result_is_error(&result));
     assert_eq!(
         result["applied"],
         json!([{"type":"create_file","path":"created"}])
@@ -241,6 +244,7 @@ async fn envelope_preserves_applied_prefix_on_io_error() {
     .await
     .unwrap();
     assert_eq!(result["status"], "failed");
+    assert!(maka_fs_tools::patch_result_is_error(&result));
     assert_eq!(
         result["applied"],
         json!([{"type": "create_file", "path": "created_before_io"}])
@@ -276,6 +280,7 @@ async fn envelope_preserves_applied_prefix_on_io_error() {
             .await
             .unwrap();
             assert_eq!(result["status"], "failed");
+            assert!(maka_fs_tools::patch_result_is_error(&result));
             assert_eq!(
                 result["applied"],
                 json!([{"type": "create_file", "path": "created_before_perm"}])
