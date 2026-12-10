@@ -63,26 +63,26 @@ const chatSrc = (idiom: string) => `${BASE}play/index.html?theme=dark&idiom=${id
 const heroStats = ['120', '~1 ms', '8'].map((n, i) => [n, copy.heroStats[i]]);
 const stats = ['120 FPS', '~0.1 ms', '~1 ms', '~0.12 ms', '< 1 KB', '~1.1 MB'].map((n, i) => ({ n, label: copy.stats[i] }));
 const compareRows = [
-  ['~20 MB', '~19 MB', '~17 MB'],
+  ['~27 MB', '~22 MB', '~19 MB'],
   ['~48 MB', '~44 MB', '~38 MB'],
-  ['+3 / +9 MB', '+2 / +5 MB', ''],
+  ['+8 / +9 MB', '+3 / +5 MB', ''],
   ['~15 MB', '~14 MB', ''],
 ].map((cells, i) => [copy.compareRows[i], ...cells]);
 const sizeRows = [
-  ['19.8 MB', '9.5 MB', '12.4 MB', '6.0 MB'],
-  ['25.7 MB', '11.6 MB', '21.5 MB', '9.7 MB'],
-  ['28.6 MB', '12.4 MB', '25.3 MB', '10.7 MB'],
+  ['17.6 MB', '8.6 MB', '13.8 MB', '6.6 MB'],
+  ['23.1 MB', '10.8 MB', '24.3 MB', '11.1 MB'],
+  ['25.3 MB', '10.9 MB', '27.4 MB', '11.7 MB'],
   ['', copy.sizeWeb, '', ''],
 ].map((cells, i) => [copy.sizeRows[i], ...cells]);
 const flow = ['App.tsx', 'nsh check\nnsh test', 'nsh publish', 'NshAppView\nNshView\nAppView'].map((code, i) => ({ ...copy.flow[i], code }));
 
 // The eight platforms, each one arch of the hero, from the bead outward.
 const surfaces = [
-  { name: 'macOS', views: 'AppKit', text: 'CoreText', input: 'NSTextView', needs: 'macOS 14+', cmd: 'macos' },
-  { name: 'Linux', views: 'GTK 4', text: 'Pango', input: 'GtkTextView', needs: 'GTK 4.14+', cmd: 'linux' },
+  { name: 'macOS', views: 'AppKit', text: 'CoreText', input: 'NSTextField, NSTextView', needs: 'macOS 14+', cmd: 'macos' },
+  { name: 'Linux', views: 'GTK 4', text: 'Pango', input: 'GtkText, GtkTextView', needs: 'GTK 4.14+', cmd: 'linux' },
   { name: 'Windows', views: 'Win32, Direct2D', text: 'DirectWrite', input: '', needs: 'Windows 10 1809+', cmd: 'windows' },
   { name: 'Web', views: 'HTML, CSS', text: '', input: '<input>, <textarea>', needs: '', cmd: 'web' },
-  { name: 'iOS', views: 'UIKit', text: 'CoreText', input: 'UITextView', needs: 'iOS 15+', cmd: 'ios' },
+  { name: 'iOS', views: 'UIKit', text: 'CoreText', input: 'UITextField, UITextView', needs: 'iOS 15+', cmd: 'ios' },
   { name: 'Android', views: '', text: 'StaticLayout', input: 'EditText', needs: 'API 26+', cmd: 'android' },
   { name: 'TUI', views: 'ratatui', text: '', input: '', needs: 'macOS, Windows, Linux', cmd: 'tui' },
   { name: 'GPUI', views: 'GPUI', text: '', input: '', needs: '', cmd: 'gpui' },
@@ -129,7 +129,7 @@ const snippets: Record<string, string> = {
     `${cm('$')} nsh run my-app ${k('--target')} macos`,
     `${cm('$')} nsh package my-app ${k('--target')} windows`,
     `${cm('# --template mixed adds Rust in ext/; rust for a Rust app')}`,
-    `${cm('# ios · android · macos · windows · linux · gpui · web')}`,
+    `${cm('# ios · android · macos · windows · linux · web · tui')}`,
   ].join('\n'),
 };
 
@@ -379,7 +379,7 @@ my-app/
         <p class="note"><a href={link('docs/performance-report')}>{copy.fastCta}</a></p>
       </header>
       <div class="fast__panel" data-fast data-stat-press={copy.fastStat}>
-        <!-- examples/counter's 24 views as glass beads over the banners'
+        <!-- examples/counter's 18 views as glass beads over the banners'
              halftone field: a press relights only the beads its trace
              touches, the field swelling around them; the rest stays still. -->
         <div class="field" aria-hidden="true">
@@ -392,9 +392,9 @@ my-app/
           <p class="fast__legend">{copy.fastLegend}</p>
         </div>
         <pre class="fast__trace"><code><span class="c-c">$</span> nsh test examples/counter/App.tsx --trace
-perf commit: 56 ops, 50 mount items, 21 nodes
+perf commit: 56 ops, 50 mount items, 15 nodes
 <span class="c-c">press(+1)</span>
-perf commit: <b>10 ops, 7 mount items</b>, 24 nodes</code></pre>
+perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
       </div>
     </div>
   </section>
@@ -547,11 +547,12 @@ perf commit: <b>10 ops, 7 mount items</b>, 24 nodes</code></pre>
     const cx = canvas.getContext('2d');
     if (!cx) continue;
     const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const COLS = 8, ROWS = 3, CELL = 13;
-    // Views 0–18 are the counter's own; 19–23 the history, newest first.
-    const COUNT = 4, LENGTH = 11, HISTORY = 19;
+    const COLS = 6, ROWS = 3, CELL = 13;
+    // A picture of the trace's 18 nodes, not their layout: 0–12 stand for
+    // the counter's own views, 13–17 for the history, newest first.
+    const COUNT = 4, LENGTH = 11, HISTORY = 13;
     type Bead = { slot: number; from: number; born: number; lit: number; gone?: number };
-    let beads: Bead[] = Array.from({ length: 24 }, (_, i) => ({ slot: i, from: i, born: -1e9, lit: -1e9 }));
+    let beads: Bead[] = Array.from({ length: 18 }, (_, i) => ({ slot: i, from: i, born: -1e9, lit: -1e9 }));
     let moved = -1e9;
     let w = 0, h = 0, dpr = 1;
     let pointer: { x: number; y: number; at: number } | null = null;
@@ -687,7 +688,7 @@ perf commit: <b>10 ops, 7 mount items</b>, 24 nodes</code></pre>
         b.from = b.slot;
         if (b.slot >= HISTORY) {
           // The history keeps five: the oldest goes as the newest comes.
-          if (b.slot === 23) { b.gone = now; next.push(b); continue; }
+          if (b.slot === 17) { b.gone = now; next.push(b); continue; }
           b.slot += 1;
         }
         if (b.slot === COUNT || b.slot === LENGTH) b.lit = now;
@@ -726,6 +727,9 @@ perf commit: <b>10 ops, 7 mount items</b>, 24 nodes</code></pre>
   h1, h2, h3, h4 { font-family: var(--font-display); text-wrap: balance; }
   html[lang^="zh"] h2 { letter-spacing: 0; line-height: 1.2; word-break: keep-all; overflow-wrap: anywhere; }
   .head { max-width: 40rem; margin-bottom: 3.25rem; }
+  /* The section's mark: a short citrus rule, the logo's tube in a line. */
+  .head::before { content: ""; display: block; width: 28px; height: 3px; margin-bottom: 1.25rem; border-radius: 2px; background: var(--citrus); }
+  :global(html.light) .head::before { background: #8cc01d; }
   .head--wide { max-width: 48rem; }
   .head h2, .closing h2 { margin: 0; font-size: clamp(2rem, 4vw, 3.25rem); font-weight: 600; line-height: 1.06; letter-spacing: -0.03em; }
   .head p { margin: 1.1rem 0 0; color: var(--muted-foreground); font-size: 1.05rem; line-height: 1.6; }
@@ -752,10 +756,12 @@ perf commit: <b>10 ops, 7 mount items</b>, 24 nodes</code></pre>
   .hero__readout { min-height: 3em; max-width: 32rem; margin: 0.6rem 0 0; color: var(--muted-foreground); font-size: 0.92rem; line-height: 1.5; }
   .hero__lead { max-width: 33rem; margin: 0.75rem 0 0; font-size: 1.08rem; line-height: 1.6; }
   .hero__actions { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.75rem; }
-  .hero__stats { display: flex; flex-wrap: wrap; gap: 0.75rem 2.25rem; margin: 2rem 0 0; }
+  .hero__stats { display: flex; flex-wrap: wrap; gap: 0.75rem 0; margin: 2.25rem 0 0; }
+  .hero__stats div + div { margin-left: 1.75rem; padding-left: 1.75rem; border-left: 1px solid var(--border); }
   .hero__stats div { display: flex; flex-direction: column-reverse; gap: 0.1rem; }
-  .hero__stats dd { margin: 0; font-family: var(--font-display); font-size: 1.75rem; font-weight: 500; line-height: 1.1; letter-spacing: -0.02em; }
-  .hero__stats dt { color: var(--muted-foreground); font-size: 0.82rem; }
+  .hero__stats dd { margin: 0; font-family: var(--font-display); font-size: 2rem; font-weight: 500; line-height: 1.05; letter-spacing: -0.025em; }
+  .hero__stats :is(dt, dd) { text-shadow: 0 0 3px var(--background), 0 0 8px var(--background), 0 0 14px var(--background); }
+  .hero__stats dt { margin-top: 0.3rem; color: var(--muted-foreground); font-size: 0.875rem; }
 
   /* The numbers: large, on hairlines, then TSX against Rust. */
   .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.5rem 2rem; margin: 0; }
@@ -765,8 +771,8 @@ perf commit: <b>10 ops, 7 mount items</b>, 24 nodes</code></pre>
   .compare { margin-top: 4rem; overflow-x: auto; }
   .compare table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 0.95rem; }
   .compare caption { padding-bottom: 1rem; font-family: var(--font-display); font-size: 1.4rem; font-weight: 500; letter-spacing: -0.015em; text-align: left; }
-  .compare th, .compare td { padding: 0.7rem 1rem 0.7rem 0; text-align: left; font-weight: 400; font-variant-numeric: tabular-nums; }
-  .compare thead th { border-bottom: 1px solid var(--border); color: var(--muted-foreground); font-size: 0.82rem; font-weight: 500; }
+  .compare th, .compare td { padding: 0.7rem 1rem 0.7rem 0; text-align: left; font-weight: 400; }
+  .compare thead th { border-bottom: 1px solid var(--border); color: color-mix(in srgb, var(--foreground) 62%, var(--muted-foreground)); font-size: 0.8125rem; font-weight: 600; }
   .compare tbody tr { border-bottom: 1px solid var(--line); }
   .compare tbody th { color: var(--muted-foreground); }
   .compare td { color: var(--muted-foreground); }
@@ -785,7 +791,7 @@ perf commit: <b>10 ops, 7 mount items</b>, 24 nodes</code></pre>
   /* The backends: one table, hairlines, the platform's name large. */
   .stack { overflow-x: auto; }
   .stack table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 0.95rem; }
-  .stack thead th { padding: 0 1rem 0.75rem 0; border-bottom: 1px solid var(--border); color: var(--muted-foreground); font-size: 0.82rem; font-weight: 500; text-align: left; }
+  .stack thead th { padding: 0 1rem 0.75rem 0; border-bottom: 1px solid var(--border); color: color-mix(in srgb, var(--foreground) 62%, var(--muted-foreground)); font-size: 0.8125rem; font-weight: 600; text-align: left; }
   .stack tbody th { padding: 0.8rem 1rem 0.8rem 0; font-family: var(--font-display); font-size: clamp(1.25rem, 2vw, 1.6rem); font-weight: 500; letter-spacing: -0.015em; text-align: left; white-space: nowrap; }
   .stack td { padding: 0.8rem 1rem 0.8rem 0; color: var(--muted-foreground); }
   .stack td:nth-child(2) { color: var(--foreground); }
@@ -833,7 +839,7 @@ perf commit: <b>10 ops, 7 mount items</b>, 24 nodes</code></pre>
   /* The same surface as the code beside it. */
   .field { border: 1px solid var(--border); border-radius: var(--radius-surface); background: var(--code-bg); overflow: hidden; }
   .field__head { display: flex; justify-content: space-between; gap: 1rem; padding: 0.7rem 1rem; border-bottom: 1px solid var(--line); color: var(--muted-foreground); font-size: 0.78rem; }
-  .field__stat { color: var(--faint); font-variant-numeric: tabular-nums; }
+  .field__stat { color: var(--faint); }
   .field__stat.is-on { color: var(--citrus); animation: stat 0.5s cubic-bezier(0.16, 1, 0.3, 1); }
   @keyframes stat { from { opacity: 0; transform: translateY(4px); } }
   .field__canvas { display: block; width: 100%; height: clamp(190px, 22vw, 250px); }

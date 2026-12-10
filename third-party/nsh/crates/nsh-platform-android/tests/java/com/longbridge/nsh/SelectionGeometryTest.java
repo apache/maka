@@ -85,7 +85,7 @@ public final class SelectionGeometryTest extends android.app.Instrumentation {
 
     /** One run over all of {@link #TEXT}: the text of a `<Text>` without spans. */
     private static Object prepare() {
-        int[] ints = {0, TEXT.length(), 400, 0, 0xff000000, 0, -1, 0, 0, 0, 0};
+        int[] ints = {0, TEXT.length(), 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0};
         float[] floats = {16, 0, 0, 0, 0, 0, 0, 0};
         return TextLayouts.prepare(TEXT, ints, floats, new String[0], TextLayouts.ALIGN_LEFT, 0, 0, DENSITY, 0, 0, 0, 0, 0,
                 new float[0], null, 400, false, 16, 0);

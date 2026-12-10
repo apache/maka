@@ -25,7 +25,7 @@ use crate::rich_editor::{
     formats::{DomParser, slice_from_text},
     model::{Attrs, Slice},
     state::{EditorState, StateError, Transaction, TransactionOrigin},
-    transform::Mapping,
+    transform::StepMap,
 };
 
 /// What a session tells its event listeners about ([`EditorSession::on`]),
@@ -153,21 +153,27 @@ fn change_events(
             }),
         ));
         let count = tr.mapping.maps.len();
+        // The maps before a step, inverted once each and only when a step
+        // deletes: back from the document the step applied to, to the one
+        // before the transaction.
+        let mut inverted: Vec<StepMap> = Vec::new();
         for (i, map) in tr.mapping.maps.iter().enumerate() {
-            // `invert` takes every map of a mapping, whatever its slice
-            // (as ProseMirror's), so the maps before this one are copied.
-            let mut back = Mapping::new();
-            for earlier in (0..i).rev() {
-                back.append_map(tr.mapping.maps[earlier].invert(), None);
-            }
-            let forward = tr.mapping.slice(i + 1, count);
+            let forward = tr.mapping.slice_ref(i + 1, count);
             map.for_each(|old_start, old_end, new_start, new_end| {
                 if old_end > old_start {
+                    let done = inverted.len();
+                    inverted.extend(tr.mapping.maps[done..i].iter().map(StepMap::invert));
+                    let back = |pos: usize, assoc: i8| {
+                        inverted[..i]
+                            .iter()
+                            .rev()
+                            .fold(pos, |pos, map| map.map(pos, assoc))
+                    };
                     events.push(event(
                         SessionEventKind::Delete,
                         json!({
-                            "from": back.map(old_start, 1),
-                            "to": back.map(old_end, -1),
+                            "from": back(old_start, 1),
+                            "to": back(old_end, -1),
                             "newFrom": forward.map(new_start, -1),
                             "newTo": forward.map(new_end, 1),
                         }),
@@ -964,6 +970,31 @@ mod tests {
                 "focus",
                 "blur"
             ]
+        );
+    }
+
+    #[test]
+    fn a_deletion_between_other_steps_is_mapped_to_both_documents() {
+        let s = session();
+        let mut tr = s.state().tr();
+        tr.insert_text("abcdef", None, None);
+        s.dispatch(tr).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let h = heard.clone();
+        s.on(
+            SessionEventKind::Delete,
+            Arc::new(move |e: &SessionEvent| h.lock().unwrap().push(e.payload.clone())),
+        );
+        // "XYabcdef", then "cd" removed, then "Z" before it all.
+        let mut tr = s.state().tr();
+        tr.insert_text("XY", Some(1), None);
+        tr.delete(5, 7).unwrap();
+        tr.insert_text("Z", Some(1), None);
+        s.dispatch(tr).unwrap();
+        assert_eq!(s.state().doc().text_content(), "ZXYabef");
+        assert_eq!(
+            *heard.lock().unwrap(),
+            vec![json!({"from": 3, "to": 5, "newFrom": 6, "newTo": 6})]
         );
     }
 

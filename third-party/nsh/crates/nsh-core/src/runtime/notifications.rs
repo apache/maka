@@ -130,7 +130,7 @@ impl Notifications {
         }
         presses.listeners.borrow_mut().push((id, listener));
         if !presses.started.replace(true) {
-            cx.start(deliver(Rc::downgrade(&presses)));
+            cx.listen(deliver(Rc::downgrade(&presses)));
         }
         let presses = Rc::downgrade(&presses);
         Ok(Stop::new(move || {

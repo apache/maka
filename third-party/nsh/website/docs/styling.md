@@ -131,7 +131,7 @@ In TSX, color properties accept CSS color strings:
 | `hsl()` / `hsla()` | `"hsl(210 100% 50%)"` |
 | `oklch()` / `oklab()` | `"oklch(62.3% 0.214 259.8)"` |
 | Named | `"white"`, `"black"`, `"transparent"`, `"rebeccapurple"`, ... |
-| `currentColor` | `"currentColor"`: the text color, also inside a gradient, a shadow, a `drop-shadow()` or a `color-mix()` (`"color-mix(in srgb, currentColor 50%, transparent)"`); classes write it `bg-current`, `border-current/50`, `bg-[color-mix(in_srgb,currentColor_50%,transparent)]` |
+| `currentColor` | `"currentColor"`: the text color, also a Canvas `fillStyle`/`strokeStyle` (the Canvas view's text color) and inside a gradient, a shadow, a `drop-shadow()` or a `color-mix()` (`"color-mix(in srgb, currentColor 50%, transparent)"`); classes write it `bg-current`, `border-current/50`, `tint-current` (an image tint), `bg-[color-mix(in_srgb,currentColor_50%,transparent)]` |
 
 For dark mode in TSX, read [`colorScheme()`](../modules/nsh.md#device) from `nsh`, an accessor that follows the system appearance, or use Tailwind's `dark:` variant:
 
@@ -300,7 +300,7 @@ Platform support differs:
 | `backdropFilter` | A system blur material, approximating the radius | From Android 12 (API 31) |
 | `mixBlendMode` | Yes | From Android 10 (API 29) |
 
-The web, Windows and Linux apply every filter to views; macOS applies `blur()` in addition to the filters iOS supports on views (and matches iOS on images); GPUI draws the color filters and `drop-shadow()`. The backdrop filter is a blur on iOS, macOS and Android, every filter on the web and Windows; Linux and GPUI draw none, and GPUI draws views in the normal blend mode. Of a `filter` with several `drop-shadow()`s, iOS, macOS and Android draw the last. `mixBlendMode` blends the view with everything drawn behind it.
+The web, Windows and Linux apply every filter to views; macOS applies `blur()` in addition to the filters iOS supports on views (and matches iOS on images); GPUI draws the color filters and `drop-shadow()`. On macOS, `brightness()` below 1 on an opaque background is a black veil, as on iOS; above 1, or below 1 on a transparent background, it multiplies the colors as CSS does, which the screenshot fallback, shader input pictures and page transitions do not show. The backdrop filter is a blur on iOS, macOS and Android, every filter on the web and Windows; Linux and GPUI draw none, and GPUI draws views in the normal blend mode. Of a `filter` with several `drop-shadow()`s, iOS, macOS and Android draw the last. `mixBlendMode` blends the view with everything drawn behind it.
 
 On iOS, `ios={{ backdropMaterial: "regular" }}` selects the system material used by a
 `backdropFilter` blur. Values are `"ultraThin"` (the default), `"thin"`, `"regular"`, `"thick"`,
@@ -321,6 +321,41 @@ view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 `glassEffect` draws Liquid Glass behind a view's content on iOS 26 and macOS 26 and later. `"regular"` uses the standard material;
 `"clear"` takes less color from the background. Pair it with `backdropFilter` for the blur shown on earlier iOS
 versions and other platforms. The glass follows the view's size and rounded corners.
+
+Glass belongs to no particular container: any view can have it, the window's sidebar as well as the panel of a
+`Dialog`, a `Sheet`, a `Popover`, a `HoverCard` or a menu, which take it through their `class` / `style` or
+`popupClass` / `popupStyle`. A popover that reaches past the window, in a panel of its own on macOS, still takes in
+the window's content behind it. The classes `glass`, `glass-clear` and `glass-none` set `glassEffect` (`"regular"`,
+`"clear"`, `"none"`). Leave the panel's background transparent or lightly translucent: an opaque fill is drawn over
+the glass and hides it.
+
+Add `interactive` after the material (`"regular interactive"`, `"clear interactive"`) to let the glass react to
+presses on macOS 27 and later: it swells and its highlight follows the pointer. Interactive glass clips its content
+to the glass shape even with `overflow: "visible"`. Elsewhere it is the plain material. In Rust, pass
+`GlassEffect::Regular.interactive()`.
+
+```tsx tabs
+<View onPress={onAction} style={{ height: 36, paddingHorizontal: 18, borderRadius: 18, backdropFilter: "blur(20px)", glassEffect: "regular interactive" }}>
+  <Text>Share</Text>
+</View>
+```
+
+```rust tabs
+view()
+    .h(px(36.0))
+    .px(px(18.0))
+    .rounded(px(18.0))
+    .backdrop_blur(px(20.0))
+    .glass_effect(GlassEffect::Regular.interactive())
+    .on_press(on_action)
+    .child(text("Share"))
+```
+
+```tsx
+<Sheet open={open()} onOpenChange={(e) => open.set(e.open)} popupClass="rounded-t-3xl glass backdrop-blur-xl p-6">
+  <Text>Shared with 3 people</Text>
+</Sheet>
+```
 
 `glassTintColor` tints that glass on iOS 26 and macOS 26: `null` (or removing the key) restores the system's default.
 An explicit transparent color is a tint, not a reset. It draws nothing without `glassEffect`, and the blur fallback

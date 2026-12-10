@@ -42,7 +42,9 @@ use nsh_core::{
 };
 
 use crate::{
-    calendar::{self, CalendarEntry, Config, Date, Grid, Matcher, YearRange, iso, parse_date},
+    calendar::{
+        self, CalendarEntry, CalendarMonth, Config, Date, Grid, Matcher, YearRange, iso, parse_date,
+    },
     popup::{self, DropdownFrame, OpenChangeReason, OpenState, Presence},
     time_field::{self, FieldConfig, HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision},
 };
@@ -380,6 +382,9 @@ pub struct DatePickerProps {
     pub hour_cycle: Prop<HourCycle>,
     /// The time a date gets before the user sets one (default `00:00`).
     pub default_time: Prop<Option<TimeOfDay>>,
+    /// The month the calendar opens on while there is no value, as a date
+    /// in it (default: today's month).
+    pub default_month: Prop<Option<CalendarMonth>>,
     /// A clear button while there is a value (`gpui-component`'s
     /// `cleanable`): a press clears it, reported by `onChange(null)`, as
     /// do Delete and Backspace on the trigger.
@@ -681,6 +686,11 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
     let clear = {
         let change = change.clone();
         Rc::new(move || {
+            // Nothing to clear: Delete / Backspace on an empty trigger (or a
+            // second press before the button unmounts) must not emit a change.
+            if !date.with_untracked(Date::is_some) {
+                return;
+            }
             let t = untracked(default_time);
             set_times((t, t));
             let none = Date::Single(None).shaped(props.range.get_untracked());
@@ -768,6 +778,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         backdrop_style: props.backdrop_style,
     };
     let config = Config {
+        default_month: props.default_month,
         number_of_months: props.number_of_months,
         first_day_of_week: props.first_day_of_week,
         disabled_matcher: props.disabled_matcher,

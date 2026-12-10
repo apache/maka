@@ -321,6 +321,33 @@ fn composing_changes_nothing_and_asks_nothing_until_it_commits() {
     see(&mut app, "Requests 1");
 }
 
+/// An input method commits over a selection whose end is not where a
+/// character of the new text starts (two bytes replaced by three): the
+/// composition's place, from the text before the commit, is not read
+/// against the text after it (#4825).
+#[test]
+fn a_composition_committed_over_a_selection_replaces_it() {
+    let mut app = start(props("ab一二三"));
+    typed(&mut app, "");
+    app.press_key("home").unwrap();
+    app.press_key("shift+right").unwrap();
+    app.press_key("shift+right").unwrap();
+    see(&mut app, "Selected 0:0-0:2");
+    compose(&mut app, true, "da");
+    sink_text(&mut app, "da");
+    sink_text(&mut app, "大");
+    compose(&mut app, false, "");
+    see(&mut app, &value("大一二三"));
+    see(&mut app, "大一二三");
+    // Again over a selection ending inside the row, after the commit.
+    app.press_key("shift+right").unwrap();
+    compose(&mut app, true, "xy");
+    sink_text(&mut app, "xy");
+    sink_text(&mut app, "xy");
+    compose(&mut app, false, "");
+    see(&mut app, &value("大xy二三"));
+}
+
 #[test]
 fn a_cancelled_composition_leaves_the_text() {
     let mut app = start(props("x "));

@@ -12,7 +12,7 @@ use super::{
     builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
         self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
-        VideoInfo, VideoProgress, WebNavigation,
+        ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
     },
 };
 use crate::{
@@ -204,18 +204,6 @@ host_element! {
     /// else; its children are its content.
     Dialog
 }
-
-/// The old name of [`NavStack`].
-#[deprecated(since = "0.9.0", note = "renamed to `NavStack`")]
-pub type Stack = NavStack;
-
-/// The old name of [`NavPage`].
-#[deprecated(since = "0.9.0", note = "renamed to `NavPage`")]
-pub type Screen = NavPage;
-
-/// The old name of [`Dialog`].
-#[deprecated(since = "0.9.0", note = "renamed to `Dialog`")]
-pub type Modal = Dialog;
 
 host_element! {
     /// A bar over the keyboard (`<inputaccessory>`, TS: `InputAccessoryView`
@@ -590,6 +578,25 @@ crate::static_reactive!(
 );
 
 impl ShaderView {
+    /// The device refused this fill's pipeline. Called once for the current
+    /// source, with a [message](ShaderErrorEvent::message) (not the driver's diagnostic). Effects and
+    /// transitions do not report this event.
+    pub fn on_error<M>(self, listener: impl IntoListener<ShaderErrorEvent, M>) -> Self {
+        self.listen(
+            EventKind::Error,
+            listener.into_listener(),
+            events::shader_error,
+        )
+    }
+
+    /// The first frame for the current source was drawn (a `shader()`
+    /// fill or a `shader_effect()`). Called once per source; uniform
+    /// changes do not repeat it, and a refused pipeline ([`Self::on_error`])
+    /// never reports it.
+    pub fn on_ready<M>(self, listener: impl IntoListener<(), M>) -> Self {
+        self.listen(EventKind::Ready, listener.into_listener(), events::unit)
+    }
+
     /// The program that draws its box, compiled once with
     /// [`Shader::compile`](crate::shader::Shader::compile) (a bound one
     /// draws the new program when it changes).
@@ -620,19 +627,22 @@ impl ShaderView {
             }
         };
         self.0.bind_attr(value, move |attrs, value| {
-            let mut uniforms = attrs
-                .props
-                .iter()
-                .find_map(|p| match p {
-                    Prop::Uniforms(u) => Some(u.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+            let Some(uniforms) = attrs.props.iter_mut().find_map(|p| match p {
+                Prop::Uniforms(u) => Some(u),
+                _ => None,
+            }) else {
+                attrs
+                    .props
+                    .push(Prop::Uniforms(crate::shader::ShaderUniforms(vec![(
+                        name.clone(),
+                        value,
+                    )])));
+                return;
+            };
             match uniforms.0.iter_mut().find(|(n, _)| *n == name) {
                 Some(entry) => entry.1 = value,
                 None => uniforms.0.push((name.clone(), value)),
             }
-            set_in(&mut attrs.props, Prop::Uniforms(uniforms));
         });
         self
     }
@@ -1095,9 +1105,9 @@ impl NavPage {
     }
 
     /// With [`Self::header_transparent`], the header stays clear while the
-    /// content rests at its top and shows its background (UIKit's default,
-    /// or [`Self::header_style_with`]'s color) once the content scrolls
-    /// under it, as UIKit's own bars do (iOS; off by default; TS:
+    /// content rests at its top and shows its background (the platform's
+    /// default, or [`Self::header_style_with`]'s color) once the content
+    /// scrolls under it (iOS and Android; off by default; TS:
     /// `headerBackgroundOnScroll`).
     pub fn header_background_on_scroll(self, on: impl IntoReactive<bool>) -> Self {
         self.bind_prop(on, |v| {
@@ -1470,9 +1480,28 @@ impl Overlay {
         self.bind_prop(stays, |s| Prop::Overlay(OverlayProp::StaysOpen(s)))
     }
 
+    /// Internal (components): while `closing` (a popup on its way out),
+    /// [`Self::on_cancel`] hears no Escape or back and
+    /// [`Self::on_press_outside`] hears no presses outside: they go to
+    /// what is under it, as if it were gone.
+    #[doc(hidden)]
+    pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))
+    }
+
+    /// Internal (components): [`Self::on_cancel`] hears Escape but not the
+    /// back button or VoiceOver's escape gesture (a toast stack, which the
+    /// app shows by itself): they go to what is under it, as if it were not
+    /// shown.
+    #[doc(hidden)]
+    pub fn escape_only(self, escape_only: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(escape_only, |e| Prop::Overlay(OverlayProp::EscapeOnly(e)))
+    }
+
     /// Escape or the Android back button, while it is the top overlay
-    /// listening (it takes them from those below, the pages and
-    /// [`super::on_back_press`]). A dialog shown above it takes them first:
+    /// listening in its window (it takes them from those below, the pages
+    /// and [`super::on_back_press`]; Escape pressed in another window goes
+    /// to that window's). A dialog shown above it takes them first:
     /// it hears them once no dialog is above.
     pub fn on_cancel<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.listen(EventKind::Cancel, listener.into_listener(), events::unit)
@@ -2252,8 +2281,14 @@ impl<A: super::Animated> From<&A> for CanvasPaint {
 #[derive(Debug, Clone, Default)]
 pub struct Painter {
     drawing: Drawing,
-    /// The nodes of the animated values the drawing reads, held with it.
+    /// Finds the slots of the animated values it reads.
+    slots: crate::canvas::SlotIndex,
+    /// The nodes of the animated values the drawing reads, held with it
+    /// (one per slot).
     nodes: Vec<super::LiveNode>,
+    /// Of the slots of the drawing it started from ([`From<Drawing>`]),
+    /// which ones' nodes it holds: it holds each once it reads it.
+    inherited: Vec<bool>,
 }
 
 impl Painter {
@@ -2292,28 +2327,43 @@ impl Painter {
 
     /// `value` as a number of this drawing, for an operation built by hand
     /// ([`Self::op`]): an animated value becomes a slot the canvas reads while
-    /// it draws, kept alive with the drawing.
+    /// it draws, kept alive with the drawing. A drawing reads up to 65 536
+    /// animated values; the ones past that are 0, as a value whose owner is
+    /// gone.
     pub fn num(&mut self, value: impl Into<CanvasArg>) -> Num {
         match value.into().0 {
             CanvasArgKind::Const(n) => Num::Const(n),
-            CanvasArgKind::Node(node) => Num::Slot(self.slot(node)),
+            CanvasArgKind::Node(node) => self.slot(node).map_or(Num::Const(0.0), Num::Slot),
         }
     }
 
     /// `paint` as a paint of this drawing, for an operation built by hand
-    /// ([`Self::op`]).
+    /// ([`Self::op`]). An animated value past the 65 536 a drawing reads is
+    /// transparent, as one whose owner is gone.
     pub fn paint(&mut self, paint: impl Into<CanvasPaint>) -> Paint {
         match paint.into().0 {
             CanvasPaintKind::Color(color) => Paint::Color(color),
             CanvasPaintKind::Gradient(gradient) => Paint::Gradient(gradient),
-            CanvasPaintKind::Node(node) => Paint::Slot(self.slot(node)),
+            CanvasPaintKind::Node(node) => self
+                .slot(node)
+                .map_or(Paint::Color(Color::TRANSPARENT), Paint::Slot),
         }
     }
 
-    fn slot(&mut self, node: super::LiveNode) -> u16 {
-        let slot = self.drawing.slot(node.id());
-        self.nodes.push(node);
-        slot
+    fn slot(&mut self, node: super::LiveNode) -> Option<u16> {
+        let slots = self.drawing.slots.len();
+        let slot = self.slots.slot(&mut self.drawing.slots, node.id())?;
+        // A value read again is held already (its slot's node is this
+        // one), except the first time for a slot of the drawing it started
+        // from.
+        let held = match self.inherited.get_mut(slot as usize) {
+            Some(held) => std::mem::replace(held, true),
+            None => (slot as usize) < slots,
+        };
+        if !held {
+            self.nodes.push(node);
+        }
+        Some(slot)
     }
 
     /// Adds `node`: a part of the drawing that assistive technologies and
@@ -2907,7 +2957,9 @@ fn nums(rect: Bounds<Points>) -> [Num; 4] {
 impl From<Drawing> for Painter {
     fn from(drawing: Drawing) -> Self {
         Self {
+            inherited: vec![false; drawing.slots.len()],
             drawing,
+            slots: Default::default(),
             nodes: Vec::new(),
         }
     }
@@ -3012,6 +3064,115 @@ mod tests {
                 ])),
             ]
         );
+    }
+
+    /// Past the slots a scan finds (a plot's marks, each with values of its
+    /// own), a value read again keeps its slot and is held once.
+    #[test]
+    fn repeated_animated_values_reuse_their_slot_and_are_held_once() {
+        use Num::Slot;
+
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = std::rc::Rc::new(super::super::task::Executor::default());
+        let (_owner, values) = create_root(|| {
+            (0..100)
+                .map(|i| AnimatedValue::new(&executor, i as f32))
+                .collect::<Vec<_>>()
+        });
+        let mut painter = Painter::new();
+        let mut read = Vec::new();
+        for pass in 0..3 {
+            for (i, v) in values.iter().enumerate() {
+                // In a different order each pass.
+                let v = if pass == 1 { &values[99 - i] } else { v };
+                read.push(painter.num(v));
+            }
+        }
+        assert_eq!(painter.paint(&values[70]), Paint::Slot(70));
+        assert_eq!(painter.nodes.len(), 100, "one held node per slot");
+        let drawing = painter.finish();
+        let ids: Vec<_> = values.iter().map(|v| v.node().id()).collect();
+        assert_eq!(drawing.slots, ids);
+        let first: Vec<_> = (0..100).map(Slot).collect();
+        let reversed: Vec<_> = (0..100).rev().map(Slot).collect();
+        assert_eq!(read[..100], first);
+        assert_eq!(read[100..200], reversed);
+        assert_eq!(read[200..], first);
+    }
+
+    /// A painter made from a drawing holds the nodes of that drawing's
+    /// slots it reads (once each), as it holds the ones it adds.
+    #[test]
+    fn a_painter_from_a_drawing_holds_the_values_of_its_slots_it_reads() {
+        use Num::Slot;
+
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = std::rc::Rc::new(super::super::task::Executor::default());
+        let (_owner, values) = create_root(|| {
+            (0..3)
+                .map(|i| AnimatedValue::new(&executor, i as f32))
+                .collect::<Vec<_>>()
+        });
+        let (x, y, z) = (&values[0], &values[1], &values[2]);
+        let mut first = Painter::new();
+        first.num(x);
+        first.num(y);
+        let mut painter = Painter::from(first.finish());
+        assert!(painter.nodes.is_empty());
+
+        assert_eq!(
+            [
+                painter.num(y),
+                painter.num(z),
+                painter.num(y),
+                painter.num(z)
+            ],
+            [Slot(1), Slot(2), Slot(1), Slot(2)]
+        );
+        let held = |p: &Painter| p.nodes.iter().map(|n| n.id()).collect::<Vec<_>>();
+        assert_eq!(held(&painter), [y.node().id(), z.node().id()]);
+        assert_eq!(painter.paint(x), Paint::Slot(0));
+        assert_eq!(painter.num(x), Slot(0));
+        assert_eq!(
+            held(&painter),
+            [y.node().id(), z.node().id(), x.node().id()]
+        );
+    }
+
+    /// `n` animated values, each read by a painter (a plot's marks, each
+    /// with values of its own), then read again: what finding their slots
+    /// costs as the drawing grows.
+    #[test]
+    #[ignore]
+    fn bench_painter_animated_slots() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = std::rc::Rc::new(super::super::task::Executor::default());
+        for n in [1_000, 10_000, 40_000] {
+            let (_owner, values) = create_root(|| {
+                (0..n)
+                    .map(|i| AnimatedValue::new(&executor, i as f32))
+                    .collect::<Vec<_>>()
+            });
+            let runs = if n > 10_000 { 3 } else { 10 };
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..runs {
+                let t = std::time::Instant::now();
+                let mut painter = Painter::new();
+                for _pass in 0..2 {
+                    for v in &values {
+                        std::hint::black_box(painter.num(v));
+                    }
+                }
+                let drawing = painter.finish();
+                assert_eq!(drawing.slots.len(), n);
+                std::hint::black_box(drawing);
+                best = best.min(t.elapsed());
+            }
+            eprintln!("painter: {n} animated values, read twice: best {best:?}");
+        }
     }
 
     fn uniforms(attrs: &super::super::builder::Attrs) -> ShaderUniforms {
@@ -3135,6 +3296,20 @@ mod tests {
         assert_eq!(released(&executor), 0, "the view keeps the animated node");
         drop(node);
         assert_eq!(released(&executor), 1, "and lets it go with the view");
+    }
+
+    #[test]
+    fn setting_another_uniform_keeps_a_list_in_place() {
+        let list = vec![UniformValue::Number(2.0); 4];
+        let at = list.as_ptr();
+        let node = shader().uniform("tint", list).uniform("speed", 1.0_f32).0;
+        let [Prop::Uniforms(values)] = node.attrs.props.as_slice() else {
+            panic!("the uniform prop")
+        };
+        let UniformValue::List(list) = &values.0[0].1 else {
+            panic!("the tint vector")
+        };
+        assert_eq!(list.as_ptr(), at);
     }
 
     #[test]

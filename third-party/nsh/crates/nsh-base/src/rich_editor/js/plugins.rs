@@ -340,6 +340,8 @@ pub(crate) enum RichPluginKind {
     CharacterCount,
     /// Tiptap's Suggestion (`suggestion`).
     Suggestion,
+    /// `prosemirror-search`'s find and replace (`search`).
+    Search,
 }
 
 /// A kernel plugin as data, made by `history()`, `keymap({...})`,
@@ -385,6 +387,9 @@ pub(crate) struct RichPluginSpec {
     /// `suggestion`: its options.
     #[prop(skip_none)]
     pub(crate) suggestion: Option<super::extensions::RichSuggestionOptions>,
+    /// `search`: its options.
+    #[prop(skip_none)]
+    pub(crate) search: Option<super::extensions::RichSearchOptions>,
 }
 
 /// Commands by key name, in the object's order. TS: `Record<string,
@@ -646,6 +651,9 @@ pub(crate) fn plugins_of(spec: &RichPluginSpec, schema: &Schema) -> Result<Vec<P
         )?],
         RichPluginKind::Suggestion => vec![super::extensions::suggestion_plugin(
             spec.suggestion.as_ref().unwrap_or(&Default::default()),
+        )],
+        RichPluginKind::Search => vec![super::extensions::search_plugin(
+            spec.search.as_ref().unwrap_or(&Default::default()),
         )],
     })
 }

@@ -72,33 +72,38 @@ pub fn network(mtm: MainThreadMarker) -> Network {
 }
 
 /// Starts the path monitor and, on iOS, the cellular data permission's,
-/// once per process; they live as long as it does.
+/// once per process; they live as long as it does. Scheduled asynchronously on
+/// the main queue so `nw_path_monitor`'s XPC setup stays off the synchronous
+/// launch path (`network()` already returns [`NetworkKind::Unknown`] until the
+/// first main-queue callback).
 fn start(_mtm: MainThreadMarker) {
     if STARTED.with(|s| s.replace(true)) {
         return;
     }
-    // SAFETY: a monitor this function owns for the process's life (never
-    // released); its handler is copied by the monitor and runs on the main
-    // queue, the thread whose state it writes. A path is valid for the
-    // duration of the call.
-    unsafe {
-        let monitor = nw_path_monitor_create();
-        if monitor.is_null() {
-            log::warn!("nsh: the system's network path monitor did not start");
-            return;
-        }
-        let main = ptr::from_ref(DispatchQueue::main()).cast_mut().cast();
-        nw_path_monitor_set_queue(monitor, main);
-        let handler = RcBlock::new(|path: NwObject| {
-            if !path.is_null() {
-                update(|network| route(path, network));
+    DispatchQueue::main().exec_async(|| {
+        // SAFETY: a monitor this function owns for the process's life (never
+        // released); its handler is copied by the monitor and runs on the main
+        // queue, the thread whose state it writes. A path is valid for the
+        // duration of the call.
+        unsafe {
+            let monitor = nw_path_monitor_create();
+            if monitor.is_null() {
+                log::warn!("nsh: the system's network path monitor did not start");
+                return;
             }
-        });
-        nw_path_monitor_set_update_handler(monitor, &handler);
-        nw_path_monitor_start(monitor);
-    }
-    #[cfg(target_os = "ios")]
-    cellular::start();
+            let main = ptr::from_ref(DispatchQueue::main()).cast_mut().cast();
+            nw_path_monitor_set_queue(monitor, main);
+            let handler = RcBlock::new(|path: NwObject| {
+                if !path.is_null() {
+                    update(|network| route(path, network));
+                }
+            });
+            nw_path_monitor_set_update_handler(monitor, &handler);
+            nw_path_monitor_start(monitor);
+        }
+        #[cfg(target_os = "ios")]
+        cellular::start();
+    });
 }
 
 /// The route `path` takes, written into `network`.

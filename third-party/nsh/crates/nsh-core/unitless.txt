@@ -114,6 +114,7 @@ canvas::tiles::TileCache::set_pixel_ratio(pixel_ratio)           # a pixel densi
 canvas::tiles::visible_tiles(pan)                                # a pan read from recorded slots (generic numbers, the view's points)
 canvas::tiles::visible_tiles(pixel_ratio)                        # a pixel density (device pixels per point)
 canvas::tiles::visible_tiles(zoom)                               # a zoom factor (a scale, a recorded slot)
+keyboard::KeyEvent.timestamp                                     # time
 ops::CoalescedSample.pressure                                    # a pressure, 0..1 as the DOM PointerEvent's
 ops::CoalescedSample.tilt_x                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::CoalescedSample.tilt_y                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
@@ -358,6 +359,7 @@ element::animated::AnimatedNode::interpolate(input)                   # an anima
 element::animated::AnimatedNode::interpolate(output)                  # an animated value (any quantity)
 element::animated::AnimatedNode::interpolate_colors(input)            # an animated value (any quantity)
 element::animated::AnimatedNode::interpolate_with(input)              # an animated value (any quantity)
+element::animated::AnimatedRef::set(value)                            # an animated value (any quantity)
 element::animated::AnimatedValue::decay(deceleration)                 # a rate or a physical constant of an animation
 element::animated::AnimatedValue::decay(velocity)                     # a rate or a physical constant of an animation
 element::animated::AnimatedValue::decay_within(_)                     # an animated value (any quantity)

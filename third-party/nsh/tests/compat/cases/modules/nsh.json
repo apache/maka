@@ -5,5 +5,5 @@
   "build": 7,
   "schemes": ["compat"],
   "links": [{ "host": "compat.example", "paths": ["/orders/*"] }],
-  "locales": ["de", "zh-CN"]
+  "locales": ["de", "fa", "zh-CN"]
 }

@@ -138,6 +138,31 @@ list(move || posts.with(Vec::len), move |at| {
 .flex_1()
 ```
 
+**Branch on the kind of a row inside the row.** When rows come in kinds (a chat's messages, notes and cards), a cell reused for an item of another kind must change its view. Branch on a `computed` of the kind in TSX, or with `when` in Rust: the branch is made again only when the kind changes, and an item of the same kind updates in place, because the branch reads the item where it uses it.
+
+```tsx tabs
+// Wrong: the view is chosen once; after scrolling, a card can show as a message.
+{(line) => (line().kind === "card" ? <CardLine line={line} /> : <MessageLine line={line} />)}
+// (written as `const kind = line().kind` at the top of the row, it is the same bug)
+
+// Right: made again when the kind changes, kept for items of the same kind.
+{(line) => {
+  const kind = computed(() => line().kind);
+  return <View>{kind() === "card" ? <CardLine line={line} /> : <MessageLine line={line} />}</View>;
+}}
+```
+
+```rust tabs
+// `when` makes a branch again only when its condition flips: when the kind
+// changes, not for items of the same kind.
+list(move || lines.with(Vec::len), move |at| {
+    let is_card = move || lines.with(|l| l.get(at.index()).map(|l| l.kind)) == Some(Kind::Card);
+    when(is_card, move || card_line(lines, at)).otherwise(move || message_line(lines, at))
+})
+```
+
+In TSX, a ternary that reads `line().kind` without `computed` also shows the right view, but makes the branch again for every new item, even of the same kind, which costs while scrolling. Written any of these ways, the first screen looks right; the wrong view shows only once cells are reused, after a scroll.
+
 Rows can have different heights. Until a row has been measured, the list assumes the estimated item size (default 50 points); pass a value close to your typical row so the scroll indicator and jumps to far items are accurate from the start.
 
 ## Changing the data
@@ -318,7 +343,7 @@ view().flex_1().overflow_hidden().child(
 
 ## Chat: inverted lists
 
-`inverted` lays the list out from the end: item 0 is at the bottom, the list starts scrolled to the end, and it keeps its distance from the end as items change. Keep the newest message first; prepend to add one, append to load older ones with `onLoadMore` (the "end" of an inverted list is the top). A chat opened at an old message loads the newer ones with [`onLoadMoreAtStart`](#loading-at-the-start-onloadmoreatstart); with it, the list keeps its distance from the bottom while it is there and keeps the messages on screen in place when scrolled up.
+`inverted` lays the list out from the end: item 0 is at the bottom, the list starts scrolled to the end, and it keeps its distance from the end as items change. Keep the newest message first; prepend to add one, append to load older ones with `onLoadMore` (the "end" of an inverted list is the top). A chat opened at an old message loads the newer ones with [`onLoadMoreAtStart`](#loading-at-the-start-onloadmoreatstart); with it, the list keeps its distance from the bottom while it is there and keeps the messages on screen in place when scrolled up, also while a message below them grows (an answer streaming into the newest one).
 
 ```tsx tabs
 import { List, mount, signal, Text, View } from "nsh";

@@ -7,10 +7,11 @@
 //!
 //! NSH adds what touch screens and the platforms' screen readers need, on
 //! the same primitives: a toast is swiped away (`swipe_direction`, its
-//! `DismissRequest`), the stack hears Escape and the Android back button
-//! (its `Cancel`), a finger on the stack expands it as the pointer does
-//! (and so pauses the manager's timeouts, which the app passes as
-//! `paused`), and a toast's `accessibility_label` is read as it shows.
+//! `DismissRequest`), the stack hears Escape (its `Cancel`; the back
+//! button goes past it to the page), a finger on the stack expands it as
+//! the pointer does (and so pauses the manager's timeouts, which the app
+//! passes as `paused`), and a toast's `accessibility_label` is read as it
+//! shows.
 //!
 //! A terminal has its own interaction: the stack shows only its newest
 //! toast, on the status line (`crate::status_line`, the bottom row it

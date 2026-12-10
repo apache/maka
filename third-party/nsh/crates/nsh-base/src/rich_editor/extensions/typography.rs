@@ -2,9 +2,7 @@
 //! characters (dashes, ellipses, quotes, arrows, signs, fractions), each
 //! one switchable. Ported from `@tiptap/extension-typography`.
 
-use regex::Regex;
-
-use super::input_rules::InputRule;
+use super::{input_rules::InputRule, starter::regex};
 
 /// The replacement of each rule; `None` turns a rule off. The defaults are
 /// Tiptap's.
@@ -95,7 +93,7 @@ impl Default for TypographyOptions {
 }
 
 fn rule(pattern: &str, replace: &str) -> InputRule {
-    InputRule::text(Regex::new(pattern).expect("a valid expression"), replace)
+    InputRule::text(regex(pattern), replace)
 }
 
 const OPEN_DOUBLE: &str = r#"(?:^|[\s{\[(<'"\u{2018}\u{201C}])(")$"#;

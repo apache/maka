@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `d0b7aff3f29c5b11fe50768da7b8a1e170b57d79`.
+synchronized through revision `79cdf201c902501d60cb01e786373207c05e33af`.
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -62,11 +62,12 @@ Asset builds use upstream app roots, package-relative paths and default unresolv
 repository as their shared root. Callers migrate with upstream rather than
 keeping aliases or older implementations.
 
-The iOS shell links the official [`nsh-system-controls` 0.2.0](https://crates.io/crates/nsh-system-controls/0.2.0)
-extension for UIKit segmented controls and switches. The crates.io release is
-from revision `3d984f8e4168a101c70ef0860537c8d8621edae4`. Its Cargo dependencies
-use the same vendored NSH types as the host; the UI compiler and runtime register
-the extension's own module.
+The iOS shell links [`nsh-system-controls` 0.2.0](https://crates.io/crates/nsh-system-controls/0.2.0)
+(revision `3d984f8e4168a101c70ef0860537c8d8621edae4`) via the source-only
+manifest patch in `third-party/nsh-system-controls` (bumping its NSH
+dependency requirements from `0.8` to `0.9` until an official `0.9` release
+publishes). Its Cargo dependencies share the host's vendored NSH types; the UI
+compiler and runtime register the extension's own module.
 
 Installed plugin modules are immutable compiled artifacts. A compiler contract
 change requires rebuilding and repinning external UI packages; invalidating a
@@ -107,11 +108,19 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   `onFocusIn`/`onFocusOut` with conditional `keymap.bind` (and `forFocus` /
   `overFocused`); the former `within`/`fallback`/`focusedWithin` vendor patch
   is retired.
-  Pending upstream PRs retained locally until merge: `ReadonlyListSource`
-  (#4272), list scroll replay refinements (#4257), RichEditor `tabFocusMode` /
-  `inputReadOnly` (#4225) and conceal/replacement decorations (#4217), Image
-  `retainPrevious` (#4200), popup `close_on_escape` (#4108), `reactive.rs`
-  `parent()` slot-reuse cycle guard, and `nsh-updater` `Staged::scratch_dir()`.
+  Upstreamed and retired from the local patch set: `ReadonlyListSource`
+  (#4272), list scroll replay refinements (#4257), RichEditor runtime Tab
+  fall-through and read-only hidden input (#4225), conceal/replacement
+  decorations (#4217), popup `close_on_escape` (#4108), Android read-only
+  soft-keyboard suppression (#4560), browser DOM `IdTable` / generational
+  `Rows` reclamation (#4463), and reactive memo/effect throw fixes (#4459,
+  #4460, #4464, #4470). Declined upstream `Image.retainPrevious` (#4200) is
+  removed; Maka's `LiveImage` uses double-`<Image>` A/B slots instead.
+  Retained local extensions include `reactive.rs` `parent()` slot-reuse cycle
+  guard, `nsh-updater` `Staged::scratch_dir()`, video `captureFrame`, global
+  `font_weight_offset`, desktop UI hot-reload fences, overlay focus-loss
+  dismissal, macOS optional `ControlsOffset.y`, Windows per-root single
+  instance / tray handoff, and CoreText CJK line-height padding.
 - **Localization and TUI:** Maka's CJK locale and international formatting
   support and bandless selection and focus marks remain local extensions.
 - **Native lifecycle:** terminal surfaces keep host ownership of windows and

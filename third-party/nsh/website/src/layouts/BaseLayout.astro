@@ -54,11 +54,15 @@ const abs = (route: string) => new URL(`${BASE.replace(/\/$/, '')}${route}`, SIT
         var pref = stored === 'light' || stored === 'dark' ? stored : 'system';
         var media = window.matchMedia('(prefers-color-scheme: dark)');
         var root = document.documentElement;
+        var themeColors = document.querySelectorAll('meta[name="theme-color"]');
+        var darkColor = themeColors[0].content;
+        var lightColor = themeColors[1].content;
         var apply = function () {
           var p = root.dataset.themePref;
           var dark = p === 'dark' || (p === 'system' && media.matches);
           root.classList.toggle('dark', dark);
           root.classList.toggle('light', !dark);
+          themeColors[0].content = themeColors[1].content = dark ? darkColor : lightColor;
         };
         root.dataset.themePref = pref;
         apply();

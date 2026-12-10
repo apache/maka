@@ -1,6 +1,6 @@
 ---
 title: 命令行
-description: NSH 的全部子命令与参数：init、build、test、dev、run、package，以及签名相关的 keygen、certify、publish、verify、symbolicate 和 revoke。
+description: NSH 的全部子命令与参数：init、build、test、check、dev、run、package，以及签名相关的 keygen、certify、publish、verify、symbolicate 和 revoke。
 order: 6
 group: start
 ---
@@ -134,7 +134,7 @@ nsh dev [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst]
 ## nsh test
 
 ```sh
-nsh test [PATH] [--filter <NAME>] [--release] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--attach[=<PORT>]]
+nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--attach[=<PORT>]]
 ```
 
 以无界面方式运行应用的测试（[测试](./testing-and-trace.md)）：运行目录 `PATH`（默认为当前目录；跳过隐藏目录、`node_modules`、`target` 和 Git 忽略的内容，除非 `PATH` 就是这个目录）中的测试文件（`*.test.tsx`、`*.test.ts`，导入 `nsh/test`），或者测试文件 `PATH` 本身。如果传入的是带有自己 Rust crate 的应用（`nsh.json` `"rust"`：Rust 应用，或带 crate 的 TSX 应用）的目录，它会先在目录中每个 crate 自己的目录下运行 `cargo test`，并把每个 Rust 测试与 TypeScript 测试一起显示和计数，归在其测试目标的文件下（`src/lib.rs › tests::adds`）；只有 Rust 测试的 Rust 应用也这样测试。每个测试文件在各自的引擎上运行，测试打开的每个应用又在另一个全新的引擎上运行。它为每个测试打印一行；失败时还会打印抛出的内容、它在测试文件中的位置和屏幕上的文字。只要有失败，就以非零退出码结束。如果传入的是应用入口（`nsh test App.tsx`；Rust 应用为 `nsh test nsh.json`），它会在真实网络下打开应用，让它运行 1.2 s，然后执行标准输入给出的步骤（`await app.press("Add")`，其中 `app` 就是这个应用）。TSX 应用在 CLI 自己的进程里运行；带有自己 Rust crate 的应用在用这些 crate 构建的无界面运行器中运行，由 CLI 为它构建入口。除非测试以 Android 打开应用（`open` 的 `platform`），无界面运行按 iOS 处理：`platform.os` 为 `"ios"`，`ios:` 类和 `ios={{…}}` 属性都会生效。
@@ -148,6 +148,7 @@ nsh test [PATH] [--filter <NAME>] [--release] [--trace] [--fps] [--junit <FILE>]
 |---|---|
 | `--filter <NAME>` | 只运行名称（前面带上所在 `describe` 块的名称）包含 `NAME` 的测试；对 crate 则是 `cargo test <NAME>`。 |
 | `--release` | 对被测应用 bundle 压缩代码并去掉调试信息。对带有 Rust crate（`nsh.json` `"rust"` 或 Rust nshm）的应用，还会以 `cargo test --release` 运行其 crate 测试，并以优化模式（`--release`）构建其无界面运行器和开发宿主，与打包时一致。 |
+| `--coverage` | 在无界面测试中收集行覆盖率和函数覆盖率。 |
 | `--trace` | 打印测试所打开应用的每个挂载批次，标注它所属的步骤（`── press(Add): 7 items`），以及每次 commit 的耗时：首帧、一个步骤或一帧滚动的开销。加上 `--target` 时，是 host 的批次和耗时。 |
 | `--fps` | 配合 `--target linux`、`macos`、`windows` 或 `ios`：host 每秒输出一行性能监视器读数（帧率、帧各阶段、commit、CPU、内存），用 `-v` 显示。 |
 | `--junit <FILE>` | 同时把结果以 JUnit XML 报告写入 `FILE`，CI 服务按这种格式展示测试结果：每个测试文件一个 `testsuite`，每个测试一个 `testcase`。 |
@@ -162,10 +163,20 @@ nsh test [PATH] [--filter <NAME>] [--release] [--trace] [--fps] [--junit <FILE>]
 
 NSH 生成的文件都放在 `.nsh/` 下：类型声明、runner 源码，以及默认的构建和打包输出 `.nsh/out/`。Cargo 保留它通常的 `target/` 缓存和已有的 `CARGO_TARGET_DIR` 行为；NSH 不会添加 Cargo 配置来移动它。`--out` 仍可指定输出位置。使用我们推荐的 [huacnlee/cargo](https://github.com/huacnlee/cargo) 时，构建产物放在 `~/.cargo/targets/` 下，可执行文件仍在 `target/`。
 
+### 覆盖率
+
+运行 `nsh test --coverage` 后，应用目录中会生成 `.nsh/coverage/lcov.info`。终端会显示报告路径。有可统计的行时，终端也会显示行覆盖率百分比。随后每个未完全覆盖的文件占一行（最多 20 行），列出未执行的行区间和未调用的函数：
+
+```
+  src/cart.tsx  18/24 lines  missed 31-35,48  uncalled clearCart
+```
+
+报告统计测试和测试打开的应用所加载的本地 `.tsx`、`.ts`、`.jsx` 和 `.js` 模块。报告不统计测试文件、`.nsh` 下的生成文件、`node_modules` 和 Native Shell 内置模块。`nsh.json` 中 `web.host` 指定的页面宿主模块也不计入。报告中的源码路径相对于应用目录。`--coverage` 支持 `--jobs`，仅限无界面运行，不能与 `--release`、`--target` 或 `--attach` 同用。
+
 ## nsh check
 
 ```sh
-nsh check [ENTRY] [--tsc <TSC>] [-- <TSC ARGS>...]
+nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 ```
 
 对应用做类型检查。带有自己 Rust crate 的应用（`nsh.json` `"rust"`）会先在每个 crate 自己的目录下用 `cargo check --all-targets` 检查它（包括它的测试）；Cargo 报错时以非零退出码结束。Rust 应用（`"root"`）随后只检查它所拥有的 TypeScript：有 `tsconfig.json`（`nsh init --template rust` 为 `App.test.tsx` 写入的那个）时，它的测试文件也会做类型检查。TypeScript 检查会刷新 `.nsh/types` 和 `.nsh/tsconfig.json`，然后以应用的 `tsconfig.json` 运行 `tsc -p <应用目录> --noEmit`。它使用原生编译器 TypeScript 7，不需要 Node：第一次运行时从 npm registry 下载（约 9 MB），按 NSH 记录的校验和校验，并保存在 NSH 的缓存里（macOS 上为 `~/Library/Caches/nsh`，Linux 上为 `~/.cache/nsh`，Windows 上为 `%LOCALAPPDATA%\nsh`，或 `NSH_CACHE`）。有类型错误时以非零退出码结束。`tsconfig.json` 没有继承 `./.nsh/tsconfig.json`（NSH 在那里维护它的 TypeScript 设置）时会给出警告（[项目结构](./project-structure.md)）。
@@ -173,9 +184,41 @@ nsh check [ENTRY] [--tsc <TSC>] [-- <TSC ARGS>...]
 | 参数 | 说明 |
 |---|---|
 | `--tsc <TSC>` | 改为运行这个 `tsc`（也可用 `NSH_TSC`），例如 `node_modules` 里的，或者给没有网络的机器准备的副本。 |
+| `--format <FORMAT>` | `human`（默认）或 `json`：把检查发现的全部问题作为一个 JSON 文档输出到 stdout，供智能体和 CI 读取（[见下文](#json-输出)）。 |
 | `-- <TSC ARGS>` | 原样传给 `tsc`，例如 `nsh check -- --pretty false`。 |
 
 编译器下载停滞时，命令会报告超时和下载 URL。
+
+### JSON 输出
+
+`nsh check --format json` 在 stdout 输出一个 JSON 文档，进度行仍在 stderr。它列出类型错误、NSH 自身源码检查的警告（未知的 Tailwind 类、语言文件、`capabilities.fs` 根目录、`nsh.json` 的键），以及中止检查的错误（缺少 `tsconfig.json`、crate 编译失败）。文件路径相对于 `root`，即应用目录。`errors` 不为零时以非零退出码结束。
+
+```json
+{
+  "version": 1,
+  "ok": false,
+  "root": "/Users/me/my-app",
+  "errors": 1,
+  "warnings": 1,
+  "diagnostics": [
+    { "code": "TS2322", "severity": "error", "source": "tsc", "file": "App.tsx", "line": 3, "column": 7, "message": "Type 'number' is not assignable to type 'string'." },
+    { "code": "nsh-unknown-class", "severity": "warning", "source": "nsh", "file": "App.tsx", "line": 12, "column": 18, "message": "unknown class `not-a-class`" }
+  ]
+}
+```
+
+| 代码 | 来源 | 级别 | 含义 |
+|---|---|---|---|
+| `TS<编号>` | `tsc` | error 或 warning | TypeScript 的诊断，带文件、行和列。 |
+| `tsc` | `tsc` | error | `tsc` 失败但没有给出自己的诊断；消息中是它的输出。 |
+| `nsh-unknown-class` | `nsh` | warning | `class`、`classList` 或 `contentContainerClass` 中 Tailwind 和应用主题都没有定义的类。 |
+| `nsh-locale` | `nsh` | warning | 某个语言缺少的键，或各语言之间不一致的 `%{name}` 占位符。 |
+| `nsh-fs-root` | `nsh` | warning | 在某个平台上不授予任何权限的 `capabilities.fs` 根目录。 |
+| `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` 没有继承 `./.nsh/tsconfig.json`。 |
+| `nsh-warning` | `nsh` | warning | 其他警告，例如 NSH 忽略的 `nsh.json` 键。 |
+| `nsh-error` | `nsh` | error | 中止检查的错误，下面附有详情（crate 编译失败时是 Cargo 的错误）。 |
+
+代码和字段在各版本间保持稳定；以后可能增加新的代码和字段。
 
 ## nsh build
 

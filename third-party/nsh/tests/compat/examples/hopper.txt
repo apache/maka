@@ -8,9 +8,9 @@ prop label:Flights role tab
 prop label:Flights accessibilityState selected=true
 prop label:Plan accessibilityState {}
 listens label:Plan onPress
-frame label:Flights 0 9 130 48
-frame label:Plan 130 9 130 48
-frame label:Vehicle 260 9 130 48
+frame label:Flights 0 9 130 47
+frame label:Plan 130 9 130 47
+frame label:Vehicle 260 9 130 47
 style text:Flights fontWeight 600
 # The hop log's own screen, pushed and popped.
 prop label:"Hop tests details" role button

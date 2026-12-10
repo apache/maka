@@ -24,7 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Receiver, Sender};
@@ -55,9 +55,10 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
-    /// The engine laid root `id` out at a size ([`MountSink::root_resized`]),
-    /// after the batch that came of it.
-    RootResized(NodeId, Size<Points>),
+    /// The engine laid root `id` out at a size ([`MountSink::root_resized`];
+    /// [`ROOT_ID`]: the surface's, [`MountSink::resized`]), after the batch
+    /// that came of it, at an instant of its thread's.
+    RootResized(NodeId, Size<Points>, Instant),
 }
 
 thread_local! {
@@ -77,19 +78,111 @@ const LATE: f64 = 0.05;
 /// input came since its last frame.
 type AnsweredClock = (glib::WeakRef<gdk::FrameClock>, Rc<Cell<bool>>);
 
+/// How long a frame with refresh interval `refresh_us` waits for the engine's
+/// answer to input ([`Surface::answer_before_paint`]).
+///
+/// While animations or scroll glides are ticking (`animating`), the wait stays
+/// tight (at most 3 ms and 40% of the refresh) so the frame still makes its
+/// refresh. When the window is idle, waiting up to 75% of the refresh
+/// (clamped to 4–6 ms) lets single-shot click/key responses land in the same
+/// frame instead of spilling into the next.
+fn answer_budget_for(refresh_us: u64, animating: bool) -> Duration {
+    if animating {
+        let budget = Duration::from_millis(3);
+        if refresh_us == 0 {
+            return budget;
+        }
+        return budget.min(Duration::from_micros(refresh_us * 2 / 5));
+    }
+    if refresh_us == 0 {
+        return Duration::from_millis(6);
+    }
+    Duration::from_micros((refresh_us * 3 / 4).clamp(4_000, 6_000))
+}
+
 /// How long a frame of `clock` waits for the engine's answer to input
-/// ([`Surface::answer_before_paint`]): 3 ms, at most 40% of the display's
-/// refresh, so a frame that waits still makes its refresh.
-fn answer_budget(clock: &gdk::FrameClock) -> Duration {
-    let budget = Duration::from_millis(3);
+/// ([`Surface::answer_before_paint`]).
+fn answer_budget(clock: &gdk::FrameClock, animating: bool) -> Duration {
     let refresh = clock
         .current_timings()
         .map_or(0, |t| t.refresh_interval())
         .max(0) as u64;
-    if refresh == 0 {
-        return budget;
+    answer_budget_for(refresh, animating)
+}
+
+/// NSH's frame cost budget: one refresh at 120 Hz, whatever the display's
+/// rate (`docs/dev/performance.md`). A resize waits for its layout only in a
+/// frame expected to stay within it ([`ResizeCosts::wait`]).
+const FRAME_BUDGET: Duration = Duration::from_micros(8_333);
+
+/// What a resize's wait leaves of the frame budget: a frame costs more than
+/// the last ones now and then ([`ResizeCosts::wait`]).
+const FRAME_MARGIN: Duration = Duration::from_millis(1);
+
+/// A part of what a resize's frame costs, measured on every resize: the
+/// last measurement, or more while a larger one before it fades (by a
+/// sixteenth a measurement), so that one cheap frame among costly ones does
+/// not make the next one wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cost(Option<Duration>);
+
+impl Cost {
+    fn measured(&mut self, cost: Duration) {
+        self.0 = Some(self.0.map_or(cost, |last| cost.max(last - last / 16)));
     }
-    budget.min(Duration::from_micros(refresh * 2 / 5))
+}
+
+/// What a surface's resizes cost, by which a resize waits for its layout or
+/// not ([`Surface::await_layout`]). The resizes that do not wait are
+/// measured too, so an app that gets cheaper waits again.
+#[derive(Default)]
+struct ResizeCosts {
+    /// The engine's last answer: from a resize's frame being ready to wait
+    /// to the engine's thread reporting the layout. Only the last: a wait it
+    /// misjudges ends at its deadline, and the frame still stays within
+    /// budget, which the other two keep.
+    answer: Option<Duration>,
+    /// Applying the batches that came of a resize, in its frame or after.
+    apply: Cost,
+    /// The rest of a resize's frame: its update, GTK's layout and paint, and
+    /// the engine's batches applied since the frame before, which the
+    /// frame-rate monitor counts in it too.
+    frame: Cost,
+    /// The resizes the engine has not reported laid out yet: the root, its
+    /// size, and when its frame was ready to wait.
+    asked: Vec<(NodeId, Size<Points>, Instant)>,
+    /// The batches applied since the last resize was asked or reported.
+    applied: Duration,
+}
+
+impl ResizeCosts {
+    /// How long a resize waits for its layout: what the frame budget leaves,
+    /// less [`FRAME_MARGIN`], after applying the batches and painting the
+    /// frame, `budget` at most; none if the engine is not expected to answer
+    /// in that time, or before a resize was measured.
+    fn wait(&self, budget: Duration) -> Option<Duration> {
+        let (Some(answer), Some(apply), Some(frame)) = (self.answer, self.apply.0, self.frame.0)
+        else {
+            return None;
+        };
+        let left = FRAME_BUDGET - FRAME_MARGIN;
+        let wait = budget.min(left.saturating_sub(apply + frame));
+        (answer <= wait).then_some(wait)
+    }
+}
+
+/// A window's frame clock, timing the frames its root resizes in
+/// ([`Surface::resize_clock`]).
+struct ResizeClock {
+    clock: glib::WeakRef<gdk::FrameClock>,
+    /// When its frame started (before paint).
+    started: Cell<Option<Instant>>,
+    /// What the resizes in its frame took: waiting for their layout and
+    /// applying it.
+    resized: Cell<Option<Duration>>,
+    /// What the surface's drains took since its last frame
+    /// ([`Surface::drain`]).
+    drained: Cell<Duration>,
 }
 
 /// Forwards batches from the engine thread to the main thread.
@@ -140,8 +233,12 @@ impl MountSink for Sink {
         self.send(Message::Run(task));
     }
 
+    fn resized(&self, size: Size<Points>) {
+        self.send(Message::RootResized(ROOT_ID, size, Instant::now()));
+    }
+
     fn root_resized(&self, id: NodeId, size: Size<Points>) {
-        self.send(Message::RootResized(id, size));
+        self.send(Message::RootResized(id, size, Instant::now()));
     }
 }
 
@@ -182,6 +279,8 @@ pub(crate) struct Surface {
     /// The view the screen reader's focus is on while the keyboard focus
     /// is elsewhere ([`crate::access::focus`]).
     pub(crate) reader_focus: RefCell<glib::WeakRef<NshView>>,
+    /// Views naming controlled elements ([`crate::access`]).
+    pub(crate) relations: RefCell<crate::access::Relations>,
     /// Pointer input state ([`crate::input`]).
     pub(crate) input: crate::input::Input,
     pub(crate) file_drop: crate::file_drop::State,
@@ -192,6 +291,12 @@ pub(crate) struct Surface {
     pending_links: RefCell<Vec<String>>,
     rx: RefCell<Option<Receiver<Message>>>,
     pending: RefCell<Arc<AtomicBool>>,
+    /// What a resize's wait took from the engine and left to the next drain,
+    /// which applies it before what is still queued ([`Surface::await_layout`]).
+    held: RefCell<Vec<Message>>,
+    /// The engine's messages are being applied (a drain, a resize's wait):
+    /// a resize allocated meanwhile does not wait ([`Surface::await_layout`]).
+    draining: Cell<bool>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
@@ -215,6 +320,15 @@ pub(crate) struct Surface {
     /// The engine did not answer input within a frame's budget and has not
     /// yet: frames do not wait for it ([`Surface::answer_before_paint`]).
     answer_late: Arc<AtomicBool>,
+    /// The engine missed a resize's budget and has not reported a layout
+    /// since: resizes do not wait for it ([`Surface::await_layout`]).
+    resize_late: Cell<bool>,
+    /// What the last resizes cost, by which the next waits for its layout
+    /// or not ([`Surface::await_layout`]).
+    resize_costs: RefCell<ResizeCosts>,
+    /// The frame clocks of the windows whose roots resized, each timing the
+    /// frames a root resizes in ([`Surface::resize_clock`]).
+    resize_clocks: RefCell<Vec<Rc<ResizeClock>>>,
     /// Frame callbacks of the platform's own animations (transitions,
     /// screen transitions, scroll glides), called on every frame until
     /// they are done, each with its deadline ([`Next::At`]; a new one's is
@@ -333,6 +447,7 @@ impl Surface {
             standalone: Cell::new(false),
             popups: Default::default(),
             reader_focus: RefCell::default(),
+            relations: Default::default(),
             input: Default::default(),
             file_drop: Default::default(),
             engine: RefCell::new(None),
@@ -340,6 +455,8 @@ impl Surface {
             pending_links: RefCell::default(),
             rx: RefCell::new(None),
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
+            held: RefCell::default(),
+            draining: Cell::new(false),
             environment: Cell::new(environment),
             appearance: Cell::default(),
             host_environment: Cell::default(),
@@ -348,6 +465,9 @@ impl Surface {
             ticking: RefCell::new(None),
             answered_clocks: RefCell::default(),
             answer_late: Arc::default(),
+            resize_late: Cell::new(false),
+            resize_costs: RefCell::default(),
+            resize_clocks: RefCell::default(),
             frame_callbacks: RefCell::default(),
             last_frame: Cell::new(0.0),
             frames: Cell::new(0),
@@ -384,8 +504,11 @@ impl Surface {
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
         root.on_resize(move |width, height| {
-            if let Some(surface) = weak.upgrade() {
-                surface.resized(width, height);
+            if let Some(surface) = weak.upgrade()
+                && surface.resized(width, height)
+            {
+                let size = Size::new(Points(width), Points(height));
+                surface.await_layout(ROOT_ID, size, surface.root.frame_clock());
             }
         });
         reveal_on_frames(root.upcast_ref());
@@ -598,15 +721,23 @@ impl Surface {
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
         self.rx.borrow_mut().take();
+        self.held.borrow_mut().clear();
+        self.resize_late.set(false);
+        *self.resize_costs.borrow_mut() = ResizeCosts::default();
+        // The dialogs first, while the windows they show on are known; then
+        // the windows, each taking its root view out of its overlay while
+        // the view is alive. The mounter unparenting it under the overlay
+        // and dropping it left the overlay a freed child (#4690).
+        crate::system::clear(self);
+        crate::window::clear(self);
         self.mounter.borrow_mut().clear();
         self.native.clear();
-        crate::system::clear(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
         crate::input::reset(self);
+        crate::access::reset(self);
         crate::selectable_view::reset(self);
         crate::keymap::clear(self);
-        crate::window::clear(self);
         crate::keyboard::reset(self);
         self.js_frame.set(false);
     }
@@ -724,9 +855,10 @@ impl Surface {
     /// The user gave input on the window whose frames `clock` runs (a
     /// pointer, key or scroll event reached it): that window's next frame
     /// waits for what the engine makes of it
-    /// ([`Surface::answer_before_paint`]). Only input: what animations and
-    /// resizes send every frame is not waited for, which would cost an
-    /// engine round trip a frame.
+    /// ([`Surface::answer_before_paint`]). Only input: what animations send
+    /// every frame is not waited for, which would cost an engine round trip
+    /// a frame. A resize waits for its layout where GTK allocates the new
+    /// size ([`Surface::await_layout`]).
     pub(crate) fn input_given(self: &Rc<Self>, clock: &gdk::FrameClock) {
         if self.testing() {
             return;
@@ -767,6 +899,7 @@ impl Surface {
         if self.answer_late.load(Ordering::Acquire) {
             return;
         }
+        crate::text_input::flush_pending();
         let (tx, rx) = crossbeam_channel::bounded(1);
         let late = self.answer_late.clone();
         match &*self.control.borrow() {
@@ -776,7 +909,10 @@ impl Surface {
             }),
             None => return,
         }
-        if rx.recv_timeout(answer_budget(clock)).is_err() {
+        if rx
+            .recv_timeout(answer_budget(clock, self.wants_frames()))
+            .is_err()
+        {
             // The callback clears it once the engine gets there.
             self.answer_late.store(true, Ordering::Release);
             if rx.try_recv().is_err() {
@@ -838,11 +974,12 @@ impl Surface {
         self.resized(width, height);
     }
 
-    fn resized(&self, width: f32, height: f32) {
+    /// The root is `width` × `height` now; whether that is a new size.
+    fn resized(&self, width: f32, height: f32) -> bool {
         {
             let mut s = self.root.state_mut();
             if s.frame.size.width.0 == width && s.frame.size.height.0 == height {
-                return;
+                return false;
             }
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
@@ -853,91 +990,402 @@ impl Surface {
         crate::navigation::surface_resized(self, width, height);
         crate::system::surface_resized(self, width, height);
         crate::window::main_resized(self);
+        true
     }
 
     /// Applies what the engine sent.
     fn drain(self: &Rc<Self>) {
-        let started = self
-            .fps
-            .borrow()
-            .is_some()
-            .then(nsh_core::time::Instant::now);
+        let started = Instant::now();
         self.drain_messages();
-        if let (Some(started), Some(fps)) = (started, &*self.fps.borrow()) {
-            fps.drained(started.elapsed());
+        let cost = started.elapsed();
+        if let Some(fps) = &*self.fps.borrow() {
+            fps.drained(cost);
+        }
+        // Main-thread work the next frame of a resizing window counts, as
+        // the frame-rate monitor does ([`ResizeCosts::frame`]), unless it
+        // ran in that frame's own time.
+        if let Ok(clocks) = self.resize_clocks.try_borrow() {
+            for clock in clocks.iter().filter(|c| c.started.get().is_none()) {
+                clock.drained.set(clock.drained.get() + cost);
+            }
         }
     }
 
     fn drain_messages(self: &Rc<Self>) {
         self.pending.borrow().store(false, Ordering::Release);
-        let messages: Vec<Message> = match &*self.rx.borrow() {
-            Some(rx) => rx.try_iter().collect(),
+        // What a resize's wait left comes before what it did not take.
+        let mut messages = self.held.take();
+        match &*self.rx.borrow() {
+            Some(rx) => messages.extend(rx.try_iter()),
             None => return,
-        };
+        }
+        let draining = self.draining.replace(true);
         let mut applied = false;
         for message in messages {
-            match message {
-                Message::Batch(batch) => {
-                    self.apply(&batch);
-                    applied = true;
-                }
-                Message::Handled(events) => {
-                    self.events_handled.set(events);
-                    crate::text_input::engine_caught_up(self);
-                }
-                Message::Error(message) => {
-                    log::error!("{message}");
-                    #[cfg(feature = "dev")]
-                    if let Some(model) = &*self.test_model.borrow() {
-                        model.error(message.clone());
-                    }
-                    if let Some(f) = &*self.on_error.borrow() {
-                        f(&message);
-                    }
-                }
-                Message::Frame => self.js_frame.set(true),
-                Message::HotUpdateFailed => {
-                    if let Some(f) = &*self.on_hot_update_failed.borrow() {
-                        f();
-                    }
-                }
-                // A module's main-thread function: this surface is current
-                // while it runs (`crate::native_view`, `crate::presenting_window`).
-                Message::Run(task) => {
-                    crate::presenting::run_for(Rc::downgrade(self), || task.run())
-                }
-                Message::RootResized(id, size) => crate::window::laid_out(self, id, size),
-            }
+            applied |= self.handle(message);
         }
+        self.draining.set(draining);
         if applied {
-            self.write_animations();
-            // A batch may change what a running frame callback has left (a
-            // view's removal on top of its transition, a push while a screen
-            // transition runs, a scroll command while the indicator fades)
-            // without it saying so before its next frame: each is due now,
-            // so the next frame comes even while the clock stops.
-            let now = self.now();
-            for (_, at) in self.frame_callbacks.borrow_mut().iter_mut() {
-                *at = Some(now);
-            }
+            self.batches_applied();
         }
         self.ensure_ticking();
     }
 
+    /// Handles one message from the engine; whether it was a batch, applied.
+    fn handle(self: &Rc<Self>, message: Message) -> bool {
+        match message {
+            Message::Batch(batch) => {
+                // While a resize's layout is still to come, what its
+                // batches cost is measured ([`ResizeCosts::apply`]).
+                let resizing = !self.resize_costs.borrow().asked.is_empty();
+                let started = resizing.then(Instant::now);
+                self.apply(&batch);
+                if let Some(started) = started {
+                    self.resize_costs.borrow_mut().applied += started.elapsed();
+                }
+                return true;
+            }
+            Message::Handled(events) => {
+                self.events_handled.set(events);
+                crate::text_input::engine_caught_up(self);
+            }
+            Message::Error(message) => {
+                log::error!("{message}");
+                #[cfg(feature = "dev")]
+                if let Some(model) = &*self.test_model.borrow() {
+                    model.error(message.clone());
+                }
+                if let Some(f) = &*self.on_error.borrow() {
+                    f(&message);
+                }
+            }
+            Message::Frame => self.js_frame.set(true),
+            Message::HotUpdateFailed => {
+                if let Some(f) = &*self.on_hot_update_failed.borrow() {
+                    f();
+                }
+            }
+            // A module's main-thread function: this surface is current
+            // while it runs (`crate::native_view`, `crate::presenting_window`).
+            Message::Run(task) => crate::presenting::run_for(Rc::downgrade(self), || task.run()),
+            Message::RootResized(id, size, at) => {
+                self.resize_late.set(false);
+                self.laid_out(id, size, at);
+                crate::window::laid_out(self, id, size);
+            }
+        }
+        false
+    }
+
+    /// After batches were applied.
+    fn batches_applied(self: &Rc<Self>) {
+        self.write_animations();
+        // A batch may change what a running frame callback has left (a
+        // view's removal on top of its transition, a push while a screen
+        // transition runs, a scroll command while the indicator fades)
+        // without it saying so before its next frame: each is due now,
+        // so the next frame comes even while the clock stops.
+        let now = self.now();
+        for (_, at) in self.frame_callbacks.borrow_mut().iter_mut() {
+            *at = Some(now);
+        }
+    }
+
+    /// Root `id` was allocated a new `size` in the layout phase of a frame
+    /// of `clock`: waits for the engine to lay it out at that size and
+    /// applies the batches it sent meanwhile, so the frame paints the new
+    /// size with its own layout rather than the last size's, which would
+    /// leave the content a frame behind the window's edge for as long as a
+    /// drag resizes it (the Windows and macOS backends wait too). The root
+    /// allocates its children after this, so the batches applied are laid
+    /// out and painted by this frame.
+    ///
+    /// The frame pays for that: the engine's answer and applying its
+    /// batches come on top of the frame's own work. A resize waits only in
+    /// a frame expected to end a margin within the frame budget
+    /// ([`ResizeCosts::wait`], from what the last resizes cost, the ones
+    /// that did not wait too), and at most the budget of a frame that
+    /// animates ([`answer_budget`]): a drag resizes on every frame. One
+    /// that costs more (a large terminal's, in a debug build) resizes as
+    /// before: the frame paints the last layout and the next frame catches
+    /// up. So does the first resize, before anything was measured.
+    ///
+    /// The wait ends when the engine reports the layout
+    /// ([`MountSink::resized`], [`MountSink::root_resized`]), after the
+    /// batch of the turn that applied the size, not when it has run
+    /// everything due ([`EngineControl::flush`]: timers, tasks and answers,
+    /// again while they queue more, which a busy app such as a terminal's
+    /// output keeps doing). An engine that misses it (JS busy) is not
+    /// waited for again until it reports a layout.
+    ///
+    /// GTK is allocating the window meanwhile, so only what lays the frame
+    /// out runs here ([`Surface::apply_until_laid_out`]). A resize that
+    /// GTK allocates while the engine's messages are applied (a batch shows
+    /// a window it opened, which GTK sizes as it shows it) or while the
+    /// mounter is in use does not wait: its batches would apply inside the
+    /// others, out of order. Nor does one while a message the last wait
+    /// held is still to be drained, or one a test makes (`nsh test` moves
+    /// the engine's clock itself).
+    pub(crate) fn await_layout(
+        self: &Rc<Self>,
+        id: NodeId,
+        size: Size<Points>,
+        clock: Option<gdk::FrameClock>,
+    ) {
+        if self.testing()
+            || self.draining.get()
+            || size.width.0 <= 0.0
+            || size.height.0 <= 0.0
+            || self.mounter.try_borrow_mut().is_err()
+        {
+            return;
+        }
+        // A window GTK has not realized yet has no clock (one a batch
+        // opens, sized while it shows): it shows with its first frame.
+        let Some(clock) = clock else {
+            return;
+        };
+        let Some(rx) = self.rx.borrow().clone() else {
+            return;
+        };
+        let ready = Instant::now();
+        let wait = {
+            let mut costs = self.resize_costs.borrow_mut();
+            costs.asked.retain(|&(i, ..)| i != id);
+            costs.asked.push((id, size, ready));
+            costs.applied = Duration::ZERO;
+            costs.wait(answer_budget(&clock, true))
+        };
+        let frame = self.resize_clock(&clock);
+        if let Some(wait) = wait
+            && !self.resize_late.get()
+            && self.held.borrow().is_empty()
+        {
+            self.draining.set(true);
+            self.apply_until_laid_out(&rx, id, size, ready + wait);
+            self.draining.set(false);
+            self.ensure_ticking();
+        }
+        let resized = frame.resized.get().unwrap_or_default() + ready.elapsed();
+        frame.resized.set(Some(resized));
+    }
+
+    /// The timing of `clock`'s frames, hooked the first time a root of its
+    /// window resizes: a frame a root resized in measures the rest of the
+    /// frame ([`ResizeCosts::frame`]) as it ends.
+    fn resize_clock(self: &Rc<Self>, clock: &gdk::FrameClock) -> Rc<ResizeClock> {
+        let mut clocks = self.resize_clocks.borrow_mut();
+        clocks.retain(|c| c.clock.upgrade().is_some());
+        if let Some(timed) = clocks
+            .iter()
+            .find(|c| c.clock.upgrade().as_ref() == Some(clock))
+        {
+            return timed.clone();
+        }
+        let timed = Rc::new(ResizeClock {
+            clock: clock.downgrade(),
+            started: Cell::new(None),
+            resized: Cell::new(None),
+            drained: Cell::new(Duration::ZERO),
+        });
+        let frame = timed.clone();
+        clock.connect_before_paint(move |_| frame.started.set(Some(Instant::now())));
+        let frame = timed.clone();
+        let weak = Rc::downgrade(self);
+        clock.connect_after_paint(move |_| {
+            let (started, resized) = (frame.started.take(), frame.resized.take());
+            let drained = frame.drained.take();
+            if let (Some(started), Some(resized)) = (started, resized)
+                && let Some(surface) = weak.upgrade()
+                && let Ok(mut costs) = surface.resize_costs.try_borrow_mut()
+            {
+                costs
+                    .frame
+                    .measured(started.elapsed().saturating_sub(resized) + drained);
+            }
+        });
+        clocks.push(timed.clone());
+        timed
+    }
+
+    /// The engine laid root `id` out at `size` at `at` (an instant of its
+    /// thread's): when that is the last size asked of it, how long it took
+    /// from the frame being ready to wait, waiting or not, and the batches
+    /// applied since, are measured ([`ResizeCosts`]).
+    fn laid_out(&self, id: NodeId, size: Size<Points>, at: Instant) {
+        let mut costs = self.resize_costs.borrow_mut();
+        let applied = std::mem::take(&mut costs.applied);
+        if let Some(i) = costs
+            .asked
+            .iter()
+            .position(|&(i, s, _)| i == id && s == size)
+        {
+            let (_, _, asked) = costs.asked.swap_remove(i);
+            costs.answer = Some(at.saturating_duration_since(asked));
+            costs.apply.measured(applied);
+        }
+    }
+
+    /// Applies the batches the engine sends until it reports root `id` laid
+    /// out at `size`, until `deadline` at most ([`Surface::await_layout`]).
+    /// The first message that does more than lay out the frame (a task for
+    /// the main thread, an error, a failed hot update, another root's
+    /// layout, which may show a window) ends the wait: it is held, and the
+    /// next drain, which its arrival scheduled, runs it after the frame,
+    /// before what followed it. App code does not run in GTK's allocation.
+    fn apply_until_laid_out(
+        self: &Rc<Self>,
+        rx: &Receiver<Message>,
+        id: NodeId,
+        size: Size<Points>,
+        deadline: Instant,
+    ) {
+        let fps = self.fps.borrow().clone();
+        let mut applying = Duration::ZERO;
+        let mut applied = false;
+        loop {
+            let Ok(message) = rx.recv_deadline(deadline) else {
+                self.resize_late.set(true);
+                break;
+            };
+            let lays_out = match &message {
+                Message::Batch(_) | Message::Frame => true,
+                Message::RootResized(i, ..) => *i == id,
+                Message::Handled(_)
+                | Message::Error(_)
+                | Message::HotUpdateFailed
+                | Message::Run(_) => false,
+            };
+            if !lays_out {
+                self.held.borrow_mut().push(message);
+                break;
+            }
+            let done = matches!(message, Message::RootResized(i, s, _) if i == id && s == size);
+            let started = fps.is_some().then(nsh_core::time::Instant::now);
+            applied |= self.handle(message);
+            if let Some(started) = started {
+                applying += started.elapsed();
+            }
+            if done {
+                break;
+            }
+        }
+        if applied {
+            self.batches_applied();
+            if let Some(fps) = &fps {
+                fps.drained(applying);
+            }
+        }
+    }
+
     fn apply(self: &Rc<Self>, batch: &MountBatch) {
+        let now = self.now();
+        let was_suppressed = self.anim.borrow().animating() && !self.anim_wants_frames();
+        let has_anim_ops = batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Animation(_)));
+        if was_suppressed && has_anim_ops {
+            self.anim.borrow_mut().tick(now);
+        }
         crate::access::prepare(batch);
         crate::text_input::begin_batch(self);
-        for item in &batch.items {
+        use nsh_core::{Command, ViewKind};
+
+        // Only the latest focus request can still be pending. Remember its last
+        // setup item once, rather than rescanning the remaining batch on every item.
+        let mut deferred: Option<(NodeId, usize, &MountItem)> = None;
+        let mut dismiss_keyboard = false;
+        for (idx, item) in batch.items.iter().enumerate() {
             self.anim.borrow_mut().apply(item);
+            if let MountItem::Command {
+                id,
+                command: Command::Focus,
+            } = item
+            {
+                deferred = None;
+                dismiss_keyboard = false;
+                let ready = self.mounter.borrow().views.get(id).is_some_and(|v| {
+                    v.root().is_some()
+                        && (v.kind() == ViewKind::Input || crate::key_focus::is_stop(v))
+                });
+                if !ready
+                    && let Some(last) = batch.items[idx + 1..].iter().rposition(|later| {
+                        matches!(later,
+                        MountItem::Create { id: target, .. }
+                        | MountItem::Insert { child: target, .. }
+                        | MountItem::ViewProps { id: target, .. }
+                        | MountItem::Events { id: target, .. } if target == id)
+                    })
+                {
+                    deferred = Some((*id, idx + 1 + last, item));
+                    continue;
+                }
+            }
             if !matches!(
                 item,
                 MountItem::Animation(_) | MountItem::AnimationBindings { .. }
             ) {
                 self.mounter.borrow_mut().apply(self, item);
             }
+            let Some((target, last, focus)) = deferred else {
+                continue;
+            };
+            if let MountItem::Command { id, command } = item {
+                let mounter = self.mounter.borrow();
+                let view = mounter.views.get(id);
+                let superseded = match command {
+                    Command::Blur if *id == ROOT_ID => {
+                        // dismiss_keyboard ends editing, not keyboard focus on a button.
+                        dismiss_keyboard = true;
+                        false
+                    }
+                    Command::Blur => *id == target,
+                    // SelectAll can take physical focus on the containing selectable
+                    // area, even when the command targets one of its text descendants.
+                    Command::SelectAll => view
+                        .and_then(crate::selectable_view::area_of)
+                        .is_some_and(|area| {
+                            area.is_focus() && crate::selectable_view::has_selection(self, &area)
+                        }),
+                    // A reader-only focus leaves the physical keyboard focus alone.
+                    Command::AccessibilityFocus => view.is_some_and(|v| {
+                        v.is_focus()
+                            || (v.kind() == ViewKind::Input
+                                && v.root()
+                                    .and_then(|r| r.focus())
+                                    .is_some_and(|w| w.is_ancestor(v)))
+                    }),
+                    _ => false,
+                };
+                if superseded {
+                    deferred = None;
+                    continue;
+                }
+            }
+            if idx == last {
+                let input = || {
+                    self.mounter
+                        .borrow()
+                        .views
+                        .get(&target)
+                        .is_some_and(|v| v.kind() == ViewKind::Input)
+                };
+                if !dismiss_keyboard || !input() {
+                    self.mounter.borrow_mut().apply(self, focus);
+                }
+                deferred = None;
+            }
         }
         self.mounter.borrow_mut().end_batch(self);
         crate::text_input::end_batch(self);
+        self.anim.borrow().invalidate_visibility();
+        if was_suppressed && self.anim_wants_frames() {
+            self.anim.borrow_mut().mark_bound_dirty();
+            if !has_anim_ops {
+                self.anim.borrow_mut().tick(now);
+            }
+        }
         // Overlays shown beyond their windows get their popups.
         crate::popup::sync(self);
         // Windows whose first frame this was show.
@@ -991,12 +1439,56 @@ impl Surface {
         monotonic().max(self.last_frame.get())
     }
 
+    /// Whether mounted view `id` is effectively visible in the live tree.
+    /// The walk happens only when animation frame demand is recomputed;
+    /// borrow-blocked trees stay conservatively visible.
+    fn view_visible(&self, id: NodeId) -> bool {
+        let Ok(mounter) = self.mounter.try_borrow() else {
+            return true;
+        };
+        let Some(mut cur) = mounter.views.get(&id).cloned() else {
+            return false;
+        };
+        for _ in 0..256 {
+            {
+                let state = cur.state();
+                if state.style.hidden {
+                    return false;
+                }
+                if state.props.beyond_root && state.props.overlay_anchor.is_some() {
+                    return true;
+                }
+            }
+            if cur.id() == ROOT_ID || crate::window::is_window(self, cur.id()) {
+                return true;
+            }
+            let Some(parent) = cur.parent_view() else {
+                return false;
+            };
+            cur = parent;
+        }
+        false
+    }
+
+    /// Frame demand of the animation graph, using the live mounter tree
+    /// only when the epoch-keyed cache misses.
+    fn anim_wants_frames(&self) -> bool {
+        let Ok(anim) = self.anim.try_borrow() else {
+            return true;
+        };
+        if !anim.animating() {
+            return false;
+        }
+        if let Some(cached) = anim.cached_wants_frames() {
+            return cached;
+        }
+        anim.wants_frames(|id| self.view_visible(id))
+    }
+
     /// Whether anything wants frames: animations of the graph, frame
     /// callbacks, a JS frame request.
     fn wants_frames(&self) -> bool {
-        self.js_frame.get()
-            || self.anim.try_borrow().map_or(true, |a| a.animating())
-            || !self.frame_callbacks.borrow().is_empty()
+        self.js_frame.get() || self.anim_wants_frames() || !self.frame_callbacks.borrow().is_empty()
     }
 
     /// The view ticking now, else the root: where the tick callback stays
@@ -1013,6 +1505,9 @@ impl Surface {
     /// ([`Surface::keep_deadline`]).
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
         if !self.wants_frames() {
+            if self.anim.borrow().animating() {
+                self.keep_deadline();
+            }
             return;
         }
         self.keep_deadline();
@@ -1444,5 +1939,802 @@ mod tests {
             painting.remove();
             assert!(asked, "the request waited for the paints to end");
         });
+    }
+
+    /// A resize's wait applies the batch the frame is laid out with, and
+    /// holds what would run other code inside GTK's allocation (an error
+    /// here, as a task for the main thread would be) for the drain after the
+    /// frame, which handles it before what followed it: the layout's report.
+    #[test]
+    fn a_resizes_wait_leaves_what_is_not_layout_to_the_next_drain() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let pending = Arc::new(AtomicBool::new(false));
+            *surface.rx.borrow_mut() = Some(rx.clone());
+            *surface.pending.borrow_mut() = pending.clone();
+            let sink = Sink {
+                key: surface.key,
+                tx,
+                pending,
+            };
+            let errors = Rc::new(Cell::new(0));
+            let reported = errors.clone();
+            *surface.on_error.borrow_mut() =
+                Some(Box::new(move |_| reported.set(reported.get() + 1)));
+            let size = Size::new(Points(300.0), Points(200.0));
+            // From another thread, as the engine's is: on this one the
+            // sink's wake drains at once.
+            std::thread::spawn(move || {
+                sink.submit(MountBatch {
+                    items: vec![MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    }],
+                });
+                sink.report_error("the app failed");
+                sink.resized(size);
+            })
+            .join()
+            .expect("the engine's messages are sent");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            surface.apply_until_laid_out(&rx, ROOT_ID, size, deadline);
+            assert!(
+                surface.mounter.borrow().views.contains_key(&2),
+                "the batch was applied in the wait"
+            );
+            assert_eq!(errors.get(), 0, "the error waits for the drain");
+            assert!(!surface.resize_late.get(), "the wait was not late");
+            assert!(
+                gtk_test::wait_until(|| errors.get() == 1),
+                "the drain handled the error"
+            );
+            assert!(rx.is_empty(), "and the report after it");
+            assert!(surface.held.borrow().is_empty());
+        });
+    }
+
+    /// The engine's report of the last size asked of a root measures its
+    /// answer, by its thread's instant, from the frame being ready to wait,
+    /// and the batches applied since; a report of an older size measures
+    /// neither.
+    #[test]
+    fn a_layout_report_measures_the_answer_and_its_batches() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let size = Size::new(Points(300.0), Points(200.0));
+            let older = Size::new(Points(296.0), Points(200.0));
+            let asked = Instant::now();
+            surface
+                .resize_costs
+                .borrow_mut()
+                .asked
+                .push((ROOT_ID, size, asked));
+            surface.handle(Message::RootResized(
+                ROOT_ID,
+                older,
+                asked + Duration::from_millis(1),
+            ));
+            assert_eq!(surface.resize_costs.borrow().answer, None);
+            surface.handle(Message::Batch(MountBatch {
+                items: vec![MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                }],
+            }));
+            surface.handle(Message::RootResized(
+                ROOT_ID,
+                size,
+                asked + Duration::from_millis(2),
+            ));
+            let costs = surface.resize_costs.borrow();
+            assert_eq!(costs.answer, Some(Duration::from_millis(2)));
+            assert!(
+                costs.apply.0.is_some_and(|a| a > Duration::ZERO),
+                "the batch was measured"
+            );
+            assert!(costs.asked.is_empty());
+            assert_eq!(costs.applied, Duration::ZERO);
+        });
+    }
+
+    #[test]
+    fn focus_command_in_same_batch_as_replacement_focuses_the_new_view() {
+        use gtk::prelude::{GtkWindowExt, WidgetExt};
+        use nsh_core::{Command, MountBatch, MountItem, ViewKind, ViewProps};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let focusable_props = |id| {
+                let props = ViewProps {
+                    focusable: Some(true),
+                    ..Default::default()
+                };
+                MountItem::ViewProps {
+                    id,
+                    props: Box::new(props),
+                }
+            };
+
+            // Mount and focus the initial view (id 2).
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    focusable_props(2),
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                ],
+            });
+            let first = gtk_test::view(&surface, 2);
+            assert!(first.is_focus(), "initial view should hold focus");
+
+            // Replace view 2 with view 3 in a single batch where Command::Focus arrives
+            // before ViewProps/Delete, matching ElementRef::focus() during a swap.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Focus,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    focusable_props(3),
+                    MountItem::Delete { id: 2 },
+                ],
+            });
+            let replacement = gtk_test::view(&surface, 3);
+            assert!(
+                replacement.is_focus(),
+                "replacement view should hold focus after same-batch swap, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+        });
+    }
+
+    #[test]
+    fn focus_then_select_all_on_existing_views_preserves_order() {
+        use gtk::prelude::{GtkWindowExt, WidgetExt};
+        use nsh_core::{
+            AttributedText, Command, MountBatch, MountItem, TextLayout, ViewKind, ViewProps,
+        };
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let a_props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            let b_props = ViewProps {
+                selectable_view: true,
+                ..Default::default()
+            };
+
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: 3,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(a_props),
+                    },
+                    MountItem::ViewProps {
+                        id: 3,
+                        props: Box::new(b_props),
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 50.0, 200.0, 40.0),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: gtk_test::frame(0.0, 0.0, 200.0, 40.0),
+                    },
+                    MountItem::Text {
+                        id: 4,
+                        text: Arc::new(AttributedText {
+                            text: "Selectable text".into(),
+                            ..Default::default()
+                        }),
+                        layout: TextLayout(Arc::new(())),
+                        content: gtk_test::frame(0.0, 0.0, 200.0, 40.0),
+                    },
+                ],
+            });
+
+            // On existing targets, Focus(A) followed by SelectAll(B) must preserve command order
+            // so B (not A) ends up focused.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::SelectAll,
+                    },
+                ],
+            });
+            let a = gtk_test::view(&surface, 2);
+            let b = gtk_test::view(&surface, 3);
+            assert!(
+                !a.is_focus(),
+                "Focus(A) before SelectAll(B) must not steal focus back to A"
+            );
+            assert!(
+                b.is_focus(),
+                "SelectAll(B) after Focus(A) should hold focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // Adding an unrelated Remove/Delete(C) in the same batch must not reorder
+            // Focus(A) behind SelectAll(B).
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::ClearSelection,
+                    },
+                    MountItem::Create {
+                        id: 5,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 5,
+                        before: None,
+                    },
+                ],
+            });
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::SelectAll,
+                    },
+                    MountItem::Remove { id: 5 },
+                    MountItem::Delete { id: 5 },
+                ],
+            });
+            assert!(
+                !a.is_focus(),
+                "Focus(A); SelectAll(B); Delete(C) must not steal focus back to A"
+            );
+            assert!(
+                b.is_focus(),
+                "Focus(A); SelectAll(B); Delete(C) should hold focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // A genuinely deferred Focus must not steal focus back from the
+            // selectable area containing the text targeted by SelectAll.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::ClearSelection,
+                    },
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                ],
+            });
+            assert!(a.is_focus());
+            let props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 6,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 4,
+                        command: Command::SelectAll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 6,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 6,
+                        props: Box::new(props),
+                    },
+                ],
+            });
+            assert!(crate::selectable_view::has_selection(&surface, &b));
+            assert!(b.is_focus(), "the text selection keeps physical focus");
+        });
+    }
+
+    #[test]
+    fn focus_command_keeps_inline_insert_text_before_read_only_and_unrelated_delete() {
+        use nsh_core::{Command, InputConfig, MountBatch, MountItem, ROOT_ID, ViewKind, ViewProps};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let a_props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(a_props),
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 50.0, 200.0, 40.0),
+                    },
+                    MountItem::Input {
+                        id: 3,
+                        config: Box::new(InputConfig::default()),
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 4,
+                        before: None,
+                    },
+                ],
+            });
+
+            // Focusing A while inserting text into B, making B read-only, and deleting
+            // unrelated C in the same batch must run InsertText(B) inline before B becomes
+            // read-only rather than deferring the edit past the config change.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::InsertText("kept".into()),
+                    },
+                    MountItem::Input {
+                        id: 3,
+                        config: Box::new(InputConfig {
+                            editable: false,
+                            ..Default::default()
+                        }),
+                    },
+                    MountItem::Remove { id: 4 },
+                    MountItem::Delete { id: 4 },
+                ],
+            });
+
+            let a = gtk_test::view(&surface, 2);
+            let b = gtk_test::view(&surface, 3);
+            let mut child = b.first_child();
+            let mut text = None;
+            while let Some(w) = child {
+                if let Ok(editable) = w.clone().downcast::<gtk::Editable>() {
+                    text = Some(editable.text().to_string());
+                    break;
+                }
+                child = w.next_sibling();
+            }
+            assert_eq!(
+                text.as_deref(),
+                Some("kept"),
+                "InsertText(B) must run inline before B becomes read-only"
+            );
+            assert!(
+                a.is_focus(),
+                "Focus(A) should hold focus after unrelated Delete(C), window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+        });
+    }
+
+    #[test]
+    fn focus_a_then_focus_b_then_view_props_a_keeps_focus_on_b() {
+        use nsh_core::{Command, MountBatch, MountItem, ROOT_ID, ViewKind, ViewProps};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let focusable = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(focusable.clone()),
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 3,
+                        props: Box::new(focusable.clone()),
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 50.0, 100.0, 40.0),
+                    },
+                ],
+            });
+
+            // 1. Ready target A (GTK is_focusable() is still false until focused) followed by
+            //    Focus(B) and ViewProps(A, still focusable): A must focus inline before B and
+            //    must not be deferred past Focus(B) to steal focus back.
+            let a = gtk_test::view(&surface, 2);
+            let b = gtk_test::view(&surface, 3);
+            assert!(
+                !a.is_focusable() && crate::key_focus::is_stop(&a),
+                "mounted stop A starts with GTK is_focusable() == false"
+            );
+            let focus_log: Rc<RefCell<Vec<NodeId>>> = Rc::new(RefCell::new(Vec::new()));
+            let log_ref = focus_log.clone();
+            window.connect_focus_widget_notify(move |win| {
+                if let Some(widget) = GtkWindowExt::focus(win)
+                    && let Ok(view) = widget.downcast::<crate::view::NshView>()
+                {
+                    log_ref.borrow_mut().push(view.id());
+                }
+            });
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Focus,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(focusable.clone()),
+                    },
+                ],
+            });
+            assert_eq!(
+                *focus_log.borrow(),
+                vec![2, 3],
+                "ready A must focus inline before B"
+            );
+            assert!(
+                !a.is_focus() && b.is_focus(),
+                "Focus(A); Focus(B); ViewProps(A) must keep focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // 2. Genuinely deferred Focus(C) superseded by Focus(B) before C is mounted:
+            //    newer focus intent on B must not be overridden when C finishes mounting.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 4,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Focus,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 4,
+                        props: Box::new(focusable.clone()),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: gtk_test::frame(0.0, 100.0, 100.0, 40.0),
+                    },
+                ],
+            });
+            let c = gtk_test::view(&surface, 4);
+            assert!(
+                !c.is_focus() && b.is_focus(),
+                "deferred Focus(C) superseded by Focus(B) must keep focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // 3. Deferred Focus(D) must survive an unrelated Blur(B) and a no-op SelectAll(B)
+            //    on non-input B, then focus D once D finishes mounting.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 5,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 5,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Blur,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::SelectAll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 5,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 5,
+                        props: Box::new(focusable),
+                    },
+                    MountItem::Frame {
+                        id: 5,
+                        frame: gtk_test::frame(0.0, 150.0, 100.0, 40.0),
+                    },
+                ],
+            });
+            let d = gtk_test::view(&surface, 5);
+            assert!(
+                d.is_focus() && !b.is_focus(),
+                "deferred Focus(D) must survive unrelated Blur(B) and no-op SelectAll(B), window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            let props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            let pending_button = |id, command| MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id,
+                        command: Command::Focus,
+                    },
+                    command,
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props.clone()),
+                    },
+                ],
+            };
+            let command = |id, command| MountItem::Command { id, command };
+
+            // Dismissing the keyboard only blurs an editor. It must not
+            // swallow an already-requested focus on a newly mounted button.
+            surface.apply(&pending_button(6, command(ROOT_ID, Command::Blur)));
+            assert!(gtk_test::view(&surface, 6).is_focus());
+
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 7,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 7,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 7,
+                        frame: gtk_test::frame(100.0, 0.0, 100.0, 30.0),
+                    },
+                    MountItem::Input {
+                        id: 7,
+                        config: Box::default(),
+                    },
+                ],
+            });
+            let field = gtk_test::view(&surface, 7);
+            let editor = crate::text_input::editor(&field).expect("the input has a native editor");
+            assert!(gtk_test::wait_until(|| editor.is_mapped()));
+            surface.apply(&pending_button(8, command(7, Command::AccessibilityFocus)));
+            assert!(
+                GtkWindowExt::focus(&window).is_some_and(|w| w.is_ancestor(&field)),
+                "accessibility focus on an editor takes physical focus"
+            );
+        });
+    }
+
+    #[test]
+    fn answer_budget_gives_idle_windows_more_headroom_than_animating_ones() {
+        // 144 Hz (6_944 us): animating stays at 40% (2_777 us); idle gets 75% (~5_208 us).
+        assert_eq!(
+            answer_budget_for(6_944, true),
+            Duration::from_micros(6_944 * 2 / 5)
+        );
+        assert_eq!(
+            answer_budget_for(6_944, false),
+            Duration::from_micros(6_944 * 3 / 4)
+        );
+        // 60 Hz (16_667 us): animating caps at 3 ms; idle caps at 6 ms.
+        assert_eq!(answer_budget_for(16_667, true), Duration::from_millis(3));
+        assert_eq!(answer_budget_for(16_667, false), Duration::from_millis(6));
+        // 240 Hz (4_167 us): animating stays at 40%; idle floors at 4 ms.
+        assert_eq!(
+            answer_budget_for(4_167, true),
+            Duration::from_micros(4_167 * 2 / 5)
+        );
+        assert_eq!(answer_budget_for(4_167, false), Duration::from_millis(4));
+        // Unknown refresh (0): 3 ms animating, 6 ms idle.
+        assert_eq!(answer_budget_for(0, true), Duration::from_millis(3));
+        assert_eq!(answer_budget_for(0, false), Duration::from_millis(6));
+    }
+
+    /// A resize waits only in a frame expected to stay within the frame
+    /// budget, and only as long as the budget leaves: the figures are the
+    /// bench's, a 2,000-paragraph list's and the same with a large terminal
+    /// (debug build, 60 Hz).
+    #[test]
+    fn a_resize_waits_only_in_a_frame_expected_to_stay_within_budget() {
+        let us = Duration::from_micros;
+        let costs = |answer, apply, frame| ResizeCosts {
+            answer: Some(us(answer)),
+            apply: Cost(Some(us(apply))),
+            frame: Cost(Some(us(frame))),
+            ..ResizeCosts::default()
+        };
+        let budget = answer_budget_for(16_667, true);
+        assert_eq!(
+            ResizeCosts::default().wait(budget),
+            None,
+            "nothing was measured yet"
+        );
+        assert_eq!(costs(900, 200, 3_000).wait(budget), Some(budget));
+        assert_eq!(
+            costs(3_000, 1_000, 4_400).wait(budget),
+            None,
+            "the large terminal's frame would take 8.4 ms"
+        );
+        // A quick engine and a costly frame: the wait gets what is left.
+        assert_eq!(
+            costs(1_000, 500, 5_000).wait(budget),
+            Some(FRAME_BUDGET - FRAME_MARGIN - us(5_500))
+        );
+        assert_eq!(
+            costs(1_000, 1_000, 6_000).wait(budget),
+            None,
+            "7 ms leave too little"
+        );
+    }
+
+    /// A cost follows a rise at once and a fall slowly.
+    #[test]
+    fn a_resize_cost_rises_at_once_and_falls_by_a_sixteenth() {
+        let ms = Duration::from_millis;
+        let mut cost = Cost::default();
+        cost.measured(ms(1));
+        assert_eq!(cost, Cost(Some(ms(1))));
+        cost.measured(ms(4));
+        assert_eq!(cost, Cost(Some(ms(4))));
+        cost.measured(ms(1));
+        assert_eq!(cost, Cost(Some(ms(4) - ms(4) / 16)));
+        for _ in 0..64 {
+            cost.measured(ms(1));
+        }
+        assert_eq!(cost, Cost(Some(ms(1))));
     }
 }

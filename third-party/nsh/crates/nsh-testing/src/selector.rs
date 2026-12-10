@@ -105,9 +105,15 @@ impl TextMatch {
 
 impl Selector {
     pub(crate) fn parse(s: &str) -> Result<Self, String> {
+        if s.trim().is_empty() {
+            return Err(format!("`{s}`: an empty selector"));
+        }
         let mut parts: Vec<Part> = Vec::new();
         for piece in s.split(" >> ") {
             let piece = piece.trim();
+            if piece.is_empty() {
+                return Err(format!("`{s}`: an empty selector part"));
+            }
             if let Some(n) = piece.strip_prefix("nth=") {
                 let n = n
                     .parse()
@@ -122,9 +128,6 @@ impl Selector {
                 matcher: Matcher::parse(piece, s)?,
                 nth: None,
             });
-        }
-        if parts.is_empty() {
-            return Err(format!("`{s}`: an empty selector"));
         }
         Ok(Self {
             parts,
@@ -268,5 +271,53 @@ mod tests {
             err.contains("unknown selector prefix `placeholder:`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn empty_selectors_and_segments_are_errors() {
+        for s in ["", "   ", "\t", "\t\n"] {
+            assert_eq!(
+                Selector::parse(s).unwrap_err(),
+                format!("`{s}`: an empty selector"),
+                "{s:?}"
+            );
+        }
+        for s in [
+            " >> ",
+            "id:card >> ",
+            " >> text:Save",
+            "id:card >>  >> text:Save",
+            "id:card >>   >> nth=0",
+            "id:card >> nth=0 >> ",
+        ] {
+            assert_eq!(
+                Selector::parse(s).unwrap_err(),
+                format!("`{s}`: an empty selector part"),
+                "{s:?}"
+            );
+        }
+
+        // Prefixed empty values and extra whitespace around ` >> ` remain valid.
+        assert!(matches!(
+            matcher("text:"),
+            Matcher::Text(TextMatch::Exact(v)) if v.is_empty()
+        ));
+        assert!(matches!(
+            matcher("label:"),
+            Matcher::Label(TextMatch::Exact(v)) if v.is_empty()
+        ));
+        assert!(matches!(matcher("id:"), Matcher::TestId(v) if v.is_empty()));
+
+        let spaced = Selector::parse("id:card >>  text:Save").unwrap();
+        assert_eq!(spaced.parts.len(), 2);
+        assert!(matches!(&spaced.parts[0].matcher, Matcher::TestId(v) if v == "card"));
+        assert!(matches!(
+            &spaced.parts[1].matcher,
+            Matcher::Text(TextMatch::Exact(v)) if v == "Save"
+        ));
+
+        let chained = Selector::parse("id:card >> text:Save >> nth=1").unwrap();
+        assert_eq!(chained.parts.len(), 2);
+        assert_eq!(chained.parts[1].nth, Some(1));
     }
 }

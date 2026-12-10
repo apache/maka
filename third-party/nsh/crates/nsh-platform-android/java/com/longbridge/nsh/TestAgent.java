@@ -213,6 +213,24 @@ final class TestAgent {
         });
     }
 
+    /**
+     * An input method composes {@code text} in the focused input, as a keyboard's composing text, through an input
+     * connection of the input's own (`setComposingText`); an empty {@code text} ends the composition with nothing
+     * committed.
+     */
+    static void compose(NshView host, String text) {
+        onMain(() -> {
+            View focus = focused(host);
+            if (!(focus instanceof EditText)) return null;
+            android.view.inputmethod.InputConnection ic =
+                    focus.onCreateInputConnection(new android.view.inputmethod.EditorInfo());
+            if (ic == null) return null;
+            ic.setComposingText(text, 1);
+            if (text.isEmpty()) ic.finishComposingText();
+            return null;
+        });
+    }
+
     /** Presses the key `code` (`KeyEvent.KEYCODE_*`) with `meta` (`KeyEvent.META_*`). */
     static void key(NshView host, int code, int meta) {
         onMain(() -> {

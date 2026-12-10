@@ -7,7 +7,7 @@ name: Website
 # (`website/public/CNAME`). App Stories (/apps) come from the reviewed
 # catalog in longbridge/nsh-showcases, whose own workflow dispatches this one
 # after each merge and its weekly star refresh. Languages other than English
-# and Chinese come from longbridge/nsh-website-translates, also at publish time.
+# and Chinese come from native-shell/nsh-website-translates, also at publish time.
 
 on:
   push:
@@ -145,6 +145,12 @@ jobs:
       - name: Test touch drags handed from zoomable views in a browser
         run: node --test crates/nsh-platform-web/web/touch-browser.test.mjs
 
+      - name: Test clicks with no pointer in a browser
+        run: node --test crates/nsh-platform-web/web/click-browser.test.mjs
+
+      - name: Test sharedBounds layout animation and restacking with iframes in a browser
+        run: node --test crates/nsh-platform-web/web/shared-bounds-browser.test.mjs
+
       - name: Test Tab wrapping inside a modal in a browser
         run: node --test crates/nsh-platform-web/web/modal-tab-browser.test.mjs
 
@@ -163,10 +169,13 @@ jobs:
       - name: Test the reading order of scroll content in a browser
         run: node --test --test-name-pattern "reading order" crates/nsh-platform-web/web/scroll-browser.test.mjs
 
-      # Only the emoji test for now: summed tabular digits measure wider than
-      # Chrome on Linux draws them (the file's first test).
-      - name: Test emoji measurement against what Chrome draws
-        run: node --test --test-name-pattern emoji crates/nsh-platform-web/web/text-browser.test.mjs
+      - name: Test the drawn scroll bar under reduced motion in a browser
+        run: node --test --test-name-pattern "drawn scroll bar" crates/nsh-platform-web/web/scroll-browser.test.mjs
+
+      # Keep the tabular-digit sum test excluded: summed tabular digits
+      # measure wider than Chrome on Linux draws them.
+      - name: Test emoji and explicit font-feature measurement against what Chrome draws
+        run: node --test --test-name-pattern "emoji|explicit font features" crates/nsh-platform-web/web/text-browser.test.mjs
 
       - name: Test the web crate on the host
         run: cargo test -p nsh-platform-web
@@ -269,7 +278,7 @@ jobs:
       - name: Take the machine translations
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         run: |
-          git clone --depth=1 https://github.com/longbridge/nsh-website-translates website/translations
+          git clone --depth=1 https://github.com/native-shell/nsh-website-translates website/translations
           rm -rf website/translations/.git
 
       # The published site, after the tests of main's own build: main again

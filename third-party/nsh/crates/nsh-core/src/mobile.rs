@@ -139,8 +139,19 @@ pub struct TabBarItem {
     /// document.
     #[prop(skip_none)]
     pub icon: Option<TabIcon>,
+    /// Its icon while it is the selected tab ([`TabIcon`], any kind `icon`
+    /// takes), e.g. a filled form of an outlined `icon`: iOS's
+    /// `selectedImage`, an Android drawable for the selected state. The bar
+    /// swaps the two as the selection moves, with no new `items`. `None`
+    /// (the default) keeps `icon` for both states; while its SVG is being
+    /// drawn, or if it cannot be drawn and has no named fallback, the
+    /// selected tab shows `icon`. Without an `icon` the tab shows no icon
+    /// while it is not selected.
+    #[prop(skip_none)]
+    pub selected_icon: Option<TabIcon>,
     /// Its badge: a text (`"3"`, `"New"`), or `""` for a badge with no
-    /// text (Material 3's small dot on Android, UIKit's empty badge on iOS).
+    /// text, a small dot by the icon on both platforms (Material 3's small
+    /// badge on Android).
     /// `None` (the default) shows none. The badge is the system's
     /// (`badgeValue` on iOS, Material 3's on Android), and screen readers
     /// say its text with the title.
@@ -161,6 +172,13 @@ impl TabBarItem {
     /// (`.icon("house")`), [`TabIcon::svg`] an SVG document.
     pub fn icon(mut self, icon: impl Into<TabIcon>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    /// Its icon while selected ([`TabBarItem::selected_icon`]), taking what
+    /// [`TabBarItem::icon`] takes: `.icon("house").selected_icon("house.fill")`.
+    pub fn selected_icon(mut self, icon: impl Into<TabIcon>) -> Self {
+        self.selected_icon = Some(icon.into());
         self
     }
 
@@ -261,27 +279,42 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
     }
 }
 
-/// The tabs as the platforms read them: `[{ title, icon?, svg?, badge? }]`
-/// (`icon` a symbol's name, `svg` an SVG document with an optional named fallback).
+/// The tabs as the platforms read them:
+/// `[{ title, icon?, svg?, selectedIcon?, selectedSvg?, badge? }]` (`icon` a
+/// symbol's name, `svg` an SVG document with an optional named fallback;
+/// `selectedIcon` / `selectedSvg` the same for the selected state).
 fn tabs_json(items: &[TabBarItem]) -> JsonValue {
+    fn insert_icon(
+        tab: &mut serde_json::Map<String, JsonValue>,
+        icon: Option<&TabIcon>,
+        (symbol_key, svg_key): (&str, &str),
+    ) {
+        match icon {
+            Some(TabIcon::Symbol(name)) => {
+                tab.insert(symbol_key.into(), name.as_ref().into());
+            }
+            Some(TabIcon::Svg(markup)) => {
+                tab.insert(svg_key.into(), markup.as_ref().into());
+            }
+            Some(TabIcon::SvgWithFallback { markup, symbol }) => {
+                tab.insert(svg_key.into(), markup.as_ref().into());
+                tab.insert(symbol_key.into(), symbol.as_ref().into());
+            }
+            None => {}
+        }
+    }
+
     items
         .iter()
         .map(|item| {
             let mut tab = serde_json::Map::new();
             tab.insert("title".into(), item.title.as_ref().into());
-            match &item.icon {
-                Some(TabIcon::Symbol(name)) => {
-                    tab.insert("icon".into(), name.as_ref().into());
-                }
-                Some(TabIcon::Svg(markup)) => {
-                    tab.insert("svg".into(), markup.as_ref().into());
-                }
-                Some(TabIcon::SvgWithFallback { markup, symbol }) => {
-                    tab.insert("svg".into(), markup.as_ref().into());
-                    tab.insert("icon".into(), symbol.as_ref().into());
-                }
-                None => {}
-            }
+            insert_icon(&mut tab, item.icon.as_ref(), ("icon", "svg"));
+            insert_icon(
+                &mut tab,
+                item.selected_icon.as_ref(),
+                ("selectedIcon", "selectedSvg"),
+            );
             if let Some(badge) = &item.badge {
                 tab.insert("badge".into(), badge.as_ref().into());
             }
@@ -413,6 +446,30 @@ mod tests {
                 { "title": "Stats", "svg": svg },
                 { "title": "Brain", "icon": "brain" },
                 { "title": "Search", "icon": "magnifyingglass", "svg": svg },
+            ])
+        );
+    }
+
+    #[test]
+    fn selected_icons_reach_the_platform_beside_the_icons() {
+        let svg = "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>";
+        let tabs = [
+            TabBarItem::new("Home")
+                .icon("house")
+                .selected_icon("house.fill"),
+            TabBarItem::new("Stats")
+                .icon(TabIcon::svg(svg))
+                .selected_icon(TabIcon::svg_with_fallback(svg, "chart.bar.fill")),
+            TabBarItem::new("Search").selected_icon(TabIcon::svg(svg)),
+            TabBarItem::new("Brain").icon("brain"),
+        ];
+        assert_eq!(
+            tabs_json(&tabs),
+            json!([
+                { "title": "Home", "icon": "house", "selectedIcon": "house.fill" },
+                { "title": "Stats", "svg": svg, "selectedSvg": svg, "selectedIcon": "chart.bar.fill" },
+                { "title": "Search", "selectedSvg": svg },
+                { "title": "Brain", "icon": "brain" },
             ])
         );
     }

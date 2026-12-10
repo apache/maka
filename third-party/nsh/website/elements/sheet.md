@@ -97,8 +97,10 @@ A bottom sheet can rest at several heights, as a map's or a player's panel does:
 part shows. A drag moves it between them, following the finger; a release springs it to the nearest detent, or on to
 the next one in the direction of a flick. Below the smallest, `closeOnSwipe` closes it as without detents; without
 `closeOnSwipe` it comes back. On iOS a scroll inside it hands the downward drag over once it is at its top, so a list
-at the largest detent scrolls first and then brings the sheet down. Mouse drags move it the same way on the desktops
-and the web.
+at the largest detent scrolls first and then brings the sheet down. On Android, an upward drag in a vertical
+`Scroll` or `List` brings the sheet to the largest detent first, then scrolls the content. A downward drag scrolls
+the content back to the top first, then lowers the sheet. Both happen in the same gesture; a scroll fling does
+not move the sheet. Mouse drags move the sheet on the desktops and the web.
 
 Without `detent`, the sheet keeps its own detent, starting from `defaultDetent` (the smallest by default). With
 `detent`, the app owns it: change it in `onDetentChange({ detent })`, which reports each detent the user moves it

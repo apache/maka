@@ -25,6 +25,8 @@
 //!
 //! [`Core::set_app_links`]: crate::Core::set_app_links
 
+use crate::url_host::{ParsedHost, ParsedUrl, parse_host};
+
 /// The longest URL taken, in bytes (as [`crate::open_url::MAX_URL_LEN`]).
 pub const MAX_URL_LEN: usize = crate::open_url::MAX_URL_LEN;
 
@@ -128,7 +130,7 @@ struct AppUrlState {
     address: Option<String>,
     /// What the page's relative URLs resolve against (the web: its
     /// `document.baseURI`), which Rust's `set_app_url` resolves with.
-    page_base: Option<url::Url>,
+    page_base: Option<ParsedUrl>,
 }
 
 impl AppUrlCell {
@@ -143,11 +145,11 @@ impl AppUrlCell {
     }
 
     /// The page's base URL (the web), once the page told it.
-    pub(crate) fn page_base(&self) -> Option<url::Url> {
+    pub(crate) fn page_base(&self) -> Option<ParsedUrl> {
         self.0.borrow().page_base.clone()
     }
 
-    pub(crate) fn set_page_base(&self, base: url::Url) {
+    pub(crate) fn set_page_base(&self, base: ParsedUrl) {
         self.0.borrow_mut().page_base = Some(base);
     }
 }
@@ -155,9 +157,9 @@ impl AppUrlCell {
 /// `url`, an address Rust's `set_app_url` sets on the web, resolved against
 /// the page's base as `history.replaceState` resolves it, of the page's
 /// origin (TS's `setUrl` applies the same rules, `browser/address.js`).
-pub(crate) fn resolve_on_page(url: &str, base: &url::Url) -> Result<String, String> {
+pub(crate) fn resolve_on_page(url: &str, base: &ParsedUrl) -> Result<String, String> {
     let resolved = base.join(url).map_err(|e| format!("not a URL: {e}"))?;
-    if resolved.origin() != base.origin() {
+    if !resolved.same_origin(base) {
         return Err(format!("{resolved} is not of the page's origin"));
     }
     Ok(resolved.into())
@@ -361,14 +363,14 @@ pub fn check_link_host(host: &str) -> Result<String, String> {
     {
         return Err(wrong());
     }
-    let ascii = match url::Host::parse(name) {
-        Ok(url::Host::Domain(ascii)) => ascii,
-        Ok(_) => {
+    let ascii = match parse_host(name) {
+        Ok(ParsedHost::Domain(ascii)) => ascii,
+        Ok(ParsedHost::Ip) => {
             return Err(format!(
                 "`{host}` is an IP address: a link opens the app from a domain name, which the system verifies"
             ));
         }
-        Err(_) => return Err(wrong()),
+        Err(()) => return Err(wrong()),
     };
     let label = |label: &str| {
         (1..=63).contains(&label.len())
@@ -631,7 +633,7 @@ fn web_links_from_json_lenient(value: &crate::JsonValue) -> (Vec<WebLink>, Vec<S
 
 /// `url` parsed, if it is a link at all: at most [`MAX_URL_LEN`] bytes, no
 /// whitespace or control characters, absolute.
-fn parse_link(url: &str) -> Result<url::Url, String> {
+fn parse_link(url: &str) -> Result<ParsedUrl, String> {
     if url.len() > MAX_URL_LEN {
         return Err(format!(
             "a link has at most {MAX_URL_LEN} bytes (this one has {})",
@@ -641,10 +643,10 @@ fn parse_link(url: &str) -> Result<url::Url, String> {
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("a link has no whitespace or control characters".into());
     }
-    url::Url::parse(url).map_err(|e| format!("a link is not a URL: {e}"))
+    ParsedUrl::parse(url).map_err(|e| format!("a link is not a URL: {e}"))
 }
 
-fn check_scheme_of(parsed: &url::Url, schemes: &[String]) -> Result<(), String> {
+fn check_scheme_of(parsed: &ParsedUrl, schemes: &[String]) -> Result<(), String> {
     if !schemes.iter().any(|s| s == parsed.scheme()) {
         return Err(format!(
             "`{}:` is not a scheme the app claims (nsh.json `schemes`)",
@@ -656,7 +658,7 @@ fn check_scheme_of(parsed: &url::Url, schemes: &[String]) -> Result<(), String> 
 
 /// Checks an `https` link against `web`: no user or port (the systems
 /// verify neither), a host and a path of one of them.
-fn check_web_link(parsed: &url::Url, web: &[WebLink]) -> Result<(), String> {
+fn check_web_link(parsed: &ParsedUrl, web: &[WebLink]) -> Result<(), String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("a web link has no user name or password".into());
     }
@@ -709,7 +711,8 @@ pub(crate) fn check_address(url: &str) -> Result<(), String> {
 /// `http(s)` URL that passes [`check_address`].
 pub(crate) fn check_page_url(url: &str) -> Result<(), String> {
     check_address(url)?;
-    let parsed = url::Url::parse(url).map_err(|e| format!("a page's address is not a URL: {e}"))?;
+    let parsed =
+        ParsedUrl::parse(url).map_err(|e| format!("a page's address is not a URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!(
             "a page's address is http(s), not `{}:`",
@@ -722,10 +725,10 @@ pub(crate) fn check_page_url(url: &str) -> Result<(), String> {
 /// Whether `url` is of the origin of `page`, the page's address (the web):
 /// true while the page has none, or one that is not a URL.
 pub(crate) fn same_origin(page: Option<&str>, url: &str) -> bool {
-    let Some(page) = page.and_then(|p| url::Url::parse(p).ok()) else {
+    let Some(page) = page.and_then(|p| ParsedUrl::parse(p).ok()) else {
         return true;
     };
-    url::Url::parse(url).is_ok_and(|u| u.origin() == page.origin())
+    ParsedUrl::parse(url).is_ok_and(|u| u.same_origin(&page))
 }
 
 #[cfg(test)]
@@ -734,7 +737,7 @@ mod tests {
 
     #[test]
     fn rusts_address_resolves_against_the_page_and_keeps_its_origin() {
-        let base = url::Url::parse("https://a.test/app/?m=1").unwrap();
+        let base = ParsedUrl::parse("https://a.test/app/?m=1").unwrap();
         assert_eq!(
             resolve_on_page("?message=42", &base).as_deref(),
             Ok("https://a.test/app/?message=42")

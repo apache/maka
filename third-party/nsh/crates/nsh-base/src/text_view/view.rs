@@ -29,7 +29,7 @@ use super::{
     merge_styles,
     parse::{DocumentState, SourceOrigin},
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
-    selection::{Reported, Source, TextSelectionOptions, selected},
+    selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
     link_hint::{HintAt, link_hint},
@@ -446,8 +446,11 @@ impl TextViewApi {
     pub fn selected_text(&self, options: Option<TextSelectionOptions>) -> String {
         let format = options.unwrap_or_default().format;
         let reported = self.reported.borrow();
-        if reported.text.is_empty() {
-            return String::new();
+        // A plain selection is the text the platform reported: it needs
+        // neither the source nor a copy of the document, whose cost grows
+        // with the document rather than the selection.
+        if reported.text.is_empty() || format == TextSelectionFormat::Plain {
+            return reported.text.clone();
         }
         let source = if let Some(md) = self.props.markdown.get_untracked() {
             Source::Markdown(md.to_string())
@@ -1314,9 +1317,9 @@ struct Cx {
     /// How many lists the blocks being made are in (a copy keeps the depth
     /// it was made at, for content made later).
     list_depth: std::cell::Cell<u8>,
-    /// Which task item of the document the next one made is (a copy keeps
-    /// its place, for content made later).
-
+    /// Inside a checked task item's content: its muted, struck-through
+    /// style is inherited, so the items nested in it reset it.
+    in_done: std::cell::Cell<bool>,
     /// The line height of the text being made, which images in it are
     /// sized by.
     line: std::cell::Cell<f32>,
@@ -1358,7 +1361,7 @@ impl Cx {
             highlighter: use_context::<CodeHighlighter>(),
             caret_placed: Rc::default(),
             list_depth: std::cell::Cell::new(0),
-
+            in_done: std::cell::Cell::new(false),
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
@@ -1441,6 +1444,25 @@ impl Cx {
             source_id.get().map(|id| {
                 let offset = source_offset.get();
                 let mut segments = segments.clone();
+                for segment in &mut segments {
+                    segment.source_start = segment.source_start.saturating_add(offset);
+                    segment.source_end = segment.source_end.saturating_add(offset);
+                }
+                std::sync::Arc::new(nsh_core::TextSource::Mapped {
+                    id: id.to_string().into(),
+                    segments,
+                })
+            })
+        })
+    }
+
+    fn source_live(&self, el: Text, code: Memo<CodeBlock>) -> Text {
+        let source_id = self.props.source_id;
+        let source_offset = self.props.source_offset;
+        el.text_source(move || {
+            source_id.get().map(|id| {
+                let offset = source_offset.get();
+                let mut segments = code.with(|c| c.source.clone());
                 for segment in &mut segments {
                     segment.source_start = segment.source_start.saturating_add(offset);
                     segment.source_end = segment.source_end.saturating_add(offset);
@@ -1949,8 +1971,10 @@ impl Cx {
                             .text_decoration_color(move || theme().muted_foreground.opacity(0.6))
                     })
                     .child(inside);
+                let mut item_cx = child_cx.clone();
+                item_cx.in_done = std::cell::Cell::new(done);
                 let content = match &item.children[..] {
-                    [only @ Block::Paragraph { .. }] => container.child(child_cx.leaf(
+                    [only @ Block::Paragraph { .. }] => container.child(item_cx.leaf(
                         only,
                         &format!("{item_key}.0"),
                         last,
@@ -1960,16 +1984,21 @@ impl Cx {
                         let children = item.children.clone();
                         let children_memo = computed(move || children.clone());
                         let last_memo = computed(move || last);
-                        child_cx.blocks(container, children_memo, item_key, last_memo)
+                        item_cx.blocks(container, children_memo, item_key, last_memo)
                     }
                 };
-                let row = view().flex_row().map(|v| {
-                    if task {
-                        v.gap(px(8.0)).ps(px(1.5))
-                    } else {
-                        v.ps(px(LIST_INDENT))
-                    }
-                });
+                let row = view()
+                    .flex_row()
+                    .when(self.in_done.get(), |v| {
+                        v.text_color(move || theme().foreground).no_underline()
+                    })
+                    .map(|v| {
+                        if task {
+                            v.gap(px(8.0)).ps(px(1.5))
+                        } else {
+                            v.ps(px(LIST_INDENT))
+                        }
+                    });
                 self.part(row, Part::ListItem)
                     .child(before)
                     .child(self.part(content, Part::ListItemContent))
@@ -2013,43 +2042,17 @@ impl Cx {
         column = column.children(self.list_static_rows(shape, items, &key, false, 0..1));
         for from in (1..count - 1).step_by(RUN) {
             let end = (from + RUN).min(count - 1);
-            let mut copy = String::new();
-            let plain = items[from..end].iter().enumerate().all(|(i, item)| {
-                let [Block::Paragraph { content, align }] = &item.children[..] else {
+            let plain = items[from..end].iter().all(|item| {
+                let [Block::Paragraph { content, .. }] = &item.children[..] else {
                     return false;
                 };
-                if item.checked.is_some()
-                    || *align != ColumnAlign::None
-                    || !copyable_inlines(content)
-                {
-                    return false;
-                }
-                if i != 0 {
-                    copy.push('\n');
-                }
-                let line_start = copy.len();
-                let marker = if *ordered {
-                    std::borrow::Cow::Owned(format!("{}.", *start as usize + from + i))
-                } else {
-                    std::borrow::Cow::Borrowed(bullet(0))
-                };
-                if marker.chars().count() <= 4 {
-                    copy.push_str(&marker);
-                    copy.push(' ');
-                }
-                let text_start = copy.len();
-                super::document::inline_text(content, &mut copy);
-                if copy.len() == text_start {
-                    copy.truncate(line_start);
-                }
-                true
+                item.checked.is_none() && copyable_inlines(content)
             });
             if !plain {
                 column =
                     column.children(self.list_static_rows(shape, items, &key, false, from..end));
                 continue;
             }
-            let copy: SharedString = copy.into();
             let revealed = shown.run(from);
             let block = block.clone();
             let cx = context.clone();
@@ -2067,6 +2070,9 @@ impl Cx {
                         .map(IntoElement::into_element)
                         .collect();
                 }
+                // Plain texts supply wrapping and the complete copy until
+                // the parent's overscan reaches this run. The probe asks for the rows once, after this render: a
+                // render writes no state.
                 let asked = std::cell::Cell::new(false);
                 let shown = shown.clone();
                 let probe = list(1, move |_| {
@@ -2082,25 +2088,39 @@ impl Cx {
                 .absolute()
                 .inset_0()
                 .pointer_events(PointerEvents::None);
+                // A text a row: laid out as the rows are (each its own
+                // line box, so rounded as theirs; the gaps between them;
+                // bold and code runs as wide as theirs), so showing them
+                // moves nothing after the run. Its characters are the
+                // copy's, the marker and the item's text.
                 let Block::List { items, .. } = &*block else {
                     unreachable!()
                 };
-                let rows = items[from..end]
-                    .iter()
-                    .zip(copy.split('\n'))
-                    .enumerate()
-                    .map(|(i, (item, line))| {
-                        let [Block::Paragraph { content, .. }] = item.children.as_slice() else {
-                            unreachable!()
-                        };
-                        let mut plain = String::new();
-                        super::document::inline_text(content, &mut plain);
-                        let marker = line.strip_suffix(plain.as_str()).unwrap_or_default();
-                        text("")
-                            .when(!marker.is_empty(), |t| t.child(text(marker.to_owned())))
-                            .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
-                            .when(cx.selectable, |t| t.select_text())
-                    });
+                let (ordered, start, _) = shape;
+                let rows = items[from..end].iter().enumerate().map(|(i, item)| {
+                    let [Block::Paragraph { content, .. }] = &item.children[..] else {
+                        unreachable!()
+                    };
+                    let mut plain = String::new();
+                    super::document::inline_text(content, &mut plain);
+                    let marker = if ordered {
+                        std::borrow::Cow::Owned(format!("{}.", start as usize + from + i))
+                    } else {
+                        std::borrow::Cow::Borrowed(bullet(0))
+                    };
+                    // Match `nsh_core::selection::marker_of` and `SelectionModel`:
+                    // copies prepend markers up to 4 chars, and an empty item has no
+                    // selected characters to take one.
+                    let marker = if !plain.is_empty() && marker.chars().count() <= 4 {
+                        format!("{marker} ")
+                    } else {
+                        String::new()
+                    };
+                    text("")
+                        .when(!marker.is_empty(), |t| t.child(text(marker)))
+                        .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
+                        .when(cx.selectable, |t| t.select_text())
+                });
                 vec![
                     view()
                         .flex_col()
@@ -2147,6 +2167,7 @@ impl Cx {
                         computed(move || tail.get() && index.get() + 1 == items.with(Vec::len));
                     let mut child_cx = cx.clone();
                     child_cx.list_depth = std::cell::Cell::new(depth.saturating_add(1));
+                    child_cx.in_done = std::cell::Cell::new(done);
                     let address = task.then(|| cx.choices.address(&key));
                     let marker_cx = cx.clone();
                     let marker = dynamic(move || {
@@ -2197,15 +2218,20 @@ impl Cx {
                         key,
                         last,
                     );
-                    let row = view().flex_row().map(|v| {
-                        if terminal {
-                            v
-                        } else if task {
-                            v.gap(px(8.0)).ps(px(1.5))
-                        } else {
-                            v.ps(px(LIST_INDENT))
-                        }
-                    });
+                    let row = view()
+                        .flex_row()
+                        .when(cx.in_done.get(), |v| {
+                            v.text_color(move || theme().foreground).no_underline()
+                        })
+                        .map(|v| {
+                            if terminal {
+                                v
+                            } else if task {
+                                v.gap(px(8.0)).ps(px(1.5))
+                            } else {
+                                v.ps(px(LIST_INDENT))
+                            }
+                        });
                     cx.part(row, Part::ListItem)
                         .child(before)
                         .child(cx.part(content, Part::ListItemContent))
@@ -2678,6 +2704,32 @@ impl Cx {
                     action_cx.code_action_live(action, code, wrapped, &key, &action_key)
                 },
             ));
+        let app_highlighter = self.highlighter.is_some();
+        let streamed_code = computed(move || {
+            let built_in =
+                !is_terminal() && !app_highlighter && props.options.with(|o| o.streaming);
+            if !built_in {
+                return None;
+            }
+            let wrap = wrapped.get();
+            let last = tail.get();
+            code.with(|block| {
+                if !block.content.is_empty() {
+                    return None;
+                }
+                let tokens = super::highlight::highlighted_now(block)?;
+                Some(StreamedCode {
+                    shape: CodeShape {
+                        language: block.language.clone(),
+                        wrap: wrap || block.wrap,
+                        last,
+                    },
+                    tokens,
+                })
+            })
+        });
+        let code_shape =
+            computed(move || streamed_code.with(|c| c.as_ref().map(|c| c.shape.clone())));
         let cx = self.clone();
         self.part(
             view()
@@ -2700,18 +2752,23 @@ impl Cx {
                 cx.choices.clone(),
                 cx.math_loaded,
             );
-            let code = code.get();
-            let body = cx.code_body(&code, &code_key);
-            let wrap = wrapped.get() || code.wrap;
-            let body = cx
-                .source(body, code.source.clone())
+            let (body, wrap, is_tail) = if let Some(shape) = code_shape.get() {
+                let body = Self::streaming_code_body(code, streamed_code);
+                (cx.source_live(body, code), shape.wrap, shape.last)
+            } else {
+                let code = code.get();
+                let body = cx.code_body(&code, &code_key);
+                let wrap = wrapped.get() || code.wrap;
+                (cx.source(body, code.source.clone()), wrap, tail.get())
+            };
+            let body = body
                 .font_family(mono_font)
                 .px(px(16.0))
                 .py(px(14.0))
                 .min_w(px(0.0))
                 .when(wrap, |t| t.w_full())
                 .when(cx.selectable, |t| t.select_text());
-            let body = cx.caret_after(body, tail.get());
+            let body = cx.caret_after(body, is_tail);
             let scope = cx.scope;
             cx.part(
                 scroll()
@@ -2726,6 +2783,24 @@ impl Cx {
             .child(cx.part(body, Part::CodeBlockCode))
         }))
         .into_element()
+    }
+
+    fn streaming_code_body(code: Memo<CodeBlock>, streamed: Memo<Option<StreamedCode>>) -> Text {
+        let cache = std::cell::RefCell::new(super::highlight::CodeParts::default());
+        let parts = computed(move || {
+            let tokens = streamed.with(|c| c.as_ref().map(|c| c.tokens.clone()));
+            code.with(|block| {
+                let mut cache = cache.borrow_mut();
+                match tokens {
+                    Some(tokens) => cache.update(&block.code, &tokens),
+                    None => cache.current(),
+                }
+            })
+        });
+        text("").children((0..super::highlight::CodeParts::COUNT).map(|i| {
+            let part = computed(move || parts.with(|p| p.get(i).cloned()));
+            dynamic(move || part.with(|p| p.as_ref().map(|p| p.spans()).unwrap_or_default()))
+        }))
     }
 
     fn code_body(&self, code: &CodeBlock, key: &str) -> Text {
@@ -3530,7 +3605,7 @@ impl Cx {
                 if let Some(render) = &self.render_custom {
                     return self.attachment(
                         render
-                            .render(format!("custom:{key}"), node.clone())
+                            .__render_inline(format!("custom:{key}"), node.clone())
                             .into_element(),
                         &node.source,
                     );
@@ -4628,6 +4703,25 @@ fn ink_on(bg: Hsla) -> Hsla {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct CodeShape {
+    language: Option<String>,
+    wrap: bool,
+    last: bool,
+}
+
+#[derive(Clone)]
+struct StreamedCode {
+    shape: CodeShape,
+    tokens: super::highlight::SharedTokens,
+}
+
+impl PartialEq for StreamedCode {
+    fn eq(&self, other: &Self) -> bool {
+        self.shape == other.shape && std::sync::Arc::ptr_eq(&self.tokens, &other.tokens)
+    }
+}
+
 /// A code block's annotated `content`, when it has one whose plain text is
 /// its `code` (what copying takes): other content would show one text and
 /// copy another, so it is ignored with a warning.
@@ -4905,7 +4999,7 @@ mod tests {
                 source.set(format!("{}\n\nNew paragraph", source.get_untracked()).into());
             }))
             .child(
-                virtual_list(1, move |_| {
+                list(1, move |_| {
                     text_view()
                         .markdown(move || Some(source.get()))
                         .source_id("excerpt")

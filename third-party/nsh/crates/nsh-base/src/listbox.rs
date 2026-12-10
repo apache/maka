@@ -1341,7 +1341,13 @@ fn header_row(entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
                 let content = dynamic(move || {
                     let render = parts.render_group.get()?;
                     let (title, first) = group.get()?;
-                    Some(render.render(format!("group:{first}"), SelectGroup { title }))
+                    // In the header's box, as a child of its own: it fills and
+                    // shrinks to the header (a view's default is `shrink-0`).
+                    Some(
+                        render
+                            .render(format!("group:{first}"), SelectGroup { title })
+                            .flex_auto(),
+                    )
                 });
                 return content;
             }
@@ -1458,7 +1464,13 @@ fn item_row(lb: Listbox, entry: Memo<Option<Row>>, parts: Parts, hooks: Hooks) -
                 return dynamic(move || {
                     let render = parts.render_item.get()?;
                     let entry = entry.get()?;
-                    Some(render.render(format!("item:{}", entry.index), entry))
+                    // In the row's content box: it fills the row and shrinks to
+                    // it, so the app's `min-w-0` / `flex-1` / a clamped text hold.
+                    Some(
+                        render
+                            .render(format!("item:{}", entry.index), entry)
+                            .flex_auto(),
+                    )
                 });
             }
             let title = text(move || {
@@ -1515,11 +1527,26 @@ pub(crate) fn selected_titles(
     items: &[SelectItem],
     values: &[SharedString],
 ) -> Option<AccessibilityValue> {
-    let titles = values
-        .iter()
-        .filter_map(|v| items.iter().find(|i| i.value == *v))
-        .map(|i| i.title.as_str())
-        .collect::<Vec<_>>();
+    let titles: Vec<&str> = match values {
+        [] => return None,
+        [single] => items
+            .iter()
+            .find(|i| i.value == *single)
+            .map(|i| vec![i.title.as_str()])
+            .unwrap_or_default(),
+        many => {
+            let mut by_value =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
+            for item in items {
+                by_value
+                    .entry(item.value.as_str())
+                    .or_insert(item.title.as_str());
+            }
+            many.iter()
+                .filter_map(|v| by_value.get(v.as_str()).copied())
+                .collect()
+        }
+    };
     if titles.is_empty() {
         return None;
     }
@@ -1803,5 +1830,58 @@ mod tests {
         assert_eq!(text(&["kiwi", "celery"]).as_deref(), Some("Celery"));
         assert_eq!(text(&[]), None);
         assert_eq!(text(&["kiwi"]), None);
+        // Duplicate item values keep the first matching item's title.
+        let mut dup = items;
+        dup.push(item("apple", "Second Apple"));
+        let values = ["rice", "apple"]
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected_titles(&dup, &values).and_then(|v| v.text.map(|t| t.to_string())),
+            Some("Rice, Apple".to_owned())
+        );
+    }
+
+    /// `cargo test --release -p nsh-base --lib bench_selected_titles --
+    /// --ignored --nocapture`: resolving selected item titles across 1 000 to
+    /// 10 000 items for single- and multi-select.
+    #[test]
+    #[ignore]
+    fn bench_selected_titles() {
+        use std::{hint::black_box, time::Instant};
+
+        for (n_items, n_selected) in [
+            (1_000usize, 1usize),
+            (1_000, 50),
+            (1_000, 200),
+            (5_000, 200),
+            (10_000, 200),
+        ] {
+            let items: Vec<SelectItem> = (0..n_items)
+                .map(|i| SelectItem::new(format!("val-{i:05}"), format!("Item {i:05}")))
+                .collect();
+            let step = (n_items / n_selected).max(1);
+            let values: Vec<_> = (0..n_selected)
+                .map(|k| format!("val-{:05}", (k * step) % n_items).into())
+                .collect();
+
+            for _ in 0..3 {
+                black_box(selected_titles(&items, &values));
+            }
+            let mut times = Vec::new();
+            for _ in 0..31 {
+                let t0 = Instant::now();
+                let out = selected_titles(&items, &values);
+                times.push(t0.elapsed());
+                black_box(out);
+            }
+            times.sort();
+            let med = times[times.len() / 2];
+            println!(
+                "selected_titles ({n_items} items, {n_selected} selected): median {:.4}ms",
+                med.as_secs_f64() * 1000.0,
+            );
+        }
     }
 }

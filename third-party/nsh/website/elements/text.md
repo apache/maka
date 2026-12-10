@@ -241,7 +241,7 @@ The Tailwind classes `select-text`, `select-none` and `select-auto` set `userSel
 `TextStyle` adds to the view styles: `color`, `fontSize`, `fontWeight` (`"normal"`, `"bold"` or 100–900), `fontStyle`,
 `fontFamily`, `lineHeight`, `letterSpacing`, `textAlign`, `textAlignVertical`, `textTransform`, `textDecorationLine`,
 `textDecorationColor`, `textDecorationStyle`, `textDecorationThickness`, `textUnderlineOffset`, `textShadow` (CSS's
-`text-shadow`), `fontVariant`, `writingDirection`, `numberOfLines` and `textOverflow`. In Rust they are `Styled` methods:
+`text-shadow`), `fontVariant`, `fontSmoothing`, `writingDirection`, `numberOfLines` and `textOverflow`. In Rust they are `Styled` methods:
 `.text_color(..)`, `.text_size(..)` (or `.text_sm()`, `.text_lg()`, …), `.font_weight(FontWeight::SEMIBOLD)`,
 `.italic()`, `.font_family(..)`, `.line_height(..)`, `.letter_spacing(..)`, `.text_center()`, `.uppercase()`,
 `.underline()`, `.line_through()`, `.tabular_nums()`, `.number_of_lines(..)` and the rest. See the

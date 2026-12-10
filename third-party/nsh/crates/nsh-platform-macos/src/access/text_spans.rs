@@ -157,7 +157,7 @@ fn selectable(view: &NshView) -> bool {
 pub(crate) fn allows_selection(view: &NshView, selector: Sel) -> Option<bool> {
     selection_selector(selector).then(|| {
         let drawn_value = view.try_state().is_some_and(|state| {
-            let a = &state.props.accessibility;
+            let a = &state.props().accessibility;
             a.label.is_none() && a.value.is_none() && a.description.is_none()
         });
         drawn_value && selectable(view)
@@ -167,7 +167,7 @@ pub(crate) fn allows_selection(view: &NshView, selector: Sel) -> Option<bool> {
 /// Unlabelled body text is read as interleaved stretches. Semantic headings
 /// and app-labelled text keep their own name and expose only their links.
 pub(crate) fn separate_text(state: &crate::view::ViewState) -> bool {
-    let a = &state.props.accessibility;
+    let a = &state.props().accessibility;
     a.role == nsh_core::AccessibilityRole::None
         && a.label.is_none()
         && a.value.is_none()
@@ -278,7 +278,7 @@ fn snapshot(view: &NshView) -> Option<Rc<Snapshot>> {
         return None;
     }
     let separate_text = separate_text(&state);
-    if let Some(snapshot) = &state.access.text_spans
+    if let Some(snapshot) = state.access().and_then(|a| a.text_spans.as_ref())
         && Arc::ptr_eq(&text, &snapshot.text)
         && snapshot.separate_text == separate_text
     {
@@ -327,7 +327,7 @@ fn snapshot(view: &NshView) -> Option<Rc<Snapshot>> {
         identities,
         elements: NSArray::from_retained_slice(&elements),
     });
-    state.access.text_spans = Some(snapshot.clone());
+    state.access_mut().text_spans = Some(snapshot.clone());
     Some(snapshot)
 }
 

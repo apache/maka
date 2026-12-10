@@ -266,15 +266,13 @@ pub fn HoverCard(props: HoverCardProps, cx: Scope<HoverCardEvent>) -> impl IntoE
                 // The card leaves with the pointer on it: it hears no
                 // leave.
                 cleanup(move || over.with(|o| o.card = false));
-                overlay()
+                presence
+                    .part(overlay())
                     .anchor_content(&anchor)
                     .placement(props.placement)
                     .align(props.align)
                     .offset(props.offset)
                     .margin(props.margin)
-                    .element_ref(&presence.popup())
-                    .app_class(move || presence.class())
-                    .state_inline_style(move || presence.style())
                     .when(desktop, |card| {
                         card.on_mouse_enter(move |_: &MouseEvent| {
                             over.with(|o| o.card = true);

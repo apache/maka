@@ -10,6 +10,7 @@ use std::{
 
 use nsh_core::prelude::*;
 use ropey::Rope;
+use rustc_hash::FxHashMap;
 
 use super::{
     DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffInline, DiffLayout,
@@ -17,7 +18,7 @@ use super::{
     files::{self, Files, Joined, Segment},
     geometry::{self, Geometry},
     layout::{self, Expansions, Header, Layout, Options, Row},
-    model::{self, DiffModel, InlineMode, Pair},
+    model::{self, DiffModel, InlineMode},
 };
 use crate::{
     editor::{
@@ -149,6 +150,37 @@ type Changed = (Vec<Range<usize>>, Vec<Range<usize>>);
 /// A patch's numbering of each side (`Side::numbers`).
 pub(crate) type Numbers = (Vec<(usize, usize)>, Vec<(usize, usize)>);
 
+/// Indexed line pairs for one hunk (unified rows' inline word diffs).
+struct HunkPairs {
+    old_to_new: FxHashMap<usize, usize>,
+    new_to_old: FxHashMap<usize, usize>,
+}
+
+impl HunkPairs {
+    fn from_pairs(pairs: Vec<model::Pair>) -> Self {
+        let mut old_to_new = FxHashMap::default();
+        let mut new_to_old = FxHashMap::default();
+        for pair in pairs {
+            if let (Some(o), Some(n)) = (pair.old, pair.new) {
+                old_to_new.insert(o, n);
+                new_to_old.insert(n, o);
+            }
+        }
+        Self {
+            old_to_new,
+            new_to_old,
+        }
+    }
+
+    fn partner(&self, old: Option<usize>, new: Option<usize>) -> Option<usize> {
+        match (old, new) {
+            (Some(o), _) => self.old_to_new.get(&o).copied(),
+            (_, Some(n)) => self.new_to_old.get(&n).copied(),
+            _ => None,
+        }
+    }
+}
+
 /// The view's state.
 pub(crate) struct State {
     pub(crate) old: Side,
@@ -167,8 +199,10 @@ pub(crate) struct State {
     syntax: Syntax,
     /// The changed ranges of paired lines, by `(old, new)` line.
     inline: HashMap<(usize, usize), Changed>,
+    /// The inline mode the cached ranges in `inline` were computed for.
+    inline_mode: DiffInline,
     /// The pairs of hunks' lines, by hunk (unified rows' words).
-    pairs: HashMap<usize, Vec<Pair>>,
+    pairs: FxHashMap<usize, HunkPairs>,
     /// Where the rows are (their wrapped lines, the annotations under
     /// them).
     pub(crate) geometry: Geometry,
@@ -211,7 +245,8 @@ impl State {
             column,
             syntax: Syntax::Plain,
             inline: HashMap::new(),
-            pairs: HashMap::new(),
+            inline_mode: DiffInline::default(),
+            pairs: FxHashMap::default(),
             geometry: Geometry::default(),
             split: true,
             text_box: Points::ZERO,
@@ -478,15 +513,15 @@ impl State {
         let pairs = self
             .pairs
             .entry(hunk)
-            .or_insert_with(|| model.pairs(hunk, old_text, new_text));
-        pairs.iter().find_map(|pair| match (old, new) {
-            (Some(o), _) if pair.old == Some(o) => pair.new,
-            (_, Some(n)) if pair.new == Some(n) => pair.old,
-            _ => None,
-        })
+            .or_insert_with(|| HunkPairs::from_pairs(model.pairs(hunk, old_text, new_text)));
+        pairs.partner(old, new)
     }
 
     fn inline_of(&mut self, old: usize, new: usize, inline: DiffInline) -> Changed {
+        if self.inline_mode != inline {
+            self.inline.clear();
+            self.inline_mode = inline;
+        }
         let mode = match inline {
             DiffInline::WordAlt => InlineMode::WordAlt,
             DiffInline::Word => InlineMode::Word,
@@ -771,6 +806,16 @@ pub(crate) struct Dv {
     pub(crate) nav: Rc<Cell<Option<super::review::Nav>>>,
     /// The rows made last.
     rows_window: crate::window::RowWindow,
+    /// A jump the ref asked for before the first layout, made once the
+    /// view has a size and its rows their wrapped heights.
+    pending_jump: Rc<RefCell<Option<Jump>>>,
+}
+
+/// Where the ref asked to scroll before the first layout.
+#[derive(Debug, Clone)]
+enum Jump {
+    File(String),
+    Hunk(usize),
 }
 
 impl Dv {
@@ -804,6 +849,7 @@ impl Dv {
             hscroll_x: Rc::default(),
             nav: Rc::default(),
             rows_window: Default::default(),
+            pending_jump: Rc::default(),
         };
         dv.follow_props();
         dv.report_scroll();
@@ -992,6 +1038,14 @@ impl Dv {
         if let Some(path) = collapsed {
             self.set_file_collapsed(&path, Some(false));
         }
+        if self.wait_for_layout(Jump::Hunk(index)) {
+            return;
+        }
+        self.scroll_to_hunk(index, true);
+    }
+
+    /// Scrolls hunk `index` to the top, with an animation or at once.
+    fn scroll_to_hunk(&self, index: usize, animated: bool) {
         let y = {
             let st = self.st.borrow();
             let Some(row) = layout::hunk_row(&st.rows, index) else {
@@ -999,7 +1053,7 @@ impl Dv {
             };
             st.geometry.top(row)
         };
-        self.scroll_to_y(y, Some(index));
+        self.scroll_to_y(y, Some(index), animated);
     }
 
     pub(crate) fn revert_hunk(&self, index: usize) {
@@ -1133,6 +1187,15 @@ impl Dv {
         if !self.has_file("scrollToFile", path) {
             return;
         }
+        if self.wait_for_layout(Jump::File(path.to_string())) {
+            return;
+        }
+        self.scroll_to_file_top(path, true);
+    }
+
+    /// Scrolls file `path`'s header to the top, with an animation or at
+    /// once.
+    fn scroll_to_file_top(&self, path: &str, animated: bool) {
         let y = {
             let st = self.st.borrow();
             let Some(row) = st
@@ -1144,7 +1207,59 @@ impl Dv {
             };
             st.geometry.top(row)
         };
-        self.scroll_to_y(y, None);
+        self.scroll_to_y(y, None, animated);
+    }
+
+    /// Keeps `jump` for the first layout while the view has none: the ref
+    /// reaches an app as the view mounts, before it has a size or its rows
+    /// their wrapped heights. The last jump asked for is made. `true` when
+    /// kept.
+    fn wait_for_layout(&self, jump: Jump) -> bool {
+        if self.laid_out() {
+            *self.pending_jump.borrow_mut() = None;
+            return false;
+        }
+        *self.pending_jump.borrow_mut() = Some(jump);
+        true
+    }
+
+    /// The view has a height to scroll in.
+    fn laid_out(&self) -> bool {
+        self.viewport.get_untracked().height > Points::ZERO
+    }
+
+    /// Forgets a jump waiting for the first layout.
+    pub(crate) fn drop_pending_jump(&self) {
+        *self.pending_jump.borrow_mut() = None;
+    }
+
+    /// Makes the jump asked for before the first layout, now that the view
+    /// is laid out: at once, after this layout's handlers, which wrap the
+    /// rows to the text's width.
+    pub(crate) fn jump_pending(&self) {
+        if self.pending_jump.borrow().is_none() || !self.laid_out() {
+            return;
+        }
+        let dv = self.clone();
+        nsh_core::element::after_render(move || {
+            // The view can be taken down in the same update.
+            if dv.viewport.try_get().is_none() {
+                return;
+            }
+            let Some(jump) = dv.pending_jump.borrow_mut().take() else {
+                return;
+            };
+            match jump {
+                // The rows can have changed since: look them up again.
+                Jump::File(path) if dv.st.borrow().files.index(&path).is_some() => {
+                    dv.scroll_to_file_top(&path, false)
+                }
+                Jump::Hunk(index) if index < dv.st.borrow().model.hunks.len() => {
+                    dv.scroll_to_hunk(index, false)
+                }
+                _ => {}
+            }
+        });
     }
 
     // Highlighting.
@@ -1324,5 +1439,135 @@ mod tests {
         let plain = Side::new("a\nb".to_string(), Vec::new());
         assert_eq!(plain.lines(), 2);
         assert_eq!(plain.number(1), 2);
+    }
+
+    #[test]
+    fn partner_indexes_paired_lines_in_both_directions() {
+        let old = "let alpha = 1;\nlet beta = 2;\nonly_old();\n";
+        let new = "let alpha = 10;\nlet beta = 20;\n";
+        let model = DiffModel::compute(old, new);
+        let pairs = HunkPairs::from_pairs(model.pairs(0, old, new));
+        assert_eq!(pairs.partner(Some(0), None), Some(0));
+        assert_eq!(pairs.partner(Some(1), None), Some(1));
+        assert_eq!(pairs.partner(Some(2), None), None);
+        assert_eq!(pairs.partner(None, Some(0)), Some(0));
+        assert_eq!(pairs.partner(None, Some(1)), Some(1));
+        assert_eq!(pairs.partner(None, None), None);
+    }
+
+    /// `cargo test --release -p nsh-base --lib bench_diff_partner -- --ignored
+    /// --nocapture`: `State::partner` lookups across a 5 000-line unified-mode
+    /// modified hunk (10 000 unified rows) and a 60-row viewport slice.
+    #[test]
+    #[ignore]
+    fn bench_diff_partner() {
+        use std::{fmt::Write, hint::black_box, time::Instant};
+
+        let n_lines = 5_000usize;
+        let mut old = String::with_capacity(n_lines * 32);
+        let mut new = String::with_capacity(n_lines * 32);
+        for i in 0..n_lines {
+            let _ = writeln!(old, "let value_{i:04} = old_val_{i:04};");
+            let _ = writeln!(new, "let value_{i:04} = new_val_{i:04};");
+        }
+        let model = DiffModel::compute(&old, &new);
+        assert_eq!(model.hunks.len(), 1);
+
+        let mut state = State {
+            old: Side::new(old, Vec::new()),
+            new: Side::new(new, Vec::new()),
+            model,
+            rows: Vec::new(),
+            expansions: Expansions::default(),
+            headers: Vec::new(),
+            patch: false,
+            font: Font {
+                family: "monospace".into(),
+                size: px(12.0),
+                line_height: px(18.0),
+            },
+            column: px(8.0),
+            syntax: Syntax::Plain,
+            inline: HashMap::new(),
+            inline_mode: DiffInline::default(),
+            pairs: Default::default(),
+            geometry: Geometry::default(),
+            split: false,
+            text_box: Points::ZERO,
+            wrap_columns: None,
+            row_lines: Vec::new(),
+            annotations: Vec::new(),
+            placed: Vec::new(),
+            annotation_heights: HashMap::new(),
+            files: Files::default(),
+            ignore_whitespace: false,
+            action_rows: false,
+        };
+
+        let mut cold_times = Vec::new();
+        for _ in 0..5 {
+            state.pairs.clear();
+            let t0 = Instant::now();
+            let mut sum = 0usize;
+            for i in 0..n_lines {
+                if let Some(p) = state.partner(Some(0), Some(i), None) {
+                    sum += p;
+                }
+            }
+            for i in 0..n_lines {
+                if let Some(p) = state.partner(Some(0), None, Some(i)) {
+                    sum += p;
+                }
+            }
+            cold_times.push(t0.elapsed());
+            black_box(sum);
+        }
+        cold_times.sort();
+        let cold_med = cold_times[cold_times.len() / 2];
+
+        let mut warm_all_times = Vec::new();
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            let mut sum = 0usize;
+            for i in 0..n_lines {
+                if let Some(p) = state.partner(Some(0), Some(i), None) {
+                    sum += p;
+                }
+            }
+            for i in 0..n_lines {
+                if let Some(p) = state.partner(Some(0), None, Some(i)) {
+                    sum += p;
+                }
+            }
+            warm_all_times.push(t0.elapsed());
+            black_box(sum);
+        }
+        warm_all_times.sort();
+        let warm_all_med = warm_all_times[warm_all_times.len() / 2];
+
+        let mut frame_times = Vec::new();
+        for _ in 0..21 {
+            let t0 = Instant::now();
+            let mut sum = 0usize;
+            for i in 2500..2530 {
+                if let Some(p) = state.partner(Some(0), Some(i), None) {
+                    sum += p;
+                }
+                if let Some(p) = state.partner(Some(0), None, Some(i)) {
+                    sum += p;
+                }
+            }
+            frame_times.push(t0.elapsed());
+            black_box(sum);
+        }
+        frame_times.sort();
+        let frame_med = frame_times[frame_times.len() / 2];
+
+        println!(
+            "diff partner ({n_lines} modified lines, 10k unified rows): cold {:.3}ms, warm all {:.3}ms, 60-row frame {:.4}ms",
+            cold_med.as_secs_f64() * 1000.0,
+            warm_all_med.as_secs_f64() * 1000.0,
+            frame_med.as_secs_f64() * 1000.0,
+        );
     }
 }

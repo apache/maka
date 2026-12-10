@@ -24,7 +24,9 @@
 //! one parent keep their layers in the children's order, and the list the
 //! parent reads them from in the same order (`leaf_order`). A leaf whose
 //! box changes size but not its line keeps its picture as a text with a
-//! view does, never stretched into the new box (`leaf_keeps_picture`).
+//! view does, never stretched into the new box (`leaf_keeps_picture`). A
+//! cell's pill with a solid background and one corner radius stays a leaf
+//! whose box draws it as its view would (`pill_box`).
 //! `NSH_LEAF_BENCH_ONLY=1` times mounting, reversing, prepending to and
 //! clearing 1 000, 4 000 and 8 000 such leaves (`leaf_bench`;
 //! `NSH_LEAF_SIZES=8000` picks sizes).
@@ -1287,6 +1289,156 @@ fn mixed_press(mtm: MainThreadMarker) {
     println!("mount: mixed row press: ok");
 }
 
+/// Whether [`PillRows`]' leaf pill has a border, and how often the test
+/// changed it.
+static PILL_BORDER: AtomicUsize = AtomicUsize::new(0);
+static PILL_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+fn set_pill_border(on: bool) {
+    PILL_BORDER.store(on as usize, Ordering::SeqCst);
+    PILL_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Two rows of a cell holding a pill (a translucent solid background and
+/// one corner radius) around a text: in the first the pill is a box its
+/// layer draws (#2066), in the second a listener keeps it a view. The
+/// first pill's border ([`PILL_BORDER`]) is something a box cannot draw.
+#[component]
+fn PillRows() -> impl IntoElement {
+    let generation = signal(PILL_GENERATION.load(Ordering::SeqCst));
+    set_interval(Duration::from_millis(1), move || {
+        let now = PILL_GENERATION.load(Ordering::SeqCst);
+        if generation.get_untracked() != now {
+            generation.set(now);
+        }
+    });
+    let pill = || {
+        view()
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .bg(rgba(0x22c55e80))
+            .border_1()
+            .child(text("Running"))
+    };
+    let row = |id: &'static str, pill: View| {
+        view().test_id(id).flex_row().child(
+            view()
+                .role(AccessibilityRole::Cell)
+                .w(px(150.0))
+                .h(px(40.0))
+                .items_start()
+                .child(pill),
+        )
+    };
+    view()
+        .child(row(
+            "pill-leaf",
+            pill().border_color(move || {
+                generation.get();
+                if PILL_BORDER.load(Ordering::SeqCst) != 0 {
+                    rgb(0xff0000)
+                } else {
+                    rgba(0)
+                }
+            }),
+        ))
+        .child(row(
+            "pill-view",
+            pill().border_color(rgba(0)).on_press(|| {}),
+        ))
+}
+
+/// `view`'s layer tree rendered into a bitmap as it is: its bytes, bytes
+/// per row and bytes per pixel.
+fn rendered(view: &NSView) -> (Vec<u8>, usize, usize) {
+    let rep = view
+        .bitmapImageRepForCachingDisplayInRect(view.bounds())
+        .expect("a bitmap");
+    let cx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep).expect("a context");
+    view.layer()
+        .expect("a layer")
+        .renderInContext(&cx.CGContext());
+    cx.flushGraphics();
+    let (row, high) = (rep.bytesPerRow() as usize, rep.pixelsHigh() as usize);
+    // SAFETY: the rep's own buffer, `row * high` bytes, alive with `rep`.
+    let data = unsafe { std::slice::from_raw_parts(rep.bitmapData(), row * high) }.to_vec();
+    (data, row, (rep.bitsPerPixel() / 8) as usize)
+}
+
+/// The pixel at `(x, y)` of a [`rendered`] bitmap.
+fn pixel(bitmap: &(Vec<u8>, usize, usize), x: usize, y: usize) -> Vec<u8> {
+    let (data, row, pixel) = bitmap;
+    data[y * row + x * pixel..][..*pixel].to_vec()
+}
+
+/// A pill with a solid background and one corner radius in a cell stays a
+/// leaf, drawn by its box as its view would draw it; a border makes it a
+/// view, whose layer then draws the background alone (#2066).
+fn pill_box(mtm: MainThreadMarker) {
+    set_pill_border(false);
+    let shown = Shown::new(mtm, false);
+    shown.app.load(Root::of::<PillRows>().into());
+    let root = shown.view();
+    until("the pills' drawing", Duration::from_secs(5), || {
+        ["pill-leaf", "pill-view"]
+            .iter()
+            .all(|id| find(&root, id).is_some_and(|v| ink_box(&v).is_some()))
+    });
+    settle(0.2);
+    let leaf = find(&root, "pill-leaf").expect("the leaf pill's row");
+    let view = find(&root, "pill-view").expect("the view pill's row");
+    assert!(
+        holder(&leaf).subviews().is_empty(),
+        "the cell and its pill are boxes, with no view in the hierarchy"
+    );
+    assert!(
+        !holder(&view).subviews().is_empty(),
+        "the pressable pill's cell is a view"
+    );
+    // The pill is the ink: its top left corner is rounded away, the middle
+    // of its left edge is its background.
+    let same = |what: &str| {
+        let ink = ink_box(&leaf).expect("the leaf pill's ink");
+        assert_eq!(
+            ink_box(&view),
+            Some(ink),
+            "{what}: the pills cover the same box"
+        );
+        let (a, b) = (rendered(&leaf), rendered(&view));
+        let [left, _, top, bottom] = ink;
+        let mid = (top + bottom) / 2;
+        assert_eq!(pixel(&a, left, top), pixel(&b, left, top), "{what}: corner");
+        assert!(
+            pixel(&a, left, top).iter().all(|&c| c == 0),
+            "{what}: the corner is rounded"
+        );
+        assert_eq!(
+            pixel(&a, left + 2, mid),
+            pixel(&b, left + 2, mid),
+            "{what}: background"
+        );
+        assert!(
+            pixel(&a, left + 2, mid).iter().any(|&c| c != 0),
+            "{what}: the background shows"
+        );
+    };
+    same("as a box");
+    set_pill_border(true);
+    until("the bordered pill's view", Duration::from_secs(5), || {
+        !holder(&leaf).subviews().is_empty()
+    });
+    set_pill_border(false);
+    settle(0.2);
+    assert!(
+        !holder(&leaf).subviews().is_empty(),
+        "the pill stays a view once it became one"
+    );
+    // Drawn once, by the view's layer: a box that still drew it would
+    // darken the translucent background.
+    same("as a view");
+    println!("mount: pill box: ok");
+}
+
 /// The benchmark alone, in a process nothing else ran in: as the former
 /// `tests/mount.rs` ran it with `NSH_MOUNT_BENCH_ONLY`.
 pub(super) fn bench_alone() {
@@ -1304,6 +1456,7 @@ pub(super) fn run() {
     leaf_order(mtm);
     leaf_keeps_picture(mtm);
     mixed_press(mtm);
+    pill_box(mtm);
     if std::env::var_os("NSH_MOUNT_BENCH").is_some() {
         bench(mtm);
     }

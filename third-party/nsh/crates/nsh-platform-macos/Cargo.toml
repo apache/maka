@@ -122,6 +122,10 @@ name = "draw_on_show"
 harness = false
 
 [[test]]
+name = "hidden_animation"
+harness = false
+
+[[test]]
 name = "live_resize_text"
 harness = false
 

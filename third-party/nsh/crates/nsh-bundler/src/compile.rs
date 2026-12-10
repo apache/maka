@@ -107,29 +107,75 @@ pub(crate) struct Compiled {
     pub(crate) map: SourceMap<'static>,
     /// Components taking their props apart ([`crate::props`]), to warn of.
     pub(crate) destructured: Vec<crate::props::DestructuredProps>,
+    /// The unknown classes of its JSX ([`crate::classes`]), when compiled with
+    /// a theme to check them against.
+    #[cfg(feature = "bundle")]
+    pub(crate) unknown_classes: Vec<crate::classes::UnknownClass>,
+}
+
+pub(crate) enum Instrumentation<'a> {
+    Build {
+        hot_key: Option<&'a str>,
+    },
+    #[cfg(feature = "bundle")]
+    Coverage {
+        module: &'a str,
+        points: &'a mut Vec<nsh_js::CoveragePoint>,
+        allow_top_level_return: bool,
+    },
 }
 
 /// TSX -> JS with nsh's JSX compiler ([`crate::jsx`]), TypeScript removed
-/// in the same pass; `prologue` runs first; with `hot_key` the module's
-/// components are hot ([`crate::hot`]); with `meta_path` (the module's
+/// in the same pass; `prologue` runs first. With `meta_path` (the module's
 /// path in the app) its `import.meta.url` is its own. Errors are rendered
 /// with a code frame.
+/// With `classes` (the app's theme) the classes of its JSX are checked
+/// ([`crate::classes`]) on the program as parsed: a module is parsed once.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_native(
     path: &Path,
     source_type: SourceType,
     source: &str,
     prologue: Option<&str>,
-    hot_key: Option<&str>,
+    instrumentation: Instrumentation<'_>,
     meta_path: Option<&str>,
     modules: &NativeModules,
+    #[cfg_attr(not(feature = "bundle"), expect(unused_variables))] classes: Option<
+        &nsh_core::tailwind::Theme,
+    >,
 ) -> Result<Compiled, String> {
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, source_type).parse();
+    let parser = Parser::new(&allocator, source, source_type);
+    #[cfg(feature = "bundle")]
+    let parser = if matches!(
+        instrumentation,
+        Instrumentation::Coverage {
+            allow_top_level_return: true,
+            ..
+        }
+    ) {
+        parser.with_options(oxc::parser::ParseOptions {
+            allow_return_outside_function: true,
+            ..Default::default()
+        })
+    } else {
+        parser
+    };
+    let parsed = parser.parse();
     if let Some(err) = parsed.diagnostics.into_iter().next() {
         return Err(err.render_with_source_code(source.to_owned()));
     }
     let mut program = parsed.program;
     let destructured = crate::props::check(&program, source);
+    // On the source as written: the hot transform and the JSX compiler
+    // change the program next.
+    #[cfg(feature = "bundle")]
+    let unknown_classes = classes.map_or_else(Vec::new, |theme| {
+        crate::classes::check(&program, source, theme)
+    });
+    #[cfg(feature = "bundle")]
+    let original = matches!(instrumentation, Instrumentation::Coverage { .. })
+        .then(|| crate::coverage::OriginalSpans::of(&program));
     // The TypeScript transform needs enum members evaluated to compile an
     // `enum` (it panics without them).
     let scoping = SemanticBuilder::new()
@@ -152,11 +198,25 @@ pub(crate) fn compile_native(
     if let Some(err) = ret.diagnostics.into_iter().next() {
         return Err(err.render_with_source_code(source.to_owned()));
     }
-    if let Some(key) = hot_key {
-        // Before the JSX goes: components are the functions with JSX.
-        crate::hot::transform(&allocator, &mut program, source, key);
-        // Rolldown's CommonJS output has no top-level await.
-        crate::hot::defer_awaits(&allocator, &mut program);
+    match instrumentation {
+        Instrumentation::Build { hot_key: None } => {}
+        Instrumentation::Build { hot_key: Some(key) } => {
+            // Before the JSX goes: components are the functions with JSX.
+            crate::hot::transform(&allocator, &mut program, source, key);
+            // Rolldown's CommonJS output has no top-level await.
+            crate::hot::defer_awaits(&allocator, &mut program);
+        }
+        #[cfg(feature = "bundle")]
+        Instrumentation::Coverage { module, points, .. } => {
+            *points = crate::coverage::instrument(
+                &allocator,
+                &mut program,
+                source,
+                module,
+                &ret.scoping,
+                &original.expect("source spans for coverage"),
+            );
+        }
     }
     crate::jsx::transform(
         &allocator,
@@ -189,6 +249,8 @@ pub(crate) fn compile_native(
         code: out.code,
         map: out.map.expect("source map requested").into_owned(),
         destructured,
+        #[cfg(feature = "bundle")]
+        unknown_classes,
     })
 }
 

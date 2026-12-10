@@ -5,7 +5,8 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.os.Build;
-import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
  * `<canvas>`: replays a drawing (`encode.rs` `canvas`) in {@link #onDraw} with its {@link CanvasPainter}.
@@ -13,8 +14,23 @@ import java.util.HashMap;
 @SuppressLint("ViewConstructor")
 final class CanvasBox extends Box {
     private final CanvasPainter painter = new CanvasPainter();
-    /** Images it draws, by URI, once loaded. */
-    final HashMap<String, Images.Image> images = painter.images;
+    private final Set<String> wanted = new LinkedHashSet<>();
+
+    boolean hasImage(String uri) {
+        return painter.images.containsKey(uri);
+    }
+
+    void imageReady(String uri, Images.Image image) {
+        if (wanted.contains(uri)) {
+            painter.putImage(uri, image);
+            invalidate();
+        }
+    }
+
+    void releaseImages() {
+        wanted.clear();
+        painter.keepImages(wanted);
+    }
 
     CanvasBox(Context context, Mounter mounter, int id) {
         super(context, mounter, id);
@@ -28,12 +44,13 @@ final class CanvasBox extends Box {
     private Bitmap software;
 
     /** Sets the drawing; returns the URIs of the images it draws. */
-    java.util.List<String> setDrawing(int[] code, Object[] objects) {
-        java.util.List<String> uris = painter.setDrawing(code, objects);
-        images.keySet().retainAll(uris);
+    Set<String> setDrawing(int[] code, Object[] objects) {
+        wanted.clear();
+        wanted.addAll(painter.setDrawing(code, objects));
+        painter.keepImages(wanted);
         // The painter clips the drawing to the box.
         invalidateInside();
-        return uris;
+        return wanted;
     }
 
     void setSlot(int slot, float value) {

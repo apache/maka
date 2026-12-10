@@ -72,13 +72,16 @@ Things that were found the hard way. Read the section of the area you change bef
   above keep theirs, so a view moved in there kept its former layout. `LayoutTree::mark_dirty` clears every cache up to the root, and the
   tree keeps no hoisted children (only Taffy's rounding pass reads them). The frame walk also gives everything under a `display: none`
   view an empty frame and its texts an empty content box (`emit_frames_in`, `flush_text`): a hidden subtree is never read.
-- **Relayout boundaries are flex items whose size nothing inside can change** (`LayoutTree::is_boundary`): fixed points both ways, a
-  flex basis of `auto`, `flexShrink: 0`, no baseline alignment. A change inside stops dirtying there and the item is laid out again with
-  what its parent gave it last (`relayout_boundaries`, before the main pass); only when what it gives back differs (overflow, say) is
-  its parent dirtied. Each condition is needed: a percentage basis resolves against a parent of no definite size as `auto` (its
-  content), and shrinking is floored at the content's automatic minimum, so either let the content change the size (the layout
-  consistency harness found the first). Growing is fine: it takes the free space the parent and siblings leave. A restyled node always
-  dirties its parent (`set_style`), a boundary included. Boundaries' frames are emitted after the passes (`commit_round`).
+- **Relayout boundaries are containers whose size nothing inside can change** (`LayoutTree::is_boundary`): out-of-flow boxes with
+  definite size or opposite insets on both axes, or in-flow (`position: relative`) flex items with no `aspectRatio` and no baseline
+  alignment whose main and cross sizes do not read descendants (fixed points, percentages of a definite ancestor, definite
+  `flex-basis` / `flex-1` inside a definite ancestor, stretched cross size in a single-line definite flex container, with a
+  non-content main minimum: explicit length/percentage, scroll/hidden overflow, or unused `auto` with `flexShrink: 0` and no
+  `maxSize`). A change inside stops dirtying there and the boundary is laid out again with what its parent gave it last
+  (`relayout_boundaries`, before the main pass); when its parent-visible output stands (`boundary_output_stands`: matching size,
+  baselines, margins, and any propagated `Overflow::Visible` overflow), its own `scrollable_overflow_rect` is updated in place (so
+  scroll views update their content size without dirtying ancestors) and only otherwise is its parent dirtied. A restyled node
+  always dirties its parent (`set_style`), a boundary included. Boundaries' frames are emitted after the passes (`commit_round`).
 - **A changed text dirties nothing when it measures as before** (`LayoutTree::measures_as_before`, from `rebuild_text`): every
   layout above a leaf was computed from the leaf's answers to the inputs it was asked (Taffy calls it under measuring passes and for
   its final size), so the leaf keeps those answers since its cache was last cleared (`LayoutNode::measured`, at most eight: more come
@@ -91,6 +94,12 @@ Things that were found the hard way. Read the section of the area you change bef
   size, minimum or maximum height; the width unless one is in those widths or in its padding, border or margins. The node is still
   laid out with the whole parent size. A style property or a Taffy version that resolves something else against the parent's size
   must be added there, or its layout stays at the size it was first cached at (`layouts_follow_the_parent_sizes_their_percentages_read`).
+- **The frame walk passes over a subtree whose frames stand** (`Core::frames_stand`, for made views in `emit_frames_in` and culled
+  ones in `cull_frames_in`): nothing in it was laid out anew (`LayoutTree::stale`) and its origin moved by whole device pixels, so
+  every frame in it rounds as it did. Whatever else a frame is taken from must stop that there: a containing block above the
+  subtree (`Node::escapes`, which culled views keep too; without it a culled view placed absolutely further up kept its frame as the
+  made view around it moved), an overlay's or a scroll bar's own placement, a right-to-left parent's mirroring. A subtree hidden, or
+  made, forgets where it was emitted (`Node::emitted`) and is walked again (`culled_frames_kept_are_those_a_new_layout_gives`).
 - **List cells are independent Taffy roots** (not children of the list's Taffy node; their width follows the list's cross axis): scrolling only
   relays out dirty cells and only emits frames for relaid cell subtrees; when the main tree is clean, `compute_layout` and the frame walk of the
   main tree are skipped.
@@ -152,19 +161,59 @@ Things that were found the hard way. Read the section of the area you change bef
   methods are looked up at run time and are safe to guard by version; constants are not. `input.rs` looks the iOS 17
   text content types up with `dlsym` and leaves `textContentType` unset without them. To check a binary, compare
   `dyld_info -imports` with the exports of the oldest runtime.
+- **UIKit reverses a menu that opens upward**: by default (`preferredMenuElementOrder` `.automatic`) the first item
+  sits next to where the menu comes from, so a menu above its trigger lists the items, and each inline section's,
+  bottom to top. Every object that shows one of the app's menus (a `UIButton`, a `UIBarButtonItem`, a context menu's
+  configuration) gets a fixed order through `keep_item_order` (`system_menu_button.rs`), as `items` promise their
+  order. The setting is iOS 16's; iOS 15 keeps UIKit's order.
 - **An input's `pointerEvents` is UIKit's, not `NshView`'s**: inputs are a plain container around a text view, with no
   `hitTest:` of NSH's, so `none` / `box-none` turn the container's user interaction off (`set_view_props`); it can still
   become the first responder and take typed text. Without it a hidden input (the `Editor`'s sink at its caret) takes
   the touches of whatever lies under it. A JS responder that blocks also cancels the `PressRecognizer`s of the views
   around it (`set_js_responder`): they keep tracking a finger a descendant took, and its lift was a press on them.
+- **The keyboard's trackpad moves the first responder's own caret through its own text** (UIKit's floating cursor: the
+  space bar held, two fingers on an iPad's keyboard): the keyboard calls the input's `beginFloatingCursorAtPoint:` /
+  `updateFloatingCursorAtPoint:` / `endFloatingCursor`, at every point also selects the input's text there
+  (`closestPositionToPoint:`, then `setSelectedTextRange:`), and after a flick moves the caret on by a line or a
+  paragraph of that text. In a sink, a point wide and holding only some of the text before the caret, the caret
+  moved only within that text, never past where it started. An input that listens to `onFloatingCursor` (the
+  `RichEditor`'s sink; `input.rs`) reports the three calls instead of calling UIKit's, and answers
+  `closestPositionToPoint:` with its caret until the end while it has the focus (the keyboard sends the end to
+  whichever input has it then); a flick still moves its caret through its text. Without UIKit's session
+  (`_UITextFloatingCursorSession`) iOS 17 and later do not bound the point
+  (`boundedDeltaForTranslation:cursorLocationBase:` is zero); the legacy selection view, all iOS 15 and 16 have,
+  bounds it to the input's selection clip rect or its `textInputView`'s bounds
+  (`-[UITextSelectionView floatingCursorPositionForPoint:lineSnapping:]`), which for a sink is a point by 16 (read
+  from UIKit's code, not tried on those versions). So an input reports the trackpad only where
+  `UITextSelectionDisplayInteraction` exists (iOS 17 and later, `reports_trackpad`); iOS 15 and 16 keep UIKit's.
 - **UIKit repeats a held Delete only while the input has text** (`hasText`) before its caret: in an empty input the
   keyboard deletes once. A sink (no caret and transparent text, `is_sink`: an editor's, which holds the text itself)
   answers `hasText` YES whatever it holds, and the `RichEditor` keeps the text before its caret in its sink.
+- **A correction can share nothing with the text it replaces**: "i" to "I" at the start of the text a `RichEditor` set
+  its sink to reads, from the texts alone, as typed into the text the platform reported before that (nothing: the sink
+  before the caret moved there), and would go in after the word ("iI"). The iOS input says what each edit replaces and
+  with what (`onKeyPress`'s `start`, `end` and `key`), and a replacement the text bears out is read against the text
+  set (`is_replacement`).
 - **A deletion in a sink that holds text cannot be read from the texts alone**: "hello" to "helo" reads the same
   whichever "l" went, and read from the start it is the one after the caret. After the keyboard's trackpad moved the
   sink's caret into "hel|lo", Delete took the letter after the caret, and the next ones went astray ("holo"). The iOS
   input says the range each edit replaces (`onKeyPress`'s `start` and `end`), and the `RichEditor` takes a deletion
   there (`exact_deletion`).
+- **UIKit reports the caret a deletion leaves before the deletion's text** (seen on the iOS 18.6 and 26.5 simulators):
+  `textView:shouldChangeTextInRange:replacementText:` (the range), `textViewDidChangeSelection:` (the caret at the
+  range's start), then `textViewDidChange:`, each an event of its own, and the engine thread can run a turn between
+  the last two. Read as a move of the sink's caret, that caret moved the editor's back over the character before the
+  text came, and the deletion, made at the editor's caret, took the one before it: "abcd|" to "ab|d", a held Delete on
+  "bxcdefgh|" to "|xdfh". The `RichEditor` does not follow a caret at the start of the deletion just announced
+  (`sink_selection`).
+- **A value set on an input is not known to be the text it holds**: iOS drops a value that arrives after the user
+  typed (`Input::set_value`) without telling the engine, and UIKit reports an edit's caret before its text. The
+  `RichEditor` keeps the texts the sink may still hold (`Sink::emptied`) until the platform shows which it holds, and a
+  caret it reports meanwhile waits for an edit's text. Kept past a value the platform took, they misread the keyboard's
+  trackpad: UIKit's floating cursor starts by putting the sink's caret at its start, and the next letter, read as typed
+  into the earlier, empty text, typed the sink's text again ("aSecond line hereSecond line here"). Dropped at once at
+  a caret UIKit reported before a dropped edit's text, they let that text be read against the value set, which deleted
+  the text before the caret ("hello", then "a" typed before the value arrived, to "a").
 
 - **Retained navigation tabs hide the stack's container or an ancestor, not the navigation controller's view**:
   check the entire ancestor chain before a stack updates a shared system tab bar, including from transition
@@ -265,6 +314,46 @@ Things that were found the hard way. Read the section of the area you change bef
   since a `&T` is a null reference then and objc2's debug-build nil check on messaging it aborts the app.
 - **UIKit implements the `UITextInputTraits` setters of `UITextField` by message forwarding**: objc2's debug-build signature
   check cannot find them on the class and panics, so `input.rs` sends them with a raw `objc_msgSend`.
+- **UIKit reads an input's `UITextInputTraits` when it becomes first responder**: a trait set on a focused input (a
+  RichEditor's sink entering a code block turns its corrections off) shows once its keyboard is reloaded
+  (`reloadInputViews`), which `input.rs` does when one changes, after an IME composition (`keyboard_traits_changed`).
+  A sink's spelling underlines and inline predictions (iOS 17) are off: UIKit would draw them at the sink, apart from
+  the editor's text.
+- **UIKit anchors the keyboard's autocorrection prompt to the input's `firstRectForRange:`**: on iOS 26 a highlight over
+  the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
+  sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
+  gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
+  candidates are placed by its marked text's rect (`sink_text_rect`).
+- **A TextKit 2 `UITextView` scrolls back to its first line whenever its text container takes a new width**, focused
+  or not (verified on the iOS 26.5 simulator, and by `tests/text_area` on 18.6; a height change keeps the offset, and
+  so does TextKit 1, which touching `layoutManager` would switch a text view to for good): a text area that narrows as
+  the app lays it out (a send button showing beside a composer, a rotation) lost the user's place in a long text. The
+  container follows the view's width inside `setFrame:` / `setBounds:`, once the `setBounds:` that `setFrame:` makes
+  has returned; the input's autoresizing sets that frame as its container resizes, before `InputContent` reaches the
+  input. In a view animation (an eased layout animation, the keyboard's) the container waits for the animation's
+  completion; in a property animator (a spring's physics, a Bézier curve) it follows at once. Either completion
+  scrolls to an offset of UIKit's own (`_setFrameOrBounds:fromOldRect:settingAction:`), with no layout after it.
+  `Area` anchors what its viewport shows as its width changes (the caret when its middle is in view, as the caret
+  UIKit scrolls to the bottom edge reaches below the text by under a point; else the first character of the top line)
+  and scrolls the anchor back once the container has the view's width: at the outermost `setFrame:` / `setBounds:`, at
+  those completions, and in the layouts after, the first of which with no animation of the view's frame left lets the
+  anchor go. A scroll of the user's, an edit or a new selection meanwhile anchors anew while a completion is to come,
+  and is the text view's own otherwise (`Area::will_resize`, iOS `tests/text_area`).
+- **After a change of width, TextKit 2 has laid out only the lines at the top of the text, and the content's height
+  covers only them**: a line beyond is where TextKit 2 estimates it, past what the text can scroll (a 400-line text
+  area that narrowed was 954 points tall, of the 16,200 its text came to). A scroll lays out the viewport where it
+  goes, inside `-[UITextView setContentOffset:]`, which places the line anew and grows the content's height by what
+  it laid out: scrolls to the caret's estimated line crept down the text about 450 points at a time, and as the text
+  view then set its content size, UIKit moved the offset to an estimated end with the caret's line below it. UIKit's
+  own animated scroll to the caret goes where the estimate was as it started. Relocating the viewport to the line
+  (`textViewportLayoutController.relocateViewportToTextLocation:`) places it by an estimate too, which iOS 18.6
+  corrects once the text view settles, 12,000 points further down. `Area` lays the text out from its start to the
+  anchor's character first (`NSTextLayoutManager.ensureLayoutForRange:`), so that the line stays where it is, then
+  lays out the viewport (`layoutViewport`, which sets the content size; `ensureLayoutForRange:` does not) and scrolls
+  there once. The layout is what the creeping scrolls did anyway: 9 to 21 ms for 400 lines (15,000 characters) in
+  the simulator the first time, under 2 ms for 40. `onCaretMove` reports the caret as the text area scrolls,
+  before that layout, as its selection changes and as the app renders: a line TextKit 2 places anew moves the caret
+  with none of these, so `tests/text_area` renders 200 ms after each edit, and again once any animation ended.
 - **objc2 crates are used with `default-features = false`** and an explicit feature list in the root `Cargo.toml` (one feature per
   header): the defaults link CloudKit, CoreData, CoreImage, CoreLocation, Metal, ... into every app (each one costs dyld time at
   launch). When a method is missing after using a new API, enable the header feature named in its `#[cfg(feature = ...)]`; check
@@ -444,6 +533,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `AccessibilityManager.isEnabled()` is false throws on the main thread.
 - **Android, JNI**: cache classes and method ids in `JNI_OnLoad`; wrap every call from the (permanently attached) engine thread in
   a local frame (`java::with_env`), or local references pile up.
+- **Android, the native handle and `NshView.destroy`**: `destroy` frees the handle on the UI thread, and a view still
+  attached keeps getting input after it, so UI-thread callers check `handle() != 0` before a `Native` call. No other
+  thread reads `NshView.handle` unguarded: long work (an image download, a pick being read) takes a handle of its own
+  on the UI thread (`Native.retain`) and gives it back after its last use (`Native.release`), so `destroy` never
+  frees one it holds; a short call from any thread (`send`, a component's `emit` / `setSize`) reads and uses the
+  handle under `NshView.hostLock`, which `destroy` holds while it clears the handle.
 - **Android, text**: `StaticLayout` ignores `maxLines` without an ellipsis: clip mode counts lines itself, and the view
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
@@ -526,13 +621,18 @@ Things that were found the hard way. Read the section of the area you change bef
   where Android 12+ skips it, and then draw on the RenderThread with animations that never started: a view drawn
   before any backdrop showed no ripple (#4281). NSH's ripples (`Ripple`) draw nothing into a backdrop's picture,
   and a backdrop over one that is pressed or still animating records into its node, where the animation starts
-  on the RenderThread and shows in the blur too.
-- **Android, hidden views lose their display lists**: HWUI drops the display list of a RenderNode no longer drawn,
-  and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible` calls
-  `invalidateSelf`. A whole screen hidden and shown again therefore records all of its views again (22–36 ms for the
-  gallery's index on a Pixel 10 Pro). `StackBox` keeps drawing the screen a pop reveals at alpha 0 while it is
-  `INVISIBLE` (which still keeps it out of touches, accessibility and focus), and `Decor.setVisible` does not
-  invalidate (#519).
+  on the RenderThread and shows in the blur too. The outline clip (`setClipToOutline`, a rounded `overflow:
+  hidden`) is a property of a view's render node too: on the picture's software canvas every view draws without
+  its node, and `View.draw` leaves out the node of each view the backdrop draws itself, so their children showed
+  square corners in the blur. `Decor.drawClipped` clips such a view to its shape by path there.
+- **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
+  drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
+  calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as
+  hardware layers (`slideLayer`) during push/pop transitions. Settled non-top screens are set to `GONE` instead of
+  being drawn at alpha 0 in `StackBox.dispatchDraw`: forcing `drawChild` on a large covered screen (e.g. a
+  multi-hundred-card home list underneath a pushed detail screen) makes HWUI walk and sync the covered screen on
+  every frame the top screen scrolls or animates, trading steady-state smoothness on the active screen for a
+  one-time record cost on pop.
 - **Android, animations out of sight**: HWUI draws the window again for any view whose properties change, seen or
   not. Native loops keep running on cards scrolled away (the gallery's Animations page: the hero's orbits, Aurora's
   drifting lights), and a still screen above them drew 120 frames a second on a Pixel 10 Pro (~4.5 ms of
@@ -649,7 +749,11 @@ Things that were found the hard way. Read the section of the area you change bef
   and the visible rows jumped by it, while a slow drag over the same rows kept them still. `VScroll` and `HScroll` run
   their flings themselves (`ScrollBox.Glide`: the platform's `OverScroller.fling` arguments, plus the shifts
   `scrollByPx` applied). Starting a new fling from the moved position instead goes farther than the rest of the curve:
-  repeated over a run of measured rows it sped the fling up and ran it far past its end.
+  repeated over a run of measured rows it sped the fling up and ran it far past its end. Animated scroll commands
+  (`scrollToIndex`, `scrollToEnd`, `scrollTo` with `animated`) are the same: `smoothScrollTo` keeps its animation in
+  that private scroller, so a list scrolled to a new row at its end went back by the row's growth past its estimate
+  once the animation ran on to the target it started with. They run in the glide too (`Glide.scrollTo`: the platform's
+  `startScroll` and duration), and any command stops the glide in flight.
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK and `nsh-dev.aar` set
@@ -1011,6 +1115,16 @@ Things that were found the hard way. Read the section of the area you change bef
   `lifecycle()` reads `background` until the next environment change), and that `WKWebView` takes a press handed to
   `mouseDown:` directly in an inactive app outside `sendInput` (`agent::mouse`).
 
+- **Repeated `empty_sink` updates can be partially applied by AppKit before the next `ChangeText`**: on macOS the
+  `RichEditor`'s sink holds up to 8 UTF-8 bytes before the caret, so a three-character CJK line (`"一二三"`, 9 bytes) or
+  an accented phrase triggers a sliding-window refill (`"二三"`, `"ake sủ"`). Once AppKit applies that refill, a
+  subsequent `Backspace` queues a second `InputValue` (`"一二"`, `"make s"`) which AppKit drops as stale if the next
+  character (fast typing, a CJK commit, or a `CGEvent`-based IME / text expander posting `kVK_Delete` + Unicode text)
+  increments the sink's edit count first. Keeping only the first `emptied` value discarded that intermediate context,
+  causing `sink_edited` to duplicate or wipe preceding text (`"一二二三四"`, `"二三四"`, `"ake sủuẻ"`). `Sink::emptied`
+  retains both the last reported text and intermediate context values (bounded) until the next report and matches the
+  longest extended prefix.
+
 ## Windows, Win32
 
 - **Git checks files out with CRLF** (`core.autocrlf=true`, Git for Windows' default), and `.rustfmt.toml`'s
@@ -1123,6 +1237,16 @@ Things that were found the hard way. Read the section of the area you change bef
   `wheel` events that were not cancelable, and the page scrolled under it although the root's listener prevented
   them (headless Chrome 156: `cancelable: false`, `scrollY` 300 after a 300 px wheel). The layer has a blocking
   listener of its own (`raise`).
+- **A pseudo-element the pointer is on gets boundary events of its own while an ancestor listens to them in the
+  capture phase**: Chromium sends `pointerenter` and `pointerleave` to a hit-testable `::before` as to a child of its
+  element, retargeted to the element, and skips it when no ancestor listens to them in the capture phase. A view with
+  `hitSlop` (`.nsh-slop`) heard `pointerleave`, its `relatedTarget` one of its own children, as the mouse went from
+  its slop or padding onto the child, `pointerenter` coming back, and two of each coming in and going out (Chrome 156
+  and 158: a site whose link prefetching listens on its app's container; a logger that listens in the capture phase
+  on `document` does the same). Its hover style and tooltip went while the mouse rested on its icon or text, and
+  `onMouseEnter` came twice. `installMouse` takes no enter or leave whose `relatedTarget` is in the view, and
+  `installHover` no such leave (`withinView`). `installMouse` drops the second enter of one input by its `timeStamp`,
+  not by `_hoverIn`, which stays set on a view removed from under the mouse: it hears no `pointerleave` (Chrome 158).
 - **A clip with `corner-shape` corners breaks the backdrop filters inside it**: under a view with `overflow: clip`
   (or `hidden`), a radius and `corner-shape: superellipse(…)`, a descendant's `backdrop-filter` showed nothing, or
   blurred its whole box with its `mask-image` ignored (Chrome 156, headed and headless alike; the gallery's

@@ -12,8 +12,8 @@
 use std::sync::{Arc, Mutex};
 
 use nsh_base::{
-    DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffLayout,
-    DiffLineRange, DiffSide, DiffView, DiffViewApi, DiffViewEvent, diff_view,
+    DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffInline,
+    DiffLayout, DiffLineRange, DiffSide, DiffView, DiffViewApi, DiffViewEvent, diff_view,
 };
 use nsh_core::{
     MountItem, Size,
@@ -1605,4 +1605,288 @@ fn line_number_press_does_not_truncate_large_patch_line_numbers() {
     see(&mut app, "huge-old");
     app.press("text:huge-old").unwrap();
     see(&mut app, "Pressed Old 0 #4294967296");
+}
+
+/// Highlighted inline segments (runs carrying a `TextBackground`) of the line
+/// whose full text equals `line`, or `None` when no such line is mounted.
+fn highlighted_segments(screen: &Screen, line: &str) -> Option<Vec<String>> {
+    let text = screen.layout_nodes().into_iter().find_map(|node| {
+        if node.hidden {
+            return None;
+        }
+        let text = node.text?.text;
+        (text.text == line).then_some(text)
+    })?;
+    Some(
+        text.spans
+            .iter()
+            .filter(|span| span.style.background.is_some())
+            .map(|span| text.text[span.start as usize..span.end as usize].to_string())
+            .collect(),
+    )
+}
+
+#[test]
+fn changing_inline_mode_invalidates_cached_inline_highlights() {
+    // Keep changed tokens below `MOSTLY_CHANGED` (70% of the line) so word and
+    // word-alt highlights are not suppressed by the whole-line fallback.
+    const OLD_WORD: &str = "let value = foobar;";
+    const NEW_WORD: &str = "let value = foobaz;";
+    const OLD_PHRASE: &str = "the quick brown fox jumps";
+    const NEW_PHRASE: &str = "the slow red fox jumps";
+
+    #[component]
+    fn InlineModeApp() -> impl IntoElement {
+        let mode = signal(DiffInline::Word);
+        let layout = signal(DiffLayout::Split);
+        let old = format!("{OLD_WORD}\ncontext\n{OLD_PHRASE}\n");
+        let new = format!("{NEW_WORD}\ncontext\n{NEW_PHRASE}\n");
+        let mode_button = move |id: &str, next: DiffInline| {
+            view()
+                .test_id(id)
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || mode.set(next))
+        };
+        view()
+            .w(px(800.0))
+            .h(px(400.0))
+            .child(
+                view().w(px(800.0)).h(px(200.0)).child(
+                    diff_view()
+                        .old_value(old)
+                        .new_value(new)
+                        .layout(move || layout.get())
+                        .inline(move || mode.get())
+                        .size_full(),
+                ),
+            )
+            .child(text(move || {
+                format!("State {:?} {:?}", layout.get(), mode.get())
+            }))
+            .child(
+                view()
+                    .flex_row()
+                    .child(mode_button("mode-word", DiffInline::Word))
+                    .child(mode_button("mode-word-alt", DiffInline::WordAlt))
+                    .child(mode_button("mode-char", DiffInline::Char))
+                    .child(mode_button("mode-none", DiffInline::None))
+                    .child(
+                        view()
+                            .test_id("layout-unified")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .on_press(move || layout.set(DiffLayout::Unified)),
+                    ),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<InlineModeApp>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "State Split Word");
+    see(&mut app, NEW_WORD);
+    see(&mut app, NEW_PHRASE);
+
+    let highlights = |app: &Headless, line: &str| {
+        highlighted_segments(app.screen(), line)
+            .unwrap_or_else(|| panic!("line `{line}` not found"))
+    };
+
+    // Initial Word mode highlights whole changed words.
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+    assert_eq!(highlights(&app, OLD_PHRASE), ["quick", "brown"]);
+    assert_eq!(highlights(&app, NEW_PHRASE), ["slow", "red"]);
+
+    // Switching Word -> Char refreshes cached ranges to the changed characters.
+    app.press("id:mode-char").unwrap();
+    see(&mut app, "State Split Char");
+    assert_eq!(highlights(&app, OLD_WORD), ["r"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["z"]);
+
+    // Switching Char -> None clears inline highlights.
+    app.press("id:mode-none").unwrap();
+    see(&mut app, "State Split None");
+    assert!(highlights(&app, OLD_WORD).is_empty());
+    assert!(highlights(&app, NEW_WORD).is_empty());
+    assert!(highlights(&app, OLD_PHRASE).is_empty());
+    assert!(highlights(&app, NEW_PHRASE).is_empty());
+
+    // Switching None -> Word restores whole-word highlights.
+    app.press("id:mode-word").unwrap();
+    see(&mut app, "State Split Word");
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+    assert_eq!(highlights(&app, OLD_PHRASE), ["quick", "brown"]);
+    assert_eq!(highlights(&app, NEW_PHRASE), ["slow", "red"]);
+
+    // Switching Word -> None -> Char must not reuse stale Word ranges.
+    app.press("id:mode-none").unwrap();
+    see(&mut app, "State Split None");
+    assert!(highlights(&app, OLD_WORD).is_empty());
+    app.press("id:mode-char").unwrap();
+    see(&mut app, "State Split Char");
+    assert_eq!(highlights(&app, OLD_WORD), ["r"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["z"]);
+
+    // Switching Char -> WordAlt joins adjacent changed words, then WordAlt ->
+    // Char -> Word refreshes cleanly through both modes.
+    app.press("id:mode-word-alt").unwrap();
+    see(&mut app, "State Split WordAlt");
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+    assert_eq!(highlights(&app, OLD_PHRASE), ["quick brown"]);
+    assert_eq!(highlights(&app, NEW_PHRASE), ["slow red"]);
+
+    app.press("id:mode-char").unwrap();
+    see(&mut app, "State Split Char");
+    assert_eq!(highlights(&app, OLD_WORD), ["r"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["z"]);
+
+    app.press("id:mode-word").unwrap();
+    see(&mut app, "State Split Word");
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+    assert_eq!(highlights(&app, OLD_PHRASE), ["quick", "brown"]);
+    assert_eq!(highlights(&app, NEW_PHRASE), ["slow", "red"]);
+
+    // Unified rows pair deleted/added lines and share the same cache invalidation.
+    app.press("id:layout-unified").unwrap();
+    see(&mut app, "State Unified Word");
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+
+    app.press("id:mode-char").unwrap();
+    see(&mut app, "State Unified Char");
+    assert_eq!(highlights(&app, OLD_WORD), ["r"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["z"]);
+
+    app.press("id:mode-none").unwrap();
+    see(&mut app, "State Unified None");
+    assert!(highlights(&app, OLD_WORD).is_empty());
+    assert!(highlights(&app, NEW_WORD).is_empty());
+
+    app.press("id:mode-word").unwrap();
+    see(&mut app, "State Unified Word");
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+}
+
+/// A scroll the ref asks for once the view mounts, before its first layout
+/// (an app's effect on the ref), applies once the view has a size, as the
+/// same call made later does: `scrollToFile` and `goToHunk` alike, with
+/// soft wrap changing the rows' heights at that layout.
+#[test]
+fn a_scroll_asked_before_the_first_layout_applies_once_laid_out() {
+    #[derive(Clone, PartialEq, Props)]
+    struct EarlyProps {
+        /// 0: `scrollToFile("d.txt")`, 1: `goToHunk(3)`.
+        call: u32,
+        /// The call is made as the view mounts, else only on a press.
+        early: bool,
+    }
+
+    #[component]
+    fn Early(props: EarlyProps) -> impl IntoElement {
+        let long = "x".repeat(180);
+        let mut patch = String::new();
+        for name in ["a", "b", "c", "d"] {
+            patch.push_str(&format!(
+                "diff --git a/{name}.txt b/{name}.txt\n--- a/{name}.txt\n+++ b/{name}.txt\n@@ -1,1 +1,30 @@\n-{long}\n"
+            ));
+            for i in 0..30 {
+                patch.push_str(&format!("+{name}-line-{i}\n"));
+            }
+        }
+        let offset = signal(String::from("-"));
+        let dv = component_ref::<DiffView>();
+        let call = props.call;
+        let jump = move || {
+            let Some(api) = dv.api::<DiffViewApi>() else {
+                return;
+            };
+            match call {
+                0 => api.scroll_to_file("d.txt".to_string()),
+                _ => api.go_to_hunk(3),
+            }
+        };
+        if props.early {
+            nsh_core::element::after_render(jump);
+        }
+        view()
+            .w(px(390.0))
+            .h(px(260.0))
+            .child(text(move || format!("Offset {}", offset.get())))
+            .child(
+                view()
+                    .test_id("read")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || {
+                        if let Some(api) = dv.api::<DiffViewApi>() {
+                            offset.set(format!("{}", api.scroll_offset().y.0));
+                        }
+                    }),
+            )
+            .child(
+                view()
+                    .test_id("jump")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(jump),
+            )
+            .child(
+                view().w(px(390.0)).h(px(200.0)).child(
+                    diff_view()
+                        .component_ref(&dv)
+                        .patch(patch)
+                        .layout(DiffLayout::Unified)
+                        .soft_wrap(true)
+                        .size_full(),
+                ),
+            )
+    }
+
+    let start = |call: u32, early: bool| {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(px(390.0), px(260.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Early>(move || {
+                EarlyProps { call, early }
+            }))
+        })
+        .expect("starts");
+        see(&mut app, "Offset -");
+        app.wait(std::time::Duration::from_millis(600)).unwrap();
+        app
+    };
+    let read = |app: &mut Headless| -> f32 {
+        app.press("id:read").unwrap();
+        app.screen()
+            .texts()
+            .iter()
+            .find_map(|t| t.trim().strip_prefix("Offset ")?.parse().ok())
+            .expect("the offset reads")
+    };
+
+    for call in 0..2u32 {
+        // Where the same jump made after layout goes.
+        let mut late = start(call, false);
+        assert_eq!(read(&mut late), 0.0);
+        late.press("id:jump").unwrap();
+        late.wait(std::time::Duration::from_millis(600)).unwrap();
+        let expected = read(&mut late);
+        assert!(expected > 0.0, "call {call}: the late jump scrolled");
+
+        let mut app = start(call, true);
+        let y = read(&mut app);
+        assert!(
+            (y - expected).abs() < 1.0,
+            "call {call}: the early jump went where the late one does ({expected}), got {y}"
+        );
+    }
 }

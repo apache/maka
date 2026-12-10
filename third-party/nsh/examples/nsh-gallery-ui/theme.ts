@@ -158,7 +158,9 @@ export const windowControls = tokens<"close" | "minimize" | "zoom" | "ink" | "ed
 
 /** `color` at opacity `a`. */
 export function alpha(color: string, a: number) {
-  return `color-mix(in srgb, ${color} ${a * 100}%, transparent)`;
+  // A share of 0 resolves to transparent black, and a canvas gradient,
+  // which mixes unpremultiplied, would fade through grey toward it.
+  return `color-mix(in srgb, ${color} ${Math.max(a, 0.001) * 100}%, transparent)`;
 }
 
 /** The charts' series colors, in order (`theme.json`'s `chart-1` to
@@ -199,8 +201,7 @@ export interface Finish {
  * slider's or a meter's run of the accent; `knob` a switch's knob on its
  * sunk track, `knobOn` the white one with an olive edge on the citrus.
  * `thumb` is a segmented control's or a tab strip's selected segment on
- * its sunk track: the raised fill dark; white with a soft drop light, where
- * the raised fill is all but the track's color.
+ * its flat track: the page's color with a soft drop.
  * `on` is what stays on (a toggle, a chosen tool, a selected button): a
  * fill that stands off every surface it sits on, and off a raised control
  * at rest, further than a hover does, so on and off read apart at a

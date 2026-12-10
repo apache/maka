@@ -12,7 +12,7 @@ use nsh_base::{
     rich_editor::view::{RichEditorChange, rich_editor},
     terminal,
 };
-use nsh_core::prelude::*;
+use nsh_core::{keymap::When, prelude::*};
 use nsh_platform_tui::{App, AppView, CursorStyle, Handled, Input, Modifiers, Root};
 use ratatui_core::{
     backend::{Backend, TestBackend},
@@ -91,6 +91,17 @@ fn key(name: &str) -> Input {
     Input::Key {
         key: name.into(),
         modifiers: Modifiers::default(),
+        release: false,
+    }
+}
+
+fn shift(name: &str) -> Input {
+    Input::Key {
+        key: name.into(),
+        modifiers: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
         release: false,
     }
 }
@@ -370,6 +381,118 @@ fn tab_enters_a_rich_editor_and_typing_changes_its_document() {
     assert_eq!(view.handle(key("Q")), Handled::Yes);
     draw_until(&mut view, &mut terminal, &rx, "changes 1");
     draw_until(&mut view, &mut terminal, &rx, "Q");
+}
+
+#[component]
+fn RichReadonlySink() -> impl IntoElement {
+    let editable = signal(true);
+    let focused = signal("no");
+    let sel = signal(String::from("1-1"));
+    let ro_hits = signal(0u32);
+    on_key_with(
+        "f2",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| editable.update(|e| *e = !*e),
+    );
+    view()
+        .flex_1()
+        .child(text(move || {
+            format!(
+                "ed {} focus {} sel {} ro {}",
+                editable.get(),
+                focused.get(),
+                sel.get(),
+                ro_hits.get()
+            )
+        }))
+        .child(
+            rich_editor()
+                .editable(move || editable.get())
+                .on_focus(move |_: &()| focused.set("yes"))
+                .on_blur(move |_: &()| focused.set("no"))
+                .on_selection_change(
+                    move |s: &nsh_base::rich_editor::view::RichEditorSelection| {
+                        sel.set(format!("{}-{}", s.anchor, s.head));
+                    },
+                )
+                .on_readonly_input(move || ro_hits.update(|n| *n += 1))
+                .flex_1(),
+        )
+}
+
+#[test]
+fn read_only_rich_editor_in_tui_keeps_focus_and_navigation_while_blocking_writes() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(64, 12)).unwrap();
+    view.load(App::Rust(Root::new::<RichReadonlySink>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ed true focus no");
+    tab_until(&mut view, &mut terminal, &rx, "ed true focus yes");
+    for ch in ["h", "e", "l", "l", "o"] {
+        assert_eq!(view.handle(key(ch)), Handled::Yes);
+    }
+    draw_until(&mut view, &mut terminal, &rx, "hello");
+    // Toggle to read-only while focused: focus stays on the editor sink.
+    assert_eq!(view.handle(key("F2")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "ed false focus yes");
+    // Caret navigation and selection still work while read-only.
+    assert_eq!(view.handle(key("Home")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel 1-1");
+    assert_eq!(view.handle(key("End")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel 6-6");
+    assert_eq!(view.handle(shift("Home")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "sel 6-1");
+    // Typing is blocked by the read-only sink without changing the document
+    // or firing on_readonly_input.
+    let _ = view.handle(key("Q"));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "ed false focus yes sel 6-1 ro 0",
+    );
+    assert!(!contents(&terminal).contains("Q"));
+    // First Escape collapses the selection to its head; second Escape blurs.
+    assert_eq!(view.handle(key("Escape")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "ed false focus yes sel 1-1");
+    assert_eq!(view.handle(key("Escape")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "ed false focus no");
+    // Tab can still focus the read-only editor sink again.
+    tab_until(&mut view, &mut terminal, &rx, "ed false focus yes");
+}
+
+#[component]
+fn ReadonlyHiddenCaretInput() -> impl IntoElement {
+    let focused = signal("none");
+    view()
+        .flex_1()
+        .child(text(move || format!("focus {}", focused.get())).h(px(16.0)))
+        .child(stop("Before", focused))
+        .child(
+            nsh_core::element::input()
+                .readonly(true)
+                .caret(false)
+                .on_focus(move |_: &()| focused.set("readonly"))
+                .h(px(16.0)),
+        )
+        .child(stop("After", focused))
+}
+
+#[test]
+fn readonly_input_with_hidden_caret_stays_out_of_tab_order() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
+    view.load(App::Rust(Root::new::<ReadonlyHiddenCaretInput>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "focus none");
+    assert_eq!(tab_until(&mut view, &mut terminal, &rx, "focus Before"), 1);
+    // Hiding the caret on an ordinary read-only input must not turn it into a
+    // Tab stop: the next Tab lands directly on After.
+    assert_eq!(view.handle(key("Tab")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "focus After");
 }
 
 /// A four-digit code in a row of framed cells, reporting its focus.

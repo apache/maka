@@ -749,7 +749,7 @@ macro_rules! presets {
             PresetDef {
                 name: $name,
                 kind: MotionKind::$kind,
-                doc: concat!($($doc),+),
+                doc: crate::decl!(concat!($($doc),+)),
                 duration_ms: $ms,
                 easing: $easing,
                 iterations: $iterations,

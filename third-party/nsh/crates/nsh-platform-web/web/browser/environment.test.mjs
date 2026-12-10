@@ -231,6 +231,19 @@ test("platform.select checks platform.name before platform.os and reads a built-
   assert.equal(env.api.platform.select({ web: "w", native: "n", default: "d" }), "n");
 });
 
+test("select taken out of platform picks the same value as platform.select before and after an update", () => {
+  const { env } = environment();
+  const { platform } = env.api;
+  const { select } = platform;
+  const web = { web: "w", desktop: "d", default: "-" };
+  assert.equal(select(web), platform.select(web));
+
+  env.update(engine({
+    platform: { name: "miniprogram", os: "ios", version: "18.0", idiom: "phone", desktop: false, appleKeyboard: true },
+  }));
+  const miniprogram = { miniprogram: "mp", ios: "i", mobile: "m", native: "n", default: "d" };
+  assert.equal(select(miniprogram), platform.select(miniprogram));
+});
 
 test("size classes follow the engine, with no write for a resize inside one class", () => {
   const { env, writes } = environment();

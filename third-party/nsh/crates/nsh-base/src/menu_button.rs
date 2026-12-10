@@ -154,8 +154,10 @@ impl MenuButtonItem {
 /// The props of [`MenuButton`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct MenuButtonProps {
-    /// The menu's items, in order. New items change the menu the next time
-    /// it opens; one open keeps the items it opened with.
+    /// The menu's items, in order, top to bottom wherever the menu opens
+    /// (on iOS 15, a menu opening upward lists them from the bottom). New
+    /// items change the menu the next time it opens; one open keeps the
+    /// items it opened with.
     #[prop(default)]
     pub items: Prop<Vec<MenuButtonItem>>,
     /// The menu's title, above its items on iOS and Android (an account's

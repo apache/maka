@@ -8,12 +8,20 @@
 //! checked first, each with `cargo check --all-targets` in its directory
 //! ([`cargo_check`]): a Rust app (`"root"`) only that, unless it has a
 //! `tsconfig.json` (for its TypeScript tests), a mixed app both.
+//!
+//! `--format json` collects what the check finds instead of printing it
+//! ([`collect`]): the type errors `tsc` reports, the warnings of the
+//! source checks (unknown classes, locales, `capabilities.fs` roots, the
+//! manifest), and the error that stopped the check, each with a stable
+//! `code` and its file, line and column when it has them; [`finish`]
+//! prints them as one JSON document on stdout, for agents and CI.
 
 use std::{
     env,
     io::Read as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitCode, Stdio},
+    sync::Mutex,
 };
 
 use anyhow::{Context as _, bail};
@@ -89,19 +97,48 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
             dir.display()
         );
     }
+    set_root(&dir);
     if !crate::init::tsconfig_extends_nsh(&dir) {
-        crate::ui::warn(format!(
-            "{} does not extend ./.nsh/tsconfig.json, where nsh keeps its TypeScript settings \
+        warning(
+            Diagnostic::warning("nsh-tsconfig", "nsh").at("tsconfig.json", None),
+            format!(
+                "{} does not extend ./.nsh/tsconfig.json, where nsh keeps its TypeScript settings \
              (`lib`, the paths of `nsh` and the app's crates, the globals) current: add \
              `\"extends\": \"./.nsh/tsconfig.json\"` and drop the options it sets, as the \
              tsconfig.json of `nsh init` does",
-            crate::ui::path(&dir.join("tsconfig.json"))
-        ));
+                crate::ui::path(&dir.join("tsconfig.json"))
+            ),
+        );
     }
     let tsc = match tsc {
         Some(tsc) => tsc.to_path_buf(),
         None => typescript()?,
     };
+    if collecting() {
+        // Run in the app's directory, so the files `tsc` names are
+        // relative to it, as every other diagnostic's.
+        let output = Command::new(&tsc)
+            .current_dir(&dir)
+            .args(["-p", ".", "--noEmit", "--pretty", "false"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("run {}", tsc.display()))?;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        let found = tsc_diagnostics(&text);
+        if !output.status.success() && !found.iter().any(|d| d.severity == Severity::Error) {
+            push(Diagnostic::error("tsc", "tsc").message(format!(
+                "type check failed ({}): {}",
+                output.status,
+                text.trim()
+            )));
+        }
+        for d in found {
+            push(d);
+        }
+        return Ok(());
+    }
     let status = Command::new(&tsc)
         .arg("-p")
         .arg(&dir)
@@ -120,14 +157,321 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
 /// `%{name}` placeholders across locales, or cannot be read.
 pub(crate) fn warn_locales(entry: &Path) {
     let app = nsh_bundler::app_dir::app_dir_of(entry);
+    set_root(&app);
     match nsh_i18n::read_translations(&app) {
         Ok(translations) => {
-            for warning in nsh_bundler::translation_warnings(&translations) {
-                crate::ui::warn(warning);
+            for text in nsh_bundler::translation_warnings(&translations) {
+                warning(
+                    Diagnostic::warning("nsh-locale", "nsh").at("locales", None),
+                    text,
+                );
             }
         }
         Err(err) => crate::ui::warn(err),
     }
+}
+
+/// Warns of each unknown class in the static `class`, `classList` and
+/// `contentContainerClass` values of the app's TSX and JSX modules, with
+/// its position, as building the app does: the type check takes any
+/// string (#5123).
+pub(crate) fn warn_classes(entry: &Path) {
+    let app = nsh_bundler::app_dir::app_dir_of(entry);
+    let root = match entry.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    match nsh_bundler::unknown_classes(&app, root) {
+        Ok(found) => {
+            for u in found {
+                let text = format!(
+                    "{}:{}:{}: unknown class `{}`",
+                    u.file, u.line, u.column, u.class
+                );
+                warning(
+                    Diagnostic::warning("nsh-unknown-class", "nsh")
+                        .at(&u.file, Some((u.line, u.column)))
+                        .message(format!("unknown class `{}`", u.class)),
+                    text,
+                );
+            }
+        }
+        Err(err) => crate::ui::warn(err),
+    }
+}
+
+/// Warns about each `capabilities.fs` root of the app's `nsh.json` that
+/// grants nothing on some platform because it names a path only another
+/// one has (#4851).
+pub(crate) fn warn_fs_roots(entry: &Path) {
+    let app = nsh_bundler::app_dir::app_dir_of(entry);
+    let Ok(text) = std::fs::read_to_string(app.join("nsh.json")) else {
+        return;
+    };
+    for text in fs_root_warnings(&text) {
+        warning(
+            Diagnostic::warning("nsh-fs-root", "nsh").at("nsh.json", None),
+            text,
+        );
+    }
+}
+
+/// [`warn_fs_roots`]'s warnings for manifest text `text`.
+fn fs_root_warnings(text: &str) -> Vec<String> {
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for key in ["read", "write"] {
+        let roots = manifest
+            .pointer(&format!("/capabilities/fs/{key}"))
+            .and_then(|v| v.as_array());
+        for root in roots.into_iter().flatten().filter_map(|v| v.as_str()) {
+            if let Some(platforms) = root_unavailable_on(root) {
+                warnings.push(format!(
+                    "capabilities.fs.{key} root `{root}` grants nothing on {platforms}: \
+                     use `/` for the whole file system, or `${{homeDir}}`, `${{dataDir}}` \
+                     or a path in the app for a folder every platform has"
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+/// The platforms on which manifest root `root` grants nothing because it
+/// names a path only another platform has: a drive (`C:/`) or a share
+/// (`\\srv`) off Windows, a rooted path other than `/` (`/Users`) on
+/// Windows.
+fn root_unavailable_on(root: &str) -> Option<&'static str> {
+    if root.starts_with("${") {
+        return None;
+    }
+    let bytes = root.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if drive || root.starts_with("\\\\") || root.starts_with('\\') {
+        Some("macOS, Linux, iOS and Android")
+    } else if root.starts_with('/') && root != "/" {
+        Some("Windows")
+    } else {
+        None
+    }
+}
+
+/// The format a command reports in (`--format`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Format {
+    /// Lines for a person, on stderr.
+    #[default]
+    Human,
+    /// One JSON document on stdout; the steps' lines stay on stderr.
+    Json,
+}
+
+/// How much a [`Diagnostic`] matters: an error fails the check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Severity {
+    Error,
+    Warning,
+}
+
+/// One thing `nsh check --format json` reports.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct Diagnostic {
+    /// What kind of finding it is, stable across releases: `TS2322` for
+    /// `tsc`'s, `nsh-<kind>` for NSH's own, `cargo` for a crate's.
+    pub(crate) code: String,
+    pub(crate) severity: Severity,
+    /// The tool that found it: `tsc`, `nsh`, `cargo`.
+    pub(crate) source: &'static str,
+    /// The file, relative to the app's directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file: Option<String>,
+    /// 1-based line and column in [`Self::file`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) column: Option<usize>,
+    pub(crate) message: String,
+}
+
+impl Diagnostic {
+    fn new(code: &str, severity: Severity, source: &'static str) -> Self {
+        Diagnostic {
+            code: code.to_owned(),
+            severity,
+            source,
+            file: None,
+            line: None,
+            column: None,
+            message: String::new(),
+        }
+    }
+
+    fn error(code: &str, source: &'static str) -> Self {
+        Self::new(code, Severity::Error, source)
+    }
+
+    fn warning(code: &str, source: &'static str) -> Self {
+        Self::new(code, Severity::Warning, source)
+    }
+
+    fn at(mut self, file: &str, position: Option<(usize, usize)>) -> Self {
+        self.file = Some(file.to_owned());
+        if let Some((line, column)) = position {
+            self.line = Some(line);
+            self.column = Some(column);
+        }
+        self
+    }
+
+    fn message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self
+    }
+}
+
+/// What `--format json` collected so far ([`collect`]), `None` when
+/// the check prints as it goes.
+struct Report {
+    root: Option<PathBuf>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+static REPORT: Mutex<Option<Report>> = Mutex::new(None);
+
+/// Collects the check's findings from now on instead of printing them,
+/// the warnings any step gives through `ui::warn` too (the manifest's),
+/// for [`finish`].
+pub(crate) fn collect() {
+    *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report {
+        root: None,
+        diagnostics: Vec::new(),
+    });
+    crate::ui::capture_warnings();
+}
+
+fn collecting() -> bool {
+    REPORT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+fn push(diagnostic: Diagnostic) {
+    if let Some(report) = &mut *REPORT.lock().unwrap_or_else(|e| e.into_inner()) {
+        report.diagnostics.push(diagnostic);
+    }
+}
+
+/// Records `dir` as the directory the report's files are relative to.
+fn set_root(dir: &Path) {
+    if let Some(report) = &mut *REPORT.lock().unwrap_or_else(|e| e.into_inner()) {
+        report
+            .root
+            .get_or_insert_with(|| dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()));
+    }
+}
+
+/// A warning: `diagnostic` (saying `text` unless it has a message of its
+/// own) in a report, else `text` on the terminal.
+fn warning(diagnostic: Diagnostic, text: String) {
+    if collecting() {
+        if diagnostic.message.is_empty() {
+            push(diagnostic.message(text));
+        } else {
+            push(diagnostic);
+        }
+    } else {
+        crate::ui::warn(text);
+    }
+}
+
+/// Ends a `--format json` check that `result` ended: prints what
+/// [`collect`] gathered, the error that stopped it last, as one JSON
+/// document on stdout, and fails when any of it is an error.
+pub(crate) fn finish(result: &anyhow::Result<ExitCode>) -> ExitCode {
+    let report = REPORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or(Report {
+            root: None,
+            diagnostics: Vec::new(),
+        });
+    let mut diagnostics: Vec<Diagnostic> = crate::ui::take_warnings()
+        .into_iter()
+        .map(|text| Diagnostic::warning("nsh-warning", "nsh").message(text))
+        .collect();
+    diagnostics.extend(report.diagnostics);
+    match result {
+        Err(e) => diagnostics
+            .push(Diagnostic::error("nsh-error", "nsh").message(crate::ui::with_details(e))),
+        Ok(code) if *code != ExitCode::SUCCESS => {
+            diagnostics.push(Diagnostic::error("nsh-error", "nsh").message("the check failed"));
+        }
+        Ok(_) => {}
+    }
+    let errors = diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    let json = serde_json::json!({
+        "version": 1,
+        "ok": errors == 0,
+        "root": report.root,
+        "errors": errors,
+        "warnings": diagnostics.len() - errors,
+        "diagnostics": diagnostics,
+    });
+    println!("{json}");
+    if errors == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// The diagnostics in `tsc --pretty false`'s output: `file(line,col):
+/// error TS2322: message` lines, or `error TS5058: message` for the
+/// project, each followed by the indented lines that continue its message.
+fn tsc_diagnostics(output: &str) -> Vec<Diagnostic> {
+    let mut found: Vec<Diagnostic> = Vec::new();
+    for line in output.lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some(last) = found.last_mut() {
+                last.message.push('\n');
+                last.message.push_str(line.trim_end());
+            }
+            continue;
+        }
+        let (location, rest) = match line.find("): ") {
+            Some(i) if line[..i].contains('(') => (Some(&line[..=i]), &line[i + 3..]),
+            _ => (None, line),
+        };
+        let (severity, rest) = if let Some(rest) = rest.strip_prefix("error ") {
+            (Severity::Error, rest)
+        } else if let Some(rest) = rest.strip_prefix("warning ") {
+            (Severity::Warning, rest)
+        } else {
+            continue;
+        };
+        let Some((code, message)) = rest.split_once(": ") else {
+            continue;
+        };
+        if !code.starts_with("TS") {
+            continue;
+        }
+        let mut diagnostic = Diagnostic::new(code, severity, "tsc").message(message.trim_end());
+        if let Some(location) = location {
+            // `App.tsx(3,7)`: the file may itself hold parentheses.
+            let open = location.rfind('(').unwrap_or(0);
+            let position = location[open + 1..location.len() - 1]
+                .split_once(',')
+                .and_then(|(l, c)| Some((l.trim().parse().ok()?, c.trim().parse().ok()?)));
+            diagnostic = diagnostic.at(&location[..open].replace('\\', "/"), position);
+        }
+        found.push(diagnostic);
+    }
+    found
 }
 
 /// Checks the crates of `app` with `cargo check --all-targets` (their
@@ -149,6 +493,15 @@ pub(crate) fn cargo_check(app: &RustApp) -> anyhow::Result<()> {
         }
         let mut cmd = krate.cargo("check");
         cmd.arg("--all-targets");
+        // An SVG the crate ships in its `assets/` makes its `assets!()`
+        // expand the core's `__require_svg!`, which fails the build
+        // without the core's `svg` feature: this `cargo check` runs in
+        // the crate's own directory, where the app's manifest decides the
+        // dependency's features, so `nsh` turns it on here, as it does
+        // for the generated describe and test crates.
+        if krate.ships_svgs() && krate.declares_nsh_core() {
+            cmd.args(["--features", "nsh-core/svg"]);
+        }
         crate::ui::cargo_as(&mut cmd, ["checking", "checked"], krate.package())?;
     }
     Ok(())
@@ -264,5 +617,68 @@ mod tests {
                 "{integrity}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::{Severity, tsc_diagnostics};
+
+    #[test]
+    fn tsc_lines_become_diagnostics_with_their_positions() {
+        let output = "App.tsx(3,7): error TS2322: Type 'number' is not assignable to type 'string'.\n\
+                      src/a (copy).tsx(10,2): error TS2554: Expected 1 arguments, but got 0.\n  \
+                      An argument for 'x' was not provided.\n\
+                      error TS5058: The specified path does not exist: 'nope'.\n\
+                      Found 3 errors.\n";
+        let found = tsc_diagnostics(output);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found[0].code, "TS2322");
+        assert_eq!(found[0].severity, Severity::Error);
+        assert_eq!(found[0].file.as_deref(), Some("App.tsx"));
+        assert_eq!((found[0].line, found[0].column), (Some(3), Some(7)));
+        assert_eq!(found[1].file.as_deref(), Some("src/a (copy).tsx"));
+        assert_eq!((found[1].line, found[1].column), (Some(10), Some(2)));
+        assert!(
+            found[1]
+                .message
+                .ends_with("An argument for 'x' was not provided."),
+            "{}",
+            found[1].message
+        );
+        assert_eq!(found[2].code, "TS5058");
+        assert_eq!(found[2].file, None);
+        let json = serde_json::to_value(&found[0]).unwrap();
+        assert_eq!(json["severity"], "error");
+        assert_eq!(json["source"], "tsc");
+    }
+}
+
+#[cfg(test)]
+mod fs_root_tests {
+    use super::{fs_root_warnings, root_unavailable_on};
+
+    #[test]
+    fn roots_only_one_platform_has_are_named() {
+        for root in ["/", "${homeDir}/docs", "${dataDir}", "assets", "./x"] {
+            assert_eq!(root_unavailable_on(root), None, "{root}");
+        }
+        for root in ["C:/", "D:\\data", "C:", "\\\\srv\\share", "\\Users"] {
+            assert_eq!(
+                root_unavailable_on(root),
+                Some("macOS, Linux, iOS and Android"),
+                "{root}"
+            );
+        }
+        for root in ["/Users", "/home/a", "/etc/hosts"] {
+            assert_eq!(root_unavailable_on(root), Some("Windows"), "{root}");
+        }
+        let warnings = fs_root_warnings(
+            r#"{"capabilities": {"fs": {"read": ["/", "C:/"], "write": ["/tmp"]}}}"#,
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("fs.read root `C:/`"));
+        assert!(warnings[1].contains("fs.write root `/tmp`") && warnings[1].contains("Windows"));
+        assert!(fs_root_warnings("not json").is_empty());
     }
 }

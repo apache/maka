@@ -184,9 +184,11 @@ impl Headless {
     }
 
     /// The step `dropFiles(<selector>, <uris>)`: local files (`file:`
-    /// URLs) dragged from a file manager and dropped on the middle of the
-    /// view `selector` names; it, or the nearest view around it listening,
-    /// hears `onFileDrop`. Desktops only, as the platforms report it.
+    /// URLs) dragged from a file manager, or web links (`http:`, `https:`)
+    /// dragged from a browser, dropped on the middle of the view `selector`
+    /// names; it, or the nearest view around it listening, hears
+    /// `onFileDrop`, the links in its `links`. Desktops only, as the
+    /// platforms report it.
     pub fn drop_files(&mut self, selector: &str, uris: Vec<String>) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
         self.step(format!("dropFiles({selector})"));
@@ -210,7 +212,13 @@ impl Headless {
             .match_inside(&parsed, target)
             .and_then(|inner| self.screen.bounds_in_root(inner))
             .or_else(|| self.screen.bounds_in_root(target));
+        let (uris, links) = nsh_core::platform::split_dropped_urls(uris)?;
         let payload = match at {
+            _ if !links.is_empty() => EventPayload::FileContents(Box::new(
+                nsh_core::FileContents::new(Vec::new(), Vec::new(), at.map(|b| b.center()))
+                    .with_uris(uris)
+                    .with_links(links),
+            )),
             Some(b) => EventPayload::FileDropAt {
                 uris,
                 page_position: b.center(),
@@ -241,7 +249,7 @@ impl Headless {
         };
         // As UIKit routes a drag: the view under the point, or the closest
         // one around it, that takes it.
-        let under = self.screen.hit_pointer(at, self.screen.window_of(target));
+        let under = self.screen.hit_pointer_at(at, target);
         let Some(id) = self
             .screen
             .chain(under)

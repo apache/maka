@@ -440,6 +440,20 @@ struct Node {
     painted_below: Cell<bool>,
     /// The newest change in it or what it holds ([`NshView::changes`]).
     changes: Cell<u64>,
+    /// The newest visual/content change inside it (excluding pure 2D
+    /// translations of this node itself), used to validate a motion-scoped
+    /// subtree cache in O(1).
+    content_changes: Cell<u64>,
+    /// Last blitted window bounds while this node holds an active motion-cache
+    /// bitmap, so descendants that mutate or detach mid-slide keep full screen
+    /// damage even after their own `painted` records were cleared.
+    cached_painted: Cell<Option<WindowRect>>,
+    /// Non-zero while imperative `Animator` updates translate this node in 2D
+    /// without changing other animated properties.
+    anim_translating: Cell<u8>,
+    /// Fast-path flag: true only while this node has an entry in the
+    /// thread-local motion cache.
+    has_motion_cache: Cell<bool>,
 }
 
 thread_local! {
@@ -539,6 +553,10 @@ impl NshView {
             painted: Cell::new(None),
             painted_below: Cell::new(false),
             changes: Cell::new(0),
+            content_changes: Cell::new(0),
+            cached_painted: Cell::new(None),
+            anim_translating: Cell::new(0),
+            has_motion_cache: Cell::new(false),
         }))
     }
 
@@ -556,6 +574,11 @@ impl NshView {
     /// Its state, if it is not borrowed mutably right now.
     pub(crate) fn try_state(&self) -> Option<Ref<'_, ViewState>> {
         self.0.state.try_borrow().ok()
+    }
+
+    /// Its state to change, unless an outer UI callback still borrows it.
+    pub(crate) fn try_state_mut(&self) -> Option<RefMut<'_, ViewState>> {
+        self.0.state.try_borrow_mut().ok()
     }
 
     /// Node id.
@@ -598,6 +621,14 @@ impl NshView {
         let mut node = self.0.clone();
         loop {
             node.changes.set(stamp);
+            node.content_changes.set(stamp);
+            if let Some(area) = node.cached_painted.get() {
+                let merged = match self.0.painted.get() {
+                    Some(own) => union(&own, &area),
+                    None => area,
+                };
+                self.set_painted(Some(merged));
+            }
             let parent = node.parent.borrow().upgrade();
             match parent {
                 Some(p) => node = p,
@@ -617,17 +648,62 @@ impl NshView {
         }
     }
 
-    /// Draws again what it draws itself (a shader's own frame): a change
-    /// of what the views it is in hold, not of what it holds (a shader
-    /// picturing its children does not take them again for its own frame).
-    pub(crate) fn redraw(&self) {
+    /// Only this view's 2D translation changed (size, visual style, and
+    /// subtree content are unchanged): stamps `changes` on `self` and all
+    /// ancestors, stamps `content_changes` only on strict ancestors, and
+    /// queues a redraw.
+    pub(crate) fn moved_translation_only(&self) {
         let stamp = next_change_stamp();
+        self.0.changes.set(stamp);
         let mut node = self.0.clone();
         loop {
             let parent = node.parent.borrow().upgrade();
             match parent {
                 Some(p) => {
                     p.changes.set(stamp);
+                    p.content_changes.set(stamp);
+                    if let Some(area) = p.cached_painted.get() {
+                        let merged = match self.0.painted.get() {
+                            Some(own) => union(&own, &area),
+                            None => area,
+                        };
+                        self.set_painted(Some(merged));
+                    }
+                    node = p;
+                }
+                None => break,
+            }
+        }
+        let root_id = node.state.borrow().id;
+        if self.0.queued_in.get() == Some(root_id) {
+            return;
+        }
+        let invalidate = node.invalidate.borrow().clone();
+        if let Some(f) = invalidate {
+            f(InvalidateTarget::View(self));
+        }
+    }
+
+    /// Draws again what it draws itself (a shader's own frame): a change
+    /// of what the views it is in hold, not of what it holds (a shader
+    /// picturing its children does not take them again for its own frame).
+    pub(crate) fn redraw(&self) {
+        let stamp = next_change_stamp();
+        self.0.content_changes.set(stamp);
+        let mut node = self.0.clone();
+        loop {
+            let parent = node.parent.borrow().upgrade();
+            match parent {
+                Some(p) => {
+                    p.changes.set(stamp);
+                    p.content_changes.set(stamp);
+                    if let Some(area) = p.cached_painted.get() {
+                        let merged = match self.0.painted.get() {
+                            Some(own) => union(&own, &area),
+                            None => area,
+                        };
+                        self.set_painted(Some(merged));
+                    }
                     node = p;
                 }
                 None => break,
@@ -652,6 +728,38 @@ impl NshView {
     /// Records which window root's dirty queue holds this view (`None`: none).
     pub(crate) fn set_queued_in(&self, root: Option<NodeId>) {
         self.0.queued_in.set(root);
+    }
+
+    /// The stamp of the newest content/appearance change in it or its
+    /// descendants (unaffected by [`Self::moved_translation_only`] on `self`).
+    pub(crate) fn content_changes(&self) -> u64 {
+        self.0.content_changes.get()
+    }
+
+    /// Records or clears the last blitted window bounds of an active motion
+    /// cache on this view.
+    pub(crate) fn set_cached_painted(&self, rect: Option<WindowRect>) {
+        self.0.cached_painted.set(rect);
+    }
+
+    /// Remaining frames of imperative `Animator` pure-2D translation tracking.
+    pub(crate) fn anim_translating(&self) -> u8 {
+        self.0.anim_translating.get()
+    }
+
+    /// Updates imperative `Animator` pure-2D translation tracking.
+    pub(crate) fn set_anim_translating(&self, count: u8) {
+        self.0.anim_translating.set(count);
+    }
+
+    /// True while this view holds an entry in the thread-local motion cache.
+    pub(crate) fn has_motion_cache(&self) -> bool {
+        self.0.has_motion_cache.get()
+    }
+
+    /// Marks whether this view holds an entry in the thread-local motion cache.
+    pub(crate) fn set_has_motion_cache(&self, active: bool) {
+        self.0.has_motion_cache.set(active);
     }
 
     /// The window root id whose dirty queue holds this view, if any.
@@ -707,10 +815,21 @@ impl NshView {
     /// that left them out; kept, it would be drawn again with every later
     /// change of a view around them.
     pub(crate) fn forget_painted(&self) {
+        if self.0.has_motion_cache.get() {
+            crate::render::drop_view_motion_cache(self);
+        }
         if !self.0.painted_below.replace(false) {
             return;
         }
         self.0.painted.set(None);
+        for child in self.0.children.borrow().iter() {
+            child.forget_painted();
+        }
+    }
+
+    /// Forgets where this view's descendants were painted while keeping this
+    /// view's own `painted` record intact.
+    pub(crate) fn forget_children_painted(&self) {
         for child in self.0.children.borrow().iter() {
             child.forget_painted();
         }
@@ -796,6 +915,51 @@ impl NshView {
         f(&self.0.children.borrow())
     }
 
+    /// Moves every direct child matching `is_target` to the end of `self`'s
+    /// child list in one O(N) pass, preserving the relative order of both
+    /// matching and non-matching children. Does nothing when matching children
+    /// are already a contiguous suffix.
+    pub(crate) fn move_children_to_end(&self, mut is_target: impl FnMut(&NshView) -> bool) {
+        let moved = {
+            let mut children = self.0.children.borrow_mut();
+            let mut first_target = None;
+            let mut needs_reorder = false;
+            for (i, child) in children.iter().enumerate() {
+                if is_target(child) {
+                    if first_target.is_none() {
+                        first_target = Some(i);
+                    }
+                } else if first_target.is_some() {
+                    needs_reorder = true;
+                    break;
+                }
+            }
+            if !needs_reorder {
+                false
+            } else {
+                let start = first_target.unwrap();
+                let mut targets = Vec::new();
+                let mut write = start;
+                for read in start..children.len() {
+                    if is_target(&children[read]) {
+                        targets.push(children[read].clone());
+                    } else {
+                        if write != read {
+                            children.swap(write, read);
+                        }
+                        write += 1;
+                    }
+                }
+                children.truncate(write);
+                children.extend(targets);
+                true
+            }
+        };
+        if moved {
+            self.changed();
+        }
+    }
+
     /// Calls `f` with its children in the order Tab and screen readers go
     /// through them: a scroll view's, and a list's in its parent's viewport
     /// (`ViewProps::screen_order`), as they are on screen (a list's
@@ -865,12 +1029,14 @@ impl NshView {
             let mut ancestor = self.0.clone();
             loop {
                 ancestor.changes.set(stamp);
+                ancestor.content_changes.set(stamp);
                 let next = ancestor.parent.borrow().upgrade();
                 match next {
                     Some(p) => ancestor = p,
                     None => break,
                 }
             }
+            crate::render::clear_subtree_motion_caches(self);
             if let Some(old) = &old_root
                 && let Some(f) = old.invalidate.borrow().clone()
             {
@@ -907,6 +1073,7 @@ impl NshView {
                 let mut node = self.0.clone();
                 loop {
                     node.changes.set(stamp);
+                    node.content_changes.set(stamp);
                     let parent = node.parent.borrow().upgrade();
                     match parent {
                         Some(p) => node = p,
@@ -930,13 +1097,20 @@ impl NshView {
         // so a subsequent `Insert(B)` + paint in another window cannot
         // overwrite `painted` before the old root drains its damage.
         if self.parent_view().is_some() {
-            let old_painted = self.painted_subtree();
+            let mut old_painted = self.painted_subtree();
             let has_natives = self.subtree_has_natives();
             let stamp = next_change_stamp();
             let mut shader_ancestors = Vec::new();
             let mut node = self.0.clone();
             loop {
                 node.changes.set(stamp);
+                node.content_changes.set(stamp);
+                if let Some(area) = node.cached_painted.get() {
+                    old_painted = Some(match old_painted {
+                        Some(own) => union(&own, &area),
+                        None => area,
+                    });
+                }
                 let parent = node.parent.borrow().upgrade();
                 match parent {
                     Some(p) => {
@@ -972,6 +1146,7 @@ impl NshView {
                 }
             }
         }
+        crate::render::clear_subtree_motion_caches(self);
         let parent = self.0.parent.replace(Weak::new()).upgrade();
         if let Some(parent) = parent {
             parent.children.borrow_mut().retain(|c| c != self);

@@ -85,11 +85,12 @@ impl<M: TextEngine> Core<M> {
     /// `key`'s following state, made when `make` (else `None` when it has
     /// none).
     fn following(&mut self, key: Key, make: bool) -> Option<&mut Following> {
-        if self.nodes[key as usize].follow.is_none() {
+        if self.nodes[key as usize].rare().follow.is_none() {
             if !make {
                 return None;
             }
-            self.nodes[key as usize].follow = Some(Box::default());
+            self.nodes[key as usize].rare_mut().follow = Some(Box::default());
+            self.sync_reclaim_self(key);
             self.followers.push(key);
             // Placed by `place_followers` from now on, which takes the
             // frame layout gives it: a view laid out already is laid out
@@ -101,7 +102,10 @@ impl<M: TextEngine> Core<M> {
                 self.needs_layout = true;
             }
         }
-        self.nodes[key as usize].follow.as_deref_mut()
+        self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.follow.as_deref_mut())
     }
 
     /// A follower `key` was laid out with `frame` (its parent's main axis
@@ -116,7 +120,11 @@ impl<M: TextEngine> Core<M> {
         vertical: bool,
         margins: (f32, f32),
     ) {
-        if let Some(f) = self.nodes[key as usize].follow.as_deref_mut() {
+        if let Some(f) = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.follow.as_deref_mut())
+        {
             if frame.is_none() {
                 f.placed_at = 0;
             }
@@ -143,7 +151,7 @@ impl<M: TextEngine> Core<M> {
 
     fn place_follower(&mut self, key: Key) {
         let node = &self.nodes[key as usize];
-        let Some(f) = node.follow.as_deref() else {
+        let Some(f) = node.rare().follow.as_deref() else {
             return;
         };
         let Some(mut frame) = f.laid else { return };
@@ -169,7 +177,11 @@ impl<M: TextEngine> Core<M> {
             _ => 0,
         };
         let node = &mut self.nodes[key as usize];
-        if let Some(f) = node.follow.as_deref_mut() {
+        if let Some(f) = node
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.follow.as_deref_mut())
+        {
             f.placed_at = at;
         }
         if node.frame == frame {
@@ -219,7 +231,7 @@ impl<M: TextEngine> Core<M> {
             {
                 frame = shown(
                     frame,
-                    self.content_offset(scroll, n.list.as_deref()),
+                    self.content_offset(n, scroll),
                     scroll.zoom,
                     n.frame.size,
                 )?;

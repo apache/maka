@@ -1176,11 +1176,17 @@ pub struct UniformSlot {
 
 /// A shader as a view shows it: the program, the words of its uniforms
 /// as the app set them, and the slots of its animated values.
-#[derive(Debug, Clone, PartialEq)]
+/// Equality compares what it draws, not the assignment's revision.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ShaderLayer {
     /// The program.
     pub shader: Shader,
+    /// Identifies this assignment of the source to a mounted fill or
+    /// effect. Uniform updates keep it; the renderer returns it with a
+    /// pipeline refusal (fills) and with the first frame drawn (`onReady`).
+    /// Zero for layers not assigned by the core (transitions).
+    pub source_revision: u64,
     /// The uniform buffer, `shader.uniform_size() / 4` words (bit patterns
     /// of `f32`, `i32` and `u32`).
     pub uniforms: Arc<[u32]>,
@@ -1204,6 +1210,20 @@ pub struct ShaderLayer {
     /// platform stretches a smaller frame over the box; `nsh.scale`
     /// reports the pixels per point it renders at.
     pub render_scale: f32,
+}
+
+impl PartialEq for ShaderLayer {
+    fn eq(&self, other: &Self) -> bool {
+        self.shader == other.shader
+            && self.uniforms == other.uniforms
+            && self.slots == other.slots
+            && self.nodes == other.nodes
+            && self.paused == other.paused
+            && self.role == other.role
+            && self.overflow == other.overflow
+            && self.progress == other.progress
+            && self.render_scale == other.render_scale
+    }
 }
 
 impl ShaderLayer {
@@ -1241,6 +1261,7 @@ impl ShaderLayer {
         }
         ShaderLayer {
             shader,
+            source_revision: 0,
             uniforms: words.into(),
             slots,
             nodes,

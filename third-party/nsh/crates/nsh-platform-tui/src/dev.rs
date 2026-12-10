@@ -334,6 +334,12 @@ impl Diagnostics {
         self.refresh = Instant::now();
     }
 
+    /// Whether the panel or the `Ctrl+h` prefix waits for the next key:
+    /// then the keys are the diagnostics', bound by the app or not.
+    pub(super) fn engaged(&self) -> bool {
+        self.open || self.prefix
+    }
+
     pub(super) fn handle(&mut self, input: &Input) -> bool {
         if matches!(input, Input::Focus(false)) {
             self.prefix = false;

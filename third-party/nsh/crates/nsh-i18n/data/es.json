@@ -11,6 +11,13 @@
     "compactShort": [[3, " mil"], [6, " M"], [9, " mil M"], [12, " B"]],
     "compactLong": [[3, " mil"], [6, " millones"], [9, " mil millones"], [12, " billones"]]
   },
+  "currencies": {"AFN": ["AFN", "؋"], "ARS": ["ARS", "$"], "AUD": ["AUD", "$"], "BRL": ["BRL", "R$"], "CAD": ["CAD", "$"], "CHF": ["CHF", "Fr."], "CLP": ["CLP", "$"], "CNY": ["CNY", "¥"], "COP": ["COP", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": ["GBP", "£"], "HKD": ["HKD", "$"], "IDR": ["IDR", "Rp"], "ILS": ["ILS", "₪"], "INR": ["INR", "₹"], "JPY": ["JPY", "¥"], "KRW": ["KRW", "₩"], "MXN": ["MXN", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["NZD", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["SGD", "$"], "THB": "฿", "TRY": ["TRY", "₺"], "TWD": ["TWD", "NT$"], "UAH": ["UAH", "₴"], "USD": ["US$", "$"], "VND": "₫", "ZAR": ["ZAR", "R"]},
+  "currencyRegions": {
+    "MX": {"EUR": ["EUR", "€"], "MXN": "$", "THB": ["THB", "฿"], "USD": ["USD", "$"], "VND": ["VND", "₫"]},
+    "US": {"EUR": ["EUR", "€"], "JPY": "¥", "THB": ["THB", "฿"], "USD": "$", "VND": ["VND", "₫"]},
+    "419": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "USD": ["USD", "$"], "VND": ["VND", "₫"]},
+    "CO": {"COP": "$", "EUR": ["EUR", "€"], "THB": ["THB", "฿"], "VND": ["VND", "₫"]}
+  },
   "dates": {
     "hour12": false,
     "padHour24": false,
@@ -103,7 +110,7 @@
         "group": ",",
         "currencyBefore": true,
         "currencySpace": "",
-        "percent": " %",
+        "percent": "%",
         "minGrouping": 1
       },
       "dates": {"hour12": true}
@@ -114,7 +121,7 @@
         "group": ",",
         "currencyBefore": true,
         "currencySpace": "",
-        "percent": " %",
+        "percent": "%",
         "minGrouping": 1
       },
       "dates": {"hour12": true}
@@ -125,11 +132,11 @@
         "group": ",",
         "currencyBefore": true,
         "currencySpace": "",
-        "percent": " %",
+        "percent": "%",
         "minGrouping": 1
       },
       "dates": {"hour12": true}
     },
-    "CO": {"dates": {"hour12": true}}
+    "CO": {"numbers": {"minGrouping": 1, "currencyBefore": true}, "dates": {"hour12": true}}
   }
 }

@@ -1,5 +1,11 @@
 # Scrolling and lists
 
+- **Android sheet detents**: a vertical `ScrollBox` inside a bottom `Sheet` with movable detents keeps the drag.
+  Its native pre-scroll gives upward motion to the panel until its largest detent, and downward motion to the
+  panel only after the content reaches the top. The pre-scroll reports both the consumed distance and the
+  scroll view's window offset as the panel moves. The panel's existing pan end settles it; scroll momentum stays
+  in the scroll view.
+
 - **A resize keeps what a scroll view shows** (`core/resize_anchor.rs`): as a browser's scroll anchoring, in the layout
   after a change of the viewport a plain vertical scroll view past its start scrolls by as much as the first view it
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more
@@ -121,6 +127,10 @@
   distance from the end (the bottom) only while it is at its start, where item 0 shows (a chat's new message);
   scrolled away from it, a splice or a measurement before the viewport keeps the visible rows in place as on other
   lists (`ListState::loads_at_start`, `keeps_visible_rows`; `measured` returns what cancels `anchor_end`'s scroll).
+  There a measured row that changes size again and ends below the viewport's top (the newest one cut by the bottom,
+  a reply streaming into it, or one whole in view) keeps its top, as rows read from their top: the rows above it stay
+  and those below it move, as in a list that is not inverted; a row measured for the first time (scrolled in at the
+  top) and one the top cuts through grow upwards, keeping the rows under them.
 - **Spare list cells** (recycled cells without an item) keep their last row. The core hides them (`Core::set_spare`:
   `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window, were never placed or
   the items changed, and shows them as it places them; the few the window leaves behind while scrolling stay shown.
@@ -129,6 +139,12 @@
   in one cell at most, so its elements exist once: a cell whose row went shows the row now at its old index, unless
   that row came there with its own cell; then a component's list lets its content go before it reads there, and it is
   the first cell a new row takes.
+- **Hidden lists**: a list under `display: none`, on it or on any view above it, is not updated (`Core::update_list`
+  returns at `Core::displays_none`): it keeps its window, its bound cells and its rows' sizes until it shows again.
+  `displays_none` looks across layout roots, as a page of a navigation stack is one: tabs that keep their stacks
+  mounted hide the stack, and its pages are laid out at the hidden stack's size of none. Updated there, a list would
+  take that for its viewport and width, let its cells go and measure its rows at no width (a row as tall as a share
+  of its width, a picture's, at none), and keep those sizes once the tab shows again.
 - **Kept rows**: a row holding the keyboard focus, an open overlay (a row's menu or popover; not a hint) or an end of
   a text selection stays bound wherever the list scrolls, so the field keeps the focus and the menu stays open
   (`Core::sync_kept`, each commit before the lists update). Once none is left in it, the row is recycled as any other.

@@ -163,6 +163,33 @@ input()
     })
 ```
 
+组字在用户确认上屏或离开输入框时结束，按下按钮并不会结束它：发送后清空自己的聊天输入框，会留下仍在组的字（例如用中文键盘输入的英文单词），并在下一条消息中再次发出。输入框 ref 的 `commitComposition()`（Rust 的 `commit_composition()`）像用户确认上屏那样结束组字，并让期间设置的值立即生效。在 iOS、Android、macOS 和 Web 上，正在组的字已经在应用读到的值里；在 Windows 和 Linux 上，组字期间应用设置的值会替换它，没有这样的值时，输入法会像输入框失去焦点时那样上屏或丢弃它。
+
+```tsx tabs
+const draft = signal("");
+let composer: InputRef | undefined;
+const send = () => {
+  post(draft());
+  draft.set("");
+  composer?.commitComposition();
+};
+<Input ref={composer} value={draft()} onChange={({ value }) => draft.set(value)} />
+```
+
+```rust tabs
+let draft = signal(String::new());
+let composer = element_ref();
+let send = move || {
+    post(&draft.get());
+    draft.set(String::new());
+    composer.commit_composition();
+};
+input()
+    .element_ref(&composer)
+    .value(move || draft.get())
+    .on_change(move |text: &str| draft.set(text.to_owned()))
+```
+
 不传值时输入框是**非受控**的：它自己保存文本，初始值为默认值（`.default_value(..)`，TSX 的 `defaultValue`），需要时从变化或提交事件读取。只在提交时读取的字段（例如密码）适合这样用。
 
 > [!NOTE]
@@ -203,6 +230,8 @@ input()
 | `maxFontSizeMultiplier` | `number` | | 系统缩放的上限（0：无上限）。 |
 | `ios={{ inputAccessoryViewID }}` | `string` | | iOS：显示在键盘上方的工具栏（见下文）。 |
 | `ios={{ textContentType }}` | `TextContentType` | | iOS 对 `autoComplete` 取值的叫法。 |
+
+[`RichEditor`](../elements/rich-editor.md#自动更正与自动大写) 也接受 `autoCapitalize` 和 `autoCorrect`，两者默认关闭。
 
 事件：
 
@@ -261,6 +290,8 @@ input()
 自动填充（`.auto_fill(AutoFill::Email)`，TSX 的 `autoComplete`）告诉系统字段里装的是什么，系统就能提供已保存的姓名、地址、密码以及短信中的验证码。Rust 的 `AutoFill` 每种内容一个变体（`Name`、`GivenName`、`FamilyName`、`Email`、`Tel`、`Username`、`Password`、`NewPassword`、`OneTimeCode`、`StreetAddress`、`PostalCode`、`Country`、`CreditCardNumber`、`Url`、`Birthdate` 等，以及 `Off`）。TSX 接受以下取值：`"name"`、`"given-name"`、`"family-name"`、`"email"`、`"tel"`、`"username"`、`"current-password"`、`"new-password"`、`"one-time-code"`、`"street-address"`、`"postal-code"`、`"country"`、`"cc-number"`、`"cc-exp"`、`"cc-csc"`、`"url"`、`"birthdate-full"` 等，或 `"off"`。iOS 自己的名字（`"emailAddress"`、`"oneTimeCode"` 等）也可以用在 `autoComplete` 或 `ios={{ textContentType }}` 中。
 
 未开启 `masked` 的密码框（例如点了“显示密码”之后）就是以明文显示的密码：`autoComplete` 为 `"current-password"` 或 `"new-password"`（`AutoFill::Password`、`AutoFill::NewPassword`）且 `masked` 关闭时，Android 使用可见密码键盘，iOS 使用 ASCII 键盘，各平台都不会自动大写、提供建议或自动更正，无论 `autoCapitalize` 和 `autoCorrect` 如何设置。显示/隐藏按钮只需切换 `masked`。
+
+在 iOS 上，修改 `keyboardType`、`returnKeyType`、`autoCapitalize`、`autoCorrect`、`autoComplete` 或 `keyboardAppearance` 会立即反映到键盘上，输入框有焦点时也是如此。
 
 ```tsx tabs
 <Input keyboardType="email-address" autoCapitalize="none" autoCorrect={false} autoComplete="email" placeholder="E-mail" />
@@ -380,6 +411,7 @@ pub fn sign_in() -> impl IntoElement {
 | `blur()` | `blur()` | 让它失去焦点。 |
 | `set_selection(start, end)` | `setSelection(start, end?)` | 选中 `start..end`（UTF-16 码元）；两者相等时为光标（TSX：不传 `end`）。 |
 | `insert_text(text)` | `insertText(text)` | 以用户编辑的方式用 `text` 替换选区：是输入框撤销历史中的一步，由 `onChange` 报告；目前只在 iOS、macOS、Linux、Windows、Web 和无头测试中生效（[粘贴](#粘贴图片和文件)）。 |
+| `commit_composition()` | `commitComposition()` | 像用户确认上屏那样结束输入法的组字，并让组字期间设置的值立即生效（[输入法](#输入法)）。 |
 
 在 macOS、Web 和 Android 上，可按压视图的 ref 的 `focus()` 和 `blur()` 也会像 Tab 一样移动键盘焦点（[键盘焦点](../elements/index.md#键盘焦点)）；在 Android 上，该视图在这次焦点期间可在触摸模式下获得焦点，默认按钮失去焦点后又恢复为触摸中性。
 

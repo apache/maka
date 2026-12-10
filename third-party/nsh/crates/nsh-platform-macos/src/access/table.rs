@@ -17,7 +17,7 @@ use crate::view::NshView;
 
 fn role(view: &NshView) -> Role {
     view.try_state()
-        .map_or(Role::None, |s| s.props.accessibility.role)
+        .map_or(Role::None, |s| s.props().accessibility.role)
 }
 
 fn is_table(role: Role) -> bool {
@@ -70,7 +70,10 @@ fn descendants(view: &NshView, accepts: fn(Role) -> bool) -> Vec<NshView> {
             return;
         }
         for child in view.child_views() {
-            if child.try_state().is_none_or(|s| s.access.ax.hidden) {
+            if child
+                .try_state()
+                .is_none_or(|s| s.access().is_some_and(|a| a.ax.hidden))
+            {
                 continue;
             }
             let role = role(&child);
@@ -221,7 +224,7 @@ pub(crate) fn columns(view: &NshView, visible: bool) -> Option<Retained<NSArray>
     }
     let count = column_count(view);
     let mut s = view.state_mut();
-    let columns = &mut s.access.columns;
+    let columns = &mut s.access_mut().columns;
     columns.truncate(count);
     while columns.len() < count {
         let column = Column::alloc(view.ns().mtm()).set_ivars(ColumnState {

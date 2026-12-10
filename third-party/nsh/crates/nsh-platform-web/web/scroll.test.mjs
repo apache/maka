@@ -70,6 +70,38 @@ test('scrollbar={false} hides the bar on either axis', () => {
   }
 });
 
+test('a scroll reports its current offset without reading layout after painting the thumb', () => {
+  const p = Object.create(Player.prototype);
+  p.idiom = 'desktop';
+  const actions = [];
+  p.showBar = () => actions.push('thumb');
+  p.schedule = () => {};
+  p.wasm = { nsh_scroll: (...args) => actions.push(args) };
+  let top = 80;
+  const el = {
+    _id: 3, _applied: 1, _pull: 2,
+    get scrollLeft() { actions.push('left'); return 5; },
+    get scrollTop() { actions.push('top'); return top; },
+  };
+  p.scrolled(el);
+  assert.deepEqual(actions, ['left', 'top', 'thumb', [3, 5, 78, 1]]);
+
+  // A notification raised inside an engine call observes the offset and
+  // the applied command together when it can enter the engine again.
+  actions.length = 0;
+  p.call(() => {
+    p.scrolled(el);
+    top = 100;
+    el._applied = 2;
+  });
+  assert.deepEqual(actions, ['left', 'top', 'thumb', [3, 5, 98, 2]]);
+
+  actions.length = 0;
+  p.trapped = true;
+  p.scrolled(el);
+  assert.deepEqual(actions, ['thumb']);
+});
+
 test('scrollbarInset keeps the bar clear of bars floating over the view', () => {
   shown.length = 0;
   const el = scroll();
@@ -890,4 +922,150 @@ test('refresh spinner keeps turning while fading out on dismiss and clears on ne
   assert.equal(el._refreshDismissing, false);
   assert.ok(spinner.classList.has('nsh-gone') && !spinner.classList.has('spin'));
   assert.equal(spinner.style.opacity, '');
+});
+
+// The test agent's `animating` answer: a dev build's engine whose graph runs no native animation, and the motion
+// nsh.js drives itself.
+function moving(t) {
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { p, el, full } = scroller();
+  // A test step calls into the engine as any call does (`call`).
+  Object.assign(p, { shaderViews: new Set(), call(f) { f(this.wasm); }, withStrings: (_strings, f) => f(0, 0), str: () => '{"done":false}' });
+  Object.assign(p.wasm, { nsh_test_answer: () => 0, nsh_test_answer_ptr: () => 0 });
+  p.root.getAnimations = () => [];
+  const animating = () => p.testStep({ query: { query: 'animating' } }).value;
+  return { p, el, full, animating };
+}
+
+test('an animated scrollTo moves until it ends, a retargeted one until its last target', (t) => {
+  const { p, el, animating } = moving(t);
+  assert.equal(animating(), false);
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 400, true]);
+  assert.equal(animating(), true, 'started');
+  runFrames(8);
+  assert.equal(animating(), true, 'moving');
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 1200, true]);
+  runFrames(12);
+  assert.equal(animating(), true, 'retargeted, not there yet');
+  runFrames();
+  assert.equal(el.scrollTop, 1200);
+  assert.equal(animating(), false, 'there');
+});
+
+test('a scroll animation taken over or stopped no longer moves', (t) => {
+  const { p, el, animating } = moving(t);
+  // A command that doesn't animate takes it over.
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 400, true]);
+  runFrames(4);
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 0, false]);
+  assert.equal(animating(), false, 'taken over');
+  // Its frames stopped (a hidden tab): it ends where it was going.
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 300, true]);
+  frames.clear();
+  t.mock.timers.tick(1000);
+  assert.equal(el.scrollTop, 300);
+  assert.equal(animating(), false, 'its watchdog');
+});
+
+test('an endless CSS animation and the app\'s own frame loop never count as motion', (t) => {
+  const { p, animating } = moving(t);
+  const loop = { playState: 'running', effect: { getComputedTiming: () => ({ endTime: Infinity }) } };
+  p.root.getAnimations = () => [loop];
+  let ticks = 0;
+  const appLoop = () => { ticks++; requestAnimationFrame(appLoop); };
+  requestAnimationFrame(appLoop);
+  runFrames(5);
+  assert.ok(ticks >= 5);
+  assert.equal(animating(), false);
+  frames.clear();
+});
+
+test('a glide moves while its frames run, not while it waits for more of the person\'s input', (t) => {
+  const { p, el, animating } = moving(t);
+  p.scrollSmoothly(el, 0, 300, true);
+  assert.equal(animating(), true, 'gliding');
+  runFrames();
+  assert.ok(el._glide, 'waiting for more input');
+  assert.equal(animating(), false, 'at its target');
+  t.mock.timers.tick(200);
+  assert.equal(el._glide, null);
+  // A browser wheel takes a glide over.
+  p.scrollSmoothly(el, 0, 600, true);
+  p.wheelNatively(el);
+  assert.equal(animating(), false, 'taken by the wheel');
+});
+
+test('the browser\'s momentum and a snap move while their scroll events come', (t) => {
+  const { p, el, animating } = moving(t);
+  clock += 1000;
+  el._released = clock;
+  p.scrolled(el);
+  assert.equal(animating(), true, 'momentum');
+  clock += 200;
+  p.scrolled(el);
+  clock += 200;
+  assert.equal(animating(), true, 'its events still come');
+  clock += 100;
+  assert.equal(animating(), false, 'no event for 300 ms: still, though no scrollend came');
+  for (let i = 0; i < 30; i++) { clock += 200; p.scrolled(el); }
+  assert.equal(animating(), false, 'past 5 s');
+  p.scrollEnded(el);
+  el._snapPoints = [0, 300];
+  el.scrollTo = () => {};
+  assert.equal(p.snapTo(el, 300), true);
+  assert.equal(animating(), true, 'snapping');
+  p.scrollEnded(el);
+  assert.equal(animating(), false, 'snapped');
+});
+
+test('a zoom, a pull and a pan\'s momentum move until they end, are stopped or throw', (t) => {
+  const { p, el, animating } = moving(t);
+  el._zoom = 1;
+  p.contentPoint = () => [0, 0];
+  p.zoomContent = (target, scale) => { target._zoom = scale; };
+  p.animateZoom(el, 2, 0, 0, 0, 0);
+  assert.equal(animating(), true, 'zooming');
+  runFrames();
+  assert.equal(animating(), false, 'zoomed');
+  p.animateZoom(el, 3, 0, 0, 0, 0);
+  p.stopZoom(el);
+  assert.equal(animating(), false, 'stopped');
+  p.zoomContent = () => { throw new Error('drawn wrong'); };
+  p.animateZoom(el, 1, 0, 0, 0, 0);
+  assert.throws(() => runFrames(1), /drawn wrong/);
+  assert.equal(animating(), false, 'a frame that throws ends it');
+  frames.clear();
+  el._pull = 0;
+  p.setPull = (target, pull) => { target._pull = pull; };
+  p.animatePull(el, 60);
+  assert.equal(animating(), true, 'pulling');
+  runFrames();
+  assert.equal(animating(), false, 'pulled');
+  p.snapMarkers = () => {};
+  p.drive(el, 1);
+  p.glide(el, 0, 2000);
+  assert.equal(animating(), true, 'a pan\'s momentum');
+  runFrames(1000);
+  assert.equal(animating(), false, 'slowed to a stop');
+});
+
+test('a field\'s smooth scroll moves until its scrollend, a second one taking the time on', (t) => {
+  const { p, animating } = moving(t);
+  let ended;
+  let listeners = 0;
+  const field = { scrollTo() {}, addEventListener: (name, f) => { if (name === 'scrollend') { ended = f; listeners++; } } };
+  p.views.set(5, { _id: 5, _field: field });
+  p.op_cmd(['cmd', 5, 'scrollTo', 0, 40, true]);
+  assert.equal(animating(), true, 'scrolling');
+  clock += 400;
+  p.op_cmd(['cmd', 5, 'scrollTo', 0, 80, true]);
+  clock += 200;
+  assert.equal(animating(), true, 'the second one still runs past the first one\'s time');
+  ended();
+  assert.equal(animating(), false, 'its scrollend');
+  assert.equal(listeners, 1, 'one listener a field');
+  p.op_cmd(['cmd', 5, 'scrollTo', 0, 120, true]);
+  clock += 600;
+  assert.equal(animating(), false, 'no scrollend: its time');
 });

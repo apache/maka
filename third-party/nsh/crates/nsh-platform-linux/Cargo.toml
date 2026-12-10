@@ -13,12 +13,12 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "sound"]
+default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "sound", "webp"]
 # JS apps (bundles, signed packages); without it, the library only runs a
 # Rust app and links no QuickJS.
 js = ["nsh-engine/js-core"]
 # Development support: dev server client, log forwarding, error overlay.
-dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg", "net", "sound"]
+dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg", "net", "sound", "webp"]
 # Web views with WebKitGTK 6.0 (`libwebkitgtk-6.0-dev` to build,
 # `libwebkitgtk-6.0-4` to run); without it a web view shows a placeholder.
 webview = ["dep:webkit6"]
@@ -66,13 +66,19 @@ net = ["nsh-core/loader", "nsh-engine/net"]
 # feature. `AudioPlayer` and `Video` play through GTK's media support and
 # need no GStreamer to build.
 sound = ["dep:libloading"]
+# WebP images decoded by the runtime (image-webp: about 270 kB, and 400 kB
+# without `svg`, which links the decoder too, for a WebP inside an SVG).
+# Without it only GDK reads a WebP: where the system has a gdk-pixbuf loader
+# for it (webp-pixbuf-loader) an image shows and an animation shows its
+# first frame; elsewhere the load fails with a message naming the feature.
+webp = ["nsh-core/animation", "image/webp"]
 
 [dependencies]
 log.workspace = true
 
 # Empty off Linux (like the other platform crates off their targets).
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-core = { workspace = true, features = ["animation"] }
+nsh-core = { workspace = true, features = ["animation-gif"] }
 nsh-engine.workspace = true
 nsh-base.workspace = true
 gtk4.workspace = true
@@ -80,9 +86,9 @@ gdk4-x11.workspace = true
 x11rb.workspace = true
 # GStreamer, for sounds, loaded at run time (`src/gst.rs`).
 libloading = { workspace = true, optional = true }
-# GIF and WebP (first frame), which GDK cannot decode without gdk-pixbuf loaders;
-# JPEG (and PNG) shrunk to the size a view shows them at.
-image = { workspace = true, features = ["gif", "jpeg", "webp"] }
+# GIF, and WebP with the feature `webp`, which GDK cannot decode without
+# gdk-pixbuf loaders; JPEG (and PNG) shrunk to the size a view shows them at.
+image = { workspace = true, features = ["gif", "jpeg"] }
 pango.workspace = true
 pangocairo.workspace = true
 rustc-hash.workspace = true

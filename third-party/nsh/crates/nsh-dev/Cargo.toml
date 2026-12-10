@@ -14,7 +14,7 @@ workspace = true
 
 [features]
 client = ["dep:tungstenite"]
-server = ["dep:axum", "dep:tokio", "dep:nsh-core"]
+server = ["dep:axum", "dep:tokio", "dep:nsh-core", "dep:futures-util"]
 
 [dependencies]
 dunce.workspace = true
@@ -24,7 +24,8 @@ serde_json.workspace = true
 base64.workspace = true
 nsh-core = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "fs"] }
+futures-util = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "fs", "io-util"] }
 tungstenite = { workspace = true, optional = true }
 
 [dev-dependencies]

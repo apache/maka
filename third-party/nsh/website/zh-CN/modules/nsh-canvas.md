@@ -202,10 +202,10 @@ clearRect(x, y, w, h): void;
 ```ts
 fillText(text: string, x: CanvasNumber, y: CanvasNumber, maxWidth?: number): void;
 strokeText(text: string, x: CanvasNumber, y: CanvasNumber, maxWidth?: number): void;
-measureText(text: string): TextMetrics; // { width: number }
+measureText(text: string): TextMetrics; // { width: number, fontBoundingBoxAscent: number, fontBoundingBoxDescent: number }
 ```
 
-`measureText` 是同步的：它用平台的文本引擎和当前 `font` 测量。只返回 `width`。
+`measureText` 是同步的：它用平台的文本引擎和当前 `font` 测量。它返回 `width`，以及这一行字体在基线上方、下方的高度（单位为点）`fontBoundingBoxAscent`、`fontBoundingBoxDescent`。在浏览器中，这两个高度取自字体本身的度量，而不是对这段文字排版得出，因此来自后备字体的字形不会改变它们。
 
 ```ts
 cx.font = "11px system-ui";
@@ -301,4 +301,4 @@ url.set(URL.createObjectURL(png)); // <Image src={url()} />, or its bytes: await
 
 ## 不支持的功能
 
-不支持像素访问（`getImageData`、`putImageData`）、`filter` 和 SVG 图片。与 HTML Canvas 一样，无效的颜色或字体只会让那一个操作被丢弃。
+不支持像素访问（`getImageData`、`putImageData`）和 `filter`。与 HTML Canvas 一样，无效的颜色或字体只会让那一个操作被丢弃。

@@ -138,6 +138,30 @@ list(move || posts.with(Vec::len), move |at| {
 .flex_1()
 ```
 
+**在行内按行的类型分支。** 行有多种类型时（聊天里的消息、备注和卡片），被复用给另一种类型条目的单元格必须换掉它的视图。在 TSX 中对类型的 `computed` 分支，在 Rust 中用 `when`：只有类型变了才重新创建分支；同类型的新条目原地更新，因为分支在用到的地方读取条目。
+
+```tsx tabs
+// 错误：视图只选一次；滚动后，卡片可能显示成消息。
+{(line) => (line().kind === "card" ? <CardLine line={line} /> : <MessageLine line={line} />)}
+// （在行函数开头写 `const kind = line().kind` 也是同一个问题）
+
+// 正确：类型变了才重新创建，同类型的条目保留原视图。
+{(line) => {
+  const kind = computed(() => line().kind);
+  return <View>{kind() === "card" ? <CardLine line={line} /> : <MessageLine line={line} />}</View>;
+}}
+```
+
+```rust tabs
+// `when` 只在条件翻转时重新创建分支：类型变了才重新创建，同类型的条目保留原视图。
+list(move || lines.with(Vec::len), move |at| {
+    let is_card = move || lines.with(|l| l.get(at.index()).map(|l| l.kind)) == Some(Kind::Card);
+    when(is_card, move || card_line(lines, at)).otherwise(move || message_line(lines, at))
+})
+```
+
+在 TSX 中，不用 `computed`、在三元表达式里直接读 `line().kind` 也能显示正确的视图，但每来一个新条目都会重新创建分支，即使类型相同，滚动时有额外开销。无论哪种写法，首屏都是对的；错误只在单元格被复用后、也就是滚动之后才出现。
+
 各行可以高度不同。在测量之前，列表假定行高为预估尺寸（默认 50 点）；传入接近典型行高的值，滚动条和跳转到远处条目从一开始就会比较准确。
 
 ## 修改数据
@@ -318,7 +342,7 @@ view().flex_1().overflow_hidden().child(
 
 ## 聊天：倒置列表
 
-`inverted` 让列表从末尾开始排版：第 0 项在底部，列表初始滚动到末尾，并在条目变化时保持与末尾的距离。把最新的消息放在最前面；添加消息时插到前面，用 `onLoadMore` 加载更早的消息时追加到后面（倒置列表的"末尾"是顶部）。从一条旧消息打开的聊天用 [`onLoadMoreAtStart`](#在开头加载onloadmoreatstart) 加载更新的消息；设置它后，列表在底部时保持与底部的距离，向上滚动后条目变化时屏幕上的消息保持原位。
+`inverted` 让列表从末尾开始排版：第 0 项在底部，列表初始滚动到末尾，并在条目变化时保持与末尾的距离。把最新的消息放在最前面；添加消息时插到前面，用 `onLoadMore` 加载更早的消息时追加到后面（倒置列表的"末尾"是顶部）。从一条旧消息打开的聊天用 [`onLoadMoreAtStart`](#在开头加载onloadmoreatstart) 加载更新的消息；设置它后，列表在底部时保持与底部的距离，向上滚动后条目变化时屏幕上的消息保持原位，它们下方的消息变高时（回答流式写入最新一条消息）也是如此。
 
 ```tsx tabs
 import { List, mount, signal, Text, View } from "nsh";

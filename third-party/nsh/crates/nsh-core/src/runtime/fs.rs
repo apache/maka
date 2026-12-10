@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::access::{in_root, resolved};
+use crate::access::{fs_roots, in_root, resolved};
 use crate::{
     access::{inside, lexical},
     element::{
@@ -160,9 +160,10 @@ impl Fs {
         options: Option<MakeDirectoryOptions>,
         sys: System,
     ) -> Result<Later<()>, JsError> {
-        let recursive = options.and_then(|o| o.recursive).unwrap_or(false);
+        let recursive = options.as_ref().and_then(|o| o.recursive).unwrap_or(false);
+        let mode = options.and_then(|o| o.mode);
         let grant = grant(&sys, &path, true)?;
-        start(&sys, grant.mkdir(recursive))
+        start(&sys, grant.mkdir(recursive, mode))
     }
 
     /// The entry's metadata, following a symlink.
@@ -293,6 +294,9 @@ impl JsValue for FileData {
 pub(crate) struct MakeDirectoryOptions {
     /// Creates the missing parents too.
     recursive: Option<bool>,
+    /// Permission bits for the new directories (e.g. `0o700`), before the
+    /// process umask, as in Node. Unix only; ignored on Windows and the Web.
+    mode: Option<u32>,
 }
 
 /// `readdir`'s options.
@@ -605,7 +609,7 @@ fn user_file(sys: &System, requested: &Path) -> Option<(PathBuf, PathBuf)> {
 /// A capability-checked path in the host's private virtual filesystem.
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-struct VirtualGrant {
+pub(crate) struct VirtualGrant {
     filesystem: std::sync::Arc<dyn crate::filesystem::FileSystem>,
     relative: String,
     path: String,
@@ -618,7 +622,7 @@ type Grant = VirtualGrant;
 /// by its text (`.` and `..` resolved as written) and the roots' resolved
 /// forms. Operations on links (`lstat`, `readlink`, `exists`, `unlink`,
 /// `rename`, `rmdir`) then act on the last component itself.
-fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
+pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
     let access = &sys.access;
     let roots = if write {
         &access.declared.fs.write
@@ -646,9 +650,9 @@ fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
             let real = folder.join(&name);
             let hosted = access.granted.as_ref().is_none_or(|host| {
                 let roots_of = sys.locals.get::<Roots>();
-                host.fs.read.iter().any(|r| {
+                fs_roots(&host.fs.read).any(|r| {
                     roots_of
-                        .get(sys, r)
+                        .get(sys, &r)
                         .is_some_and(|root| in_root(&real, &root).is_some())
                 })
             });
@@ -673,11 +677,13 @@ fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
         let requested = requested_path(sys, path, &data)?;
         let host: Option<Vec<(PathBuf, PathBuf)>> = access.granted.as_ref().map(|host| {
             let grants = if write { &host.fs.write } else { &host.fs.read };
-            grants.iter().filter_map(|r| roots_of.get(sys, r)).collect()
+            fs_roots(grants)
+                .filter_map(|r| roots_of.get(sys, &r))
+                .collect()
         });
         let mut within = Vec::new();
-        for raw in roots {
-            let Some(root) = roots_of.get(sys, raw) else {
+        for raw in fs_roots(roots) {
+            let Some(root) = roots_of.get(sys, &raw) else {
                 continue;
             };
             let candidate = if requested.is_absolute() {
@@ -1095,15 +1101,20 @@ impl Grant {
         .await
     }
 
-    async fn mkdir(self, recursive: bool) -> Result<(), JsError> {
+    async fn mkdir(self, recursive: bool, mode: Option<u32>) -> Result<(), JsError> {
         blocking(move || {
             self.open(true)
                 .and_then(|(dir, relative)| {
-                    if recursive {
-                        dir.create_dir_all(relative)
-                    } else {
-                        dir.create_dir(relative)
+                    let mut builder = cap_std::fs::DirBuilder::new();
+                    builder.recursive(recursive);
+                    #[cfg(unix)]
+                    if let Some(mode) = mode {
+                        use cap_std::fs::DirBuilderExt as _;
+                        builder.mode(mode & 0o7777);
                     }
+                    #[cfg(not(unix))]
+                    let _ = mode;
+                    dir.create_dir_with(relative, &builder)
                 })
                 .map_err(|e| self.error("create", "mkdir", e))
         })
@@ -1333,7 +1344,8 @@ impl VirtualGrant {
         self.unit(crate::filesystem::FileOperation::Write(bytes), "write")
             .await
     }
-    async fn mkdir(self, recursive: bool) -> Result<(), JsError> {
+    /// The host filesystem has no permission bits to set: `mode` is ignored.
+    async fn mkdir(self, recursive: bool, _mode: Option<u32>) -> Result<(), JsError> {
         self.unit(
             crate::filesystem::FileOperation::Mkdir { recursive },
             "mkdir",

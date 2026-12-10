@@ -410,7 +410,7 @@ third-party/nsh contains NSH initially imported from
 https://github.com/M4n5ter/nsh at revision
 de176695240d550f2b303643b8019146c7989e7f and synchronized with
 https://github.com/longbridge/nsh through revision
-d0b7aff3f29c5b11fe50768da7b8a1e170b57d79.
+79cdf201c902501d60cb01e786373207c05e33af.
 Copyright 2026 Longbridge <https://longbridge.com>.
 Original license texts, the complete source inventory and local integration
 changes are recorded in third-party/nsh/{LICENSE-APACHE,upstream.json,SOURCE.md}.
@@ -428,10 +428,11 @@ is derived from GNOME Adwaita Sans / Inter and distributed under the SIL Open
 Font License 1.1; its original copyright notices and full license text are
 preserved in scripts/rust/licenses/adwaita-sans-ofl.txt.
 
-Maka for iOS also includes Longbridge's nsh-system-controls 0.2.0
-(Apache License 2.0) from https://crates.io/crates/nsh-system-controls/0.2.0.
-The published archive contains LICENSE-APACHE and records upstream revision
-3d984f8e4168a101c70ef0860537c8d8621edae4 in .cargo_vcs_info.json.
+third-party/nsh-system-controls contains nsh-system-controls 0.2.0
+(Apache License 2.0) from https://crates.io/crates/nsh-system-controls/0.2.0
+at revision 3d984f8e4168a101c70ef0860537c8d8621edae4. Original license text,
+finite file provenance and the NSH 0.9 dependency manifest patch are recorded
+in third-party/nsh-system-controls/{LICENSE-APACHE,upstream.json,SOURCE.md}.
 
 async-io timer source (adapted, Apache License 2.0 OR MIT)
 

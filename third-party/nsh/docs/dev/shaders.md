@@ -92,6 +92,14 @@ videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`
   sent; otherwise the node is marked `dirty::SHADER`, and `dirty::ANIMATION` too when the slots' nodes changed.
 - **Mount item.** `MountItem::Shader { id, layer }` (`None`: nothing to draw) carries an `Arc<ShaderLayer>`; the
   platforms keep the `Arc`, nothing is copied per frame.
+- **Pipeline refusal.** Each fill's source assignment gets a process-unique `ShaderLayer::source_revision`.
+  Uniform, scale and pause updates keep it. Only a confirmed backend pipeline refusal reports the node id and
+  revision through `EngineControl::shader_pipeline_refused`. Before delivering `onError` the engine applies pending
+  source changes, and the core checks the current revision and drops duplicates. This rejects late results even
+  if the view returns to the original source or its id is reused. A detached fill waits: if it rejoins the tree
+  with the same source, the core resubmits the refusal for delivery. The app receives an event with a single
+  `message` field (`ShaderErrorEvent` in Rust), not a revision or driver diagnostic. Other shader roles and the surface's
+  shader availability do not change.
 
 ### Uniform packing and animated slots
 
@@ -122,22 +130,22 @@ uniforms) and the render pipelines by source hash (`None` for one the device ref
 warning). A backend opens it the first time a shader is mounted on a surface (Android: on the `NshView`, kept across
 app loads), so an app without shaders opens no device. `Renderer::new` requests a low-power adapter with WebGL 2's
 downlevel limits backend by backend (Linux: GL, then the primary ones; Windows: Direct3D 12, then every backend at
-once; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
+once; Android: the primary ones and GL at once, then GL alone; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
 an adapter that refuses its device gives the next backend its turn; on Windows a software adapter (Direct3D 12's
 WARP, its only one on Haswell's integrated GPUs and in many virtual machines) is tried only from the last entry, where
-a hardware Vulkan or GL adapter sorts ahead of it (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Android a Vulkan adapter whose driver is known to crash the app is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
 
 Neither opening the device nor compiling a pipeline happens on the main thread, where each took tens of
 milliseconds (opening the device about 60 ms on a Mac, a pipeline 7–16 ms):
 
 - **Opening.** `Renderer::open(format, done)` runs `Renderer::new` on a thread of its own and calls `done` there; the
-  backend sends the renderer back to its main thread. macOS and iOS open this way, from the first shader (macOS: or
-  the first page's or dialog's `transitionShader`) mounted. While the device opens, a shader view shows its
-  background and children as they are, a transition starts no run and a page or a dialog comes and goes with its own
-  `animation`, as without a device, but the app is not told there is none: `shaders_unavailable` is reported only
-  once `done` says so. Once it is open, every shader view mounted meanwhile renders, and effects and transitions hide
-  their children as their frames show. Windows, Linux, Android and GPUI still open it with `Renderer::new` when the
-  first shader is mounted.
+  backend sends the renderer back to its main thread. macOS, iOS and Windows open this way when the first shader
+  mounts (on macOS and Windows, also the first page or dialog with a `transitionShader`). While the device opens,
+  a shader view shows its background and children as they are, a transition starts no run and a page or a dialog
+  comes and goes with its own `animation`, as without a device. Only when `done` returns `None` is the app told that
+  shaders are unavailable. Once the device is open, the current layers with work to draw begin rendering. Effects
+  and running transitions hide their children as their frames show. Linux, Android and GPUI still open it with
+  `Renderer::new` when the first shader is mounted.
 - **Pipelines.** A pipeline the cache does not hold is compiled on the renderer's worker thread (one per renderer,
   started with the first pipeline asked for, ended when the renderer drops); the cache marks it compiling, so it is
   asked for once. `ShaderView::render` renders nothing for a view whose pipeline compiles: it stays due
@@ -156,6 +164,11 @@ pass between them.
 
 - **Rendering never waits for the GPU.** Frames are read back asynchronously; a slow GPU drops frames instead of
   stalling the main thread.
+- **A frame's writes.** The built-ins (32 bytes) go inline with the frame and the uniforms as bytes it shares
+  (`frames::Writes`), written into their buffers just before its commands, on whichever thread submits it (Apple's
+  submitting thread), so a frame keeps the values it was encoded with. The view writes the last frame's uniform bytes
+  again in place once no frame on its way holds them and shares them while they stay the same, and an animated slot
+  compares only the words it writes: an animated frame's writes allocate nothing as a rule.
 - **Memory.** The device asks for wgpu's `MemoryUsage` hints: on Direct3D 12 and Vulkan its allocator takes blocks of
   8 MB and more where the default (`Performance`) takes 128 MB, which a few views' targets and read-back buffers never
   fill. Metal and OpenGL do not read the hints. It asks for room for 65,536 live bindings, not wgpu's million, which
@@ -213,9 +226,10 @@ each platform that draws them does it; the others ignore `MountItem::ShaderTrans
 macOS retakes an effect's pictures on the display frame after the core says they changed (`MountItem::ShaderInput`) or
 the platform changed a view in them (`NshView::changed`, `moved`, `redraw_rect`, a scroll view's offset), at most once
 per frame, and only those its program reads (`ShaderState::reads_children`: a screen effect that never calls
-`sample_content` does not picture the surface again when a view in it moves); a transition pictures its children (or its
-running frame) as its `from` when it starts and takes `to` again as its children change. Each picture draws into a
-bitmap context it keeps (`Canvas`), made again only when its size changes. A page's or a dialog's overlay (`NavOverlay`)
+`sample_content` does not picture the surface again when a view in it moves; one already due, like an overlay's `Mark`
+already set, takes no walk up from the view that changed); a transition pictures its children (or its running frame) as
+its `from` when it starts and takes `to` again as its children change. Each picture draws into a bitmap context it
+keeps (`Canvas`), made again only when its size changes. A page's or a dialog's overlay (`NavOverlay`)
 pictures both sides on its first display frame; its live side (the upper one coming, the lower going) again on the next
 three, while AppKit lays out and draws what navigation just showed, and after that only when a view under its host
 changed (`Mark`, set by `ui_changed`, which looks only at the surface the changed view is in). Its run is the shader's
@@ -237,9 +251,10 @@ leaves the change to its own `animation`.
 iOS retakes an effect's pictures on the display frame after the core says they changed (`MountItem::ShaderInput`) or
 the platform changed a view in them (animated values, scrolling, image loads), at most once per frame, and only those
 its program reads (`reads_children`: a screen effect that never calls `sample_content` does not picture the root again
-when a view in it changes); a transition pictures its children (or its running frame) as its `from` when it starts
-and takes `to` again as its children change. Each picture draws into a bitmap context it keeps (`Canvas`), made again
-only when its size changes. `renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
+when a view in it changes; one already due takes no `isDescendantOfView` look at the view that changed); a transition
+pictures its children (or its running frame) as its `from` when it starts and takes `to` again as its children change.
+Each picture draws into a bitmap context it keeps (`Canvas`), made again only when its size changes.
+`renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
 outside any window keeps its pictures due and takes them once a page shows again or the surface moves to a window
 (`Shaders::revisit`). The app usually releases a page or a dialog it removes in the same batch: the mounter keeps the
 page's shader and animation and the picture of what showed from the removal on (`Mounter::remove_hosted`), and a
@@ -369,7 +384,8 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   frame. Screen layers are the root's. A backdrop is the surface's views drawn anew up to the view (`skipped`,
   `past`; the widgets views host, as GTK last drew them, up to it too) after the frame clock paints, again when the
   core marks it or a view that draws behind it changes on the UI thread (`NshView::changed`, `moved`; `behind`: an
-  ancestor or a view before it, not one in it or after it; a shader's own frame only `redraw`s), and given to the
+  ancestor or a view before it, not one in it or after it, told by the two children where their branches meet; a reader
+  already marked for the next painted frame is not looked at; a shader's own frame only `redraw`s), and given to the
   shader when its pixels changed. Pages and dialogs: pictures of the host drawn anew without and with the upper side
   (the same way), through a `NavPainter` on the shader's own transition clock (`start_transition`, backwards when it
   goes) in a layer over the stack or the root; the starting side shows until the first frame. Without a GPU device an

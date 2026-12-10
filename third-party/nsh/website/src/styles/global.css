@@ -149,9 +149,9 @@
   --active-shadow: 0 1px 2px rgb(0 0 0 / 35%);
   --callout-shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 8px 24px -12px rgb(0 0 0 / 45%);
 
-  /* Headings everywhere are set in the banner's Figtree; CJK falls back to the sans stack. */
+  /* One family for headings, prose and controls: the banner's Figtree. CJK falls back to the system faces. */
   --font-display: "Figtree Variable", var(--font-sans);
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Roboto,
+  --font-sans: "Figtree Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Roboto,
     "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, "Cascadia Mono", Consolas, monospace;
 
@@ -186,7 +186,7 @@ html.light {
 
 
   --finish-flat: inset 0 1px 0 #ffffff, inset 0 -1px 0 rgb(0 0 0 / 2.5%), 0 1px 2px rgb(16 20 30 / 5%);
-  --accent-border: #a7cf3f;
+  --accent-border: #8cba22;
 
   --code-bg: #f7f8fa;
   --code-fg: #1d2129;
@@ -226,14 +226,7 @@ html.light {
 }
 /* Over the gallery theme's light tokens, which load after this file. */
 html.light:root {
-  /* The primary button as in dark: one flat citrus with a fine top light,
-     only its edge a touch darker so it holds on white. */
-  --nsh-gallery-primary: #c2ea62;
-  --nsh-gallery-primary-foreground: #13160c;
-  --nsh-gallery-finish-light-background-color: #c2ea62;
-  --nsh-gallery-finish-light-background-image: linear-gradient(180deg, #c2ea62 0%, #c2ea62 100%);
-  --nsh-gallery-finish-light-border-color: rgb(60 90 0 / 45%);
-  --nsh-gallery-finish-light-box-shadow: inset 0 0 0 1px rgb(255 255 255 / 22%), inset 0 1px 1px rgb(255 255 255 / 35%), 0 1px 1px rgb(0 0 0 / 8%);
+  /* The primary button takes the shared theme's light finish: the logo's green as one flat fill. */
   --logo-edge: #3f6606;
   --logo-shine: #d4f178;
   --logo-bead-lo: #1b1e24;
@@ -459,15 +452,17 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   padding: 0 calc(0.65rem - 1px);
   border: 1px solid transparent;
   border-radius: 8px;
-  color: var(--muted-foreground);
-  font-size: 0.8125rem;
-  font-weight: 520;
+  color: color-mix(in srgb, var(--foreground) 72%, var(--muted-foreground));
+  font-size: 0.875rem;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
   text-decoration: none;
   transition: background 140ms ease, color 140ms ease;
 }
 .site-nav__link:hover { background: var(--nav-hover); color: var(--foreground); }
+/* The top nav's current section stays quiet; the sidebar carries the lit selection, so a docs page shows one, not two. */
+.site-nav__link.active { background: var(--nav-active, var(--nav-hover)); color: var(--foreground); font-weight: 600; }
 
 .site-nav__actions { display: flex; align-items: center; gap: 0.25rem; margin-inline-start: auto; }
 
@@ -668,8 +663,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 /* The current page: the important callout's finish (a citrus hairline, a faint tint, a top highlight), so the
    selection reads as a lit surface rather than a grey block. */
 .sidebar-item.active,
-.sidebar-item.active:hover,
-.site-nav__link.active {
+.sidebar-item.active:hover {
   border: 1px solid color-mix(in srgb, var(--important) 25%, transparent);
   background: linear-gradient(
     color-mix(in srgb, var(--important) calc(var(--callout-tint) + 4%), var(--callout-base)),
@@ -790,7 +784,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 .doc-header { margin-bottom: 1.25rem; }
 .doc-header__kicker {
   margin: 0 0 0.75rem;
-  color: var(--faint);
+  color: var(--citrus);
   font: 600 0.68rem/1 var(--font-mono);
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -1386,3 +1380,6 @@ html[lang^="zh"] .page-head h1 { letter-spacing: 0; line-height: 1.2; }
 @media (max-width: 900px) {
   .page-head::before { right: 0; width: 100%; }
 }
+
+/* Figures line up across rows and stay put when a value changes. */
+.prose td, .prose th, table td { font-variant-numeric: tabular-nums; }

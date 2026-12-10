@@ -1,6 +1,6 @@
 // What tab strips and segmented controls look like, shared by the gallery's
 // `Segmented`, its Tabs demo and the website's demos (through `demo.ts`):
-// a sunk track whose selected segment is a thumb standing off it, a pill
+// a flat track whose selected segment is a thumb on it, a pill
 // strip, and an underlined strip whose line travels to the selected tab.
 import type { TextStyle, ViewStyle } from "nsh";
 import { platform, Text, View } from "nsh";
@@ -45,12 +45,11 @@ export interface SegmentedLookOptions {
 }
 
 /**
- * A segmented control's look: a sunk track (`style`, on `Tabs` or a
+ * A segmented control's look: a flat track (`style`, on `Tabs` or a
  * `RadioGroup`) as wide as its labels with a pointer (30 points high,
- * 12-point labels, the thumb's corners 6 and the track's 9), spanning the
+ * 12-point labels, the thumb's corners 6 and the track's 8), spanning the
  * row on a touch screen or with `fill`; the selected segment's thumb,
- * standing off the track in both appearances (`finish.thumb`: white with a
- * soft drop on a light track), as `Tabs`' traveling `indicatorStyle` or as
+ * on the track in the page's color with a soft drop (`finish.thumb`), as `Tabs`' traveling `indicatorStyle` or as
  * a `Radio`'s `checkedStyle` (`thumbStyle`); each segment's props
  * (`segment(state)`: hover, the focus ring, dimmed while disabled) and its
  * label's (`label(selected)`, `count`).
@@ -71,14 +70,11 @@ export function segmentedLook(o?: SegmentedLookOptions) {
         flexDirection: "row",
         alignSelf: spread ? "stretch" : "flex-start",
         padding: inset,
-        borderRadius: pointer ? 9 : 10,
+        // Segments keep the same gap from each other as from the track, so a hovered one never touches the thumb.
+        gap: inset,
+        borderRadius: corner + inset,
         borderCurve: "continuous",
-        // Sunk like the pill bar's, not the switch's track: in dark the track is
-        // raised as the thumb is, which would hide the thumb.
-        backgroundColor: colors.inset,
-        boxShadow: finish.track.boxShadow,
-        borderWidth: 1,
-        borderColor: colors.border,
+        backgroundColor: colors.track,
       };
     },
     /** The thumb as `Tabs`' indicator, which the core springs to the selected tab. */
@@ -135,9 +131,9 @@ export function segmentedLook(o?: SegmentedLookOptions) {
  * ring, dimmed while disabled). Pair each tab with a `TabTitle`.
  */
 export function tabsLook() {
-  // The track's padding and border: a tab is a pill inside them.
+  // The track's padding: a tab is a pill inside it.
   const inset = 3;
-  const inner = controlSize.tabs - 2 * (inset + 1);
+  const inner = controlSize.tabs - 2 * inset;
   return {
     get style(): ViewStyle {
       return {
@@ -146,10 +142,7 @@ export function tabsLook() {
         gap: 2,
         padding: inset,
         borderRadius: controlSize.tabs / 2,
-        borderWidth: 1,
-        borderColor: colors.border,
-        backgroundColor: colors.inset,
-        boxShadow: finish.track.boxShadow,
+        backgroundColor: colors.track,
       };
     },
     get indicatorStyle(): ViewStyle {

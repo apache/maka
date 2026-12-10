@@ -1,13 +1,21 @@
 //! `nsh/host` with the embedding app's `HostChannel`: launch parameters,
 //! events (kept until the app listens, and while no app runs), calls the
 //! host answers at once, later from another thread, with an error, not at
-//! all or that it does not handle, posts, and stopping to listen.
+//! all or that it does not handle, posts, stopping to listen, and events
+//! that come faster than the app handles them.
 
-use std::time::Duration;
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, geometry::px};
-use nsh_engine::{Bundle, Engine, EngineConfig, HostChannel, JsonValue};
+use nsh_engine::{Bundle, Engine, EngineConfig, HostChannel, JsonValue, perf::PerfMonitor};
 use serde_json::json;
 
 use crate::ChannelSink;
@@ -318,4 +326,100 @@ mount(() => <Text>{ready() ? "ready" : "starting"}</Text>);
     drop(engine);
     let took = started.elapsed();
     assert!(took < Duration::from_secs(2), "stopped after {took:?}");
+}
+
+/// An app whose `work` events each take 4–5 ms until the time they carry
+/// (milliseconds since the epoch), and nothing after it, beside a 10 ms
+/// timer that shows how often it ran.
+const WORK: &str = r#"import { mount, signal, Text } from "nsh";
+import { host } from "nsh";
+
+const ticks = signal(0);
+host.on("work", (until: number) => {
+  if (Date.now() >= until) return;
+  const end = Date.now() + 5;
+  while (Date.now() < end) {}
+});
+setInterval(() => ticks.set(ticks() + 1), 10);
+mount(() => <Text>{`ticks ${ticks()}`}</Text>);
+"#;
+
+/// [`WORK`] with nothing that changes on screen: no display frames come one
+/// after another, so the idle collection waits `IDLE_GC_LONGEST` (5 s) at most.
+const WORK_STILL: &str = r#"import { mount, Text } from "nsh";
+import { host } from "nsh";
+
+host.on("work", (until: number) => {
+  if (Date.now() >= until) return;
+  const end = Date.now() + 5;
+  while (Date.now() < end) {}
+});
+mount(() => <Text>still</Text>);
+"#;
+
+/// Sends `work` about every millisecond, about four times as often as
+/// [`WORK`] handles it, so that the engine's queue never empties, until the
+/// returned flag is set; the events are slow until `slow` from now.
+fn work_stream(
+    host: &HostChannel,
+    slow: Duration,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let until = (SystemTime::now() + slow)
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (host, flag) = (host.clone(), stop.clone());
+    let sender = std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            host.send("work", json!(until)).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    (stop, sender)
+}
+
+#[test]
+fn timers_run_and_commit_while_events_come_faster_than_they_are_handled() {
+    let host = HostChannel::new();
+    let (engine, rx) = start(bundle(WORK), &host);
+    wait_for(&rx, &["ticks 1"]);
+    let (stop, sender) = work_stream(&host, Duration::from_millis(900));
+    // The queue fills; what was shown before it did is not counted.
+    std::thread::sleep(Duration::from_millis(200));
+    while rx.try_recv().is_ok() {}
+    let texts = texts_within(&rx, Duration::from_millis(600));
+    stop.store(true, Ordering::Relaxed);
+    sender.join().unwrap();
+    let ticks: HashSet<&String> = texts.iter().filter(|t| t.starts_with("ticks ")).collect();
+    // Taking every queued event before the turn held off the timer and the
+    // commit for as long as the events came.
+    assert!(
+        ticks.len() >= 3,
+        "the timer runs and its text is committed: {texts:?}"
+    );
+    drop(engine);
+}
+
+#[test]
+fn the_idle_collection_still_runs_while_the_queue_never_empties() {
+    let host = HostChannel::new();
+    let (engine, rx) = start(bundle(WORK_STILL), &host);
+    let monitor = Arc::new(PerfMonitor::new());
+    engine.control().set_perf_monitor(Some(monitor.clone()));
+    wait_for(&rx, &["still"]);
+    // The mount made nodes; from now on the engine is never quiet.
+    let (stop, sender) = work_stream(&host, Duration::from_secs(8));
+    let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    while monitor.snapshot().gc.count == 0 && std::time::Instant::now() < deadline {
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+    }
+    // Read while the events still come: once they stop the queue empties.
+    let collected = monitor.snapshot().gc.count;
+    stop.store(true, Ordering::Relaxed);
+    sender.join().unwrap();
+    // `IDLE_GC_LONGEST`: an engine never quiet still collects every 5 s,
+    // which it did only when the queue happened to be empty.
+    assert!(collected > 0, "no collection while the events came");
+    drop(engine);
 }

@@ -12,7 +12,7 @@ use std::borrow::Cow;
 
 use super::{
     cjk::is_cjk,
-    container::{fence_closes, fence_opens, strip_containers},
+    container::{fence_closes, fence_opens, is_blank_line, strip_containers},
     mapped::Source,
 };
 
@@ -152,7 +152,7 @@ fn last_block(source: &str, blank: &mut dyn FnMut(usize)) -> Last {
             .is_some_and(|rest| !rest.contains('$'))
         {
             math = true;
-        } else if line.trim().is_empty() && !open_end {
+        } else if is_blank_line(line) && !open_end {
             // Markers alone on the last line (`- `) are no blank line yet.
             tail = next;
             blank(next);
@@ -169,7 +169,7 @@ fn last_block(source: &str, blank: &mut dyn FnMut(usize)) -> Last {
 /// Whether `line` is the start of a closing fence of `len` characters
 /// `ch`, fewer of them so far.
 fn closer_typed(line: &str, ch: u8, len: usize) -> bool {
-    let rest = line.trim_end();
+    let rest = line.trim_end_matches([' ', '\t']);
     !rest.is_empty() && rest.len() < len && rest.bytes().all(|b| b == ch)
 }
 
@@ -270,7 +270,7 @@ fn cells(row: &str) -> Vec<&str> {
     if row.starts_with('|') {
         out.remove(0);
     }
-    if row.ends_with('|') && row.len() > 1 && !out.is_empty() {
+    if start == row.len() && row.len() > 1 {
         out.pop();
     }
     out
@@ -869,6 +869,36 @@ mod tests {
         // line ends.
         check("Title\n---", "Title");
         check("Title\n---\n", "Title\n---\n");
+    }
+
+    #[test]
+    fn table_headers_ending_in_a_pipe() {
+        use crate::text_view::{Block, MarkdownOptions, Parser};
+
+        let complete = Parser::new();
+        let streaming = Parser::new().options(MarkdownOptions {
+            streaming: true,
+            ..Default::default()
+        });
+        for header in [
+            r"Left | Right\|",
+            r"| Left | Right\|",
+            "Left | Right|",
+            r"Left | Right\\|",
+        ] {
+            let expected = complete.markdown(&format!("{header}\n| --- | --- |"));
+            assert!(matches!(&expected.blocks[..], [Block::Table(t)] if t.head.len() == 2));
+            assert_eq!(
+                streaming.markdown(&format!("{header}\n| --")),
+                expected,
+                "{header}"
+            );
+        }
+        assert_eq!(super::cells(r"\|"), [r"\|"]);
+        assert_eq!(
+            streaming.markdown("\\|\n| --"),
+            complete.markdown("\\|\n| --- |")
+        );
     }
 
     #[test]

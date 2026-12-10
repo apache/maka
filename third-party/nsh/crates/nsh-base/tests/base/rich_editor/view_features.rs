@@ -1702,3 +1702,60 @@ fn continuous_slot_measure_does_not_stall_caret_scrolling() {
     );
     active.store(false, Ordering::Relaxed);
 }
+
+#[test]
+fn replacement_decorations_conceal_and_substitute_rendered_text() {
+    use nsh_base::rich_editor::state::{Decoration, DecorationSet, EditorState, PluginSpec};
+
+    struct SyntaxMask;
+
+    impl PluginSpec for SyntaxMask {
+        fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
+            // Paragraph text "- **hi**" sits at positions 1..9.
+            Some(DecorationSet::create(
+                state.doc(),
+                vec![
+                    Decoration::replace_char(1, '•'),
+                    Decoration::conceal(3, 5),
+                    Decoration::conceal(7, 9),
+                ],
+            ))
+        }
+    }
+
+    let schema = starter::schema();
+    let doc = schema
+        .node_from_json(&json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "- **hi**"}]}
+        ]}))
+        .unwrap();
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(vec![Arc::new(SyntaxMask)]),
+    )
+    .unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    let held = session.clone();
+    let mut app = start_session(move || held.clone(), Os::Linux, false, Idiom::Desktop);
+    app.wait_for("text:• hi").unwrap();
+    assert!(!app.shows("**"), "concealed markdown syntax stays hidden");
+    assert_eq!(doc_text(session.state().doc()), "- **hi**");
+
+    // Clicking on the visible text maps back into source document coordinates
+    // past the replaced bullet and concealed opening syntax.
+    let bounds = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == "• hi"))
+        .expect("rendered paragraph")
+        .bounds;
+    app.press_at(
+        "text:• hi",
+        Point::new(bounds.size.width - px(1.0), px(4.0)),
+    )
+    .unwrap();
+    app.type_text("id:editor", "!").unwrap();
+    assert_eq!(doc_text(session.state().doc()), "- **hi**!");
+}

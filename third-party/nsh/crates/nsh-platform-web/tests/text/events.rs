@@ -204,3 +204,163 @@ fn a_release_reports_its_button_but_not_one_it_cannot_name() {
     // as the primary button.
     assert!(payload(EventKind::MouseUp, json!({ "button": "side" })).is_none());
 }
+
+#[test]
+fn file_drop_classifies_web_links_and_drops_unacceptable_schemes() {
+    let Some((EventKind::FileDrop, EventPayload::FileContents(contents))) = crate::event::file_drop(
+        false,
+        &json!({
+            "mimeTypes": [],
+            "x": 15,
+            "y": 25,
+            "files": [],
+            "links": [
+                "HTTPS://EXAMPLE.COM/cat.png",
+                "javascript:alert(1)",
+                "data:text/plain,hi",
+                "ftp://example.com/a",
+                "file:///tmp/local.txt",
+                "/relative/path",
+                "http://example.org/page",
+            ],
+        }),
+        Vec::new(),
+    ) else {
+        panic!("acceptable web links produce a FileDrop payload");
+    };
+    assert!(contents.uris.is_empty());
+    assert!(contents.files.is_empty());
+    assert!(contents.mime_types.is_empty());
+    assert_eq!(
+        contents.links,
+        ["https://example.com/cat.png", "http://example.org/page"]
+    );
+    assert_eq!(contents.page_position, Some(point(px(15.0), px(25.0))));
+}
+
+#[test]
+fn file_drop_delivers_files_only_when_both_files_and_links_arrive() {
+    let Some((EventKind::FileDrop, EventPayload::FileContents(read_file))) =
+        crate::event::file_drop(
+            false,
+            &json!({
+                "mimeTypes": ["image/png"],
+                "x": 10,
+                "y": 20,
+                "files": [{ "name": "cat.png", "type": "image/png", "size": 3, "read": true }],
+                "links": ["https://example.com/cat.png"],
+            }),
+            vec![b"png".to_vec()],
+        )
+    else {
+        panic!("read file drop produces a FileDrop payload");
+    };
+    assert!(read_file.uris.is_empty());
+    assert_eq!(read_file.mime_types, ["image/png"]);
+    assert_eq!(read_file.files.len(), 1);
+    assert_eq!(read_file.files[0].name, "cat.png");
+    assert_eq!(read_file.files[0].data.bytes(), b"png");
+    assert!(read_file.links.is_empty());
+    assert_eq!(read_file.page_position, Some(point(px(10.0), px(20.0))));
+
+    let Some((EventKind::FileDrop, EventPayload::FileContents(too_large))) =
+        crate::event::file_drop(
+            false,
+            &json!({
+                "mimeTypes": ["application/octet-stream"],
+                "x": 1,
+                "y": 2,
+                "files": [{ "name": "huge.bin", "type": "application/octet-stream", "size": 999999999, "read": false }],
+                "links": ["https://example.com/huge.bin"],
+            }),
+            Vec::new(),
+        )
+    else {
+        panic!("too-large file drop still produces a FileDrop payload");
+    };
+    assert_eq!(too_large.files.len(), 1);
+    assert_eq!(
+        too_large.files[0].status,
+        nsh_core::picker::PickedStatus::TooLarge
+    );
+    assert!(too_large.links.is_empty());
+}
+
+#[test]
+fn file_drop_suppresses_empty_and_rejected_only_drops() {
+    for links in [
+        json!(["javascript:alert(1)"]),
+        json!([
+            "file:///tmp/a.txt",
+            "ftp://example.com/f",
+            "data:text/html,x",
+            "/relative"
+        ]),
+        json!([]),
+    ] {
+        assert!(
+            crate::event::file_drop(
+                false,
+                &json!({ "mimeTypes": [], "x": 10, "y": 20, "files": [], "links": links }),
+                Vec::new(),
+            )
+            .is_none(),
+            "expected no drop event for {links}"
+        );
+        assert_eq!(
+            crate::event::file_drop(
+                false,
+                &json!({
+                    "mimeTypes": [],
+                    "x": 10,
+                    "y": 20,
+                    "files": [],
+                    "links": links,
+                    "entered": true,
+                }),
+                Vec::new(),
+            ),
+            Some((EventKind::FileDragLeave, EventPayload::None)),
+            "expected FileDragLeave for entered rejected drop {links}"
+        );
+    }
+    let Some((EventKind::FileDrop, EventPayload::FileContents(dir))) = crate::event::file_drop(
+        false,
+        &json!({ "mimeTypes": [""], "x": 5, "y": 6, "files": [], "links": [] }),
+        Vec::new(),
+    ) else {
+        panic!("directory-only drop stays dispatched");
+    };
+    assert_eq!(dir.mime_types, [""]);
+    assert!(dir.files.is_empty());
+    assert!(dir.links.is_empty());
+}
+
+#[test]
+fn file_drag_enter_reports_types_only_and_no_links() {
+    let Some((EventKind::FileDragEnter, EventPayload::FileContents(enter_files))) =
+        crate::event::file_drop(
+            true,
+            &json!({
+                "mimeTypes": ["image/png"],
+                "files": [],
+                "links": ["https://example.com/hidden"],
+            }),
+            Vec::new(),
+        )
+    else {
+        panic!("drag enter always produces a FileDragEnter payload");
+    };
+    assert_eq!(enter_files.mime_types, ["image/png"]);
+    assert!(enter_files.links.is_empty());
+    assert!(enter_files.page_position.is_none());
+
+    let Some((EventKind::FileDragEnter, EventPayload::FileContents(enter_links))) =
+        crate::event::file_drop(true, &json!({ "mimeTypes": [], "files": [] }), Vec::new())
+    else {
+        panic!("link drag enter produces a FileDragEnter payload with empty types");
+    };
+    assert!(enter_links.mime_types.is_empty());
+    assert!(enter_links.links.is_empty());
+    assert!(enter_links.page_position.is_none());
+}

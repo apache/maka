@@ -63,6 +63,7 @@ Every command takes `[ENTRY]`: the app's directory (default `.`) or a TSX entry 
 
 - **`nsh build` does not type check.** Only `nsh check` does. `nsh check` does not see what only the bundler knows: text in a `View`, a capabilities typo, a missing asset. Run both on TSX; see [tsx.md](tsx.md#who-reports-what).
 - `nsh check` downloads TypeScript's native compiler once. Offline, pass `--tsc <path>` or set `NSH_TSC`.
+- `nsh check --format json` prints one JSON document on stdout: read the `code`, `file`, `line` and `column` fields instead of parsing terminal lines.
 - `nsh test PATH` with a directory runs `cargo test` for each crate. With a test file, it runs only that file.
 - `.nsh/` is generated and git-ignored: `types/`, `rust/` (runner sources), `out/` (default output). Cargo keeps `target/` and respects `CARGO_TARGET_DIR`; huacnlee/cargo builds under `~/.cargo/targets/` and still puts the binaries in `target/`.
 - Every command refreshes `.nsh/types` to the `nsh` you run.

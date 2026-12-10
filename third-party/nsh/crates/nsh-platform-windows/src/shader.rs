@@ -1,7 +1,7 @@
 //! Shader views: the layer [`MountItem::Shader`](nsh_core::MountItem)
 //! mounts on a view, rendered by `nsh_engine::shader` and drawn as a bitmap.
 //!
-//! The surface opens the GPU device the first time a shader is mounted
+//! The surface opens the GPU device off the UI thread the first time a shader is mounted
 //! ([`Surface::shader_renderer`]). Each shader view renders on the
 //! surface's frame ticker ([`Surface::on_draw_frame`]) while it has a frame
 //! to render or collect ([`ShaderView::wants_frame`]: its uniforms, size or
@@ -45,7 +45,7 @@
 //! their two sides through a [`NavItem`] hosted over the stack (the root
 //! for a dialog), `crate::navigation`'s.
 //!
-//! Without a GPU device ([`Surface::shader_renderer`] has none) a view
+//! While the device opens, or without one, a view
 //! shows its background and children: an effect draws its children as
 //! they are, a transition starts no run, and a page or a dialog comes with
 //! its own motion.
@@ -551,16 +551,39 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
         (reads, unseen)
     };
     if backdrop {
-        let mut readers = surface.backdrop_readers.borrow_mut();
-        readers.retain(crate::view::WeakView::is_alive);
-        if !readers.iter().any(|r| r.ptr_eq(&target)) {
-            readers.push(target.downgrade());
-        }
+        track_reader(&mut surface.backdrop_readers.borrow_mut(), &target);
     }
     if !unseen {
         target.changed();
     }
     tick(&target);
+}
+
+/// Uses the current layer, including any uniforms or pictures changed while
+/// opening. A removed layer and a transition skipped at mount stay that way.
+pub(crate) fn renderer_opened(surface: &Surface, view: &NshView, renderer: &Rc<Renderer>) {
+    let (backdrop, effect) = {
+        let mut state = view.state_mut();
+        let Some(shader) = state.shader.as_mut().filter(|s| s.view.layer().is_some()) else {
+            return;
+        };
+        shader.renderer = Some(renderer.clone());
+        (shader.reads(ShaderInput::Backdrop), shader.replaces())
+    };
+    if backdrop {
+        track_reader(&mut surface.backdrop_readers.borrow_mut(), view);
+    }
+    if backdrop || effect {
+        view.changed();
+    }
+    tick(view);
+}
+
+fn track_reader(readers: &mut Vec<crate::view::WeakView>, view: &NshView) {
+    readers.retain(crate::view::WeakView::is_alive);
+    if !readers.iter().any(|r| r.ptr_eq(view)) {
+        readers.push(view.downgrade());
+    }
 }
 
 /// The values of the layer's animated slots. Called while the animation
@@ -577,7 +600,7 @@ pub(crate) fn set_args(view: &NshView, values: &[(u16, AnimationValue)]) {
     for &(slot, value) in values {
         shader.view.set_slot(slot, value);
     }
-    if !shader.ticking && !shader.hidden && shader.view.wants_frame() {
+    if shader.renderer.is_some() && !shader.ticking && !shader.hidden && shader.view.wants_frame() {
         drop(state);
         PENDING.with(|p| p.borrow_mut().push(view.clone()));
     }
@@ -883,6 +906,7 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
     let scale = surface.scale();
     let draw = {
         let mut state = view.state_mut();
+        let id = state.id;
         let frame_size = state.frame.size;
         let Some(shader) = state.shader.as_mut() else {
             return Next::Done;
@@ -899,7 +923,14 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
             nsh_engine::shader::SizeChange::Collapsed
         );
         let now = Instant::now();
-        let new = shader.view.render(&renderer, now);
+        let new = shader
+            .view
+            .render_with_refusal(&renderer, now, &mut |revision| {
+                surface.control(|control| control.shader_pipeline_refused(id, revision));
+            });
+        if let Some(revision) = shader.view.take_first_frame() {
+            surface.control(|control| control.shader_first_frame(id, revision));
+        }
         let ended = had_transition && !shader.view.has_transition();
         if collapsed {
             *shader.drawn.get_mut() = None;
@@ -1218,10 +1249,7 @@ pub(crate) fn attached(view: &NshView) {
     if let Some(surface) = surface
         && let Ok(mut readers) = surface.backdrop_readers.try_borrow_mut()
     {
-        readers.retain(crate::view::WeakView::is_alive);
-        if !readers.iter().any(|r| r.ptr_eq(view)) {
-            readers.push(view.downgrade());
-        }
+        track_reader(&mut readers, view);
     }
     view.with_children(|children| {
         for child in children {
@@ -1463,15 +1491,14 @@ struct NavPaint {
 impl NavItem {
     /// `layer` over `lower` and `upper` (recordings in the host's points)
     /// for `duration` from now, `nsh.progress` from 1 to 0 when it goes
-    /// (`reverse`); `None` without a GPU device.
+    /// (`reverse`).
     pub(crate) fn new(
-        surface: &Surface,
+        renderer: Rc<Renderer>,
         layer: &ShaderLayer,
         (lower, upper): (ID2D1Image, ID2D1Image),
         duration: Duration,
         reverse: bool,
-    ) -> Option<Self> {
-        let renderer = surface.shader_renderer()?;
+    ) -> Self {
         // The pictures cover the host's box.
         let layer = layer.clone().with_overflow(Points::ZERO);
         let mut view = ShaderView::default();
@@ -1482,7 +1509,7 @@ impl NavItem {
         } else {
             view.start_transition(duration, now);
         }
-        Some(Self {
+        Self {
             lower,
             upper,
             generation: crate::gfx::generation(),
@@ -1493,7 +1520,7 @@ impl NavItem {
                 given: false,
                 drawn: None,
             }),
-        })
+        }
     }
 }
 
@@ -1763,6 +1790,94 @@ mod tests {
         assert!(!effect(&surface.root.state()));
     }
 
+    #[test]
+    fn opening_starts_only_current_layers_and_does_not_replay_a_transition() {
+        let surface = Surface::new(Default::default());
+        let deleted = mount(&surface, 2, ShaderRole::Effect);
+        apply(&surface, &[MountItem::Delete { id: 2 }]);
+        let layer = layer(ShaderRole::Fill);
+        for id in 100..200 {
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Shader {
+                        id,
+                        layer: Some(layer.clone()),
+                    },
+                    MountItem::Delete { id },
+                ],
+            );
+        }
+        assert!(
+            surface
+                .mounter
+                .borrow()
+                .views
+                .try_shader_views()
+                .unwrap()
+                .is_empty()
+        );
+        let current = mount(&surface, 2, ShaderRole::Fill);
+        let removed = mount(&surface, 4, ShaderRole::Effect);
+        set(&surface, &removed, None);
+        mount(&surface, 6, ShaderRole::Screen);
+        let transition = mount(&surface, 8, ShaderRole::Transition);
+        start_transition(&surface, &transition, Duration::from_secs(1));
+        let latest = fill(0.5, 0.0).unwrap();
+        set(&surface, &current, Some(latest.clone()));
+        let reader = mount(&surface, 10, ShaderRole::Fill);
+        let source =
+            Shader::compile("fn shade(uv: vec2f) -> vec4f { return sample_backdrop(uv); }")
+                .expect("a backdrop reader");
+        set(
+            &surface,
+            &reader,
+            Some(Arc::new(ShaderLayer::new(source, &[], &mut Vec::new()))),
+        );
+        assert!(backdrop_areas(&surface).is_empty());
+        assert!(surface.backdrop_readers.borrow().is_empty());
+        let ticking = |v: &NshView| v.state().shader.as_ref().unwrap().ticking;
+        assert!(!ticking(&current));
+        assert!(!effect(&surface.root.state()));
+        let _ = surface.take_damage();
+
+        let available = surface.wait_for_shader_renderer();
+        assert_eq!(effect(&surface.root.state()), available);
+        assert_eq!(ticking(&current), available);
+        assert_eq!(
+            surface
+                .backdrop_readers
+                .borrow()
+                .iter()
+                .any(|r| r.ptr_eq(&reader)),
+            available
+        );
+        assert!(
+            !current.is_queued_in(surface.root.id()),
+            "no stale fill paint"
+        );
+        let state = current.state();
+        let current_layer = state.shader.as_ref().unwrap().view.layer().unwrap();
+        assert!(Arc::ptr_eq(current_layer, &latest));
+        for view in [deleted, removed] {
+            assert!(view.state().shader.as_ref().unwrap().renderer.is_none());
+        }
+        assert!(!ticking(&transition));
+        assert!(
+            !transition
+                .state()
+                .shader
+                .as_ref()
+                .unwrap()
+                .view
+                .has_transition()
+        );
+    }
+
     /// A transition whose shared texture could not be opened shows what it
     /// started from, not its children, until its first frame read back.
     #[test]
@@ -2001,6 +2116,7 @@ mod tests {
         .unwrap();
         // Window stays hidden -> `!in_sight_on(&surface, &view)`.
         let view = mount(&surface, 4, ShaderRole::Transition);
+        let has_renderer = surface.wait_for_shader_renderer();
         {
             let mut s = view.state_mut();
             let shader = s.shader.as_mut().expect("shader state");
@@ -2022,12 +2138,7 @@ mod tests {
         );
         // When a GPU shader renderer is available, also verify `tick(&view)`
         // registers a real deadline with the surface scheduler.
-        if view
-            .state()
-            .shader
-            .as_ref()
-            .is_some_and(|s| s.renderer.is_some())
-        {
+        if has_renderer {
             {
                 let mut s = view.state_mut();
                 let shader = s.shader.as_mut().unwrap();
@@ -2119,11 +2230,7 @@ mod tests {
             ],
         );
         let view = surface.view(12).expect("shader view");
-        let has_renderer = view
-            .state()
-            .shader
-            .as_ref()
-            .is_some_and(|s| s.renderer.is_some());
+        let has_renderer = surface.wait_for_shader_renderer();
 
         // 1. Exercise real `presence::screen_seen()` path: locking the session
         // keeps the window `WS_VISIBLE` with its swap chain intact while

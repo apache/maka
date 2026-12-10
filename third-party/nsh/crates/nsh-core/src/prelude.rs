@@ -12,6 +12,7 @@ pub use crate::element::{
     Align,
     Animated,
     AnimatedNode,
+    AnimatedRef,
     AnimatedValue,
     Animation,
     AnimationOutput,
@@ -182,6 +183,7 @@ pub use crate::element::{
     ScrollEvent,
     Scrollable,
     Selection,
+    ShaderErrorEvent,
     ShaderView,
     SharedString,
     SheetDetent,
@@ -270,7 +272,6 @@ pub use crate::element::{
     load_sound,
 };
 #[allow(deprecated)]
-pub use crate::element::{Modal, Screen, Stack};
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::element::{background, blocking};
 /// The app's host ([`crate::host_channel`]; TS: `nsh`'s `host`).
@@ -311,6 +312,3 @@ pub use crate::{
     i18n::{add_translations, available_locales, set_locale},
     t,
 };
-
-#[allow(deprecated)]
-pub use crate::element::{VirtualList, virtual_list};

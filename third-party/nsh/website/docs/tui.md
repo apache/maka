@@ -107,7 +107,8 @@ Ctrl, the key to press there (`⌃O` for `mod+o`).
 `onKeyUp` (a Rust view's `on_key_down` / `on_key_up`) report a `KeyEvent` whose `key` is the logical key the
 terminal names (`a`, `A`, `ArrowLeft`, `Enter`), with the modifiers the terminal reports and the `repeat` flag.
 `code` is always empty: a terminal reports no hardware key identity, and the host never derives one from the
-character a key types. `defaultPrevented` is the capture rule's (`capture_keys`) decision, matched on the same
+character a key types. `timestamp` is when the host read the key, on the clock of its touches: a terminal sends no
+time with its input, so a delay before the host read it stays in it. `defaultPrevented` is the capture rule's (`capture_keys`) decision, matched on the same
 canonical shortcuts as the app's keymap; a captured key is marked and runs none of the terminal's defaults,
 while listeners still hear it. The app's own shortcuts keep their priority, and a text field or the Minibuffer
 keeps its keys. A dialog (`Modal`) is the keyboard boundary, while a sheet is an overlay in the same window,

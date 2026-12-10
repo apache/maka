@@ -610,22 +610,41 @@ impl ClassSpec {
                 params: m
                     .params
                     .iter()
-                    .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
-                    .collect(),
-                returns: m.returns.map(|ts| ts(&mut types)),
-                is_async: m.call.is_async(),
-                overloads: m
-                    .overloads
-                    .iter()
-                    .map(|o| {
-                        let params = o
-                            .params
-                            .iter()
-                            .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
-                            .collect();
-                        (params, o.returns.map(|ts| ts(&mut types)))
+                    .map(|(n, ts, optional)| {
+                        (
+                            *n,
+                            if crate::element::DECLARATIONS {
+                                ts(&mut types)
+                            } else {
+                                String::new()
+                            },
+                            *optional,
+                        )
                     })
                     .collect(),
+                returns: m.returns.map(|ts| {
+                    if crate::element::DECLARATIONS {
+                        ts(&mut types)
+                    } else {
+                        String::new()
+                    }
+                }),
+                is_async: m.call.is_async(),
+                overloads: if crate::element::DECLARATIONS {
+                    m.overloads
+                        .iter()
+                        .map(|o| {
+                            let params = o
+                                .params
+                                .iter()
+                                .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
+                                .collect();
+                            (params, o.returns.map(|ts| ts(&mut types)))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             })
             .collect();
         Self {

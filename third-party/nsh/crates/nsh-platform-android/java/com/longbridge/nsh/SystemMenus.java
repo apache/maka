@@ -590,6 +590,11 @@ final class SystemMenus {
     /** Rasterized icons by document and size: a menu reopened draws the same ones. */
     private static final LruCache<String, Bitmap> BITMAPS = new LruCache<>(64);
 
+    /** Drops the rasterized icons ({@link Caches}): an open menu keeps its own, the next one draws them again. */
+    static void clearCaches() {
+        BITMAPS.evictAll();
+    }
+
     /**
      * The SVG {@code svg} drawn with its shorter side {@code px} pixels long;
      * null when it is no SVG or SVGs are not built in.

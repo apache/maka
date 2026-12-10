@@ -378,8 +378,9 @@ export function splitButtonLook(kind: Live<ButtonKind> = "primary", o?: ButtonLo
         },
       };
     },
+    // A short, soft seam inset from the edges, so the two halves read as one button rather than two boxes.
     get divider(): ViewStyle {
-      return { width: 1, backgroundColor: shade(0.22) };
+      return { width: 1, marginVertical: 8, borderRadius: 1, backgroundColor: shade(0.14) };
     },
   };
 }

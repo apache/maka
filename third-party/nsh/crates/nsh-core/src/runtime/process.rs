@@ -41,7 +41,8 @@ impl Process {
     /// Runs `command` (granted by capabilities.process.execute; no shell)
     /// and captures up to 8 MiB per stream, with a default 30-second
     /// deadline. A child's environment is PATH, HOME, USERPROFILE,
-    /// SystemRoot, TEMP, TMP, TMPDIR, LANG and LC_* from the host, plus the
+    /// SystemRoot, TEMP, TMP, TMPDIR, LANG, LC_*, APPDATA, LOCALAPPDATA,
+    /// PATHEXT, ComSpec and ProgramFiles from the host, plus the
     /// names capabilities.process.env grants; never the whole host
     /// environment. Every failure rejects: a command
     /// capabilities.process.execute does not grant (or a `cwd` outside
@@ -450,7 +451,10 @@ mod native {
     const MAX_STDIN: usize = 1024 * 1024;
     /// Host variables every child gets; others only when
     /// `capabilities.process.env` grants them. Names match regardless of
-    /// case; `LC_*` are included too.
+    /// case; `LC_*` are included too. The Windows names are system folders
+    /// and lookup settings, not user secrets: without `APPDATA` and
+    /// `LOCALAPPDATA`, CLIs installed by npm or mise lose their config and
+    /// data directories and fail as if they were not installed.
     const CHILD_ENV: &[&str] = &[
         "PATH",
         "HOME",
@@ -460,6 +464,11 @@ mod native {
         "TMP",
         "TMPDIR",
         "LANG",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PATHEXT",
+        "COMSPEC",
+        "PROGRAMFILES",
     ];
 
     pub(super) enum Input {

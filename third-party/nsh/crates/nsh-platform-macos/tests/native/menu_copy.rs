@@ -1,8 +1,9 @@
-//! The Edit menu's Copy, Cut and Paste chosen with the mouse (an action
-//! sent to an NSH view, no key-down in flight) run the bindings their keys
-//! have where the focus is, as Cmd+C does when pressed: a focused table
-//! copies its cells (#4177). The items are enabled only when something
-//! takes them; a text field keeps its own Copy.
+//! The Edit menu's Copy, Cut, Paste, Undo and Redo chosen with the mouse
+//! (an action sent to an NSH view, no key-down in flight) run the bindings
+//! their keys have where the focus is, as Cmd+C does when pressed: a
+//! focused table copies its cells (#4177), a focused canvas undoes its own
+//! history (#5140). The items are enabled only when something takes them;
+//! a text field keeps its own Copy.
 
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -14,18 +15,27 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, runtime::Bool, sel},
     objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSMenuItem, NSTextView,
-        NSView, NSWindow, NSWindowStyleMask,
+        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSMenuItem, NSResponder,
+        NSTextView, NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString},
+    objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    },
 };
 
 static COPIES: AtomicUsize = AtomicUsize::new(0);
 static PASTES: AtomicUsize = AtomicUsize::new(0);
+static UNDOS: AtomicUsize = AtomicUsize::new(0);
+static REDOS: AtomicUsize = AtomicUsize::new(0);
 
 #[component]
 fn Fixture() -> impl IntoElement {
-    for (key, count) in [("mod+c", &COPIES), ("mod+v", &PASTES)] {
+    for (key, count) in [
+        ("mod+c", &COPIES),
+        ("mod+v", &PASTES),
+        ("mod+z", &UNDOS),
+        ("mod+shift+z", &REDOS),
+    ] {
         on_key_with(
             key,
             KeyOptions {
@@ -74,8 +84,10 @@ fn find(view: &NSView) -> Option<Retained<NSView>> {
     view.subviews().iter().find_map(|child| find(&child))
 }
 
-/// Whether `target` enables a menu item of `action`, as the menu asks it.
+/// Whether a menu item of `action` is enabled with `target` focused, as
+/// the menu asks it.
 fn enables(target: &NSView, action: platform::objc2::runtime::Sel) -> bool {
+    use platform::objc2::Message;
     let mtm = MainThreadMarker::new().unwrap();
     // SAFETY: a new item with a valid selector, on the main thread.
     let item = unsafe {
@@ -86,9 +98,22 @@ fn enables(target: &NSView, action: platform::objc2::runtime::Sel) -> bool {
             &NSString::new(),
         )
     };
-    // SAFETY: NSH's views answer `validateMenuItem:` with a BOOL.
-    let enabled: Bool = unsafe { msg_send![target, validateMenuItem: &*item] };
-    enabled.as_bool()
+    // As AppKit validates an item without a target: the first responder up
+    // the chain from `target` that answers the action decides.
+    let mut next: Option<Retained<NSResponder>> = Some(target.retain().into_super());
+    while let Some(responder) = next {
+        if responder.respondsToSelector(action) {
+            if !responder.respondsToSelector(sel!(validateMenuItem:)) {
+                return true;
+            }
+            // SAFETY: NSMenuItemValidation answers with a BOOL.
+            let enabled: Bool = unsafe { msg_send![&*responder, validateMenuItem: &*item] };
+            return enabled.as_bool();
+        }
+        // SAFETY: AppKit's responder chain, read on the main thread.
+        next = unsafe { responder.nextResponder() };
+    }
+    false
 }
 
 /// Chooses a menu command for `target`: its action, with no key pressed.
@@ -103,6 +128,8 @@ fn choose(app: &NSApplication, target: &NSView, action: platform::objc2::runtime
 pub(super) fn run() {
     COPIES.store(0, Ordering::SeqCst);
     PASTES.store(0, Ordering::SeqCst);
+    UNDOS.store(0, Ordering::SeqCst);
+    REDOS.store(0, Ordering::SeqCst);
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -158,6 +185,20 @@ pub(super) fn run() {
     assert_eq!(COPIES.load(Ordering::SeqCst), 1);
     assert_eq!(PASTES.load(Ordering::SeqCst), 1);
 
+    // Undo and Redo reach the view's own history (#5140), not only a text
+    // field's undo manager.
+    assert!(enables(&root, sel!(undo:)), "Undo enabled by its binding");
+    assert!(enables(&root, sel!(redo:)), "Redo enabled by its binding");
+    choose(&app, &root, sel!(undo:));
+    assert_eq!(UNDOS.load(Ordering::SeqCst), 1, "menu Undo fires mod+z");
+    choose(&app, &root, sel!(redo:));
+    assert_eq!(
+        REDOS.load(Ordering::SeqCst),
+        1,
+        "menu Redo fires mod+shift+z"
+    );
+    assert_eq!(UNDOS.load(Ordering::SeqCst), 1, "Redo is not Undo");
+
     // A text field has the focus: its own Copy, not the app's binding
     // (`When::NotEditing`).
     let field = NSTextView::initWithFrame(NSTextView::alloc(mtm), host.bounds());
@@ -171,6 +212,37 @@ pub(super) fn run() {
     );
     // The root asked while the field has the focus: the binding is off.
     assert!(!enables(&root, sel!(copy:)), "no binding while editing");
+    // The field's edits undo through the window's undo manager, past the
+    // root's Undo: the app's binding stays off.
+    field.setAllowsUndo(true);
+    let typed = NSString::from_str("typed");
+    // NSNotFound: at the selection, as the input system types.
+    let at = platform::objc2_foundation::NSRange::new(isize::MAX as usize, 0);
+    // SAFETY: NSTextInputClient's insertion, typed into the focused field.
+    let (): () = unsafe { msg_send![&*field, insertText: &*typed, replacementRange: at] };
+    assert!(
+        !field.respondsToSelector(sel!(undo:)),
+        "the field leaves Undo to the responders above it"
+    );
+    assert!(
+        enables(&field, sel!(undo:)),
+        "the field's Undo stays enabled"
+    );
+    // The menu's Undo, sent up the focused field's responder chain (the
+    // window is not key in a locked session, so not through `sendAction`).
+    // SAFETY: a standard action sent up the field's chain.
+    assert!(unsafe { field.tryToPerform_with(sel!(undo:), None) });
+    pump(100);
+    assert_eq!(
+        field.string().to_string(),
+        "",
+        "menu Undo undoes the field's typing"
+    );
+    assert_eq!(
+        UNDOS.load(Ordering::SeqCst),
+        1,
+        "a focused field keeps its own Undo"
+    );
 
     surface.stop();
     window.close();

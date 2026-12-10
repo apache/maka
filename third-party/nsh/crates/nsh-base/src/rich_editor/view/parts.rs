@@ -73,13 +73,17 @@ pub struct RichEditorClasses {
     /// A node a node selection holds (after its node's classes).
     #[prop(skip_none)]
     pub selected_node: Option<SharedString>,
-    /// The marker of a list's item (`•`, `◦`, `▪` by depth, or `1.`, `a.`, `i.`), for
-    /// lists whose node spec's `extra.listMarker` is `"bullet"` or
-    /// `"ordered"`: placed in the indent before the item, its end against
-    /// it (in the list's indent, the list's node classes', as a browser
-    /// indents `ul`).
+    /// The marker of a bulleted list's item (`•`, `◦`, `▪` by depth), for
+    /// lists whose node spec's `extra.listMarker` is `"bullet"`: placed in
+    /// the indent before the item, its end against it (in the list's
+    /// indent, the list's node classes', as a browser indents `ul`).
     #[prop(skip_none)]
-    pub list_marker: Option<SharedString>,
+    pub bullet_marker: Option<SharedString>,
+    /// The marker of a numbered list's item (`1.`, `a.`, `i.` by depth),
+    /// for lists whose node spec's `extra.listMarker` is `"ordered"`,
+    /// placed as `bulletMarker`.
+    #[prop(skip_none)]
+    pub ordered_marker: Option<SharedString>,
     /// Over each cell a cell selection holds (the theme's selection
     /// color by default).
     #[prop(skip_none)]
@@ -159,9 +163,12 @@ pub struct RichEditorStyles {
     /// A node a node selection holds.
     #[prop(skip_none)]
     pub selected_node: Option<PartStyle>,
-    /// The marker of a list's item.
+    /// The marker of a bulleted list's item.
     #[prop(skip_none)]
-    pub list_marker: Option<PartStyle>,
+    pub bullet_marker: Option<PartStyle>,
+    /// The marker of a numbered list's item.
+    #[prop(skip_none)]
+    pub ordered_marker: Option<PartStyle>,
     /// Over a selected cell.
     #[prop(skip_none)]
     pub selected_cell: Option<PartStyle>,
@@ -232,7 +239,8 @@ pub(crate) enum Part {
     Placeholder,
     Composition,
     SelectedNode,
-    ListMarker,
+    BulletMarker,
+    OrderedMarker,
     GapCursor,
     DropCursor,
     TaskCheckbox,
@@ -257,7 +265,8 @@ impl RichEditorClasses {
             Part::Placeholder => self.placeholder.as_ref(),
             Part::Composition => self.composition.as_ref(),
             Part::SelectedNode => self.selected_node.as_ref(),
-            Part::ListMarker => self.list_marker.as_ref(),
+            Part::BulletMarker => self.bullet_marker.as_ref(),
+            Part::OrderedMarker => self.ordered_marker.as_ref(),
             Part::GapCursor => self.gap_cursor.as_ref(),
             Part::DropCursor => self.drop_cursor.as_ref(),
             Part::TaskCheckbox => self.task_checkbox.as_ref(),
@@ -296,7 +305,8 @@ impl RichEditorStyles {
             Part::Placeholder => &self.placeholder,
             Part::Composition => &self.composition,
             Part::SelectedNode => &self.selected_node,
-            Part::ListMarker => &self.list_marker,
+            Part::BulletMarker => &self.bullet_marker,
+            Part::OrderedMarker => &self.ordered_marker,
             Part::GapCursor => &self.gap_cursor,
             Part::DropCursor => &self.drop_cursor,
             Part::TaskCheckbox => &self.task_checkbox,

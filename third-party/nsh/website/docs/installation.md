@@ -186,6 +186,8 @@ nsh upgrade
 
 It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. What NSH keeps in its home (`~/.nsh` by default, the same directory) stays: installed nshm (`nshms`), their shared builds (`builds`) and a `--source` checkout (`source`). Running the install script again keeps them too. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
 
+An app written for an older version may need changes. The [upgrade guide](https://nsh.dev/releases/upgrade) lists the Breaking Changes of every stable release, with their replacements: read each version after the one the app was on.
+
 ### Updating from 0.7.x on macOS
 
 On macOS, `nsh update` in 0.7.1 and 0.7.2 puts the new release in `~/nsh` instead of `~/.nsh` ([#4002](https://github.com/longbridge/nsh/issues/4002)): `nsh` is then not found, because `~/.local/bin/nsh` still points into `~/.nsh`. The update runs the old `nsh`'s updater, so the new release cannot prevent it. Move the distribution back; the command does nothing when `~/.nsh` exists or `~/nsh` holds no `nsh`:

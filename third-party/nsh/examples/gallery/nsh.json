@@ -6,7 +6,14 @@
   "schemes": [
     "nsh-gallery"
   ],
-  "icon": "icon.png",
+  "icon": {
+    "macos": "icon-macos.png",
+    "ios": "icon.png",
+    "android": "icon.png",
+    "windows": "icon.png",
+    "linux": "icon.png",
+    "web": "icon.png"
+  },
   "appearance": "system",
   "window": {
     "title": "Gallery",

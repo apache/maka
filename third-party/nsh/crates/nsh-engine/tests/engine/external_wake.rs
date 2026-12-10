@@ -3,6 +3,8 @@
 //! one of the host's callbacks (a WebSocket message through wasm-bindgen)
 //! calls the wake set with `LocalEngine::set_wake` exactly once, and the
 //! next pump runs it. What a pump wakes itself it runs, without a wake.
+//! A pump's rounds each handle what was queued when they began, so what
+//! handling keeps sending waits for a turn, and what they leave wakes.
 
 use std::{
     cell::RefCell,
@@ -14,8 +16,11 @@ use std::{
 };
 
 use crossbeam_channel::Receiver;
-use nsh_core::{ApproxTextEngine, MountBatch, MountItem, element::Root, prelude::*};
-use nsh_engine::{App, EngineConfig, EngineContext, LocalEngine};
+use nsh_core::{
+    ApproxTextEngine, EventKind, EventPayload, MountBatch, MountItem, NodeId, element::Root,
+    prelude::*,
+};
+use nsh_engine::{App, EngineConfig, EngineContext, EngineControl, LocalEngine};
 use tokio::sync::oneshot;
 
 use crate::ChannelSink;
@@ -26,6 +31,9 @@ thread_local! {
     static MESSAGE: RefCell<Option<oneshot::Receiver<String>>> = const { RefCell::new(None) };
     /// What a task's destructor read from this engine's context.
     static RELEASED: RefCell<Option<Arc<Mutex<Option<&'static str>>>>> = const { RefCell::new(None) };
+    /// The engine's control and the view a press goes to, for the press
+    /// listener to press it again.
+    static AGAIN: RefCell<Option<(EngineControl, NodeId)>> = const { RefCell::new(None) };
 }
 
 /// The host value one engine was given, read again when a task drops.
@@ -241,4 +249,153 @@ fn installing_external_wake_announces_a_task_woken_before_installation() {
         "running the queued task adds no redundant wake"
     );
     assert!(!engine.needs_pump(), "the queued work is drained");
+}
+
+/// Holds each request's events for the test to answer later, as a test's
+/// stubbed route answers from the host's callbacks (#4702).
+#[derive(Default)]
+struct HeldNetwork(Arc<Mutex<Vec<nsh_engine::FetchEvents>>>);
+
+struct HeldTask;
+
+impl nsh_engine::FetchTask for HeldTask {
+    fn send(&mut self, _: Vec<u8>) {}
+    fn finish(&mut self) {}
+    fn pause(&mut self, _: bool) {}
+    fn cancel(self: Box<Self>) {}
+}
+
+impl nsh_engine::Network for HeldNetwork {
+    fn fetch(
+        &self,
+        _: nsh_engine::HttpRequest,
+        events: nsh_engine::FetchEvents,
+    ) -> Box<dyn nsh_engine::FetchTask> {
+        self.0.lock().unwrap().push(events);
+        Box::new(HeldTask)
+    }
+}
+
+#[component]
+fn Fetching() -> impl IntoElement {
+    let shown = signal(String::from("waiting"));
+    spawn(async move {
+        if let Ok(response) = fetch("https://example.com/answer").await {
+            shown.set(String::from_utf8_lossy(&response.body).into_owned());
+        }
+    });
+    text(move || shown.get())
+}
+
+#[test]
+fn a_response_arriving_outside_a_pump_wakes_the_host() {
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        network: Some(Arc::new(HeldNetwork(held.clone()))),
+        ..EngineConfig::new(App::Rust(Root::of::<Fetching>()))
+    };
+    let mut engine = LocalEngine::start(config, ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counted = wakes.clone();
+    engine.set_wake(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    engine.pump();
+    engine.pump();
+    assert_eq!(texts(&rx).last().map(String::as_str), Some("waiting"));
+    let mut events = held
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("the request reached the network");
+    // Nothing is due; the response comes from the host's callback.
+    let before = wakes.load(Ordering::SeqCst);
+    events(nsh_engine::FetchEvent::Head(nsh_engine::HttpHead {
+        status: 200,
+        ..Default::default()
+    }));
+    events(nsh_engine::FetchEvent::Data(b"answered".to_vec()));
+    events(nsh_engine::FetchEvent::End);
+    assert!(
+        wakes.load(Ordering::SeqCst) > before,
+        "the host learns the response arrived"
+    );
+    engine.pump();
+    assert_eq!(texts(&rx).last().map(String::as_str), Some("answered"));
+}
+
+/// Presses the test's pump runs before the listener stops pressing again.
+const PRESSES: u32 = 64;
+
+/// Each press presses the view again (until [`PRESSES`]), as input that
+/// keeps coming does: a drain that waits for an empty queue would handle
+/// them all before it turns.
+#[component]
+fn PressesAgain() -> impl IntoElement {
+    let shown = signal(0u32);
+    let count = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    view()
+        .flex_1()
+        .on_press(move |_: &()| {
+            let n = count.get() + 1;
+            count.set(n);
+            shown.set(n);
+            if n < PRESSES {
+                AGAIN.with(|again| {
+                    if let Some((control, id)) = &*again.borrow() {
+                        control.dispatch_event(*id, EventKind::Press, EventPayload::None);
+                    }
+                });
+            }
+        })
+        .child(text(move || shown.get().to_string()))
+}
+
+#[test]
+fn a_pump_round_handles_what_was_queued_then_turns() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = EngineConfig::new(App::Rust(Root::of::<PressesAgain>()));
+    let mut engine = LocalEngine::start(config, ApproxTextEngine, ChannelSink(tx)).unwrap();
+    // Every batch the start sent, so none is left for the pumps' texts.
+    let first: Vec<MountItem> = rx.try_iter().flat_map(|batch| batch.items).collect();
+    let pressable = first
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the view listens to presses");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counted = wakes.clone();
+    engine.set_wake(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    AGAIN.with(|again| *again.borrow_mut() = Some((engine.control(), pressable)));
+    engine
+        .control()
+        .dispatch_event(pressable, EventKind::Press, EventPayload::None);
+    engine.pump();
+    // Each of the pump's four rounds handles the one press queued when it
+    // began and commits it; the press its listener sent waits for the next.
+    let mut shown = texts(&rx);
+    assert_eq!(shown, ["1", "2", "3", "4"]);
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "the press the rounds left asks for a pump"
+    );
+    // The next pumps go on in order, four presses each, every one committed.
+    for _ in 1..PRESSES / 4 {
+        engine.pump();
+        shown.extend(texts(&rx));
+    }
+    let expected: Vec<String> = (1..=PRESSES).map(|n| n.to_string()).collect();
+    assert_eq!(shown, expected);
+    // Nothing is left: a pump asks for no other.
+    let before = wakes.load(Ordering::SeqCst);
+    engine.pump();
+    assert!(texts(&rx).is_empty());
+    assert_eq!(wakes.load(Ordering::SeqCst), before);
+    AGAIN.with(|again| *again.borrow_mut() = None);
 }

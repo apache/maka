@@ -189,6 +189,13 @@ pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
             );
         }
     }
+    // The app here builds its nshm against the new nsh: in the
+    // background, before its next `nsh run`.
+    if let Ok(dir) = std::env::current_dir().and_then(|cwd| {
+        crate::nshm::app_dir(&cwd).map_err(|e| std::io::Error::other(e.to_string()))
+    }) {
+        crate::rust_app::spawn_prebuild(&exe, &dir);
+    }
     Ok(())
 }
 

@@ -106,6 +106,8 @@ pub(crate) const WM_NSH_SYSKEYDOWN: u32 = WM_APP + 13;
 /// bar, its borders), which [`root_proc`] passes on: beyond the surface's
 /// view, where its overlays' popups show ([`crate::popup`]).
 const WM_NSH_ROOT_PRESS: u32 = WM_APP + 14;
+/// The worker published this surface's shader device. No payload crosses the window.
+pub(crate) const WM_NSH_SHADER_READY: u32 = WM_APP + 15;
 
 /// How often the ticker asks for the compositor again while nothing
 /// composes ([`Ticker`]): frames resume within this once it does.
@@ -127,8 +129,8 @@ struct WindowData {
     tracking: Cell<crate::chrome::Tracking>,
     /// Buttons held (capture is released when none is).
     buttons: Cell<u8>,
-    /// The last press, for double-click counting: time (ms), point, count.
-    last_press: Cell<(u32, (i32, i32), u32)>,
+    /// The last mouse press, for double-click counting.
+    last_press: Cell<Option<MousePress>>,
     /// A high surrogate waiting for its low half (`WM_CHAR`).
     surrogate: Cell<u16>,
     /// The Alt key combination just handled: its `WM_SYSCHAR` (Alt+Return
@@ -261,7 +263,7 @@ pub(crate) fn create(
         top_level: parent.is_none(),
         tracking: Cell::new(crate::chrome::Tracking::default()),
         buttons: Cell::new(0),
-        last_press: Cell::new((0, (0, 0), 0)),
+        last_press: Cell::new(None),
         surrogate: Cell::new(0),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
@@ -382,7 +384,7 @@ pub(crate) fn create_app_window(
         top_level: false,
         tracking: Cell::new(crate::chrome::Tracking::default()),
         buttons: Cell::new(0),
-        last_press: Cell::new((0, (0, 0), 0)),
+        last_press: Cell::new(None),
         surrogate: Cell::new(0),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
@@ -942,6 +944,26 @@ pub(crate) fn wake(hwnd: isize) {
     }
 }
 
+/// Wakes a shader device's owning window independently of the engine queue.
+/// A sent notification does not use a posted-message slot.
+pub(crate) fn wake_shader(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd as *mut _);
+    // SAFETY: a pointer-free notification to the owning process. A send from
+    // the worker returns immediately. An inline no-device completion can enter
+    // the window procedure here, so the sent form only arms a one-shot timer.
+    unsafe {
+        if let Err(error) = PostMessageW(Some(hwnd), WM_NSH_SHADER_READY, WPARAM(0), LPARAM(0))
+            && error.code() == windows::Win32::Foundation::ERROR_NOT_ENOUGH_QUOTA.to_hresult()
+            && let Err(error) = SendNotifyMessageW(hwnd, WM_NSH_SHADER_READY, WPARAM(1), LPARAM(0))
+        {
+            log::debug!("shader: cannot notify the window of its device: {error}");
+        }
+    }
+}
+
 /// Fills the window's client area with its background: before the first
 /// frame, and as it is resized. Windows composites and animates a window
 /// that has not painted yet with its default light surface, which flashes
@@ -1135,7 +1157,7 @@ pub(crate) fn run_loop() -> i32 {
 /// [`WM_NSH_KEYDOWN`] / [`WM_NSH_SYSKEYDOWN`]) describes: its virtual key,
 /// the scan code and extended bit (`crate::keyboard` makes the physical
 /// key of them), the message's previous-key-state bit as an auto-repeat,
-/// and whether it came as a system (Alt) key.
+/// whether it came as a system (Alt) key, and the message's time.
 fn key_event(msg: u32, wparam: WPARAM, lparam: LPARAM) -> KeyEvent {
     let bits = lparam.0 as usize;
     let down = matches!(
@@ -1153,6 +1175,8 @@ fn key_event(msg: u32, wparam: WPARAM, lparam: LPARAM) -> KeyEvent {
         // A `WM_KEY*` message from the queue went through the caller's
         // `TranslateMessage`; its private, captured form did not.
         translated: matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP),
+        // SAFETY: a plain query; the message being dispatched is this one.
+        time: Some(unsafe { GetMessageTime() } as u32),
     }
 }
 
@@ -1475,6 +1499,22 @@ fn handle(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
+    if msg == WM_NSH_SHADER_READY {
+        if wparam.0 == 0 {
+            surface.shader_ready();
+        } else {
+            // A sent message can interrupt a call holding a view's state.
+            // A one-shot thread timer returns to the ordinary message loop
+            // without needing a free slot in the posted-message queue.
+            let weak = Rc::downgrade(surface);
+            crate::input::after_ms(0, move || {
+                if let Some(surface) = weak.upgrade() {
+                    surface.shader_ready();
+                }
+            });
+        }
+        return Some(LRESULT(0));
+    }
     if surface.testing() && users_pointer(msg) {
         return None;
     }
@@ -1629,7 +1669,7 @@ fn handle(
             return crate::chrome::nc_hit_test(surface, hwnd, lparam);
         }
         WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP
-        | WM_NCLBUTTONDBLCLK => {
+        | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK => {
             return crate::chrome::nc_mouse(surface, hwnd, msg, wparam, lparam);
         }
         WM_NCACTIVATE if data.top_level || data.window.is_some() => {
@@ -1743,6 +1783,10 @@ fn handle(
         WM_TIMER if crate::chrome::recheck_timer(surface, hwnd, wparam.0) => {
             return Some(LRESULT(0));
         }
+        WM_TIMER if wparam.0 == crate::surface::RETRY_TIMER => {
+            surface.retry_timer_fired();
+            return Some(LRESULT(0));
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
         | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
@@ -1754,7 +1798,7 @@ fn handle(
                 unsafe { SetCapture(hwnd) };
             }
             data.buttons.set(data.buttons.get() | (1 << button));
-            let clicks = count_clicks(data, lparam);
+            let clicks = count_clicks(data, button, lparam);
             let (x, y) = point(lparam);
             // The window takes the keyboard when clicked (an embedded
             // child window does not get it by itself), unless a web view
@@ -1970,7 +2014,6 @@ fn window_api(
             let attrs = shell.attrs();
             let scale = dpi(hwnd) as f32 / 96.0;
             let (l, t, r, b) = frame_extents(hwnd);
-            crate::chrome::nc_max_size(hwnd, info);
             let (min, max) = crate::shell::track_sizes(&attrs, scale, (l + r, t + b));
             match min {
                 Some((x, y)) => info.ptMinTrackSize = POINT { x, y },
@@ -1987,6 +2030,12 @@ fn window_api(
                 info.ptMaxTrackSize = POINT { x, y };
             }
             Some(Some(LRESULT(0)))
+        }
+        WM_WINDOWPOSCHANGING => {
+            // SAFETY: `lparam` is the system's proposed WINDOWPOS for this window.
+            let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+            crate::chrome::fit_maximized_frame(hwnd, pos);
+            None
         }
         WM_SIZING => {
             let attrs = shell.attrs();
@@ -2012,10 +2061,10 @@ fn window_api(
                 };
                 Some(LRESULT(1))
             });
-            if attrs.frameless()
+            if attrs.custom_caption()
                 && let Some(id) = data.window
             {
-                crate::app_window::prepare_resize(surface, id, *rect);
+                crate::app_window::prepare_resize(surface, id, *rect, attrs.frameless());
             }
             result
         }
@@ -2359,7 +2408,39 @@ fn button_of(msg: u32, wparam: WPARAM) -> u8 {
     }
 }
 
-fn count_clicks(data: &WindowData, lparam: LPARAM) -> u32 {
+#[derive(Clone, Copy)]
+struct MousePress {
+    button: u8,
+    time: u32,
+    point: (i32, i32),
+    count: u32,
+}
+
+fn next_press(
+    last: Option<MousePress>,
+    button: u8,
+    time: u32,
+    point: (i32, i32),
+    max_ms: u32,
+    max_offset: (i32, i32),
+) -> MousePress {
+    let count = last
+        .filter(|last| {
+            button == last.button
+                && time.wrapping_sub(last.time) <= max_ms
+                && (point.0 - last.point.0).abs() <= max_offset.0
+                && (point.1 - last.point.1).abs() <= max_offset.1
+        })
+        .map_or(1, |last| last.count + 1);
+    MousePress {
+        button,
+        time,
+        point,
+        count,
+    }
+}
+
+fn count_clicks(data: &WindowData, button: u8, lparam: LPARAM) -> u32 {
     // SAFETY: plain system queries.
     let (time, max_ms, max_x, max_y) = unsafe {
         (
@@ -2370,15 +2451,16 @@ fn count_clicks(data: &WindowData, lparam: LPARAM) -> u32 {
         )
     };
     let p = (lo(lparam.0), hi(lparam.0));
-    let (last, lp, count) = data.last_press.get();
-    let near = (p.0 - lp.0).abs() <= max_x / 2 && (p.1 - lp.1).abs() <= max_y / 2;
-    let clicks = if near && time.wrapping_sub(last) <= max_ms {
-        count + 1
-    } else {
-        1
-    };
-    data.last_press.set((time, p, clicks));
-    clicks
+    let press = next_press(
+        data.last_press.get(),
+        button,
+        time,
+        p,
+        max_ms,
+        (max_x / 2, max_y / 2),
+    );
+    data.last_press.set(Some(press));
+    press.count
 }
 
 /// The mouse buttons a mouse message's `wparam` holds (`MK_LBUTTON`,
@@ -3553,6 +3635,26 @@ mod tests {
         assert!(!activation_active(WPARAM(
             (1 << 16) | WA_CLICKACTIVE as usize
         )));
+    }
+
+    #[test]
+    fn click_count_only_continues_for_the_same_button_within_the_interval() {
+        let left = button_of(WM_LBUTTONDOWN, WPARAM(0));
+        for (msg, elapsed, expected) in [
+            (WM_MBUTTONDOWN, 1, 1),
+            (WM_RBUTTONDOWN, 1, 1),
+            (WM_LBUTTONDOWN, 500, 2),
+            (WM_LBUTTONDOWN, 501, 1),
+        ] {
+            let press = |last, button, time| next_press(last, button, time, (0, 0), 500, (2, 2));
+            let first = press(None, button_of(msg, WPARAM(0)), 0);
+            let second = press(Some(first), left, elapsed);
+            assert_eq!(
+                (first.count, second.count),
+                (1, expected),
+                "{msg:#x}, {elapsed} ms"
+            );
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@
     "compactShort": [[4, "万"], [8, "億"], [12, "兆"]],
     "compactLong": []
   },
+  "currencies": {"AFN": ["AFN", "؋"], "ARS": ["ARS", "$"], "AUD": ["A$", "$"], "BRL": "R$", "CAD": ["CA$", "$"], "CHF": ["CHF", "Fr."], "CLP": ["CLP", "$"], "CNY": ["元", "￥"], "COP": ["COP", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": "£", "HKD": ["HK$", "$"], "IDR": ["IDR", "Rp"], "ILS": "₪", "INR": "₹", "JPY": "￥", "KRW": "₩", "MXN": ["MX$", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["NZ$", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["SGD", "$"], "THB": ["THB", "฿"], "TRY": ["TRY", "₺"], "TWD": ["NT$", "$"], "UAH": ["UAH", "₴"], "USD": "$", "VND": "₫", "ZAR": ["ZAR", "R"]},
   "dates": {
     "hour12": false,
     "padHour24": false,

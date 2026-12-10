@@ -239,6 +239,10 @@ pub(crate) struct KeyEvent {
     /// [`crate::window::WM_NSH_SYSKEYDOWN`]) and for input synthesized
     /// inside the backend, which queued nothing.
     pub(crate) translated: bool,
+    /// When the message was posted (`GetMessageTime`: `GetTickCount`'s
+    /// milliseconds), or `None` for input the backend made, timed when
+    /// reported ([`Surface::event_time`](crate::surface::Surface::event_time)).
+    pub(crate) time: Option<u32>,
 }
 
 #[cfg(any(test, feature = "terminal"))]
@@ -254,6 +258,7 @@ impl KeyEvent {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         }
     }
 }
@@ -331,6 +336,13 @@ pub(crate) struct Input {
     hover_tracked: RefCell<FxHashSet<NodeId>>,
     /// Views listening to mouse motion; other apps skip the extra hit test.
     mouse_tracked: RefCell<FxHashSet<NodeId>>,
+    /// Views marked `windowDrag` (on), `windowControl` or `windowResize`
+    /// ([`window_part`]). Without any, asking what part of the frame the
+    /// pointer is over (`WM_NCHITTEST`, on every mouse move) picks nothing.
+    /// A deleted view's id stays until a view made with that id is told of
+    /// its props, or the app stops: a stale one only costs the hit test it
+    /// would have saved.
+    window_parts: RefCell<FxHashSet<NodeId>>,
     /// Views that are hovered now.
     hovered: RefCell<Vec<NshView>>,
     /// The link of a text the mouse is over, with its text view
@@ -630,6 +642,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.wheel_listener.borrow_mut().clear();
     input.hover_tracked.borrow_mut().clear();
     input.mouse_tracked.borrow_mut().clear();
+    input.window_parts.borrow_mut().clear();
     input.hovered.borrow_mut().clear();
     input.link_hovered.borrow_mut().take();
     input.hover_item.borrow_mut().take();
@@ -856,7 +869,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
                 // unloading a pulled list never fires `Refresh` or starts a
                 // glide while clamping rubber-banded state back to limits.
                 match std::mem::replace(&mut p.mode, Mode::Free) {
-                    Mode::Pan(pan_view) => pan_end(surface, &pan_view, &p, false),
+                    Mode::Pan(pan_view) => pan_end(surface, &pan_view, &p, false, false),
                     Mode::Scroll(scroll_view, _) | Mode::Thumb(scroll_view, _) => {
                         crate::scroll::cancel_input(surface, &scroll_view);
                     }
@@ -1050,9 +1063,19 @@ pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
 }
 
 /// The view's props changed.
-pub(crate) fn props_changed(_surface: &Rc<Surface>, _view: &NshView) {
+pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
     // `pointerEvents`, `hitSlop` and `delayLongPress` are
     // read from the state when a pointer goes down.
+    let marks = {
+        let p = &view.state().props;
+        p.window_drag == Some(true) || p.window_control.is_some() || p.window_resize.is_some()
+    };
+    let mut parts = surface.input.window_parts.borrow_mut();
+    if marks {
+        parts.insert(view.id());
+    } else {
+        parts.remove(&view.id());
+    }
 }
 
 /// The view's style changed.
@@ -1091,7 +1114,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
                 }
                 if *block && let Mode::Pan(view) = &p.mode {
                     let view = view.clone();
-                    pan_end(surface, &view, p, false);
+                    pan_end(surface, &view, p, false, false);
                     p.mode = Mode::Free;
                 }
             }
@@ -1126,10 +1149,12 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::NotAllowed => Cursor::NotAllowed,
         // Nor zoom cursors.
         C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
-        C::ColResize => Cursor::ResizeEw,
-        C::RowResize => Cursor::ResizeNs,
-        C::NwseResize => Cursor::ResizeNwse,
-        C::NeswResize => Cursor::ResizeNesw,
+        // Nor single-arrow or barred resize cursors: each resize cursor
+        // shows its axis's double arrow.
+        C::ColResize | C::EwResize | C::EResize | C::WResize => Cursor::ResizeEw,
+        C::RowResize | C::NsResize | C::NResize | C::SResize => Cursor::ResizeNs,
+        C::NwseResize | C::NwResize | C::SeResize => Cursor::ResizeNwse,
+        C::NeswResize | C::NeResize | C::SwResize => Cursor::ResizeNesw,
         C::None => Cursor::Hidden,
     })
 }
@@ -1224,6 +1249,11 @@ pub(crate) fn drag_view(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
 }
 
 fn window_part_at(surface: &Surface, x: f32, y: f32) -> Option<(NshView, WindowPart)> {
+    // No view marks a part of the frame: nothing to find, and no hit test
+    // (`WM_NCHITTEST` asks on every mouse move).
+    if surface.input.window_parts.borrow().is_empty() {
+        return None;
+    }
     let hit = pick(&surface.input_root(), x, y, true)?;
     if hit.item.is_some() {
         return None;
@@ -1329,9 +1359,10 @@ pub(crate) fn show_context_menu(surface: &Rc<Surface>, view: &NshView) -> bool {
 /// menu, but where its selectable view, or a view between them, listens
 /// ([`nsh_core::input::context_menu_target`], as on Linux and macOS; the
 /// listener's menu acts on that view's selection: [`menu_area`]).
-fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
+/// Returns `true` when a view or edit menu handled the click.
+pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) -> bool {
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
-        return;
+        return false;
     };
     surface.chrome.context_area.take();
     let mut views = Vec::new();
@@ -1366,6 +1397,7 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
             );
             let id = v.state().id;
             surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+            true
         }
         Some(nsh_core::input::ContextMenuTarget::Dismiss(i)) => {
             // Outside the open overlays: it only closes them.
@@ -1378,9 +1410,11 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
             );
             let id = views[i].state().id;
             surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+            true
         }
         Some(nsh_core::input::ContextMenuTarget::Field(i)) => {
             crate::text_input::context_menu(surface, &views[i], None);
+            true
         }
         Some(nsh_core::input::ContextMenuTarget::EditMenu(i)) => {
             // Text in a selectable view has the area's menu.
@@ -1389,8 +1423,9 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
                 Some(area) => crate::selectable_view::context_menu(surface, &area),
                 None => crate::text::context_menu(surface, v),
             }
+            true
         }
-        None => {}
+        None => false,
     }
 }
 
@@ -1885,9 +1920,12 @@ fn focusable(state: &ViewState) -> bool {
 fn collect_stops(view: &NshView, out: &mut Vec<NshView>) {
     let skipped = |view: &NshView| {
         let s = view.state();
+        // A disabled view takes everything in it out of the order, as a
+        // browser's disabled `fieldset` does (#4612).
         s.style.hidden
             || s.concealed
             || (s.kind != ViewKind::Input && s.props.pointer_events == PointerEvents::None)
+            || s.props.accessibility.state.disabled
     };
     let order = input::tab_order(
         view.clone(),
@@ -1905,6 +1943,8 @@ fn collect_stops(view: &NshView, out: &mut Vec<NshView>) {
             return false;
         }
         if view.kind() == ViewKind::Input {
+            // A field in a `display: none` view has no area, as a custom stop
+            // there has none (`keyboard::has_area`).
             crate::keyboard::has_area(view) && focusable(&view.state())
         } else {
             crate::keyboard::is_stop(view)
@@ -2478,7 +2518,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
         Mode::TwoFinger => end_two_finger(surface),
         Mode::Pan(view) => {
             pan_move(surface, &view, p.x - p.start.0, p.y - p.start.1);
-            pan_end(surface, &view, &p, true);
+            pan_end(surface, &view, &p, true, cancelled);
         }
         Mode::Scroll(view, _) => {
             let (vx, vy) = p.velocity.velocity();
@@ -2719,16 +2759,55 @@ fn released_inside(view: &NshView, x: f32, y: f32) -> bool {
 
 // --- Pans ---------------------------------------------------------------------------
 
-fn pan_payload(surface: &Surface, id: NodeId, p: &Pointer, t: (f32, f32)) -> EventPayload {
+fn pan_payload(
+    surface: &Surface,
+    id: NodeId,
+    p: &Pointer,
+    t: (f32, f32),
+    cancelled: bool,
+) -> EventPayload {
     let (value_x, value_y) = surface.anim.borrow().pan_values(id);
-    let v = p.velocity.velocity();
-    EventPayload::Pan {
-        origin: point(Points(p.start.0), Points(p.start.1)),
-        translation: point(Points(t.0), Points(t.1)),
-        velocity_x: v.0,
-        velocity_y: v.1,
-        value_x: value_x.map(Points),
-        value_y: value_y.map(Points),
+    pan_event(
+        p.start,
+        t,
+        p.velocity.velocity(),
+        value_x,
+        value_y,
+        cancelled,
+    )
+}
+
+fn pan_event(
+    origin: (f32, f32),
+    translation: (f32, f32),
+    velocity: (f32, f32),
+    value_x: Option<f32>,
+    value_y: Option<f32>,
+    cancelled: bool,
+) -> EventPayload {
+    let origin = point(Points(origin.0), Points(origin.1));
+    let translation = point(Points(translation.0), Points(translation.1));
+    let (velocity_x, velocity_y) = velocity;
+    let value_x = value_x.map(Points);
+    let value_y = value_y.map(Points);
+    if cancelled {
+        EventPayload::PanCancelled {
+            origin,
+            translation,
+            velocity_x,
+            velocity_y,
+            value_x,
+            value_y,
+        }
+    } else {
+        EventPayload::Pan {
+            origin,
+            translation,
+            velocity_x,
+            velocity_y,
+            value_x,
+            value_y,
+        }
     }
 }
 
@@ -2739,7 +2818,7 @@ fn pan_start(surface: &Rc<Surface>, view: &NshView, p: &Pointer) {
     };
     surface.anim.borrow_mut().pan_began(id);
     if events.contains(EventKind::PanStart) {
-        let payload = pan_payload(surface, id, p, (0.0, 0.0));
+        let payload = pan_payload(surface, id, p, (0.0, 0.0), false);
         surface.event(id, EventKind::PanStart, payload);
     }
 }
@@ -2753,7 +2832,7 @@ fn pan_move(surface: &Rc<Surface>, view: &NshView, tx: f32, ty: f32) {
 
 /// Reports the end of a pan (`write`: the values may be written now; not
 /// while a batch is applied).
-fn pan_end(surface: &Rc<Surface>, view: &NshView, p: &Pointer, write: bool) {
+fn pan_end(surface: &Rc<Surface>, view: &NshView, p: &Pointer, write: bool, cancelled: bool) {
     let (id, events) = {
         let s = view.state();
         (s.id, s.events)
@@ -2763,7 +2842,7 @@ fn pan_end(surface: &Rc<Surface>, view: &NshView, p: &Pointer, write: bool) {
     }
     if events.contains(EventKind::PanEnd) {
         let t = (p.x - p.start.0, p.y - p.start.1);
-        let payload = pan_payload(surface, id, p, t);
+        let payload = pan_payload(surface, id, p, t, cancelled);
         surface.event(id, EventKind::PanEnd, payload);
     }
 }
@@ -2881,7 +2960,7 @@ fn start_two_finger(surface: &Rc<Surface>, p: &mut Pointer) -> bool {
         release_pressed(surface, q);
     }
     match std::mem::replace(&mut o.mode, Mode::TwoFinger) {
-        Mode::Pan(pan) => pan_end(surface, &pan, &o, true),
+        Mode::Pan(pan) => pan_end(surface, &pan, &o, true, false),
         Mode::Scroll(scroll, _) => crate::scroll::drag_end(surface, &scroll, 0.0, 0.0),
         _ => {}
     }
@@ -3472,6 +3551,33 @@ fn check_touchpad(surface: &Rc<Surface>, ms: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cancelled_pan_reports_cancellation_with_its_final_values() {
+        let payload = pan_event(
+            (12.0, 30.0),
+            (4.0, 150.0),
+            (0.0, 900.0),
+            None,
+            Some(150.0),
+            true,
+        );
+        assert_eq!(
+            payload,
+            EventPayload::PanCancelled {
+                origin: point(Points(12.0), Points(30.0)),
+                translation: point(Points(4.0), Points(150.0)),
+                velocity_x: 0.0,
+                velocity_y: 900.0,
+                value_x: None,
+                value_y: Some(Points(150.0)),
+            }
+        );
+        assert!(matches!(
+            pan_event((0.0, 0.0), (1.0, 2.0), (3.0, 4.0), None, None, false),
+            EventPayload::Pan { .. }
+        ));
+    }
+
     use nsh_core::{Bounds, EdgeInsets, Points, TransformKind};
 
     use super::*;
@@ -4504,9 +4610,11 @@ mod tests {
             rect(0.0, 0.0, 200.0, 40.0),
         );
         bar.state_mut().props.window_drag = Some(true);
+        props_changed(&surface, &bar);
         let child = view(&bar, 4, ViewKind::View, rect(10.0, 5.0, 50.0, 30.0));
         let excluded = view(&bar, 6, ViewKind::View, rect(70.0, 5.0, 50.0, 30.0));
         excluded.state_mut().props.window_drag = Some(false);
+        props_changed(&surface, &excluded);
         let button = view(&bar, 8, ViewKind::View, rect(130.0, 5.0, 50.0, 30.0));
         button.state_mut().events.set(EventKind::Press, true);
 
@@ -4517,6 +4625,60 @@ mod tests {
         assert_eq!(drag_view(&surface, 80.0, 15.0), None);
         assert_eq!(window_part(&surface, 140.0, 15.0), None);
         assert_eq!(drag_view(&surface, 140.0, 15.0), None);
+    }
+
+    /// The hit test for the window's parts runs only while a view marks one
+    /// (`props_changed`, as the mounter tells it each view's props).
+    #[test]
+    fn window_parts_are_looked_for_only_while_a_view_marks_one() {
+        use nsh_core::desktop::{ResizeEdge, WindowControl};
+
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 100.0);
+        let bar = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 40.0),
+        );
+        assert!(surface.input.window_parts.borrow().is_empty());
+        assert_eq!(window_part(&surface, 5.0, 5.0), None);
+
+        // Marked, but not told: the views are not looked at.
+        bar.state_mut().props.window_drag = Some(true);
+        assert_eq!(window_part(&surface, 5.0, 5.0), None);
+        props_changed(&surface, &bar);
+        assert_eq!(window_part(&surface, 5.0, 5.0), Some(WindowPart::Drag));
+
+        bar.state_mut().props.window_drag = None;
+        bar.state_mut().props.window_control = Some(WindowControl::Close);
+        props_changed(&surface, &bar);
+        assert_eq!(
+            window_part(&surface, 5.0, 5.0),
+            Some(WindowPart::Control(WindowControl::Close))
+        );
+
+        bar.state_mut().props.window_control = None;
+        bar.state_mut().props.window_resize = Some(ResizeEdge::Top);
+        props_changed(&surface, &bar);
+        assert_eq!(
+            window_part(&surface, 5.0, 5.0),
+            Some(WindowPart::Resize(ResizeEdge::Top))
+        );
+
+        // `windowDrag: false` only stops a search: nothing to look for.
+        bar.state_mut().props.window_resize = None;
+        bar.state_mut().props.window_drag = Some(false);
+        props_changed(&surface, &bar);
+        assert!(surface.input.window_parts.borrow().is_empty());
+        assert_eq!(window_part(&surface, 5.0, 5.0), None);
+
+        // A view marked, then the app stopped: its views are gone.
+        bar.state_mut().props.window_drag = Some(true);
+        props_changed(&surface, &bar);
+        assert!(!surface.input.window_parts.borrow().is_empty());
+        reset(&surface);
+        assert!(surface.input.window_parts.borrow().is_empty());
     }
 
     #[test]

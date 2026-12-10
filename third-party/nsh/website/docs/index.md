@@ -23,7 +23,7 @@ Native in NSH has two layers: the platform's foundations, and the platform's int
 | iOS | UIKit | CoreText | The system's text fields and text views |
 | Android | Android views | `StaticLayout` | `EditText` |
 | macOS | AppKit, Core Animation | CoreText | `NSTextField`, `NSTextView` |
-| Windows | Win32 windows drawn with Direct2D | DirectWrite | NSH's editor, with the system's input methods (IMM32) |
+| Windows | Win32 windows drawn with Direct2D | DirectWrite | Windows' windowless RichEdit, with the system's input methods (IMM32, TSF) |
 | Linux | GTK 4 | Pango | GTK's `Text` and `TextView` |
 | Web | HTML elements styled with CSS | The browser's fonts | The browser's inputs |
 

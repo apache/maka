@@ -253,7 +253,8 @@ dynamic(move || if wide.get() { two_columns() } else { one_column() })
 - `spawn(async move { .. })` runs on the engine thread as today and is owned by the current owner: it is cancelled
   when the owner goes. Async code writes signals directly; `WeakComponent`, `this.update(..)` and `Updated` go.
 - `set_timeout`, `set_interval`, `request_animation_frame`, `timer(..).await`, `next_frame().await`: free functions,
-  owned the same way. Dropping the returned handle still cancels early.
+  owned the same way. Each frame wait has its own answer. A loop reuses a slot delivered on the previous frame
+  once the earlier answer was dropped; an answer still held keeps its own timestamp.
 - `resource(source, fetcher)` (TS: `resource`): a render effect reads the source and spawns the load, whose task the
   next run (or the owner's disposal) drops, cancelling what it awaited; the value, error and state are signals, and
   which load counts is `nsh_core::resource::Runs`, the JS face's too.
@@ -280,6 +281,10 @@ bindings, and pushes `Op`s into a queue the core applies, exactly as JS's ops ar
 3. A prop from JS writes the prop's signal in the same way.
 4. Releasing the host disposes the component's owner: its bindings, its tasks and timers, its back listeners and its
    child components.
+
+A Rust signal write replaces the value in its existing allocation when the graph is its only owner. A write inside
+a `with` read uses separate storage so the reader keeps the value it started with. A shader view's bound attributes
+still resolve together, but setting a uniform edits that member in the resolving attribute set, without copying its siblings.
 
 What leaves the core: `render_components`, `MAX_RENDERS`, `Expanded`, `reconcile_children` / `reconcile_node` /
 `reconcile_raw`, `Attrs::changes`, `ListConfig::changes`, per-render handler tables, `RenderReads` and the scans for

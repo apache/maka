@@ -4,6 +4,8 @@
 //! space places the caret with the caret's menu. The menu leaves out what
 //! cannot apply.
 
+use nsh_testing::DragOptions;
+
 use super::*;
 
 /// One line, with `beta` at 6..10 (7..11 in the document).
@@ -519,4 +521,130 @@ fn a_rounded_root_clips_the_text_to_its_corners() {
     for (knob, shown) in knobs {
         assert_eq!(shown, Some(knob), "the knob shows whole");
     }
+}
+
+/// Mac Catalyst (UIKit's Mac idiom) runs the iOS backend, which reports the
+/// mouse as a finger: a drag across the text still selects what it swept,
+/// as the mouse does on macOS (#4414).
+#[test]
+fn a_mouse_drag_selects_under_mac_catalyst() {
+    let mut app = start_with(paragraphs(&[LINE]), Os::Ios, true, Idiom::Mac);
+    // From the middle of the line's view (past the text's end) back past
+    // its start: the whole line.
+    app.drag(
+        &format!("text:{LINE}"),
+        Point::new(px(-400.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(selection(&app), (1, LINE.len() + 1));
+    // A mouse drag opens no touch edit menu.
+    assert!(app.menu().is_none());
+}
+
+/// Under Mac Catalyst a click that wobbles less than a press's slop stays
+/// a click: it selects nothing.
+#[test]
+fn a_click_that_wobbles_under_mac_catalyst_selects_nothing() {
+    let mut app = start_with(paragraphs(&[LINE]), Os::Ios, true, Idiom::Mac);
+    app.drag(
+        &format!("text:{LINE}"),
+        Point::new(px(-5.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let (from, to) = selection(&app);
+    assert_eq!(from, to, "nothing selected: {from}-{to}");
+}
+
+/// On a phone a finger's drag across the text scrolls rather than
+/// selecting (a long press selects).
+#[test]
+fn a_finger_drag_on_a_phone_selects_nothing() {
+    let mut app = phone(paragraphs(&[LINE]));
+    app.drag(
+        &format!("text:{LINE}"),
+        Point::new(px(-400.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let (from, to) = selection(&app);
+    assert_eq!(from, to, "nothing selected: {from}-{to}");
+}
+
+/// The insertion handle's knob on screen (Android), with the view a finger
+/// takes it by: the hit area holding the knob's slot.
+fn caret_handle(app: &Headless) -> Option<(Bounds<Points>, nsh_testing::LayoutNode)> {
+    let nodes = app.screen().layout_nodes();
+    let knob = knobs(app).into_iter().next()?.0;
+    let knob = nodes.iter().find(|n| n.bounds == knob)?;
+    let slot = nodes.iter().find(|n| n.id == knob.parent)?;
+    let handle = nodes.iter().find(|n| n.id == slot.parent)?;
+    Some((knob.bounds, handle.clone()))
+}
+
+/// A tap on Android shows the insertion handle; a finger drags it along
+/// the line and lifts: the handle stays under the new caret, and goes once
+/// it was left untouched for its timeout (4 seconds), as Android's own
+/// text views keep it.
+#[test]
+fn the_insertion_handle_stays_after_a_drag_until_its_timeout() {
+    use nsh_testing::{TouchAction, TouchPointer};
+
+    let mut app = start_with(paragraphs(&[LINE]), Os::Android, false, Idiom::Phone);
+    let at = char_point(&app, LINE, 2);
+    app.press_at(&format!("text:{LINE}"), at).unwrap();
+    let (knob, handle) = caret_handle(&app).expect("a tap shows the insertion handle");
+    let caret = selection(&app);
+    assert_eq!(caret.0, caret.1);
+    let down = Point::new(
+        knob.origin.x - handle.bounds.origin.x + knob.size.width / 2.0,
+        knob.origin.y - handle.bounds.origin.y + knob.size.height / 2.0,
+    );
+    let advance = (char_point(&app, LINE, 1).x - char_point(&app, LINE, 0).x).0;
+    let to = |chars: f32| Point::new(down.x + px(advance * chars), down.y);
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("view:{}", handle.id),
+                position: Some(down),
+            },
+            TouchAction::Move { position: to(1.0) },
+            TouchAction::Move { position: to(3.0) },
+            TouchAction::Move { position: to(6.0) },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    let moved = selection(&app);
+    assert_eq!(moved.0, moved.1);
+    assert!(
+        moved.0 > caret.0 + 3,
+        "the caret followed: {caret:?} → {moved:?}"
+    );
+    let (after, _) = caret_handle(&app).expect("the handle stays after the drag");
+    assert!(after.origin.x > knob.origin.x, "{knob:?} → {after:?}");
+    // Android reports where the sink's caret lands after each value the
+    // editor sets it to (the text before the caret); the report of the
+    // tap's value, come after the drag's, is no move of the caret back.
+    sink_caret(&mut app, (caret.0 - 1) as u32);
+    // Past the wait a move of the sink's caret may take (`SINK_TEXT_WAIT`).
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(selection(&app), moved, "a late report of an old value");
+    assert!(
+        caret_handle(&app).is_some(),
+        "the handle stays after a late report"
+    );
+    app.wait(Duration::from_millis(3300)).unwrap();
+    assert!(
+        caret_handle(&app).is_some(),
+        "the handle stays until its timeout"
+    );
+    app.wait(Duration::from_millis(1000)).unwrap();
+    assert!(
+        caret_handle(&app).is_none(),
+        "the handle goes after its timeout"
+    );
+    assert_eq!(selection(&app), moved);
 }

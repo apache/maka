@@ -296,6 +296,7 @@ pub fn run_file(
         run: run.clone(),
         built: Mutex::new(HashMap::new()),
         apps: Mutex::new(Vec::new()),
+        clocks: Mutex::new(Vec::new()),
         events: events.clone(),
     });
     let ended = drive(
@@ -378,6 +379,13 @@ fn drive(
     }
 }
 
+/// Makes the test file's `performance.now()` read the manual clock of the
+/// app it opened, when there is one ([`Session::performance_now`]); its
+/// other members, `timeOrigin` included, stay the system's. It runs after
+/// the test file's top level (the file is imported first), so the file
+/// reads `performance.now()` as its tests run.
+const PERFORMANCE: &str = "{\n  const system = globalThis.performance;\n  const now = () => performanceNow() ?? system.now();\n  globalThis.performance = Object.create(system, { now: { value: now, enumerable: true } });\n}\n";
+
 /// The test file bundled under the entry made for it, and compiled: the
 /// VM's app, its source map and the directory its assets are named from.
 fn compile_test_file(
@@ -397,9 +405,11 @@ fn compile_test_file(
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = serde_json::to_string(&import_specifier(dir, file)).map_err(|e| e.to_string())?;
     // The test file's import is the second line, which `test_file_of`
-    // reads back.
+    // reads back. Before its tests run, its `performance.now()` comes to
+    // read the manual clock of the app it opened, as the app's does
+    // ([`PERFORMANCE`]).
     let code = format!(
-        "// Made by `nsh test`: runs the tests of {name}.\nimport {path};\nimport {{ run }} from \"{}\";\nrun();\n",
+        "// Made by `nsh test`: runs the tests of {name}.\nimport {path};\nimport {{ performanceNow, run }} from \"{}\";\n{PERFORMANCE}run();\n",
         crate::module::RUNNER
     );
     write_whole(&entry, &code).map_err(|e| format!("{}: {e}", entry.display()))?;
@@ -688,6 +698,9 @@ pub(crate) type Opened = (
     Option<Arc<RecordingNetwork>>,
 );
 
+/// An app's manual clock, with its instant when the app started.
+type AppClock = (nsh_engine::Clock, Instant);
+
 /// The test file being run, for its VM's calls.
 pub(crate) struct Session {
     /// The test file's directory: `open`'s entries are relative to it.
@@ -697,6 +710,11 @@ pub(crate) struct Session {
     built: Mutex<HashMap<PathBuf, Built>>,
     /// The apps the running test opened, in order.
     apps: Mutex<Vec<OpenApp>>,
+    /// The open apps that run on a manual clock, in the order they
+    /// opened: on a headless engine its clock and its instant when the app
+    /// started, on a host `None`. What `performance.now()` reads in the
+    /// test file ([`Session::performance_now`]).
+    clocks: Mutex<Vec<(OpenApp, Option<AppClock>)>>,
     events: Sender<Event>,
 }
 
@@ -742,6 +760,9 @@ impl Session {
         let clock = launch
             .clock
             .map_or_else(nsh_engine::Clock::system, nsh_engine::Clock::manual);
+        // Where the app's `performance.now()` counts from: the clock has
+        // not moved yet.
+        let manual = clock.is_manual().then(|| (clock.clone(), clock.now()));
         // Off the network unless the test asks: requests no route answers
         // fail, and so do sockets and WebSockets.
         let live = matches!(launch.network, NetworkSetup::Live);
@@ -826,10 +847,16 @@ impl Session {
             ..default
         };
         settings.apply(&mut config.environment);
-        // The link that launched it, there before the app's code runs.
-        let started = match &launch.url_scheme {
-            Some(url) => Headless::start_with_link(config, url),
-            None => Headless::start(config),
+        // The link that launched it, there before the app's code runs. A
+        // size the test gave (both sides) is the size of a desktop app's
+        // window.
+        let started = if launch.width.is_some() && launch.height.is_some() {
+            Headless::start_sized(config, launch.url_scheme.as_deref())
+        } else {
+            match &launch.url_scheme {
+                Some(url) => Headless::start_with_link(config, url),
+                None => Headless::start(config),
+            }
         };
         let mut app =
             started.map_err(|e| format!("open({entry:?}): the engine did not start: {e}"))?;
@@ -865,6 +892,10 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(app.clone());
+        if manual.is_some() {
+            let mut clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
+            clocks.push((app.clone(), manual));
+        }
         Ok((app, Some(storage), Some(requests)))
     }
 
@@ -982,6 +1013,10 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(app.clone());
+        if manual_clock {
+            let mut clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
+            clocks.push((app.clone(), None));
+        }
         Ok((app, None, Some(requests)))
     }
 
@@ -1011,27 +1046,53 @@ impl Session {
 
     /// Closes the apps opened since `mark`, and returns the texts on
     /// screen of the newest app open before (a failure's screen, which
-    /// may be an app a `beforeAll` opened).
-    async fn close_apps_since(self: &Arc<Self>, mark: usize) -> Option<Vec<String>> {
+    /// may be an app a `beforeAll` opened) and why an open app stopped,
+    /// if no step failed with it yet.
+    async fn close_apps_since(self: &Arc<Self>, mark: usize) -> Closed {
         let session = self.clone();
         nsh_core::prelude::blocking(move || session.close_apps(mark))
             .await
-            .ok()
-            .flatten()
+            .unwrap_or_default()
     }
 
     /// [`Self::close_apps_since`], on this thread.
-    fn close_apps(&self, mark: usize) -> Option<Vec<String>> {
+    fn close_apps(&self, mark: usize) -> Closed {
         let mut apps = self.apps.lock().unwrap_or_else(|e| e.into_inner());
         let screen = apps.iter().rev().find_map(|app| {
             let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
             app.as_mut()?.texts().ok()
         });
+        // An app open before `mark` (a `beforeAll`'s) that stopped meanwhile
+        // fails what ran too, once.
+        let stopped = apps.iter().find_map(|app| {
+            let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
+            app.as_mut()?.unreported_stop()
+        });
         let mark = mark.min(apps.len());
         for app in apps.drain(mark..) {
             drop(app.lock().unwrap_or_else(|e| e.into_inner()).take());
         }
-        screen
+        self.clocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(app, ..)| apps.iter().any(|open| Arc::ptr_eq(open, app)));
+        Closed { screen, stopped }
+    }
+
+    /// `performance.now()` in the test file while an app it opened runs on
+    /// a manual clock (the newest such): the milliseconds that clock moved
+    /// since the app started, the app's own `performance.now()`,
+    /// unrounded. `None` without one: the system's. Headless only for now:
+    /// an error when that app's clock is on a host (`--target`).
+    pub(crate) fn performance_now(&self) -> Result<Option<f64>, String> {
+        let clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
+        match clocks.last() {
+            None => Ok(None),
+            Some((_, None)) => Err(crate::driver::headless_only("performance.now")),
+            Some((_, Some((clock, origin)))) => Ok(Some(
+                clock.now().saturating_duration_since(*origin).as_secs_f64() * 1000.0,
+            )),
+        }
     }
 
     fn wants(&self, name: &str) -> bool {
@@ -1279,9 +1340,8 @@ impl Run {
                         failed.get_or_insert(failure);
                     }
                 }
-                let screen = self.session.close_apps_since(mark).await;
-                if let Some(mut failure) = failed {
-                    failure.screen = failure.screen.or(screen);
+                let closed = self.session.close_apps_since(mark).await;
+                if let Some(failure) = closed.failure(failed) {
                     self.report(
                         cx.name(&suite.name_or("afterAll")),
                         start.elapsed(),
@@ -1337,13 +1397,10 @@ impl Run {
         }
         // The apps go before the next test starts, whatever this one left
         // running.
-        let screen = self.session.close_apps_since(mark).await;
-        let outcome = match failed {
+        let closed = self.session.close_apps_since(mark).await;
+        let outcome = match closed.failure(failed) {
             None => Ok(()),
-            Some(mut failure) => {
-                failure.screen = failure.screen.or(screen);
-                Err(failure)
-            }
+            Some(failure) => Err(failure),
         };
         self.report(name, start.elapsed(), outcome);
     }
@@ -1400,6 +1457,35 @@ impl Suite {
             what.to_owned()
         } else {
             format!("{} › {what}", self.name)
+        }
+    }
+}
+
+/// What closing a test's apps found ([`Session::close_apps_since`]).
+#[derive(Default)]
+struct Closed {
+    /// The texts on screen of the newest app open before them.
+    screen: Option<Vec<String>>,
+    /// Why an open app stopped (its engine's thread panicked) without a
+    /// step failing with it: after the test's last step, it fails the test
+    /// all the same.
+    stopped: Option<String>,
+}
+
+impl Closed {
+    /// `failed`, the test's or hook's failure, given this screen; else a
+    /// failure for an app that stopped.
+    fn failure(self, failed: Option<Failure>) -> Option<Failure> {
+        match failed {
+            Some(mut failure) => {
+                failure.screen = failure.screen.or(self.screen);
+                Some(failure)
+            }
+            None => self.stopped.map(|message| Failure {
+                message,
+                stack: None,
+                screen: self.screen,
+            }),
         }
     }
 }

@@ -23,10 +23,14 @@ signed packages, hardening and VM limits are the native hosts' (`sandbox.md`).
 
 | Artifact | Feature | Purpose |
 |---|---|---|
-| `nsh-browser.wasm` | `browser,linkable` | What `nsh package` links each published TSX app's runtime from; never served as it is |
+| `nsh-browser.wasm` | `published-page` | What `nsh package` links each published TSX app's runtime from; never served as it is |
 | `play/nsh.wasm` | `browser` (the default) | The website's demos: every part |
 | `nsh-dev.wasm` | `dev` | The development host: hot updates, `nsh test --target web` |
 | `nsh-playground.wasm` | `compiler` | The playground: also compiles TSX in the page |
+
+The stock `published-page` runtime lays out its surface in CSS pixels. Its main module leaves out the TUI cell-layout algorithm. The `Terminal` component uses the same web views and text as the rest of the page. A custom Rust runtime can still supply a cell grid to its own core.
+
+Web runtimes also enable `webview-no-downloads` on `nsh-core`, leaving out the native web view download coordinator and staging file layer because browser `<iframe>` web views never report or stage native downloads.
 
 Without `browser-core` the module runs a Rust app only (`nsh_start_rust`, `rust_app!`).
 
@@ -41,10 +45,18 @@ after a run as it took (`Values.schedule`, `Values.collectDelay`), so a call cos
 app holds and the accounting keeps to about a twentieth of the page's time. A string crosses in one call, encoded
 straight into Rust's buffer; a row of a table crosses in one (`JsHost::primitives` / `primitive_entries`, op 49,
 packed by `values.js` and read by `values.rs` `unpack`), and an object's keys in one (op 48).
-Callbacks escaping a stopped run become inert; pending module and host calls reject on disposal.
+Callbacks escaping a stopped run become inert; pending module and host calls reject on disposal. A Rust class instance
+the page holds keeps one id while it is held (found by its address), and a released id goes to the next instance; the
+callbacks Rust holds are found by the identity the page gives each value, held weakly, and the entries of those let go
+are dropped whenever the table has doubled (`src/browser/handles.rs`, tested on the host in `tests/text`).
 
 Browser fetch, streams, WebCrypto, URL, timers and promises use browser implementations, including their
-CORS, secure-context and permission rules; the browser knows no `asset:` scheme, so `fetch` of the app's files
+CORS, secure-context and permission rules; `nsh-core` also parses URLs through the browser's `URL`
+(`url-host`, `nsh.parse_url`), leaving `url`, `idna` and ICU's normalization tables behind `nsh_std_url` for apps that
+import `url`'s IDNA helpers. Because web URL parsing and IDNA follow the user's browser (`new URL()` and its UTS #46 /
+Unicode version), older engines can differ from `rust-url` on non-special URLs (for example, Chromium before 130 kept
+`myapp://Host/a/../b` as an opaque path) or link-host normalization, and web parse error messages come from the
+browser's `TypeError`. The browser knows no `asset:` scheme, so `fetch` of the app's files
 (`asset:/`) goes through the engine's network in every session, which reads them as on the other platforms
 (`web/browser/fetch.js`, `src/browser/fetch.rs`). Synchronous hash/compression APIs retain Rust implementations;
 Buffer and POSIX path use pinned vendored implementations with licenses in `third_party/`. Mobile-only APIs
@@ -107,7 +119,9 @@ Chromium's `--suite interaction` checks every state style (`hoverStyle` / `activ
 `focusStyle` / `focusWithinStyle` under Tab), a list's `contentClass`, a scroll view's `contentStyle` /
 `contentClass` (children inserted before and after its content container is made), platform props and tooltips.
 It also sends mouse, pen and touch input through Wasm and the realm bootstrap to check the pointer fields
-on `onTouchMove`, `touches` and `changedTouches`.
+on `onTouchMove`, `touches` and `changedTouches`, and checks that a view with `hitSlop` stays hovered, with one
+`onMouseEnter` and one `onMouseLeave`, as the mouse moves from its slop onto a child on a page that listens to
+boundary events in the capture phase.
 `--suite all` combines the two suites. Firefox and WebKit select `lifecycle` explicitly. The website CI builds
 Wasm once and runs Chromium `all`, Firefox `lifecycle` and WebKit `lifecycle` serially, reporting all engines
 before failing the step.
@@ -169,13 +183,22 @@ The standard module `zlib` links zstd's C library, so the build needs a clang th
 `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown` at an LLVM toolchain's `clang` and `llvm-ar` (Homebrew's
 `llvm`, or the Android NDK's `toolchains/llvm/prebuilt/*/bin`).
 
+The crate's unit tests (what the runtime encodes for the page) build for `wasm32-wasip1` and run under Node's WASI,
+which `.github/ci/wasi-test.mjs` sets up as cargo's runner (with `CC_wasm32_wasip1` and `AR_wasm32_wasip1` as above
+on macOS; on Linux, `CFLAGS_wasm32_wasip1=-nostdlibinc` keeps the host's libc headers out). `--nocapture` shows a
+failed assertion's message, which a panic's abort would otherwise lose:
+
+```sh
+CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo test -p nsh-platform-web --target wasm32-wasip1 --lib -- --nocapture
+```
+
 ## The CLI's web target
 
 `crates/nsh-cli/src/web.rs`. The CLI finds the runtimes as it finds the others (`runtime::web`, `WebKind::Browser` /
 `Dev`): `runtime/web/nsh-browser.wasm`, `nsh-dev.wasm`, `browser/` and `nsh.js` in the distribution (`cargo xtask dist` puts them there);
 in a checkout it builds `nsh-platform-web` with `--profile web --target wasm32-unknown-unknown` whatever its own
 profile (a debug build is several times larger and slower; `AR_wasm32_unknown_unknown` defaults to `llvm-ar`), with
-`--no-default-features --features browser` for the published one and `--no-default-features --features dev` for the development host's, copies the result to `nsh-browser.wasm` / `nsh-dev.wasm` next to it (both
+`--no-default-features --features published-page` for the published one and `--no-default-features --features dev` for the development host's, copies the result to `nsh-browser.wasm` / `nsh-dev.wasm` next to it (both
 build to the same file) and takes `nsh.js` from the crate.
 
 - **`nsh package --target web`** writes a static site. Every file but `index.html` and `manifest.webmanifest` is
@@ -239,10 +262,17 @@ build to the same file) and takes `nsh.js` from the crate.
   server's hello says `test`, the page calls `player.testStart()` (`nsh_test_start`): from the next bundle on, every
   batch and error of the app also goes to an `nsh_testing::agent::Model` in the module (feature `dev`, `Sink`). Its
   hello says `tests` (`player.takesTests`), so the server sends it steps; each `step` is answered at once with
-  `player.testStep`: `nsh_test_answer` answers what the model knows (selectors, texts, dialogs, activity) and whether
-  an animation runs, `testPage` what only the DOM knows (`getBoundingClientRect` in CSS pixels, the viewport, an
-  input's value, where a dialog's button is, where a text's characters are: each run knows its first character's
-  offset). The input itself is the browser's trusted input, sent by the CLI.
+  `player.testStep`, as a call into the engine: under its guard against re-entering it (`Player.call` in
+  `nsh.js`), since a wait's clock step runs the engine (`nsh_test_answer` pumps it) and what the batch that
+  applies asks the engine for more (a screen's size, a focus it reports) waits for it to return. A step that
+  throws is answered as failed, never left for the test to time out. `nsh_test_answer` answers what the model
+  knows (selectors, texts, dialogs, activity) and whether an
+  animation runs (its `animating` answer adds the finite motion nsh.js drives itself, `Player.pageMoving`: an animated
+  scroll, a glide, momentum or a snap, a zoom or a pull, a field's smooth scroll, a dialog's frames before it comes in,
+  a shader transition, a finite CSS or Web Animations animation; never what a person holds or the app's own frame
+  loops), `testPage` what only the DOM knows (`getBoundingClientRect` in CSS pixels, the viewport, an input's value,
+  where a dialog's button is, where a text's characters are: each run knows its first character's offset). The input
+  itself is the browser's trusted input, sent by the CLI.
 
 ### Runtimes linked for each app
 
@@ -264,6 +294,19 @@ back end) goes the same way when no code reachable from the other exports (and t
 or a shader transition (`nsh_core::element::__private::SHADER_USE_MARKER`, the function every `shader()`-like
 constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runtime with every
 component (the website's, the development host's) serves every app.
+
+The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
+the first time a font needs it; every other runtime, native or wasm32, links it. `fs/promises` and the browser OPFS
+filesystem service sit behind `nsh_std_fs` (`fs-gate`), linked when the entry imports `fs/promises` or split into a
+side module when only a lazy chunk imports named or default exports from it. `Sound` and `AudioPlayer`
+(`nsh_feature_audio`, `audio-gate`) are planned per entry and chunk like `nsh_feature_shader`: linked into the main
+module when the entry imports either from `nsh`, when any chunk takes `nsh` whole or uses a computed `import(name)`,
+or when the app imports one of its own Rust UI sets; split into a side module when only a lazy chunk imports them by
+name; and left out otherwise.
+
+Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the same way: linked when the entry uses images,
+pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
+links `imagesize`.
 
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
@@ -493,7 +536,9 @@ the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was
-  sent through its `EngineControl`, runs timers and tasks, commits, and returns its next deadline. The threaded
+  sent through its `EngineControl`, runs timers and tasks, commits, and returns its next deadline. It goes round
+  four times at most, and each round handles only what was queued when it began, then turns: input that keeps
+  coming cannot hold off timers and commits, and what the rounds leave calls the `set_wake` wake. The threaded
   `Engine` and `LocalEngine` share `Driver` (setup, `deadline`, `handle`, `turn`, idle collection); `Engine` and the
   shared tokio runtime are `cfg(not(target_arch = "wasm32"))`.
 - **No clock.** `std::time::Instant::now` panics on `wasm32-unknown-unknown`. Shared code uses
@@ -594,11 +639,12 @@ what follows from any entry into the engine (the browser runtime's app code call
 the console only (`web/nsh.test.mjs`). The page needs a reload to run again.
 
 A commit becomes one batch (`src/encode.rs`) that `nsh.js` applies item by item, one `op_<name>` method per kind of
-mount item. Views are absolutely positioned at the core's frames; borders are an overlay element so they never move
-the content the core placed. A view of no size (`display: none` lays it out at none) is `nsh-empty`: it draws no border,
-outline or shadow of its own, as on the native backends, which draw inside a view's bounds (a CSS border-box is never
-smaller than its borders); its children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied
-after each batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
+mount item, looked up on the player by a name made once per kind (`OP_METHODS`), not per item. Views are absolutely
+positioned at the core's frames; borders are an overlay element so they never move the content the core placed. A view
+of no size (`display: none` lays it out at none) is `nsh-empty`: it draws no border, outline or shadow of its own, as
+on the native backends, which draw inside a view's bounds (a CSS border-box is never smaller than its borders); its
+children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied after each
+batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
 
 Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web"); effects and
 transitions (`["sht"]`, `["shi"]`, `["shn"]`) take pictures of the DOM with a 2D canvas (`paintTree`), and pages and
@@ -648,9 +694,14 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   inline and class styles without replacing them: frames animate `left` / `top` / `width` / `height` from where the
   view shows (a running animation's frame, so an interruption continues from there), never a view's first frame;
   views created in the batch appear (opacity from 0 to their own, or a scale added to their transform), removed and
-  deleted ones disappear and are detached at the end (a view inside one that disappears goes with it; one inserted
-  again comes back at once). Springs are CSS `linear()` easings sampled from the Linux backend's curve
+  deleted ones disappear and are detached at the end (each keeps the `create` or `delete` transition active when it
+  was created or removed across multi-`op_la` batches such as `sharedBounds`; a view inside one that disappears goes
+  with it; one inserted again comes back at once). Springs are CSS `linear()` easings sampled from the Linux backend's curve
   (`spring_easing`). Navigation's views (stacks, pages, dialogs, header items) are left out.
+- **Restacking and reparenting** (`placeChild`): connected views moving within the same root (such as `zIndex` /
+  `sharedElement` restacks or `sharedBounds` reparenting) use atomic `moveBefore` when available so iframes do not
+  reload and focus, scroll offsets, and animations remain intact; without `moveBefore`, a same-parent restack preserves
+  focus first and otherwise moves non-focused, non-iframe siblings around an iframe-bearing view.
 - **Pages** push and pop as on Linux: a slide of 300 ms with the page under it moving by 30 % of the width, a
   200 ms fade for `animation: "fade"` (and for every page with reduced motion), nothing for `"none"`, easing out
   cubically (`cubic-bezier(.333,1,.667,1)` is exactly 1 − (1 − t)³). Pages a batch removes stay until the stack is
@@ -668,21 +719,27 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   pause), as on Linux, not from the last two events.
 - **Images** with `fadeDuration` fade in linearly, and only when they had to load (not from the cache).
 - **Reduced motion** (`prefers-reduced-motion`): no layout animations, style transitions or keyframes (root class
-  `nsh-reduce`), pages fade.
+  `nsh-reduce`), and the drawn scroll bar shows and hides without its fade; pages fade.
 
 A split bundle's chunks (`native-pipeline.md`) are ES modules the browser imports itself: the app realm's import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
 chunk's fonts before importing it.
 
-Text (`src/text.rs`) is broken into lines here, with widths and font metrics from the browser (through imports,
-cached), and runs are drawn at the positions computed here so the baseline lands where layout put it. Widths are
-measured on a hidden run in the DOM (`measureWidth` in `nsh.js`), which gives what the DOM draws: canvas
-`measureText` measures some text otherwise (numeric variants, a pixel ratio other than 1, fonts with optical
-sizes). Figures (digits and the signs numbers are written with) are measured by their characters and pairs, so a
-live value does not lay the hidden run out on every update; the caches are cleared when the pixel ratio changes.
-The CSS of runs (`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with CJK punctuation's line start and
-end rules) depend on nothing of the browser and are tested on the host
-(`tests/text`); `web/text-browser.test.mjs` checks measurements against what Chrome draws. The last line a line
+Text (`src/text.rs`) is broken into lines in logical order here, with widths and font metrics from the browser
+(through imports, cached). The paragraph's Unicode bidi (UAX #9) levels are resolved once and each line's pieces
+then take their visual positions, so an override or isolate keeps its direction across a wrap. An odd-level DOM run
+has `direction: rtl` and `unicode-bidi: bidi-override`, making even strong LTR characters follow its resolved
+direction; its cluster boxes, hit offsets, carets and selection rectangles measure from the run's right edge. Runs
+and hit parts remain in logical order for the DOM, copying and caret offsets, and hit testing reads the runs' visual
+positions. Runs are drawn at those positions so the baseline lands where layout put it. Widths are measured on a
+hidden run in the DOM (`measureWidth` in `nsh.js`), which gives what the DOM draws: canvas `measureText` measures
+some text otherwise (numeric variants, a pixel ratio other than 1, fonts with optical sizes). Figures (digits and
+the signs numbers are written with) are measured by their characters and pairs, so a live value does not lay the
+hidden run out on every update; the caches are cleared when the pixel ratio changes. The CSS of runs
+(`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with CJK punctuation's line start and end rules) depend
+on nothing of the browser and are tested on the host (`tests/text`); the layout, per-line bidi order and hit
+positions have host tests with stubbed measurements in `tests/text_engine`, and `web/text-browser.test.mjs` checks
+measurements against what Chrome draws. The last line a line
 clamp shows holds the rest of its paragraph and is cut at the box for the ellipsis, inside a word if need be, as the
 native backends cut it (`tests/text_engine`).
 
@@ -690,6 +747,8 @@ Each run is a span placed at its position. The characters a line broke at (the s
 break's newline: a run's `after`) stand between the spans as text nodes (`Player.lineBreaks`), so a text's
 `textContent` and its `aria-label` read as the text was written ("it now brings", never "it nowbrings"), which is
 what search engines and screen readers get; beside absolutely placed spans that whitespace collapses and shows nothing.
+A text a line limit cut (`numberOfLines`, `line-clamp-*`, `truncate`) keeps the drawn runs in its `textContent` but is
+named by all of its words: the `t` op then carries its visible text (`WebLayout::spoken_label`) as `op_t`'s label.
 A run whose line is taller or shorter than its font (a line height the text sets, a taller run beside it: `Run::line_height`)
 gets a `line-height` of its line and moves up by the half-leading the DOM adds (`Player.placeRun`, measured per font
 and height on the metrics probe, `lineBaseline`, as the browser snaps it), so its baseline stays where layout put it
@@ -721,6 +780,14 @@ A view whose styles keep changing (a style animated from JS: a new text each fra
 frame. After 16 classes defined for one view (`OWN_RULES_AFTER`) its new styles go to rules of its own (`i<id>`,
 `i<id>b`, `i<id>t<style>`, …, `nsh-p<player>-` in front), in `<style id="nsh-own">`, which `op_css` replaces in
 place (a sheet of its own: the browser goes over a changed sheet again); deleting the view resets its count.
+
+The sheets stay bounded as views come and go. The engine counts the views that use each shared class; a batch ends
+with `["uncss", …names]` for the own rules of the views it deleted and, once unused shared classes outnumber the used
+ones (and a few hundred), for those. An engine that stops (another app replaces the running one) forgets its classes,
+and its player releases all it defined. `nsh.js` deletes released rules together, now and then (deleting a rule makes
+the browser go over its sheet again), keeping any an element still shows (a view animating out) for a later pass, and
+never the classes it makes itself (`cssClass`). A shared class several players defined goes when the last of their
+engines releases it.
 
 Measured in headless Chromium against inline styles (2026-10):
 
@@ -783,7 +850,9 @@ returning to it removes an earlier hint. The browser decides which autofill sugg
 `nsh.js` turns browser input into what the desktop backends report (`docs/dev/linux.md` is the reference), and phone
 browsers' touches into what phones report:
 
-- **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` in an iframe, `nsh-embedded`,
+- **Embedded players**: `createPlayer`'s `embedded` (by default only in an iframe) decides whether the player is
+  embedded: the root's `nsh-embedded` below, and no `nsh-page` (`overscroll-behavior: none`) on `<html>`.
+- **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` when embedded, `nsh-embedded`,
   so that swipes the app does not take scroll the embedding page), scroll views `pan-x pan-y`, views with native
   pans or pinches `none` (a `panActivation` gate along one axis leaves the other axis to the scroll views around), so
   the page neither scrolls, zooms nor refreshes under the app and presses and pans get no `pointercancel`. Touch
@@ -816,6 +885,11 @@ browsers' touches into what phones report:
   presses hears them, after the focus the press gives, and no view around it does, as on Linux and Windows
   (`pointerDown`, `pressOut`). A tap's press waits for that focus only while the browser's mouse events of the tap
   last (`awaitFieldFocus`).
+- **Clicks with no pointer** (`element.click()`, a `click` a script makes: `detail` 0) press the view they land on as
+  Return does, with no position (`clickPress`). A pointer's click counts its clicks (`detail` 1 or more) and adds
+  nothing: the pointer pressed as it went up. Return and Space on a focused control make no click: `keyDown` prevents
+  the browser's own activation. A disabled or inert view, a field and a link clicked with a modifier key take no press
+  from a click, as from a pointer.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
@@ -833,7 +907,8 @@ browsers' touches into what phones report:
   `captureKeys` policy (`nsh_key_event`, Rust's `KeyEvent` and `KeyCapture`): the event carries the browser's own
   `KeyboardEvent.key` as its logical key (its actual case and layout, never forced onto a US layout), the DOM's own
   `KeyboardEvent.code` (`"KeyA"`, `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none, and never
-  inferred from `key`) and the modifiers, repeat and `defaultPrevented` flags. `defaultPrevented` is the mounted
+  inferred from `key`), the modifiers, repeat and `defaultPrevented` flags, and `timestamp`, the event's
+  `KeyboardEvent.timeStamp` (the page's time origin, as the touches' `performance.now()`). `defaultPrevented` is the mounted
   policy's decision for this transition, computed anew for every press and release; it is DOM-shaped observable
   state, not a synchronous veto (the UI thread never waits for JS or a Rust callback). Capture matches the
   page's existing canonical shortcut key — the same `keyCode(e)` `nsh_key` uses: the character the layout reports
@@ -850,7 +925,7 @@ browsers' touches into what phones report:
   pages, videos and a key an input method is composing keep their own keys. Then: an open dialog (Escape presses its
   cancel button); a focused field (Escape leaves it); a custom context menu (Shift+F10 or the Menu key);
   selectable text with a selection (select all, in a selectable view the whole area; Escape); a focused
-  pressable (Return presses it, Space when released); going back (Escape, Alt+Left, Cmd+[, BrowserBack); scrolling the
+  pressable (Return presses it, Space when released); going back (Escape, Alt+Left, Cmd+[, Cmd+Left on a Mac, BrowserBack); scrolling the
   scroll view around the focus or under the mouse (arrows by 40 points, Page Up / Down and Space by 0.875 of a page,
   Home / End).
   Context-menu keys are handled explicitly because Chromium on macOS does not emit `contextmenu` for them.
@@ -956,10 +1031,27 @@ browsers' touches into what phones report:
   dialogs too. Without popovers they stay in the container, with a warning. In an iframe the window is the iframe's (the
   iframe is not lifted as for dialogs); a container the page scales with a CSS transform is not accounted for.
 - **History**: when the app is the page (`window.top === window`, or `createPlayer`'s `history` option) every page
-  above a stack's first and every dialog is a history entry (`pushState`, state `{ nsh: depth }`), so the browser's
-  back button and the mouse's go back in the app; entries the app takes away itself are gone back over with
+  above a stack's first and every dialog is a history entry (`pushState`, state `{ nsh: depth }`: the player's keys
+  only, so an entry the page's own code pushed with keys of its own is never copied onto one above it, which its own
+  `history.go` would land on as a second of its pages; an entry rewritten in place keeps them), so the browser's
+  back button and the mouse's go back in the app; while the root hears the back button (`onBackPress`: a back listener
+  of the app's, or an overlay listening to `onCancel`) the app has one entry more, always the top one (pages and
+  dialogs that come meanwhile go under it, with the address shown), so the browser's back reaches it
+  as Android's back button does instead of leaving the page (a back none of them takes, with nothing to go back, lets
+  the browser go on, and the entry waits until the app listens again); entries the app takes away itself are gone back over with
   `history.go`, whose `popstate` is ignored, and a back the app refuses gets its entry again; a new `run` goes back
-  to the first entry. Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
+  to the first entry. Those steps (`stepHistory`) wait while the page is leaving for another document, since a
+  traversal asked for after that navigation started cancels it (a host page sends the page elsewhere as the app closes
+  a dialog): from the navigation's `navigate` event (Navigation API; not a download, a link to a scheme another app
+  takes such as `mailto:` or `tel:`, nor one the page cancels) the entry they go to is kept (`owedTo`) and their
+  `popstate` stays counted. They are taken when the page shows again from the back / forward cache, or when the user
+  presses or types on it: a navigation that ends without leaving (a 204, a downloaded response) has no event, so the
+  next press or key ends the wait whether or not a step waits. Entries for pages that come meanwhile are pushed once
+  the step lands. A traversal of the user's meanwhile cancels the navigation: its `popstate` is the steps' when it
+  lands on their entry, the rest goes after it when it lands above (`settleStep`); the player's own steps still on
+  their way are told apart. A page that intercepts its own cross-document navigation keeps them waiting until the next
+  press. Without the Navigation API the steps go at once.
+  Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
   which going back passes over (`history.back()` again) as if the app had been left from its first page. In an
   iframe (the website's demos) the app pushes nothing: each entry would be one of the embedding page's history.
   Only shown stacks count, for the entries and for what going back acts on (`stackShown`: in the tree, visible, and
@@ -976,7 +1068,9 @@ browsers' touches into what phones report:
   the raw string as `check_address` does before resolving, in the app's realm). `setUrl` / `set_app_url` reach the
   root as `Command::SetAppUrl` (the core sends it to every platform: iOS and macOS hand it off, `embedding.md`), and `setPageUrl` keeps the URL in `pageUrl` when the app is the page.
   `syncHistory` applies it last, with `history.replaceState(history.state, "", url)`, after pushing the entries of
-  the turn's pages, so the address lands on the new top entry; while a `history.go` of its own is in flight
+  the turn's pages, so the address lands on the new top entry. The entries are written a task later, which an animation
+  frame can precede; an address of an earlier turn still waiting then stays that turn's, on the entry of the pages it
+  left shown, under the pages a later turn pushed (`keepEarlierUrl`). While a `history.go` of its own is in flight
   (`ignoredPops`) it waits, and when the last ignored `popstate` lands the waiting address goes to the entry, or the
   core takes the entry's (`tellAddress`). A `replaceState` that throws shows the error. A new `run` clears `pageUrl`.
   The player keeps the address of the app's first entry (`firstUrl`), where every run starts, and hands it to the
@@ -1044,6 +1138,16 @@ browsers' touches into what phones report:
   `anchor` and `focus` (the list items the selection starts and ends in, `text.md`) stay out on the web. It is reported when the text or
   the box changed (the same text selected elsewhere); the layout moving the selected text after a batch is not
   looked for, which would read the page's layout after every batch.
+- **File and link drops** (`installFileDrop`, `nsh_file_drop`, `event::file_drop`): drags whose `DataTransfer.types`
+  include `Files` or `text/uri-list` (never plain text alone) are accepted with `dropEffect = "copy"` over the nearest
+  `onFileDrop` destination. Because browsers hide drag data until the drop, hover acceptance of `text/uri-list` is
+  provisional and `onFileDragEnter` reports only file item MIME types and no links. A drop carrying `Files` takes the
+  file path and delivers files only (no links), because `DataTransfer` ties no URL to a file (an image dragged out of a
+  page can offer both its `File` and URL); a drop without `Files` forwards non-comment lines of `text/uri-list` to
+  Rust, where `event::file_drop` classifies them with `nsh_core::platform::web_link`. When a `text/uri-list` drop
+  yields no acceptable link (comment-only, `javascript:`, `ftp:`), no `onFileDrop` fires and an entered destination
+  hears `onFileDragLeave`. `browser/events.rs` carries `links` on every file drag/drop event and prepends `uris`'
+  name-derived MIME types before `files`' types on `FileContents`, matching `nsh-js`.
 - **Elsewhere**: the browser shows its context menu unless an app view takes the right click with `onContextMenu`.
   CSS suppresses iOS's touch callout outside fields and selectable text. A mouse drag selects only in selectable text
   and fields. Overflow is `clip`, never `hidden`, so that the browser cannot scroll a box the core laid out to show
@@ -1056,6 +1160,7 @@ fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which c
 (the core's text engine is an `Rc` the app keeps) and `EngineControl::fonts_changed` (`Core::fonts_changed`: every
 text is measured and laid out again, as after `register_font`). Faces registered while the app starts (its imports'
 fonts, while its entry loads) keep the root hidden until they load (at most 3 s), so the first frame shows the right fonts.
+A WOFF font may wait for the decoder; the first frame waits for it as for a face.
 
 ## Scroll views: pull to refresh and zooming
 
@@ -1230,9 +1335,11 @@ browser's margins, fonts, colors, underlines and list markers off those tags, so
 link gets `href` and is not draggable; a plain click on it stays the app's (`Link`'s press; the root's `click`
 listener prevents the browser's navigation), a click with a modifier key or the middle button opens `href` as the
 browser does and starts no press (`pointerDown`: the link does not open it again, nor hear `onOpen` or `onPress`),
-and a context menu on it is the browser's (open in a new tab, copy the link) unless the link or a view
-in it listens for `onContextMenu` (`contextMenu`, where the runtime otherwise prevents the browser's menu). The other
-backends store `web_element` and draw nothing differently.
+and a context menu on it is the browser's (open in a new tab, copy the link) unless the link or a view in it listens
+for `onContextMenu`, or it is inside an enabled `ContextMenu`'s trigger, which takes it as the other backends do (the
+trigger carries `ViewProps::context_menu_trigger`, `contextMenuTrigger`, which `nsh-base` sets on the web only); a
+plain view's or a page's `onContextMenu` around the link leaves it to the browser (`contextMenu`). Shift+F10 and the
+Menu key on a focused link follow the same rule. The other backends store `web_element` and draw nothing differently.
 
 **Links of text.** A link of a text (a nested `<Text>` taking presses, `AttributedText::links`) whose span has an
 `href` (`AttributedText::link_hrefs`: `TextView` gives each of its links its URL, as `Link` gives its view its `href`)
@@ -1246,7 +1353,8 @@ first element the stop (`linkStops`); a span drawing one is read as a link. The 
 (`linkFocus`: `focus:`, `onFocus` / `onBlur`, the browser's ring on all its elements), stays on it as its text is drawn
 again, and Return and Space press it as they press a view (`focusedLinkPress`). Its clicks are a `Link`'s
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
-middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu`.
+middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu` or
+the text is inside a `ContextMenu`'s trigger, as for a `Link`.
 `text-browser.test.mjs` checks that the `a` sits where the span would.
 
 **The page's head.** `nsh/web` is a native module like the platform modules (`nsh_core::js::NATIVE_MODULES`): the

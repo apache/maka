@@ -66,7 +66,12 @@ final class ImageBox extends View implements Node {
     final Images.Callback callback;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Matrix matrix = new Matrix();
-    private final Path path = new Path();
+    private Path path;
+
+    private Path path() {
+        if (path == null) path = new Path();
+        return path;
+    }
     private final android.graphics.RectF dest = new android.graphics.RectF();
 
     ImageBox(Context context, int id, Images.Callback callback, Images.Callback placeholderCallback) {
@@ -78,9 +83,17 @@ final class ImageBox extends View implements Node {
         setBackground(decor);
     }
 
+    Mounter mounter;
+
     @Override
     public int nodeId() {
         return id;
+    }
+
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        if (mounter != null) mounter.keyframeVisibility(id, isVisible);
     }
 
     @Override
@@ -111,14 +124,10 @@ final class ImageBox extends View implements Node {
     int fadeMs = -1;
     /** Size the pending placeholder load decodes at, as {@link #requestedPx}. */
     int placeholderPx;
-    /** The current source (not a placeholder or retained previous image) is shown. */
+    /** The image (not its placeholder) is shown. */
     boolean imageShown;
     /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean imageSettled;
-    /** A decoded source image (current or retained previous) is currently on screen. */
-    boolean imageDisplayed;
-    /** Keeping the previous decoded image on screen while the replacement loads. */
-    boolean imageRetained;
     /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean placeholderSettled;
     /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */
@@ -127,15 +136,23 @@ final class ImageBox extends View implements Node {
 
     private int tint;
     /** What is shown: a Bitmap or an animated Drawable. */
-    private Object content;
+    private Images.Image current;
     /** What it fades in over (a placeholder). */
-    private Object previous;
+    private Images.Image previous;
     /**
      * The size {@code center} shows an SVG's bitmap at, in pixels: its intrinsic size at the display's density, bounded by the decoded raster (0:
      * a bitmap, shown a pixel per pixel).
      */
     private float contentWidth, contentHeight, previousWidth, previousHeight;
-    private final Paint previousPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private Paint previousPaint;
+
+    private Paint previousPaint() {
+        if (previousPaint == null) {
+            previousPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+            previousPaint.setColorFilter(paint.getColorFilter());
+        }
+        return previousPaint;
+    }
     private long fadeStart;
     private int fading;
 
@@ -144,24 +161,29 @@ final class ImageBox extends View implements Node {
         tint = color;
         PorterDuffColorFilter filter = (color >>> 24) == 0 ? null : new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
         paint.setColorFilter(filter);
-        previousPaint.setColorFilter(filter);
-        if (content instanceof Drawable) ((Drawable) content).setColorFilter(filter);
+        if (previousPaint != null) previousPaint.setColorFilter(filter);
+        if (current != null && current.content instanceof Drawable) ((Drawable) current.content).setColorFilter(filter);
         invalidate();
     }
 
     /** Shows {@code decoded} (a Bitmap or an animated Drawable, or nothing), fading in over {@code fadeMs}. */
     void setImage(Images.Image decoded, int fadeMs) {
         Object image = decoded == null ? null : decoded.content;
+        Object content = current == null ? null : current.content;
         if (content instanceof Drawable && content != image) {
             Drawable old = (Drawable) content;
             if (old instanceof Animatable) ((Animatable) old).stop();
             old.setCallback(null);
         }
-        previous = fadeMs > 0 && content instanceof Bitmap ? content : null;
+        Images.Image next = decoded == null ? null : decoded.retain();
+        if (previous != null) previous.release();
+        previous = fadeMs > 0 && content instanceof Bitmap ? current : null;
+        if (previous == null && current != null) current.release();
+        current = next;
         previousWidth = contentWidth;
         previousHeight = contentHeight;
-        previousPaint.setShader(previous == null ? null : shader((Bitmap) previous));
-        content = image;
+        if (previous != null) previousPaint().setShader(shader((Bitmap) previous.content));
+        else if (previousPaint != null) previousPaint.setShader(null);
         boolean vector = decoded != null && decoded.vector;
         float density = getResources().getDisplayMetrics().density;
         contentWidth = vector ? decoded.intrinsicWidth * density : 0;
@@ -184,19 +206,19 @@ final class ImageBox extends View implements Node {
 
     @Override
     protected boolean verifyDrawable(Drawable who) {
-        return who == content || super.verifyDrawable(who);
+        return (current != null && who == current.content) || super.verifyDrawable(who);
     }
 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
-        if (content instanceof Animatable) ((Animatable) content).stop();
+        if (current != null && current.content instanceof Animatable) ((Animatable) current.content).stop();
     }
 
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        if (content instanceof Animatable) ((Animatable) content).start();
+        if (current != null && current.content instanceof Animatable) ((Animatable) current.content).start();
     }
 
     @Override
@@ -208,12 +230,13 @@ final class ImageBox extends View implements Node {
             if (alpha < 1) postInvalidateOnAnimation();
             else {
                 // The fade is over: its shader would keep the old bitmap.
+                if (previous != null) previous.release();
                 previous = null;
-                previousPaint.setShader(null);
+                if (previousPaint != null) previousPaint.setShader(null);
             }
         }
-        if (previous != null) draw(canvas, previous, previousWidth, previousHeight, previousPaint, 255);
-        if (content != null) draw(canvas, content, contentWidth, contentHeight, paint, Math.round(alpha * 255));
+        if (previous != null) draw(canvas, previous.content, previousWidth, previousHeight, previousPaint(), 255);
+        if (current != null) draw(canvas, current.content, contentWidth, contentHeight, paint, Math.round(alpha * 255));
         decor.drawBorders(canvas);
     }
 
@@ -273,14 +296,27 @@ final class ImageBox extends View implements Node {
         matrix.mapRect(dest);
         canvas.save();
         canvas.clipRect(dest);
-        Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, path);
-        if (image instanceof Bitmap) {
+        if (decor.rounded()) {
+            Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, path());
+            if (image instanceof Bitmap) {
+                paint.getShader().setLocalMatrix(matrix);
+                paint.setAlpha(alpha);
+                canvas.drawPath(shape, paint);
+            } else {
+                Drawable d = (Drawable) image;
+                canvas.clipPath(shape);
+                canvas.concat(matrix);
+                d.setBounds(0, 0, (int) bw, (int) bh);
+                d.setAlpha(alpha);
+                d.draw(canvas);
+            }
+        } else if (image instanceof Bitmap) {
             paint.getShader().setLocalMatrix(matrix);
             paint.setAlpha(alpha);
-            canvas.drawPath(shape, paint);
+            canvas.drawRect(0, 0, w, h, paint);
         } else {
             Drawable d = (Drawable) image;
-            canvas.clipPath(shape);
+            canvas.clipRect(0, 0, w, h);
             canvas.concat(matrix);
             d.setBounds(0, 0, (int) bw, (int) bh);
             d.setAlpha(alpha);

@@ -100,6 +100,56 @@ test('entering and leaving carry the mouse where it is, and a modifier key moves
   delete globalThis.getComputedStyle;
 });
 
+test('the mouse through the slop of a view enters and leaves it once, and the view stays hovered over its child', () => {
+  // The events Chromium sends a view with `hitSlop` while an ancestor listens to them in the capture phase: the
+  // slop's `::before` hears them too, as a child of the view, retargeted to it.
+  const root = { parentNode: null, contains: () => true };
+  const outside = {};
+  const icon = {};
+  const listeners = { pointerenter: [], pointerleave: [] };
+  const view = {
+    _id: 4, parentNode: root, _events: new Set(['onMouseEnter', 'onMouseLeave']), _tracked: 2,
+    contains: (node) => node === view || node === icon,
+    getBoundingClientRect: () => ({ left: 10, top: 20 }),
+    addEventListener: (type, f) => listeners[type].push(f),
+  };
+  globalThis.document = { elementFromPoint: () => view };
+  globalThis.getComputedStyle = () => ({ transform: 'none', width: '100px', height: '100px' });
+  const player = Object.create(Player.prototype);
+  player.root = root;
+  const sent = [];
+  player.event = (id, kind) => sent.push([id, kind]);
+  player.point = (e) => [e.clientX, e.clientY];
+  const states = [];
+  player.call = (f) => f({ nsh_states: (id, next) => states.push([id, next]) });
+  player.installMouse(view);
+  player.installHover(view);
+  const fire = (type, relatedTarget, timeStamp) => {
+    for (const f of listeners[type]) f({ pointerType: 'mouse', clientX: 15, clientY: 25, buttons: 0, relatedTarget, timeStamp });
+  };
+  // Coming in onto the slop: the view enters, then its `::before`, in one input.
+  fire('pointerenter', outside, 100);
+  fire('pointerenter', outside, 100);
+  assert.deepEqual(sent, [[4, 'onMouseEnter']]);
+  assert.deepEqual(states, [[4, 2]]);
+  // From the slop onto the icon, and back: the `::before` leaves, then enters again.
+  fire('pointerleave', icon, 200);
+  fire('pointerenter', icon, 300);
+  assert.deepEqual(sent, [[4, 'onMouseEnter']]);
+  assert.deepEqual(states, [[4, 2]]);
+  // Going out: the `::before` leaves, then the view.
+  fire('pointerleave', outside, 400);
+  fire('pointerleave', outside, 400);
+  assert.deepEqual(sent, [[4, 'onMouseEnter'], [4, 'onMouseLeave']]);
+  assert.deepEqual(states, [[4, 2], [4, 0]]);
+  // A view taken out from under the mouse hears no leave: the mouse coming back in later enters it all the same.
+  fire('pointerenter', outside, 500);
+  fire('pointerenter', outside, 600);
+  assert.deepEqual(sent, [[4, 'onMouseEnter'], [4, 'onMouseLeave'], [4, 'onMouseEnter'], [4, 'onMouseEnter']]);
+  delete globalThis.document;
+  delete globalThis.getComputedStyle;
+});
+
 test('mouse up names the released button, and a number no button has reports nothing', () => {
   const root = { parentNode: null, contains: (el) => el === child };
   const outer = { _id: 2, parentNode: root, _events: new Set(['onMouseUp']), getBoundingClientRect: () => ({ left: 10, top: 20 }) };

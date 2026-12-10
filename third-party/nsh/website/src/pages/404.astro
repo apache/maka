@@ -23,11 +23,12 @@ import { url } from '../lib/site';
 <script is:inline>
   // A Chinese URL that is missing gets Chinese links.
   if (/^\/(?:[^/]+\/)*zh-CN(?:\/|$)/.test(location.pathname)) {
-    document.documentElement.lang = 'zh-CN';
     var links = document.querySelectorAll('.not-found__actions a');
     links[0].textContent = '返回首页';
+    links[0].lang = 'zh-CN';
     links[0].href = links[0].getAttribute('href').replace(/\/?$/, '/zh-CN').replace('//', '/');
     links[1].textContent = '阅读指南';
+    links[1].lang = 'zh-CN';
     links[1].href = links[1].getAttribute('href').replace(/docs$/, 'zh-CN/docs');
   }
 </script>

@@ -38,7 +38,7 @@ use nsh_core::mobile::{TabBarItem, tab_bar};
 
 This module exposes capabilities specific to mobile platforms, such as the system tab bar for top-level app navigation. Common controls belong to [`nsh/base`](./nsh-base.md): its [Switch](../elements/switch.md), for example, shares behavior and API across phones, desktops and the web, with the track, thumb and state styles supplied by the app. `TabBar` serves mobile app navigation; `Tabs` serves tabbed content across platforms. Only capabilities with mobile-specific interaction semantics belong here. A system appearance, size or animation alone does not change a common control’s shared role. This distinction guides which capabilities belong here ([Goals and design principles](../docs/goals.md)).
 
-The system's own segmented control, switch and date and time picker are in the [nsh-system-controls](https://github.com/longbridge/nsh-system-controls) [nshm](../docs/nshm.md): add it with `nsh add nsh-system-controls` and import `SegmentedControl`, `Switch` and `DateTimePicker` from `"nsh-system-controls"` instead of `"nsh/mobile"`. For a control in the app's look on every platform, use `nsh/base`'s [ToggleGroup](../elements/toggle.md) or [RadioGroup](../elements/radio.md), [Switch](../elements/switch.md), and [DatePicker](../elements/date-picker.md) or [TimeField](../elements/time-field.md).
+The system's own segmented control, switch and date and time picker are in the [nsh-system-controls](https://github.com/native-shell/nsh-system-controls) [nshm](../docs/nshm.md): add it with `nsh add nsh-system-controls` and import `SegmentedControl`, `Switch` and `DateTimePicker` from `"nsh-system-controls"` instead of `"nsh/mobile"`. For a control in the app's look on every platform, use `nsh/base`'s [ToggleGroup](../elements/toggle.md) or [RadioGroup](../elements/radio.md), [Switch](../elements/switch.md), and [DatePicker](../elements/date-picker.md) or [TimeField](../elements/time-field.md).
 
 ## isAvailable
 
@@ -126,7 +126,7 @@ that section and passes the index back as `selectedIndex`. Its height is the sys
 A bar out of sight — `hidden`, or a pushed page's `hidesBottomBarWhenPushed` — takes no touches: a press in the
 strip it leaves reaches the views below, so a control the app draws there (a floating action bar) works.
 In Rust, `tab_bar()` makes one, with a setter per prop (`.items(..)`, `.selected_index(..)`), a listener per event
-(`.on_change(..)`) and the typed style methods; `TabBarItem::new(title).icon(name).badge(text)` makes a tab.
+(`.on_change(..)`) and the typed style methods; `TabBarItem::new(title).icon(name).selected_icon(name).badge(text)` makes a tab.
 
 ### Props
 
@@ -144,7 +144,8 @@ In Rust, `tab_bar()` makes one, with a setter per prop (`.items(..)`, `.selected
 |---|---|---|---|
 | `title` | `TabBarItem::new(title)` | `string` | The tab's title, which screen readers say. |
 | `icon` | `.icon(name)`, `.icon(TabIcon::svg(markup))` | `string \| TabIcon` | The tab's icon. A string is the platform's name for it: an [SF Symbol](https://developer.apple.com/sf-symbols/) on iOS (`"house"`), a drawable of the app on Android (`android/res/drawable/home.xml` next to `nsh.json` is `"home"`, `"android:ic_menu_search"` the system's). `nsh package --target android` compiles `android/res/` into the APK, laid out as a Gradle module's `src/main/res/` (vector drawables, PNGs per density); the `nsh run` development host has only the system's. `platform.select` picks one per platform. `<Icon svg={markup} />` is an SVG document, the same on both platforms (see below); `<Icon symbol="house" />` is the same as `"house"`. |
-| `badge` | `.badge(text)` | `string` | The tab's badge: a text such as `"3"` or `"New"`, or `""` for a badge with no text; left out (the default), none. In the system's badge look; screen readers say it with the tab's title: its text, or for `""` the system's words for a badge with no text (VoiceOver's; on Android the system's "New notification", in the device's language). |
+| `selectedIcon` | `.selected_icon(name)`, `.selected_icon(TabIcon::svg(markup))` | `string \| TabIcon` | The tab's icon while it is selected, written as `icon` is: a filled form of an outlined icon, for example. The bar swaps the two itself as the selection moves, so `items` stays the same. Left out (the default), `icon` shows in both states. A tab with only `selectedIcon` shows no icon until it is selected. |
+| `badge` | `.badge(text)` | `string` | The tab's badge: a text such as `"3"` or `"New"`, or `""` for a badge with no text, a small dot by the icon; left out (the default), none. In the system's badge look; screen readers say it with the tab's title: its text, or for `""` the dot (VoiceOver reads it as a symbol; on Android the system's "New notification", in the device's language). |
 
 `Icon` describes a tab's icon: a platform symbol (`symbol`) or an SVG document (`svg`). The bar fits an SVG into its icon slot at the display scale (24 pt on iOS, 24 dp on Android) and tints it through its alpha for the tab's selection and appearance, as it does symbols. `Icon` takes no size or color: the bar decides both. It is only a tab's icon and renders nothing elsewhere.
 
@@ -173,6 +174,24 @@ let items = vec![
 ];
 ```
 
+Give a tab a `selectedIcon` to show another icon while it is selected, iOS's `selectedImage` and Android's selected state. Pass it instead of changing `icon` by `selectedIndex`: the bar keeps both icons and switches them with its own selection animation.
+
+```tsx
+const libraryFilled =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 3h18v18H3z"/></svg>';
+
+<TabBar
+  items={[
+    { title: "Home", icon: "house", selectedIcon: "house.fill" },
+    { title: "Library", icon: <Icon svg={library} />, selectedIcon: <Icon svg={libraryFilled} /> },
+  ]}
+  selectedIndex={selected()}
+  onChange={({ index }) => selected.set(index)}
+/>
+```
+
+While a selected SVG is being drawn, the tab shows its `symbol`, else `icon`.
+
 The bar keeps the drawn SVG icons while the tabs change, so a new badge or title does not draw them again.
 
 ### Events
@@ -185,8 +204,8 @@ The bar keeps the drawn SVG icons while the tabs change, so a new badge or title
 
 - **iOS and Mac Catalyst**: `UITabBar`, with the system's appearance for the iOS version: the floating Liquid Glass
   bar and its selection on iOS 26. The theme's `primary` is the bar's `tintColor`, the selected
-  tab's color; the other tabs keep the system's. A badge is the item's `badgeValue`: a text in full, `""` the
-  system's badge with no text, as large as a one-digit one. The bar keeps the system's material; a background color
+  tab's color; the other tabs keep the system's. A badge is the item's `badgeValue`: a text in full, `""` a
+  small dot in the badge's red, where the system puts badges, as small as Android's. The bar keeps the system's material; a background color
   on the element is drawn behind it, as any element's, so a color meant for Android's bar goes under `android:`
   (`android:bg-…`).
 - **Android**: Material 3 Expressive's short navigation bar (64 dp, taller when a larger text size needs it), made
@@ -195,7 +214,8 @@ The bar keeps the drawn SVG icons while the tabs change, so a new badge or title
   color of the page shown: it changes at once when the page does, light and dark. Without one it is the theme's
   `background`, then the system's dynamic colors on Android 12 and later and Material's baseline colors before. The
   bar is always opaque: a translucent color is blended over the one it replaces, and a transparent theme
-  `background` leaves the system's. At the bottom of the window it reaches under the navigation bar, taller by its inset, as Material's does, and the navigation bar shows the tab bar's color
+  `background` leaves the system's. Out of sight (`hidden`, `hidesBottomBarWhenPushed`) the bar takes the element's
+  look with it once it has slid out, so the strip it leaves shows the page below. At the bottom of the window it reaches under the navigation bar, taller by its inset, as Material's does, and the navigation bar shows the tab bar's color
   with three-button navigation as with gestures. The bar tints both SVGs and drawables using their alpha. The selected tab's icon and label
   take the theme's `primary`, over an active indicator of it at 12% opacity; the other tabs keep the system's. A badge
   is Material 3's: `""` the small badge (a dot) at the icon's corner, a text the large badge from the icon's middle,

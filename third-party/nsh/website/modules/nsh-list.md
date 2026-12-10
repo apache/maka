@@ -9,7 +9,7 @@ order: 2.1
 `nsh` exports `List`: a virtualized list on a native scroll view. Only the rows near the viewport exist, and their cells are reused as you scroll. Which rows exist, where they are, columns, sticky headers and viewability are all computed natively, so scrolling a list of ten thousand items runs no JS except the row bindings that change when a cell is reused.
 
 ```ts
-import { List, type ListProps, type ViewToken, type ViewabilityConfig } from "nsh";
+import { List, type ListProps, type ReadonlyListSource, type ViewToken, type ViewabilityConfig } from "nsh";
 ```
 
 See [Lists](../docs/lists.md) for the guide and [`<List>`](../elements/list.md) for the element's props.
@@ -61,7 +61,7 @@ element takes, which go to the list's scroll view.
 
 | Prop | Type | Default | Description |
 |---|---|---|---|
-| `each` | `readonly T[]` | (required) | The items. Pass a signal's value (`each={items()}`) to follow changes; inserting items above the visible rows keeps those rows in place. |
+| `each` | `readonly T[] \| ReadonlyListSource<T>` | (required) | The items, or an immutable indexed snapshot (`{ length, at(index), spliceFrom?(previous) }`) that reads only rendered and viewable rows without scanning keys. Pass a signal's value (`each={items()}`) to follow changes; inserting items above the visible rows keeps those rows in place. |
 | `children` | `(item: () => T, index: () => number) => JSX.Element` | (required) | Renders one row (see above). |
 | `estimatedItemSize` | `number` | `50` | The size of rows not measured yet, in points, along the list's axis. Close estimates make the scroll indicator and `scrollToIndex` more accurate. |
 | `numColumns` | `number` | `1` | Items per row (vertical lists): a grid. |
@@ -82,6 +82,18 @@ element takes, which go to the list's scroll view.
 | `ref` | `ListRef \| ((node: ListRef) => void)` | | See [ref methods](#ref-methods). |
 
 `ListSlot` is a component (`Header`) or an element (`<Header />`).
+
+```ts
+interface ReadonlyListSource<T> {
+  /** Row count: an integer in `[0, 4194304]` (2^22). Capped below `u32::MAX`
+   * because native list layout keeps dense per-row geometry (~12 bytes/row),
+   * whereas a snapshot object occupies constant JS memory. */
+  readonly length: number;
+  at(index: number): T;
+  /** The changed span in a prior non-empty snapshot, or `undefined` to replace that snapshot. */
+  spliceFrom?(previous: readonly T[] | ReadonlyListSource<T>): readonly [at: number, removed: number, inserted: number] | undefined;
+}
+```
 
 ### Loading, refreshing and viewability
 

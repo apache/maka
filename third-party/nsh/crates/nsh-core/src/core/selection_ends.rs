@@ -71,7 +71,7 @@ impl<M: TextEngine> TextTree for Nodes<'_, M> {
         let node = &self.0.nodes[key as usize];
         node.scroll.as_deref().map_or((Point::default(), 1.0), |s| {
             let zoom = if s.zoom > 0.0 { s.zoom } else { 1.0 };
-            let (x, y) = self.0.content_offset(s, node.list.as_deref());
+            let (x, y) = self.0.content_offset(node, s);
             (point(Points(x / zoom), Points(y / zoom)), zoom)
         })
     }
@@ -95,6 +95,10 @@ impl SelectionTexts for CellTexts {
 
     fn copied(&self, i: usize, range: Range<u32>) -> String {
         self.listed[i].text.copied_text(range)
+    }
+
+    fn attributed(&self, i: usize) -> Option<&AttributedText> {
+        Some(&self.listed[i].text)
     }
 
     fn frame(&self, i: usize) -> Bounds<Points> {

@@ -61,7 +61,7 @@ art: the hero and the closing on `#f6f8f4`, the tinted bands on `#f2f5ef`
 Text, muted and faint
 are the gallery's. The accent token (`--citrus`) becomes `#4f6e0c`
 so it reads as text and lines; the bright citrus stays the fill of accent
-badges and buttons (`--finish-accent-bg`, a `#a7cf3f` border, text
+badges and buttons (`--finish-accent-bg`, a `#8cba22` border, a flat fill of the light logo's green `#b4e04a`, text
 `#1b2207`). Status colours for light: up `#138a5a`, danger `#d43a4a`,
 info `#3d63d1`, warn `#b26a00`.
 The values below are the dark theme's.

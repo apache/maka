@@ -831,9 +831,9 @@ fn write_listing(
     let existing = asc.list(&format!(
         "appStoreVersions/{version_id}/appStoreVersionLocalizations"
     ))?;
-    let app_info = editable_app_info(asc, plan.app_id)?;
+    let app_info = app_info(asc, plan.app_id)?;
     let info_existing = match &app_info {
-        Some(info) => asc.list(&format!("appInfos/{info}/appInfoLocalizations"))?,
+        Some((info, _)) => asc.list(&format!("appInfos/{info}/appInfoLocalizations"))?,
         None => Vec::new(),
     };
     for (locale, listing) in locales {
@@ -876,19 +876,39 @@ fn write_listing(
             }
         }
         if !info.is_empty() {
-            let Some(info_id) = &app_info else {
-                bail!(
-                    "the app has no editable App Store info for name, subtitle or privacy policy URL"
-                );
+            let Some((info_id, editable)) = &app_info else {
+                bail!("the app has no App Store info for name, subtitle or privacy policy URL");
             };
-            upsert(
-                asc,
-                "appInfoLocalizations",
-                &info_existing,
-                locale,
-                info,
-                ("appInfo", "appInfos", info_id),
-            )?;
+            if !editable {
+                // The other platform's version is in review or live, which
+                // locks the app info both platforms share. Keep going with
+                // the version's own listing and the submission.
+                let current = info_existing
+                    .iter()
+                    .find(|l| l["attributes"]["locale"].as_str() == Some(locale));
+                let differs: Vec<&str> = info
+                    .iter()
+                    .filter(|(key, value)| {
+                        current.map(|c| &c["attributes"][key.as_str()]) != Some(*value)
+                    })
+                    .map(|(key, _)| key.as_str())
+                    .collect();
+                if !differs.is_empty() {
+                    ui::warn(format!(
+                        "{} for {locale} cannot change while the app info is locked by a version in review or on sale; they are left as they are",
+                        differs.join(", ")
+                    ));
+                }
+            } else {
+                upsert(
+                    asc,
+                    "appInfoLocalizations",
+                    &info_existing,
+                    locale,
+                    info,
+                    ("appInfo", "appInfos", info_id),
+                )?;
+            }
         }
         if let Some(localization_id) = localization_id {
             for (class, paths) in &listing.screenshots {
@@ -937,16 +957,23 @@ fn upsert(
     Ok(Some(resource_id(&created)?.to_owned()))
 }
 
-fn editable_app_info(asc: &mut Asc, app_id: &str) -> anyhow::Result<Option<String>> {
+/// The app info to write names to and whether it can be edited. iOS and
+/// macOS share it: once one platform's version is submitted, every app info
+/// may be locked, and the current one is returned for comparison.
+fn app_info(asc: &mut Asc, app_id: &str) -> anyhow::Result<Option<(String, bool)>> {
     let infos = asc.list(&format!("apps/{app_id}/appInfos"))?;
-    let editable = infos.iter().find(|info| {
+    let is_editable = |info: &&Value| {
         let state = info["attributes"]["state"]
             .as_str()
             .or(info["attributes"]["appStoreState"].as_str());
         state.is_some_and(|s| EDITABLE.contains(&s) || s == "PREPARE_FOR_SUBMISSION")
-    });
-    editable
-        .map(|info| id_of(info).map(str::to_owned))
+    };
+    if let Some(info) = infos.iter().find(is_editable) {
+        return Ok(Some((id_of(info)?.to_owned(), true)));
+    }
+    infos
+        .first()
+        .map(|info| id_of(info).map(|id| (id.to_owned(), false)))
         .transpose()
 }
 
@@ -1872,6 +1899,71 @@ mod tests {
                 ["uti"],
             "com.apple.pkg"
         );
+    }
+
+    #[test]
+    fn a_locked_shared_app_info_does_not_stop_the_submission() {
+        // iOS went to review first: the app info both platforms share is
+        // locked, the Mac version still gets its listing and review.
+        for (state, name) in [
+            ("READY_FOR_DISTRIBUTION", "Silkboard"),
+            ("WAITING_FOR_REVIEW", "Old name"),
+        ] {
+            let mut store = StoreConfig::default();
+            store.macos.uses_non_exempt_encryption = Some(false);
+            let listing = store.locales.entry("en-US".into()).or_default();
+            listing.name = Some("Silkboard".into());
+            listing.description = Some("A board".into());
+            let mut fake = Fake::new(vec![
+                data(
+                    json!([{"id":"b1", "attributes":{"processingState":"VALID", "usesNonExemptEncryption":false}}]),
+                ),
+                data(
+                    json!([{"id":"v1", "attributes":{"versionString":"1.2.0", "appVersionState":"PREPARE_FOR_SUBMISSION"}}]),
+                ),
+                data(json!({"id":"v1"})),
+                (204, Value::Null),
+                (404, json!({"errors":[{"code":"NOT_FOUND"}]})),
+                data(json!([{"id":"l1", "attributes":{"locale":"en-US"}}])),
+                data(json!([{"id":"i1", "attributes":{"state":state}}])),
+                data(json!([{"id":"il1", "attributes":{"locale":"en-US", "name":name}}])),
+                data(json!({"id":"l1"})),
+                data(json!([])),
+                data(json!({"id":"r1"})),
+                data(json!({"id":"ri1"})),
+                data(json!({"id":"r1"})),
+            ]);
+            let credentials = credentials();
+            let mut asc = Asc {
+                transport: &mut fake,
+                credentials: &credentials,
+                clock: || 1_700_000_000,
+            };
+            let mut plan = plan(&store);
+            plan.platform = ApplePlatform::Macos;
+            plan.beta_groups.clear();
+            plan.release = ReleaseMode::Manual;
+            let pkg = Package {
+                platform: ApplePlatform::Macos,
+                ..ipa()
+            };
+            deliver(&mut asc, &plan, &pkg).unwrap();
+            let calls = fake.calls();
+            assert_eq!(
+                calls[5..],
+                [
+                    "GET appStoreVersions/v1/appStoreVersionLocalizations",
+                    "GET apps/123/appInfos",
+                    "GET appInfos/i1/appInfoLocalizations",
+                    "PATCH appStoreVersionLocalizations/l1",
+                    "GET reviewSubmissions?filter[app]=123&filter[platform]=MAC_OS&filter[state]=READY_FOR_REVIEW",
+                    "POST reviewSubmissions",
+                    "POST reviewSubmissionItems",
+                    "PATCH reviewSubmissions/r1",
+                ],
+                "{state}"
+            );
+        }
     }
 
     #[test]

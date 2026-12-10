@@ -75,10 +75,14 @@ impl PaneTree {
     }
 
     /// Move a panel to a new home without ever removing it from the tree's
-    /// perspective, so the caller never reports a drag as a removal.
+    /// perspective, so the caller never reports a drag as a removal. A no-op
+    /// when the tree cannot resolve `target`.
     pub fn move_panel(&mut self, panel: impl Into<PanelId>, target: InsertTarget) -> EditResult {
         let panel = panel.into();
         self.edit(|tree| {
+            if !tree.can_insert(target) {
+                return false;
+            }
             let detached = tree.detach_panel(panel.as_str());
             let inserted = tree.apply_insert(panel, target);
             detached || inserted
@@ -170,6 +174,16 @@ impl PaneTree {
 }
 
 impl PaneTree {
+    /// Whether [`Self::apply_insert`] can resolve `target`.
+    fn can_insert(&self, target: InsertTarget) -> bool {
+        match target {
+            InsertTarget::Tabs { node, .. } => self.path_of_node(node).is_some_and(|path| {
+                matches!(self.node_at(&path).kind_ref(), NodeKind::Tabs { .. })
+            }),
+            InsertTarget::Split { node, .. } => self.path_of_node(node).is_some(),
+        }
+    }
+
     /// Returns whether the panel actually landed. A target this tree cannot
     /// resolve — a stale node id, or one whose kind does not match the
     /// target — is a no-op rather than an error, and reports `false`.
@@ -649,5 +663,63 @@ mod tests {
         tree.remove_panel(panel(3));
 
         assert!(tree.is_normalized());
+    }
+
+    #[test]
+    fn moving_a_panel_to_an_invalid_target_leaves_it_in_place() {
+        let (mut tree, tabs) = tree_with_one_group();
+        assert!(tree.split(tabs, panel(2), Placement::Right, None).changed());
+        let split_root = tree.root().id();
+        let before = tree.clone();
+        let stale = NodeId::from_u64(u64::MAX);
+
+        // Stale node id for `InsertTarget::Tabs`.
+        let result = tree.move_panel(
+            panel(1),
+            InsertTarget::Tabs {
+                node: stale,
+                ix: None,
+                activate: true,
+            },
+        );
+        assert!(!result.changed());
+        assert_eq!(tree, before);
+
+        // Wrong node kind (`Split` given to `InsertTarget::Tabs`).
+        let result = tree.move_panel(
+            panel(1),
+            InsertTarget::Tabs {
+                node: split_root,
+                ix: None,
+                activate: true,
+            },
+        );
+        assert!(!result.changed());
+        assert_eq!(tree, before);
+
+        // Stale node id for `InsertTarget::Split`.
+        let result = tree.move_panel(
+            panel(1),
+            InsertTarget::Split {
+                node: stale,
+                placement: Placement::Bottom,
+                size: None,
+            },
+        );
+        assert!(!result.changed());
+        assert_eq!(tree, before);
+        assert!(tree.contains_panel(panel(1)));
+
+        // A panel not yet in the tree is still inserted when the target resolves.
+        let result = tree.move_panel(
+            panel(3),
+            InsertTarget::Tabs {
+                node: tabs,
+                ix: None,
+                activate: true,
+            },
+        );
+        assert!(result.changed());
+        assert!(tree.contains_panel(panel(3)));
     }
 }

@@ -18,7 +18,10 @@ use rolldown::{
     },
 };
 
-use crate::compile::{NativeModules, compile_native};
+use crate::{
+    compile::{Instrumentation, NativeModules, compile_native},
+    coverage,
+};
 
 /// Compiles the app's modules with nsh's JSX compiler against the native
 /// modules (kept as imports) and loads its assets.
@@ -40,6 +43,7 @@ pub(crate) struct NshPlugin {
     /// Development bundle with hot module replacement: components and
     /// contexts of app modules are registered with the hot runtime.
     pub(crate) hot: bool,
+    pub(crate) coverage: Option<coverage::Modules>,
     /// The app's themes (`nsh.json`).
     pub(crate) tailwind: Arc<ThemeSetup>,
     /// The entry module (it sets up the themes), canonical.
@@ -56,6 +60,9 @@ pub(crate) struct NshPlugin {
     /// The Rust modules of the app's nshm its target leaves out, by
     /// specifier, with their package: a static import of one is refused.
     pub(crate) left_out: Arc<std::collections::BTreeMap<String, String>>,
+    /// The specifiers `nsh.json` `"resolve"` `"alias"` replaces: Rolldown's
+    /// resolver applies them, so the builtins below are not refused first.
+    pub(crate) aliased: Arc<std::collections::BTreeSet<String>>,
     /// A split bundle: dynamic imports of chunks call the runtime's chunk
     /// loader (`split.rs`).
     pub(crate) split: bool,
@@ -362,40 +369,39 @@ fn image_module(
 }
 
 impl NshPlugin {
-    /// The entry's first statement, giving the renderer the app's themes,
-    /// appearance and status bar.
+    /// The entry's first statements: the imports of the modules that hand
+    /// the runtime the app's information, themes, appearance and status bar
+    /// ([`APP_MODULE`]) and its translations ([`I18N_MODULE`]), which run
+    /// before any other module of the app (#4823).
     fn prologue(&self) -> Option<String> {
-        let json = |v: &Option<String>| match v {
-            Some(json) => serde_json::Value::String(json.clone()).to_string(),
-            None => "null".to_owned(),
-        };
         let setup = &self.tailwind;
         let app = (!setup.app.is_empty()).then(|| format!("import {APP_MODULE:?};\n"));
         let i18n = setup
             .i18n
             .is_some()
             .then(|| format!("import {I18N_MODULE:?};\n"));
-        let i18n = match (app, i18n) {
+        match (app, i18n) {
             (None, None) => None,
             (app, i18n) => Some(app.unwrap_or_default() + &i18n.unwrap_or_default()),
-        };
-        let call = (setup.json.is_some()
-            || setup.ui.is_some()
-            || setup.appearance.is_some()
-            || setup.status_bar.is_some())
-        .then(|| {
-            format!(
-                "_$setup({}, {}, {}, {});",
-                json(&setup.json),
-                json(&setup.ui),
-                json(&setup.appearance.map(str::to_owned)),
-                json(&setup.status_bar)
-            )
-        });
-        match (i18n, call) {
-            (None, None) => None,
-            (i18n, call) => Some(i18n.unwrap_or_default() + &call.unwrap_or_default()),
         }
+    }
+
+    /// The arguments of the app module's `setup` before the app's
+    /// information: its Tailwind theme, the Rust components' theme, its
+    /// appearance and the status bar's default, each a JSON string or null.
+    fn setup_args(&self) -> String {
+        let json = |v: &Option<String>| match v {
+            Some(json) => serde_json::Value::String(json.clone()).to_string(),
+            None => "null".to_owned(),
+        };
+        let setup = &self.tailwind;
+        format!(
+            "{}, {}, {}, {}",
+            json(&setup.json),
+            json(&setup.ui),
+            json(&setup.appearance.map(str::to_owned)),
+            json(&setup.status_bar)
+        )
     }
 
     /// Records `message` as the build's error (shown as it is).
@@ -553,6 +559,14 @@ impl Plugin for NshPlugin {
         if spec == APP_MODULE && !self.tailwind.app.is_empty() {
             return Ok(Some(HookResolveIdOutput::from_id(APP_ID)));
         }
+        if spec.starts_with(coverage::PREFIX)
+            && self
+                .coverage
+                .as_ref()
+                .is_some_and(|coverage| coverage.sources.lock().unwrap().contains_key(spec))
+        {
+            return Ok(Some(HookResolveIdOutput::from_id(format!("\0{spec}"))));
+        }
         if self.modules.contains(spec) {
             // Hot factories keep external import() expressions. Preloading
             // their namespaces would turn an optional native API into an
@@ -631,9 +645,11 @@ impl Plugin for NshPlugin {
             ))));
         }
         // Rolldown may otherwise replace unsupported Node builtins with browser
-        // shims. These are absent from the reference runtime catalog.
-        if ["events", "assert", "util", "string_decoder", "fs"].contains(&spec)
-            || spec.starts_with("node:")
+        // shims. These are absent from the reference runtime catalog, unless
+        // the app gives one a stand-in with an alias.
+        if !self.aliased.contains(spec)
+            && (["events", "assert", "util", "string_decoder", "fs"].contains(&spec)
+                || spec.starts_with("node:"))
             || spec.starts_with("@nsh/llrt-types/")
             || spec.starts_with("nsh:")
         {
@@ -643,6 +659,16 @@ impl Plugin for NshPlugin {
     }
 
     async fn load(&self, _cx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if let Some(coverage) = &self.coverage
+            && let Some(spec) = args.id.strip_prefix('\0')
+            && let Some(code) = coverage.sources.lock().unwrap().get(spec).cloned()
+        {
+            return Ok(Some(HookLoadOutput {
+                code: code.into(),
+                module_type: Some(ModuleType::Js),
+                ..Default::default()
+            }));
+        }
         if args.id == I18N_ID
             && let Some(json) = &self.tailwind.i18n
         {
@@ -658,15 +684,20 @@ impl Plugin for NshPlugin {
         }
         if args.id == APP_ID && !self.tailwind.app.is_empty() {
             // The release the app is built for (`target`) comes first, before
-            // any module of the app runs; `setup`'s fifth argument hands over
-            // the app's information. A runtime that predates either ignores it.
+            // any module of the app runs; `setup` hands over the app's themes,
+            // appearance and status bar, then its information (the fifth
+            // argument). A runtime that predates either ignores it. The themes
+            // are installed here rather than in the entry's body, which runs
+            // after the modules it imports: a `setTheme` one of them calls as
+            // it loads would be undone (#4823).
             // `target` is called without the namespace as its receiver and
             // `setup` is a named import, so the bundler still sees which
             // exports of `nsh:rt` the app uses and links its modules on demand:
             // a namespace receiver takes `nsh:rt` whole (#4085).
             let code = format!(
-                "import * as rt from \"nsh:rt\";\nimport {{ setup }} from \"nsh:rt\";\n(0, rt.target)?.({:?});\nsetup(null, null, null, null, {});",
+                "import * as rt from \"nsh:rt\";\nimport {{ setup }} from \"nsh:rt\";\n(0, rt.target)?.({:?});\nsetup({}, {});",
                 TARGET,
+                self.setup_args(),
                 serde_json::Value::String(self.tailwind.app.clone())
             );
             return Ok(Some(HookLoadOutput {
@@ -767,7 +798,13 @@ impl Plugin for NshPlugin {
         // A module that reads `import.meta` gets its own URL (`metaUrl`).
         // (JSON, text and CSS modules are not code, whatever they say.)
         let meta = script && args.code.contains("import.meta");
-        if !(jsx_module || entry || self.hot && script || meta) {
+        let covered = self
+            .coverage
+            .as_ref()
+            .filter(|_| script || jsx_module)
+            .and_then(|coverage| coverage.path(path).map(|path| (coverage, path)));
+        let compile_in_nsh = jsx_module || entry || self.hot && script || meta;
+        if !compile_in_nsh && covered.is_none() {
             // Rolldown compiles it; its imports and re-exports of native
             // modules are checked all the same.
             if script {
@@ -788,23 +825,43 @@ impl Plugin for NshPlugin {
             ModuleType::Ts => SourceType::ts(),
             _ => SourceType::mjs(),
         };
-        if jsx_module {
-            let rel = self.rel(path);
-            for u in crate::classes::check(args.code, source_type, &self.tailwind.theme) {
-                log::warn!(target: "nsh::build", "{rel}:{}:{}: unknown class `{}`", u.line, u.column, u.class);
-            }
-        }
         let prologue = if entry { self.prologue() } else { None };
+        let mut points = Vec::new();
+        let specifier = covered
+            .as_ref()
+            .map(|(_, path)| format!("{}{path}", coverage::PREFIX));
+        let instrumentation = match &specifier {
+            Some(specifier) => Instrumentation::Coverage {
+                module: specifier,
+                points: &mut points,
+                // Rolldown accepts a top-level return in the scripts it parses.
+                allow_top_level_return: !compile_in_nsh,
+            },
+            None => Instrumentation::Build {
+                hot_key: hot_key.as_deref(),
+            },
+        };
         let compiled = compile_native(
             path,
             source_type,
             args.code,
             prologue.as_deref(),
-            hot_key.as_deref(),
+            instrumentation,
             Some(&self.rel(path)),
             &self.modules,
+            // A JSX module's classes, checked on its one parse.
+            jsx_module.then_some(&self.tailwind.theme),
         )
         .map_err(|detail| self.fail(path, &detail))?;
+        if let (Some((coverage, path)), Some(specifier)) = (covered, specifier) {
+            coverage.add(specifier, &path, &points);
+        }
+        if !compiled.unknown_classes.is_empty() {
+            let rel = self.rel(path);
+            for u in &compiled.unknown_classes {
+                log::warn!(target: "nsh::build", "{rel}:{}:{}: unknown class `{}`", u.line, u.column, u.class);
+            }
+        }
         if !compiled.destructured.is_empty() {
             let rel = self.rel(path);
             for d in &compiled.destructured {
@@ -901,6 +958,53 @@ mod tests {
             bundle.code
         );
         assert_eq!(assets(&bundle), ["sounds/tap.wav"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app's themes are installed before any module of the app runs,
+    /// not in the entry's body: a `setTheme` a module the entry imports
+    /// calls as it loads stays (#4823).
+    #[test]
+    fn the_theme_is_set_up_before_the_modules_the_entry_imports() {
+        let dir = std::env::temp_dir().join(format!("nsh-early-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "name": "A", "id": "com.example.a", "theme": "theme.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("theme.json"),
+            r##"{ "cssVars": { "light": { "primary": "#0000ff" }, "dark": { "primary": "#0000ff" } } }"##,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("early.ts"),
+            "import { setTheme } from \"nsh\";\nsetTheme({ cssVars: { light: { primary: \"#ff0000\" } } });\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, Text } from \"nsh\";\nimport \"./early\";\nmount(() => <Text>a</Text>);\n",
+        )
+        .unwrap();
+        for development in [true, false] {
+            let options = BundleOptions {
+                entry: dir.join("App.tsx"),
+                minify: !development,
+                development,
+                ..Default::default()
+            };
+            let code = bundle(&options).unwrap().code;
+            // The theme file's tokens, as a JSON string in `setup`'s
+            // arguments, and the app's own call.
+            let theme = code.find("#0000ff").expect(&code);
+            let early = code.find("#ff0000").expect(&code);
+            assert!(theme < early, "the theme comes first: {code}");
+            // Not set up again by the entry, after the app's call.
+            assert!(!code[early..].contains("#0000ff"), "{code}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

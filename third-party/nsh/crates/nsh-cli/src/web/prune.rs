@@ -816,6 +816,10 @@ pub(super) mod tests {
     /// [`module`] with `gate` the name of function 0 (`b`) and `callee` that
     /// of function 2 (`c`).
     pub(in crate::web) fn module_named(gate: &str, callee: &str) -> Vec<u8> {
+        module_exporting(gate, "a", callee)
+    }
+
+    pub(in crate::web) fn module_exporting(gate: &str, entry: &str, callee: &str) -> Vec<u8> {
         fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
             out.push(id);
             put_uleb(out, contents.len() as u64);
@@ -831,7 +835,7 @@ pub(super) mod tests {
         section(&mut wasm, 4, &[1, 0x70, 1, 3, 3]);
         section(&mut wasm, 5, &[1, 0, 1]);
         let mut exports = vec![3];
-        for (export, kind, index) in [(gate, 0, 0), ("a", 0, 1), ("memory", 2, 0)] {
+        for (export, kind, index) in [(gate, 0, 0), (entry, 0, 1), ("memory", 2, 0)] {
             name(&mut exports, export);
             exports.extend_from_slice(&[kind, index]);
         }
@@ -885,7 +889,7 @@ pub(super) mod tests {
         name(&mut linking, "linking");
         linking.push(2);
         let mut symbols = vec![5];
-        for (index, func) in [gate, "a", callee].iter().enumerate() {
+        for (index, func) in [gate, entry, callee].iter().enumerate() {
             symbols.extend_from_slice(&[0, 0, index as u8]);
             name(&mut symbols, func);
         }

@@ -340,8 +340,18 @@ impl Editing<'_> {
             MatchingBracket => self.move_each(false, |cx, s| {
                 match movement::matching_bracket(cx.buffer, s.head, cx.language.brackets) {
                     // Near the opening bracket: to the closing one, and back.
-                    Some((open, close)) if s.head <= open + 1 => close,
-                    Some((open, _)) => open,
+                    // `s.head < close` ensures an empty pair (`()`) at `close` jumps back to `open`.
+                    Some((open, close)) => {
+                        let open_end = cx
+                            .buffer
+                            .char_at(open)
+                            .map_or(open, |c| open + c.len_utf8());
+                        if s.head < close && s.head <= open_end {
+                            close
+                        } else {
+                            open
+                        }
+                    }
                     None => s.head,
                 }
             }),
@@ -2079,6 +2089,141 @@ mod tests {
         t.assert("(aˇ)");
         t.run(Command::MatchingBracket);
         t.assert("ˇ(a)");
+    }
+
+    #[test]
+    fn matching_bracket_toggles_on_empty_pairs() {
+        static WIDE_BRACKETS: LanguageConfig = LanguageConfig {
+            name: "Wide",
+            syntax_hint: "",
+            aliases: &[],
+            extensions: &[],
+            file_names: &[],
+            line_comment: None,
+            block_comment: None,
+            brackets: &[('（', '）')],
+            auto_close: &[],
+            word_chars: "",
+            hard_tabs: false,
+            tab_size: 4,
+            string_quotes: "",
+            indent_rule: None,
+            outdent_rule: None,
+        };
+
+        for (at_open, at_close, after_close) in [
+            ("ˇ()", "(ˇ)", "()ˇ"),
+            ("ˇ{}", "{ˇ}", "{}ˇ"),
+            ("ˇ[]", "[ˇ]", "[]ˇ"),
+        ] {
+            let mut t = Test::rust(at_open);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+
+            let mut t = Test::rust(after_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_close);
+            assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+            t.assert(at_open);
+        }
+
+        // Adjacent empty pairs: between them prefers the second opening bracket.
+        let mut t = Test::rust("ˇ()()");
+        t.run(Command::MatchingBracket);
+        t.assert("(ˇ)()");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ()()");
+
+        let mut t = Test::rust("()ˇ()");
+        t.run(Command::MatchingBracket);
+        t.assert("()(ˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("()ˇ()");
+
+        let mut t = Test::rust("()()ˇ");
+        t.run(Command::MatchingBracket);
+        t.assert("()ˇ()");
+        t.run(Command::MatchingBracket);
+        t.assert("()(ˇ)");
+
+        // Nested empty pairs: outer and inner pairs toggle independently.
+        let mut t = Test::rust("ˇ(())");
+        t.run(Command::MatchingBracket);
+        t.assert("(()ˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(())");
+
+        let mut t = Test::rust("(ˇ())");
+        t.run(Command::MatchingBracket);
+        t.assert("((ˇ))");
+        t.run(Command::MatchingBracket);
+        t.assert("(ˇ())");
+        t.run(Command::MatchingBracket);
+        t.assert("((ˇ))");
+
+        let mut t = Test::rust("(())ˇ");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(())");
+
+        // Non-empty pair regression checks across all cursor positions.
+        let mut t = Test::rust("ˇ(foo)");
+        t.run(Command::MatchingBracket);
+        t.assert("(fooˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(ˇfoo)");
+        t.run(Command::MatchingBracket);
+        t.assert("(fooˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(fooˇ)");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(foo)ˇ");
+        t.run(Command::MatchingBracket);
+        t.assert("ˇ(foo)");
+
+        let mut t = Test::rust("(fˇoo)");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Nothing);
+        t.assert("(fˇoo)");
+
+        // Multi-byte bracket pairs: both empty and non-empty jump cleanly.
+        let mut t = Test::with(&WIDE_BRACKETS, "ˇ（）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（ˇ）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（ˇ）");
+
+        let mut t = Test::with(&WIDE_BRACKETS, "（）ˇ");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（ˇ）");
+
+        let mut t = Test::with(&WIDE_BRACKETS, "（ˇ中）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（中ˇ）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（中）");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("（中ˇ）");
+
+        let mut t = Test::with(&WIDE_BRACKETS, "（中）ˇ");
+        assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
+        t.assert("ˇ（中）");
     }
 
     #[test]

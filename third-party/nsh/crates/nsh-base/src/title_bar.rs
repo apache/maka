@@ -24,6 +24,29 @@ pub struct TitleBarProps {
     pub children: Prop<Children>,
 }
 
+/// Something that moves bars without changing their frame in their
+/// parent (a split's panel resized, a dock opened or closed) happened:
+/// every [`TitleBar`] measures where it is again.
+#[derive(Clone, Copy, Default)]
+struct BarsMoved(u32);
+
+/// Tells every [`TitleBar`] that it may have moved inside its window
+/// while its own frame in its parent stayed the same: a container whose
+/// children move with it (a resizable panel) calls it when it is laid
+/// out again.
+pub(crate) fn bars_may_have_moved() {
+    if let Some(moved) = try_global::<BarsMoved>() {
+        moved.update(|m| m.0 = m.0.wrapping_add(1));
+    }
+}
+
+/// Whether a bar `top` points below the top of the window's content and
+/// `height` tall reaches the window controls, which take the window's
+/// title bar area: `area.top` from the top.
+fn meets_controls(area: Edges<Points>, top: Points, height: Points) -> bool {
+    top.0 < area.top.0 && top.0 + height.0 > 0.0
+}
+
 /// The insets that keep a bar's content clear of the window controls:
 /// `area` is the window's title bar area (the widths its controls take at
 /// the left and right edges), `left` and `width` the bar's place across
@@ -58,8 +81,8 @@ pub fn title_bar_insets(
 #[component]
 pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let me = element_ref();
-    // Where the bar is across the window: left edge and width.
-    let place = signal((Points::ZERO, Points::ZERO));
+    // Where the bar is in the window: left edge, width, top and height.
+    let place = signal((Points::ZERO, Points::ZERO, Points::ZERO, Points::ZERO));
     let window = current_window();
     let area = {
         let window = window.clone();
@@ -76,13 +99,33 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let measure = move || {
         spawn(async move {
             if let Some(m) = me.measure().await {
-                place.set((m.page.x, m.frame.size.width));
+                place.set((m.page.x, m.frame.size.width, m.page.y, m.frame.size.height));
             }
         });
     };
     // A change of the window's width or of its controls moves the bar.
+    // A platform may report the window's new state (Windows: maximize,
+    // restore) before the surface's new size is laid out, so the bar is
+    // measured again when the laid out size changes and once more on the
+    // next frame: a bar in a fixed-width pane keeps its frame in its
+    // parent, so no `on_layout` of its own corrects a stale place.
     effect(move || {
-        let _ = (content_width.get(), area.get());
+        let _ = (
+            content_width.get(),
+            area.get(),
+            nsh_core::prelude::window().width,
+        );
+        untracked(measure);
+        spawn(async move {
+            next_frame().await;
+            measure();
+        });
+    });
+    // A container around it moved it without changing its frame in its
+    // parent (a split resized, a dock opened or closed).
+    let moved = global::<BarsMoved>();
+    effect(move || {
+        moved.with(|m| m.0);
         untracked(measure);
     });
     // The controls coming into or out of a bar of the same height move
@@ -98,8 +141,14 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         });
     });
     let insets = computed(move || {
-        let (left, width) = place.get();
-        title_bar_insets(area.get(), left, width, content_width.get())
+        let (left, width, top, height) = place.get();
+        let area = area.get();
+        // A bar below the controls (the lower group of a split) keeps
+        // clear of nothing, wherever it is across the window.
+        if !meets_controls(area, top, height) {
+            return (Points::ZERO, Points::ZERO);
+        }
+        title_bar_insets(area, left, width, content_width.get())
     });
     view()
         .element_ref(&me)
@@ -160,5 +209,19 @@ mod tests {
             title_bar_insets(Edges::default(), Points(0.0), w, w),
             (Points(0.0), Points(0.0))
         );
+    }
+
+    #[test]
+    fn only_a_bar_that_reaches_the_title_bar_area_meets_the_controls() {
+        let a = area(0.0, 138.0);
+        // At the top of the window.
+        assert!(meets_controls(a, Points(0.0), Points(36.0)));
+        // Starting inside the area.
+        assert!(meets_controls(a, Points(20.0), Points(36.0)));
+        // The lower group of a split: below the controls.
+        assert!(!meets_controls(a, Points(28.0), Points(36.0)));
+        assert!(!meets_controls(a, Points(400.0), Points(36.0)));
+        // No title bar area: no controls to meet.
+        assert!(!meets_controls(Edges::default(), Points(0.0), Points(36.0)));
     }
 }

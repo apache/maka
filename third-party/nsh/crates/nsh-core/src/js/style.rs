@@ -98,6 +98,9 @@ const INTERFACES: &[(StyleGroup, &str, &str)] = &[
 
 /// The declarations of the style types.
 pub fn declarations() -> String {
+    if !crate::element::DECLARATIONS {
+        return String::new();
+    }
     use std::fmt::Write as _;
     let mut out = String::from(PRELUDE);
     for (group, head, doc) in INTERFACES {

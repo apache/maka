@@ -269,7 +269,7 @@ pub(crate) fn patch_table(id: &str) -> Option<Option<&str>> {
 
 /// The app `nsh add` run in `dir` adds to: the nearest directory, `dir`
 /// or one above it, with `nsh.json` (as `cargo add` finds `Cargo.toml`).
-fn app_dir(dir: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn app_dir(dir: &Path) -> anyhow::Result<PathBuf> {
     dir.ancestors()
         .find(|d| d.join("nsh.json").is_file())
         .map(Path::to_path_buf)
@@ -478,6 +478,9 @@ pub(crate) fn add(cwd: &Path, added: Added) -> anyhow::Result<()> {
     let result = add_to(&mut app, &mut backup, added);
     if result.is_err() {
         backup.restore()?;
+    } else if let Ok(exe) = std::env::current_exe() {
+        // The next `nsh run` finds the nshm built.
+        rust_app::spawn_prebuild(&exe, &app.dir);
     }
     result.map_err(|e| e.context(format!("nsh add: nsh.json and {LOCK} are unchanged")))
 }
@@ -667,12 +670,88 @@ pub(crate) fn remove(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     result
 }
 
-/// `nsh update`: first raises the requirements in `nsh.json` of nsh's own
+/// `nsh update`: raises the app's own crates' requirements on nsh's crates
+/// to this nsh ([`raise_own_crates`], when no `names` are given), then the
+/// requirements in `nsh.json` of nsh's own
 /// nshm ([`rust_app::OWN_NSHM`], which come with nsh, so only this nsh's
 /// version can be taken) to this nsh's version (`"^0.8"` for nsh 0.8.x) when
 /// they do not accept it, then [`relock`]s the nshm `names` (every one when
 /// empty). `nsh.json` is restored when that fails.
 pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
+    let app = App::open(cwd)?;
+    let crates_raised = if names.is_empty() {
+        raise_own_crates(&app)?
+    } else {
+        Vec::new()
+    };
+    // Written already, so said whatever the nshm do.
+    for r in crates_raised {
+        status("Raised", r);
+    }
+    update_nshm(cwd, names)
+}
+
+/// Raises the requirements on nsh's own crates (nsh-core, nsh-base, …) in
+/// the app's own crates' `Cargo.toml` (and their workspace's) to this nsh's
+/// version when they do not accept it: those crates come with nsh, so only
+/// this nsh's version can be built, as with nsh's own nshm in `nsh.json`.
+/// What changed, as `path: name old -> new`.
+fn raise_own_crates(app: &App) -> anyhow::Result<Vec<String>> {
+    let mut version = semver::Version::parse(rust_app::VERSION).context("nsh's own version")?;
+    version.pre = semver::Prerelease::EMPTY;
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    let dirs: Vec<PathBuf> = app
+        .own_crates()?
+        .into_iter()
+        .map(|(path, _)| app.dir.join(path))
+        .collect();
+    for dir in dirs {
+        let dir = dunce::canonicalize(&dir).unwrap_or(dir);
+        let manifest = dir.join("Cargo.toml");
+        if !manifests.contains(&manifest) {
+            manifests.push(manifest.clone());
+        }
+        // `nsh-core.workspace = true` takes the workspace's requirement.
+        // A crate that is its own workspace has none above it.
+        let is_root = |m: &Path| {
+            fs::read_to_string(m).is_ok_and(|t| {
+                t.lines()
+                    .map(str::trim)
+                    .any(|l| l == "[workspace]" || l.starts_with("[workspace."))
+            })
+        };
+        if !is_root(&manifest)
+            && let Some(root) = dir
+                .ancestors()
+                .skip(1)
+                .map(|d| d.join("Cargo.toml"))
+                .find(|m| is_root(m))
+            && !manifests.contains(&root)
+        {
+            manifests.push(root);
+        }
+    }
+    let mut raised = Vec::new();
+    for manifest in manifests {
+        let text = fs::read_to_string(&manifest)?;
+        if let Some((new, changes)) =
+            cargo_toml::with_nsh_raised(&text, rust_app::NSH_CRATES, &version)
+        {
+            fs::write(&manifest, new)?;
+            let base = dunce::canonicalize(&app.dir).unwrap_or(app.dir.clone());
+            let shown = manifest
+                .strip_prefix(&base)
+                .unwrap_or(&manifest)
+                .display()
+                .to_string();
+            raised.extend(changes.into_iter().map(|c| format!("{c} ({shown})")));
+        }
+    }
+    Ok(raised)
+}
+
+/// The nshm part of [`update`].
+fn update_nshm(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     let mut app = App::open(cwd)?;
     let mut deps = dep::read_all(&app.config)?;
     let version = semver::Version::parse(rust_app::VERSION).context("nsh's own version")?;
@@ -693,7 +772,13 @@ pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
         }
     }
     if raised.is_empty() {
-        return relock(cwd, names);
+        let result = relock(cwd, names);
+        if result.is_ok()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            rust_app::spawn_prebuild(&exe, &app.dir);
+        }
+        return result;
     }
     let config = app.dir.join("nsh.json");
     let original = fs::read(&config)?;
@@ -704,6 +789,9 @@ pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     } else {
         for r in raised {
             status("Raised", r);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            rust_app::spawn_prebuild(&exe, &app.dir);
         }
     }
     result

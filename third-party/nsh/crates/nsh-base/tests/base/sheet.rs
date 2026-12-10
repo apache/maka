@@ -234,15 +234,16 @@ fn swiping_is_opt_in() {
     )
     .unwrap();
     app.wait_for("Sheet body").unwrap();
-    app.press("id:toggle").unwrap();
+    app.press_key("f9").unwrap();
     app.wait_for_gone("Sheet body", std::time::Duration::from_secs(2))
         .unwrap();
 }
 
-/// A button that opens and closes a sheet holding `Sheet body`.
+/// A button that opens a sheet holding `Sheet body`; F9 closes it.
 #[component]
 fn Screen() -> impl IntoElement {
     let open = signal(false);
+    on_key("f9", move |_| open.set(false));
     view()
         .child(
             view()
@@ -269,7 +270,7 @@ fn a_sheet_goes_once_its_motion_ends_on_a_manual_clock() {
     app.first_render().unwrap();
     app.press("id:toggle").unwrap();
     app.wait_for("Sheet body").unwrap();
-    app.press("id:toggle").unwrap();
+    app.press_key("f9").unwrap();
     app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
         .unwrap();
 }
@@ -1222,6 +1223,8 @@ struct Replica {
     graph: nsh_core::animation::Graph,
     /// The panel: the view that drags.
     panel: Option<nsh_core::NodeId>,
+    /// The value a drag of the panel sets: how far below its top it stands.
+    pan: Option<nsh_core::NodeId>,
     translations: std::collections::HashMap<nsh_core::NodeId, nsh_core::NodeId>,
     heights: std::collections::HashMap<nsh_core::NodeId, f32>,
     /// Each view's laid-out frame, its parent, and the translation of
@@ -1305,6 +1308,7 @@ fn replicate(app: &mut Headless) -> Replicated {
                 }
                 MountItem::Gestures { id, values } if values.pan_y.is_some() => {
                     replica.panel = Some(*id);
+                    replica.pan = values.pan_y;
                 }
                 MountItem::AnimationBindings { id, bindings } => {
                     for (prop, node) in bindings {
@@ -1432,6 +1436,35 @@ fn a_drag_up_moves_the_sheet_to_the_larger_detent() {
     app.wait_for("text:picked:Large").unwrap();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     assert_rests(&replica, 0.0);
+}
+
+#[test]
+fn a_drag_up_past_the_largest_detent_follows_with_resistance() {
+    let (_app, replica) = detent_app(DetentProps {
+        start: Some(nsh_base::SheetDetent::Large),
+        ..MEDIUM
+    });
+    let mut replica = replica.lock().unwrap();
+    replica.rest();
+    let pan = replica
+        .pan
+        .expect("the settled sheet mounts native dragging");
+    let mut stretch = |pull: f32| {
+        replica.graph.set(pan, -pull, &mut Vec::new());
+        -replica.now().0
+    };
+    let (a, b, c) = (stretch(30.0), stretch(150.0), stretch(600.0));
+    assert!(a > 0.0 && a < 30.0, "follows less than the finger: {a}");
+    assert!(b > a && b < 150.0 * 0.5, "tightens: {b}");
+    assert!(c > b && c < 48.0, "never past the rubber band's reach: {c}");
+    let far = stretch(5000.0);
+    assert!(
+        far < 60.0,
+        "stays near it however far the finger goes: {far}"
+    );
+    // Below the largest detent the panel still follows the finger.
+    replica.graph.set(pan, 100.0, &mut Vec::new());
+    assert!((replica.now().0 - 100.0).abs() < 0.5);
 }
 
 #[test]
@@ -1843,4 +1876,192 @@ fn the_keyboard_raises_the_sheet_to_its_largest_detent_and_back() {
     keyboard(&mut app, 0.0);
     assert_rests(&replica, 422.0);
     assert_footer_at(&app, &replica, 844.0);
+}
+
+#[component]
+fn ScrimScreen() -> impl IntoElement {
+    view().child(
+        sheet()
+            .open(|| Some(true))
+            .child(view().h(px(200.0)).child(text("Sheet body"))),
+    )
+}
+
+/// The backdrop takes the pointer's presses but is nothing for assistive
+/// technologies: every view that takes presses on screen has a name or a
+/// role, or is hidden from them, so none is an unnamed button.
+#[test]
+fn a_sheets_backdrop_is_hidden_from_assistive_technologies() {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use nsh_core::{AccessibilityRole, EventKind, MountItem};
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ScrimScreen>())
+    })
+    .unwrap();
+    type Seen = (HashMap<u32, bool>, HashMap<u32, (bool, bool)>);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let record = seen.clone();
+    app.observe(move |_, batch| {
+        let mut seen = record.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Events { id, events } => {
+                    seen.0.insert(*id, events.contains(EventKind::Press));
+                }
+                MountItem::ViewProps { id, props } => {
+                    let a = &props.accessibility;
+                    let named = a.label.is_some() || a.role != AccessibilityRole::None;
+                    seen.1.insert(*id, (named, a.hidden));
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    let (presses, props) = &*seen.lock().unwrap();
+    let unnamed: Vec<_> = presses
+        .iter()
+        .filter(|&(_, &press)| press)
+        .filter(|(id, _)| {
+            !props
+                .get(id)
+                .is_some_and(|&(named, hidden)| named || hidden)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(presses.values().any(|&p| p), "the backdrop takes presses");
+    assert!(
+        unnamed.is_empty(),
+        "unnamed views that take presses: {unnamed:?}"
+    );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct HeardProps {
+    /// Open from the start.
+    open: bool,
+    /// When the app closes it by itself, in ms.
+    close_at: Option<u64>,
+    /// When the app opens it again by itself, in ms.
+    reopen_at: Option<u64>,
+}
+
+/// A toggle and a sheet holding `Sheet body`, writing what the sheet's
+/// lifecycle said.
+#[component]
+fn HeardScreen(props: HeardProps) -> impl IntoElement {
+    use std::time::Duration;
+    let open = signal(props.open);
+    let heard = signal(String::from("heard:"));
+    let hear = move |what: &str| heard.update(|h| h.push_str(&format!(" {what}")));
+    on_key("f9", move |_| open.set(false));
+    if let Some(ms) = props.close_at {
+        set_timeout(Duration::from_millis(ms), move || open.set(false));
+    }
+    if let Some(ms) = props.reopen_at {
+        set_timeout(Duration::from_millis(ms), move || open.set(true));
+    }
+    view()
+        .child(text(move || heard.get()))
+        .child(
+            view()
+                .test_id("toggle")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(move || open.set(!open.get_untracked())),
+        )
+        .child(
+            sheet()
+                .open(move || Some(open.get()))
+                .on_open(move || hear("open"))
+                .on_close(move || hear("close"))
+                .child(view().h(px(200.0)).child(text("Sheet body"))),
+        )
+}
+
+/// A [`HeardScreen`] on a manual clock: its timers and the sheet's motion
+/// move together, so a close at 50 ms lands inside the 280 ms rise however
+/// busy the machine is.
+fn heard_app(props: HeardProps, reduce_motion: bool) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<HeardScreen>(move || {
+            props.clone()
+        }))
+    };
+    config.environment.reduce_motion = reduce_motion;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app
+}
+
+#[test]
+fn a_sheet_closed_during_its_rise_still_opens_and_closes() {
+    let mut app = heard_app(
+        HeardProps {
+            open: true,
+            close_at: Some(50),
+            reopen_at: None,
+        },
+        false,
+    );
+    app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("text:heard: open close").unwrap();
+}
+
+#[test]
+fn a_sheet_opened_and_closed_reports_each_once() {
+    for reduce_motion in [false, true] {
+        let mut app = heard_app(
+            HeardProps {
+                open: false,
+                close_at: None,
+                reopen_at: None,
+            },
+            reduce_motion,
+        );
+        app.press("id:toggle").unwrap();
+        app.wait_for("text:heard: open").unwrap();
+        app.press_key("f9").unwrap();
+        app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
+            .unwrap();
+        app.wait_for("text:heard: open close").unwrap();
+    }
+}
+
+/// A [`HeardScreen`] open from the start, closed at `close` and opened
+/// again at `reopen` on its way out, back in for a while: it heard only
+/// `open`, neither a close nor a second open.
+fn assert_reopened_once(close: u64, reopen: u64) {
+    let mut app = heard_app(
+        HeardProps {
+            open: true,
+            close_at: Some(close),
+            reopen_at: Some(reopen),
+        },
+        false,
+    );
+    app.wait(std::time::Duration::from_millis(reopen + 900))
+        .unwrap();
+    assert!(app.shows("Sheet body"), "it is back in");
+    app.wait_for("text:heard: open").unwrap();
+}
+
+#[test]
+fn a_settled_sheet_reopened_on_its_way_out_does_not_close() {
+    assert_reopened_once(600, 650);
+}
+
+#[test]
+fn a_sheet_reopened_during_its_rise_after_closing_opens_once() {
+    assert_reopened_once(50, 80);
 }

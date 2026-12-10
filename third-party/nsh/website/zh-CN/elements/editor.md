@@ -617,7 +617,7 @@ const scrolled = signal(false);
 
 ## 方法
 
-`ref={editor}` 提供编辑器的方法（`EditorRef`），供应用的按钮、菜单和按键使用。返回值的方法（`value()`、`selections()`、`replaceAll()`、`canUndo()`、`caretBounds()`、`folds()` 等）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const text = await editor.value()`。方法收到超出文本的行（`fold`、`scrollToLine`、`goToLine` 等）时什么也不改变，并在日志中记一条警告，写明方法和那一行。
+`ref={editor}` 提供编辑器的方法（`EditorRef`），供应用的按钮、菜单和按键使用。返回值的方法（`value()`、`selections()`、`replaceAll()`、`canUndo()`、`caretBounds()`、`folds()` 等）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const text = await editor.value()`。方法收到超出文本的行（`fold`、`scrollToLine`、`goToLine` 等）时什么也不改变，并在日志中记一条警告，写明方法和那一行。在编辑器首次布局之前（例如挂载时对 ref 的 effect 里）调用 `scrollToLine`、`revealPosition` 和 `goToLine`，会在编辑器有了尺寸后再滚动；以最后一次调用为准，`setScrollOffset` 会取消尚未执行的那次。
 
 | 方法 | 说明 |
 |---|---|

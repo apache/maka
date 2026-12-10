@@ -54,7 +54,7 @@ mount(() => (
 
 ## 样式
 
-编辑器以应用的外观绘制文档：`classes` 和 `styles` 设置它的各个部件（`root`、`content`、`caret`、`selection`、`placeholder`、`composition`、`selectedNode`、`listMarker`、任务项的 `taskCheckbox` 及其中的 `taskCheckmark`、触摸选区的手柄 `selectionHandle`、`selectionHandleStart`、`selectionHandleEnd`，以及表格的 `selectedCell`、`tableGrip`、`tableResizeHandle`、`tableDropIndicator`），按类型设置节点（`nodes: { heading: "text-2xl font-bold", "heading[level=2]": "text-xl" }`），以及设置标记（`marks: { bold: "font-bold" }`）。节点规格把 `extra.listMarker` 设为 `"bullet"` 或 `"ordered"` 的列表（starter schema 的列表）中，每一项都在 `listMarker` 部件中显示标记：按层级显示 `•`、`◦`、`▪`，或从列表的 `start` 开始编号，放在列表项之前、列表的缩进中（如浏览器缩进 `ul`，在列表上设置 `pl-6`）。任务项的勾选框是应用自己的方框（`taskCheckbox`，其 `checked:` 类跟随任务项）。给 `taskCheckmark` 部件设置类或样式后，任务完成时方框中显示 `✓`（12 点、粗体，默认 `foreground` 颜色；描边方框上用 `text-primary`，实心方框上用 `text-primary-foreground`）；不设置时方框本身不绘制任何内容。
+编辑器以应用的外观绘制文档：`classes` 和 `styles` 设置它的各个部件（`root`、`content`、`caret`、`selection`、`placeholder`、`composition`、`selectedNode`、`bulletMarker`、`orderedMarker`、任务项的 `taskCheckbox` 及其中的 `taskCheckmark`、触摸选区的手柄 `selectionHandle`、`selectionHandleStart`、`selectionHandleEnd`，以及表格的 `selectedCell`、`tableGrip`、`tableResizeHandle`、`tableDropIndicator`），按类型设置节点（`nodes: { heading: "text-2xl font-bold", "heading[level=2]": "text-xl" }`），以及设置标记（`marks: { bold: "font-bold" }`）。节点规格把 `extra.listMarker` 设为 `"bullet"` 或 `"ordered"` 的列表（starter schema 的列表）中，每一项都显示标记：项目符号列表在 `bulletMarker` 部件中按层级显示 `•`、`◦`、`▪`，编号列表在 `orderedMarker` 部件中从列表的 `start` 开始编号，放在列表项之前、列表的缩进中（如浏览器缩进 `ul`，在列表上设置 `pl-6`）。任务项的勾选框是应用自己的方框（`taskCheckbox`，其 `checked:` 类跟随任务项）。给 `taskCheckmark` 部件设置类或样式后，任务完成时方框中显示 `✓`（12 点、粗体，默认 `foreground` 颜色；描边方框上用 `text-primary`，实心方框上用 `text-primary-foreground`）；不设置时方框本身不绘制任何内容。
 
 ```tsx
 <RichEditor
@@ -62,7 +62,8 @@ mount(() => (
   classes={{
     nodes: { heading: "text-2xl font-bold", bulletList: "pl-6", codeBlock: "font-mono bg-muted p-3 rounded-md" },
     marks: { bold: "font-bold", italic: "italic", code: "font-mono bg-muted" },
-    listMarker: "text-muted-foreground",
+    bulletMarker: "text-muted-foreground",
+    orderedMarker: "text-muted-foreground",
   }}
 />
 ```
@@ -79,9 +80,21 @@ mount(() => (
 
 `onContentSizeChange={({ contentSize }) => …}` 与 `Input` 的同名事件一样，在已排版文档的尺寸变化时报告，每帧最多一次。`contentSize` 是完整内容流的尺寸，单位为点，包含视口外的块，不含 `content` 部件的内边距，且独立于固定的视口高度。滚动不会触发该事件，滚动偏移请用 `onScroll`。
 
+### 滚动
+
+使用 `onScroll={({ offset, contentSize, size }) => …}` 跟踪阅读位置。首次排版完成后会触发一次，此后滚动偏移、可滚动内容尺寸或视口尺寸变化也会触发。三者的单位都是点。`offset.x` 为零。`contentSize` 包含 `content` 部件的内边距，至少与视口一样大。
+
+| Ref 方法 | 用途 |
+| --- | --- |
+| `scrollOffset()` | 异步返回当前偏移。保存这个值，之后就能恢复阅读位置。 |
+| `setScrollOffset(offset)` | 立即滚动到偏移的 `y` 坐标，超出时取可滚动范围内的最近值。 |
+| `scrollToPosition(pos, options?)` | 滚动到 ProseMirror 文档位置，同时保留选区。`block` 控制块或文本行的对齐方式，可取 `"start"`、`"center"`、`"end"` 或 `"nearest"`（默认）。 |
+
+`scrollToPosition` 默认带动画。在选项中设置 `animated: false` 即可立即滚动。长文档中的块即使尚未排版，也可以滚动到其中的位置。
+
 ### 触摸选区
 
-在 iOS 和 Android 上，编辑器像平台自己的文本视图一样选择文本。长按选中手指下的词，之后移动手指按整词扩展选区；在空白处长按则放置光标。双击选中一个词，三击选中整段。触摸产生的选区两端各有一个手柄（`selectionHandle`，主题 `primary` 色的圆点；在 iOS 上圆点连着一条同色的竖线，沿那一端所在的行），手指拖动手柄即可移动那一端。手指抬起时，系统编辑菜单在选区上方打开，提供剪切、拷贝、粘贴和全选；点按选区会再次打开它，点按光标则打开粘贴和全选。菜单只提供适用的操作：全部选中后不再提供全选，只读编辑器只提供拷贝和全选。每个操作都是编辑器的事务，因此工具栏的 `isActive` 跟随选区，`toggleMark` 作用于它，撤销可以撤回剪切或粘贴。点按、键盘、输入法和鼠标的选择方式不变。
+在 iOS 和 Android 上，编辑器像平台自己的文本视图一样选择文本。长按选中手指下的词，之后移动手指按整词扩展选区；在空白处长按则放置光标。双击选中一个词，三击选中整段。触摸产生的选区两端各有一个手柄（`selectionHandle`，主题 `primary` 色的圆点；在 iOS 上圆点连着一条同色的竖线，沿那一端所在的行），手指拖动手柄即可移动那一端。手指抬起时，系统编辑菜单在选区上方打开，提供剪切、拷贝、粘贴和全选；点按选区会再次打开它，点按光标则打开粘贴和全选。菜单只提供适用的操作：全部选中后不再提供全选，只读编辑器只提供拷贝和全选。每个操作都是编辑器的事务，因此工具栏的 `isActive` 跟随选区，`toggleMark` 作用于它，撤销可以撤回剪切或粘贴。在 iOS 17 及更高版本上，键盘的触控板（按住空格键，或在 iPad 的键盘上用两指）像在文本视图中一样移动光标：沿着一行移动，也能移到上一行或下一行，并滚动以让光标保持可见。点按、键盘、输入法和鼠标的选择方式不变。
 
 ### 键盘上方的工具栏
 
@@ -106,6 +119,16 @@ import { InputAccessoryView } from "nsh/mobile";
 ```
 
 输入附件视图是 iOS 的功能，其他平台上编辑器不显示它。
+
+### 自动更正与自动大写
+
+`autoCorrect` 和 `autoCapitalize`（Rust 中为 `.auto_correct(true)`、`.auto_capitalize(AutoCapitalize::Sentences)`）就是 [`Input`](./input.md) 的同名属性，设置在编辑器用来输入的输入框上。两者默认关闭，因为文档里可能有代码和标识符。编辑正文（笔记、消息）时把它们打开：
+
+```tsx
+<RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
+```
+
+打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。被更正的单词保留原有格式：粗体单词仍是粗体。代码块中的文本总是按原样输入。
 
 ### 气泡菜单
 
@@ -145,7 +168,7 @@ Markdown），以及按 schema 的 `renderHTML` 写出的 HTML，邮件、文档
 
 ### 粘贴和拖入的文件
 
-文件交给应用，由应用决定它们变成什么（图片节点、附件、指向上传副本的链接）；编辑器不为它们插入任何内容，选区保持不变，应用在选区处插入自己生成的内容。粘贴图片或在文件管理器中复制的文件时调用 `onPasteFiles`，参数为 `{ paste: { files, tooLarge, uris, text, html } }`：`files` 是带字节的图片（`{ name, mime, data }`），`uris` 是被复制文件的 `file:` URL，`text` 和 `html` 是随文件一起复制的文字（从 Office 复制时会同时带上选区截图和文字），应用可改为插入文字。`pasteMaxSize` 指定读取每个文件的字节上限。超过上限的文件以 `{ name, mime, size }` 列在 `tooLarge` 中，即使所有文件都超过了上限。在桌面平台上，从其他应用拖到编辑器上的文件调用它的 `onFileDrop`，参数为 `{ uris, mimeTypes }`，与[视图的文件拖放](./view.md#桌面文件拖放)相同；`onFileDragEnter` / `onFileDragLeave` 跟随拖动，可用于显示「松开以添加附件」之类的提示。没有 `onFileDrop` 时，拖入的文件交给外层监听的视图。
+文件交给应用，由应用决定它们变成什么（图片节点、附件、指向上传副本的链接）；编辑器不为它们插入任何内容，选区保持不变，应用在选区处插入自己生成的内容。粘贴图片或在文件管理器中复制的文件时调用 `onPasteFiles`，参数为 `{ paste: { files, tooLarge, uris, text, html } }`：`files` 是带字节的图片（`{ name, mime, data }`），`uris` 是被复制文件的 `file:` URL，`text` 和 `html` 是随文件一起复制的文字（从 Office 复制时会同时带上选区截图和文字），应用可改为插入文字。`pasteMaxSize` 指定读取每个文件的字节上限。超过上限的文件以 `{ name, mime, size }` 列在 `tooLarge` 中，即使所有文件都超过了上限。在桌面平台上，从其他应用拖到编辑器上的文件或网页链接调用它的 `onFileDrop`，参数为 `{ uris, mimeTypes, links }`，与[视图的文件拖放](./view.md#桌面文件拖放)相同；`onFileDragEnter` / `onFileDragLeave` 跟随拖动，可用于显示「松开以添加附件」之类的提示。没有 `onFileDrop` 时，拖入的文件和链接交给外层监听的视图。
 
 从其他应用或其他视图拖到编辑器上的文字插在松手的位置：光标移到那里，文字像粘贴一样插入（拖动带 HTML 时一并使用，经过 `transformPasted` 和 `handlePaste`），算一步撤销。目前 iOS 会派发文字拖放；桌面平台和 Android 上文字拖动仍由平台处理。
 
@@ -153,9 +176,11 @@ Markdown），以及按 schema 的 `renderHTML` 写出的 HTML，邮件、文档
 <RichEditor
   editor={editor}
   onPasteFiles={({ paste }) => attach(paste.files)}
-  onFileDrop={({ uris, mimeTypes }) => attachFiles(uris, mimeTypes)}
+  onFileDrop={({ uris, mimeTypes, links }) => attachFiles(uris, mimeTypes, links)}
 />
 ```
+
+选区滚动进可视区域时（输入、移动光标、`scrollIntoView` 命令），编辑器与边缘保留 `scrollMargin` 的距离，与 ProseMirror 的 `scrollMargin` 相同：一个数字表示四边相同，或 `{ top, right, bottom, left }`。编辑器顶部浮着工具栏时，用 `scrollMargin={{ top: 58 }}` 让光标不被遮挡；布局不变。默认 0。
 
 ## Schema
 
@@ -178,6 +203,8 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 ```
 
 `RichSchema` 读写文档：`parse(content, format?)`（默认纯文本，也可以是 `"markdown"`、`"html"` 或 JSON）、`parseMarkdown(markdown)`、`serialize(doc, format?)`（默认 Markdown，也可以是 `"text"`、`"html"`、`"json"`）以及 `check(doc)`，它返回填好属性默认值的文档。`nodes`、`marks` 和 `topNode` 列出它的类型。Markdown 对应起步 schema 的名称（`paragraph`、`heading`、`blockquote`、`codeBlock`、`bulletList`、`orderedList`、`listItem`、`bold`、`italic`、`code`、`link`、`strike`）。
+
+引用式链接和图片可以使用文档中任意位置的定义。导出 Markdown 时，目标地址和可选标题会写在链接或图片旁边。
 
 ## 命令
 
@@ -205,6 +232,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 ```
 
 ## 会话
+
+`createRichEditor(options)` 返回一个 `RichEditorSession`，即 `RichEditor` 显示的对象（`editor={…}`）：
 
 | 成员 | 含义 |
 | --- | --- |
@@ -440,6 +469,33 @@ editor.run(insertMention(editor.suggestion("mention")!.range, "u1", "Joan"));
 
 弹出层属于应用：它读取建议的状态，放在 `coordsAtPos(range.from)` 处，并以自己的方式绘制条目。
 
+## 查找与替换
+
+`search` 插件就是 ProseMirror 的 [`prosemirror-search`](https://github.com/ProseMirror/prosemirror-search)，名称与它一致：设置查询后，所有匹配都会高亮，再用命令在匹配之间移动和替换。
+
+```tsx
+import { createRichEditor, findNext, findPrev, replaceAll, replaceNext, search, setSearchState, starterKit } from "nsh/base";
+
+const editor = createRichEditor({ plugins: [starterKit(), search()] });
+
+// 查找栏的输入变化时：
+editor.run(setSearchState({ search: "colour", replace: "color", caseSensitive: false, wholeWord: true }));
+const count = editor.getMatchHighlights().length;
+
+editor.run(findNext()); // 选中下一个匹配（Enter），到末尾回到开头
+editor.run(findPrev()); // 上一个（Shift-Enter）
+editor.run(replaceNext()); // 替换选中的匹配，并选中下一个
+editor.run(replaceAll()); // 全部替换，一次撤销
+```
+
+- `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。`replace` 里 `$&` 表示整个匹配，`$1`..`$9` 表示正则表达式的分组。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
+- 匹配只在一个段落（或其他块）之内，可以跨过粗体、链接等标记，但不会跨过图片或提及。
+- `findNext()` / `findPrev()` 选中下一个 / 上一个匹配，到头后回绕；`findNextNoWrap()` / `findPrevNoWrap()` 到头即停。`replaceNext()` 替换选中的匹配并选中下一个（`replaceNextNoWrap()` 不回绕）；`replaceCurrent()` 替换后保持新文本选中；`replaceAll()` 作为一次修改替换全部匹配。什么都没做时返回 `false`。
+- `editor.getSearchState()` 返回 `{ query, range }`（没有插件时为 `null`）；`editor.getMatchHighlights()` 按顺序返回各匹配的范围，「第 3 个，共 12 个」就是选区在其中的位置。在 `transaction` 事件里读取。
+- 匹配用 `matchClass`（`bg-amber-400/30`）绘制，选中的匹配用 `activeMatchClass`（`bg-amber-400/70`）：`search({ matchClass, activeMatchClass })`。`search({ initialQuery, initialRange })` 可以带初始查询。
+
+查找栏由应用自己实现：输入框、快捷键（Mod-f、Enter、Escape）和显示位置。
+
 ## 块编辑器
 
 Notion 式的编辑器由上面这些部分组成，文档周围的界面是应用自己的。画廊的 Block editor 演示（`examples/gallery/demos/BlockEditorDemo.tsx`）就是一个：`/` 块菜单、每个块上的手柄，以及选区上方的工具栏。
@@ -469,6 +525,32 @@ editor.dragBlock(start!, { x: e.pageX, y: e.pageY }); // 移动时 dragTo(point)
 - `createRichEditor` 自己的 `plugins` 排在扩展和键位之后；键要先处理的插件（建议菜单的回车）写成 `priority` 较高的扩展。
 - `pageNodeRect(pos)` 和 `posAtPageCoords(point)` 用页面点作答，与 `Overlay` 的 `anchor` 和指针事件的坐标相同，所以手柄可以作为跟随块的浮层放在编辑器的边距里。
 - `dragBlock(pos, point)`、`dragTo(point)` 和 `endDrag()` 随指针移动一个块：落点线跟着指针，放下是一步撤销。点一下还要打开菜单的手柄，在指针移动之后才认领指针（`onMoveShouldSetResponder`），点按仍走 `onPress`；`Button` 自己处理按压，不会把拖动交给响应器。
+
+## 折叠
+
+`Details` 提供一个可折叠的块：一行标题，内容收起时不画（`<details><summary>`，像 Notion 的折叠块）。它不在 `StarterKit` 里，要自己加：
+
+```tsx
+import { Details, StarterKit, createRichEditor, insertContent } from "nsh/base";
+
+const editor = createRichEditor({ extensions: [StarterKit, Details] });
+
+editor.run(insertContent({
+  type: "details",
+  attrs: { open: true },
+  content: [
+    { type: "detailsSummary", content: [{ type: "text", text: "更多" }] },
+    {
+      type: "detailsContent",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "里" }] }],
+    },
+  ],
+}));
+```
+
+三个节点，和 Tiptap 的 Details 一样：`details` 里先是 `detailsSummary`（标题行，行内内容就地编辑，标记和撤销都和普通文本一样），再是 `detailsContent`（它收起的块，一个 `<div>`）。
+
+`open`（默认 `true`）是这个块第一次画出来时的状态：从文档里读（`<details open>`），之后的收合由视图自己记着。按标题行前面的三角开合；收合不是编辑，不是一步撤销、不会把文档标成改过，只读的编辑器也能开合。收起时内容不画，光标也就进不去——里面的光标会移到标题行末尾，想往里走的方向键停在标题行上。
 
 ## 表格
 

@@ -26,16 +26,18 @@ pub(crate) struct Stop {
     pub(crate) trailing: f32,
 }
 
-/// Appends a drawn run's cluster edges in logical order. `bounds` gives
-/// each cluster's visual left/right edges relative to the run (measured
-/// in the full run, so shaping and bidi reordering match what is drawn).
-/// `None` is a one-unit attachment. Joining runs replaces the shared
-/// boundary's downstream edge, retaining the preceding cluster's end.
+/// Appends a drawn run's cluster edges in logical order. `rtl` is its
+/// resolved direction and `bounds` gives each cluster's visual left/right
+/// edges relative to the run (measured in the full run, so shaping and bidi
+/// reordering match what is drawn). `None` is a one-unit attachment. Joining
+/// runs replaces the shared boundary's downstream edge, retaining the
+/// preceding cluster's end.
 pub(crate) fn push_stops(
     stops: &mut Vec<Stop>,
     x: f32,
     width: f32,
     start: u32,
+    rtl: bool,
     text: Option<&str>,
     mut bounds: impl FnMut(Range<usize>) -> (f32, f32),
 ) {
@@ -55,9 +57,7 @@ pub(crate) fn push_stops(
         push(start.saturating_add(1), x + width, x + width);
         return;
     };
-    // The absolutely placed DOM runs inherit the page's LTR base direction;
-    // strong RTL text still reorders within them.
-    let bidi = unicode_bidi::BidiInfo::new(text, Some(unicode_bidi::Level::ltr()));
+    let bidi = (!rtl).then(|| unicode_bidi::BidiInfo::new(text, Some(unicode_bidi::Level::ltr())));
     let (mut at, mut offset, mut last) = (0, start, x);
     while at < text.len() {
         let next = next_cluster(text, at);
@@ -65,8 +65,15 @@ pub(crate) fn push_stops(
             break;
         };
         let (left, right) = bounds(at..next);
-        let rtl = bidi.levels.get(at).is_some_and(|level| level.is_rtl());
-        let (leading, trailing) = if rtl { (right, left) } else { (left, right) };
+        let cluster_rtl = rtl
+            || bidi
+                .as_ref()
+                .is_some_and(|bidi| bidi.levels.get(at).is_some_and(|level| level.is_rtl()));
+        let (leading, trailing) = if cluster_rtl {
+            (right, left)
+        } else {
+            (left, right)
+        };
         push(offset, x + leading, x + trailing);
         offset = offset
             .saturating_add(u32::try_from(cluster.encode_utf16().count()).unwrap_or(u32::MAX));
@@ -74,6 +81,36 @@ pub(crate) fn push_stops(
         at = next;
     }
     push(offset, last, last);
+}
+
+/// Appends the stops of spaces that are not drawn but take room, one UTF-16
+/// unit each, from offset `start`: each moves the caret its width on. They
+/// start at the stop already at `start` (the drawn text's measured end), or
+/// at `x` where there is none (a line of only spaces).
+pub(crate) fn push_space_stops(stops: &mut Vec<Stop>, x: f32, start: u32, widths: &[f32]) {
+    let mut x = match stops.last() {
+        Some(last) if last.offset == start => last.x,
+        _ => x,
+    };
+    let mut offset = start;
+    for &width in widths {
+        let stop = Stop {
+            offset,
+            x,
+            trailing: x + width,
+        };
+        match stops.last_mut() {
+            Some(last) if last.offset == offset => *last = stop,
+            _ => stops.push(stop),
+        }
+        offset = offset.saturating_add(1);
+        x += width;
+    }
+    stops.push(Stop {
+        offset,
+        x,
+        trailing: x,
+    });
 }
 
 /// The x of the caret at `offset` on a line with `stops`: its stop, or the
@@ -149,12 +186,21 @@ pub(crate) fn hit_test<'a>(
         .first()
         .zip(stops.last())
         .is_some_and(|(first, last)| {
-            last.offset < l.end
-                && if first.x <= last.x {
-                    x >= last.x
+            last.offset < l.end && {
+                let left = stops
+                    .iter()
+                    .map(|s| s.x.min(s.trailing))
+                    .fold(f32::INFINITY, f32::min);
+                let right = stops
+                    .iter()
+                    .map(|s| s.x.max(s.trailing))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if first.x <= last.x {
+                    x >= right
                 } else {
-                    x <= last.x
+                    x <= left
                 }
+            }
         });
     let (offset, affinity) = if past_end {
         (l.end, Affinity::Downstream)
@@ -201,8 +247,9 @@ pub(crate) fn caret_rect<'a>(
 
 /// Appends the visual stretches of `range`, split at bidi gaps, line high:
 /// from the range's start on the line to its end, or to the end of the
-/// line's drawn text where the range goes on past the line. A box with
-/// nothing in it (the range covers only spaces a wrap dropped) is left out.
+/// line's drawn text (with the spaces that end a paragraph) where the range
+/// goes on past the line. A box with nothing in it (the range covers only
+/// spaces a wrap dropped) is left out.
 pub(crate) fn range_rects<'a>(
     lines: &[TextLine],
     stops: impl Fn(usize) -> &'a [Stop],

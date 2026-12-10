@@ -162,6 +162,16 @@ final class Net {
         }
     }
 
+    /** A GET to the dev server, bypassing the system proxy, which cannot reach its loopback address. */
+    static byte[] readDevServer(String url) throws java.io.IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection(java.net.Proxy.NO_PROXY);
+        try {
+            return readAll(c.getInputStream());
+        } finally {
+            c.disconnect();
+        }
+    }
+
     static byte[] readAll(InputStream in) throws java.io.IOException {
         try (InputStream input = in) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();

@@ -194,6 +194,20 @@ impl Decl {
         matches!(self, Decl::Default(..) | Decl::CurrentColor(_))
     }
 
+    /// Whether this declaration writes native stacking (`zIndex` or
+    /// `position`). Even a zero or non-sticky value can take part in a
+    /// conditional cascade whose winner changes after a row joins its parent.
+    pub(crate) fn affects_stack_rank(&self) -> bool {
+        let affects = |key: &StyleKey| matches!(key, StyleKey::ZIndex | StyleKey::Position);
+        match self {
+            Decl::Set(key, _) | Decl::Default(key, _) | Decl::Style(StyleDecl::Set(key, _)) => {
+                affects(key)
+            }
+            Decl::Adaptive(key, _) => affects(key),
+            _ => false,
+        }
+    }
+
     #[inline]
     pub(crate) fn needs_parts(&self) -> bool {
         matches!(
@@ -402,6 +416,7 @@ mod transform_part {
     pub(super) const ROTATE: u8 = 2;
     pub(super) const SCALE: u8 = 4;
     pub(super) const TRANSFORM: u8 = 8;
+    pub(super) const PERSPECTIVE: u8 = 16;
 }
 
 /// Accumulated [`Part`]s of the matching rules, later ones winning.
@@ -502,6 +517,7 @@ impl Parts {
             RotateX(_) | RotateY(_) | RotateZ(_) | SkewX(_) | SkewY(_) | TransformNone => {
                 transform_part::TRANSFORM
             }
+            Perspective(_) => transform_part::PERSPECTIVE,
             _ => 0,
         };
         match part {
@@ -630,7 +646,9 @@ impl Parts {
             // its own).
             // `perspective-*` is CSS's `perspective` property: depth for the
             // children, not a step of the view's own transform.
-            style.perspective = self.perspective.flatten().map(px);
+            if self.transform_parts & transform_part::PERSPECTIVE != 0 {
+                style.perspective = self.perspective.flatten().map(px);
+            }
             let step = |kind, v| (kind, v, None);
             if self.transform_parts & transform_part::TRANSLATE != 0 {
                 let mut steps = Vec::new();
@@ -894,6 +912,22 @@ fn arbitrary_hinted<'a>(v: &'a str, hint: &str) -> Option<&'a str> {
     v.strip_prefix(hint).and_then(|v| v.strip_prefix(':'))
 }
 
+/// Splits a bracketed value with an optional `/` modifier (`[…]/50` or `[…]`),
+/// rejecting any other trailing text after the closing `]`.
+fn bracketed_with_modifier(v: &str) -> Option<(&str, Option<&str>)> {
+    if !v.starts_with('[') {
+        return None;
+    }
+    let end = v.find(']')?;
+    let rest = &v[end + 1..];
+    let modifier = if rest.is_empty() {
+        None
+    } else {
+        Some(rest.strip_prefix('/')?)
+    };
+    Some((&v[..=end], modifier))
+}
+
 /// A bare number as Tailwind takes one: written as JavaScript prints it
 /// (`2.5`, not `+2.5`, `.5`, `2.50` or `1e1`), not negative.
 fn num(v: &str) -> Option<f32> {
@@ -939,6 +973,14 @@ fn ring_length(theme: &Theme, value: &str) -> Option<f32> {
 
 fn class_length(theme: &Theme, value: &str) -> Option<f32> {
     let value = value.trim();
+    if value.starts_with("calc(") {
+        return calc_length(theme, value);
+    }
+    class_length_literal(theme, value)
+}
+
+fn class_length_literal(theme: &Theme, value: &str) -> Option<f32> {
+    let value = value.trim();
     if css::number(value).is_some_and(|n| n != 0.0) {
         return None;
     }
@@ -946,6 +988,164 @@ fn class_length(theme: &Theme, value: &str) -> Option<f32> {
         return css::number(n).map(|n| n * theme.rem);
     }
     css::length(value)
+}
+
+/// A typed operand in a length `calc()` expression.
+#[derive(Clone, Copy)]
+enum CalcValue {
+    Length(f32),
+    Number(f32),
+}
+
+/// Evaluates a restricted length `calc(...)` expression using the length units
+/// [`class_length_literal`] accepts: either `length + length` / `length - length`
+/// or a length scaled by unitless factors (`length * n`, `length / n`,
+/// `n * length`, optionally followed by further `* n` / `/ n`).
+fn calc_length(theme: &Theme, value: &str) -> Option<f32> {
+    let inner = value.strip_prefix("calc(")?.strip_suffix(')')?;
+    let mut parser = CalcParser {
+        theme,
+        input: inner,
+        pos: 0,
+    };
+    parser.skip_ws();
+    let first = parser.parse_literal()?;
+    let before_ws = parser.pos;
+    parser.skip_ws();
+    let ws_before = parser.pos > before_ws;
+    let result = match parser.peek_byte()? {
+        op @ (b'+' | b'-') => {
+            let CalcValue::Length(a) = first else {
+                return None;
+            };
+            parser.pos += 1;
+            let after_op = parser.pos;
+            parser.skip_ws();
+            let ws_after = parser.pos > after_op;
+            // Allow both spaced CSS (`a + b`) and compact Tailwind (`a+b`),
+            // while rejecting asymmetric forms like `10px -4px`.
+            if ws_before != ws_after {
+                return None;
+            }
+            let CalcValue::Length(b) = parser.parse_literal()? else {
+                return None;
+            };
+            if op == b'+' { a + b } else { a - b }
+        }
+        op @ (b'*' | b'/') => {
+            parser.pos += 1;
+            parser.skip_ws();
+            let rhs = parser.parse_literal()?;
+            let mut acc = match (op, first, rhs) {
+                (b'*', CalcValue::Length(l), CalcValue::Number(n))
+                | (b'*', CalcValue::Number(n), CalcValue::Length(l)) => l * n,
+                (b'/', CalcValue::Length(l), CalcValue::Number(n)) if n != 0.0 => l / n,
+                _ => return None,
+            };
+            if !acc.is_finite() {
+                return None;
+            }
+            loop {
+                parser.skip_ws();
+                let Some(op @ (b'*' | b'/')) = parser.peek_byte() else {
+                    break;
+                };
+                parser.pos += 1;
+                parser.skip_ws();
+                let CalcValue::Number(n) = parser.parse_literal()? else {
+                    return None;
+                };
+                if op == b'/' && n == 0.0 {
+                    return None;
+                }
+                acc = if op == b'*' { acc * n } else { acc / n };
+                if !acc.is_finite() {
+                    return None;
+                }
+            }
+            acc
+        }
+        _ => return None,
+    };
+    parser.skip_ws();
+    if parser.pos != parser.input.len() || !result.is_finite() {
+        return None;
+    }
+    Some(if result == 0.0 { 0.0 } else { result })
+}
+
+struct CalcParser<'a> {
+    theme: &'a Theme,
+    input: &'a str,
+    pos: usize,
+}
+
+impl<'a> CalcParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.input[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        let rest = self.rest();
+        self.pos += rest.len() - rest.trim_start().len();
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.pos).copied()
+    }
+
+    fn parse_literal(&mut self) -> Option<CalcValue> {
+        let bytes = self.input.as_bytes();
+        let start = self.pos;
+        let mut i = start;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let mut has_digits = false;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            has_digits = true;
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            has_digits = true;
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        if !has_digits {
+            return None;
+        }
+        // Only consume an exponent when followed by digits, so units starting
+        // with `e` (`10em`) stay part of the unit suffix.
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            let mut exp = i + 1;
+            if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+                exp += 1;
+            }
+            if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+                i = exp + 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+        }
+        let unit_start = i;
+        if bytes.get(i) == Some(&b'%') {
+            i += 1;
+        } else {
+            while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+                i += 1;
+            }
+        }
+        let token = &self.input[start..i];
+        self.pos = i;
+        if unit_start == i {
+            css::number(token).map(CalcValue::Number)
+        } else {
+            class_length_literal(self.theme, token).map(CalcValue::Length)
+        }
+    }
 }
 
 /// A length value of a spacing-like utility: steps, `px`, fractions,
@@ -1032,8 +1232,7 @@ fn points(theme: &Theme, v: &str) -> Option<f32> {
 fn color_value(theme: &Theme, v: &str) -> Option<(Color, bool)> {
     // `[rgb(0_0_0)]/50` or `red-500/50`: the modifier follows the base.
     let (base, modifier) = if v.starts_with('[') {
-        let end = v.find(']')?;
-        (&v[..=end], v[end + 1..].strip_prefix('/'))
+        bracketed_with_modifier(v)?
     } else {
         match v.rsplit_once('/') {
             Some((b, m)) => (b, Some(m)),
@@ -1058,10 +1257,10 @@ fn color_value(theme: &Theme, v: &str) -> Option<(Color, bool)> {
 /// hex, `rgb()`, `hsl()`, `hwb()` or named color), which a gradient without
 /// an interpolation method mixes in sRGB; the palette's colors are OKLCH.
 fn legacy_color(v: &str) -> bool {
-    let base = match v.find(']') {
-        Some(end) if v.starts_with('[') => &v[1..end],
-        _ => return false,
+    let Some((base, _)) = bracketed_with_modifier(v) else {
+        return false;
     };
+    let base = &base[1..base.len() - 1];
     css::is_legacy_color(arbitrary_hinted(base, "color").unwrap_or(base))
 }
 
@@ -1092,14 +1291,8 @@ fn alpha_modifier(m: &str) -> Option<f32> {
 /// currentColor at an alpha.
 fn current(v: &str) -> Option<f32> {
     let (base, modifier) = if v.starts_with('[') {
-        let end = v.find(']')?;
-        let rest = &v[end + 1..];
-        let modifier = match rest.strip_prefix('/') {
-            Some(m) => Some(m),
-            None if rest.is_empty() => None,
-            None => return None,
-        };
-        let a = arbitrary(&v[..=end])?;
+        let (base, modifier) = bracketed_with_modifier(v)?;
+        let a = arbitrary(base)?;
         let a = arbitrary_hinted(&a, "color").unwrap_or(&a);
         (css::is_current_color(a).then_some("current")?, modifier)
     } else {
@@ -1272,6 +1465,11 @@ fn scale_factor(v: &str) -> Option<f32> {
 
 /// Parses one utility.
 pub(crate) fn parse(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
+    if let Some(value) = utility.strip_prefix("[font-feature-settings:") {
+        let value = value.strip_suffix(']')?;
+        let decoded = arbitrary(&format!("[{value}]"))?.into_owned();
+        return one(arb(K::FontFeatureSettings, &decoded)?);
+    }
     if theme.rem != REM_SIZE.0 && utility.contains('[') && utility.contains("rem") {
         let normalized = rem_lengths(utility, theme.rem);
         if normalized != utility {
@@ -1555,6 +1753,11 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         // Corner shapes: the names of `corner-shape`'s keywords.
         "corner-squircle" => sets(K::BorderCurve, "continuous"),
         "corner-round" => sets(K::BorderCurve, "circular"),
+        // Liquid Glass behind the view (`glassEffect`), as SwiftUI's
+        // `.glassEffect()`: regular by default, `clear`, or none.
+        "glass" => sets(K::GlassEffect, "regular"),
+        "glass-clear" => sets(K::GlassEffect, "clear"),
+        "glass-none" => sets(K::GlassEffect, "none"),
         // Flexbox.
         "flex-row" => sets(K::FlexDirection, "row"),
         "flex-row-reverse" => sets(K::FlexDirection, "row-reverse"),
@@ -1749,6 +1952,9 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "decoration-dotted" => sets(K::TextDecorationStyle, "dotted"),
         "decoration-dashed" => sets(K::TextDecorationStyle, "dashed"),
         "decoration-wavy" => sets(K::TextDecorationStyle, "wavy"),
+        "antialiased" => sets(K::FontSmoothing, "antialiased"),
+        // Tailwind's `-webkit-font-smoothing: auto`.
+        "subpixel-antialiased" => sets(K::FontSmoothing, "auto"),
         "decoration-auto" | "decoration-from-font" => sets(K::TextDecorationThickness, "auto"),
         "underline-offset-auto" => sets(K::TextUnderlineOffset, "auto"),
         "uppercase" => sets(K::TextTransform, "uppercase"),
@@ -1979,10 +2185,7 @@ fn shadow_layers(
     if let Some(found) = sized(sizes, v, with_alpha) {
         return Some(found);
     }
-    let (base, modifier) = match v.find(']') {
-        Some(end) if v.starts_with('[') => (&v[..=end], v[end + 1..].strip_prefix('/')),
-        _ => return None,
-    };
+    let (base, modifier) = bracketed_with_modifier(v)?;
     let layers = css::box_shadows(&arbitrary(base)?)?
         .into_iter()
         .map(|s| BoxShadow {
@@ -2290,6 +2493,10 @@ static PREFIXES: &[(&str, Handler)] = &[
     ("auto-cols", |_, v, n| auto_tracks(K::GridAutoColumns, v, n)),
     ("auto-rows", |_, v, n| auto_tracks(K::GridAutoRows, v, n)),
     // Typography.
+    ("font-features", |_, v, _| {
+        let a = arbitrary(v)?;
+        one(arb(K::FontFeatureSettings, &a)?)
+    }),
     ("font", |t, v, _| {
         if let Some(w) = t.weights.get(v) {
             return one(setn(K::FontWeight, *w as f32));
@@ -2770,6 +2977,18 @@ static PREFIXES: &[(&str, Handler)] = &[
         one(sets(K::TransformOrigin, o))
     }),
     // Transitions.
+    ("transition", |_, v, neg| {
+        if neg {
+            return None;
+        }
+        let a = arbitrary(v)?;
+        let props = crate::style::transition_properties(&a)?;
+        if props.0 == 0 {
+            part(Part::TransitionNone)
+        } else {
+            part(Part::TransitionProps(props.0))
+        }
+    }),
     ("duration", |_, v, _| part(Part::Duration(millis(v)?))),
     ("delay", |_, v, _| part(Part::Delay(millis(v)?))),
     ("ease", |t, v, _| {
@@ -2790,7 +3009,7 @@ static PREFIXES: &[(&str, Handler)] = &[
             None => {
                 let a = arbitrary(v)?;
                 let args = a.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
-                let n: Vec<f32> = args.split(',').filter_map(css::number).collect();
+                let n: Vec<f32> = args.split(',').map(css::number).collect::<Option<_>>()?;
                 let [a, b, c, d] = n.as_slice() else {
                     return None;
                 };
@@ -2829,7 +3048,12 @@ static PREFIXES: &[(&str, Handler)] = &[
         };
         one(sets(K::ObjectPosition, p))
     }),
-    ("tint", |t, v, _| one(setc(K::TintColor, color(t, v)?))),
+    ("tint", |t, v, _| {
+        if let Some(a) = current(v) {
+            return one(Decl::SetCurrentColor(K::TintColor, a));
+        }
+        one(setc(K::TintColor, color(t, v)?))
+    }),
     ("accent", |t, v, _| one(setc(K::AccentColor, color(t, v)?))),
 ];
 
@@ -3080,11 +3304,16 @@ fn translate(theme: &Theme, v: &str, neg: bool) -> Option<Len> {
 /// `text-*`: sizes (with an optional line height, `text-sm/6`), colors,
 /// arbitrary sizes or colors.
 fn text(theme: &Theme, v: &str, _neg: bool) -> Option<Vec<Decl>> {
-    let (base, line) = match v.split_once('/') {
-        Some((b, l)) if theme.text.contains_key(b) || b.starts_with('[') && !b.contains('#') => {
-            (b, Some(l))
+    let (base, line) = if v.starts_with('[') {
+        match bracketed_with_modifier(v)? {
+            (b, Some(l)) if !b.contains('#') => (b, Some(l)),
+            _ => (v, None),
         }
-        _ => (v, None),
+    } else {
+        match v.split_once('/') {
+            Some((b, l)) if theme.text.contains_key(b) => (b, Some(l)),
+            _ => (v, None),
+        }
     };
     let line_height = || line_height(theme, line?);
     if let Some(&(size, multiple)) = theme.text.get(base) {
@@ -3108,7 +3337,11 @@ fn text(theme: &Theme, v: &str, _neg: bool) -> Option<Vec<Decl>> {
     // is no size: it is read as a color below, modifier and all.
     if let Some(a) = arbitrary(base) {
         if let Some(l) = arbitrary_hinted(&a, "length").and_then(|s| class_length(theme, s)) {
-            return one(setn(K::FontSize, l));
+            let mut out = vec![setn(K::FontSize, l)];
+            if line.is_some() {
+                out.push(line_height()?);
+            }
+            return Some(out);
         }
         if line.is_none()
             && let Some(c) = arbitrary_hinted(&a, "color").and_then(css::color)
@@ -3265,5 +3498,238 @@ mod tests {
                 "{utility}"
             );
         }
+    }
+
+    #[test]
+    fn transform_utilities_preserve_untouched_perspective() {
+        let theme = Theme::default();
+        let group = |_: &str| 0;
+        let context = super::super::Context {
+            env: super::super::ClassEnvironment::default(),
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        let apply = |classes: &str, inline_perspective: Option<f32>| {
+            let list = super::super::parse(&theme, classes);
+            assert!(
+                list.unknown().is_empty(),
+                "unknown classes: {:?}",
+                list.unknown()
+            );
+            let mut style = Style::default();
+            let mut props = ClassProps::default();
+            list.apply(&context, &theme, &mut style, &mut props, |s| {
+                if let Some(p) = inline_perspective {
+                    s.perspective = Some(px(p));
+                }
+            });
+            style
+        };
+
+        // An important transform utility must not wipe inline `perspective`.
+        let s = apply("!scale-110", Some(800.0));
+        assert_eq!(s.perspective, Some(px(800.0)));
+        assert_eq!(s.view.transform.ops().len(), 1);
+
+        // A non-important `perspective-*` must not overwrite inline `perspective`
+        // when a separate important transform utility runs in the second pass.
+        let s = apply("perspective-near !scale-110", Some(800.0));
+        assert_eq!(s.perspective, Some(px(800.0)));
+
+        // Non-important transform utility keeps inline `perspective`.
+        let s = apply("scale-110", Some(800.0));
+        assert_eq!(s.perspective, Some(px(800.0)));
+
+        // Important `perspective-*` and `!perspective-none` still override inline `perspective`.
+        assert_eq!(
+            apply("perspective-near !perspective-distant", Some(800.0)).perspective,
+            Some(px(1200.0))
+        );
+        assert_eq!(
+            apply("perspective-near !perspective-none", Some(800.0)).perspective,
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_text_after_bracketed_color_and_shadow_values() {
+        let theme = Theme::default();
+        for utility in [
+            // Bracketed colors with trailing text after `]`.
+            "bg-[#fff]junk",
+            "bg-[#fff]foo/50",
+            "bg-[#fff]junk]",
+            "bg-[rgb(1,2,3)]foo",
+            "bg-[rgb(0_0_0/0.5)]junk",
+            "bg-[color:#fff]junk",
+            "text-[#fff]junk",
+            "text-[rgb(1_2_3)]foo",
+            "text-[color:red]foo",
+            "border-[#123]bar",
+            "outline-[#123]bar",
+            "ring-[#123]bar",
+            "from-[#fff]junk",
+            "shadow-[#fff]junk",
+            "inset-shadow-[#fff]junk",
+            "drop-shadow-[#fff]junk",
+            "text-shadow-[#fff]junk",
+            // Bracketed shadows with trailing text after `]`.
+            "shadow-[0_4px_8px_red]junk",
+            "shadow-[0_4px_8px_red]foo/20",
+            "shadow-[0_4px_8px_red]junk]",
+            "inset-shadow-[0_2px_4px_red]junk",
+            "drop-shadow-[0_4px_8px_red]junk",
+            // Empty `/` modifier or trailing text after bracketed modifier / value.
+            "bg-[#fff]/",
+            "bg-[#fff]/[0.5]junk",
+            "shadow-[0_4px_8px_red]/",
+            "shadow-[0_4px_8px_red]/[0.2]junk",
+            "text-[14px]junk",
+            "bg-[currentColor]junk",
+        ] {
+            assert_eq!(parse(&theme, utility), None, "{utility}");
+        }
+
+        assert!(!legacy_color("[#fff]junk"));
+        assert!(legacy_color("[#fff]"));
+        assert!(legacy_color("[#fff]/50"));
+    }
+
+    #[test]
+    fn accepts_valid_bracketed_color_and_shadow_values_with_modifiers() {
+        let theme = Theme::default();
+
+        assert_eq!(
+            parse(&theme, "bg-[#fff]"),
+            Some(vec![setc(K::BackgroundColor, Color(0xffff_ffff))])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[#fff]/50"),
+            Some(vec![setc(
+                K::BackgroundColor,
+                mixed(Color(0xffff_ffff), 0.5)
+            )])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[#fff]/[0.5]"),
+            Some(vec![setc(
+                K::BackgroundColor,
+                mixed(Color(0xffff_ffff), 0.5)
+            )])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[rgb(0_0_0/0.5)]"),
+            Some(vec![setc(K::BackgroundColor, Color(0x0000_0080))])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[rgb(0_0_0/0.5)]/50"),
+            Some(vec![setc(
+                K::BackgroundColor,
+                mixed(Color(0x0000_0080), 0.5)
+            )])
+        );
+        assert_eq!(
+            parse(&theme, "text-[rgb(1_2_3)]"),
+            Some(vec![setc(K::Color, Color::rgba(1, 2, 3, 255))])
+        );
+        assert_eq!(
+            parse(&theme, "text-[rgb(1_2_3)]/50"),
+            Some(vec![setc(K::Color, mixed(Color::rgba(1, 2, 3, 255), 0.5))])
+        );
+        assert_eq!(
+            parse(&theme, "text-[#fff]/50"),
+            Some(vec![setc(K::Color, mixed(Color(0xffff_ffff), 0.5))])
+        );
+        assert_eq!(
+            parse(&theme, "text-[14px]/6"),
+            Some(vec![
+                setn(K::FontSize, 14.0),
+                set(K::LineHeight, px(24.0).into()),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "border-[#123]/50"),
+            Some(vec![setc(K::BorderColor, mixed(Color(0x1122_33ff), 0.5))])
+        );
+
+        let red = Color(0xff00_00ff);
+        let shadow = |color: Color, inset: bool| BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(4.0),
+            blur: px(8.0),
+            spread: px(0.0),
+            color,
+            inset,
+        };
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_red]"),
+            Some(vec![Decl::Part(Part::Shadow(Arc::from([shadow(
+                red, false
+            )])))])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_red]/20"),
+            Some(vec![
+                Decl::Part(Part::Shadow(Arc::from([shadow(alpha_of(red, 0.2), false)]))),
+                Decl::Part(Part::ShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_red]/[0.2]"),
+            Some(vec![
+                Decl::Part(Part::Shadow(Arc::from([shadow(alpha_of(red, 0.2), false)]))),
+                Decl::Part(Part::ShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_rgb(0_0_0/0.5)]"),
+            Some(vec![Decl::Part(Part::Shadow(Arc::from([shadow(
+                Color(0x0000_0080),
+                false
+            )])))])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_rgb(0_0_0/0.5)]/20"),
+            Some(vec![
+                Decl::Part(Part::Shadow(Arc::from([shadow(
+                    alpha_of(Color(0x0000_0080), 0.2),
+                    false
+                )]))),
+                Decl::Part(Part::ShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "inset-shadow-[0_4px_8px_red]/20"),
+            Some(vec![
+                Decl::Part(Part::InsetShadow(Arc::from([shadow(
+                    alpha_of(red, 0.2),
+                    true
+                )]))),
+                Decl::Part(Part::InsetShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "drop-shadow-[0_4px_8px_red]/20"),
+            Some(vec![
+                Decl::Part(Part::DropShadows(Arc::from([Filter::DropShadow {
+                    offset_x: px(0.0),
+                    offset_y: px(4.0),
+                    blur: px(8.0),
+                    color: alpha_of(red, 0.2),
+                }]))),
+                Decl::Part(Part::DropShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[currentColor]"),
+            Some(vec![Decl::SetCurrentColor(K::BackgroundColor, 1.0)])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[currentColor]/50"),
+            Some(vec![Decl::SetCurrentColor(K::BackgroundColor, 0.5)])
+        );
     }
 }

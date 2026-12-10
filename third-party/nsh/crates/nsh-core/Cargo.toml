@@ -16,7 +16,6 @@ workspace = true
 unicode-linebreak.workspace = true
 unicode-properties.workspace = true
 rustc-hash.workspace = true
-slab.workspace = true
 taffy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -39,7 +38,7 @@ gif = { workspace = true, optional = true }
 # Inline SVG style declarations, parsed as usvg parses them (`svg/mod.rs`).
 simplecss = { workspace = true, optional = true }
 naga = { workspace = true, optional = true }
-# WOFF and WOFF2 fonts (`text::font_data`).
+# WOFF and WOFF2 fonts (`text::woff`; feature `woff-gate` leaves it to a gate).
 wuff.workspace = true
 # Fonts' family names (`text::font_family`).
 skrifa.workspace = true
@@ -51,7 +50,10 @@ svg = ["dep:resvg", "dep:flate2", "dep:gif", "dep:simplecss"]
 # Animated GIF and WebP for the native backends that decode with the
 # `image` crate (`image::animation`: frames kept decoded, or streamed when
 # too large to keep).
-animation = ["dep:image", "image/gif", "image/webp"]
+animation = ["animation-gif", "image/webp"]
+# `animation` without WebP's decoder (image-webp): animated GIF only, for a
+# backend where WebP is a feature of its own (Linux's and Windows' `webp`).
+animation-gif = ["dep:image", "image/gif"]
 # Remote images for the shared image loader (`image::loader`: downloads with
 # ureq). Without it, the loader reads files, assets and inline bytes only.
 loader = ["dep:ureq"]
@@ -77,6 +79,46 @@ websocket = [
   "dep:rustls",
   "dep:rustls-platform-verifier",
 ]
+# The WOFF and WOFF2 decoder from a gate (`text::woff`): the runtime starts
+# without it and gets it from `woff::set_decoder`, asking for it the first
+# time a font needs it, so that a web runtime can leave `wuff` and brotli's
+# dictionary out of its main module. Only the web runtime turns it on;
+# without it every target, wasm32 included, links the decoder.
+woff-gate = []
+# The stock TSX page always lays out in CSS pixels. Other hosts can supply a cell grid.
+web-page-layout = []
+# Terminal cell-grid layout (`core::terminal_layout`): opt-in so GUI runtimes
+# (macOS, iOS, Linux, Windows, Android, web) dead-strip the TUI layout engine.
+# Enabled by `nsh-platform-tui` and `nsh-testing`.
+terminal-layout = []
+# URL parsing from the host (`url_host`): the runtime gets it from
+# `url_host::set_parser` (the browser's `URL`), so a web runtime can leave
+# `url`, `idna` and ICU's normalization tables out of a blank app's main
+# module. Only the web runtime turns it on; without it every target, wasm32
+# included, links `url`.
+url-host = []
+# Image header inspection from a gate (`image::header`): the runtime starts
+# without `imagesize` and gets it from `image_header::set_reader`, so a web
+# runtime can leave `imagesize` out of apps that neither render images nor
+# read picked or dropped files. Only the web runtime turns it on; without it
+# every target, wasm32 included, links `imagesize`.
+imagesize-gate = []
+# The `fs/promises` runtime module from a gate (`runtime::fs_registry`):
+# `runtime::registries()` leaves it out so a web runtime can keep `runtime::fs`
+# behind `nsh_std_fs` for apps that import `fs/promises`. Only the web runtime
+# turns it on; without it every target, wasm32 included, includes `fs/promises`.
+fs-gate = []
+# `Sound` and `AudioPlayer` from a gate (`runtime::audio_registry`):
+# `runtime::registries()` leaves them out so a web runtime can keep
+# `runtime::audio` behind `nsh_feature_audio` for apps that import them.
+# Only the web runtime turns it on; without it every target, wasm32
+# included, includes `Sound` and `AudioPlayer` in `nsh`.
+audio-gate = []
+# The browser host renders `<WebView>` as an `<iframe>` and never intercepts
+# or stages native web view downloads (`webview::downloads`). Only the web
+# runtime turns this on; native hosts and standalone `nsh-core` builds keep
+# the full download coordinator and file layer.
+webview-no-downloads = []
 # App self-updates (`nsh/updater`, on nsh-updater). Without it a check finds
 # nothing and downloads, installs and package restarts reject.
 updater = ["dep:nsh-updater"]
@@ -113,6 +155,7 @@ libc.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
+  "Win32_Storage_FileSystem",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_JobObjects",
@@ -121,6 +164,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+slab.workspace = true
 # The tests compile shaders.
 nsh-core = { path = ".", features = ["shader"] }
 # The tests use `futures_util` directly.

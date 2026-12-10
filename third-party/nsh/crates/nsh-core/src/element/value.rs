@@ -483,14 +483,14 @@ fn field_of<T: JsValue>(value: JsIn<'_>, key: &str) -> Result<T, PropError> {
 /// Reads a derived object's field, preserving absence separately from a
 /// nullable value so the caller can apply its declared default.
 #[doc(hidden)]
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline(never)]
 pub fn object_field<T: JsValue>(
     value: JsIn<'_>,
     key: &str,
     nullable: bool,
 ) -> Result<Option<T>, PropError> {
     // Share the host calls and error formatting across fields of one type.
-    // Inlining this into every style part bloats the web runtime.
+    // Inlining this into every style part bloats the runtime.
     let owned = value.field(key)?;
     let value = owned.get();
     if value.kind() == JsKind::Undefined || (!nullable && value.is_nullish()) {

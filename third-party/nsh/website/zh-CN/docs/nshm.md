@@ -12,11 +12,11 @@ group: start
 - **Rust nshm** 是一个 Rust crate，发布在 crates.io 或 Git 上。应用可以在 TSX 和 Rust 中使用它：同一份实现，在每个平台上都是原生的。
 - **TSX nshm** 是用版本标签发布的 Git 仓库里的 TSX。它被打进应用的 bundle，所以只用 TSX nshm 的应用不需要 Rust，nshm 也随应用的包和 OTA 更新一起发布。
 
-例如 [nsh-omarchy](https://github.com/huacnlee/nsh-omarchy) 为应用带来 [Omarchy](https://omarchy.org) 的风格：按钮、输入框、菜单、对话框、表格和图表，并随系统的 Omarchy 主题实时切换。
+例如 [nsh-omarchy](https://github.com/native-shell/nsh-omarchy) 为应用带来 [Omarchy](https://omarchy.org) 的风格：按钮、输入框、菜单、对话框、表格和图表，并随系统的 Omarchy 主题实时切换。
 
 ```sh
 nsh add nsh-omarchy                  # 来自 crates.io
-nsh add github:huacnlee/nsh-omarchy  # 或来自 GitHub
+nsh add github:native-shell/nsh-omarchy  # 或来自 GitHub
 ```
 
 然后用应用所写的语言使用它。**TSX 应用**中，只要 nshm 向 TSX 导出了组件、模块或类，`nsh add` 安装后就能直接使用：按它的标识导入即可，这里是 `nsh-omarchy`。不需要升级 NSH，也不需要自己写 Rust 代码来扩展，`nsh` 会用这个 crate 构建应用的宿主。
@@ -93,8 +93,8 @@ nshm 让功能不必成为 NSH 的一部分，也能交到需要它的应用手�
 
 ```sh
 nsh add nsh-omarchy                                             # crates.io：最新版本
-nsh add github:huacnlee/nsh-omarchy                             # GitHub：默认分支，或 @<标签>
-nsh add https://github.com/huacnlee/nsh-omarchy.git --rev main  # 任意 Git 地址
+nsh add github:native-shell/nsh-omarchy                             # GitHub：默认分支，或 @<标签>
+nsh add https://github.com/native-shell/nsh-omarchy.git --rev main  # 任意 Git 地址
 nsh add --path ../nsh-omarchy                                   # 本地目录，按当前内容使用
 ```
 
@@ -695,7 +695,7 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 
 nshm 兼容的 NSH 版本就是它自己对 `nsh-core` 的版本要求（`nsh-core = "0.6"`，或用 `nsh-core.workspace = true` 沿用工作区的要求），`nsh add` 在编译前会与当前 `nsh` 比对。在 Cargo 工作区里开发的 nshm 会像 Cargo 一样从工作区取得版本号和这项要求；它本身就是工作区的根 package 时，取自它自己的清单。它的 TypeScript 声明由 Rust 类型生成，应用检查 TSX 时会像检查自己的 crate 一样检查对它的使用。
 
-[nsh-omarchy 的 `src/lib.rs`](https://github.com/huacnlee/nsh-omarchy/blob/main/src/lib.rs) 是一个完整的例子：它的组件由 `#[native_module("nsh-omarchy")]` 导出给 TSX，另有 `Omarchy` 主题模块。
+[nsh-omarchy 的 `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) 是一个完整的例子：它的组件由 `#[native_module("nsh-omarchy")]` 导出给 TSX，另有 `Omarchy` 主题模块。
 
 ### 打包的应用需要什么
 

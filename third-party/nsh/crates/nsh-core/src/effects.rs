@@ -1109,6 +1109,60 @@ impl GlassEffect {
             _ => return None,
         })
     }
+
+    /// This glass, reacting to presses (`"regular interactive"`): the native
+    /// material swells and highlights under the pointer on macOS 27 and
+    /// later, as SwiftUI's `Glass.interactive()`. Interactive glass clips its
+    /// content to the glass shape regardless of `overflow`. No effect on
+    /// earlier systems and other platforms, nor on [`GlassEffect::None`].
+    pub fn interactive(self) -> Glass {
+        Glass {
+            effect: self,
+            interactive: true,
+        }
+    }
+}
+
+/// A [`GlassEffect`] and whether it reacts to presses: the value of the
+/// `glassEffect` style (`"regular"`, `"clear interactive"`, ...). A plain
+/// [`GlassEffect`] converts into a non-interactive one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Glass {
+    /// The material.
+    pub effect: GlassEffect,
+    /// Whether the material reacts to presses ([`GlassEffect::interactive`]).
+    pub interactive: bool,
+}
+
+impl From<GlassEffect> for Glass {
+    fn from(effect: GlassEffect) -> Glass {
+        Glass {
+            effect,
+            interactive: false,
+        }
+    }
+}
+
+impl Glass {
+    /// Parses a `glassEffect` value: a material name, optionally followed by
+    /// `interactive` (`"regular interactive"`). `"none interactive"` is
+    /// rejected, as there is no glass to react.
+    pub fn parse(s: &str) -> Option<Glass> {
+        let mut words = s.split_ascii_whitespace();
+        let effect = GlassEffect::parse(words.next()?)?;
+        let interactive = match words.next() {
+            None => false,
+            Some("interactive") if effect != GlassEffect::None => true,
+            Some(_) => return None,
+        };
+        if words.next().is_some() {
+            return None;
+        }
+        Some(Glass {
+            effect,
+            interactive,
+        })
+    }
 }
 
 /// `mixBlendMode`: how the view composites with what is behind it.
@@ -1248,6 +1302,28 @@ pub enum Cursor {
     NwseResize,
     /// Resize along the northeast–southwest diagonal (`nesw-resize`).
     NeswResize,
+    /// Resize an edge east or west (`ew-resize`): arrows without
+    /// [`Cursor::ColResize`]'s divider bar.
+    EwResize,
+    /// Resize an edge north or south (`ns-resize`): arrows without
+    /// [`Cursor::RowResize`]'s divider bar.
+    NsResize,
+    /// Move the north edge (`n-resize`).
+    NResize,
+    /// Move the east edge (`e-resize`).
+    EResize,
+    /// Move the south edge (`s-resize`).
+    SResize,
+    /// Move the west edge (`w-resize`).
+    WResize,
+    /// Move the northeast corner (`ne-resize`).
+    NeResize,
+    /// Move the northwest corner (`nw-resize`).
+    NwResize,
+    /// Move the southeast corner (`se-resize`).
+    SeResize,
+    /// Move the southwest corner (`sw-resize`).
+    SwResize,
 }
 
 impl Cursor {
@@ -1273,10 +1349,20 @@ impl Cursor {
             Cursor::None => "none",
             Cursor::NwseResize => "nwse-resize",
             Cursor::NeswResize => "nesw-resize",
+            Cursor::EwResize => "ew-resize",
+            Cursor::NsResize => "ns-resize",
+            Cursor::NResize => "n-resize",
+            Cursor::EResize => "e-resize",
+            Cursor::SResize => "s-resize",
+            Cursor::WResize => "w-resize",
+            Cursor::NeResize => "ne-resize",
+            Cursor::NwResize => "nw-resize",
+            Cursor::SeResize => "se-resize",
+            Cursor::SwResize => "sw-resize",
         }
     }
 
-    /// Parses a CSS cursor name (resize directions map to their axis).
+    /// Parses a CSS cursor name (each resize keyword keeps its own shape).
     pub fn parse(s: &str) -> Option<Cursor> {
         Some(match s {
             "auto" => Cursor::Auto,
@@ -1293,10 +1379,20 @@ impl Cursor {
             "not-allowed" | "no-drop" => Cursor::NotAllowed,
             "zoom-in" => Cursor::ZoomIn,
             "zoom-out" => Cursor::ZoomOut,
-            "col-resize" | "e-resize" | "w-resize" | "ew-resize" => Cursor::ColResize,
-            "row-resize" | "n-resize" | "s-resize" | "ns-resize" => Cursor::RowResize,
-            "nw-resize" | "se-resize" | "nwse-resize" => Cursor::NwseResize,
-            "ne-resize" | "sw-resize" | "nesw-resize" => Cursor::NeswResize,
+            "col-resize" => Cursor::ColResize,
+            "row-resize" => Cursor::RowResize,
+            "nwse-resize" => Cursor::NwseResize,
+            "nesw-resize" => Cursor::NeswResize,
+            "ew-resize" => Cursor::EwResize,
+            "ns-resize" => Cursor::NsResize,
+            "n-resize" => Cursor::NResize,
+            "e-resize" => Cursor::EResize,
+            "s-resize" => Cursor::SResize,
+            "w-resize" => Cursor::WResize,
+            "ne-resize" => Cursor::NeResize,
+            "nw-resize" => Cursor::NwResize,
+            "se-resize" => Cursor::SeResize,
+            "sw-resize" => Cursor::SwResize,
             "none" => Cursor::None,
             _ => return None,
         })

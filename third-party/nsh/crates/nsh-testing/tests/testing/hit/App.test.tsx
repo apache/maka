@@ -29,3 +29,30 @@ test("a view nothing presses is not found", async () => {
   const app = await open("./App.tsx");
   await expect(() => app.press("Unbound")).rejects.toMatchObject({ code: "ERR_NSH_TEST_NOT_FOUND" });
 });
+
+test("a pressable cover fails a press instead of passing it through", async () => {
+  const app = await open("./App.tsx");
+  await expect(() => app.press("Press target")).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });
+  await expect(() => app.press("Press target", { position: { x: 10, y: 10 } })).rejects.toMatchObject({
+    code: "ERR_NSH_TEST_COVERED",
+  });
+  expect(app.shows("Pressed: none")).toBe(true);
+});
+
+test("a touch-listening cover fails a press instead of passing it through", async () => {
+  const app = await open("./App.tsx");
+  await expect(() => app.press("Touch target")).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });
+  expect(app.shows("Pressed: none")).toBe(true);
+});
+
+test("a press reaches a target through a child drawn over it", async () => {
+  const app = await open("./App.tsx");
+  await app.press("Nested target");
+  expect(app.shows("Pressed: nested target")).toBe(true);
+});
+
+test("a hit layer still routes a press into a pointer-events-none target", async () => {
+  const app = await open("./App.tsx");
+  await app.press("Layer target");
+  expect(app.shows("Pressed: hit layer")).toBe(true);
+});

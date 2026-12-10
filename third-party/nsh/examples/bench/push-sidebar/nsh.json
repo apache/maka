@@ -1,0 +1,8 @@
+{
+  "name": "PushSidebar bench",
+  "id": "com.example.push-sidebar-bench",
+  "capabilities": {
+    "windows": true,
+    "application": true
+  }
+}

@@ -1,35 +1,63 @@
 ---
 // The newest GitHub releases and their notes, read when the site is built.
-// Only the root has this page (`scripts/versions.js`).
+// With `upgrade`, only the stable releases' Breaking Changes and upgrading
+// sections, the one list of what to change across versions. Only the root has
+// these pages (`scripts/versions.js`).
 import Badge from './ui/Badge.astro';
 import { loadReleases } from '../lib/releases.js';
-import { REPO_URL, type Lang } from '../lib/site';
+import { REPO_URL, url, type Lang } from '../lib/site';
 
-export interface Props { lang: Lang }
+export interface Props { lang: Lang; upgrade?: boolean }
 
-const { lang } = Astro.props;
-const releases = await loadReleases();
+const { lang, upgrade = false } = Astro.props;
+const releases = await loadReleases({ upgrade });
+const zh = lang === 'zh-CN';
+const otherPage = url(`${zh ? 'zh-CN/' : ''}${upgrade ? 'releases' : 'releases/upgrade'}`);
 const releasesUrl = `${REPO_URL}/releases`;
 
-const t = lang === 'zh-CN'
-  ? {
-      kicker: '版本发布',
-      title: '发布说明',
-      lead: 'Native Shell 最近的版本及其 GitHub Release 说明，最新版本在最前。说明为 GitHub 上的英文原文。',
-      all: '在 GitHub 上查看全部版本',
-      latest: '最新',
-      prerelease: '预发布',
-      empty: '构建时未能读取发布说明。',
-    }
-  : {
-      kicker: 'Releases',
-      title: 'Release notes',
-      lead: 'The most recent versions of Native Shell, with the notes from their GitHub releases. The newest comes first.',
-      all: 'All releases on GitHub',
-      latest: 'Latest',
-      prerelease: 'Pre-release',
-      empty: 'The release notes could not be read when this page was built.',
-    };
+const t = upgrade
+  ? zh
+    ? {
+        kicker: '升级',
+        title: '升级指南',
+        lead: '每个正式版本的 Breaking Changes 及升级说明，最新版本在最前。从旧版本升级时，逐个阅读当前版本之后的每个版本，按说明中的替代写法修改。说明为 GitHub 上的英文原文。',
+        other: '查看完整发布说明',
+        all: '在 GitHub 上查看全部版本',
+        latest: '最新',
+        prerelease: '预发布',
+        empty: '构建时未能读取发布说明。',
+      }
+    : {
+        kicker: 'Upgrading',
+        title: 'Upgrade guide',
+        lead: 'The Breaking Changes and upgrade notes of every stable release, the newest first. Upgrading from an older version, read each version after yours and apply the replacements it names.',
+        other: 'Full release notes',
+        all: 'All releases on GitHub',
+        latest: 'Latest',
+        prerelease: 'Pre-release',
+        empty: 'The release notes could not be read when this page was built.',
+      }
+  : zh
+    ? {
+        kicker: '版本发布',
+        title: '发布说明',
+        lead: 'Native Shell 最近的版本及其 GitHub Release 说明，最新版本在最前。说明为 GitHub 上的英文原文。',
+        other: '升级指南：只看各版本的 Breaking Changes',
+        all: '在 GitHub 上查看全部版本',
+        latest: '最新',
+        prerelease: '预发布',
+        empty: '构建时未能读取发布说明。',
+      }
+    : {
+        kicker: 'Releases',
+        title: 'Release notes',
+        lead: 'The most recent versions of Native Shell, with the notes from their GitHub releases. The newest comes first.',
+        other: 'Upgrade guide: only the Breaking Changes of each version',
+        all: 'All releases on GitHub',
+        latest: 'Latest',
+        prerelease: 'Pre-release',
+        empty: 'The release notes could not be read when this page was built.',
+      };
 ---
 
 <div class="releases-page">
@@ -37,7 +65,7 @@ const t = lang === 'zh-CN'
     <span class="releases-kicker page-head__kicker">{t.kicker}</span>
     <h1>{t.title}</h1>
     <p>{t.lead}</p>
-    <p><a href={releasesUrl} target="_blank" rel="noopener noreferrer">{t.all}</a></p>
+    <p><a href={otherPage}>{t.other}</a> · <a href={releasesUrl} target="_blank" rel="noopener noreferrer">{t.all}</a></p>
     {releases.length === 0 && <p>{t.empty}</p>}
   </div>
 
@@ -52,7 +80,7 @@ const t = lang === 'zh-CN'
           <a href={release.url} target="_blank" rel="noopener noreferrer">GitHub</a>
         </div>
       </header>
-      <div class="release__body doc-content"><div class="doc-body" set:html={release.html} /></div>
+      <div class="release__body doc-content"><div class="doc-body" lang="en" set:html={release.html} /></div>
     </article>
   ))}
 </div>

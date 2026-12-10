@@ -4,6 +4,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use nsh_core::prelude::*;
+use rustc_hash::FxHashSet;
 
 use super::Layer;
 use crate::plot::pie::Pose;
@@ -81,12 +82,19 @@ impl Pose for TreemapPose {
             },
             None => b.scaled(t),
         });
-        let gone = self
-            .0
-            .iter()
-            .filter(|a| !to.0.iter().any(|b| b.id == a.id))
-            .map(|a| a.scaled(1.0 - t));
+        let gone = self.gone_in(to).into_iter().map(|a| a.scaled(1.0 - t));
         TreemapPose(now.chain(gone).collect())
+    }
+}
+
+impl TreemapPose {
+    /// The nodes of this pose that `to` has not (by id), in this pose's
+    /// order: those that shrink away when this pose moves to `to`. The
+    /// ids of `to` are hashed once, so it is linear in the two poses'
+    /// nodes rather than their product.
+    pub(super) fn gone_in<'a>(&'a self, to: &TreemapPose) -> Vec<&'a Spot> {
+        let now: FxHashSet<&str> = to.0.iter().map(|s| &*s.id).collect();
+        self.0.iter().filter(|s| !now.contains(&*s.id)).collect()
     }
 }
 
@@ -107,6 +115,23 @@ mod tests {
             first: 0,
             last: 0,
             header: 0.0,
+        }
+    }
+
+    /// The nodes gone in a move are those a scan of the pose moved to
+    /// does not find, in their order, each as often as it comes.
+    #[test]
+    fn gone_nodes_are_those_a_scan_finds() {
+        let pose = |ids: &[&str]| TreemapPose(ids.iter().map(|id| spot(id, [0.0; 4])).collect());
+        let a = pose(&["x", "y", "z", "y", "w"]);
+        let b = pose(&["z", "v", "x"]);
+        let empty = TreemapPose::default();
+        for (p, q) in [(&a, &b), (&b, &a), (&a, &a), (&a, &empty), (&empty, &a)] {
+            let scan: Vec<&Spot> =
+                p.0.iter()
+                    .filter(|s| !q.0.iter().any(|t| t.id == s.id))
+                    .collect();
+            assert_eq!(p.gone_in(q), scan);
         }
     }
 

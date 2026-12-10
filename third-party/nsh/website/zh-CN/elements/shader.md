@@ -305,6 +305,19 @@ the shader of node 12: 2:1: `shade` takes the point's `uv: vec2f` and returns it
 
 每份源码只编译一次：共享同一源码的视图，以及再次设置的同一源码，都使用已编译的 shader。
 
+即使源码有效，设备仍可能在创建渲染管线时拒绝它。此时，`<Shader>` 的 `onError={({ message }) => …}`
+（Rust：`.on_error(|e: &ShaderErrorEvent| …)`）针对当前源码触发一次，应用可以只将这个视图替换为画布或图片。
+事件的 `message` 字段为 `"Shader pipeline refused"`，不含驱动程序的诊断信息。更新 uniform 不会重复触发事件；
+替换源码后，旧源码迟到的拒绝结果会被忽略。暂时移出视图树的视图在重新挂载且源码未变时才收到拒绝事件。
+等待首帧、源码校验失败或设备不支持 shader 都不会触发此事件，
+它也不会改变 `shadersAvailable()` 的值。
+
+某份源码第一次使用时，创建渲染管线可能需要一些时间（部分 Windows 驱动上要几秒），在此之前视图只显示背景和子视图。
+`<Shader>` 和 `<ShaderEffect>` 的 `onReady={() => …}`（Rust：`.on_ready(|_| …)`）在当前源码的首帧画出时触发一次，
+应用可以据此保留占位内容，或者等 shader 真正出现后再开始计时动画。画面会在一到两个显示帧内出现。
+更新 uniform 不会重复触发；换成新源码会再次触发。设备拒绝的源码（`onError`）、尺寸为空的视图和不支持 shader 的设备都不会触发它。首帧画出后才添加的监听，
+以及首帧画出时不在视图树中的视图，都不会再收到它。
+
 ## 规则与限制
 
 - `shade` 的签名必须是 `fn shade(uv: vec2f) -> vec4f`。源码声明自己的函数、常量、结构体和 `var<private>` 变量；入口点和绑定由 NSH 提供。
@@ -317,6 +330,8 @@ the shader of node 12: 2:1: `shade` takes the point's `uv: vec2f` and returns it
 ## 平台
 
 在 iOS、Android、macOS、Windows、Linux 以及 GPUI 应用中，NSH 用 wgpu 在 GPU 上以屏幕缩放渲染 shader（Apple 平台上是 Metal，其他平台上是 Vulkan、Direct3D 12 或 OpenGL），并把每一帧显示在视图的子元素之下。渲染与 UI 并行：一帧在绘制后一到两个显示帧内出现，GPU 工作时 UI 保持流畅。在 web 上，NSH 把 shader 转换为 GLSL，用 WebGL 2 绘制。
+
+在 Windows 上，第一个 shader 会在后台打开 GPU 设备。设备就绪前，shader 视图显示自己的背景和子元素，页面或对话框使用常规过渡动画，无需等待 shader。
 
 shader 每个显示帧最多绘制一次，并且只在显示的内容变化时绘制：uniform 固定的 shader 只绘制一次，读取 `nsh.time` 的 shader 每帧绘制，带动画 uniform 的 shader 在动画进行时绘制。
 

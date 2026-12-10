@@ -717,16 +717,16 @@ fn pressable_bounds_in(surface: &crate::surface::Surface, label: &str) -> Vec<Bo
         let Some(state) = view.try_state() else {
             return;
         };
-        if state.style.hidden
-            || state.props.accessibility.hidden
-            || state.props.pointer_events == nsh_core::PointerEvents::None
+        if state.style().hidden
+            || state.props().accessibility.hidden
+            || state.props().pointer_events == nsh_core::PointerEvents::None
             || state.live.as_ref().is_some_and(|l| l.dying())
         {
             return;
         }
-        let pointer_events = state.props.pointer_events;
+        let pointer_events = state.props().pointer_events;
         let pressable = pointer_events != nsh_core::PointerEvents::BoxNone
-            && !state.props.accessibility.state.disabled
+            && !state.props().accessibility.state.disabled
             && (state.events.contains(nsh_core::EventKind::Press)
                 || state.events.contains(nsh_core::EventKind::LongPress));
         drop(state);
@@ -890,7 +890,10 @@ pub(crate) fn dispatch_terminal_key(
             ("v", shift) => {
                 if editable {
                     if let Some(text) = surface.terminal_clipboard.borrow().text.clone() {
-                        let _ = crate::text_input::paste(window, &nsh_core::PasteEvent::new(text));
+                        let _ = crate::text_input::paste_content(
+                            window,
+                            &nsh_core::PasteEvent::new(text),
+                        );
                     } else {
                         // SAFETY: standard NSText paste actions accept a nil sender.
                         unsafe {

@@ -104,6 +104,20 @@ final class WebBox extends WidgetBox {
         });
     }
 
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        // A screen sliding as a layer can't show a web view ({@link StackBox#slideLayer}).
+        for (android.view.ViewParent p = getParent(); p instanceof View; p = p.getParent()) {
+            if (p instanceof StackBox.ScreenBox && ((View) p).getLayerType() == View.LAYER_TYPE_HARDWARE) {
+                ((View) p).setLayerType(View.LAYER_TYPE_NONE, null);
+            }
+            // A box that clips to continuous corners draws differently over a web view
+            // ({@link Box#drawChildren}): it records its drawing anew.
+            if (p instanceof Box) ((View) p).invalidate();
+        }
+    }
+
     /**
      * {@code scrollable={false}}: a style keeps the page's viewport from scrolling ({@code overflow: hidden} on
      * its root element) while its scripts still may and its inner scrollable elements still scroll, as on iOS

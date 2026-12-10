@@ -17,15 +17,25 @@ than a 120 Hz refresh (8.3 ms); `cpu` is the process' (percent of one core),
 `gpu` its share of the GPU (macOS) and `mem` its memory (Linux and Windows:
 resident, macOS: physical footprint); then the platform's frame phases (mean
 ms).
+
+Demos open by the sidebar's search on a desktop (their name and Return) and
+by their row on a phone. Each has `--page-seconds` before the run goes on
+without it (listed as skipped, and the exit code is 1); a host that logs
+nothing for longer than that is stopped, and the table shows what was read.
+A page that never settles (DataTable's quotes tick every 33 ms) makes every
+gesture wait the test agent's 2 s, so it scrolls fewer times in its seconds.
 """
 
 import argparse
 import json
 import os
 import re
+import signal
 import statistics
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 GALLERY = Path(__file__).resolve().parent.parent
@@ -45,42 +55,115 @@ LINE = re.compile(
 )
 PHASE = re.compile(r"(?P<name>[a-z]+) (?P<stat>[\d.]+/[\d.]+/[\d.]+/[\d.]+)")
 MARK = re.compile(r"@@perf (?P<name>.+)$")
+# A demo the run went on without: not found, or no answer before its deadline.
+SKIP = re.compile(r"@@perf-skip (?P<name>[^:]+): (?P<why>.*)$")
 
 
-def steps(demos: list[str], seconds: int) -> str:
+def steps(demos: list[str], seconds: int, page_seconds: int) -> str:
     ms = seconds * 1000
     names = json.dumps(demos)
     return f"""
 const mark = (name: string) => console.log(`@@perf ${{name}}`);
-const scroll = async () => {{
-  // A text in the middle of the page, in the scroll view that holds it.
-  const texts = app.texts();
-  for (const text of texts.slice(Math.floor(texts.length / 3))) {{
-    try {{
-      await app.scroll(`text:${{text}}`, 3000);
-      await app.scroll(`text:${{text}}`, -3000);
-      return true;
-    }} catch {{}}
+// Gestures until `end`: a text in the middle of the page, in the scroll view
+// that holds it, down and back. Every step waits for the app to settle (2 s
+// at most: a page that ticks never does), so the deadline is checked before
+// each one, not once per pass over the texts.
+const scroll = async (end: number, page = {{ over: false }}) => {{
+  let moved = false;
+  while (Date.now() < end && !page.over) {{
+    const texts = app.texts();
+    let found = false;
+    for (const text of texts.slice(Math.floor(texts.length / 3))) {{
+      if (Date.now() >= end || page.over) return moved;
+      try {{
+        await app.scroll(`text:${{text}}`, 3000);
+        if (Date.now() < end && !page.over) await app.scroll(`text:${{text}}`, -3000);
+        found = moved = true;
+        break;
+      }} catch {{}}
+    }}
+    if (!found) return moved;
   }}
-  return false;
+  return moved;
+}};
+// A demo's steps that may not hang the run: past `ms` the run goes on
+// without them, and those still to come do nothing (`page.over`): a step
+// that answers late does not act on the next demo's page.
+const within = async (steps: (page: {{ over: boolean }}) => Promise<void>, ms: number, what: string) => {{
+  const page = {{ over: false }};
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {{
+    await Promise.race([
+      steps(page),
+      new Promise<never>((_, reject) => {{
+        timer = setTimeout(() => {{
+          page.over = true;
+          reject(new Error(`${{what}}: no answer in ${{ms}} ms`));
+        }}, ms);
+      }}),
+    ]);
+  }} finally {{
+    clearTimeout(timer);
+  }}
+}};
+// Opens a demo: on a desktop by the sidebar's search (its name and Return,
+// the row itself may sit under the sidebar's footer, and the page may show
+// a button of the same name); on a phone by its row on the index.
+const search = app.shows("label:Search demos");
+const openDemo = async (demo: string) => {{
+  if (search) {{
+    // The field keeps the last name: Escape in it empties it (a select-all
+    // and a delete may leave some of it).
+    const field = "label:Search demos";
+    await app.clear(field);
+    for (let left = 2; app.value(field) !== "" && left > 0; left--) await app.keyboard.press("escape");
+    for (let left = 40; app.value(field) !== "" && left > 0; left--) await app.keyboard.press("backspace");
+    await app.type(field, demo);
+    if (app.value(field) !== demo) throw new Error(`the search field holds “${{app.value(field)}}”, not “${{demo}}”`);
+    await app.keyboard.press("enter");
+  }} else {{
+    await app.press(`role:button[${{demo}}] >> nth=0`);
+  }}
 }};
 mark("Home idle");
 await app.wait({ms});
 mark("Home scroll");
-const until = Date.now() + {ms};
-while (Date.now() < until && (await scroll())) {{}}
+await scroll(Date.now() + {ms});
+// A phone's demo page that is open over the index.
+let opened = false;
 for (const demo of {names}) {{
   mark("-");
-  await app.press(`label:${{demo}}`);
-  await app.wait(1000);
-  mark(`${{demo}} idle`);
-  await app.wait({ms});
-  mark(`${{demo}} scroll`);
-  const end = Date.now() + {ms};
-  while (Date.now() < end && (await scroll())) {{}}
-  mark("-");
-  await app.back();
-  await app.wait(500);
+  try {{
+    await within(
+      async (page) => {{
+        const at = (name: string) => !page.over && mark(name);
+        await openDemo(demo);
+        if (page.over) return;
+        opened = !search;
+        await app.wait(1000);
+        at(`${{demo}} idle`);
+        await app.wait({ms});
+        at(`${{demo}} scroll`);
+        await scroll(Date.now() + {ms}, page);
+        at("-");
+        if (page.over) return;
+        if (opened) {{
+          await app.back();
+          opened = false;
+        }}
+        await app.wait(500);
+      }},
+      {page_seconds * 1000},
+      demo,
+    );
+  }} catch (e) {{
+    console.log(`@@perf-skip ${{demo}}: ${{e}}`);
+    // On a phone, back to the index the next demo opens from.
+    if (opened) {{
+      opened = false;
+      await app.back().catch(() => {{}});
+    }}
+  }}
 }}
 mark("-");
 """
@@ -98,12 +181,14 @@ def main() -> int:
     parser.add_argument("--target", default=next((t for p, t in native.items() if sys.platform.startswith(p)), "macos"))
     parser.add_argument("--only", help="comma-separated demos (default: all)")
     parser.add_argument("--seconds", type=int, default=4)
+    parser.add_argument("--page-seconds", type=int, help="the most a demo may take before the run goes on without it (default: 4 x --seconds + 30)")
     parser.add_argument("--size", default="1200x800", help="the window, WxH in points")
     parser.add_argument("--out", help="the JSON file of the readings")
     parser.add_argument("--log", help="a file for the test's raw output (the per-second `nsh::fps` lines)")
     args = parser.parse_args()
     demos = [d.strip() for d in args.only.split(",")] if args.only else DEMOS
     width, height = args.size.split("x")
+    page_seconds = 4 * args.seconds + 30 if args.page_seconds is None else args.page_seconds
 
     work = GALLERY / ".nsh" / "perf"
     work.mkdir(parents=True, exist_ok=True)
@@ -113,7 +198,7 @@ def main() -> int:
         'test("perf", async () => {\n'
         f'const app = await open("../../App.tsx", {{ width: {width}, height: {height}, network: "live" }});\n'
         "await app.wait(1500);\n"
-        f"{steps(demos, args.seconds)}\n"
+        f"{steps(demos, args.seconds, page_seconds)}\n"
         "}, 3_600_000);\n"
     )
     command = [args.nsh, "-v", "test", str(test), "--target", args.target, "--fps"]
@@ -121,7 +206,34 @@ def main() -> int:
         # The active app, as the baseline's runs were (`nsh test` runs these apps in the background by default).
         command.append("--foreground")
     print("$", " ".join(command), file=sys.stderr)
-    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    # Its own process group: the test runner and the host under it write
+    # to the same pipe, and all of them stop with it.
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **group)
+
+    def stop() -> None:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+
+    # A host that stops answering (a step stuck in a native loop logs
+    # nothing, not even its frames): past a demo's deadline and a margin
+    # without a mark, the run ends with what it has read. From the first
+    # mark: before it the app builds and opens, which may take minutes.
+    last_mark: list = [None]
+    hung = []
+
+    def watch() -> None:
+        while proc.poll() is None:
+            if last_mark[0] is not None and time.monotonic() - last_mark[0] > page_seconds + 60:
+                hung.append(scenario)
+                stop()
+                return
+            time.sleep(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+    skipped: list[str] = []
     scenario = None
     readings: dict[str, list[dict]] = {}
     skip = 0
@@ -129,7 +241,12 @@ def main() -> int:
     assert proc.stdout
     for raw in proc.stdout:
         log.append(raw)
+        if m := SKIP.search(raw):
+            last_mark[0] = time.monotonic()
+            skipped.append(f"{m['name']}: {m['why'].strip()}")
+            continue
         if m := MARK.search(raw):
+            last_mark[0] = time.monotonic()
             name = m["name"].strip()
             scenario = None if name == "-" else name
             # The second the mark falls in is part the previous scenario's.
@@ -147,9 +264,13 @@ def main() -> int:
     code = proc.wait()
     if args.log:
         Path(args.log).write_text("".join(log))
-    if code != 0:
+    if hung:
+        print(f"the host stopped answering at {hung[0] or 'a demo it was opening'}: stopped it after {page_seconds + 60} s", file=sys.stderr)
+    elif code != 0:
         sys.stdout.write("".join(log[-60:]))
         print(f"nsh test exited with {code}", file=sys.stderr)
+    for skip_line in skipped:
+        print(f"skipped {skip_line}", file=sys.stderr)
 
     rows = []
     for name, lines in readings.items():
@@ -193,13 +314,13 @@ def main() -> int:
         print(
             f"{r['scenario']:<26}{r['fps']:>6.0f}{r['fps_min']:>5}{r['moving_fps']:>8.0f}{r['frame_p95']:>9.2f}ms{r['over']:>5}%"
             f"{r['cpu']:>6.0f}%{r['cpu_max']:>5}%{gpu}{r['rss']:>8.1f}{r['commits']:>9.0f}{r['core_p95']:>8.2f}ms{r['js_p95']:>6.2f}ms"
-            f"  {'/'.join(f'{r['phases'].get(p, 0):.2f}' for p in phases)}"
+            "  " + "/".join(f"{r['phases'].get(p, 0):.2f}" for p in phases)
         )
     (work / "log.txt").write_text("".join(log))
     out = Path(args.out) if args.out else work / "readings.json"
     out.write_text(json.dumps(rows, indent=2))
     print(f"readings: {out}", file=sys.stderr)
-    return code
+    return 1 if hung else code or (1 if skipped else 0)
 
 
 if __name__ == "__main__":

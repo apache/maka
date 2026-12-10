@@ -2,7 +2,7 @@
 //! per URI (a source that carries its bytes, a `data:` URI or a blob, is not
 //! fetched: they are wrapped in an `NSData` without a copy), downsample-decode with ImageIO on a background queue at each
 //! requested pixel size, cache decoded images in an `NSCache` (purged under
-//! memory pressure), coalesce concurrent requests and cancel downloads
+//! memory pressure and when the surface goes to the background), coalesce concurrent requests and cancel downloads
 //! nobody waits for. `Image.prefetch` / `getSize` keep the bytes they
 //! fetched for the views that show them next. Remote images go through the
 //! surface's disk cache ([`nsh_core::image::DiskCache`]): it is read on a
@@ -58,7 +58,7 @@ pub(crate) struct DecodedImage {
     pub(crate) image: Retained<UIImage>,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) cost: usize,
+    cost: usize,
     /// Whether re-decoding at a larger pixel limit can produce sharper pixels.
     pub(crate) can_sharpen: bool,
 }
@@ -120,70 +120,6 @@ enum Source {
     File(std::path::PathBuf),
     /// A `data:` URI (base64), decoded off the main thread.
     Data,
-}
-
-/// Tracks what is shown on an iOS image view across source and filter changes.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ImageDisplayState {
-    /// The current source + look finished loading (drives first-load events and
-    /// zoom-sharpen refinements).
-    pub(crate) shown: bool,
-    /// A decoded source image (current or retained) is currently on the layer
-    /// (prevents placeholder overwrites and drives `retainPrevious` eligibility).
-    pub(crate) displayed: bool,
-    /// Showing the previous decoded pixels while a replacement load runs.
-    pub(crate) retained: bool,
-}
-
-impl ImageDisplayState {
-    /// Applies a source change. Returns `true` if the layer's pixels should be
-    /// cleared immediately.
-    pub(crate) fn begin_source_change(
-        &mut self,
-        retain_previous: bool,
-        had_source: bool,
-        has_source: bool,
-    ) -> bool {
-        let retain = retain_previous && has_source && had_source && self.displayed;
-        self.retained = retain;
-        self.shown = false;
-        if !retain {
-            self.displayed = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// The current source finished loading and is drawn on the layer.
-    pub(crate) fn mark_loaded(&mut self) {
-        self.shown = true;
-        self.displayed = true;
-        self.retained = false;
-    }
-
-    /// A filter change invalidates the current decoded look while keeping the
-    /// displayed pixels on screen until the re-decoded frame arrives.
-    pub(crate) fn mark_filter_changed(&mut self) {
-        self.shown = false;
-    }
-
-    /// The pending source failed to load. Returns `true` if a retained previous
-    /// frame must be cleared from the layer.
-    pub(crate) fn on_error(&mut self) -> bool {
-        if std::mem::take(&mut self.retained) {
-            self.shown = false;
-            self.displayed = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Whether a placeholder may be loaded or drawn right now.
-    pub(crate) fn allows_placeholder(&self) -> bool {
-        !self.displayed
-    }
 }
 
 /// What the loader tells the mounter, on the main thread.
@@ -259,6 +195,76 @@ struct Download {
     wants: Vec<Want>,
 }
 
+/// What [`ImageLoader::trim`] lets go of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trim {
+    /// The surface went to the background: the decoded images.
+    Background,
+    /// The system runs short of memory: the fetched bytes too.
+    Pressure,
+}
+
+/// A surface's image caches, kept only to show images faster: the decoded
+/// images, and the bytes `Image.prefetch` / `getSize` fetched. Clones share
+/// the caches, so the process's memory observer trims them without the
+/// mounter ([`crate::system::observe_memory`]).
+#[derive(Clone)]
+pub(crate) struct ImageCaches {
+    cache: Retained<NSCache<NSString, CachedImage>>,
+    data: Retained<NSCache<NSString, NSData>>,
+}
+
+impl ImageCaches {
+    /// Lets go of the decoded images, and under memory pressure of the
+    /// fetched bytes too. `NSCache` evicts on its own only as and when the
+    /// system decides; going to the background and memory warnings release
+    /// it here at once. A view showing an image holds it itself: nothing on
+    /// screen changes, and a view that asks again decodes again.
+    pub(crate) fn trim(&self, trim: Trim) {
+        // SAFETY: plain NSCache calls.
+        unsafe {
+            self.cache.removeAllObjects();
+            if trim == Trim::Pressure {
+                self.data.removeAllObjects();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl ImageCaches {
+    /// Keeps a decoded image and fetched bytes under `key`.
+    pub(crate) fn fill(&self, key: &str) {
+        let decoded = DecodedImage {
+            image: UIImage::new(),
+            width: 1,
+            height: 1,
+            cost: 4,
+            can_sharpen: false,
+        };
+        let key = NSString::from_str(key);
+        // SAFETY: NSString keys and the declared values.
+        unsafe {
+            self.cache
+                .setObject_forKey_cost(&CachedImage::new(decoded), &key, 4);
+            self.data
+                .setObject_forKey_cost(&NSData::with_bytes(b"bytes"), &key, 5);
+        }
+    }
+
+    /// Whether the decoded image and the fetched bytes under `key` are kept.
+    pub(crate) fn holds(&self, key: &str) -> (bool, bool) {
+        let key = NSString::from_str(key);
+        // SAFETY: plain NSCache lookups with an NSString key.
+        unsafe {
+            (
+                self.cache.objectForKey(&key).is_some(),
+                self.data.objectForKey(&key).is_some(),
+            )
+        }
+    }
+}
+
 /// Result of a request.
 pub(crate) enum Request {
     /// Already decoded.
@@ -319,6 +325,14 @@ impl ImageLoader {
     /// The disk cache remote images go through.
     pub(crate) fn set_disk_cache(&mut self, disk: Option<DiskCache>) {
         self.disk = disk;
+    }
+
+    /// What it keeps only to show images faster ([`ImageCaches::trim`]).
+    pub(crate) fn caches(&self) -> ImageCaches {
+        ImageCaches {
+            cache: self.cache.clone(),
+            data: self.data.clone(),
+        }
     }
 
     /// Cache key: the same URI decoded at different sizes (or blurred or
@@ -1849,6 +1863,87 @@ mod tests {
         assert!(unsafe { loader.cache.objectForKey(&NSString::from_str(&static_key)) }.is_some());
     }
 
+    /// Going to the background lets go of the decoded images and keeps the
+    /// fetched bytes; memory pressure lets go of both. Asking again decodes
+    /// again.
+    #[test]
+    fn trim_lets_go_of_decoded_images_and_under_pressure_of_fetched_bytes() {
+        let mut loader = ImageLoader::new(
+            None,
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(nsh_engine::Access::default()),
+        );
+        let src = mount_image_source(nsh_core::element::ImageSrc::svg_markup(
+            std::str::from_utf8(ICON).unwrap(),
+        ));
+        let key = ImageLoader::key(&src.uri, 0, Look::default());
+        let decoded = decode(&CFData::from_bytes(ICON), decoding(24, 1.0)).unwrap();
+        let decode_into_cache = |loader: &mut ImageLoader, view: NodeId| {
+            assert!(matches!(
+                loader.request(view, &src.uri, src.data.as_ref(), 0, 1.0, Look::default()),
+                Request::Pending
+            ));
+            let id = loader.inflight_id(&key).unwrap();
+            assert_eq!(
+                loader.finish(id, &key, &Ok(decoded.clone())),
+                Some(vec![view])
+            );
+        };
+        let fetched = "https://127.0.0.1:1/prefetched.png";
+        let keep_bytes = |loader: &ImageLoader| {
+            // SAFETY: NSString key and NSData value, as declared.
+            unsafe {
+                loader.data.setObject_forKey_cost(
+                    &NSData::with_bytes(ICON),
+                    &NSString::from_str(fetched),
+                    ICON.len(),
+                )
+            };
+        };
+        // SAFETY: plain NSCache lookups with NSString keys.
+        let cached = |loader: &ImageLoader| unsafe {
+            loader
+                .cache
+                .objectForKey(&NSString::from_str(&key))
+                .is_some()
+        };
+        // SAFETY: as above.
+        let kept = |loader: &ImageLoader| unsafe {
+            loader
+                .data
+                .objectForKey(&NSString::from_str(fetched))
+                .is_some()
+        };
+
+        decode_into_cache(&mut loader, 1);
+        keep_bytes(&loader);
+        assert!(matches!(
+            loader.request(2, &src.uri, src.data.as_ref(), 0, 1.0, Look::default()),
+            Request::Ready(_)
+        ));
+
+        loader.caches().trim(Trim::Background);
+        assert!(!cached(&loader));
+        assert!(kept(&loader), "the background keeps fetched bytes");
+        // The next view to ask decodes again.
+        assert!(matches!(
+            loader.request(3, &src.uri, src.data.as_ref(), 0, 1.0, Look::default()),
+            Request::Pending
+        ));
+        let id = loader.inflight_id(&key).unwrap();
+        assert_eq!(loader.finish(id, &key, &Ok(decoded.clone())), Some(vec![3]));
+        assert!(cached(&loader));
+
+        loader.caches().trim(Trim::Pressure);
+        assert!(!cached(&loader));
+        assert!(!kept(&loader), "memory pressure lets go of fetched bytes");
+
+        // Trimming empty caches changes nothing.
+        loader.caches().trim(Trim::Pressure);
+        decode_into_cache(&mut loader, 4);
+        assert!(cached(&loader));
+    }
+
     #[test]
     fn stale_download_completion_does_not_clobber_restarted_download() {
         let mut loader = ImageLoader::new(
@@ -1922,51 +2017,5 @@ mod tests {
         // Active B2 completion still settles normally.
         assert_eq!(loader.finish(id2, &key, &Ok(decoded)), Some(vec![1]));
         assert!(!loader.inflight.contains_key(&key));
-    }
-
-    #[test]
-    fn retain_previous_display_state_transitions() {
-        let mut state = ImageDisplayState::default();
-        assert!(state.allows_placeholder());
-
-        // Initial load: nothing displayed yet, so source change clears and allows placeholder.
-        assert!(state.begin_source_change(true, false, true));
-        assert!(!state.displayed);
-        assert!(!state.retained);
-        assert!(state.allows_placeholder());
-
-        // Load completes: now displayed and shown; placeholders blocked.
-        state.mark_loaded();
-        assert!(state.shown && state.displayed && !state.retained);
-        assert!(!state.allows_placeholder());
-
-        // Replacing source with retain_previous=true keeps displayed pixels and blocks placeholder.
-        assert!(!state.begin_source_change(true, true, true));
-        assert!(!state.shown && state.displayed && state.retained);
-        assert!(!state.allows_placeholder());
-
-        // Filter change mid-display keeps displayed pixels eligible for retain_previous.
-        state.mark_loaded();
-        state.mark_filter_changed();
-        assert!(!state.shown && state.displayed);
-        assert!(!state.begin_source_change(true, true, true));
-        assert!(state.retained && state.displayed);
-
-        // Replacement error clears the retained image and re-enables placeholder.
-        assert!(state.on_error());
-        assert!(!state.shown && !state.displayed && !state.retained);
-        assert!(state.allows_placeholder());
-        // A second error when nothing is retained is a no-op.
-        assert!(!state.on_error());
-
-        // Clearing src with retain_previous=true clears immediately.
-        state.mark_loaded();
-        assert!(state.begin_source_change(true, true, false));
-        assert!(!state.displayed && !state.retained);
-
-        // Replacing src with retain_previous=false clears immediately.
-        state.mark_loaded();
-        assert!(state.begin_source_change(false, true, true));
-        assert!(!state.displayed && !state.retained);
     }
 }

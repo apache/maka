@@ -146,6 +146,9 @@ pub(crate) fn removing(
 /// keep the deleted view and the display frames going.
 pub(crate) fn deleted(view: &NshView) {
     view.state_mut().live = None;
+    if view.has_motion_cache() {
+        crate::render::drop_view_motion_cache(view);
+    }
 }
 
 /// The frame a running layout animation of `view` is heading to, if any.
@@ -166,8 +169,19 @@ pub(crate) fn frame_changed(
         .filter(|_| old != Bounds::default() && !reduce_motion(surface) && !navigated(view));
     let Some(t) = update else {
         // The new frame applies at once, stopping a running animation.
-        if let Some(live) = view.state_mut().live.as_deref_mut() {
-            live.stop_frame();
+        let mut drop_cache = false;
+        {
+            let mut s = view.state_mut();
+            if let Some(live) = s.live.as_deref_mut() {
+                live.stop_frame();
+                if live.idle() {
+                    s.live = None;
+                    drop_cache = true;
+                }
+            }
+        }
+        if drop_cache && view.has_motion_cache() {
+            crate::render::drop_view_motion_cache(view);
         }
         return;
     };
@@ -181,8 +195,19 @@ pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewSty
     let reduce = reduce_motion(surface);
     let restyle = transition::restyle(old, &mut view.state_mut().style, reduce);
     let Some(restyle) = restyle else {
-        if let Some(live) = view.state_mut().live.as_deref_mut() {
-            live.stop_style();
+        let mut drop_cache = false;
+        {
+            let mut s = view.state_mut();
+            if let Some(live) = s.live.as_deref_mut() {
+                live.stop_style();
+                if live.idle() {
+                    s.live = None;
+                    drop_cache = true;
+                }
+            }
+        }
+        if drop_cache && view.has_motion_cache() {
+            crate::render::drop_view_motion_cache(view);
         }
         return;
     };
@@ -224,6 +249,9 @@ fn ancestor_dying(view: &NshView) -> bool {
 /// client is dropped).
 fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     if !view.attached() {
+        if view.has_motion_cache() {
+            crate::render::drop_motion_cache(surface.key(), view);
+        }
         // Out of the tree: a deleted subtree stops for good (dropping the
         // client releases it); a view only moved out resumes when it is
         // inserted again. Views of a subtree being built (registered, with
@@ -247,7 +275,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
 
-    let (step, deadline) = {
+    let (step, deadline, pure_move) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let Some(mut live) = s.live.take() else {
@@ -256,16 +284,22 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         if inherited {
             live.leave_with_ancestor();
         }
+        let was_pure = live.pure_translation(&s.style).is_some();
         // Finishing clears `ticking`: being done drops the frame client.
         let step = live.step(now, &mut s.frame, &mut s.style);
+        let still_pure = live.idle() || live.pure_translation(&s.style).is_some();
         let deadline = live.deadline(now);
         if !live.idle() {
             s.live = Some(live);
         }
-        (step, deadline)
+        let pure_move = was_pure && still_pure && !step.resized && !step.removed;
+        (step, deadline, pure_move)
     };
 
     if step.removed {
+        if view.has_motion_cache() {
+            crate::render::drop_motion_cache(surface.key(), view);
+        }
         // Taken out as an immediate removal would be (the mounter is
         // borrowed only while a batch is applied, which never ticks).
         match surface.mounter.try_borrow() {
@@ -277,7 +311,14 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     if step.resized && view.kind() == ViewKind::Scroll {
         crate::scroll::resized(surface, view);
     }
-    view.moved();
+    if (step.finished || !pure_move) && view.has_motion_cache() {
+        crate::render::drop_motion_cache(surface.key(), view);
+    }
+    if pure_move {
+        view.moved_translation_only();
+    } else {
+        view.moved();
+    }
     if step.resized {
         crate::shader::resized(view);
     }

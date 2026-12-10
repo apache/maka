@@ -41,6 +41,10 @@ pub struct InputMatch {
     /// The capture groups (1 on), each with its offset in the match;
     /// `None` for a group that did not take part.
     pub groups: Vec<Option<(usize, String)>>,
+    // UTF-16 length of the prefix already in `doc` before the replaced range
+    // (`from - start` in `run`); `None` when the whole `start..end` range
+    // belongs to the match.
+    pub(crate) prefix_len: Option<usize>,
 }
 
 impl InputMatch {
@@ -84,6 +88,7 @@ impl InputMatch {
                     })
                 })
                 .collect(),
+            prefix_len: None,
         }
     }
 }
@@ -420,14 +425,16 @@ fn run(
             (true, InCode::No) | (false, InCode::Only) => continue,
             _ => {}
         }
-        let Some(found) = rule.find(&text_before) else {
+        let Some(mut found) = rule.find(&text_before) else {
             continue;
         };
         let len = found.len_utf16();
         if len < text_len {
             continue;
         }
-        let Some(mut rule_tr) = (rule.handler)(state, &found, from - (len - text_len), to) else {
+        let prefix_len = len - text_len;
+        found.prefix_len = Some(prefix_len);
+        let Some(mut rule_tr) = (rule.handler)(state, &found, from - prefix_len, to) else {
             continue;
         };
         if split_insert && !text.is_empty() {
@@ -642,39 +649,76 @@ pub(crate) fn mark_match(
     end: usize,
     mark: &Mark,
 ) -> Option<usize> {
-    let (_, capture) = found.groups.last()?.as_ref()?;
-    if capture.is_empty() {
+    let (capture_offset, capture) = found.groups.last()?.as_ref()?;
+    let capture_offset = *capture_offset;
+    if capture.is_empty() || end < start {
         return None;
     }
     let full = &found.text;
     let start_spaces = full
         .char_indices()
         .find(|(_, c)| !c.is_whitespace())
-        .map_or(0, |(i, _)| utf16_len(&full[..i]));
-    let text_start = start + utf16_len(&full[..full.find(capture.as_str())?]);
-    let text_end = text_start + utf16_len(capture);
-    let mut excluded = false;
-    doc.nodes_between(start, end, &mut |node, pos, _, _| {
-        if node.is_text() && pos + node.node_size() > text_start {
-            excluded |= node
-                .marks()
-                .iter()
-                .any(|m| m.ty != mark.ty && m.ty.excludes(&mark.ty));
+        .map_or(0, |(i, _)| utf16_len(&full[..i]))
+        .min(capture_offset);
+    let capture_len = utf16_len(capture);
+    let mark_start = start + start_spaces;
+    let text_start = start + capture_offset;
+    let text_end = text_start + capture_len;
+    // In `run`, `start..committed_end` holds the already-committed prefix of
+    // `found`, while `committed_end..end` is a replaced selection or IME
+    // preedit range that does not belong to `found`.
+    let committed_end = found
+        .prefix_len
+        .map_or(end, |n| start.saturating_add(n).min(end));
+
+    // Check only the portion of the captured range already present in `doc`.
+    let check_start = text_start.min(committed_end);
+    let check_end = text_end.min(committed_end);
+    if check_start < check_end {
+        let mut excluded = false;
+        doc.nodes_between(check_start, check_end, &mut |node, _, _, _| {
+            if node.is_text() {
+                excluded |= node
+                    .marks()
+                    .iter()
+                    .any(|m| m.ty != mark.ty && m.ty.excludes(&mark.ty));
+            }
+            true
+        });
+        if excluded {
+            return None;
         }
-        true
-    });
-    if excluded {
-        return None;
     }
-    if text_end < end {
-        tr.delete(text_end, end).ok()?;
+
+    // Delete any committed closing delimiter together with the replaced
+    // selection/preedit range (`committed_end..end`), then the committed
+    // opening delimiter.
+    let close_start = text_end.min(committed_end);
+    if close_start < end {
+        tr.delete(close_start, end).ok()?;
     }
-    if text_start > start {
-        tr.delete(start + start_spaces, text_start).ok()?;
+    let open_end = text_start.min(committed_end);
+    if open_end > mark_start {
+        tr.delete(mark_start, open_end).ok()?;
     }
-    let mark_end = start + start_spaces + utf16_len(capture);
-    tr.add_mark(start + start_spaces, mark_end, mark.clone())
-        .ok()?;
+    // Insert any leading white space and captured suffix that came from the
+    // uncommitted input.
+    if mark_start > committed_end {
+        let missing_spaces = utf16_range(full, committed_end - start, start_spaces);
+        if !missing_spaces.is_empty() {
+            tr.insert_text(missing_spaces, Some(committed_end), None);
+        }
+    }
+    let existing_capture = committed_end.saturating_sub(text_start).min(capture_len);
+    if existing_capture < capture_len {
+        let missing_capture = utf16_tail(capture, existing_capture);
+        if !missing_capture.is_empty() {
+            tr.insert_text(missing_capture, Some(mark_start + existing_capture), None);
+        }
+    }
+
+    let mark_end = mark_start + capture_len;
+    tr.add_mark(mark_start, mark_end, mark.clone()).ok()?;
     Some(mark_end)
 }
 
@@ -734,42 +778,39 @@ pub(crate) fn is_code_mark(ty: &MarkType) -> bool {
 
 /// Converts two dashes into an em dash.
 pub fn em_dash() -> InputRule {
-    InputRule::text(Regex::new("--$").expect("a valid expression"), "\u{2014}")
+    InputRule::text(super::starter::regex("--$"), "\u{2014}")
 }
 
 /// Converts three dots into an ellipsis.
 pub fn ellipsis() -> InputRule {
-    InputRule::text(
-        Regex::new(r"\.\.\.$").expect("a valid expression"),
-        "\u{2026}",
-    )
+    InputRule::text(super::starter::regex(r"\.\.\.$"), "\u{2026}")
 }
 
 /// Typographic double quotes: opening after white space or an opening
 /// bracket, closing elsewhere.
 pub fn open_double_quote() -> InputRule {
     InputRule::text(
-        Regex::new(r#"(?:^|[\s{\[(<'"\u{2018}\u{201C}])(")$"#).expect("a valid expression"),
+        super::starter::regex(r#"(?:^|[\s{\[(<'"\u{2018}\u{201C}])(")$"#),
         "\u{201C}",
     )
 }
 
 /// The closing double quote.
 pub fn close_double_quote() -> InputRule {
-    InputRule::text(Regex::new(r#""$"#).expect("a valid expression"), "\u{201D}")
+    InputRule::text(super::starter::regex(r#""$"#), "\u{201D}")
 }
 
 /// The opening single quote.
 pub fn open_single_quote() -> InputRule {
     InputRule::text(
-        Regex::new(r#"(?:^|[\s{\[(<'"\u{2018}\u{201C}])(')$"#).expect("a valid expression"),
+        super::starter::regex(r#"(?:^|[\s{\[(<'"\u{2018}\u{201C}])(')$"#),
         "\u{2018}",
     )
 }
 
 /// The closing single quote (and apostrophe).
 pub fn close_single_quote() -> InputRule {
-    InputRule::text(Regex::new("'$").expect("a valid expression"), "\u{2019}")
+    InputRule::text(super::starter::regex("'$"), "\u{2019}")
 }
 
 /// The smart quote rules, in the order they must run.
@@ -792,10 +833,9 @@ mod tests {
     use super::*;
     use crate::rich_editor::{extensions::starter, state::TextSelection};
 
-    // Types `text` at the cursor the way the view does: the plugins first,
+    // Types `text` over `from..to` the way the view does: the plugins first,
     // else an insertion.
-    fn type_text(state: &EditorState, text: &str) -> EditorState {
-        let (from, to) = (state.selection().from(), state.selection().to());
+    fn type_range(state: &EditorState, from: usize, to: usize, text: &str) -> EditorState {
         let mut trs = Vec::new();
         let handled = state
             .plugins()
@@ -809,6 +849,15 @@ mod tests {
             tr.insert_text(text, Some(from), Some(to));
             state.apply(tr).unwrap()
         }
+    }
+
+    fn type_text(state: &EditorState, text: &str) -> EditorState {
+        type_range(
+            state,
+            state.selection().from(),
+            state.selection().to(),
+            text,
+        )
     }
 
     fn type_all(state: &EditorState, text: &str) -> EditorState {
@@ -949,5 +998,328 @@ mod tests {
         let mut tr = state.tr();
         tr.set_selection(TextSelection::create(state.doc(), 1, None));
         state.apply(tr).unwrap()
+    }
+
+    fn state_with_text(text: &str, cursor: usize) -> EditorState {
+        let state = new_state();
+        let state = if text.is_empty() {
+            state
+        } else {
+            let mut tr = state.tr();
+            tr.insert_text(text, Some(1), None);
+            state.apply(tr).unwrap()
+        };
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), cursor, None));
+        state.apply(tr).unwrap()
+    }
+
+    #[test]
+    fn mark_rule_multi_char_insert_before_existing_text() {
+        let state = state_with_text("hello world", 1);
+        let state = type_text(&state, "**bold**");
+        let paragraph = state.doc().child(0);
+        let bold = state.schema().mark_type("bold").unwrap();
+        assert_eq!(paragraph.text_content(), "boldhello world");
+        assert_eq!(paragraph.child_count(), 2);
+        assert_eq!(paragraph.child(0).text(), Some("bold"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert_eq!(paragraph.child(1).text(), Some("hello world"));
+        assert!(bold.is_in_set(paragraph.child(1).marks()).is_none());
+        assert_eq!(state.selection().from(), 5);
+        assert_eq!(state.selection().to(), 5);
+
+        let after = type_text(&state, "!");
+        let paragraph = after.doc().child(0);
+        assert_eq!(paragraph.text_content(), "bold!hello world");
+        assert_eq!(paragraph.child_count(), 2);
+        assert_eq!(paragraph.child(1).text(), Some("!hello world"));
+        assert!(bold.is_in_set(paragraph.child(1).marks()).is_none());
+    }
+
+    #[test]
+    fn mark_rule_ime_commit_splits_capture_across_doc_and_input() {
+        // `<p>**中|世界</p>` with cursor at UTF-16 offset 4 (after `**中`).
+        let state = state_with_text("**中世界", 4);
+        let state = type_text(&state, "文**");
+        let paragraph = state.doc().child(0);
+        let bold = state.schema().mark_type("bold").unwrap();
+        assert_eq!(paragraph.text_content(), "中文世界");
+        assert_eq!(paragraph.child_count(), 2);
+        assert_eq!(paragraph.child(0).text(), Some("中文"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert_eq!(paragraph.child(1).text(), Some("世界"));
+        assert!(bold.is_in_set(paragraph.child(1).marks()).is_none());
+        assert_eq!(state.selection().from(), 3);
+        assert_eq!(state.selection().to(), 3);
+
+        // Surrogate-pair emoji in the committed prefix (`**🚀` is 4 UTF-16 units).
+        let state = state_with_text("**🚀世界", 5);
+        let state = type_text(&state, "go**");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "🚀go世界");
+        assert_eq!(paragraph.child_count(), 2);
+        assert_eq!(paragraph.child(0).text(), Some("🚀go"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert_eq!(paragraph.child(1).text(), Some("世界"));
+        assert!(bold.is_in_set(paragraph.child(1).marks()).is_none());
+        assert_eq!(state.selection().from(), 5);
+        assert_eq!(state.selection().to(), 5);
+    }
+
+    #[test]
+    fn mark_rule_empty_doc_multi_char_unicode_and_emoji() {
+        let state = type_text(&new_state(), "**中文**");
+        let paragraph = state.doc().child(0);
+        let bold = state.schema().mark_type("bold").unwrap();
+        assert_eq!(paragraph.text_content(), "中文");
+        assert_eq!(paragraph.child_count(), 1);
+        assert_eq!(paragraph.child(0).text(), Some("中文"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert_eq!(state.selection().from(), 3);
+        assert_eq!(state.selection().to(), 3);
+
+        let state = type_text(&new_state(), "**🚀go**");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "🚀go");
+        assert_eq!(paragraph.child_count(), 1);
+        assert_eq!(paragraph.child(0).text(), Some("🚀go"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert_eq!(state.selection().from(), 5);
+        assert_eq!(state.selection().to(), 5);
+    }
+
+    #[test]
+    fn mark_rule_multi_char_with_leading_space() {
+        let state = state_with_text("hello world", 1);
+        let state = type_text(&state, " **bold**");
+        let paragraph = state.doc().child(0);
+        let bold = state.schema().mark_type("bold").unwrap();
+        assert_eq!(paragraph.text_content(), " boldhello world");
+        assert_eq!(paragraph.child_count(), 3);
+        assert_eq!(paragraph.child(0).text(), Some(" "));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_none());
+        assert_eq!(paragraph.child(1).text(), Some("bold"));
+        assert!(bold.is_in_set(paragraph.child(1).marks()).is_some());
+        assert_eq!(paragraph.child(2).text(), Some("hello world"));
+        assert!(bold.is_in_set(paragraph.child(2).marks()).is_none());
+        assert_eq!(state.selection().from(), 6);
+        assert_eq!(state.selection().to(), 6);
+
+        let state = type_text(&new_state(), " **bold**");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), " bold");
+        assert_eq!(paragraph.child_count(), 2);
+        assert_eq!(paragraph.child(0).text(), Some(" "));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_none());
+        assert_eq!(paragraph.child(1).text(), Some("bold"));
+        assert!(bold.is_in_set(paragraph.child(1).marks()).is_some());
+        assert_eq!(state.selection().from(), 6);
+        assert_eq!(state.selection().to(), 6);
+    }
+
+    #[test]
+    fn mark_rule_uses_capture_offset_instead_of_find() {
+        let schema = starter::schema();
+        let bold = schema.mark_type("bold").unwrap();
+        let italic = schema.mark_type("italic").unwrap();
+        let code = schema.mark_type("code").unwrap();
+
+        // `a(a)a$`: the opening delimiter matches the capture text, so `full.find`
+        // would point at the opening delimiter (`<i>a</i>`) instead of the capture.
+        let plugins = vec![input_rules(vec![mark_input_rule(
+            Regex::new("a(a)a$").unwrap(),
+            bold.clone(),
+            None,
+        )])];
+        let state =
+            EditorState::create(EditorStateConfig::new(schema.clone()).plugins(plugins)).unwrap();
+        let mut tr = state.tr();
+        tr.insert_text("aa", Some(1), None);
+        tr.add_mark(1, 2, italic.create(None).unwrap()).unwrap();
+        let state = state.apply(tr).unwrap();
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), 3, None));
+        let state = state.apply(tr).unwrap();
+
+        let state = type_text(&state, "a");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "a");
+        assert_eq!(paragraph.child_count(), 1);
+        assert_eq!(paragraph.child(0).text(), Some("a"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert!(italic.is_in_set(paragraph.child(0).marks()).is_none());
+
+        // Same rule when the opening delimiter carries an excluding mark (`code`):
+        // only the captured range is checked for exclusions.
+        let plugins = vec![input_rules(vec![mark_input_rule(
+            Regex::new("a(a)a$").unwrap(),
+            bold.clone(),
+            None,
+        )])];
+        let state =
+            EditorState::create(EditorStateConfig::new(schema.clone()).plugins(plugins)).unwrap();
+        let mut tr = state.tr();
+        tr.insert_text("aa", Some(1), None);
+        tr.add_mark(1, 2, code.create(None).unwrap()).unwrap();
+        let state = state.apply(tr).unwrap();
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), 3, None));
+        let state = state.apply(tr).unwrap();
+
+        let state = type_text(&state, "a");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "a");
+        assert_eq!(paragraph.child_count(), 1);
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert!(code.is_in_set(paragraph.child(0).marks()).is_none());
+
+        // `(?:^|\s)~([^~]+)~$` capturing `" "` after a leading space: `full.find(" ")`
+        // would resolve to offset 0 (the leading space) instead of offset 2.
+        let plugins = vec![input_rules(vec![mark_input_rule(
+            Regex::new(r"(?:^|\s)~([^~]+)~$").unwrap(),
+            bold.clone(),
+            None,
+        )])];
+        let state = EditorState::create(EditorStateConfig::new(schema).plugins(plugins)).unwrap();
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), 1, None));
+        let state = state.apply(tr).unwrap();
+
+        let state = type_all(&state, " ~ ~");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "  ");
+        assert_eq!(paragraph.child_count(), 2);
+        assert_eq!(paragraph.child(0).text(), Some(" "));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_none());
+        assert_eq!(paragraph.child(1).text(), Some(" "));
+        assert!(bold.is_in_set(paragraph.child(1).marks()).is_some());
+    }
+
+    #[test]
+    fn mark_match_handles_full_match_range() {
+        let state = state_with_text("a **bold** tail", 1);
+        let bold = state.schema().mark_type("bold").unwrap();
+        let regex = Regex::new(r"(?:^|\s)(\*\*([^*]+)\*\*)$").unwrap();
+        let captures = regex.captures("a **bold**").unwrap();
+        let found = InputMatch::from_captures("a **bold**", &captures);
+
+        let mut tr = state.tr();
+        let mark_end = mark_match(
+            &mut tr,
+            state.doc(),
+            &found,
+            2,
+            11,
+            &bold.create(None).unwrap(),
+        );
+        assert_eq!(mark_end, Some(7));
+        let state = state.apply(tr).unwrap();
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "a bold tail");
+        assert_eq!(paragraph.child_count(), 3);
+        assert_eq!(paragraph.child(0).text(), Some("a "));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_none());
+        assert_eq!(paragraph.child(1).text(), Some("bold"));
+        assert!(bold.is_in_set(paragraph.child(1).marks()).is_some());
+        assert_eq!(paragraph.child(2).text(), Some(" tail"));
+        assert!(bold.is_in_set(paragraph.child(2).marks()).is_none());
+    }
+
+    #[test]
+    fn mark_rule_ime_preedit_replace_and_selection_replace() {
+        let bold = starter::schema().mark_type("bold").unwrap();
+
+        // Native IME preedit replacement (`sink_replace`): `<p>**zhongwen</p>`
+        // with caret at 11 replaces preedit range `3..11` with `"中文**"`.
+        let state = state_with_text("**zhongwen", 11);
+        let state = type_range(&state, 3, 11, "中文**");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "中文");
+        assert_eq!(paragraph.child_count(), 1);
+        assert_eq!(paragraph.child(0).text(), Some("中文"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert_eq!(state.selection().from(), 3);
+        assert_eq!(state.selection().to(), 3);
+
+        // Same IME preedit replacement with trailing text after the preedit.
+        let state = state_with_text("**zhongwen世界", 11);
+        let state = type_range(&state, 3, 11, "中文**");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "中文世界");
+        assert_eq!(paragraph.child_count(), 2);
+        assert_eq!(paragraph.child(0).text(), Some("中文"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert_eq!(paragraph.child(1).text(), Some("世界"));
+        assert!(bold.is_in_set(paragraph.child(1).marks()).is_none());
+        assert_eq!(state.selection().from(), 3);
+        assert_eq!(state.selection().to(), 3);
+
+        // Non-empty selection replacement: `<p>|XXX|</p>` + `"**bold**"`.
+        let state = state_with_text("XXX", 1);
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), 1, Some(4)));
+        let state = state.apply(tr).unwrap();
+        let state = type_text(&state, "**bold**");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "bold");
+        assert_eq!(paragraph.child_count(), 1);
+        assert_eq!(paragraph.child(0).text(), Some("bold"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert_eq!(state.selection().from(), 5);
+        assert_eq!(state.selection().to(), 5);
+
+        // Selection replacement with uncommitted leading space and trailing text:
+        // `<p>|XXX|tail</p>` + `" **bold**"`.
+        let state = state_with_text("XXXtail", 1);
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), 1, Some(4)));
+        let state = state.apply(tr).unwrap();
+        let state = type_text(&state, " **bold**");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), " boldtail");
+        assert_eq!(paragraph.child_count(), 3);
+        assert_eq!(paragraph.child(0).text(), Some(" "));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_none());
+        assert_eq!(paragraph.child(1).text(), Some("bold"));
+        assert!(bold.is_in_set(paragraph.child(1).marks()).is_some());
+        assert_eq!(paragraph.child(2).text(), Some("tail"));
+        assert!(bold.is_in_set(paragraph.child(2).marks()).is_none());
+        assert_eq!(state.selection().from(), 6);
+        assert_eq!(state.selection().to(), 6);
+
+        // Partial committed prefix + non-empty selection: `<p>**bo|XXX|</p>` + `"ld**"`.
+        let state = state_with_text("**boXXX", 5);
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), 5, Some(8)));
+        let state = state.apply(tr).unwrap();
+        let state = type_text(&state, "ld**");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "bold");
+        assert_eq!(paragraph.child_count(), 1);
+        assert_eq!(paragraph.child(0).text(), Some("bold"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert_eq!(state.selection().from(), 5);
+        assert_eq!(state.selection().to(), 5);
+
+        // Replaced selection carrying an excluding `code` mark does not block
+        // the rule: `<p>**bo|<code>XXX</code>|</p>` + `"ld**"`.
+        let state = state_with_text("**boXXX", 5);
+        let code = state.schema().mark_type("code").unwrap();
+        let mut tr = state.tr();
+        tr.add_mark(5, 8, code.create(None).unwrap()).unwrap();
+        let state = state.apply(tr).unwrap();
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), 5, Some(8)));
+        let state = state.apply(tr).unwrap();
+        let state = type_text(&state, "ld**");
+        let paragraph = state.doc().child(0);
+        assert_eq!(paragraph.text_content(), "bold");
+        assert_eq!(paragraph.child_count(), 1);
+        assert_eq!(paragraph.child(0).text(), Some("bold"));
+        assert!(bold.is_in_set(paragraph.child(0).marks()).is_some());
+        assert!(code.is_in_set(paragraph.child(0).marks()).is_none());
+        assert_eq!(state.selection().from(), 5);
+        assert_eq!(state.selection().to(), 5);
     }
 }

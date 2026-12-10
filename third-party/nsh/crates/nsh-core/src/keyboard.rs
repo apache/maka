@@ -33,7 +33,12 @@ use crate::{
 /// opened) never comes. When `lifecycle()` leaves `Active`, the view loses
 /// the focus, or the app opens a menu or an alert while a key is held,
 /// treat the keys held as released.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A key the system cancels while it is down (iOS `pressesCancelled`,
+/// Android `FLAG_CANCELED`) also sends no up: NSH clears the held state as
+/// for a lost focus. A cancelled back gesture reaches `on_back_progress`
+/// with its cancel phase.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct KeyEvent {
     /// The logical key the source reports: the DOM's spelling for named
@@ -63,6 +68,30 @@ pub struct KeyEvent {
     /// is, not a veto a listener can cast: the UI thread does not wait for
     /// engine-thread JS or Rust callbacks, which are told after the fact.
     pub default_prevented: bool,
+    /// When the key went down or came up, in milliseconds since an
+    /// arbitrary origin: the time the platform recorded for the transition,
+    /// not when it reached the listener, so `up.timestamp -
+    /// down.timestamp` is how long the key was held however late the
+    /// events arrive. It is on the clock of the platform's touch events
+    /// ([`crate::TouchEvent::timestamp`]). Where a platform times a touch
+    /// when it arrives (Android, Windows, the web) and a key when it
+    /// happened, a key reads slightly earlier than a touch at the same
+    /// moment. A source without an event time (the terminal, GPUI,
+    /// synthetic input) gives the time the host received the key: a delay
+    /// before that is not taken out, a wait for the app's code after it
+    /// still is.
+    pub timestamp: f64,
+    /// Whether the platform cancelled this key release rather than ending
+    /// the press normally (for example Android's `FLAG_CANCELED` when a
+    /// system gesture or long-press took over the key, or `onBackCancelled`,
+    /// while the window stayed active). Always `false` on `on_key_down`,
+    /// and `false` on platforms that do not report cancelled key releases.
+    pub cancelled: bool,
+    /// Whether an input method is composing when this transition happened
+    /// (matching the W3C `KeyboardEvent.isComposing` flag: for example, while
+    /// entering CJK preedit text or a dead-key sequence). `false` when no
+    /// composition is active or on hosts without IME composition.
+    pub is_composing: bool,
 }
 
 impl Default for KeyEvent {
@@ -74,9 +103,30 @@ impl Default for KeyEvent {
             modifiers: Modifiers::default(),
             repeat: false,
             default_prevented: false,
+            timestamp: 0.0,
+            cancelled: false,
+            is_composing: false,
         }
     }
 }
+
+// By hand to keep `Eq`, which the struct had before its `f64`: the
+// timestamp compares by its bits, so every value, NaN included, equals
+// itself.
+impl PartialEq for KeyEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.code == other.code
+            && self.modifiers == other.modifiers
+            && self.repeat == other.repeat
+            && self.default_prevented == other.default_prevented
+            && self.timestamp.to_bits() == other.timestamp.to_bits()
+            && self.cancelled == other.cancelled
+            && self.is_composing == other.is_composing
+    }
+}
+
+impl Eq for KeyEvent {}
 
 /// The keys a view consumes before the platform's native defaults run
 /// ([`crate::element::Interactive::capture_keys`]).
@@ -162,7 +212,19 @@ mod tests {
         assert_eq!(event.key.as_str(), "Unidentified");
         assert_eq!(event.code.as_str(), "");
         assert_eq!(event.modifiers, Modifiers::default());
-        assert!(!event.repeat && !event.default_prevented);
+        assert!(
+            !event.repeat && !event.default_prevented && !event.cancelled && !event.is_composing
+        );
+        let cancelled = KeyEvent {
+            cancelled: true,
+            ..Default::default()
+        };
+        assert_ne!(event, cancelled);
+        let composing = KeyEvent {
+            is_composing: true,
+            ..Default::default()
+        };
+        assert_ne!(event, composing);
     }
 
     #[test]

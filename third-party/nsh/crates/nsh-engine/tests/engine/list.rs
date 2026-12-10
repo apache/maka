@@ -1309,16 +1309,19 @@ mount(App);
 /// The overscan waiting to bind is bound once a display frame, on the
 /// frame's turn: the turns between two frames (a timer, a message from
 /// the main thread) bind none of it, so a frame gets one paced slice
-/// (#2472). It all comes in the end.
+/// (#2472). It all comes in the end. The rows arrive on the first display
+/// frame: the initial mount, before any frame, binds its overscan at once.
 #[test]
 fn paced_overscan_binds_only_on_display_frames() {
     // Rows of 12 views each: the overscan takes several slices.
     let app = r#"
-import { List, mount, Text, View } from "nsh";
-const rows = Array.from({ length: 100 }, (_, i) => i);
+import { List, mount, signal, Text, View } from "nsh";
+const rows = signal<number[]>([]);
+// On the first display frame, once the platform sends them.
+requestAnimationFrame(() => rows.set(Array.from({ length: 100 }, (_, i) => i)));
 function App() {
   return (
-    <List each={rows} estimatedItemSize={50} style={{ flex: 1 }}>
+    <List each={rows()} estimatedItemSize={50} style={{ flex: 1 }}>
       {(row) => (
         <View style={{ height: 50, flexDirection: "row" }}>
           {Array.from({ length: 12 }, (_, c) => <View><Text>{`row ${row()}.${c}`}</Text></View>)}

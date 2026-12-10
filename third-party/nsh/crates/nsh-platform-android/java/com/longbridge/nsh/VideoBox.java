@@ -29,6 +29,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         MediaController.MediaPlayerControl {
     private final TextureView texture;
     private final ImageView poster;
+    private Images.Image posterImage;
     private final NshView host;
     private MediaPlayer player;
     private Surface surface;
@@ -273,8 +274,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
 
     /** Shows `posterSource` under the video until its first frame. */
     private void showPoster() {
-        poster.setImageDrawable(null);
-        poster.setVisibility(GONE);
+        setPoster(null);
         if (!posterVisible || posterSource == null) return;
         applyPosterScale();
         int maxPx = Math.max(getWidth(), getHeight());
@@ -282,15 +282,18 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         String uri = posterSource;
         Images.Image cached = mounter.images.request(uri, maxPx, 0, (image, error) -> {
             if (!posterVisible || !Objects.equals(uri, posterSource) || image == null) return;
-            if (image.content instanceof Bitmap) poster.setImageBitmap((Bitmap) image.content);
-            else if (image.content instanceof Drawable) poster.setImageDrawable((Drawable) image.content);
-            poster.setVisibility(VISIBLE);
+            setPoster(image);
         });
-        if (cached != null) {
-            if (cached.content instanceof Bitmap) poster.setImageBitmap((Bitmap) cached.content);
-            else if (cached.content instanceof Drawable) poster.setImageDrawable((Drawable) cached.content);
-            poster.setVisibility(VISIBLE);
-        }
+        if (cached != null) setPoster(cached);
+    }
+
+    private void setPoster(Images.Image image) {
+        if (image != null) image.retain();
+        if (posterImage != null) posterImage.release();
+        posterImage = image;
+        if (image != null && image.content instanceof Bitmap) poster.setImageBitmap((Bitmap) image.content);
+        else poster.setImageDrawable(image == null ? null : (Drawable) image.content);
+        poster.setVisibility(image == null ? GONE : VISIBLE);
     }
 
     private void applyPosterScale() {
@@ -308,9 +311,9 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         Box.place(poster);
     }
 
-    private void hidePoster() {
+    void hidePoster() {
         posterVisible = false;
-        poster.setVisibility(GONE);
+        setPoster(null);
     }
 
     @Override

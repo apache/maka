@@ -24,14 +24,15 @@ use nsh_core::{
     },
     geometry::{Corners, Points, Radians, size},
 };
+use nsh_platform_apple::canvas_colors::{DrawingColors, srgb};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_core_foundation::{
     CFAttributedString, CFMutableAttributedString, CFRange, CFRetained, CFString, CFType,
     CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBlendMode, CGContext, CGGradient, CGGradientDrawingOptions, CGImage, CGLineCap, CGLineJoin,
-    CGMutablePath, CGPath, CGTextDrawingMode,
+    CGBlendMode, CGColor, CGContext, CGGradient, CGGradientDrawingOptions, CGImage, CGLineCap,
+    CGLineJoin, CGMutablePath, CGPath, CGTextDrawingMode,
 };
 use objc2_core_text::{CTLine, kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
 use objc2_foundation::NSObject;
@@ -47,6 +48,8 @@ pub(crate) use offscreen::{Offscreen, RenderRequest};
 #[derive(Default)]
 pub(crate) struct CanvasViewIvars {
     drawing: RefCell<Option<Arc<Drawing>>>,
+    /// The colors the drawing names, made when it is set.
+    colors: RefCell<DrawingColors>,
     /// Current values of the drawing's animated value slots.
     values: RefCell<Vec<AnimationValue>>,
     /// Images it draws, by URI, once loaded.
@@ -75,9 +78,10 @@ define_class!(
             let Some(cx) = UIGraphicsGetCurrentContext() else { return };
             let values = self.ivars().values.borrow();
             let images = self.ivars().images.borrow();
+            let colors = self.ivars().colors.borrow();
             // UIKit's drawing contexts take shadows in the view's own
             // space (points, y down): no transform to the base space.
-            paint(&cx, drawing, &values, &images, Affine::IDENTITY.cg());
+            paint(&cx, drawing, &values, &images, &colors, Affine::IDENTITY.cg());
         }
     }
 );
@@ -86,7 +90,8 @@ define_class!(
 type Images = FxHashMap<Arc<str>, Retained<UIImage>>;
 
 /// Replays `drawing` into `cx`, whose space is the canvas's (points, y
-/// down), its animated slots read from `values` (0 when missing): what a
+/// down), its animated slots read from `values` (0 when missing) and its
+/// colors from `colors` (made from the drawing's operations): what a
 /// canvas view draws, and an offscreen render ([`offscreen`]) too. `base`
 /// takes the canvas's space to the context's base space, in which Core
 /// Graphics takes shadow offsets and blurs (no transform reaches them).
@@ -96,6 +101,7 @@ fn paint(
     drawing: &Drawing,
     values: &[AnimationValue],
     images: &Images,
+    colors: &DrawingColors,
     base: CGAffineTransform,
 ) {
     let mut replay = Replay {
@@ -103,6 +109,7 @@ fn paint(
         base,
         values,
         images,
+        colors,
         state: State::default(),
         stack: Vec::new(),
         path: CGMutablePath::new(),
@@ -133,6 +140,7 @@ impl CanvasView {
             .images
             .borrow_mut()
             .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
+        *self.ivars().colors.borrow_mut() = DrawingColors::new(&drawing.ops);
         *self.ivars().drawing.borrow_mut() = Some(drawing);
         self.setNeedsDisplay();
     }
@@ -149,8 +157,8 @@ impl CanvasView {
     /// Sets the drawing's animated value slots (`(slot, value)`, every
     /// bound slot on each frame) and draws again what changed: only the
     /// operations reading a slot whose value changed, where they were and
-    /// where they are now ([`DamageScan`]).
-    pub(crate) fn set_values(&self, values: impl Iterator<Item = (u16, AnimationValue)>) {
+    /// where they are now ([`DamageScan`]). Returns true when any slot changed.
+    pub(crate) fn set_values(&self, values: impl Iterator<Item = (u16, AnimationValue)>) -> bool {
         let ivars = self.ivars();
         let mut new = ivars.pending.borrow_mut();
         let mut changed = ivars.changed.borrow_mut();
@@ -164,7 +172,7 @@ impl CanvasView {
             }
         }
         if changed.is_empty() {
-            return;
+            return false;
         }
         let drawing = ivars.drawing.borrow();
         let ops = drawing.as_ref().map_or(&[][..], |d| &d.ops[..]);
@@ -190,6 +198,7 @@ impl CanvasView {
             )),
             Damage::All => self.setNeedsDisplay(),
         }
+        true
     }
 }
 
@@ -284,12 +293,23 @@ impl Default for State {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many Core Graphics colors replays made on this thread (the
+    /// drawing's own are made when it is set).
+    static COLORS_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many paths replays made for `fillRect`, `strokeRect` and
+    /// `clearRect` on this thread.
+    static RECT_PATHS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 struct Replay<'a> {
     c: &'a CGContext,
     /// The canvas's space in the context's base space ([`paint`]).
     base: CGAffineTransform,
     values: &'a [AnimationValue],
     images: &'a Images,
+    colors: &'a DrawingColors,
     state: State,
     stack: Vec<State>,
     /// The current path, in the view's space.
@@ -301,6 +321,16 @@ struct Replay<'a> {
 enum Mode {
     Fill(FillRule),
     Stroke,
+}
+
+/// What a paint fills or strokes.
+#[derive(Clone, Copy)]
+enum Shape<'p> {
+    /// A path in the view's space.
+    Path(&'p CGPath),
+    /// A rectangle in user space (`fillRect`, `strokeRect`): painted under
+    /// the state's transform, without making a path for it.
+    Rect(CGRect),
 }
 
 impl<'a> Replay<'a> {
@@ -362,11 +392,11 @@ impl<'a> Replay<'a> {
             }
             CanvasOp::Fill(path, rule) => {
                 let path = self.resolve(path.as_deref());
-                self.paint(&path, Mode::Fill(*rule));
+                self.paint(Shape::Path(&path), Mode::Fill(*rule));
             }
             CanvasOp::Stroke(path) => {
                 let path = self.resolve(path.as_deref());
-                self.paint(&path, Mode::Stroke);
+                self.paint(Shape::Path(&path), Mode::Stroke);
             }
             CanvasOp::Clip(path, rule) => {
                 let path = self.resolve(path.as_deref());
@@ -377,15 +407,11 @@ impl<'a> Replay<'a> {
                 }
             }
             CanvasOp::FillRect(r) => {
-                let path = self.rect_path(r);
-                self.paint(&path, Mode::Fill(FillRule::NonZero));
+                self.paint(Shape::Rect(self.rect(r)), Mode::Fill(FillRule::NonZero));
             }
-            CanvasOp::StrokeRect(r) => {
-                let path = self.rect_path(r);
-                self.paint(&path, Mode::Stroke);
-            }
+            CanvasOp::StrokeRect(r) => self.paint(Shape::Rect(self.rect(r)), Mode::Stroke),
             CanvasOp::ClearRect(r) => {
-                let path = self.rect_path(r);
+                let path = self.rect_path(self.rect(r));
                 CGContext::save_g_state(c);
                 CGContext::add_path(c, Some(&path));
                 CGContext::clip(c);
@@ -463,19 +489,32 @@ impl<'a> Replay<'a> {
         }
     }
 
-    fn rect_path(&self, r: &[Num; 4]) -> CFRetained<CGMutablePath> {
+    /// The rectangle of a `fillRect`, `strokeRect` or `clearRect`, in user
+    /// space.
+    fn rect(&self, r: &[Num; 4]) -> CGRect {
+        let [x, y, w, h] = r.map(|v| self.n(v));
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    /// `r` (in user space) as a path in the view's space.
+    fn rect_path(&self, r: CGRect) -> CFRetained<CGMutablePath> {
+        #[cfg(test)]
+        RECT_PATHS.with(|n| n.set(n.get() + 1));
         let p = CGMutablePath::new();
         let m = self.state.ctm.cg();
-        let [x, y, w, h] = r.map(|v| self.n(v));
         // SAFETY: a valid path and transform.
-        unsafe {
-            CGMutablePath::add_rect(
-                Some(&p),
-                &m,
-                CGRect::new(CGPoint::new(x, y), CGSize::new(w, h)),
-            )
-        };
+        unsafe { CGMutablePath::add_rect(Some(&p), &m, r) };
         p
+    }
+
+    /// `color` as a Core Graphics color: the drawing's own when it names
+    /// it ([`DrawingColors`]), else (a slot's) made now.
+    fn cg_color(&self, color: Color) -> CFRetained<CGColor> {
+        self.colors.get(color).unwrap_or_else(|| {
+            #[cfg(test)]
+            COLORS_MADE.with(|n| n.set(n.get() + 1));
+            srgb(color)
+        })
     }
 
     /// Adds `op` to `path`, transformed by `ctm`.
@@ -609,28 +648,67 @@ impl<'a> Replay<'a> {
 
     /// Alpha, blend mode and shadow of the current state, for one draw.
     fn compositing(&self) {
+        self.compositing_with(None);
+    }
+
+    /// [`Self::compositing`], the shadow drawn at once from the cached
+    /// image of `fill`'s (a path in the view's space and its rule) when it
+    /// can be ([`nsh_platform_apple::canvas_shadow`]): a solid fill, drawn
+    /// over (or added to) what is there.
+    fn compositing_with(&self, fill: Option<(&CGPath, FillRule)>) {
         let c = self.cx();
         let s = &self.state;
         CGContext::set_alpha(c, s.alpha);
         CGContext::set_blend_mode(c, blend(s.composite));
         let (color, blur, x, y) = s.shadow;
         if self.shadowed() {
-            let color = crate::text::cg_color(color);
+            let cg = self.cg_color(color);
             // Shadow offsets and blurs are in the context's base space, which
-            // no transform reaches: taken there from the canvas's space.
+            // no transform reaches: taken there from the view's space.
             let m = self.base;
             let offset = CGSize::new(m.a * x + m.c * y, m.b * x + m.d * y);
             let scale = (m.a * m.d - m.b * m.c).abs().sqrt();
-            CGContext::set_shadow_with_color(c, offset, blur * scale, Some(&color));
+            if let (Some((path, rule)), Some(cx), Some(shape)) = (fill, c, self.color(&s.fill))
+                && blur > 0.0
+                && matches!(s.composite, Composite::SourceOver | Composite::Lighter)
+                && nsh_platform_apple::canvas_shadow::fill_shadow(
+                    cx,
+                    path,
+                    m,
+                    rule == FillRule::EvenOdd,
+                    color.0,
+                    &cg,
+                    (shape.0 & 0xff) as u8,
+                    blur * scale,
+                    offset,
+                )
+            {
+                return;
+            }
+            CGContext::set_shadow_with_color(c, offset, blur * scale, Some(&cg));
         }
     }
 
-    /// Fills or strokes `path` (in the view's space) with the state's paint.
-    fn paint(&self, path: &CGMutablePath, mode: Mode) {
+    /// Fills or strokes `shape` with the state's paint.
+    fn paint(&self, shape: Shape<'_>, mode: Mode) {
+        // A shadowed fill draws its shadow from the shape's path in the
+        // view's space ([`Self::compositing_with`]); a rectangle needs one
+        // only then.
+        let rect_path;
+        let shape = match (shape, mode) {
+            (Shape::Rect(r), Mode::Fill(_)) if self.shadowed() => {
+                rect_path = self.rect_path(r);
+                Shape::Path(&rect_path)
+            }
+            _ => shape,
+        };
         let c = self.cx();
         let s = &self.state;
         CGContext::save_g_state(c);
-        self.compositing();
+        match (mode, shape) {
+            (Mode::Fill(rule), Shape::Path(path)) => self.compositing_with(Some((path, rule))),
+            _ => self.compositing(),
+        }
         let paint = match mode {
             Mode::Fill(_) => &s.fill,
             Mode::Stroke => &s.stroke,
@@ -646,13 +724,16 @@ impl<'a> Replay<'a> {
         }
         match mode {
             Mode::Fill(rule) => {
-                CGContext::add_path(c, Some(path));
+                match shape {
+                    Shape::Path(path) => CGContext::add_path(c, Some(path)),
+                    Shape::Rect(r) => {
+                        CGContext::concat_ctm(c, s.ctm.cg());
+                        CGContext::add_rect(c, r);
+                    }
+                }
                 match self.color(paint) {
                     Some(color) => {
-                        CGContext::set_fill_color_with_color(
-                            c,
-                            Some(&crate::text::cg_color(color)),
-                        );
+                        CGContext::set_fill_color_with_color(c, Some(&self.cg_color(color)));
                         match rule {
                             FillRule::NonZero => CGContext::fill_path(c),
                             FillRule::EvenOdd => CGContext::eo_fill_path(c),
@@ -663,7 +744,9 @@ impl<'a> Replay<'a> {
                             FillRule::NonZero => CGContext::clip(c),
                             FillRule::EvenOdd => CGContext::eo_clip(c),
                         }
-                        CGContext::concat_ctm(c, s.ctm.cg());
+                        if let Shape::Path(_) = shape {
+                            CGContext::concat_ctm(c, s.ctm.cg());
+                        }
                         self.gradient(paint);
                     }
                 }
@@ -676,10 +759,16 @@ impl<'a> Replay<'a> {
                     return;
                 };
                 CGContext::concat_ctm(c, s.ctm.cg());
-                let m = inverse.cg();
-                // SAFETY: a valid path and transform.
-                let local = unsafe { CGPath::new_copy_by_transforming_path(Some(path), &m) };
-                CGContext::add_path(c, local.as_deref());
+                match shape {
+                    Shape::Path(path) => {
+                        let m = inverse.cg();
+                        // SAFETY: a valid path and transform.
+                        let local =
+                            unsafe { CGPath::new_copy_by_transforming_path(Some(path), &m) };
+                        CGContext::add_path(c, local.as_deref());
+                    }
+                    Shape::Rect(r) => CGContext::add_rect(c, r),
+                }
                 CGContext::set_line_width(c, s.line_width);
                 CGContext::set_line_cap(
                     c,
@@ -707,10 +796,7 @@ impl<'a> Replay<'a> {
                 }
                 match self.color(paint) {
                     Some(color) => {
-                        CGContext::set_stroke_color_with_color(
-                            c,
-                            Some(&crate::text::cg_color(color)),
-                        );
+                        CGContext::set_stroke_color_with_color(c, Some(&self.cg_color(color)));
                         CGContext::stroke_path(c);
                     }
                     None => {
@@ -868,10 +954,10 @@ impl<'a> Replay<'a> {
             CGContext::set_line_width(c, s.line_width);
             CGContext::set_text_drawing_mode(c, CGTextDrawingMode::Stroke);
             if let Some(color) = color {
-                CGContext::set_stroke_color_with_color(c, Some(&crate::text::cg_color(color)));
+                CGContext::set_stroke_color_with_color(c, Some(&self.cg_color(color)));
             }
         } else if let Some(color) = color {
-            CGContext::set_fill_color_with_color(c, Some(&crate::text::cg_color(color)));
+            CGContext::set_fill_color_with_color(c, Some(&self.cg_color(color)));
         }
         match color {
             // SAFETY: a valid line and context.
@@ -1106,7 +1192,7 @@ fn fit_corners(w: f64, h: f64, radii: [f64; 4]) -> [f64; 4] {
 mod tests {
     use nsh_core::{
         canvas::{CanvasImage, CanvasOp, Drawing, Num},
-        geometry::{Bounds, Point, ScaledPixels, Size},
+        geometry::{Bounds, Percentage, Point, ScaledPixels, Size},
     };
     use nsh_platform_apple::canvas_image::bitmap_context;
     use objc2_core_graphics::{CGBitmapContextCreateImage, CGBitmapContextGetData};
@@ -1139,7 +1225,8 @@ mod tests {
             ops,
             ..Drawing::default()
         };
-        paint(&cx, &drawing, &[], images, base);
+        let colors = DrawingColors::new(&drawing.ops);
+        paint(&cx, &drawing, &[], images, &colors, base);
         let image = CGBitmapContextCreateImage(Some(&cx)).unwrap();
         let cx = bitmap_context(side, side).unwrap();
         // SAFETY: the bitmap Core Graphics allocated holds `side * side * 4`
@@ -1204,5 +1291,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `ops` painted into a 100 × 40 point bitmap at 2x.
+    fn pixels(ops: Vec<CanvasOp>) -> Vec<u8> {
+        let (pw, ph) = (200, 80);
+        let cx = bitmap_context(pw, ph).unwrap();
+        CGContext::translate_ctm(Some(&cx), 0.0, ph as CGFloat);
+        CGContext::scale_ctm(Some(&cx), 2.0, -2.0);
+        let base = CGContext::ctm(Some(&cx));
+        let drawing = Drawing {
+            ops,
+            ..Drawing::default()
+        };
+        let colors = DrawingColors::new(&drawing.ops);
+        paint(&cx, &drawing, &[], &Images::default(), &colors, base);
+        // SAFETY: the bitmap holds `pw * ph * 4` bytes while the context
+        // lives; read after drawing.
+        unsafe {
+            let data = CGBitmapContextGetData(Some(&cx)).cast::<u8>();
+            std::slice::from_raw_parts(data, pw * ph * 4).to_vec()
+        }
+    }
+
+    /// Rectangles filled and stroked rotated, skewed, with a negative
+    /// size, a gradient and a shadow, as `fillRect` / `strokeRect` or
+    /// (`as_paths`) as paths.
+    fn rects(as_paths: bool) -> Vec<CanvasOp> {
+        let c = Num::Const;
+        let rect = |x: f32, y: f32, w: f32, h: f32, stroke: bool| {
+            let r = [c(x), c(y), c(w), c(h)];
+            match (as_paths, stroke) {
+                (false, false) => CanvasOp::FillRect(r),
+                (false, true) => CanvasOp::StrokeRect(r),
+                (true, false) => {
+                    CanvasOp::Fill(Some(Arc::new([PathOp::Rect(r)])), FillRule::NonZero)
+                }
+                (true, true) => CanvasOp::Stroke(Some(Arc::new([PathOp::Rect(r)]))),
+            }
+        };
+        let gradient = CanvasGradient::linear(
+            Point::new(Points(0.0), Points(0.0)),
+            Point::new(Points(20.0), Points(10.0)),
+        )
+        .add_color_stop(Percentage(0.0), Color(0xe5484dff))
+        .add_color_stop(Percentage(1.0), Color(0x0090ff80));
+        let mut ops = Vec::new();
+        for (stroke, x) in [(false, 0.0), (true, 50.0)] {
+            ops.extend([
+                CanvasOp::Save,
+                CanvasOp::Translate(c(x + 10.0), c(4.0)),
+                CanvasOp::Rotate(c(0.4)),
+                CanvasOp::Transform([c(1.0), c(0.2), c(0.5), c(1.0), c(0.0), c(0.0)]),
+                CanvasOp::FillStyle(Paint::Color(Color(0x30a46cff))),
+                CanvasOp::StrokeStyle(Paint::Color(Color(0x6e56cfff))),
+                CanvasOp::LineWidth(c(2.0)),
+                rect(0.0, 0.0, 14.0, 9.0, stroke),
+                rect(20.0, 12.0, -8.0, -6.0, stroke),
+                CanvasOp::FillStyle(Paint::Gradient(Arc::new(gradient.clone()))),
+                CanvasOp::StrokeStyle(Paint::Gradient(Arc::new(gradient.clone()))),
+                CanvasOp::ShadowColor(Color(0x000000aa)),
+                CanvasOp::ShadowOffset(Point::new(Points(2.0), Points(3.0))),
+                rect(0.0, 16.0, 20.0, 8.0, stroke),
+                CanvasOp::Restore,
+            ]);
+        }
+        ops
+    }
+
+    #[test]
+    fn rects_paint_as_their_paths_without_making_paths_or_colors() {
+        COLORS_MADE.with(|n| n.set(0));
+        RECT_PATHS.with(|n| n.set(0));
+        let a = pixels(rects(false));
+        assert_eq!(COLORS_MADE.with(std::cell::Cell::get), 0);
+        // Only the shadowed fill needs its rectangle's path.
+        assert_eq!(RECT_PATHS.with(std::cell::Cell::get), 1);
+        let b = pixels(rects(true));
+        assert!(a.iter().any(|&v| v != 0), "the rectangles show");
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 1, "rectangles differ from their paths by {worst}");
     }
 }

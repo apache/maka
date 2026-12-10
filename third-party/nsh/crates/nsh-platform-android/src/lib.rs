@@ -27,6 +27,7 @@ mod context;
 mod dev;
 mod encode;
 mod host;
+mod image_cache;
 mod java;
 mod keymap;
 mod logger;

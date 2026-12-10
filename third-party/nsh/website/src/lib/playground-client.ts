@@ -37,6 +37,7 @@ function withPalette(source: string): string {
 }
 
 const STORAGE_KEY = 'nsh-playground-code';
+const EXAMPLE_KEY = 'nsh-playground-example';
 const RUN_DELAY = 450;
 
 type Copy = Record<string, string>;
@@ -142,7 +143,12 @@ export async function mountPlayground(root: HTMLElement) {
     select.set(named);
     initial = await demoSource(named);
   }
-  if (!initial) initial = storage()?.getItem(STORAGE_KEY) ?? null;
+  if (!initial) {
+    const store = storage();
+    initial = store?.getItem(STORAGE_KEY) ?? null;
+    const example = initial && store?.getItem(EXAMPLE_KEY);
+    if (example) select.set(example);
+  }
   if (!initial) initial = (await demoSource(select.value)) ?? '';
 
   let ready = false;
@@ -164,13 +170,21 @@ export async function mountPlayground(root: HTMLElement) {
     doc: initial,
     parent: root.querySelector<HTMLElement>('[data-editor]')!,
     extensions: [
+      // basicSetup's keymap binds Mod-Enter to insertBlankLine; earlier wins.
+      keymap.of([{ key: 'Mod-Enter', run: () => (run(), true) }]),
       basicSetup,
+      EditorView.contentAttributes.of({ 'aria-label': t.editor }),
       javascript({ jsx: true, typescript: true }),
       syntaxHighlighting(classHighlighter),
-      keymap.of([{ key: 'Mod-Enter', run: () => (run(), true) }]),
       EditorView.updateListener.of((update) => {
         if (!update.docChanged) return;
-        storage()?.setItem(STORAGE_KEY, update.state.doc.toString());
+        try {
+          const store = storage();
+          store?.setItem(STORAGE_KEY, update.state.doc.toString());
+          store?.setItem(EXAMPLE_KEY, select.value);
+          // The address still names the pre-edit code; the saved copy is newer.
+          if (store && location.hash) history.replaceState(null, '', location.pathname + location.search);
+        } catch {}
         clearTimeout(timer);
         timer = window.setTimeout(run, RUN_DELAY);
       }),
@@ -184,11 +198,14 @@ export async function mountPlayground(root: HTMLElement) {
 
   async function pick(value: string) {
     const code = await demoSource(value);
+    if (select.value !== value) return;
     if (code !== null) replace(code);
     history.replaceState(null, '', `#demo=${encodeURIComponent(value)}`);
   }
   root.querySelector('[data-reset]')?.addEventListener('click', async () => {
-    const code = await demoSource(select.value);
+    const value = select.value;
+    const code = await demoSource(value);
+    if (select.value !== value) return;
     if (code !== null) replace(code);
   });
   root.querySelector('[data-run]')?.addEventListener('click', run);
@@ -206,6 +223,10 @@ export async function mountPlayground(root: HTMLElement) {
   darkToggle.addEventListener('click', () => {
     dark.checked = !dark.checked;
     frame?.contentWindow?.postMessage({ theme: dark.checked ? 'dark' : 'light' }, '*');
+  });
+  // A link opened in this tab changes only the hash, and the page does not load again.
+  window.addEventListener('hashchange', () => {
+    if (/^#(code|demo)=/.test(location.hash)) location.reload();
   });
 
   if (!frame) return;

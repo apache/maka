@@ -273,6 +273,12 @@ pub enum ClockChange {
         #[serde(deserialize_with = "float::f64")]
         unix_ms: f64,
     },
+    /// A test holds it from now on: only the test's explicit steps move it
+    /// (`clock.pause`). The app's platform decides whether it can: one that
+    /// cannot answers with an error.
+    Pause,
+    /// Lets the steps and the waits move it again (`clock.resume`).
+    Resume,
 }
 
 /// Messages from the server to dev hosts.
@@ -1456,6 +1462,23 @@ mod tests {
                 ..
             } if sets == ["app/native", "app/charts"]
         ));
+    }
+
+    #[test]
+    fn clock_pause_and_resume_travel_as_their_own_changes() {
+        for (change, wire) in [
+            (ClockChange::Pause, r#"{"change":"pause"}"#),
+            (ClockChange::Resume, r#"{"change":"resume"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&change).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<ClockChange>(wire).unwrap(), change);
+            // As the clock step's change, where a host reads it.
+            let step = serde_json::to_value(TestStep::Clock { change }).unwrap();
+            assert_eq!(
+                step["change"],
+                serde_json::from_str::<serde_json::Value>(wire).unwrap()
+            );
+        }
     }
 
     #[test]

@@ -717,8 +717,10 @@ pub(crate) fn app_json(
 
 /// The `app.json` of a desktop package (Linux, Windows), which its runner
 /// reads before the app runs: the app's name (the window's title), id and
-/// version, the appearance its window opens in, and `nsh.json` `"window"`,
-/// the main window's options (`Bundle::read_trusted`).
+/// version, the appearance its window opens in, `nsh.json` `"window"`,
+/// the main window's options (`Bundle::read_trusted`), and the links it
+/// claims (`"schemes"`, `"links"`), which the runner registers and hands
+/// `UrlScheme.on("open", ...)`.
 pub(crate) fn desktop_app_json(
     config: &AppConfig,
     name: &str,
@@ -740,6 +742,9 @@ pub(crate) fn desktop_app_json(
     }
     config.add_file_types_to_app_json(&mut info);
     config.add_data_dir_to_app_json(&mut info);
+    if let Some(object) = info.as_object_mut() {
+        config.app_links().add_to_json(object);
+    }
     info
 }
 
@@ -1669,6 +1674,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             crate::module_meta::Platform::Android => {}
         }
     }
+    // An app whose nshm the prebuilt runner has as parts
+    // (`runtime_nshm`): what they declare comes with the runner's kit.
+    else if options.target == PackageTarget::Macos
+        && crate::rust_app::current().is_none()
+        && let Some(kit) = crate::runtime_nshm::runner_serves()
+        && let Some(meta) = crate::runtime_nshm::package_meta(&kit)?
+    {
+        meta.apply(&mut options.config, crate::module_meta::Platform::Macos)?;
+        options.config.macos.check()?;
+    }
     // After the merge: a crate may declare the sandbox or the category.
     if options.format == crate::android::Format::Pkg {
         check_mac_app_store_app(&options)?;
@@ -1703,6 +1718,9 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // packages are one bundle. A Rust app has none: its runner mounts its
     // root (`rust_app::RustApp::runtime`).
     let mut built = if crate::rust_app::is_root(&entry) {
+        // Its runner keeps what its code spells and what `nsh.json` keeps
+        // (`rust_app::rust_runner_features`).
+        crate::rust_app::set_rust_kept_features(config.features.clone());
         crate::build::rust_root()
     } else {
         let split = matches!(options.target, PackageTarget::Web);
@@ -1736,13 +1754,21 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let has_crates = crate::rust_app::current().is_some();
     // A TSX app's own runner registers only the parts of `nsh/base` its
     // bundle imports, as a prebuilt runner linked for it has
-    // (`link_macos_runner`): set before `trimmed_runner` writes it.
-    if !has_crates && let Some(uses) = built.native_use.as_ref() {
+    // (`link_macos_runner`): set before `trimmed_runner` writes it. So does
+    // an app with crates, whose workspace is written already: its Rust
+    // code makes `nsh/base`'s components by type (`by_name` too, off the
+    // web), which links them where used, not by the set.
+    if !crate::rust_app::is_root(&entry)
+        && let Some(uses) = built.native_use.as_ref()
+    {
         crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
             Some(uses),
             &config.features,
             Default::default(),
         ));
+        if let Some(app) = crate::rust_app::current() {
+            app.write_release_runners()?;
+        }
     }
     if options.target == PackageTarget::Tui {
         return package_tui(&options, config, &name, &id, &built);
@@ -1750,7 +1776,10 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
-        && (has_crates || trimmed_runner(&entry, options.target))
+        // An app whose nshm the prebuilt runner has as parts relinks it
+        // (`runtime_nshm`): a runner trimmed by Cargo would have none.
+        && (has_crates
+            || (!crate::runtime_nshm::served() && trimmed_runner(&entry, options.target)))
     {
         own_runner = !has_crates;
         let choices = crate::native_features::choose(
@@ -1919,15 +1948,25 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             // The app's signature seals its extensions': they are signed
             // first.
             crate::app_extensions::sign_ad_hoc(&extensions, options.out)?;
-            // The simulator takes the app's entitlements without a profile.
-            let mut entitlements = config.ios.entitlements(ApplePlatform::Ios)?;
-            config.add_links_to_entitlements(&mut entitlements)?;
-            let mut path = None;
-            if !entitlements.is_empty() {
-                let file = options.out.join(format!("{executable}.entitlements"));
-                plist::Value::Dictionary(entitlements).to_file_xml(&file)?;
-                path = Some(file);
-            }
+            // Binaries linked through `RustApp` already embed the unified
+            // simulated entitlements in Mach-O `__TEXT,__entitlements`.
+            // Passing `--entitlements` to ad-hoc `codesign` would cause Apple
+            // Silicon AMFI to reject restricted keys (`keychain-access-groups`,
+            // `com.apple.developer.associated-domains`, `aps-environment`).
+            // Prebuilt pure-TSX runners keep signing with `--entitlements`.
+            let path = if crate::rust_app::current().is_some() {
+                None
+            } else {
+                let mut entitlements = config.ios.entitlements(ApplePlatform::Ios)?;
+                config.add_links_to_entitlements(&mut entitlements)?;
+                if entitlements.is_empty() {
+                    None
+                } else {
+                    let file = options.out.join(format!("{executable}.entitlements"));
+                    plist::Value::Dictionary(entitlements).to_file_xml(&file)?;
+                    Some(file)
+                }
+            };
             codesign(&app, "-", path.as_deref())?;
             ui::done(format!("packaged {}", ui::path(&app)));
             if options.run {
@@ -2273,8 +2312,7 @@ fn package_linux(
         fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
     }
     let version = config.version.as_deref().unwrap_or("1.0.0");
-    let mut info = desktop_app_json(config, name, id, version);
-    info["schemes"] = serde_json::json!(config.schemes);
+    let info = desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
     let store = crate::linux_store::StoreConfig::read(options.entry)?;
     let icon = config.icon(PackageTarget::Linux);
@@ -2968,8 +3006,11 @@ fn link_macos_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
-    let gates =
+    let mut gates =
         crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+    // The official nshm the app has, when the runner has them as parts
+    // (`runtime_nshm`); none otherwise.
+    gates.extend(crate::runtime_nshm::runner_gates());
     if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }
@@ -5014,6 +5055,18 @@ mod tests {
     }
 
     #[test]
+    fn desktop_packages_carry_their_url_schemes() {
+        // The Windows and Linux runners register the schemes and hand their
+        // links to `UrlScheme.on("open", ...)` only when app.json has them
+        // (#5217).
+        let config: AppConfig =
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#).unwrap();
+        let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
+        assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
+        assert_eq!(info["singleInstance"], serde_json::json!(true));
+    }
+
+    #[test]
     fn apps_claim_their_url_schemes_in_the_package() {
         let config: AppConfig =
             serde_json::from_str(r#"{ "schemes": ["MyApp", "myapp-dev"] }"#).unwrap();
@@ -5949,6 +6002,7 @@ mod tests {
         assert_eq!(app["fileTypes"].as_array().unwrap().len(), 2);
         assert!(nsh_core::file_type::declares_file_types(&app));
         let none = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
+        assert!(none.get("schemes").is_none());
         assert!(none.get("fileTypes").is_none());
     }
 

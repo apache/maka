@@ -105,9 +105,8 @@ fn position(view: &NSView) -> f64 {
 pub(crate) fn bar(view: &NshView, vertical: bool) -> Option<Retained<ScrollBar>> {
     let mut s = view.try_state_mut()?;
     let area = s
-        .access
-        .spec
-        .as_ref()
+        .access()
+        .and_then(|a| a.spec.as_ref())
         .is_some_and(|spec| !spec.hidden && spec.role == super::Ax::ScrollArea);
     if !area
         || s.scroll
@@ -117,9 +116,8 @@ pub(crate) fn bar(view: &NshView, vertical: bool) -> Option<Retained<ScrollBar>>
         return None;
     }
     if let Some(bar) = s
-        .access
-        .scroll_bar
-        .as_ref()
+        .access()
+        .and_then(|a| a.scroll_bar.as_ref())
         .filter(|bar| bar.ivars().vertical == vertical)
     {
         return Some(bar.clone());
@@ -138,7 +136,7 @@ pub(crate) fn bar(view: &NshView, vertical: bool) -> Option<Retained<ScrollBar>>
     } else {
         NSAccessibilityOrientation::Horizontal
     });
-    s.access.scroll_bar = Some(bar.clone());
+    s.access_mut().scroll_bar = Some(bar.clone());
     Some(bar)
 }
 
@@ -162,7 +160,9 @@ pub(crate) fn with_bar(
 /// Scroll view `view` moved, or its content, size or content insets
 /// changed: a client that has its bar hears that the bar's value changed.
 pub(crate) fn moved(view: &NshView) {
-    let bar = view.try_state().and_then(|s| s.access.scroll_bar.clone());
+    let bar = view
+        .try_state()
+        .and_then(|s| s.access().and_then(|a| a.scroll_bar.clone()));
     if let Some(bar) = bar {
         // SAFETY: an immutable AppKit notification constant, posted for a
         // live element on the main thread.

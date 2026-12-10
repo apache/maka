@@ -11,6 +11,10 @@
     "compactShort": [[3, "천"], [4, "만"], [8, "억"], [12, "조"]],
     "compactLong": []
   },
+  "currencies": {"AFN": ["AFN", "؋"], "ARS": ["ARS", "$"], "AUD": ["AU$", "$"], "BRL": "R$", "CAD": ["CA$", "$"], "CHF": ["CHF", "Fr."], "CLP": ["CLP", "$"], "CNY": ["CN¥", "¥"], "COP": ["COP", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": "£", "HKD": ["HK$", "$"], "IDR": ["IDR", "Rp"], "ILS": "₪", "INR": "₹", "JPY": ["JP¥", "¥"], "KRW": "₩", "MXN": ["MX$", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["NZ$", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["SGD", "$"], "THB": ["THB", "฿"], "TRY": ["TRY", "₺"], "TWD": "NT$", "UAH": ["UAH", "₴"], "USD": ["US$", "$"], "VND": "₫", "ZAR": ["ZAR", "R"]},
+  "numberingSystems": {
+    "arab": {"plus": "‏+", "minus": "‏-"}
+  },
   "dates": {
     "hour12": true,
     "padHour24": false,
@@ -21,14 +25,14 @@
     "hourSuffix": "시",
     "numeric": [["year", ". "], ["month", ". "], ["day", "."]],
     "shortYear2digit": true,
-    "text": [["year", "년 "], ["month", "월 "], ["day", "일"]],
+    "text": [["year", "년 "], ["month", " "], ["day", "일"]],
     "textLong": null,
     "weekdayFirst": false,
     "weekdaySep": " ",
     "dateTimeSep": " ",
     "names": {
-      "months": ["", "", "", "", "", "", "", "", "", "", "", ""],
-      "monthsShort": ["", "", "", "", "", "", "", "", "", "", "", ""],
+      "months": ["1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월"],
+      "monthsShort": ["1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월"],
       "weekdays": ["일요일", "월요일", "화요일", "수요일", "목요일", "금요일", "토요일"],
       "weekdaysShort": ["(일)", "(월)", "(화)", "(수)", "(목)", "(금)", "(토)"]
     },

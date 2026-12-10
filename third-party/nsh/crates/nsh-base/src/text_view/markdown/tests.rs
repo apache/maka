@@ -980,6 +980,29 @@ fn tex_delimiters() {
     );
 }
 
+/// A closing fence is followed by spaces or tabs only (CommonMark): after
+/// a no-break space or an ideographic space the line is content, so the
+/// TeX rewrite and the streaming repair leave the code after it as written.
+#[test]
+fn fence_closer_with_unicode_space_is_content() {
+    let streamed = Parser::new().options(MarkdownOptions {
+        streaming: true,
+        ..options()
+    });
+    for space in ['\u{a0}', '\u{3000}'] {
+        let code = format!("a\n```{space}\n\\(x\\) **b");
+        let expected = vec![Block::CodeBlock(CodeBlock::new(None, &code))];
+        let source = format!("```\n{code}\n```\n");
+        assert_eq!(super::latex::rewrite(&source), source.as_str());
+        assert_eq!(blocks(&source), expected, "{space:?}");
+        assert_eq!(streamed.markdown(&source).blocks, expected, "{space:?}");
+        // Still open: the code runs to the end, repaired as written.
+        let open = format!("```\n{code}");
+        assert_eq!(super::streaming::repair_streaming(&open), open.as_str());
+        assert_eq!(streamed.markdown(&open).blocks, expected, "{space:?}");
+    }
+}
+
 #[test]
 fn escaped_brackets_are_text() {
     // Reference numbers written with escaped brackets: text, not display

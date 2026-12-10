@@ -97,6 +97,7 @@ function App() {
       <View testID="role-alertdialog" role="alertdialog" style={{ height: 4 }} />
       <View testID="role-textbox" role="textbox" accessibilityLabel="Message" style={{ height: 4 }} />
       <View testID="role-tabpanel" role="tabpanel" style={{ height: 4 }} />
+      <View testID="role-status" role="status" style={{ height: 4 }} />
       <View testID="plain" style={{ height: 20 }} />
     </View>
   );

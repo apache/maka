@@ -155,21 +155,81 @@ test("an accounting waits twenty times as long as the last one took, and at leas
   assert.equal(values.collectDelay(1010), 190);
 });
 
-test("high-generation handles passed as signed wasm i32 retain and release cleanly", () => {
+test("signed wasm i32 handles and high-bit u32 IDs normalize to unsigned across value ops", () => {
   const memory = new WebAssembly.Memory({ initial: 1 });
   const values = new Values();
+  const seen = { makeNode: [], attach: [], settle: [], wrap: [], makeFunction: [] };
+  values.makeNode = (id, text) => {
+    seen.makeNode.push([id, text]);
+    const node = { id, text };
+    values.nodes.set(id, new WeakRef(node));
+    values.nodeIds.set(node, id);
+    return node;
+  };
+  values.attach = (_p, id) => { seen.attach.push(id); };
+  values.settle = (id) => { seen.settle.push(id); };
+  values.wrap = (id, gen) => { seen.wrap.push([id, gen]); return () => {}; };
+  values.makeFunction = (id) => { seen.makeFunction.push(id); return () => {}; };
   const { value } = values.imports(() => memory);
+
+  // Advance slot 4 past generation 2048 so its handle crosses bit 31 into signed negative i32.
   let lastSigned = 0;
-  for (let i = 0; i < 2060; i++) {
+  for (let i = 0; i < 2050; i++) {
     const id = values.put({ i });
     const signed = id | 0;
     lastSigned = signed;
-    // Retain and release twice across the signed i32 wasm boundary (generation >= 2048).
-    value(16, signed, 0, 0, 0);
-    value(17, signed, 0, 0, 0);
-    value(17, signed, 0, 0, 0);
+    assert.equal(values.retain(signed), id);
+    assert.equal(value(16, signed, 0, 0, 0), id);
+    assert.equal(value(17, signed, 0, 0, 0), 0);
+    assert.equal(value(17, signed, 0, 0, 0), 0);
+    assert.equal(value(17, signed, 0, 0, 0), 0);
   }
-  assert.ok(lastSigned < 0, "expected handle generation to cross bit 31 into signed negative i32");
+  assert.ok(lastSigned < 0, "expected generation >= 2048 handle to be negative as i32");
   assert.equal(values.retained, 0);
-  assert.equal(values.slots.length, 5);
+
+  // High-bit u32 IDs (>= 2^31) across node, promise, accessor, function, edge, and pack ops.
+  const highNode = 0x80000005;
+  const highPromise = 0x80000006;
+  const highOwner = 0x80000007;
+  const highGen = 0x80000008;
+  const highFn = 0x80000009;
+
+  const nodeHandle = value(39, highNode | 0, 0, 0, 0);
+  assert.ok(nodeHandle > 0);
+  assert.equal(value(14, nodeHandle | 0, 0, 0, 0), highNode);
+  const lookedUp = value(15, highNode | 0, 0, 0, 0);
+  assert.equal(values.get(lookedUp), values.get(nodeHandle));
+
+  value(34, nodeHandle | 0, highPromise | 0, 0, 0);
+  value(35, nodeHandle | 0, highPromise | 0, 0, 0);
+  const wrapped = value(28, highOwner | 0, highGen | 0, 0, 0);
+  const fnHandle = value(48, highFn | 0, 0, 0, 0);
+  values.edges = [];
+  value(46, 1, highOwner | 0, highGen | 0, nodeHandle | 0);
+  assert.deepEqual(seen.makeNode, [[highNode, false]]);
+  assert.deepEqual(seen.attach, [highPromise]);
+  assert.deepEqual(seen.settle, [highPromise]);
+  assert.deepEqual(seen.wrap, [[highOwner, highGen]]);
+  assert.deepEqual(seen.makeFunction, [highFn]);
+  assert.deepEqual(values.edges, [[1, highOwner, highGen, nodeHandle]]);
+
+  for (const h of [nodeHandle, lookedUp, wrapped, fnHandle]) values.release(h);
+  // Release puts slot 4 back on the LIFO free list after slot 5..7, so release nodeHandle last to reuse slot 4 (gen >= 2048).
+  const reuse = [];
+  let objId = 0;
+  let reads = 0;
+  const obj = { get label() { reads++; return "hello"; } };
+  while ((objId | 0) >= 0) {
+    if (objId) reuse.push(objId);
+    objId = values.put(obj);
+  }
+  assert.ok((objId | 0) < 0);
+  const needed = value(49, objId | 0, 0, 4, 1);
+  assert.ok(needed < 0);
+  const written = value(49, objId | 0, 0, -needed, 1);
+  assert.equal(written, -needed);
+  assert.equal(reads, 1);
+
+  for (const h of [...reuse, objId]) values.release(h);
+  assert.equal(values.retained, 0);
 });

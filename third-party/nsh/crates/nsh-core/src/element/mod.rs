@@ -108,18 +108,20 @@ pub use nsh_macros::{
 };
 
 // The core's parts of `nsh_base`'s navigation and dialogs.
-#[allow(deprecated)]
-pub use self::host::{Modal, Screen, Stack};
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
+#[cfg(test)]
+pub(crate) use self::system::{listener_task, started_task};
+#[doc(hidden)]
+pub use self::tokens::resolve_color_vars;
 #[allow(deprecated)]
-pub use self::virtual_list::{VirtualList, virtual_list};
 pub(crate) use self::{
     ambient::act,
     animated::LiveNode,
     back::BackListener,
     builder::{ElKind, JsText, PlaceFn},
     component::{AnyInstance, caught, panic_message},
+    system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
         NotificationAction,
@@ -128,9 +130,9 @@ pub(crate) use self::{
 pub use self::{
     ambient::*,
     animated::{
-        Animated, AnimatedNode, AnimatedValue, Animation, AnimationEnd, AnimationOperand,
-        DiffClamp, Interpolation, Motion, Spring, Timing, sample_decay, sample_decay_within,
-        sample_spring,
+        Animated, AnimatedNode, AnimatedRef, AnimatedValue, Animation, AnimationEnd,
+        AnimationOperand, DiffClamp, Interpolation, Motion, Spring, Timing, sample_decay,
+        sample_decay_within, sample_spring,
     },
     asset::{AssetFile, AssetKind, FileAsset, FontAsset, ImageAsset, ImageSrc},
     audio::{
@@ -162,16 +164,16 @@ pub use self::{
         Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, ValueSpec, declarations,
     },
     element_ref::{
-        ComponentRef, ElementRef, ElementTarget, EvaluateOptions, Evaluation, FollowTarget,
-        ScrollEdgeTarget,
+        ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
+        FollowTarget, ScrollEdgeTarget,
     },
     engine_context::{EngineContext, EngineContextGuard, engine_context},
     env::Environment,
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
         ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, ScrollIntent,
-        Selection, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
-        WebNavigation,
+        Selection, ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo,
+        VideoProgress, WebNavigation,
     },
     flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
     host::{

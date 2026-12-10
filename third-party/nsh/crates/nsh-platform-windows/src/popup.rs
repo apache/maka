@@ -34,6 +34,10 @@
 //!   any process, as on a system menu's shadow ([`pass_around`]). A press beyond
 //!   both (the window's frame, another app) reaches the core as
 //!   `EngineControl::press_beyond_root_of`, for that window's overlays only.
+//! - **Screenshots**: a test's picture of the window ([`crate::synth`]) has
+//!   them as the screen has. The system composes the popup windows over the
+//!   window, and a picture of the window alone leaves them out: the picture
+//!   composes each of them over the window's part of it ([`shown_past`]).
 //!
 //! Every view's windows do this, a top-level view's and an embedded
 //! view's alike. An embedded view's popups belong to the host's top-level
@@ -142,6 +146,51 @@ fn pass_around() {
 /// Whether the thread shows any popup.
 pub(crate) fn any_open() -> bool {
     OPEN.with(|o| o.get() > 0)
+}
+
+/// The popups shown for the overlays of window `hwnd` that show beyond it,
+/// each drawn now as its frames draw it ([`snapshot`]), with its rectangle
+/// on the screen (pixels). For a picture of the window ([`crate::synth`]):
+/// the system composes these over what lies under them, the window among
+/// it, and what it composes of the window alone leaves them out.
+#[cfg(feature = "dev")]
+pub(crate) fn shown_past(surface: &Rc<Surface>, hwnd: HWND) -> Vec<(crate::render::Pixels, RECT)> {
+    surface
+        .popups
+        .list
+        .borrow()
+        .iter()
+        .filter(|p| p.host.hwnd == hwnd && p.shown.get())
+        .filter_map(|p| snapshot(surface, p).map(|pixels| (pixels, p.rect.get())))
+        .collect()
+}
+
+/// Popup `popup`'s overlay drawn as its window's frames draw it, into a
+/// picture as large as its window that keeps what shows through it (BGRA,
+/// premultiplied), instead of into the window: for a test's screenshot of
+/// the window the overlay shows over. `None` without a device.
+#[cfg(feature = "dev")]
+fn snapshot(surface: &Rc<Surface>, popup: &Popup) -> Option<crate::render::Pixels> {
+    let gfx = crate::gfx::get().ok()?;
+    let rect = popup.rect.get();
+    let size = (
+        (rect.right - rect.left).max(1) as u32,
+        (rect.bottom - rect.top).max(1) as u32,
+    );
+    let scale = popup.scale.get();
+    let target = crate::render::target_bitmap(&gfx.dc, size, scale).ok()?;
+    let inset = inset(&popup.view, client_origin(popup.host.hwnd), rect, scale);
+    crate::render::draw_popup(
+        surface,
+        &gfx,
+        &target,
+        popup.hwnd,
+        &popup.view,
+        (scale, size),
+        inset,
+    )
+    .ok()?;
+    crate::render::read_back(&gfx.dc, &target, crate::render::whole_rect(size)).ok()
 }
 
 /// The popup windows of a surface's overlays shown beyond their windows.
@@ -605,7 +654,7 @@ pub(crate) fn clear(surface: &Surface, hwnd: HWND) {
 }
 
 /// The screen position of `hwnd`'s client area.
-fn client_origin(hwnd: HWND) -> POINT {
+pub(crate) fn client_origin(hwnd: HWND) -> POINT {
     let mut p = POINT::default();
     // SAFETY: a plain call with a local out value.
     let _ = unsafe { ClientToScreen(hwnd, &mut p) };

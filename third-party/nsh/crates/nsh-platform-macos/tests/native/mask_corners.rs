@@ -15,10 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_core::{ClipInset, prelude::*};
+use nsh_core::{ClipInset, GlassEffect, prelude::*};
 use nsh_platform_macos::{
     self as platform,
-    objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
+    objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::AnyClass},
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask,
     },
@@ -26,9 +26,9 @@ use nsh_platform_macos::{
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace, CGImageAlphaInfo,
-    CGImageByteOrderInfo,
+    CGImageByteOrderInfo, CGPath,
 };
-use objc2_quartz_core::CALayer;
+use objc2_quartz_core::{CALayer, CAShapeLayer};
 
 const WIDTH: usize = 200;
 const HEIGHT: usize = 100;
@@ -67,6 +67,17 @@ fn Scene() -> impl IntoElement {
     view()
         .size_full()
         .flex_col()
+        .child(
+            view()
+                .test_id("glass-corner")
+                .absolute()
+                .top(px(508.0))
+                .w(px(96.0))
+                .h(px(44.0))
+                .glass_effect(GlassEffect::Regular)
+                .rounded_tl(px(18.0))
+                .rounded_br(px(9.0)),
+        )
         // A fixed mask image.
         .child(
             boxed()
@@ -247,6 +258,35 @@ pub(super) fn run() {
                 })
             })
     });
+    if AnyClass::get(c"NSGlassEffectView").is_some() {
+        let owner = find(&root, "glass-corner").expect("glass element");
+        let host = owner.subviews().firstObject().expect("glass host");
+        let mask = host.layer().and_then(|l| l.mask()).expect("glass mask");
+        let path = mask.downcast::<CAShapeLayer>().unwrap().path().unwrap();
+        // Check all physical corners and distinguish the two rounded radii.
+        for (x, y, inside) in [
+            (2.0, 2.0, false),
+            (94.0, 2.0, true),
+            (94.0, 42.0, false),
+            (2.0, 42.0, true),
+            (4.0, 4.0, false),
+            (92.0, 40.0, true),
+        ] {
+            let p = owner.convertPoint_toView(NSPoint::new(x, y), Some(&host));
+            // SAFETY: the retained mask path is queried without a transform.
+            assert_eq!(
+                unsafe {
+                    CGPath::contains_point(
+                        Some(&path),
+                        std::ptr::null(),
+                        host.convertPointToLayer(p),
+                        true,
+                    )
+                },
+                inside
+            );
+        }
+    }
     step(&root, 0);
 
     // A mask image: the layer's mask is the corner shape, with the gradient

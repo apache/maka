@@ -770,7 +770,9 @@ const scrolled = signal(false);
 `ref={editor}` gives the editor's methods (`EditorRef`), for the app's buttons, menus and keys. Methods that return a
 value (`value()`, `selections()`, `replaceAll()`, `canUndo()`, `caretBounds()`, `folds()`, ...) return a `Promise` of it in JS, so `await`
 them: `const text = await editor.value()`. A method given a line past the text (`fold`, `scrollToLine`, `goToLine`,
-...) changes nothing and logs a warning naming the method and the line.
+...) changes nothing and logs a warning naming the method and the line. `scrollToLine`, `revealPosition` and `goToLine`
+called before the editor is first laid out (from an effect on the ref as it mounts) scroll once it has a size; the
+last one called wins, and `setScrollOffset` drops a waiting one.
 
 | Method | Description |
 |---|---|

@@ -41,7 +41,7 @@ const t = isZh
       citrus: '青柠（深色背景）',
       olive: '橄榄（浅色背景）',
       inkDark: '深色背景',
-      inkLight: '浅色文字',
+      inkLight: '浅色背景上的文字',
     }
   : {
       title: 'Brand',
@@ -111,7 +111,7 @@ const swatches = [
     <div class="brand__grid">
       {[{ file: 'on-dark', label: t.onDark, cls: 'brand__tile--dark' }, { file: 'on-light', label: t.onLight, cls: 'brand__tile--light' }].map((logo) => (
         <figure>
-          <div class:list={['brand__tile', logo.cls]}><img src={asset(`nsh-logo-${logo.file}.svg`)} alt={`Native Shell logo, ${logo.label}`} width="144" height="144" /></div>
+          <div class:list={['brand__tile', logo.cls]}><img src={asset(`nsh-logo-${logo.file}.svg`)} alt={`Native Shell: ${t.logo}, ${logo.label}`} width="144" height="144" /></div>
           <figcaption>
             <span>{logo.label}</span>
             <span class="brand__links">
@@ -130,7 +130,7 @@ const swatches = [
     <div class="brand__grid">
       {[{ file: 'solid-white', label: t.white, cls: 'brand__tile--dark' }, { file: 'solid-black', label: t.black, cls: 'brand__tile--light' }, { file: 'solid-citrus', label: t.citrusName, cls: 'brand__tile--dark' }].map((logo) => (
         <figure>
-          <div class:list={['brand__tile', logo.cls]}><img src={asset(`nsh-logo-${logo.file}.svg`)} alt={`Native Shell solid logo, ${logo.label}`} width="144" height="144" /></div>
+          <div class:list={['brand__tile', logo.cls]}><img src={asset(`nsh-logo-${logo.file}.svg`)} alt={`Native Shell: ${t.solid}, ${logo.label}`} width="144" height="144" /></div>
           <figcaption>
             <span>{logo.label}</span>
             <span class="brand__links">
@@ -149,7 +149,7 @@ const swatches = [
     <div class="brand__grid">
       {[{ file: 'dark', label: t.dark, cls: 'brand__tile--light' }, { file: 'light', label: t.light, cls: 'brand__tile--dark' }].map((icon) => (
         <figure>
-          <div class:list={['brand__tile', icon.cls]}><img class="brand__icon" src={asset(`nsh-app-icon-${icon.file}.png`)} alt={`Native Shell app icon, ${icon.label}`} width="144" height="144" /></div>
+          <div class:list={['brand__tile', icon.cls]}><img class="brand__icon" src={asset(`nsh-app-icon-${icon.file}.png`)} alt={`Native Shell: ${t.icon}, ${icon.label}`} width="144" height="144" /></div>
           <figcaption>
             <span>{icon.label}</span>
             <span class="brand__links">
@@ -167,7 +167,7 @@ const swatches = [
     <div class="brand__stack">
       {banners.map((item) => (
         <figure>
-          <img class="brand__image" src={asset(item.name)} alt={`Native Shell banner, ${item.label}`} style={{ aspectRatio: item.ratio }} loading="lazy" />
+          <img class="brand__image" src={asset(item.name)} alt={`Native Shell: ${t.banners}, ${item.label}`} style={{ aspectRatio: item.ratio }} loading="lazy" />
           <figcaption><span>{item.label}</span><Button variant="outline" size="xs" href={asset(item.name)} download>PNG</Button></figcaption>
         </figure>
       ))}
@@ -180,7 +180,7 @@ const swatches = [
     <div class="brand__grid">
       {socials.map((item) => (
         <figure>
-          <img class="brand__image" src={asset(item.name)} alt={`Native Shell social preview, ${item.label}`} style={{ aspectRatio: item.ratio }} loading="lazy" />
+          <img class="brand__image" src={asset(item.name)} alt={`Native Shell: ${t.social}, ${item.label}`} style={{ aspectRatio: item.ratio }} loading="lazy" />
           <figcaption><span>{item.label}</span><Button variant="outline" size="xs" href={asset(item.name)} download>PNG</Button></figcaption>
         </figure>
       ))}
@@ -191,7 +191,7 @@ const swatches = [
     <h2>{t.link}</h2>
     <p>{t.linkLead}</p>
     <figure class="brand__single">
-      <img class="brand__image" src={url('og-image.png')} alt="Native Shell link preview" style={{ aspectRatio: '1200 / 630' }} loading="lazy" />
+      <img class="brand__image" src={url('og-image.png')} alt={`Native Shell: ${t.link}`} style={{ aspectRatio: '1200 / 630' }} loading="lazy" />
       <figcaption><span>og-image.png</span><Button variant="outline" size="xs" href={url('og-image.png')} download>PNG</Button></figcaption>
     </figure>
   </section>

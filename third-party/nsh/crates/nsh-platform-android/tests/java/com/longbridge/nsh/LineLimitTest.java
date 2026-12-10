@@ -55,7 +55,7 @@ public final class LineLimitTest extends android.app.Instrumentation {
 
     /** {@link #TEXT} in one 16dp run with a 24dp line height, `maxLines` lines cut by {@code ellipsize}. */
     private static Object prepare(int maxLines, int ellipsize, float[] attachments) {
-        int[] ints = {0, TEXT.length(), 400, 0, 0xff000000, 0, -1, 0, 0, 0, 0};
+        int[] ints = {0, TEXT.length(), 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0};
         float[] floats = {16, 24, 0, 0, 0, 0, 0, 0};
         return TextLayouts.prepare(TEXT, ints, floats, new String[0], TextLayouts.ALIGN_LEFT, maxLines, ellipsize,
                 DENSITY, 0, 0, 0, 0, 0, attachments, null, 400, false, 16, 24);

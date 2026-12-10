@@ -246,6 +246,22 @@ impl Mapping {
         self.slice(from, self.maps.len())
     }
 
+    /// [`Mapping::slice`] without copying the maps, for mapping positions
+    /// through part of this mapping right away.
+    pub(crate) fn slice_ref(&self, from: usize, to: usize) -> MappingRef<'_> {
+        MappingRef {
+            maps: &self.maps,
+            mirror: &self.mirror,
+            from,
+            to,
+        }
+    }
+
+    /// [`Mapping::slice_from`] without copying the maps.
+    pub(crate) fn slice_from_ref(&self, from: usize) -> MappingRef<'_> {
+        self.slice_ref(from, self.maps.len())
+    }
+
     /// Appends a map; `mirror` is the index of the map it mirrors.
     pub fn append_map(&mut self, map: StepMap, mirror: Option<usize>) {
         self.maps.push(map);
@@ -269,15 +285,7 @@ impl Mapping {
 
     /// The index of the map mirroring the map at `n`.
     pub fn get_mirror(&self, n: usize) -> Option<usize> {
-        self.mirror.iter().find_map(|&(a, b)| {
-            if a == n {
-                Some(b)
-            } else if b == n {
-                Some(a)
-            } else {
-                None
-            }
-        })
+        mirror_of(&self.mirror, n)
     }
 
     /// Appends the inverse of `mapping`.
@@ -310,17 +318,58 @@ impl Mapping {
 
     /// Maps a position ([`Mappable::map`], without importing the trait).
     pub fn map(&self, pos: usize, assoc: i8) -> usize {
+        self.slice_ref(self.from, self.to).map(pos, assoc)
+    }
+
+    /// Maps a position with what was deleted around it.
+    pub fn map_result(&self, pos: usize, assoc: i8) -> MapResult {
+        self.slice_ref(self.from, self.to).map_inner(pos, assoc)
+    }
+}
+
+impl Mappable for Mapping {
+    fn map(&self, pos: usize, assoc: i8) -> usize {
+        Mapping::map(self, pos, assoc)
+    }
+
+    fn map_result(&self, pos: usize, assoc: i8) -> MapResult {
+        Mapping::map_result(self, pos, assoc)
+    }
+}
+
+/// The index of the map mirroring the map at `n`, in `mirror`'s pairs.
+fn mirror_of(mirror: &[(usize, usize)], n: usize) -> Option<usize> {
+    mirror.iter().find_map(|&(a, b)| {
+        if a == n {
+            Some(b)
+        } else if b == n {
+            Some(a)
+        } else {
+            None
+        }
+    })
+}
+
+/// The maps `from..to` of a [`Mapping`], borrowed: what [`Mapping::slice`]
+/// makes, without copying every map (and its ranges) each time a few
+/// positions are mapped through the steps since a command began.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MappingRef<'a> {
+    maps: &'a [StepMap],
+    mirror: &'a [(usize, usize)],
+    from: usize,
+    to: usize,
+}
+
+impl MappingRef<'_> {
+    /// Maps a position ([`Mappable::map`], without importing the trait).
+    pub(crate) fn map(&self, pos: usize, assoc: i8) -> usize {
         if !self.mirror.is_empty() {
             return self.map_inner(pos, assoc).pos;
         }
         self.maps[self.from..self.to]
             .iter()
             .fold(pos, |pos, map| map.map(pos, assoc))
-    }
-
-    /// Maps a position with what was deleted around it.
-    pub fn map_result(&self, pos: usize, assoc: i8) -> MapResult {
-        self.map_inner(pos, assoc)
     }
 
     fn map_inner(&self, mut pos: usize, assoc: i8) -> MapResult {
@@ -330,7 +379,7 @@ impl Mapping {
             let map = &self.maps[i];
             let result = map.map_result(pos, assoc);
             if let Some(recover) = result.recover
-                && let Some(corr) = self.get_mirror(i)
+                && let Some(corr) = mirror_of(self.mirror, i)
                 && corr > i
                 && corr < self.to
             {
@@ -347,9 +396,9 @@ impl Mapping {
     }
 }
 
-impl Mappable for Mapping {
+impl Mappable for MappingRef<'_> {
     fn map(&self, pos: usize, assoc: i8) -> usize {
-        Mapping::map(self, pos, assoc)
+        MappingRef::map(self, pos, assoc)
     }
 
     fn map_result(&self, pos: usize, assoc: i8) -> MapResult {
@@ -452,5 +501,75 @@ mod tests {
         assert_eq!(appended.map(5, 1), 10);
         mapping.truncate(1);
         assert_eq!(mapping.map(5, 1), 7);
+    }
+
+    /// Insertions, a deletion, another insertion, the deletion's mirror and
+    /// a replacement.
+    fn mixed() -> Mapping {
+        let del = mk(&[3, 4, 0]);
+        let mut mapping = Mapping::new();
+        mapping.append_map(mk(&[0, 0, 2]), None);
+        mapping.append_map(del.clone(), None);
+        mapping.append_map(mk(&[5, 0, 3]), None);
+        mapping.append_map(del.invert(), Some(1));
+        mapping.append_map(mk(&[1, 2, 1]), None);
+        mapping
+    }
+
+    #[test]
+    fn a_borrowed_slice_maps_as_a_copied_one() {
+        // With the mirror, and without (`map`'s fold).
+        for mapping in [mixed(), Mapping::from_maps(mixed().maps)] {
+            let len = mapping.maps.len();
+            for from in 0..=len {
+                for to in from..=len {
+                    let copied = mapping.slice(from, to);
+                    let borrowed = mapping.slice_ref(from, to);
+                    for pos in 0..20 {
+                        for assoc in [-1, 1] {
+                            assert_eq!(copied.map(pos, assoc), borrowed.map(pos, assoc));
+                            assert_eq!(
+                                copied.map_result(pos, assoc),
+                                Mappable::map_result(&borrowed, pos, assoc)
+                            );
+                        }
+                    }
+                }
+                let copied = mapping.slice_from(from);
+                let borrowed = mapping.slice_from_ref(from);
+                for pos in 0..20 {
+                    assert_eq!(copied.map(pos, 1), borrowed.map(pos, 1));
+                }
+            }
+        }
+    }
+
+    /// Run with `--ignored --nocapture` in release for the numbers: a
+    /// position mapped through the rest of a long transform's maps after
+    /// each of its steps (as `set_block_type` and the table commands do),
+    /// through a copied slice and a borrowed one.
+    #[test]
+    #[ignore = "timing"]
+    fn bench_slicing_a_long_mapping() {
+        use std::{hint::black_box, time::Instant};
+        let mut mapping = Mapping::new();
+        for i in 0..2_000 {
+            mapping.append_map(mk(&[i * 2, 0, 1]), None);
+        }
+        let len = mapping.maps.len();
+        let at = Instant::now();
+        let mut copied = 0;
+        for from in 0..len {
+            copied += black_box(mapping.slice_from(from)).map(from, 1);
+        }
+        let copied_time = at.elapsed();
+        let at = Instant::now();
+        let mut borrowed = 0;
+        for from in 0..len {
+            borrowed += black_box(mapping.slice_from_ref(from)).map(from, 1);
+        }
+        let borrowed_time = at.elapsed();
+        assert_eq!(copied, borrowed);
+        eprintln!("{len} maps: slice_from {copied_time:?}, slice_from_ref {borrowed_time:?}");
     }
 }

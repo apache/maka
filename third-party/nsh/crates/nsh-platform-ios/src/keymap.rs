@@ -98,11 +98,18 @@ fn modifiers(key: &UIKey) -> Modifiers {
 /// layout: the shortcut spelling mounted `capture_keys` rules and the app's
 /// keymap both use, whatever character the layout actually reports.
 pub(crate) fn keystroke(key: &UIKey) -> Option<Keystroke> {
-    let flags = key.modifierFlags();
-    let shift = flags.contains(UIKeyModifierFlags::Shift);
     let typed = key.charactersIgnoringModifiers().to_string();
     let usage = u16::try_from(code(key)).ok()?;
-    let modifiers = modifiers(key);
+    keystroke_of(usage, &typed, modifiers(key))
+}
+
+/// [`keystroke`] of HID usage `usage` typing `typed` (without modifiers)
+/// with `modifiers` held. Bindings name keys by the US layout's
+/// characters, so the keypad's `+` and `*` are `shift+=` and `shift+8`, as
+/// on the main keyboard (`"+"` is no valid binding); its `-`, `/` and `.`
+/// are themselves.
+fn keystroke_of(usage: u16, typed: &str, mut modifiers: Modifiers) -> Option<Keystroke> {
+    let shift = modifiers.shift;
     let key = match Key::from_hid_usage(usage)? {
         // A key that types a character: the one it types without
         // modifiers. UIKit may leave Shift applied (`?` for Shift+/): then
@@ -114,7 +121,27 @@ pub(crate) fn keystroke(key: &UIKey) -> Option<Keystroke> {
         },
         named => named,
     };
+    let key = match key {
+        Key::Char(c) if is_keypad_operator(usage) => match c {
+            '+' => {
+                modifiers.shift = true;
+                Key::Char('=')
+            }
+            '*' => {
+                modifiers.shift = true;
+                Key::Char('8')
+            }
+            c => Key::Char(c),
+        },
+        key => key,
+    };
     Some(Keystroke { modifiers, key })
+}
+
+/// Whether HID usage `usage` is one of the keypad's operators (`/`, `*`,
+/// `-`, `+`) or its decimal point.
+fn is_keypad_operator(usage: u16) -> bool {
+    (84..=87).contains(&usage) || usage == 99
 }
 
 /// Tells the core a hardware key went down (`focus-visible:`), unless
@@ -273,10 +300,15 @@ fn fire(target: &EventTarget, id: u32) {
 /// A Tab delivered as a `UIKeyCommand` (`wantsPriorityOverSystemBehavior`,
 /// which has no `UIPress`): runs the app's binding for it first, as a press
 /// does. True when a binding consumed the key; a pass-through binding fires
-/// and the key goes on. `control`: the focused view takes presses
-/// ([`Keymap::find_at`]).
-pub(crate) fn tab_binding_consumes(target: &EventTarget, stroke: Keystroke, control: bool) -> bool {
-    match tab_match(target, &stroke, control) {
+/// and the key goes on. `editing`: the focus is in a text input; `control`:
+/// the focused view takes presses ([`Keymap::find_at`]).
+pub(crate) fn tab_binding_consumes(
+    target: &EventTarget,
+    stroke: Keystroke,
+    editing: bool,
+    control: bool,
+) -> bool {
+    match tab_match(target, &stroke, editing, control) {
         KeyMatch::Fire(id) => {
             fire(target, id);
             true
@@ -293,15 +325,15 @@ pub(crate) fn tab_binding_consumes(target: &EventTarget, stroke: Keystroke, cont
 /// focused view's Tab is taken before UIKit's focus traversal, so a
 /// priority `UIKeyCommand` is registered for it ([`crate::keyboard`]).
 pub(crate) fn tab_bound(target: &EventTarget, stroke: &Keystroke, control: bool) -> bool {
-    !matches!(tab_match(target, stroke, control), KeyMatch::None)
+    !matches!(tab_match(target, stroke, false, control), KeyMatch::None)
 }
 
-fn tab_match(target: &EventTarget, stroke: &Keystroke, control: bool) -> KeyMatch {
+fn tab_match(target: &EventTarget, stroke: &Keystroke, editing: bool, control: bool) -> KeyMatch {
     let state = target.keymap();
     let Some(table) = state.table.borrow().clone() else {
         return KeyMatch::None;
     };
-    table.find_at(ROOT_ID, *stroke, false, control, false)
+    table.find_at(ROOT_ID, *stroke, editing, control, false)
 }
 
 /// Fires the repeating binding of held key `code` again after `delay`,
@@ -404,7 +436,37 @@ pub(crate) fn root_began(target: &EventTarget, presses: &NSSet<UIPress>) -> bool
 
 #[cfg(test)]
 mod tests {
-    use super::typed_text;
+    use nsh_core::{keymap::Keystroke, platform::Os};
+
+    use super::{Modifiers, keystroke_of, typed_text};
+
+    /// The keypad's operators match the bindings the main keyboard's
+    /// characters do: `+` is `shift+=`, `*` is `shift+8`, and `-`, `/` and
+    /// `.` are themselves (#5083 on Android).
+    #[test]
+    fn keypad_operators_match_their_bindings() {
+        let parse = |t| Keystroke::parse(t, Os::Ios).ok();
+        let none = Modifiers::default();
+        assert_eq!(keystroke_of(87, "+", none), parse("shift+="));
+        assert_eq!(keystroke_of(85, "*", none), parse("shift+8"));
+        assert_eq!(keystroke_of(86, "-", none), parse("minus"));
+        assert_eq!(keystroke_of(84, "/", none), parse("/"));
+        assert_eq!(keystroke_of(99, ".", none), parse("."));
+        // A layout's own character (a comma for the decimal point).
+        assert_eq!(keystroke_of(99, ",", none), parse(","));
+        let ctrl = Modifiers { ctrl: true, ..none };
+        assert_eq!(keystroke_of(87, "+", ctrl), parse("ctrl+shift+="));
+        // The keypad's digits and Enter as before; the main keyboard's
+        // minus and Shift+= too.
+        assert_eq!(keystroke_of(89, "1", none), parse("1"));
+        assert_eq!(keystroke_of(88, "\r", none), parse("enter"));
+        assert_eq!(keystroke_of(45, "-", none), parse("minus"));
+        let shift = Modifiers {
+            shift: true,
+            ..none
+        };
+        assert_eq!(keystroke_of(46, "=", shift), parse("shift+="));
+    }
 
     #[test]
     fn a_key_types_one_printable_character() {

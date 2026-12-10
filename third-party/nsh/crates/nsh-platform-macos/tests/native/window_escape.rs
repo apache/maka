@@ -1,22 +1,3 @@
-/*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
-
 //! Escape travels through AppKit's real field editor/text view. A popup
 //! closes on the first unused Escape, after composition, bindings and modals.
 use std::{
@@ -48,16 +29,18 @@ enum Case {
     SingleLine = 0,
     Multiline = 1,
     Composition = 2,
-    NoClose = 3,
-    Modal = 4,
-    Binding = 5,
+    CmdPeriod = 3,
+    NoClose = 4,
+    Modal = 5,
+    Binding = 6,
 }
 
 impl Case {
-    const ALL: [(Self, &'static str); 6] = [
+    const ALL: [(Self, &'static str); 7] = [
         (Self::SingleLine, "single-line input"),
         (Self::Multiline, "multiline input"),
         (Self::Composition, "composition takes the first Escape"),
+        (Self::CmdPeriod, "Command+. does not close the popup"),
         (Self::NoClose, "closeOnEscape=false"),
         (Self::Modal, "inner modal takes Escape"),
         (Self::Binding, "custom binding takes Escape"),
@@ -70,6 +53,9 @@ impl Case {
 
 static CASE: AtomicUsize = AtomicUsize::new(0);
 static HANDLED: AtomicUsize = AtomicUsize::new(0);
+static ESCAPE_KEYS: AtomicUsize = AtomicUsize::new(0);
+static BACKSPACE_KEYS: AtomicUsize = AtomicUsize::new(0);
+static BLURRED: AtomicUsize = AtomicUsize::new(0);
 
 fn content() -> impl IntoElement {
     let case = Case::current();
@@ -87,11 +73,28 @@ fn content() -> impl IntoElement {
             },
         );
     }
+    let initial = if case == Case::Composition {
+        "hello"
+    } else {
+        "Search text"
+    };
     let field = || {
         input()
-            .value("Search text")
+            .value(initial)
             .multiline(case == Case::Multiline)
             .auto_focus(true)
+            .on_key_press(|key: &str| match key {
+                "Escape" => {
+                    ESCAPE_KEYS.fetch_add(1, Ordering::SeqCst);
+                }
+                "Backspace" => {
+                    BACKSPACE_KEYS.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            })
+            .on_blur(|| {
+                BLURRED.fetch_add(1, Ordering::SeqCst);
+            })
             .w(px(220.0))
             .h(px(40.0))
     };
@@ -138,13 +141,23 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn escape(app: &NSApplication, window: &NSWindow) {
-    let characters = NSString::from_str("");
+fn send_key(
+    app: &NSApplication,
+    window: &NSWindow,
+    chars: &str,
+    mods: NSEventModifierFlags,
+    code: u16,
+) {
+    let characters = NSString::from_str(chars);
     let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-        NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(),
-        0.0, window.windowNumber(), None, &characters, &characters, false, 53,
+        NSEventType::KeyDown, NSPoint::ZERO, mods,
+        0.0, window.windowNumber(), None, &characters, &characters, false, code,
     ).unwrap();
     app.sendEvent(&event);
+}
+
+fn escape(app: &NSApplication, window: &NSWindow) {
+    send_key(app, window, "\u{1b}", NSEventModifierFlags::empty(), 53);
 }
 
 pub(super) fn run() {
@@ -154,6 +167,9 @@ pub(super) fn run() {
     for (case, name) in Case::ALL {
         CASE.store(case as usize, Ordering::SeqCst);
         HANDLED.store(0, Ordering::SeqCst);
+        ESCAPE_KEYS.store(0, Ordering::SeqCst);
+        BACKSPACE_KEYS.store(0, Ordering::SeqCst);
+        BLURRED.store(0, Ordering::SeqCst);
         // SAFETY: created on the main thread and retained until after close.
         let main = unsafe {
             let window = NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -183,23 +199,76 @@ pub(super) fn run() {
         let popup = popup.unwrap();
         let responder = popup.firstResponder().unwrap();
         let editor = responder.downcast_ref::<NSTextView>().unwrap();
-        editor.setSelectedRange(NSRange::new(editor.string().length(), 0));
         if case == Case::Composition {
+            // Compose mid-string ("he拼llo") so cancellation must restore both
+            // the original text and the caret at offset 2 without a Backspace.
+            editor.setSelectedRange(NSRange::new(2, 0));
             let marked = NSString::from_str("拼");
             // SAFETY: NSTextInputClient's marked-text API, as used by an IME.
             let _: () = unsafe {
                 msg_send![editor, setMarkedText: &*marked, selectedRange: NSRange::new(1, 0), replacementRange: NSRange::new(isize::MAX as usize, 0)]
             };
             assert!(editor.hasMarkedText());
+            assert_eq!(editor.string().to_string(), "he拼llo");
+        } else {
+            editor.setSelectedRange(NSRange::new(editor.string().length(), 0));
         }
-        escape(&app, &popup);
+        if case == Case::CmdPeriod {
+            let dot = NSString::from_str(".");
+            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::Command,
+                0.0, popup.windowNumber(), None, &dot, &dot, false, 47,
+            ).unwrap();
+            // Dispatch directly to the editor so `interpretKeyEvents:` invokes
+            // `cancelOperation:` via StandardKeyBinding even without a key window.
+            editor.keyDown(&event);
+        } else {
+            escape(&app, &popup);
+        }
         match case {
             Case::Composition => {
                 until("composition cancelled", || !editor.hasMarkedText());
+                assert_eq!(
+                    editor.string().to_string(),
+                    "hello",
+                    "Escape must cancel marked text rather than committing it"
+                );
+                assert_eq!(
+                    editor.selectedRange(),
+                    NSRange::new(2, 0),
+                    "cancelling mid-string composition must restore the caret"
+                );
                 assert!(popup.isVisible(), "composition Escape must keep the popup");
                 assert_eq!(popup.firstResponder().as_deref(), Some(&*responder));
                 escape(&app, &popup);
-                until("next Escape closes popup", || !popup.isVisible());
+                until("next Escape closes popup and reports Escape", || {
+                    !popup.isVisible() && ESCAPE_KEYS.load(Ordering::SeqCst) == 1
+                });
+                assert_eq!(
+                    BACKSPACE_KEYS.load(Ordering::SeqCst),
+                    0,
+                    "cancelling composition must not emit a synthetic Backspace"
+                );
+            }
+            Case::CmdPeriod => {
+                // Waiting for `onBlur` synchronizes the engine event queue so
+                // any earlier `onKeyPress` would already have been observed.
+                until(
+                    "Command+. leaves the field without closing the popup",
+                    || {
+                        popup.firstResponder().as_deref() != Some(&*responder)
+                            && BLURRED.load(Ordering::SeqCst) == 1
+                    },
+                );
+                assert!(
+                    popup.isVisible(),
+                    "Command+. must not escalate to window-level Escape dismissal"
+                );
+                assert_eq!(
+                    ESCAPE_KEYS.load(Ordering::SeqCst),
+                    0,
+                    "Command+. must not report an Escape key press"
+                );
             }
             Case::NoClose => {
                 until("ordinary Escape leaves the field", || {

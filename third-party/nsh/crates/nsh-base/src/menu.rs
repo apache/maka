@@ -7,16 +7,17 @@
 //! iOS backend answers without JS, its children the menu elsewhere.
 //!
 //! One structure for every device, presented as it suits (`popup.rs`): on
-//! the desktops, and on an iPad whose window is regular in width, a popup
+//! the desktops, and on a tablet (an iPad, an Android tablet, a touch
+//! tablet's browser) whose window is regular in width, a popup
 //! at the trigger (or the pointer) whose submenus cascade beside the item
-//! that opens them, on hover or press; on phones and the other tablets,
-//! and on an iPad in a compact width, a sheet at the bottom of the screen,
+//! that opens them, on hover or press; on phones, and on a tablet in a
+//! compact width, a sheet at the bottom of the screen,
 //! over a backdrop, whose submenus replace its items (a submenu's `back`
 //! row, and Escape or the back button, return to the items above). The
 //! iPad follows UIKit's horizontal size class, as UIKit's own menus and
-//! popovers adapt to it: a window resized across it presents the menu the
-//! other way ([`as_sheet`]). The items reach their menu
-//! through context, so the app arranges them freely (groups, labels,
+//! popovers adapt to it, the other tablets their window's width: a window
+//! resized across it presents the menu the other way ([`as_sheet`]). The
+//! items reach their menu through context, so the app arranges them freely (groups, labels,
 //! conditions). An item with `checked` is checkable (a setting, or one
 //! choice of a group by its `role`): the value is the app's, its indicator
 //! a part that takes the item's state. A submenu keeps its own state, one
@@ -1633,9 +1634,24 @@ fn items_scroll(items: &Items, level: u32, children: Prop<Children>) -> AnyEleme
         .into_element()
 }
 
+/// How a [`Menu`] or [`ContextMenu`] presents itself (TS: `"auto" | "popover" | "sheet"`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum MenuPresentation {
+    /// Follows the device and size class: a popup on desktops and tablets in
+    /// a regular width, a bottom sheet on phones and tablets in a compact
+    /// width (the default).
+    #[default]
+    Auto,
+    /// Always a popup anchored at the trigger or pointer.
+    Popover,
+    /// Always a sheet at the bottom of the screen over a backdrop.
+    Sheet,
+}
+
 /// The parts and placement both kinds of menus take.
 #[derive(Clone, Copy)]
 struct Surface {
+    presentation: Prop<MenuPresentation>,
     placement: Prop<Placement>,
     align: Prop<Align>,
     offset: Prop<Points>,
@@ -1648,6 +1664,11 @@ struct Surface {
     popup_ending_style: Prop<Style>,
     backdrop_class: Prop<Option<SharedString>>,
     backdrop_style: Prop<Style>,
+    grabber: Prop<bool>,
+    grabber_class: Prop<Option<SharedString>>,
+    grabber_style: Prop<Style>,
+    grabber_content: Prop<Option<Slot>>,
+    grabber_accessibility_label: Prop<Option<SharedString>>,
 }
 
 impl Surface {
@@ -1661,6 +1682,17 @@ impl Surface {
             ending_class: self.popup_ending_class,
             ending_style: self.popup_ending_style,
         }
+    }
+
+    /// The sheet's pinned grabber, shown above the scrolling items.
+    fn grabber_view(self) -> impl IntoElement {
+        view()
+            .flex_shrink(0.0)
+            .app_class(self.grabber_class)
+            .inline_style(self.grabber_style)
+            .accessible(move || self.grabber_accessibility_label.with(Option::is_some))
+            .optional_label(self.grabber_accessibility_label)
+            .child(self.grabber_content.place(|content| content))
     }
 }
 
@@ -1682,23 +1714,41 @@ struct Asked {
 }
 
 /// Whether a menu is a sheet at the bottom of the screen rather than a
-/// popup at its trigger or the pointer: on phones and tablets, an iPad
-/// only while its window is compact in width by UIKit's horizontal size
-/// class (Slide Over, a narrow Split View or Stage Manager window),
-/// as UIKit's own menus and popovers are anchored in a regular width and
-/// adapt to a sheet in a compact one. Mac Catalyst keeps the sheet. Read
-/// in a binding, it follows the size class as the window is resized.
+/// popup at its trigger or the pointer: on phones, and on a tablet only
+/// while its window is compact in width. An iPad goes by UIKit's horizontal
+/// size class (Slide Over, a narrow Split View or Stage Manager window), as
+/// UIKit's own menus and popovers are anchored in a regular width and adapt
+/// to a sheet in a compact one; an Android tablet (split screen, a freeform
+/// window) and a touch tablet's browser follow it by the window's width.
+/// Mac Catalyst keeps the sheet. Read in a binding, it follows the size
+/// class as the window is resized.
 fn as_sheet() -> bool {
     if is_desktop() {
         return false;
     }
-    let ipad = os() == Os::Ios && idiom() == Idiom::Pad && !is_catalyst();
-    !(ipad && horizontal_size_class() == SizeClass::Regular)
+    // An Android tablet follows the iPad by its window's width (Material's
+    // menus stay at their anchor), and so does a touch tablet's browser:
+    // the page cannot reliably tell an iPad from another tablet. Android's
+    // idiom follows the window's smallest width and may change after its
+    // size: both are read reactively, so either one rebuilds the menu.
+    let pad = idiom() == Idiom::Pad
+        && ((os() == Os::Ios && !is_catalyst()) || os() == Os::Android || os() == Os::Web);
+    !(pad && horizontal_size_class() == SizeClass::Regular)
 }
 
-/// The menu's popup or sheet, as [`as_sheet`] has it: made again the other
-/// way when that changes (an iPad's window resized across its size class),
-/// an open menu staying open in its new presentation.
+/// Whether a menu is presented as a bottom sheet for `presentation`.
+fn presents_as_sheet(presentation: MenuPresentation) -> bool {
+    match presentation {
+        MenuPresentation::Auto => as_sheet(),
+        MenuPresentation::Popover => false,
+        MenuPresentation::Sheet => true,
+    }
+}
+
+/// The menu's popup or sheet, as [`presents_as_sheet`] has it: made again
+/// the other way when that changes (a tablet's window resized across its
+/// size class, or `presentation` updated), an open menu staying open in its
+/// new presentation.
 fn presented(
     open: OpenState,
     change: Rc<dyn Fn(bool, OpenChangeReason)>,
@@ -1722,9 +1772,12 @@ fn presented(
             )
         }
     };
-    when(as_sheet, make(None))
-        .otherwise(make(Some(at)))
-        .into_element()
+    when(
+        move || presents_as_sheet(parts.presentation.get()),
+        make(None),
+    )
+    .otherwise(make(Some(at)))
+    .into_element()
 }
 
 /// Whether a menu's sheet let go after a swipe down `distance` points
@@ -1964,7 +2017,7 @@ fn surface(
         );
     }
     let placed = emit.clone();
-    // A popup on a touch screen (an iPad's): a press outside only closes
+    // A popup on a touch screen (a tablet's): a press outside only closes
     // it, as a popover's there.
     let touch = !is_desktop();
     when(
@@ -2049,6 +2102,10 @@ fn surface(
                         }
                     })
                     .on_cancel(cancel.clone())
+                    .child(when(
+                        move || parts.grabber.get(),
+                        move || parts.grabber_view(),
+                    ))
                     .child(items_scroll(&items, 0, children));
                 return vec![backdrop.into_element(), panel.into_element()];
             };
@@ -2086,15 +2143,13 @@ fn surface(
             let dismiss = dismiss.clone();
             let placed = placed.clone();
             let room = signal(None::<Points>);
-            let popup = popup
+            let popup = presence
+                .part(popup)
                 .placement(parts.placement)
                 .align(parts.align)
                 .offset(parts.offset)
                 .margin(parts.margin)
                 .role(AccessibilityRole::Menu)
-                .element_ref(&presence.popup())
-                .app_class(move || presence.class())
-                .state_inline_style(move || presence.style())
                 // Never past the room on its side: its items scroll. Until
                 // the core says where it went, the window bounds it.
                 .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
@@ -2128,6 +2183,12 @@ pub struct MenuProps {
     /// Open at first, while `open` is not set.
     #[prop(default)]
     pub default_open: Prop<bool>,
+    /// How the menu presents itself: `"auto"` (default, a popup on desktops
+    /// and tablets in a regular width, a bottom sheet on phones and tablets
+    /// in a compact width), `"popover"` (always anchored), or `"sheet"`
+    /// (always a bottom sheet over a backdrop).
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
     /// As a popup: the side of the trigger it goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
@@ -2171,6 +2232,23 @@ pub struct MenuProps {
     /// The inline style of the backdrop, over its classes.
     #[prop(default)]
     pub backdrop_style: Prop<Style>,
+    /// As a sheet: shows a grabber at the top of the panel, above the
+    /// scrolling items so it stays pinned while long menus scroll. Looks
+    /// like nothing by default: style it with `grabberClass` /
+    /// `grabberStyle` or pass decoration in `grabberContent`. Ignored in
+    /// popup presentation.
+    #[prop(default)]
+    pub grabber: Prop<bool>,
+    /// As a sheet: the classes of the grabber.
+    pub grabber_class: Prop<Option<SharedString>>,
+    /// As a sheet: the inline style of the grabber, over its classes.
+    #[prop(default)]
+    pub grabber_style: Prop<Style>,
+    /// As a sheet: decoration inside the grabber, separate from its touch
+    /// and accessibility frame.
+    pub grabber_content: Prop<Option<Slot>>,
+    /// As a sheet: what screen readers call the grabber.
+    pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What opens it when pressed.
     pub trigger: Prop<Option<Slot>>,
     /// The items (`MenuItem`, `MenuSeparator`, `Submenu`, anything else),
@@ -2250,9 +2328,9 @@ impl From<MenuEvent> for ContextMenuEvents {
 }
 
 /// A menu its trigger opens: a popup at the trigger on the desktops and on
-/// an iPad whose window is regular in width (UIKit's horizontal size
-/// class), a sheet at the bottom of the screen (over a backdrop) on phones
-/// and the other tablets and on an iPad in a compact width, whose items
+/// a tablet whose window is regular in width (an iPad's by UIKit's
+/// horizontal size class), a sheet at the bottom of the screen (over a
+/// backdrop) on phones and on a tablet in a compact width, whose items
 /// are `MenuItem`s, `MenuSeparator`s and `Submenu`s (cascading popups
 /// beside a popup's items, the sheet's next items in a sheet). Choosing an
 /// item, a press outside, Escape and the Android back button close it.
@@ -2294,6 +2372,7 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
     });
     let anchor = element_ref();
     let parts = Surface {
+        presentation: props.presentation,
         placement: props.placement,
         align: props.align,
         offset: props.offset,
@@ -2306,6 +2385,11 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
         popup_ending_style: props.popup_ending_style,
         backdrop_class: props.backdrop_class,
         backdrop_style: props.backdrop_style,
+        grabber: props.grabber,
+        grabber_class: props.grabber_class,
+        grabber_style: props.grabber_style,
+        grabber_content: props.grabber_content,
+        grabber_accessibility_label: props.grabber_accessibility_label,
     };
     let toggle = change.clone();
     // In a toolbar, the trigger is one of its items.
@@ -2415,6 +2499,13 @@ pub struct ContextMenuProps {
     /// No menu: the secondary button and held fingers do nothing.
     #[prop(default)]
     pub disabled: Prop<bool>,
+    /// How the drawn menu presents itself: `"auto"` (default, a popup on
+    /// desktops and tablets in a regular width, a bottom sheet on phones
+    /// and tablets in a compact width), `"popover"` (always anchored), or
+    /// `"sheet"` (always a bottom sheet over a backdrop). Ignored when iOS
+    /// or Android shows the system menu (`items`).
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
     /// As a popup: the gap between the pointer and the popup.
     #[prop(default)]
     pub offset: Prop<Points>,
@@ -2443,6 +2534,20 @@ pub struct ContextMenuProps {
     /// The inline style of the backdrop, over its classes.
     #[prop(default)]
     pub backdrop_style: Prop<Style>,
+    /// As a sheet: shows a grabber at the top of the panel, above the
+    /// scrolling items. Ignored in popup presentation and system menus.
+    #[prop(default)]
+    pub grabber: Prop<bool>,
+    /// As a sheet: the classes of the grabber.
+    pub grabber_class: Prop<Option<SharedString>>,
+    /// As a sheet: the inline style of the grabber, over its classes.
+    #[prop(default)]
+    pub grabber_style: Prop<Style>,
+    /// As a sheet: decoration inside the grabber, separate from its touch
+    /// and accessibility frame.
+    pub grabber_content: Prop<Option<Slot>>,
+    /// As a sheet: what screen readers call the grabber.
+    pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What it is about: the secondary button on it (desktops), a finger
     /// held on it (touch screens), Shift+F10 or the Menu key while it has
     /// the focus (the web, Linux) or a screen reader's "show menu" action (macOS,
@@ -2482,10 +2587,9 @@ pub struct ContextMenuProps {
 /// A menu about its trigger: the secondary button (a right click, a
 /// two-finger click) opens it where the pointer is on the desktops; a
 /// finger held on the trigger opens it on touch screens, as a popup where
-/// the finger is on an iPad in a regular width, as a sheet at the bottom
-/// of the screen on phones, the other tablets and an iPad in a compact
-/// width (`Menu`'s presentations). While it is open, a secondary click
-/// outside it, on the trigger or elsewhere, only closes it: it opens no
+/// the finger is on a tablet in a regular width, as a sheet at the bottom
+/// of the screen on phones and on a tablet in a compact width (`Menu`'s
+/// presentations). While it is open, a secondary click outside it, on the trigger or elsewhere, only closes it: it opens no
 /// other menu, the app's or the platform's. Shift+F10 or the Menu key on the focused
 /// trigger (the web, Linux) and a screen reader's "show menu" action (VoiceOver's
 /// VO-Shift-M on macOS, UI Automation's `ShowContextMenu` on Windows) open
@@ -2514,6 +2618,15 @@ pub struct ContextMenuProps {
 /// set true: below the trigger).
 #[component]
 pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> impl IntoElement {
+    // Without a trigger nothing opens the menu and nothing is shown: the
+    // content it is about passed as children (the menu's items) is a
+    // common slip that type checks.
+    if props.trigger.with_untracked(Option::is_none) {
+        log::warn!(
+            target: "js",
+            "`ContextMenu` has no `trigger`: nothing is shown; the content the menu is about goes in `trigger`, its children are the menu's items"
+        );
+    }
     let open = OpenState::new(props.open, Prop::from(false));
     let items = props.items;
     // The system's menu: iOS and Android with items. Elsewhere there is
@@ -2562,6 +2675,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         }
     });
     let parts = Surface {
+        presentation: props.presentation,
         placement: Prop::from(Placement::Bottom),
         align: Prop::from(Align::Start),
         offset: props.offset,
@@ -2574,6 +2688,11 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         popup_ending_style: props.popup_ending_style,
         backdrop_class: props.backdrop_class,
         backdrop_style: props.backdrop_style,
+        grabber: props.grabber,
+        grabber_class: props.grabber_class,
+        grabber_style: props.grabber_style,
+        grabber_content: props.grabber_content,
+        grabber_accessibility_label: props.grabber_accessibility_label,
     };
     let hold = stored(None::<(Spawned<()>, Point<Points>)>);
     let opener = change.clone();
@@ -2582,6 +2701,15 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         .child(props.trigger.place(move |trigger| {
             let on_menu = opener.clone();
             let on_hold = opener.clone();
+            // On the web a right click or a keyboard menu on a link inside
+            // the trigger is the trigger's too, as on the other backends,
+            // where no link has a menu of its own; an enabled trigger only,
+            // so a disabled one leaves the browser's link menu.
+            let trigger = if os() == Os::Web {
+                trigger.__context_menu_trigger(move || !disabled.get())
+            } else {
+                trigger
+            };
             trigger
                 .element_ref(&anchor)
                 .on_context_menu(move |e: &ContextMenuEvent| {
@@ -3804,15 +3932,13 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
             move || presence.mounted(),
             move || {
                 let room = signal(None::<Points>);
-                overlay()
+                presence
+                    .part(overlay())
                     .anchor_beside(&anchor, &edges)
                     .offset(props.offset)
                     .placement(Placement::Right)
                     .align(Align::Start)
                     .role(AccessibilityRole::Menu)
-                    .element_ref(&presence.popup())
-                    .app_class(move || presence.class())
-                    .state_inline_style(move || presence.style())
                     // As the menu's: held to its room, its items scroll.
                     .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
                     .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))

@@ -113,6 +113,110 @@ function Corners() {
   );
 }
 
+/**
+ * Liquid Glass (`glassEffect`) side by side: default static glass vs interactive
+ * glass (`glassEffect: "regular interactive"`, macOS 27+) in matching pill and round controls,
+ * showing pressed, dragged-off and released states in the same card.
+ */
+function LiquidGlass() {
+  const interactive = signal(true);
+  const state = signal("Rest — press, hold, or drag off");
+  const presses = signal(0);
+
+  const glassStyle = (shape: "pill" | "circle", isInteractive: boolean): ViewStyle => ({
+    ...(shape === "pill"
+      ? { minWidth: 108, height: 36, paddingHorizontal: 18, borderRadius: 18 }
+      : { width: 40, height: 40, borderRadius: 20 }),
+    alignItems: "center",
+    justifyContent: "center",
+    backdropFilter: "blur(20px)",
+    glassEffect: isInteractive ? "regular interactive" : "regular",
+    backgroundColor: isDark() ? "rgba(255,255,255,0.08)" : "rgba(255,255,255,0.18)",
+  });
+
+  function GlassButton(props: { testID: string; name: string; label: string; shape: "pill" | "circle"; isInteractive: () => boolean }) {
+    return (
+      <View
+        testID={props.testID}
+        style={glassStyle(props.shape, props.isInteractive())}
+        onPressDown={() => state.set(`Holding ${props.name}`)}
+        onPressUp={() => state.set(`Released outside ${props.name} (cancelled)`)}
+        onPress={() => {
+          const next = presses() + 1;
+          presses.set(next);
+          state.set(`Pressed ${props.name} · ${next}×`);
+        }}
+      >
+        <Text style={{ fontSize: props.shape === "pill" ? 13 : 15, fontWeight: "600", color: colors.text }}>{props.label}</Text>
+      </View>
+    );
+  }
+
+  function GlassColumn(props: { heading: () => string; prefix: string; label: string; symbol: string; isInteractive: () => boolean }) {
+    return (
+      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12 }}>
+        <Text style={{ fontSize: 12, fontWeight: "600", color: "#ffffff", textShadow: "0 1px 3px rgba(0,0,0,0.6)" }}>
+          {props.heading()}
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          <GlassButton
+            testID={`glass-${props.prefix}-pill`}
+            name={`${props.label} pill`}
+            label={props.label}
+            shape="pill"
+            isInteractive={props.isInteractive}
+          />
+          <GlassButton
+            testID={`glass-${props.prefix}-circle`}
+            name={`${props.label} round`}
+            label={props.symbol}
+            shape="circle"
+            isInteractive={props.isInteractive}
+          />
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <Card
+      icon="spark"
+      title="Liquid Glass"
+      subtitle="glassEffect · interactive"
+      right={<LabeledToggle label="Interactive" value={interactive()} onChange={(v) => interactive.set(v)} />}
+    >
+      <View
+        style={{
+          height: 152,
+          borderRadius: radius.control,
+          borderCurve: "continuous",
+          overflow: "hidden",
+          backgroundColor: colors.surface,
+        }}
+      >
+        <Image
+          src={photoUrl(isDark() ? "moon" : "day", "small")}
+          style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, objectFit: "cover" }}
+        />
+        <View style={{ flex: 1, flexDirection: "row", padding: 16, gap: 16 }}>
+          <GlassColumn heading={() => "Default"} prefix="default" label="Default" symbol="+" isInteractive={() => false} />
+          <GlassColumn
+            heading={() => (interactive() ? "Interactive" : "Interactive (off)")}
+            prefix="interactive"
+            label="Interactive"
+            symbol="★"
+            isInteractive={() => interactive()}
+          />
+        </View>
+      </View>
+      <Caption
+        label={state()}
+        note={<Text style={{ fontFamily: mono }}>{interactive() ? 'glassEffect: "regular interactive"' : 'glassEffect: "regular"'}</Text>}
+      />
+    </Card>
+  );
+}
+
 /** A blur growing toward the bottom: layers of `backdropFilter`, each masked in further along. */
 function ProgressiveBlur() {
   const layers = [1.5, 3, 6, 12, 24];
@@ -388,7 +492,7 @@ function ClipPath() {
               <View style={{ height: 6, width: 84, borderRadius: 3, backgroundColor: alpha(colors.accent, 0.35) }} />
               <View style={{ height: 6, width: 60, borderRadius: 3, backgroundColor: alpha(colors.accent, 0.2) }} />
             </View>
-            <View style={{ position: "absolute", right: 6, top: 6, width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: colors.accentFill }}>
+            <View testID="clip-toggle" style={{ position: "absolute", right: 6, top: 6, width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: colors.accentFill }}>
               <Text style={{ fontSize: 14, fontWeight: "700", color: colors.onAccent }}>{open() ? "×" : "+"}</Text>
             </View>
           </View>
@@ -672,6 +776,8 @@ export function Styles() {
   // cards its Cells hold (borders, clipping and layers, numerals, the
   // writing direction) and leaves the others out.
   const sections =
-    platform.idiom === "terminal" ? [Borders, Layers, Numerals, RightToLeft] : [Corners, ProgressiveBlur, Borders, Shadows, Layers, ClipPath, MaskFade, Transforms, Numerals, RightToLeft];
+    platform.idiom === "terminal"
+      ? [Borders, Layers, Numerals, RightToLeft]
+      : [Corners, LiquidGlass, ProgressiveBlur, Borders, Shadows, Layers, ClipPath, MaskFade, Transforms, Numerals, RightToLeft];
   return <DemoPage cards={sections} />;
 }

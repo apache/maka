@@ -58,8 +58,10 @@ function App() {
                   items={leaves}
                   accessibilityLabel="Leaves"
                   style={{ height: 60, width: 300 }}
+                  // Rows a line apart: under the 8pt gap from which a copy
+                  // puts a blank line between texts (16pt text, 22pt row).
                   renderItem={(entry) => (
-                    <View style={{ height: 24, justifyContent: "center" }}>
+                    <View style={{ height: 22, justifyContent: "center" }}>
                       <Text style={{ width: 154 }}>{entry.label}</Text>
                     </View>
                   )}

@@ -29,7 +29,7 @@ const { copy, translated } = homeCopy(locale);
     {ui(locale, translated ? 'notice' : 'fallback')} <a href={url('')} hreflang="en">{ui(locale, 'original')}</a>
   </p>
   <Home lang="en" locale={locale} />
-  <SiteFooter lang="en" />
+  <SiteFooter lang="en" locale={locale} />
 </BaseLayout>
 
 <style>

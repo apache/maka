@@ -660,6 +660,40 @@ fn pipes_and_transforms_carry_chunks_and_errors() {
 }
 
 #[test]
+fn text_encoder_stream_preserves_surrogate_across_empty_chunks() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const encode = async (chunks) => {
+            const enc = new TextEncoderStream();
+            const w = enc.writable.getWriter();
+            for (const c of chunks) w.write(c);
+            w.close();
+            const r = enc.readable.getReader();
+            const got = [];
+            for (;;) {
+                const { value, done } = await r.read();
+                if (done) break;
+                got.push(...value);
+            }
+            return got;
+        };
+        return [
+            await encode(["\uD83D", "", "", "\uDE00"]),
+            await encode(["\uD83D", ""]),
+            await encode(["\uD83D", "", "a"]),
+            await encode(["\uD83D", "", "\uD83D", "\uDE00"]),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        "[[240,159,152,128],[239,191,189],[239,191,189,97],[239,191,189,240,159,152,128]]"
+    );
+}
+
+#[test]
 fn blobs_files_and_form_data() {
     let host = Host::new().unwrap();
     let out = run_async(
@@ -1018,6 +1052,46 @@ fn abandoned_responses_cancel_their_requests() {
     host.run_jobs();
     host.collect_garbage();
     assert_eq!(take(&host), vec![(id, FetchOp::Cancel)]);
+}
+
+#[test]
+fn date_time_format_offset_time_zones_handle_unicode_minus() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const fmt = new Intl.DateTimeFormat("en", { timeZone: "\u221205:00" });
+        const clock = (timeZone) => new Intl.DateTimeFormat("en", {
+            timeZone,
+            hour: "2-digit",
+            minute: "2-digit",
+            hourCycle: "h23",
+        }).format(Date.UTC(2026, 0, 15, 17, 0));
+        const err = (timeZone) => {
+            try {
+                new Intl.DateTimeFormat("en", { timeZone });
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+        globalThis.out = [
+            fmt.format(Date.UTC(2026, 0, 15, 2, 0)),
+            fmt.resolvedOptions().timeZone,
+            clock("\u221205:00"),
+            clock("\u22120530"),
+            clock("\u221205"),
+            err("€05:00"),
+            err("—05:00"),
+            err("+0:800"),
+            err("+08::00"),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["1/14/2026","-05:00","12:00","11:30","12:00","RangeError","RangeError","RangeError","RangeError"]"#
+    );
 }
 
 #[test]

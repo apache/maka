@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh.imagebudgetchecks">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <application android:debuggable="true" android:extractNativeLibs="true" />
+    <instrumentation android:name="com.longbridge.nsh.ImageBudgetRegression" android:targetPackage="com.longbridge.nsh.imagebudgetchecks" />
+</manifest>

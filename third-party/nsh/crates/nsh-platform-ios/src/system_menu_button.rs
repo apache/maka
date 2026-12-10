@@ -20,12 +20,12 @@ use objc2::{
     ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Retained, Weak},
 };
-use objc2_foundation::{NSArray, NSObject, NSString};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
     UIAction, UIButton, UIButtonType, UIColor, UIContextMenuConfiguration,
-    UIContextMenuInteraction, UIControl, UIImage, UIMenu, UIMenuElement, UIMenuElementAttributes,
-    UIMenuElementState, UIMenuOptions, UIPreviewParameters, UIResponder, UITargetedPreview, UIView,
-    UIWindow,
+    UIContextMenuConfigurationElementOrder, UIContextMenuInteraction, UIControl, UIImage, UIMenu,
+    UIMenuElement, UIMenuElementAttributes, UIMenuElementState, UIMenuOptions, UIPreviewParameters,
+    UIResponder, UITargetedPreview, UIView, UIWindow,
 };
 
 use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
@@ -127,6 +127,28 @@ fn symbol(name: &str) -> Option<Retained<UIImage>> {
         log::warn!(target: "js", "menu: no SF Symbol is named `{name}`");
     }
     image
+}
+
+/// Lists the items of the menus `shower` shows top to bottom in the order
+/// given, wherever the menu opens. UIKit's default order (`.automatic`)
+/// keeps the first item nearest to where the menu comes from, so a menu
+/// opening upward from a trigger near the screen's bottom would list them,
+/// and each inline section's, reversed. `shower` is a `UIButton`, a
+/// `UIBarButtonItem` or a `UIContextMenuConfiguration`; their
+/// `preferredMenuElementOrder` is iOS 16's, and iOS 15 offers no fixed
+/// order, so menus there keep UIKit's.
+pub(crate) fn keep_item_order(shower: &NSObject) {
+    if shower.respondsToSelector(objc2::sel!(setPreferredMenuElementOrder:)) {
+        // SAFETY: callers pass only the three classes above, which declare
+        // this setter alike, taking the order (an NSInteger enum); checked
+        // to exist on this iOS.
+        let () = unsafe {
+            msg_send![
+                shower,
+                setPreferredMenuElementOrder: UIContextMenuConfigurationElementOrder::Fixed
+            ]
+        };
+    }
 }
 
 /// What a chosen action does with its id, told whether the action is one
@@ -449,6 +471,7 @@ pub(crate) fn factory() -> ComponentFactory {
         let button: Retained<NshMenuButton> =
             unsafe { msg_send![NshMenuButton::class(), buttonWithType: UIButtonType::Custom] };
         button.setShowsMenuAsPrimaryAction(true);
+        keep_item_order(&button);
         let component = SystemMenuButton {
             button,
             entries: Rc::new(Vec::new()),

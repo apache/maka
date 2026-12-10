@@ -22,6 +22,7 @@ pub mod link;
 pub mod list_keymap;
 pub mod markdown;
 pub mod paste_rules;
+pub mod search;
 pub mod starter;
 pub mod suggestion;
 pub mod trailing_node;

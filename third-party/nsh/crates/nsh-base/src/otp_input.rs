@@ -161,14 +161,18 @@ pub enum OtpInputEvent {
 /// The methods of an [`OtpInput`]'s ref.
 pub struct OtpInputApi {
     field: ElementRef,
+    disabled: Prop<bool>,
 }
 
 #[methods]
 impl OtpInputApi {
     /// Takes the keyboard focus (showing the software keyboard), as a
-    /// press on the input does (`gpui-base`'s `OtpState::focus`).
+    /// press on the input does (`gpui-base`'s `OtpState::focus`). A disabled
+    /// input stays unfocused.
     pub fn focus(&self) {
-        self.field.focus();
+        if !self.disabled.get_untracked() {
+            self.field.focus();
+        }
     }
 }
 
@@ -296,7 +300,27 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     let focused = signal(false);
     let blink = Blink::new();
     let field_ref = element_ref();
-    cx.methods(OtpInputApi { field: field_ref });
+    let disabled = props.disabled;
+    cx.methods(OtpInputApi {
+        field: field_ref,
+        disabled,
+    });
+
+    // Turning disabled while focused drops the keyboard focus, hides the
+    // caret and stops blinking immediately so no platform can leave a stale
+    // focus or running blink animation behind.
+    effect(move || {
+        if disabled.get() {
+            untracked(move || {
+                blink.stop();
+                if focused.get() {
+                    focused.set(false);
+                    field_ref.blur();
+                    cx.emit(OtpInputEvent::Blur);
+                }
+            });
+        }
+    });
 
     // A code the app sets (or the own one) is the code edits apply to and
     // the field's text, unless it is a change the user made coming back:
@@ -335,8 +359,23 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             task.cancel();
         }
         let before = field.get_untracked();
-        let (deleted, inserted) = diff(&before, text);
         let shown = typed.get();
+        if disabled.get_untracked() {
+            if shown != before {
+                field.set(shown);
+            } else if shown != text {
+                // The binding's last value is the code already: go through
+                // `text` first, then back in a run of its own, so the field
+                // does not drift from the displayed code.
+                field.set(text.to_owned());
+                let task = spawn(async move {
+                    field.set(typed.get());
+                });
+                correction.replace(Some(task));
+            }
+            return;
+        }
+        let (deleted, inserted) = diff(&before, text);
         let next = edit(
             &shown,
             deleted,
@@ -378,7 +417,9 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             field.set(text.to_owned());
             let task = spawn(async move {
                 field.set(next.clone());
-                field_ref.set_selection(utf16_len(&next), utf16_len(&next));
+                if !disabled.get_untracked() {
+                    field_ref.set_selection(utf16_len(&next), utf16_len(&next));
+                }
             });
             correction.replace(Some(task));
         }
@@ -481,12 +522,18 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                     OtpInputValidationType::Alphanumeric => AutoCapitalize::Characters,
                 })
                 .masked(props.masked)
-                .disabled(props.disabled)
+                // A disabled field takes no edits either (the platforms' text
+                // fields stay editable under a disabled view).
+                .readonly(disabled)
+                .disabled(disabled)
                 .optional_label(props.accessibility_label)
                 .accessibility_described_by_target(props.accessibility_described_by)
                 .value(move || field.get())
                 .on_change(move |text: &str| changed(text))
                 .on_selection_change(move |selection: &Selection| {
+                    if disabled.get_untracked() {
+                        return;
+                    }
                     // The caret stays at the end: nothing is edited in the
                     // middle. A caret past the end is at the end of an
                     // edit not reported yet (AppKit tells of the caret
@@ -499,14 +546,21 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                     }
                 })
                 .on_focus(move || {
+                    if disabled.get_untracked() {
+                        field_ref.blur();
+                        return;
+                    }
                     focused.set(true);
                     blink.start(BLINK);
                     cx.emit(OtpInputEvent::Focus);
                 })
                 .on_blur(move || {
+                    let was_focused = focused.get_untracked();
                     focused.set(false);
                     blink.stop();
-                    cx.emit(OtpInputEvent::Blur);
+                    if was_focused {
+                        cx.emit(OtpInputEvent::Blur);
+                    }
                 }),
         )
 }
@@ -601,7 +655,12 @@ impl Cells {
                     // blinks natively.
                     Some(
                         when(
-                            move || !self.terminal && self.focused.get() && self.active() == ix,
+                            move || {
+                                !self.terminal
+                                    && self.focused.get()
+                                    && !self.disabled.get()
+                                    && self.active() == ix
+                            },
                             move || {
                                 view()
                                     .app_class(self.caret_class)

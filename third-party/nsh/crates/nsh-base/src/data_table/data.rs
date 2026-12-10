@@ -20,13 +20,28 @@ use nsh_core::element::{
 use rustc_hash::{FxHashMap, FxHasher};
 
 /// What a cell holds.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) enum Cell {
     #[default]
     Empty,
     Number(f64),
     Bool(bool),
     Text(Arc<str>),
+}
+
+/// Numbers compare by their bits, as `hash_cell` hashes them: rows
+/// holding the same NaN are equal, so a table given the same data again is
+/// unchanged, and equal rows always hash alike.
+impl PartialEq for Cell {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Cell::Empty, Cell::Empty) => true,
+            (Cell::Number(a), Cell::Number(b)) => a.to_bits() == b.to_bits(),
+            (Cell::Bool(a), Cell::Bool(b)) => a == b,
+            (Cell::Text(a), Cell::Text(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl Cell {
@@ -360,6 +375,16 @@ mod tests {
         assert_eq!(x.row_hash(0), rows("x").row_hash(0));
         assert_ne!(x.row_hash(0), y.row_hash(0));
         assert_eq!(x.row_hash(1), y.row_hash(1));
+    }
+
+    #[test]
+    fn cells_holding_nan_are_equal() {
+        assert_eq!(Cell::Number(f64::NAN), Cell::Number(f64::NAN));
+        assert_ne!(Cell::Number(f64::NAN), Cell::Empty);
+        assert_ne!(Cell::Number(1.0), Cell::Number(2.0));
+        let rows = || DataTableRows::new(2).numbers("change", [f64::NAN, 1.5]);
+        assert_eq!(rows(), rows(), "the same data with a NaN is unchanged");
+        assert_eq!(rows().row_hash(0), rows().row_hash(0));
     }
 
     #[test]

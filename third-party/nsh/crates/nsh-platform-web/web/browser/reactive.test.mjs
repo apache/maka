@@ -13,6 +13,7 @@ import { createHot } from "./hot.js";
 import { createKeymap } from "./keymap.js";
 import { createEnvironment } from "./environment.js";
 import { createComponents } from "./components.js";
+import { createLists } from "./list.js";
 
 const path = process.env.NSH_BROWSER_WASM;
 
@@ -125,13 +126,14 @@ test("a tooltip given by a function is the element the function gives", () => {
 async function fixture() {
   const module = await WebAssembly.compile(await readFile(path));
   let bridge;
+  let valueCalls = 0;
   const imports = {};
   for (const entry of WebAssembly.Module.imports(module)) {
     assert.equal(entry.kind, "function");
     (imports[entry.module] ??= {})[entry.name] = () => 0;
     assert.doesNotMatch(entry.name, /rquickjs/);
   }
-  imports.nsh_browser = { value: (...args) => bridge.value(...args) };
+  imports.nsh_browser = { value: (...args) => { valueCalls++; return bridge.value(...args); } };
   const raw = (await WebAssembly.instantiate(module, imports)).exports;
   // As `nsh.js` does: link every part, standard module and feature the runtime kept.
   for (const name of Object.keys(raw)) if (/^nsh_(part|std|feature)_/.test(name)) raw[name]();
@@ -146,7 +148,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom);
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -324,6 +326,51 @@ test("keyed rows reuse zero keys and recover after a key callback throws", { ski
     invoke(312, [id]);
     assert.equal(disposed, 2);
   } finally { close(); }
+});
+
+test("a row's branch expression stays while other rows come and go", { skip: !path }, async () => {
+  const { api, dom, close } = await fixture();
+  const ids = api.signal([0]);
+  let made = 0, dispose;
+  api.root(stop => {
+    dispose = stop;
+    const view = dom.rt.element("view");
+    // A row whose root is an `<If>` with an expression child
+    // (`{<X />}`): its branch gives a function that makes the nodes.
+    const row = () => dom.rt.cond(() => true, () => () => { made++; return dom.rt.element("view"); });
+    dom.rt.insert(view, dom.rt.each(ids, row));
+  });
+  assert.equal(made, 1);
+  ids.set([0, 1]);
+  assert.equal(made, 2);
+  ids.set([0]);
+  assert.equal(made, 2);
+  dispose();
+  close();
+});
+
+test("a list's parent reads the memos its rows own as they are", { skip: !path }, async () => {
+  const { api, values, invoke, close } = await fixture();
+  let memos = 0;
+  const counted = { ...api, computed: (fn, options) => { memos++; return api.computed(fn, options); } };
+  // Live while the fixture is: its nodes' finalizers must not call a
+  // disposed app.
+  const dom = createDom(invoke, values, counted, () => !values.closed, () => {});
+  const ids = api.signal(Array.from({ length: 50 }, (_, i) => i));
+  const other = api.signal(false);
+  let dispose;
+  api.root(stop => {
+    dispose = stop;
+    const view = dom.rt.element("view");
+    const row = () => dom.rt.cond(() => true, () => dom.rt.element("view"));
+    dom.rt.insert(view, [dom.rt.each(ids, row), () => (other() ? dom.rt.element("view") : null)]);
+  });
+  const before = memos;
+  ids.set([...ids(), 50]);
+  // The new row's (its `<If>`'s and the one it owns), none for the 50 kept.
+  assert.ok(memos - before < 10, `${memos - before} memos for a row added`);
+  dispose();
+  close();
 });
 
 test("discarded signal cycles are collected without disposing the app", { skip: !path || !global.gc }, async () => {
@@ -699,6 +746,68 @@ test("virtualized lists recycle owners and preserve the last item while data shr
   close();
 });
 
+test("virtualized lists make no new cell for a row past the end after data shrinks", () => {
+  const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+  const calls = [];
+  const invoke = (op, args) => calls.push([op, args]);
+  let nextId = 2;
+  const dom = {
+    rt: {
+      element(kind) {
+        const node = { kind };
+        values.nodeIds.set(node, nextId);
+        nextId += 2;
+        return node;
+      },
+      prop() {}, append() {}, insert() {},
+    },
+    listen() {},
+  };
+  const reactive = {
+    getOwner: () => null,
+    cleanup() {},
+    untracked: f => f(),
+    batch: f => f(),
+    runWithOwner: (owner, f) => f(),
+    root: f => f(() => {}),
+    signal(value) {
+      const get = () => value;
+      get.set = next => { value = next; };
+      return get;
+    },
+    computed(fn) {
+      let last;
+      return () => { last = fn(last); return last; };
+    },
+    renderEffect(fn) { fn(); },
+  };
+  const lists = createLists(invoke, values, reactive, dom, () => true, () => {});
+  const all = Array.from({ length: 6 }, (_, i) => ({ id: `r${i}` }));
+  const data = reactive.signal(all), rows = [];
+  const node = lists.render({
+    get each() { return data(); },
+    keyExtractor: item => item.id,
+    children(item) {
+      const row = { id: item().id };
+      rows.push(row);
+      return row.id;
+    },
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, [[0, 0], [1, 1]]);
+  assert.deepEqual(rows.map(row => row.id), ["r0", "r1"]);
+
+  data.set(all.slice(0, 2));
+  assert.doesNotThrow(() => lists.bind(id, [[2, 4]]));
+  assert.equal(rows.length, 2);
+  lists.bind(id, [[1, 1]]);
+  assert.equal(rows.length, 2);
+
+  data.set(all);
+  lists.bind(id, [[2, 4]]);
+  assert.deepEqual(rows.map(row => row.id), ["r0", "r1", "r4"]);
+});
+
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
   const { api, invoke, values, dom, close } = await fixture();
@@ -808,6 +917,59 @@ test("list reads props.each once per reactive change across empty, separator and
   close();
 });
 
+test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as changes", () => {
+  const splicesOnRebuild = (keyExtractor, nextIds = ["a", "b", "c", "d"]) => {
+    const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+    const effects = [], setProps = [];
+    let nextNodeId = 0;
+    const reactive = {
+      getOwner: () => null,
+      cleanup() {},
+      untracked: f => f(),
+      batch: f => f(),
+      runWithOwner: (owner, f) => f(),
+      root: f => f(() => {}),
+      signal(value) {
+        const get = () => value;
+        get.set = next => { value = next; };
+        return get;
+      },
+      computed(fn) {
+        let previous;
+        return () => { previous = fn(previous); return previous; };
+      },
+      renderEffect(fn) { effects.push(fn); fn(); },
+    };
+    const dom = {
+      rt: {
+        element(kind) {
+          const node = { kind };
+          nextNodeId += 2;
+          values.nodeIds.set(node, nextNodeId);
+          return node;
+        },
+        prop(node, key, value) { setProps.push([key, value]); },
+        append() {},
+        insert() {},
+      },
+      listen() {},
+    };
+    const lists = createLists(() => {}, values, reactive, dom, () => true, () => {});
+    const data = reactive.signal(["a", "b", "c"].map(id => ({ id })));
+    lists.render({ get each() { return data(); }, keyExtractor, children: () => null });
+    data.set(nextIds.map(id => ({ id })));
+    for (const effect of effects) effect();
+    return setProps.filter(([key]) => key === "splice").map(([, value]) => value);
+  };
+
+  assert.deepEqual(splicesOnRebuild(item => item.id), [[3, 0, 1]]);
+  assert.deepEqual(splicesOnRebuild(), [[0, 3, 4]]);
+  assert.deepEqual(splicesOnRebuild(item => {
+    if (item.id === "b") throw new Error("missing key");
+    return item.id;
+  }, ["a", "b", "c"]), [[1, 1, 1]]);
+});
+
 test("resources cancel superseded loads, retain values, and ignore settlement after disposal", { skip: !path }, async () => {
   const { createResource } = await import("./resource.js");
   const { api, invoke, close } = await fixture();
@@ -857,6 +1019,282 @@ test("list binding continues after a row failure and teardown finishes after cle
   close();
 });
 
+test("readonly list sources bind lazily, replace without scanning keys, and support spliceFrom and viewability", { skip: !path }, async () => {
+  const { createLists } = await import("./list.js");
+  const { api, invoke, values, dom, close } = await fixture();
+  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const reads = [];
+  const makeSource = (prefix, len, spliceFrom) => ({
+    length: len,
+    at(i) {
+      reads.push(`${prefix}:${i}`);
+      return { id: `${prefix}-${i}`, label: `${prefix}:${i}` };
+    },
+    ...(spliceFrom ? { spliceFrom } : {}),
+  });
+  const first = makeSource("v1", 100000);
+  const data = api.signal(first);
+  const tick = api.signal(0);
+  const shown = [], reports = [];
+  let node, dispose;
+  api.root(stop => {
+    dispose = stop;
+    node = lists.render({
+      get each() { tick(); return data(); },
+      keyExtractor: item => item.id,
+      onViewableItemsChange: info => reports.push(info),
+      children(item) { return () => { const v = item().label; shown.push(v); return v; }; },
+    });
+  });
+  const id = values.nodeIds.get(node);
+  assert.deepEqual(reads, []);
+  lists.bind(id, [[0, 0], [1, 99999]]);
+  assert.deepEqual(reads, ["v1:0", "v1:99999"]);
+  assert.deepEqual(shown, ["v1:0", "v1:99999"]);
+  // Same-identity re-evaluation short-circuits without reading rows.
+  tick.set(1);
+  assert.deepEqual(reads, ["v1:0", "v1:99999"]);
+  // Full replacement reads only bound cells, never scanning 100,000 keys.
+  const second = makeSource("v2", 100000);
+  data.set(second);
+  assert.deepEqual(reads, ["v1:0", "v1:99999", "v2:0", "v2:99999"]);
+  // Prepend via spliceFrom shifts bound indices cleanly.
+  const third = {
+    length: 100001,
+    at(i) { reads.push(`v3:${i}`); return { id: `v3-${i}`, label: i === 0 ? "prepended" : `v2:${i - 1}` }; },
+    spliceFrom(prev) { if (prev === second) return [0, 0, 1]; },
+  };
+  data.set(third);
+  assert.deepEqual(reads.slice(-2).sort(), ["v3:1", "v3:100000"]);
+  // [0, 0, 0] refreshes bound cells without structural splice.
+  const fourth = {
+    length: 100001,
+    at(i) { reads.push(`v4:${i}`); return { id: `v4-${i}`, label: `v4:${i}` }; },
+    spliceFrom(prev) { if (prev === third) return [0, 0, 0]; },
+  };
+  data.set(fourth);
+  assert.deepEqual(shown.slice(-2).sort(), ["v4:1", "v4:100000"]);
+  // Viewability reads each newly viewable row once and recovers after a thrown read.
+  const beforeView = reads.length;
+  dom.event(id, "onViewableItemsChange", { first: 5, last: 6 });
+  assert.deepEqual(reads.slice(beforeView), ["v4:5", "v4:6"]);
+  assert.equal(reports.length, 1);
+  assert.deepEqual(reports[0].viewableItems.map(t => t.key), ["v4-5", "v4-6"]);
+  let failRow = true;
+  data.set({
+    length: 100001,
+    at(i) {
+      if (failRow && i === 8) throw new Error("view boom");
+      return { id: `v5-${i}`, label: `v5:${i}` };
+    },
+  });
+  assert.throws(() => dom.event(id, "onViewableItemsChange", { first: 7, last: 8 }), /view boom/);
+  assert.equal(reports.length, 1);
+  failRow = false;
+  dom.event(id, "onViewableItemsChange", { first: 7, last: 8 });
+  assert.equal(reports.length, 2);
+  assert.deepEqual(reports[1].viewableItems.map(t => t.key), ["v5-7", "v5-8"]);
+  // Validation rejects missing at, invalid length, non-function spliceFrom, and invalid splice tuple.
+  assert.throws(() => lists.render({ each: { length: 1 }, children: () => null }), TypeError);
+  assert.throws(() => lists.render({ each: { length: 4194305, at: () => 0 }, children: () => null }), RangeError);
+  assert.throws(() => lists.render({ each: { length: 1, at: () => 0, spliceFrom: 123 }, children: () => null }), TypeError);
+  assert.throws(() => data.set({ length: 100001, at: i => i, spliceFrom: () => [0, 1] }), RangeError);
+  assert.throws(() => lists.render({ each: new Proxy([], { get(t, p, r) { return p === "length" ? 4294967296 : Reflect.get(t, p, r); } }), children: () => null }), RangeError);
+  // Atomic multi-slot recycle: cross-row observer runs once with [2, 3], never torn [2, 1].
+  const idxGetters = [], seenPairs = [];
+  let aNode, aDispose;
+  api.root(stop => {
+    aDispose = stop;
+    aNode = lists.render({
+      each: { length: 6, at: i => "a-" + i },
+      children: (item, idx) => { idxGetters.push(idx); return () => item(); },
+    });
+  });
+  const aId = values.nodeIds.get(aNode);
+  lists.bind(aId, [[0, 0], [1, 1]]);
+  let wDispose;
+  api.root(stop => {
+    wDispose = stop;
+    api.effect(() => { seenPairs.push(idxGetters[0]() + "," + idxGetters[1]()); });
+  });
+  assert.deepEqual(seenPairs, ["0,1"]);
+  lists.bind(aId, [[0, 2], [1, 3]]);
+  assert.deepEqual(seenPairs, ["0,1", "2,3"]);
+  wDispose();
+  aDispose();
+  // Throwing onViewableItemsChange getter must not consume the range.
+  let failGetter = true;
+  const getterReports = [];
+  let gNode, gDispose;
+  api.root(stop => {
+    gDispose = stop;
+    gNode = lists.render({
+      each: { length: 4, at: i => ({ id: `g-${i}` }) },
+      children: () => null,
+      get onViewableItemsChange() {
+        if (failGetter) throw new Error("getter boom");
+        return info => getterReports.push(info.viewableItems.map(t => t.key));
+      },
+    });
+  });
+  const gId = values.nodeIds.get(gNode);
+  assert.throws(() => dom.event(gId, "onViewableItemsChange", { first: 1, last: 2 }), /getter boom/);
+  assert.equal(getterReports.length, 0);
+  failGetter = false;
+  dom.event(gId, "onViewableItemsChange", { first: 1, last: 2 });
+  assert.deepEqual(getterReports, [["g-1", "g-2"]]);
+  gDispose();
+  // Disposing the list from an empty snapshot's length getter must not mount the empty slot.
+  let emptyRenders = 0, eDispose;
+  const eSrc = api.signal({ length: 1, at: () => "x" });
+  api.root(stop => {
+    eDispose = stop;
+    lists.render({
+      get each() { return eSrc(); },
+      empty: () => { emptyRenders++; return "empty"; },
+      children: () => null,
+    });
+  });
+  let eLenReads = 0;
+  eSrc.set({
+    get length() {
+      eLenReads++;
+      if (eLenReads === 3) eDispose();
+      return 0;
+    },
+    at: () => "x",
+  });
+  assert.equal(eLenReads, 3);
+  assert.equal(emptyRenders, 0);
+  // Disposing the list from a snapshot's length getter inside a bound cell's separator effect must not call the separator factory.
+  let sepRenders = 0, sepDispose;
+  const sepSrc = api.signal({ length: 1, at: () => "only" });
+  let sepNode;
+  api.root(stop => {
+    sepDispose = stop;
+    sepNode = lists.render({
+      get each() { return sepSrc(); },
+      separator: () => { sepRenders++; return "sep"; },
+      children: item => () => item(),
+    });
+  });
+  lists.bind(values.nodeIds.get(sepNode), [[0, 0]]);
+  assert.equal(sepRenders, 0);
+  let sepLenReads = 0;
+  sepSrc.set({
+    get length() {
+      sepLenReads++;
+      // 1: items memo, 2: splice/count effect, 3: bound cell item memo, 4: separator effect.
+      if (sepLenReads === 4) sepDispose();
+      return 2;
+    },
+    at: i => "row-" + i,
+  });
+  assert.equal(sepLenReads, 4);
+  assert.equal(sepRenders, 0);
+  // A spliceFrom callable with a shadowed non-function .call property still runs with next as receiver.
+  const cFirst = { length: 2, at: i => "c" + i };
+  const cSrc = api.signal(cFirst);
+  let cReceiver, cNode, cDispose;
+  api.root(stop => {
+    cDispose = stop;
+    cNode = lists.render({
+      get each() { return cSrc(); },
+      children: item => () => item(),
+    });
+  });
+  const cSplice = function(prev) { cReceiver = this; return prev === cFirst ? [0, 0, 1] : undefined; };
+  cSplice.call = 123;
+  const cSecond = { length: 3, at: i => "c" + i, spliceFrom: cSplice };
+  cSrc.set(cSecond);
+  assert.equal(cReceiver, cSecond);
+  cDispose();
+  // Viewability keyExtractor and onViewableItemsChange preserve props as their `this` receiver.
+  const receivers = [];
+  let rProps, rNode, rDispose;
+  api.root(stop => {
+    rDispose = stop;
+    rProps = {
+      each: ["x", "y"],
+      children: () => null,
+      keyExtractor(item, i) { receivers.push(["key", this === rProps, this.each[i]]); return item; },
+      onViewableItemsChange(info) { receivers.push(["view", this === rProps, info.viewableItems.length]); },
+    };
+    rNode = lists.render(rProps);
+  });
+  dom.event(values.nodeIds.get(rNode), "onViewableItemsChange", { first: 0, last: 0 });
+  assert.deepEqual(receivers, [["key", true, "x"], ["view", true, 1]]);
+  rDispose();
+  // Replacing a closed source (length/at throw) or a revoked Proxy source must not freeze the list.
+  const recSplices = [], recCounts = [];
+  const recDom = {
+    ...dom,
+    rt: {
+      ...dom.rt,
+      prop(target, key, value) {
+        if (key === "splice") recSplices.push(value);
+        if (key === "count") recCounts.push(value);
+        return dom.rt.prop(target, key, value);
+      },
+    },
+  };
+  const recLists = createLists(invoke, values, api, recDom, () => true, () => {});
+  let closed = false;
+  const closedPrev = {
+    get length() { if (closed) throw new Error("source closed"); return 2; },
+    at(i) { if (closed) throw new Error("source closed"); return i === 0 ? "old0" : "old1"; },
+  };
+  const recoverySrc = api.signal(closedPrev);
+  const recoverySeen = [];
+  let recNode, recDispose;
+  api.root(stop => {
+    recDispose = stop;
+    recNode = recLists.render({
+      get each() { return recoverySrc(); },
+      children: (item, index) => {
+        api.renderEffect(() => { recoverySeen.push(index() + ":" + item()); });
+        return null;
+      },
+    });
+  });
+  const recId = values.nodeIds.get(recNode);
+  recLists.bind(recId, [[0, 0]]);
+  assert.equal(recoverySeen.at(-1), "0:old0");
+  // Rejected spliceFrom keeps previous length/kind intact.
+  assert.throws(() => recoverySrc.set({ length: 5, at: i => "bad" + i, spliceFrom() { throw new Error("splice boom"); } }), /splice boom/);
+  recSplices.length = 0;
+  recCounts.length = 0;
+  closed = true;
+  recoverySrc.set(["a"]);
+  assert.deepEqual(recSplices, [[0, 2, 1]]);
+  assert.deepEqual(recCounts, [1]);
+  assert.equal(recoverySeen.at(-1), "0:a");
+  recSplices.length = 0;
+  recCounts.length = 0;
+  recoverySrc.set(["a", "b", "c"]);
+  assert.deepEqual(recSplices, [[1, 0, 2]]);
+  assert.deepEqual(recCounts, [3]);
+  // Revoked Proxy previous source recovers cleanly including spliceFrom cell shift.
+  const { proxy: revProxy, revoke: revokeSrc } = Proxy.revocable({ length: 2, at: i => i === 0 ? "p0" : "p1" }, {});
+  recoverySrc.set(revProxy);
+  assert.equal(recoverySeen.at(-1), "0:p0");
+  recSplices.length = 0;
+  recCounts.length = 0;
+  revokeSrc();
+  const prepended = ["n0", "n1", "p0", "p1"];
+  recoverySrc.set({
+    length: prepended.length,
+    at: i => prepended[i],
+    spliceFrom(prev) { return prev === revProxy ? [0, 0, 2] : undefined; },
+  });
+  assert.deepEqual(recSplices, [[0, 0, 2]]);
+  assert.deepEqual(recCounts, [4]);
+  assert.equal(recoverySeen.at(-1), "2:p0");
+  recDispose();
+  dispose();
+  close();
+});
+
 test("standard utilities retain Buffer, hash, compression, and virtual path behavior", { skip: !path }, async () => {
   const { createStandard } = await import("./standard.js");
   const { invoke, close } = await fixture();
@@ -872,7 +1310,7 @@ test("standard utilities retain Buffer, hash, compression, and virtual path beha
   for (const [compress, decompress] of [["gzip", "gunzip"], ["deflate", "inflate"], ["deflateRaw", "inflateRaw"], ["brotliCompress", "brotliDecompress"], ["zstdCompress", "zstdDecompress"]]) {
     assert.equal(zlib[decompress + "Sync"](zlib[compress + "Sync"](bytes)).toString(), "Native Shell");
   }
-  assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), /output exceeds/);
+  assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), { name: "RangeError", message: /output exceeds/ });
   assert.equal(paths.resolve("docs", "..", "images"), "/images");
   assert.equal(url.pathToFileURL("docs/a b#c%20.txt").href, "file:///docs/a%20b%23c%2520.txt");
   assert.equal(url.fileURLToPath("file:///a%20b"), "/a%20b");
@@ -996,6 +1434,20 @@ test("a listener whose owner went runs unowned, as QuickJS runs it", { skip: !pa
   close();
 });
 
+test("an on* prop NSH does not know is skipped, as QuickJS skips it", { skip: !path }, async () => {
+  const { api, dom, close } = await fixture();
+  api.root(() => {
+    const node = dom.rt.element("view");
+    for (const name of ["onDoubleClick", "onClick", "onHoverIn", "onPressIn", "onDrag"]) {
+      assert.doesNotThrow(() => dom.rt.prop(node, name, () => {}));
+      assert.doesNotThrow(() => dom.rt.prop(node, name, undefined));
+    }
+    // A known handler on the same view still listens.
+    assert.doesNotThrow(() => dom.rt.prop(node, "onPress", () => {}));
+  });
+  close();
+});
+
 test("host events preserve order, owner cleanup and platform calls", { skip: !path }, async () => {
   const { createHost } = await import("./host.js");
   const { api, invoke, dom, close } = await fixture();
@@ -1109,6 +1561,17 @@ test("native touch payloads keep each point's pointer type, pressure and tilt", 
   } finally { f.close(); }
 });
 
+test("a key's payload carries the native host's fields, its time included", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    assert.deepEqual(f.keyEvent(), {
+      key: "Enter", code: "Enter", repeat: false, defaultPrevented: false, timestamp: 1234.5,
+      cancelled: false, isComposing: false,
+      modifiers: { control: false, alt: false, shift: false, platform: false },
+    });
+  } finally { f.close(); }
+});
+
 test("touch handlers see the pointer fields on the event, touches and changedTouches", { skip: !path }, async () => {
   const f=await fixture();const gestures=createGestures(f.invoke,f.values,f.api,f.dom,()=>!f.values.closed,()=>{});f.dom.setTouches(gestures);
   const seen=[];let view,dispose;
@@ -1127,14 +1590,22 @@ test("touch handlers see the pointer fields on the event, touches and changedTou
   dispose();f.close();
 });
 
-test("native file drops preserve URIs and optional page position", { skip: !path }, async () => {
+test("native file drops preserve URIs, links and optional page position", { skip: !path }, async () => {
   const f = await fixture();
   try {
     const uris = ["file:///tmp/hello.txt", "file:///tmp/world.txt"];
     const mimeTypes = ["text/plain", "text/plain"];
     assert.deepEqual(f.fileDropEvents(), [
-      { uris, mimeTypes, files: [] },
-      { uris, mimeTypes, files: [], pagePosition: { x: 30, y: 40 } },
+      { uris, mimeTypes, files: [], links: [] },
+      { uris, mimeTypes, files: [], links: [], pagePosition: { x: 30, y: 40 } },
+      {
+        uris: ["file:///tmp/notes.pdf"],
+        mimeTypes: ["application/pdf", "image/png"],
+        files: [],
+        links: ["https://example.com/a.png", "http://example.org/page"],
+        pagePosition: { x: 12, y: 34 },
+      },
+      { uris: [], mimeTypes: ["text/plain"], files: [], links: [] },
     ]);
   } finally { f.close(); }
 });
@@ -1182,7 +1653,7 @@ test("nested dynamic arrays isolate sibling memos and prevent effect-driven remo
       if (cached !== null && mounts < 5) obs.set(cached);
       trigger = value => { cached = value; obs.set(value); };
     });
-    return dom.rt.cond(() => obs() !== null, () => dom.rt.text(`ok:${obs()}`));
+    return dom.rt.cond(() => obs() !== null, () => dom.rt.text("ok:" + obs()));
   };
   const slots = api.signal(["other", "usage"]);
   api.root(stop => {
@@ -1215,7 +1686,52 @@ test("nested dynamic arrays isolate sibling memos and prevent effect-driven remo
   trigger("single-slot");
   assert.equal(mounts, mountsAfterResize);
   assert.equal(siblingRuns, 1);
+
+  // Directly nested arrays inside insert() also isolate dynamic siblings.
+  const nestedA = api.signal("a0");
+  let nestedARuns = 0, nestedBRuns = 0;
+  let disposeNested;
+  api.root(stop => {
+    disposeNested = stop;
+    dom.rt.insert(dom.rt.element("view"), [
+      [() => { nestedARuns++; return nestedA(); }, () => { nestedBRuns++; return "b"; }],
+      dom.rt.element("view"),
+    ]);
+  });
+  assert.equal(nestedARuns, 1);
+  assert.equal(nestedBRuns, 1);
+  nestedA.set("a1");
+  assert.equal(nestedARuns, 2);
+  assert.equal(nestedBRuns, 1);
+  disposeNested();
   dispose(); close();
+});
+
+test("item memo does not swallow in-place array updates notified via equals: false signals", { skip: !path }, async () => {
+  const { api, dom, values, invoke, close } = await fixture();
+  const contains = (p, c) => Boolean(invoke(313, [values.nodeIds.get(p), values.nodeIds.get(c)]));
+  for (const withSibling of [false, true]) {
+    let dispose;
+    const parent = dom.rt.element("view");
+    const a = dom.rt.element("view");
+    const b = dom.rt.element("view");
+    const footer = dom.rt.element("view");
+    const items = [a];
+    const children = api.signal(items, { equals: false });
+    api.root(stop => {
+      dispose = stop;
+      dom.rt.insert(parent, withSibling ? [children, footer] : [children]);
+    });
+    assert.equal(contains(parent, a), true);
+    assert.equal(contains(parent, b), false);
+    items.push(b);
+    children.set(items);
+    assert.equal(contains(parent, a), true);
+    assert.equal(contains(parent, b), true);
+    if (withSibling) assert.equal(contains(parent, footer), true);
+    dispose();
+  }
+  close();
 });
 
 test("native video loads nest their size as the native JS host does", { skip: !path }, async () => {
@@ -1223,4 +1739,357 @@ test("native video loads nest their size as the native JS host does", { skip: !p
   try {
     assert.deepEqual(f.videoLoadEvent(), { duration: 12.5, size: { width: 1920, height: 1080 } });
   } finally { f.close(); }
+});
+
+test("released DOM nodes and disposed row lists reject stale operations including re-entrant dispose", { skip: !path }, async () => {
+  const { api, dom, values, invoke, close } = await fixture();
+  let disposedRows = 0;
+  let stopInner = null;
+  const items = api.signal(["a", "b"]);
+  api.root(stop => {
+    stopInner = stop;
+    const parent = dom.rt.element("view");
+    dom.rt.insert(parent, dom.rt.each(items, item => {
+      api.cleanup(() => disposedRows++);
+      if (item() === "dispose-now") stopInner();
+      return dom.rt.text(item());
+    }, item => item));
+  });
+  assert.equal(disposedRows, 0);
+  // Trigger re-entrant disposal mid-update: both previous and newly created rows must dispose cleanly.
+  items.set(["a", "dispose-now"]);
+  assert.equal(disposedRows, 3);
+
+  // Explicitly create and dispose row lists; slot reuse bumps generation so
+  // stale handles fail cleanly and never alias a newly allocated list.
+  const listId = invoke(310, []);
+  invoke(312, [listId]);
+  const reusedListId = invoke(310, []);
+  assert.notEqual(reusedListId, listId);
+  assert.throws(() => invoke(311, [listId, ["x"], () => ({ output: null, dispose() {} }), null]), /row list disposed/);
+  invoke(312, [reusedListId]);
+
+  // Creating, populating, and releasing nodes drops them from the active table and rejects stale ops.
+  const released = [];
+  for (let i = 0; i < 64; i++) {
+    const parent = dom.rt.element("view");
+    const child = dom.rt.text("row-" + i);
+    dom.rt.append(parent, child);
+    const parentId = values.nodeIds.get(parent);
+    const childId = values.nodeIds.get(child);
+    invoke(307, [parentId]);
+    invoke(307, [childId]);
+    released.push(parent);
+  }
+  assert.throws(() => dom.rt.prop(released[0], "testID", "stale"), /released node/);
+  close();
+});
+
+test("browser DOM child insertion, reorder, and removal stay linear across the value bridge", { skip: !path }, async () => {
+  const f = await fixture();
+  const { dom, invoke, values } = f;
+  try {
+    const measure = n => {
+      const parent = dom.rt.element("view");
+      const kids = Array.from({ length: n }, () => dom.rt.element("view"));
+      let prev = invoke(308, [parent, kids, [], null]);
+      f.resetValueCalls();
+      prev = invoke(308, [parent, kids, prev, null]);
+      const sameOrder = f.valueCalls;
+      f.resetValueCalls();
+      prev = invoke(308, [parent, [...kids].reverse(), prev, null]);
+      const reversed = f.valueCalls;
+      f.resetValueCalls();
+      invoke(308, [parent, [], prev, null]);
+      const cleared = f.valueCalls;
+      return { sameOrder, reversed, cleared };
+    };
+    const c100 = measure(100);
+    const c400 = measure(400);
+    assert.ok(c400.sameOrder < c100.sameOrder * 6, `re-insert scaled super-linearly: 100=${c100.sameOrder}, 400=${c400.sameOrder}`);
+    assert.ok(c400.reversed < c100.reversed * 6, `reverse scaled super-linearly: 100=${c100.reversed}, 400=${c400.reversed}`);
+    assert.ok(c400.cleared < c100.cleared * 6, `clear scaled super-linearly: 100=${c100.cleared}, 400=${c400.cleared}`);
+
+    // Same-parent moves (head, tail, adjacent anchor) keep sibling links consistent,
+    // releasing a linked child unlinks it cleanly, and scroll contentClass migrates
+    // surviving children into the content container.
+    const box = dom.rt.element("view");
+    const x = dom.rt.element("view"), y = dom.rt.element("view"), z = dom.rt.element("view");
+    let shown = invoke(308, [box, [x, y, z], [], null]);
+    shown = invoke(308, [box, [z, x, y], shown, null]);
+    shown = invoke(308, [box, [y, z, x], shown, null]);
+    assert.deepEqual(shown, [y, z, x]);
+
+    const scroll = dom.rt.element("scroll");
+    const a = dom.rt.element("view"), b = dom.rt.element("view"), c = dom.rt.element("view"), d = dom.rt.element("view");
+    dom.rt.append(scroll, a);
+    dom.rt.append(scroll, b);
+    dom.rt.append(scroll, c);
+    invoke(307, [values.nodeIds.get(b)]);
+    dom.rt.prop(scroll, "contentClass", "p-2");
+    dom.rt.prop(scroll, "contentClass", "p-4");
+    // Anchoring before `c` inserts into the content container and fails unless
+    // `b` was cleanly unlinked and `c` migrated into the content container.
+    invoke(302, [scroll, d, c]);
+    assert.equal(invoke(313, [values.nodeIds.get(scroll), values.nodeIds.get(a)]), true);
+    assert.equal(invoke(313, [values.nodeIds.get(scroll), values.nodeIds.get(c)]), true);
+    assert.equal(invoke(313, [values.nodeIds.get(scroll), values.nodeIds.get(d)]), true);
+    assert.equal(invoke(313, [values.nodeIds.get(scroll), values.nodeIds.get(b)]), false);
+  } finally { f.close(); }
+});
+
+test("browser DOM sibling list handles cross-parent moves, subtree moves, and releasing linked parents", { skip: !path }, async () => {
+  const f = await fixture();
+  const { dom, invoke, values } = f;
+  const contains = (parent, child) => Boolean(invoke(313, [values.nodeIds.get(parent), values.nodeIds.get(child)]));
+  const assertInPlaceOrder = (parent, expected) => {
+    // Calling op 308 twice with prev === next: the second call always hits
+    // `all_in_place`, so matching bridge call counts verify the first call
+    // already saw every child's `parent` and `next_sibling` linked in order.
+    f.resetValueCalls();
+    invoke(308, [parent, expected, expected, null]);
+    const first = f.valueCalls;
+    f.resetValueCalls();
+    invoke(308, [parent, expected, expected, null]);
+    const second = f.valueCalls;
+    assert.equal(first, second, "expected children to already be linked in order");
+  };
+  try {
+    // 1. Cross-parent move of a middle child.
+    const p1 = dom.rt.element("view"), p2 = dom.rt.element("view");
+    const a = dom.rt.element("view"), b = dom.rt.element("view"), c = dom.rt.element("view");
+    const x = dom.rt.element("view"), y = dom.rt.element("view");
+    dom.rt.append(p1, a);
+    dom.rt.append(p1, b);
+    dom.rt.append(p1, c);
+    dom.rt.append(p2, x);
+    dom.rt.append(p2, y);
+
+    invoke(302, [p2, b, y]);
+    assert.equal(contains(p1, b), false);
+    assert.equal(contains(p2, b), true);
+    assert.throws(() => invoke(302, [p1, dom.rt.element("view"), b]), /insertion anchor has another parent/);
+    assertInPlaceOrder(p1, [a, c]);
+    assertInPlaceOrder(p2, [x, b, y]);
+    // Inserting before `c` exercises `c.prev_sibling` (relinked to `a`), and
+    // inserting before `b` and `y` exercises `b`'s new sibling links under `p2`.
+    const m = dom.rt.element("view"), n = dom.rt.element("view"), k = dom.rt.element("view");
+    invoke(302, [p1, m, c]);
+    invoke(302, [p2, n, b]);
+    invoke(302, [p2, k, y]);
+    assertInPlaceOrder(p1, [a, m, c]);
+    assertInPlaceOrder(p2, [x, n, b, k, y]);
+
+    // 2. Moving a parent that still has children into another parent.
+    const src = dom.rt.element("view"), dst = dom.rt.element("view");
+    const sub = dom.rt.element("view"), s1 = dom.rt.element("view");
+    const c1 = dom.rt.element("view"), c2 = dom.rt.element("view");
+    const t1 = dom.rt.element("view"), t2 = dom.rt.element("view");
+    dom.rt.append(sub, c1);
+    dom.rt.append(sub, c2);
+    dom.rt.append(src, sub);
+    dom.rt.append(src, s1);
+    dom.rt.append(dst, t1);
+    dom.rt.append(dst, t2);
+
+    invoke(302, [dst, sub, t2]);
+    assert.equal(contains(src, sub), false);
+    assert.equal(contains(src, c1), false);
+    assert.equal(contains(src, c2), false);
+    assert.equal(contains(src, s1), true);
+    assert.equal(contains(dst, sub), true);
+    assert.equal(contains(dst, c1), true);
+    assert.equal(contains(dst, c2), true);
+    assert.equal(contains(sub, c1), true);
+    assert.equal(contains(sub, c2), true);
+    assert.throws(() => invoke(302, [c1, dst, null]), /cannot insert a node into its descendant/);
+    assertInPlaceOrder(src, [s1]);
+    assertInPlaceOrder(dst, [t1, sub, t2]);
+    assertInPlaceOrder(sub, [c1, c2]);
+    // Mutating `src`, `sub`, and `dst` exercises updated head and sibling links.
+    const s0 = dom.rt.element("view"), cMid = dom.rt.element("view"), tMid = dom.rt.element("view");
+    invoke(302, [src, s0, s1]);
+    invoke(302, [sub, cMid, c2]);
+    invoke(302, [dst, tMid, t2]);
+    assertInPlaceOrder(src, [s0, s1]);
+    assertInPlaceOrder(sub, [c1, cMid, c2]);
+    assertInPlaceOrder(dst, [t1, sub, tMid, t2]);
+
+    // 3. Op 307 releasing a parent while its children are still linked, followed
+    // by inserting before its former sibling (middle and head) and at the tail.
+    const root = dom.rt.element("view");
+    const headParent = dom.rt.element("view"), midParent = dom.rt.element("view"), tailParent = dom.rt.element("view");
+    const sib1 = dom.rt.element("view"), sib2 = dom.rt.element("view");
+    const hChild = dom.rt.element("view");
+    const mChild1 = dom.rt.element("view"), mChild2 = dom.rt.element("view");
+    const tChild = dom.rt.element("view");
+    dom.rt.append(headParent, hChild);
+    dom.rt.append(midParent, mChild1);
+    dom.rt.append(midParent, mChild2);
+    dom.rt.append(tailParent, tChild);
+    dom.rt.append(root, headParent);
+    dom.rt.append(root, sib1);
+    dom.rt.append(root, midParent);
+    dom.rt.append(root, sib2);
+    dom.rt.append(root, tailParent);
+
+    invoke(307, [values.nodeIds.get(midParent)]);
+    assert.equal(contains(root, midParent), false);
+    assert.equal(contains(root, mChild1), false);
+    assert.equal(contains(root, mChild2), false);
+    assert.equal(contains(midParent, mChild1), false);
+    assert.equal(contains(midParent, mChild2), false);
+    assertInPlaceOrder(root, [headParent, sib1, sib2, tailParent]);
+    // Inserting before `sib2` would trap in `link_child_before` if `sib2.prev_sibling`
+    // still pointed at the released `midParent`.
+    const beforeSib2 = dom.rt.element("view");
+    invoke(302, [root, beforeSib2, sib2]);
+    assertInPlaceOrder(root, [headParent, sib1, beforeSib2, sib2, tailParent]);
+
+    // Releasing the head parent with a linked child clears `sib1.prev_sibling`.
+    invoke(307, [values.nodeIds.get(headParent)]);
+    assert.equal(contains(root, hChild), false);
+    assert.equal(contains(headParent, hChild), false);
+    assertInPlaceOrder(root, [sib1, beforeSib2, sib2, tailParent]);
+    const beforeSib1 = dom.rt.element("view");
+    invoke(302, [root, beforeSib1, sib1]);
+    assertInPlaceOrder(root, [beforeSib1, sib1, beforeSib2, sib2, tailParent]);
+
+    // Releasing the tail parent with a linked child updates `root.last_child` so append does not trap.
+    invoke(307, [values.nodeIds.get(tailParent)]);
+    assert.equal(contains(root, tChild), false);
+    assert.equal(contains(tailParent, tChild), false);
+    assertInPlaceOrder(root, [beforeSib1, sib1, beforeSib2, sib2]);
+    const atTail = dom.rt.element("view");
+    invoke(302, [root, atTail, null]);
+    assertInPlaceOrder(root, [beforeSib1, sib1, beforeSib2, sib2, atTail]);
+
+    // Reference tracing sees no mirrors for released parents, and detached children
+    // can be re-inserted cleanly without stale parent or sibling links.
+    values.collect(values.trace);
+    assert.equal(values.mirrors.get(headParent), undefined);
+    assert.equal(values.mirrors.get(midParent), undefined);
+    assert.equal(values.mirrors.get(tailParent), undefined);
+    assert.equal(values.mirrors.get(root)?.includes(midParent), false);
+    assert.equal(values.mirrors.get(root)?.includes(beforeSib2), true);
+    invoke(302, [root, mChild2, sib2]);
+    invoke(302, [root, mChild1, mChild2]);
+    assert.equal(contains(root, mChild1), true);
+    assert.equal(contains(root, mChild2), true);
+    assertInPlaceOrder(root, [beforeSib1, sib1, beforeSib2, mChild1, mChild2, sib2, atTail]);
+  } finally { f.close(); }
+});
+
+test("keyed rows skip unchanged index writes and structure-preserving churn while tracking moves and errors", { skip: !path }, async () => {
+  const { api, dom, invoke, close } = await fixture();
+  try {
+    // Custom factory directly verifies index.set is skipped when position is unchanged
+    // and resyncs cleanly if index.set throws.
+    const listId = invoke(310, []);
+    let indexSetCalls = 0;
+    let failIndexOnce = false;
+    const lastIndex = new Map();
+    const factory = (item, pos) => {
+      const id = item.id;
+      lastIndex.set(id, pos);
+      return {
+        item: { set() {} },
+        index: {
+          set(next) {
+            indexSetCalls++;
+            lastIndex.set(id, next);
+            if (failIndexOnce) {
+              failIndexOnce = false;
+              throw new Error("index setter failed");
+            }
+          },
+        },
+        output: id,
+        dispose() {},
+      };
+    };
+    const key = item => item.id;
+    const out0 = invoke(311, [listId, [{ id: "a" }, { id: "b" }, { id: "c" }], factory, key]);
+    assert.deepEqual(out0, ["a", "b", "c"]);
+    assert.equal(indexSetCalls, 0);
+
+    // Same keys, same order: zero index.set calls, identical cached array returned.
+    const out1 = invoke(311, [listId, [{ id: "a" }, { id: "b" }, { id: "c" }], factory, key]);
+    assert.equal(out1, out0);
+    assert.equal(indexSetCalls, 0);
+
+    // Reverse: b stays at 1 (no write), a and c move (2 index.set calls), fresh array.
+    const out2 = invoke(311, [listId, [{ id: "c" }, { id: "b" }, { id: "a" }], factory, key]);
+    assert.notEqual(out2, out0);
+    assert.deepEqual(out2, ["c", "b", "a"]);
+    assert.equal(indexSetCalls, 2);
+    assert.deepEqual(Object.fromEntries(lastIndex), { a: 2, b: 1, c: 0 });
+
+    // If index.set throws after mutating the row's signal, moving the row back to its
+    // prior position still writes the index instead of treating it as unchanged.
+    failIndexOnce = true;
+    assert.throws(() => invoke(311, [listId, [{ id: "a" }, { id: "b" }, { id: "c" }], factory, key]), /index setter failed/);
+    assert.equal(lastIndex.get("a"), 0);
+    // Row "a" was kept at index 0 in `next` (old_len=1); moving it back to index 2
+    // must still write its index rather than assuming it never changed.
+    const out3 = invoke(311, [listId, [{ id: "x" }, { id: "y" }, { id: "a" }], factory, key]);
+    assert.deepEqual(out3, ["x", "y", "a"]);
+    assert.equal(lastIndex.get("a"), 2);
+    invoke(312, [listId]);
+
+    // A throwing `output` getter on a newly created row still disposes that row.
+    let badDisposed = 0;
+    const badListId = invoke(310, []);
+    assert.throws(
+      () => invoke(311, [badListId, ["x"], () => ({
+        get output() { throw new Error("output failed"); },
+        dispose() { badDisposed++; },
+      }), null]),
+      /output failed/,
+    );
+    assert.equal(badDisposed, 1);
+    invoke(312, [badListId]);
+
+    // Throwing at index 1 after matching index 0 invalidates cached outputs even when
+    // recovery has the same length and order as the surviving prefix.
+    const items = api.signal([
+      { id: "a", label: "A0" },
+      { id: "b", label: "B0" },
+    ]);
+    let failOn = null;
+    const seenLabels = new Map();
+    let rowsMemo;
+    let dispose;
+    api.root(stop => {
+      dispose = stop;
+      const parent = dom.rt.element("view");
+      rowsMemo = dom.rt.each(
+        items,
+        item => {
+          const id = item().id;
+          api.effect(() => { seenLabels.set(id, item().label); });
+          return dom.rt.text(id);
+        },
+        item => {
+          if (item.id === failOn) throw new Error("key failed");
+          return item.id;
+        },
+      );
+      dom.rt.insert(parent, rowsMemo);
+    });
+    const initial = rowsMemo();
+    items.set([{ id: "a", label: "A1" }, { id: "b", label: "B1" }]);
+    assert.equal(rowsMemo(), initial);
+    assert.deepEqual(Object.fromEntries(seenLabels), { a: "A1", b: "B1" });
+
+    failOn = "b";
+    assert.throws(() => items.set([{ id: "a", label: "A2" }, { id: "b", label: "B2" }]), /key failed/);
+    failOn = null;
+    // Surviving prefix has only ["a"]; recovery with ["a"] has same_order=true and must
+    // return a 1-element array, not the stale 2-element cached array.
+    items.set([{ id: "a", label: "A3" }]);
+    assert.equal(rowsMemo().length, 1);
+    assert.equal(seenLabels.get("a"), "A3");
+    dispose();
+  } finally { close(); }
 });

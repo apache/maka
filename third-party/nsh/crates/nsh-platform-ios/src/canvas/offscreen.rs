@@ -17,7 +17,10 @@ use nsh_core::{
     },
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::canvas_image::{bitmap_context, encode};
+use nsh_platform_apple::{
+    canvas_colors::DrawingColors,
+    canvas_image::{bitmap_context, encode},
+};
 use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::{CGBitmapContextCreateImage, CGContext, CGImage};
 
@@ -177,7 +180,8 @@ impl Job {
         // The bitmap's base space (its pixels, y up) from the canvas's,
         // where shadows are cast.
         let base = CGContext::ctm(Some(&cx));
-        super::paint(&cx, &self.drawing, &[], &self.images, base);
+        let colors = DrawingColors::new(&self.drawing.ops);
+        super::paint(&cx, &self.drawing, &[], &self.images, &colors, base);
         CGBitmapContextCreateImage(Some(&cx)).ok_or_else(|| "the canvas could not be drawn".into())
     }
 }

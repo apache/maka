@@ -1,6 +1,6 @@
 ---
 title: Menu
-description: "Menu and ContextMenu with MenuItem, MenuSeparator and Submenu: a popup with cascading submenus on desktops and iPads in a regular width, a sheet with submenus in place on phones, styled by the app; MenuButton for the system's own menu, and ContextMenu's items for the system's context menu on iOS and Android."
+description: "Menu and ContextMenu with MenuItem, MenuSeparator and Submenu: a popup with cascading submenus on desktops and tablets in a regular width, a sheet with submenus in place on phones, styled by the app; MenuButton for the system's own menu, and ContextMenu's items for the system's context menu on iOS and Android."
 group: base
 demo: el-menu
 ---
@@ -9,15 +9,17 @@ demo: el-menu
 
 A menu is a list of actions its trigger opens. One structure serves every device, presented as each expects:
 
-- On the desktops, in desktop browsers and on an iPad whose window is regular in width, a popup at the trigger; a
+- On the desktops, in desktop browsers and on a tablet (an iPad, an Android tablet, a touch tablet's browser) whose window is regular in width, a popup at the trigger; a
   `Submenu` cascades beside its item as the pointer comes over it or presses it, its first item level with that item
   (inside the padding and border of your `popupClass`).
-- On phones and the other tablets, and on an iPad in a compact width (Slide Over, a narrow Split View or Stage
-  Manager window), a sheet at the bottom of the screen over a backdrop; a `Submenu` shows its items in the sheet in
+- On phones, and on a tablet in a compact width (an iPad's Slide Over, a narrow Split View or Stage Manager window, an
+  Android tablet's split screen or narrow freeform window), a sheet at the bottom of the screen over a backdrop; a `Submenu` shows its items in the sheet in
   place of the menu's, with a row of yours leading back.
 
 An iPad follows UIKit's horizontal size class, as the system's own menus do: resizing its window across it presents
-the menu the other way.
+the menu the other way. A page on a touch tablet's browser (the `pad` idiom on the web) does the same with its
+window's width, since the page cannot reliably tell an iPad from another tablet, and so does an Android tablet (by its
+window's width, below 600 points compact): split screen or a narrow freeform window gets the sheet, full screen the popup.
 
 Choosing an item, a press outside, Escape, the Android back button and VoiceOver's escape gesture close it.
 
@@ -163,7 +165,8 @@ import { horizontalSizeClass, platform } from "nsh";
 // The menu is a popup here, a sheet elsewhere.
 const popup = () =>
   platform.desktop ||
-  (platform.os === "ios" && platform.idiom === "pad" && !platform.catalyst && horizontalSizeClass() === "regular");
+  (platform.idiom === "pad" && !platform.catalyst && horizontalSizeClass() === "regular" &&
+    (platform.os === "ios" || platform.os === "android" || platform.os === "web"));
 ```
 
 The popup is never taller than the room on the side it opens on, and a submenu's popup never taller than its own: a
@@ -185,6 +188,25 @@ menu's trigger opens that menu in its place, and the arrow keys move between the
 </Toolbar>
 ```
 
+### The application menu: MenuBar
+
+`MenuBar` draws the application menu (`Menu.setApplicationMenu`) as such a bar, for a title bar the app draws itself on
+Windows and Linux. It shows the same items, with the standard menus the platform's own bar adds (an Edit menu, Exit or
+Quit), and follows the menu when the app sets it again; a chosen item runs the app's `onSelect` or its role, as in the
+platform's bar. On macOS, whose menu bar is the system's, and off the desktops it draws nothing, so one app keeps one
+menu everywhere. It has no look of its own: style its parts with the `…Class` props.
+
+```tsx
+import { MenuBar } from "nsh/base";
+
+<MenuBar
+  titleClass="px-2 h-7 rounded-md aria-expanded:bg-muted"
+  popupClass="min-w-48 p-1 rounded-lg border border-border bg-popover"
+  itemClass="px-2 h-7 rounded-md hover:bg-muted focus:bg-muted disabled:opacity-50"
+  shortcutClass="text-muted-foreground"
+/>
+```
+
 ## Context menus
 
 ```tsx
@@ -201,7 +223,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 ```
 
 On the desktops the secondary button opens it where the pointer is. On touch screens a finger held on the trigger
-opens it: as a popup where the finger is on an iPad in a regular width, as a sheet elsewhere; the trigger's own presses and the scroll views around it keep working, and moving the finger
+opens it: as a popup where the finger is on a tablet in a regular width, as a sheet elsewhere; the trigger's own presses and the scroll views around it keep working, and moving the finger
 cancels the hold.
 
 Keyboard and screen reader users open it too. In the browser and on Linux, Shift+F10 and the Menu key on the focused trigger open
@@ -496,7 +518,9 @@ submenu inside it sets its own. A menu whose items are all one choice puts them 
   a tap, VoiceOver's activation or a hardware keyboard opens it at once, without waiting for JS. `icon` is an SF
   Symbol; `title` heads the menu. The menu grows out of the trigger, which hides while the menu is up and comes back as it
   closes, as a system button does. VoiceOver reaches the button, named by `accessibilityLabel`, and not the trigger's
-  content under it. New `items` change the menu the next time it opens.
+  content under it. New `items` change the menu the next time it opens. The items show top to bottom in the order
+  given, whether the menu opens below the trigger or above it; on iOS 15 a menu opening upward lists them from the
+  bottom, with the first item next to the trigger, as UIKit offers no fixed order there.
 - **Desktops (macOS, Windows, Linux)**: a press shows the items as the platform's context menu at the pointer (as
   `Menu.popup` from `nsh/desktop`), sections between separators; `icon`, `title` and `destructive` are not shown.
 - **Android**: a transparent button over the trigger opens the system's popup menu below it at once, lined up with the
@@ -510,7 +534,7 @@ submenu inside it sets its own. A menu whose items are all one choice puts them 
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | The menu's items, in order. |
+| `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | The menu's items, in order, top to bottom. |
 | `title` | `.title(..)` | `string` | none | iOS and Android: the menu's title, above its items. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It cannot be pressed and opens nothing. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say for the button. |
@@ -555,7 +579,8 @@ import { ContextMenu, MenuItem } from "nsh/base";
   secondary click, natively. The trigger itself is the preview the system lifts, clipped to its own rounded corners;
   the menu is made from `items` (`MenuButtonItem`s, SF Symbol icons, `title` above them). `onOpenChange`, `onOpen`,
   `onSelect({ id })`, `onCancel` and `onClose` report what happened, as for the drawn menu. The system opens this menu
-  only for the user: `open` set to `true` shows nothing, and `open` set to `false` closes it.
+  only for the user: `open` set to `true` shows nothing, and `open` set to `false` closes it. The items keep their
+  order wherever the menu shows, as for `MenuButton` (iOS 16 and later).
 - **Android**: a held finger opens the system's popup menu, with the system's long-press haptic, below the trigger and
   lined up with its end (below the held point when the trigger's bottom is out of sight). `title` is its first row
   and `svg` the items' icons, as for `MenuButton`; `preview` is not used. It reports the same events, and unlike iOS
@@ -595,6 +620,7 @@ iOS only.
 |---|---|---|---|---|
 | `open` | `.open(..)` | `boolean` | none | Open, controlled by the app. |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | Open at first, without `open`. |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | How the menu presents itself: `"auto"` follows the device and size class, `"popover"` always anchors at the trigger, and `"sheet"` always opens as a bottom sheet over a backdrop. |
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | As a popup: the side of the trigger it goes on. |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | As a popup: how it lines up with the trigger. |
 | `offset` | `.offset(..)` | `number` | `0` | As a popup: the gap between the trigger and the popup. |
@@ -603,12 +629,16 @@ iOS only.
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look in their first frame, over their own. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look once closed, kept while their transitions run. |
 | `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the backdrop behind it. |
+| `grabber` | `.grabber(..)` | `boolean` | `false` | As a sheet: shows a pinned grabber above the scrolling items. Ignored in popup presentation. |
+| `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the grabber's classes and inline style. |
+| `grabberContent` | `.grabber_content(..)` | `JSX.Element` | none | As a sheet: decoration inside the grabber, separate from its touch and accessibility frame. |
+| `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | none | As a sheet: what screen readers call the grabber. |
 | `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens it when pressed. While the menu is open its `aria-expanded:` classes and `expandedStyle` apply. |
 | `children` | `.child(..)` | `JSX.Element` | none | The items, made each time it opens. |
 
 ### ContextMenu
 
-`open`, `popupClass` / `popupStyle`, the starting and ending looks, `backdropClass` / `backdropStyle`, `trigger` and
+`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `trigger` and
 `children` as for `Menu`, and:
 
 | Prop | Rust | Type | Default | Description |
@@ -656,6 +686,17 @@ iOS only.
 | style methods | | none | The list's look; give it a height (`.h(..)`). |
 
 `MenuSeparator` is a view you style (`class`, `style`), shown with the items of its level.
+
+### MenuBar
+
+| Prop | Rust | Type | Default | Description |
+|---|---|---|---|---|
+| `titleClass` | `.title_class(..)` | `string` | none | Each menu's title in the bar; `aria-expanded:` classes apply while its menu is open. |
+| `popupClass` | `.popup_class(..)` | `string` | none | The menus' popups, their submenus' too. |
+| `itemClass` | `.item_class(..)` | `string` | none | Each row, an item or a submenu's trigger, with its `hover:`, `focus:`, `checked:` and `disabled:` classes. |
+| `shortcutClass` | `.shortcut_class(..)` | `string` | none | A row's trailing text: its shortcut, or a submenu's `›`. |
+| `checkClass` | `.check_class(..)` | `string` | none | The check mark before a checked item's label. |
+| `separatorClass` | `.separator_class(..)` | `string` | none | The lines between groups of items. |
 
 ## Events
 

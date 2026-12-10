@@ -22,7 +22,9 @@ use std::{
 };
 
 use chrono::{Datelike, Days, Months, NaiveDate};
-use nsh_base::{CalendarEntry, CalendarItemKind, Date, Matcher, YearRange, calendar};
+use nsh_base::{
+    CalendarEntry, CalendarItemKind, CalendarMonth, Date, Matcher, YearRange, calendar,
+};
 use nsh_core::{
     AccessibilityRole, MountItem, NodeId, Size, ViewStyle, element::Root, platform::Os, prelude::*,
     time::Clock,
@@ -42,6 +44,8 @@ struct HarnessProps {
     holds_start: bool,
     /// The years the year view pages through, else the default.
     years: Option<YearRange>,
+    /// The month to show at first without a value, else today's.
+    month: Option<CalendarMonth>,
 }
 
 fn props() -> HarnessProps {
@@ -54,6 +58,7 @@ fn props() -> HarnessProps {
         weekends_disabled: false,
         holds_start: false,
         years: None,
+        month: None,
     }
 }
 
@@ -134,6 +139,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     if let Some(years) = props.years {
         el = el.year_range(years);
     }
+    if let Some(month) = props.month {
+        el = el.default_month(month);
+    }
     if props.controlled {
         el = el.value(move || value.get());
     } else {
@@ -166,6 +174,10 @@ struct Seen {
     /// Every view with a role: its role, disabled.
     roles: HashMap<NodeId, (AccessibilityRole, bool)>,
     styles: HashMap<NodeId, ViewStyle>,
+    focusable: HashMap<NodeId, Option<bool>>,
+    /// When set, tracks whether any mounted batch leaves no day cell focusable.
+    watch_day_stop: bool,
+    lost_day_stop: bool,
 }
 
 impl Seen {
@@ -179,8 +191,14 @@ impl Seen {
             }
             MountItem::Delete { id } => {
                 self.texts.remove(id);
+                self.parents.remove(id);
+                self.items.remove(id);
+                self.roles.remove(id);
+                self.styles.remove(id);
+                self.focusable.remove(id);
             }
             MountItem::ViewProps { id, props } => {
+                self.focusable.insert(*id, props.focusable);
                 let a = &props.accessibility;
                 if a.role != AccessibilityRole::default() {
                     self.roles.insert(*id, (a.role, a.state.disabled));
@@ -258,6 +276,24 @@ impl Seen {
             })
             .collect()
     }
+
+    /// Shown own-month day labels currently marked as a Tab stop (`focusable == Some(true)`).
+    fn focusable_days(&self) -> Vec<String> {
+        let mut days: Vec<String> = self
+            .texts
+            .iter()
+            .filter(|(_, t)| t.contains('-') && !t.ends_with('°'))
+            .filter_map(|(id, t)| {
+                let mut at = *id;
+                while !self.items.contains_key(&at) {
+                    at = *self.parents.get(&at)?;
+                }
+                (self.focusable.get(&at).copied().flatten() == Some(true)).then(|| t.clone())
+            })
+            .collect();
+        days.sort();
+        days
+    }
 }
 
 /// The app and what its batches mounted.
@@ -304,6 +340,9 @@ fn launch_in(root: Root, rtl: bool) -> App {
         let mut seen = into.lock().unwrap();
         for item in &batch.items {
             seen.apply(item);
+        }
+        if seen.watch_day_stop && seen.focusable_days().is_empty() {
+            seen.lost_day_stop = true;
         }
     });
     app.first_render().unwrap();
@@ -400,6 +439,39 @@ fn a_value_the_app_sets_shows_its_month() {
     see(&mut app, "M3/2027");
     see(&mut app, "3-9*");
     assert_eq!(log(&app), "", "the app's value is not reported");
+}
+
+#[test]
+fn a_calendar_without_a_value_starts_on_its_default_month() {
+    // An event some months away: its month shows, not today's (2026-10).
+    let mut app = start(HarnessProps {
+        month: Some(d(2027, 3, 20).into()),
+        ..props()
+    });
+    see(&mut app, "M3/2027");
+    // It is where the calendar starts, not a value: no day is selected,
+    // nothing is reported, and the header turns from there.
+    see(&mut app, "3-20");
+    assert_eq!(log(&app), "");
+    app.press("label:Next month").unwrap();
+    see(&mut app, "M4/2027");
+    app.press("label:2027-04-02").unwrap();
+    see(&mut app, "4-2*");
+    assert_eq!(log(&app), "2027-04-02");
+}
+
+#[test]
+fn a_value_comes_before_the_default_month() {
+    for controlled in [false, true] {
+        let mut app = start(HarnessProps {
+            value: d(2026, 12, 17).into(),
+            controlled,
+            month: Some(d(2027, 3, 1).into()),
+            ..props()
+        });
+        see(&mut app, "M12/2026");
+        see(&mut app, "12-17*");
+    }
 }
 
 #[test]
@@ -1276,4 +1348,128 @@ fn states_draw_nothing_and_a_turn_draws_the_days_it_brings_once() {
         others.sort_by_key(|k| *k as u8);
         assert_eq!(others, toggles, "{month}");
     }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct DynamicCalendarProps {
+    months: u32,
+    value: Date,
+}
+
+#[component]
+fn DynamicCalendar(props: DynamicCalendarProps) -> impl IntoElement {
+    let value = signal(props.value);
+    let months = signal(props.months);
+    let matcher = signal(None::<Matcher>);
+    // Keys update reactive props without moving keyboard focus off the days grid.
+    on_key("f5", move |_| value.set(d(2026, 12, 15).into()));
+    on_key("f6", move |_| {
+        matcher.set(Some(Matcher::interval(None, Some(d(2026, 10, 29)))));
+    });
+    on_key("f7", move |_| months.set(1));
+    view().child(
+        calendar()
+            .value(move || value.get())
+            .number_of_months(move || months.get())
+            .disabled_matcher(move || matcher.get())
+            .previous_accessibility_label("Previous month")
+            .next_accessibility_label("Next month")
+            .item_class(ITEM_CLASS)
+            .render_item(|e: &CalendarEntry| text(item(e))),
+    )
+}
+
+#[test]
+fn a_controlled_month_change_moves_the_tab_stop_off_a_stale_cursor() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicCalendar>(|| {
+        DynamicCalendarProps {
+            months: 1,
+            value: d(2026, 10, 30).into(),
+        }
+    }));
+    app.wait_for("text:prev").unwrap();
+    // Tab to the selected day so `cursor` tracks 2026-10-30.
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-30*^");
+    assert_eq!(app.seen.lock().unwrap().focusable_days(), vec!["10-30"]);
+
+    // Controlled `value` jumps to December while focus stays in the grid.
+    app.press_key("f5").unwrap();
+    see(&mut app, "M12/2026");
+    see(&mut app, "12-15*");
+    assert_eq!(app.seen.lock().unwrap().focusable_days(), vec!["12-15"]);
+
+    // Arrow navigation starts from the new month's stop rather than snapping
+    // back to the stale October cursor.
+    app.press_key("right").unwrap();
+    see(&mut app, "M12/2026");
+    see(&mut app, "12-16^");
+}
+
+#[test]
+fn shrinking_number_of_months_moves_the_tab_stop_off_an_unshown_cursor() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicCalendar>(|| {
+        DynamicCalendarProps {
+            months: 2,
+            value: d(2026, 10, 15).into(),
+        }
+    }));
+    app.wait_for("text:prev").unwrap();
+    // With two months, the header titles are labels: Previous, Next, then the days.
+    for _ in 0..3 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-15*^");
+    // Move the cursor into the second shown month (November).
+    app.press_key("pagedown").unwrap();
+    see(&mut app, "11-15^");
+
+    // Shrink back to one month: November is dropped without blurring, so
+    // `cursor` still points to 2026-11-15, yet October keeps a Tab stop.
+    app.press_key("f7").unwrap();
+    see(&mut app, "Y2026");
+    assert_eq!(app.seen.lock().unwrap().focusable_days(), vec!["10-15"]);
+
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-15*^");
+}
+
+#[test]
+fn disabling_the_focused_day_moves_the_tab_stop_to_an_enabled_day() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicCalendar>(|| {
+        DynamicCalendarProps {
+            months: 1,
+            value: d(2026, 10, 30).into(),
+        }
+    }));
+    app.wait_for("text:prev").unwrap();
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-30*^");
+    assert_eq!(app.seen.lock().unwrap().focusable_days(), vec!["10-30"]);
+
+    // Disable 2026-10-30 and 2026-10-31 while 2026-10-30 has focus: the Tab
+    // stop must move immediately in the same commit, without leaving the grid
+    // with zero focusable days.
+    app.seen.lock().unwrap().watch_day_stop = true;
+    app.press_key("f6").unwrap();
+    see(&mut app, "10-30*!");
+    {
+        let seen = app.seen.lock().unwrap();
+        assert!(
+            !seen.lost_day_stop,
+            "disabling the focused day left no day cell focusable"
+        );
+        assert_eq!(seen.focusable_days(), vec!["10-29"]);
+    }
+
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-29^");
 }

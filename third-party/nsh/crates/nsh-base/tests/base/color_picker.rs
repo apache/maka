@@ -419,14 +419,53 @@ fn a_channel_typed_is_kept_in_its_space() {
 }
 
 #[test]
+fn color_field_ignores_non_finite_channel_input_and_parses_uppercase_hsb() {
+    let mut app = start(ColorFormat::Hex, false);
+
+    // Typing non-finite floats into a channel field must not emit a change or
+    // corrupt the picker color.
+    for bad in ["NaN", "inf", "-inf", "infinity"] {
+        app.clear("label:Lightness").unwrap();
+        app.type_text("label:Lightness", bad).unwrap();
+        app.settle();
+        assert!(app.shows("Unchanged"), "{bad}");
+    }
+    app.submit("label:Lightness").unwrap();
+    app.wait_for("text:Ends #3b82f6").unwrap();
+    assert!(app.shows("Unchanged"));
+
+    // Submitting a non-finite hsb() color leaves the picker unchanged.
+    app.clear("label:Color").unwrap();
+    app.type_text("label:Color", "hsb(NaN 50% 50%)").unwrap();
+    app.submit("label:Color").unwrap();
+    app.wait_for("text:Ends #3b82f6, #3b82f6").unwrap();
+    assert!(app.shows("Unchanged"));
+
+    // Submitting uppercase HSB(...) parses and updates the color cleanly.
+    app.clear("label:Color").unwrap();
+    app.type_text("label:Color", "HSB(120 100% 100%)").unwrap();
+    app.submit("label:Color").unwrap();
+    app.wait_for("text:Ends #3b82f6, #3b82f6, #00ff00").unwrap();
+    assert_eq!(ends(app.screen()), vec!["#3b82f6", "#3b82f6", "#00ff00"]);
+    assert!(app.shows("Changed"));
+}
+
+#[test]
 fn a_disabled_picker_takes_no_changes() {
     let mut app = start(ColorFormat::Hex, true);
     // Its parts say so to screen readers, as the picker's own state.
-    for part in ["label:Area", "label:Hue", "label:Alpha", "label:Color"] {
+    for part in [
+        "label:Area",
+        "label:Hue",
+        "label:Alpha",
+        "label:Color",
+        "label:Red",
+    ] {
         let state = app.screen().accessibility_state(part).unwrap();
         assert!(state.disabled, "{part}");
     }
-    app.press("label:Red").unwrap();
+    assert_eq!(app.screen().press_target("label:Red").unwrap(), None);
+    assert!(app.press("label:Red").is_err());
     app.drag(
         "label:Alpha",
         point(px(-300.0), px(0.0)),
@@ -545,4 +584,257 @@ fn a_fields_help_line_is_read_on_the_field() {
         screen.accessibility_description("label:Color"),
         Ok(Some("Hex, RGB or HSL.".to_owned()))
     );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct DisabledPartsProps {
+    disabled: bool,
+}
+
+/// A picker whose `disabled` flag toggles on a press, with `disabled:` classes
+/// on its area panel, slider track, preset swatch and preview swatch, beside a
+/// standalone swatch outside any picker.
+#[component]
+fn DisabledParts(props: DisabledPartsProps) -> impl IntoElement {
+    let disabled = signal(props.disabled);
+    let color = signal(Hsla::from(rgb(0x3b82f6)));
+    let swatch_presses = signal(0usize);
+    let standalone_presses = signal(0usize);
+    view()
+        .child(
+            color_picker()
+                .value(move || Some(color.get()))
+                .disabled(move || disabled.get())
+                .on_change(move |e: &ColorPickerEvent| {
+                    if let ColorPickerEvent::Change(value, _) = e {
+                        color.set(*value);
+                    }
+                })
+                .child(
+                    color_area()
+                        .test_id("area")
+                        .accessibility_label("Area")
+                        .w(px(200.0))
+                        .h(px(100.0))
+                        .panel_class("disabled:opacity-50")
+                        .thumb_style(|s| s.size(px(10.0))),
+                )
+                .child(
+                    color_slider()
+                        .test_id("hue")
+                        .color_space(ColorSpace::Hsb)
+                        .channel(ColorChannel::Hue)
+                        .accessibility_label("Hue")
+                        .w(px(200.0))
+                        .h(px(20.0))
+                        .justify_center()
+                        .track_class("disabled:opacity-50")
+                        .track_style(|s| s.h(px(10.0)))
+                        .thumb_style(|s| s.size(px(10.0))),
+                )
+                .child(
+                    color_swatch()
+                        .test_id("preview")
+                        .accessibility_label("Preview")
+                        .app_class("disabled:opacity-50")
+                        .size(px(20.0)),
+                )
+                .child(
+                    color_swatch()
+                        .test_id("swatch")
+                        .color(Some(rgb(0xff0000).into()))
+                        .accessibility_label("Red")
+                        .app_class("disabled:opacity-50")
+                        .size(px(20.0))
+                        .on_press(move |_: &Hsla| swatch_presses.update(|n| *n += 1)),
+                ),
+        )
+        .child(
+            color_swatch()
+                .test_id("standalone")
+                .color(Some(rgb(0x00ff00).into()))
+                .accessibility_label("Green")
+                .app_class("disabled:opacity-50")
+                .size(px(20.0))
+                .on_press(move |_: &Hsla| standalone_presses.update(|n| *n += 1)),
+        )
+        .child(
+            view()
+                .test_id("toggle")
+                .size(px(20.0))
+                .on_press(move || disabled.update(|d| *d = !*d)),
+        )
+        .child(text(move || format!("Disabled {}", disabled.get())))
+        .child(text(move || format!("Swatch {}", swatch_presses.get())))
+        .child(text(move || {
+            format!("Standalone {}", standalone_presses.get())
+        }))
+}
+
+fn start_disabled_parts(disabled: bool) -> Headless {
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<DisabledParts>(
+            move || DisabledPartsProps { disabled },
+        ))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for(&format!("text:Disabled {disabled}")).unwrap();
+    app
+}
+
+/// The sole direct child of `parent` other than `other` (an area's panel or a
+/// slider's track beside its thumb).
+fn child_beside(screen: &Screen, parent: NodeId, other: NodeId) -> NodeId {
+    let mut children = screen
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| n.parent == parent && n.id != other);
+    let child = children.next().expect("a child beside the thumb");
+    assert!(
+        children.next().is_none(),
+        "expected one child beside the thumb"
+    );
+    child.id
+}
+
+fn assert_own_opacity(screen: &Screen, selector: &str, expected: f32) {
+    let opacity = screen
+        .view_style(selector)
+        .unwrap()
+        .expect("view style")
+        .opacity;
+    assert!(
+        (opacity - expected).abs() < 0.01,
+        "{selector}: opacity {opacity} != {expected}"
+    );
+}
+
+#[test]
+fn a_disabled_picker_propagates_disabled_to_swatch_panel_and_track() {
+    let mut app = start_disabled_parts(true);
+    let screen = app.screen();
+    let panel = child_beside(
+        screen,
+        screen.id("id:area").unwrap(),
+        screen.id("label:Area").unwrap(),
+    );
+    let track = child_beside(
+        screen,
+        screen.id("id:hue").unwrap(),
+        screen.id("label:Hue").unwrap(),
+    );
+
+    assert_own_opacity(screen, &format!("view:{panel}"), 0.5);
+    assert_own_opacity(screen, &format!("view:{track}"), 0.5);
+    assert_own_opacity(screen, "id:swatch", 0.5);
+    assert_own_opacity(screen, "id:preview", 0.5);
+    assert!(screen.accessibility_state("id:swatch").unwrap().disabled);
+    assert!(screen.accessibility_state("id:preview").unwrap().disabled);
+    assert_eq!(screen.press_target("id:swatch").unwrap(), None);
+
+    // A disabled picker's swatch blocks presses and does not emit `onPress`.
+    assert!(app.press("id:swatch").is_err());
+    app.settle();
+    assert!(app.shows("Swatch 0"));
+
+    // A standalone swatch outside any picker remains enabled and pressable.
+    let screen = app.screen();
+    assert_own_opacity(screen, "id:standalone", 1.0);
+    assert!(
+        !screen
+            .accessibility_state("id:standalone")
+            .unwrap()
+            .disabled
+    );
+    app.press("id:standalone").unwrap();
+    app.wait_for("text:Standalone 1").unwrap();
+}
+
+#[test]
+fn toggling_picker_disabled_updates_swatch_panel_and_track() {
+    let mut app = start_disabled_parts(false);
+    let panel = child_beside(
+        app.screen(),
+        app.screen().id("id:area").unwrap(),
+        app.screen().id("label:Area").unwrap(),
+    );
+    let track = child_beside(
+        app.screen(),
+        app.screen().id("id:hue").unwrap(),
+        app.screen().id("label:Hue").unwrap(),
+    );
+    let panel_sel = format!("view:{panel}");
+    let track_sel = format!("view:{track}");
+
+    // Initially enabled: no `disabled:` styles and swatch emits `onPress`.
+    assert_own_opacity(app.screen(), &panel_sel, 1.0);
+    assert_own_opacity(app.screen(), &track_sel, 1.0);
+    assert_own_opacity(app.screen(), "id:swatch", 1.0);
+    assert_own_opacity(app.screen(), "id:preview", 1.0);
+    assert!(
+        !app.screen()
+            .accessibility_state("id:swatch")
+            .unwrap()
+            .disabled
+    );
+    assert!(
+        !app.screen()
+            .accessibility_state("id:preview")
+            .unwrap()
+            .disabled
+    );
+    app.press("id:swatch").unwrap();
+    app.wait_for("text:Swatch 1").unwrap();
+
+    // Toggling the picker disabled updates styles, accessibility state and presses.
+    app.press("id:toggle").unwrap();
+    app.wait_for("text:Disabled true").unwrap();
+    app.settle();
+    assert_own_opacity(app.screen(), &panel_sel, 0.5);
+    assert_own_opacity(app.screen(), &track_sel, 0.5);
+    assert_own_opacity(app.screen(), "id:swatch", 0.5);
+    assert_own_opacity(app.screen(), "id:preview", 0.5);
+    let swatch_state = app.screen().accessibility_state("id:swatch").unwrap();
+    assert!(swatch_state.disabled);
+    assert!(swatch_state.selected);
+    assert!(
+        app.screen()
+            .accessibility_state("id:preview")
+            .unwrap()
+            .disabled
+    );
+    assert_eq!(app.screen().press_target("id:swatch").unwrap(), None);
+    assert!(app.press("id:swatch").is_err());
+    app.settle();
+    assert!(app.shows("Swatch 1"));
+
+    // Standalone swatch is unaffected while the picker is disabled.
+    assert_own_opacity(app.screen(), "id:standalone", 1.0);
+    app.press("id:standalone").unwrap();
+    app.wait_for("text:Standalone 1").unwrap();
+
+    // Toggling the picker back to enabled restores all parts.
+    app.press("id:toggle").unwrap();
+    app.wait_for("text:Disabled false").unwrap();
+    app.settle();
+    assert_own_opacity(app.screen(), &panel_sel, 1.0);
+    assert_own_opacity(app.screen(), &track_sel, 1.0);
+    assert_own_opacity(app.screen(), "id:swatch", 1.0);
+    assert_own_opacity(app.screen(), "id:preview", 1.0);
+    assert!(
+        !app.screen()
+            .accessibility_state("id:swatch")
+            .unwrap()
+            .disabled
+    );
+    assert!(
+        !app.screen()
+            .accessibility_state("id:preview")
+            .unwrap()
+            .disabled
+    );
+    assert!(app.screen().press_target("id:swatch").unwrap().is_some());
+    app.press("id:swatch").unwrap();
+    app.wait_for("text:Swatch 2").unwrap();
 }

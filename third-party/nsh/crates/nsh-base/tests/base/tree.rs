@@ -1324,3 +1324,132 @@ fn expandable_empty_folder_expands_by_press_and_keyboard_without_acting() {
     app.press_key("enter").unwrap();
     app.wait_for("text:actions:lazy/child.rs").unwrap();
 }
+
+/// A panic message the reactive runtime caught on any thread since the
+/// hook went in (a binding's panic is caught and only logged).
+fn catch_disposed_reads() -> Arc<AtomicUsize> {
+    static HITS: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
+    HITS.get_or_init(|| {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let into = hits.clone();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            if message.contains("after its owner was disposed") {
+                into.fetch_add(1, Ordering::SeqCst);
+            }
+            previous(info);
+        }));
+        hits
+    })
+    .clone()
+}
+
+/// #4616: a controlled tree whose folders show a `Loading…` child until
+/// the app swaps in the loaded children a moment after `onExpand`;
+/// expanding and collapsing roots must never read a disposed row's state.
+#[test]
+fn swapping_loading_children_while_expanding_and_collapsing_reads_no_disposed_row() {
+    fn node(
+        loaded: &HashMap<String, Vec<(String, String)>>,
+        path: &str,
+        label: &str,
+        depth: usize,
+    ) -> TreeItem {
+        let mut item = TreeItem::new(path.to_owned(), label.to_owned());
+        match loaded.get(path) {
+            None if depth < 4 => {
+                item = item
+                    .child(TreeItem::new(format!("{path}::__loading"), "Loading…").disabled(true));
+            }
+            None => {}
+            Some(children) if depth < 4 => {
+                for (p, l) in children {
+                    item = item.child(node(loaded, p, l, depth + 1));
+                }
+            }
+            Some(_) => {}
+        }
+        item
+    }
+
+    #[component]
+    fn Lazy() -> impl IntoElement {
+        let expanded = signal(Vec::<SharedString>::new());
+        let selected = signal(None::<SharedString>);
+        let loaded = signal(HashMap::<String, Vec<(String, String)>>::new());
+        tree()
+            .items(move || {
+                loaded.with(|l| {
+                    vec![
+                        node(l, "C:\\", "System (C:)", 0),
+                        node(l, "F:\\", "Local Disk (F:)", 0),
+                    ]
+                })
+            })
+            .expanded(move || Some(expanded.get()))
+            .selected(move || selected.get())
+            .on_expanded_change(move |ids: &Vec<SharedString>| expanded.set(ids.clone()))
+            .on_expand(move |id: &SharedString| {
+                if id.ends_with("::__loading") {
+                    return;
+                }
+                let path = id.to_string();
+                set_timeout(Duration::from_millis(10), move || {
+                    loaded.update(|l| {
+                        l.insert(
+                            path.clone(),
+                            vec![
+                                (format!("{path}repos"), "repos".into()),
+                                (format!("{path}docs"), "docs".into()),
+                            ],
+                        );
+                    });
+                });
+            })
+            .on_selected_change(move |id: &SharedString| {
+                if !id.ends_with("::__loading") {
+                    selected.set(Some(id.clone()));
+                }
+            })
+            .w(px(300.0))
+            .h(px(400.0))
+    }
+
+    let hits = catch_disposed_reads();
+    let before = hits.load(Ordering::SeqCst);
+    let mut app = launch(nsh_testing::windowed_root::<Lazy>());
+    app.wait_for("role:treeitem[System (C:)]").unwrap();
+    for root in [
+        "Local Disk (F:)",
+        "System (C:)",
+        "Local Disk (F:)",
+        "System (C:)",
+    ] {
+        let row = format!("role:treeitem[{root}]");
+        app.press(&row).unwrap();
+        app.wait_for("role:treeitem[repos]").unwrap();
+        assert!(app.screen().accessibility_state(&row).unwrap().expanded == Some(true));
+        single_press_pause(&mut app);
+        app.press(&row).unwrap();
+        app.wait_for_gone("role:treeitem[repos]", Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(&row).unwrap().expanded,
+            Some(false)
+        );
+        assert!(app.screen().selected(&row).unwrap());
+        single_press_pause(&mut app);
+    }
+    assert_eq!(rows(&app), 2);
+    assert_eq!(
+        hits.load(Ordering::SeqCst) - before,
+        0,
+        "a row read its state after it was disposed"
+    );
+}

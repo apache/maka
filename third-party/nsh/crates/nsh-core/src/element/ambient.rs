@@ -113,6 +113,7 @@ struct EnvSignals {
     network: Memo<Network>,
     screen_color: Memo<bool>,
     shaders: Memo<bool>,
+    idiom: Memo<Idiom>,
 }
 
 impl EnvSignals {
@@ -160,6 +161,7 @@ impl EnvSignals {
                 network: part!(network),
                 screen_color: part!(screen_color),
                 shaders: part!(shaders),
+                idiom: computed(move || signal.with(|e| e.idiom.reported_on(e.os))),
             }
         })
     }
@@ -570,11 +572,12 @@ pub fn os_version() -> (u16, u16) {
 
 /// The kind of device (TS: `platform.idiom`): [`Idiom::Terminal`] in a
 /// terminal, else [`Idiom::Desktop`] exactly where [`is_desktop`] holds
-/// ([`Idiom::reported_on`]).
+/// ([`Idiom::reported_on`]). Reactive: an Android window resized across
+/// 600 points of smallest width (split screen, a freeform window, a
+/// foldable) changes it between phone and pad, and that can come after the
+/// window's new size, so code that also reads the size class reads both.
 pub fn idiom() -> Idiom {
-    with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
-        .expect("the core sets the environment")
-        .with_untracked(|e| e.idiom.reported_on(e.os))
+    env(|e| e.idiom)
 }
 
 /// The size of one Cell of a grid surface (a terminal), in points, as
@@ -1697,9 +1700,7 @@ impl Future for Delay {
 /// `requestAnimationFrame` waits for). Awaited in a loop, it runs once per
 /// frame.
 pub fn next_frame() -> Answer<Instant> {
-    let (answer, action) = super::services::frame();
-    act(action);
-    answer
+    executor().next_frame()
 }
 
 /// Runs `f` once the app has handled every event emitted so far
