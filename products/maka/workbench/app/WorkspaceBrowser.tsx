@@ -128,12 +128,15 @@ import {
 import { sessionStatusCaption } from './sessionStatus';
 import { inlineTitleBar, ownTitleBar, TITLE_BAR_HEIGHT, topChromeBar, windowDrag } from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
+import { holdSidebarHover } from './Workbench';
 
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
   modeSwitch?: (() => JSX.Element) | undefined;
   openComputers?: (() => void) | undefined;
-
+  /** Present while the browser floats on hover over the collapsed sidebar: docks it. */
+  pinSidebar?: (() => void) | undefined;
+  sidebarHover?: ((entered: boolean) => void) | undefined;
   docked(): boolean;
   connectionLost(): boolean;
   browsing: Browsing;
@@ -335,7 +338,7 @@ function branchCaption(session: AgentSession): string {
 }
 
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
-  const titleBarRow = () => inlineTitleBar && props.docked();
+  const titleBarRow = () => inlineTitleBar && (props.docked() || Boolean(props.pinSidebar));
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
     fontSize: fontSizes.body,
@@ -677,6 +680,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const active = sessionDrop.state();
     draggingGroupedSession.set(Boolean(active?.item.groupId));
   });
+  holdSidebarHover(
+    () =>
+      moreFeaturesOpen() ||
+      addingProject() ||
+      Boolean(props.projectActionBusy?.()) ||
+      sessionDrop.state() !== null,
+  );
   const isDropTargetHovered = (id: string) => sessionDrop.hoveredTargetId() === id;
   const activeResolvedDropTarget = computed(() => {
     const target = sessionDrop.state()?.target;
@@ -1041,7 +1051,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </View>
       </If>
       <If when={platform.idiom !== 'terminal' && titleBarRow()}>
-        <SidebarTitleRow toggle={inputAction(props.collapse, props.selected())} />
+        <SidebarTitleRow
+          toggle={inputAction(props.collapse, props.selected())}
+          pin={props.pinSidebar}
+          hover={props.sidebarHover}
+        />
       </If>
       <If when={roomsSwitch()}>{props.modeSwitch?.()}</If>
       <View style={{ gap: platform.idiom === 'terminal' ? 8 : 2 }}>
@@ -2103,6 +2117,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 }
                 if (initialGroup.customGroup) {
                   const customId = initialGroup.customGroup.id;
+                  const menuOpen = signal(false);
+                  holdSidebarHover(menuOpen);
                   const open = () => !collapsed().has(group().key);
                   const afterGroupsSection = () =>
                     rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
@@ -2188,6 +2204,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       offset={4}
                       margin={8}
                       popupStyle={floatingStyle()}
+                      onOpenChange={({ open: next }) => menuOpen.set(next)}
                       trigger={row}
                     >
                       <SessionGroupMenuItems
@@ -2218,6 +2235,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   !pinned && rowIds()[rowIds().indexOf(key()) - 1] === 'section:projects';
                 const projectRow = () => !pinned && showProjectsSection();
                 const groupHeight = pinned ? 28 : 32;
+                const menuOpen = signal(false);
+                holdSidebarHover(menuOpen);
                 const canCreate = () => workspace() !== null && browser.filter() === 'all';
                 const canRename = () =>
                   projectRow() &&
@@ -2377,6 +2396,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     offset={4}
                     margin={8}
                     popupStyle={floatingStyle()}
+                    onOpenChange={({ open: next }) => menuOpen.set(next)}
                     trigger={row}
                   >
                     <ProjectMenuItems
@@ -2428,6 +2448,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               const hovered = signal(false);
               const focusedWithin = signal(false);
               const menuOpen = signal(false);
+              holdSidebarHover(menuOpen);
               const menuItems = () => {
                 const current = session()!;
                 const target = {

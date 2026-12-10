@@ -1020,29 +1020,46 @@ export type BrowserHeader = {
   expanded: boolean;
   hidden: boolean;
   toggle(): void;
+  /** Drives the collapsed sidebar's desktop hover-peek. */
+  sidebarHover?(entered: boolean): void;
   /** A pane beside another closes from its header instead of toggling the browser. */
   close?(): void;
 };
-/** Position the toggle from the window controls in every sidebar state. */
-export function SidebarTitleRow(props: { toggle(): void }) {
+/** Position the toggle from the window controls in every sidebar state. `pin` is set while the
+ * sidebar floats on hover, and pressing the toggle docks it there. */
+export function SidebarTitleRow(props: {
+  toggle(): void;
+  pin?: (() => void) | undefined;
+  hover?: ((entered: boolean) => void) | undefined;
+}) {
   return (
     <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
       {/* TitleBar sits at x=12 inside the sidebar and clears L; match the collapsed header at max(16, L). */}
       <View style={{ paddingLeft: Math.max(0, 16 - Math.max(12, controlsLeft(true))) }}>
-        <SidebarToggle expanded toggle={props.toggle} />
+        <SidebarToggle
+          expanded={!props.pin}
+          toggle={props.pin ?? props.toggle}
+          hover={props.pin ? undefined : props.hover}
+        />
       </View>
     </TitleBar>
   );
 }
 
 /** Shows or hides the session browser; its icon previews the change on hover. */
-export function SidebarToggle(props: { expanded: boolean; toggle(): void }) {
+export function SidebarToggle(props: {
+  expanded: boolean;
+  toggle(): void;
+  hover?: ((entered: boolean) => void) | undefined;
+}) {
   const label = () =>
     props.expanded ? tr('Collapse session browser') : tr('Expand session browser');
   return (
     <Button
       class="group/sidebar-toggle"
       onPress={props.toggle}
+      onMouseEnter={props.hover && (() => props.hover?.(true))}
+      onMouseLeave={props.hover && (() => props.hover?.(false))}
       accessibilityLabel={label()}
       tooltip={textTooltip(label, 'bottom')}
       selected={props.expanded}
@@ -1224,7 +1241,11 @@ export function Header(props: {
       }}
     >
       <If when={toggle()}>
-        <SidebarToggle expanded={props.browser.expanded} toggle={props.browser.toggle} />
+        <SidebarToggle
+          expanded={props.browser.expanded}
+          toggle={props.browser.toggle}
+          hover={props.browser.sidebarHover}
+        />
       </If>
       <If when={!desktop}>
         <Button

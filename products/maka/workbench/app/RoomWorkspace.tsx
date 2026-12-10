@@ -98,6 +98,7 @@ import {
 } from './ui';
 import { inlineTitleBar, topChromeBar } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
+import { holdSidebarHover } from './Workbench';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
 import { sessionIdFromLink } from './skillTokenText';
@@ -607,7 +608,11 @@ export function createRoomWorkspace(options: {
     </>
   );
 
-  const navigationView = (modeSwitch: JSX.Element) => {
+  const navigationView = (
+    modeSwitch: JSX.Element,
+    pin?: () => void,
+    hover?: (entered: boolean) => void,
+  ) => {
     const searchHovered = signal(false);
     const searchFocused = signal(false);
     let searchInput: InputRef | undefined;
@@ -623,8 +628,8 @@ export function createRoomWorkspace(options: {
             gap: 8,
           }}
         >
-          <If when={inlineTitleBar && options.browser().navigationDocked}>
-            <SidebarTitleRow toggle={options.browser().toggle} />
+          <If when={inlineTitleBar && (options.browser().navigationDocked || Boolean(pin))}>
+            <SidebarTitleRow toggle={options.browser().toggle} pin={pin} hover={hover} />
           </If>
           {modeSwitch}
           <View style={{ gap: 2 }}>
@@ -728,67 +733,72 @@ export function createRoomWorkspace(options: {
               />
             </If>
             <Each of={filteredRooms()} key={(session) => session.id}>
-              {(session) => (
-                <ContextMenu
-                  offset={4}
-                  margin={8}
-                  popupStyle={floatingStyle()}
-                  trigger={
-                    <Button
-                      accessibilityLabel={session().title}
-                      selected={selected() === session().id}
-                      onPress={() => void open(session().id)}
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 8,
-                        paddingHorizontal: 8,
-                        height: 36,
-                        borderRadius: radius(8),
-                        backgroundColor: 'transparent',
-                        ...(selected() === session().id ? selectedRowStyle() : {}),
-                      }}
-                      hoverStyle={{
-                        backgroundColor: stateLayer(
-                          selected() === session().id ? 'selected' : 'quiet',
-                        ),
-                      }}
-                      activeStyle={{ backgroundColor: stateLayer('press') }}
-                      focusStyle={quietFocusStyle()}
-                    >
-                      <SidebarRoomGlyph
-                        members={roomMembersMap().get(session().id) ?? []}
-                        pinned={session().pinned}
-                      />
-                      <Text
-                        style={[
-                          {
-                            ...bodyTextStyle,
-                            color: selected() === session().id ? C.text : C.secondary,
-                            flex: 1,
-                            minWidth: 0,
-                          },
-                          { numberOfLines: 1 },
-                        ]}
+              {(session) => {
+                const menuOpen = signal(false);
+                holdSidebarHover(menuOpen);
+                return (
+                  <ContextMenu
+                    offset={4}
+                    margin={8}
+                    popupStyle={floatingStyle()}
+                    onOpenChange={({ open: next }) => menuOpen.set(next)}
+                    trigger={
+                      <Button
+                        accessibilityLabel={session().title}
+                        selected={selected() === session().id}
+                        onPress={() => void open(session().id)}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                          paddingHorizontal: 8,
+                          height: 36,
+                          borderRadius: radius(8),
+                          backgroundColor: 'transparent',
+                          ...(selected() === session().id ? selectedRowStyle() : {}),
+                        }}
+                        hoverStyle={{
+                          backgroundColor: stateLayer(
+                            selected() === session().id ? 'selected' : 'quiet',
+                          ),
+                        }}
+                        activeStyle={{ backgroundColor: stateLayer('press') }}
+                        focusStyle={quietFocusStyle()}
                       >
-                        {session().title}
-                      </Text>
-                      <If when={session().hasUnread && selected() !== session().id}>
-                        <View
-                          style={{
-                            width: 6,
-                            height: 6,
-                            borderRadius: 3,
-                            backgroundColor: C.accent,
-                          }}
+                        <SidebarRoomGlyph
+                          members={roomMembersMap().get(session().id) ?? []}
+                          pinned={session().pinned}
                         />
-                      </If>
-                    </Button>
-                  }
-                >
-                  {roomActions(session())}
-                </ContextMenu>
-              )}
+                        <Text
+                          style={[
+                            {
+                              ...bodyTextStyle,
+                              color: selected() === session().id ? C.text : C.secondary,
+                              flex: 1,
+                              minWidth: 0,
+                            },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {session().title}
+                        </Text>
+                        <If when={session().hasUnread && selected() !== session().id}>
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 3,
+                              backgroundColor: C.accent,
+                            }}
+                          />
+                        </If>
+                      </Button>
+                    }
+                  >
+                    {roomActions(session())}
+                  </ContextMenu>
+                );
+              }}
             </Each>
             <If when={browser.loading()}>
               <View style={{ padding: 12 }}>

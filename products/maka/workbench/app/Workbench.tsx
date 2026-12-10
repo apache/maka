@@ -25,16 +25,19 @@ import {
   keymap,
   safeArea,
   signal,
+  untracked,
   View,
   platform,
   windowSize,
   type JSX,
+  type Signal,
 } from 'nsh';
 import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
-import { C, lineWidth, radius } from './ui';
+import { C, floatingElevation, lineWidth, radius } from './ui';
 import { tr } from './locale';
 import { dialogTop, inlineTitleBar, PANEL_INSET, topChromeBar, windowDrag } from './chrome';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
+import { createSidebarHoverCore } from './sidebarHoverCore';
 
 const CELL = 8;
 const CENTER_DOCK_WIDTH = 72 * CELL;
@@ -94,7 +97,44 @@ export function createPreviewDialog(props: {
   return open;
 }
 
+const SIDEBAR_HOVER_HOLDS_KEY = Symbol.for('maka.workbench.sidebarHoverHolds');
+type GlobalWithSidebarHoverHolds = typeof globalThis & {
+  [SIDEBAR_HOVER_HOLDS_KEY]?: Signal<number>;
+};
+// Plugin views can load their own copy of this module, so the count lives on globalThis where a
+// menu in a plugin's sidebar and the Workbench that floats it both see it.
+const sidebarHoverHolds = (): Signal<number> => {
+  const host = globalThis as GlobalWithSidebarHoverHolds;
+  if (!host[SIDEBAR_HOVER_HOLDS_KEY]) host[SIDEBAR_HOVER_HOLDS_KEY] = signal(0);
+  return host[SIDEBAR_HOVER_HOLDS_KEY]!;
+};
+
+/** Keeps the floating sidebar open while `active`: a menu, popover or drag it started reaches past it. */
+export function holdSidebarHover(active: () => boolean) {
+  if (platform.idiom !== 'desktop') return;
+  effect(() => {
+    if (!active()) return;
+    const holds = sidebarHoverHolds();
+    holds.set(untracked(holds) + 1);
+    return () => holds.set(untracked(holds) - 1);
+  });
+}
+
+export type SidebarHover = { shown(): boolean; hover(entered: boolean): void; close(): void };
+
+/** The collapsed sidebar's hover-peek on the desktop; `null` on touch idioms and terminals. */
+export function createSidebarHover(available: () => boolean): SidebarHover | null {
+  const shown = signal(false);
+  const core = createSidebarHoverCore(platform.idiom, shown.set);
+  if (!core) return null;
+  effect(() => core.setAvailable(available() && !isCompactViewport()));
+  effect(() => core.setHeld(sidebarHoverHolds()() > 0 || hasOpenModalSurface()));
+  cleanup(core.dispose);
+  return { shown, hover: core.hover, close: core.close };
+}
+
 export function Workbench(props: {
+  sidebarHover?: SidebarHover | null;
   expanded(): boolean;
   closeDrawer?(): void;
   previewShown(): boolean;
@@ -103,7 +143,7 @@ export function Workbench(props: {
   floatingComposer?(): JSX.Element | null;
   previewDialog(): boolean;
   closePreview(): void;
-  navigation(): JSX.Element;
+  navigation(peek?: boolean): JSX.Element;
   preview(docked: boolean): JSX.Element;
   /** Stable pane objects keep their mounted conversations through reorder and resize. */
   sides?(): readonly { render(): JSX.Element }[];
@@ -321,6 +361,26 @@ export function Workbench(props: {
               backgroundColor: C.scrim,
             }}
           />
+        </View>
+      </If>
+      <If when={props.sidebarHover?.shown() && !browser() && !fullscreen()}>
+        <View
+          onMouseEnter={() => props.sidebarHover?.hover(true)}
+          onMouseLeave={() => props.sidebarHover?.hover(false)}
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: Math.min(preferredWidth(), available()),
+            backgroundColor: C.chrome,
+            borderRightWidth: lineWidth(),
+            borderRightColor: C.lineSoft,
+            boxShadow: floatingElevation(),
+            overflow: 'hidden',
+          }}
+        >
+          {props.navigation(true)}
         </View>
       </If>
       <If when={props.previewDialog()}>

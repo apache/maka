@@ -2757,6 +2757,7 @@ export function createConversationUi(
     expanded: sidebarShown(),
     hidden: overlay()?.kind === 'sessions' && !foreground,
     toggle: inputAction(toggleSidebar, { sessionId, expanded: sidebarShown() }),
+    sidebarHover: shell()?.sidebarHover,
     close: shell()?.closePane,
   });
   // The bindings above take the same keys first; the menu shows and offers them.
@@ -3103,6 +3104,7 @@ export function createConversationUi(
     },
     close: closeSidebar,
     collapse: (sessionId) => toggleSidebar({ sessionId, expanded: true }),
+    sidebarHover: (entered) => shell()?.sidebarHover?.(entered),
     selectSession: selectBrowsed,
     changeSession: async (action, origin) => {
       if (action.kind === 'fork' && automationsOpen() && automationsLeaveGuard) {
@@ -3373,6 +3375,7 @@ export function createConversationUi(
           sessionId: selected(),
           expanded: sidebarShown(),
         }),
+      hover: (entered) => shell()?.sidebarHover?.(entered),
     },
     appendToDraft(text) {
       const owner = handle();
@@ -3616,6 +3619,7 @@ export function createConversationUi(
           openRooms={input.openRooms}
           modeSwitch={input.modeSwitch}
           openComputers={input.openComputers}
+          pinSidebar={input.pinSidebar}
         />
       );
     },

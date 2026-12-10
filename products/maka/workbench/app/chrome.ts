@@ -101,9 +101,10 @@ export function headerShowsSidebarToggle(browser: {
 export interface TopChromeSidebarTarget {
   shown(): boolean;
   toggle(): void;
+  hover?(entered: boolean): void;
 }
 
-/** Routes the global top chrome bar's sidebar toggle to the active workspace surface. */
+/** Routes the global top chrome bar's sidebar toggle and hover-peek to the active workspace surface. */
 export function createTopChromeSidebar(options: {
   mode(): 'conversations' | 'rooms';
   blocked(): boolean;
@@ -122,6 +123,7 @@ export function createTopChromeSidebar(options: {
       if (options.blocked()) return;
       target().toggle();
     },
+    hover: (entered) => target().hover?.(entered),
   };
 }
 

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text, View, platform } from 'nsh';
+import { Text, View, platform, signal } from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -40,6 +40,7 @@ import {
   quietFocusStyle,
   radius,
 } from './ui';
+import { holdSidebarHover } from './Workbench';
 
 const ROW_HEIGHT = platform.idiom === 'terminal' ? 32 : 34;
 
@@ -95,6 +96,8 @@ export function EnvironmentSwitcher(props: {
   const currentDistro = () => props.activating() ?? props.activeDistro();
   const isWsl = () => currentDistro() !== null;
   const label = () => currentDistro() ?? 'Windows';
+  const menuOpen = signal(false);
+  holdSidebarHover(menuOpen);
 
   return (
     <View style={{ paddingHorizontal: 10, paddingTop: 6, paddingBottom: 2 }}>
@@ -103,6 +106,7 @@ export function EnvironmentSwitcher(props: {
         offset={4}
         margin={8}
         popupStyle={{ ...floatingStyle(), minWidth: 220 }}
+        onOpenChange={({ open }) => menuOpen.set(open)}
         trigger={
           <Button
             testID="environment-switcher"

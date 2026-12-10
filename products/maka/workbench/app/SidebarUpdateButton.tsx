@@ -37,10 +37,12 @@ import {
   fontSizes,
   fontWeights,
 } from './ui';
+import { holdSidebarHover } from './Workbench';
 
 export function SidebarUpdateButton() {
   appUpdater.init();
   const open = signal(false);
+  holdSidebarHover(open);
   let alive = true;
   const setOpen = (next: boolean) => {
     if (!alive) return;

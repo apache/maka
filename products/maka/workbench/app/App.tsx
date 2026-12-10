@@ -92,6 +92,7 @@ import {
 } from './chrome';
 import {
   createPreviewDialog,
+  createSidebarHover,
   Workbench,
   canDockBrowser,
   canDockPreview,
@@ -1603,6 +1604,15 @@ function App(
     toast.dismiss(CONNECTION_TOAST_ID);
   });
   const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
+  const conversationSidebarDocked = () =>
+    sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
+  const sidebarHover = createSidebarHover(
+    () =>
+      !sidebarExpanded() &&
+      canDockBrowser(previewShown(), sideCardBudget()) &&
+      conversationPaneVisible() &&
+      !blocked(),
+  );
   const roomDirectory: RoomDirectory = {
     rootId,
     roots,
@@ -1644,6 +1654,7 @@ function App(
       });
     },
     sidebarShown: sidebarExpanded,
+    ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
     sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
     previewDocked: () =>
       sideCardBudget() > 0 ||
@@ -1686,8 +1697,6 @@ function App(
       shell.openSettings(undefined, 'system-permissions');
     }),
   );
-  const conversationSidebarDocked = () =>
-    sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
   const topChromeSidebar = createTopChromeSidebar({
     mode: workspaceMode,
     blocked,
@@ -1703,6 +1712,7 @@ function App(
     fallback: {
       shown: conversationSidebarDocked,
       toggle: () => sidebarExpanded.set(!sidebarExpanded()),
+      ...(sidebarHover && { hover: sidebarHover.hover }),
     },
   });
   const switchWorkspace = (
@@ -1965,7 +1975,7 @@ function App(
       />,
       (target() ?? currentRoot())?.name,
     );
-  const fleetSidebar = (dialog?: boolean) => (
+  const fleetSidebar = (dialog?: boolean, peek?: boolean) => (
     <RootSidebar
       roots={roots}
       catalog={rootCatalog}
@@ -2025,6 +2035,8 @@ function App(
       }}
       toggle={shell.hideSidebar}
       dialog={dialog}
+      pin={peek ? shell.showSidebar : undefined}
+      hover={sidebarHover?.hover}
     />
   );
   cleanup(
@@ -2080,7 +2092,14 @@ function App(
             </Text>
           </View>
           <If when={!settingsOpened()}>
-            <SidebarToggle expanded={topChromeSidebar.shown()} toggle={topChromeSidebar.toggle} />
+            <SidebarToggle
+              expanded={topChromeSidebar.shown()}
+              toggle={() => {
+                sidebarHover?.close();
+                topChromeSidebar.toggle();
+              }}
+              hover={sidebarHover ? topChromeSidebar.hover : undefined}
+            />
           </If>
           <View style={{ flex: 1, minWidth: 0 }} />
         </View>
@@ -2113,6 +2132,7 @@ function App(
       </If>
       <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'conversations'}>
         <Workbench
+          sidebarHover={sidebarHover}
           expanded={sidebarExpanded}
           closeDrawer={() => sidebarExpanded.set(false)}
           previewShown={previewShown}
@@ -2126,7 +2146,7 @@ function App(
           closePreview={closePreview}
           sides={sides}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
-          navigation={() => (
+          navigation={(peek) => (
             <If
               when={showComputers()}
               else={
@@ -2153,6 +2173,7 @@ function App(
                         openRooms: () => void switchWorkspace('rooms'),
                         modeSwitch,
                         openComputers,
+                        pinSidebar: peek ? shell.showSidebar : undefined,
                       },
                       { loading: () => <SidebarListSkeleton /> },
                     )}
@@ -2160,7 +2181,7 @@ function App(
                 </View>
               }
             >
-              {fleetSidebar()}
+              {fleetSidebar(false, peek)}
             </If>
           )}
           preview={(docked) => (

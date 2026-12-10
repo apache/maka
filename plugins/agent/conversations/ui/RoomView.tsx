@@ -29,6 +29,7 @@ import {
   canDockBrowser,
   canDockPreview,
   createPreviewDialog,
+  createSidebarHover,
   isCompactViewport,
   sidePaneRoom,
 } from '../../../../products/maka/workbench/app/Workbench';
@@ -121,12 +122,22 @@ export function RoomView(props: {
   const navigationFits = () => canDockBrowser(resources.shown());
   const navigationDocked = () => input.sidebarExpanded() && navigationFits();
   const floatingNavigation = signal(false);
+  const sidebarHover = createSidebarHover(
+    () =>
+      !input.sidebarExpanded() &&
+      navigationFits() &&
+      !floatingNavigation() &&
+      input.active() &&
+      input.visible() &&
+      !input.blocked(),
+  );
   const closeNavigation = () => {
     floatingNavigation.set(false);
     if (isCompactViewport()) input.setSidebarExpanded(false);
   };
   const toggleNavigation = () => {
     if (input.blocked() || !input.active() || !input.visible()) return;
+    sidebarHover?.close();
     if (navigationFits() || isCompactViewport()) {
       input.setSidebarExpanded(!input.sidebarExpanded());
     } else {
@@ -183,6 +194,7 @@ export function RoomView(props: {
       expanded: navigationDocked(),
       hidden: !input.visible() || floatingNavigation(),
       toggle: toggleNavigation,
+      ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
     }),
     closeNavigation,
     inspecting: () => sideAgentId(),
@@ -196,6 +208,7 @@ export function RoomView(props: {
     sidebar: {
       shown: () => navigationDocked() || floatingNavigation(),
       toggle: toggleNavigation,
+      ...(sidebarHover && { hover: sidebarHover.hover }),
     },
     async flush() {
       await rooms.flush();
@@ -276,6 +289,7 @@ export function RoomView(props: {
   return (
     <HostProvider value={props.host}>
       <Workbench
+        sidebarHover={sidebarHover}
         expanded={input.sidebarExpanded}
         closeDrawer={closeNavigation}
         previewShown={resources.shown}
@@ -284,7 +298,13 @@ export function RoomView(props: {
         previewDialog={previewDialog}
         closePreview={closePreview}
         sides={sidePanes}
-        navigation={() => rooms.navigation(input.modeSwitch())}
+        navigation={(peek) =>
+          rooms.navigation(
+            input.modeSwitch(),
+            peek ? toggleNavigation : undefined,
+            sidebarHover?.hover,
+          )
+        }
         preview={(docked) => (
           <Each
             of={resources.shown() && resources.sessionId() ? [resources.instance()] : []}

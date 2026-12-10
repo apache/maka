@@ -69,6 +69,7 @@ import {
 } from './sidebarRelativeTime';
 import { errorText, renderText } from './text';
 import { toast } from './toastStore';
+import { holdSidebarHover } from './Workbench';
 import {
   Button,
   C,
@@ -266,6 +267,8 @@ export function RootSidebar(props: {
   local(): void;
   toggle(): void;
   dialog?: boolean;
+  pin?: (() => void) | undefined;
+  hover?: ((entered: boolean) => void) | undefined;
 }) {
   let alive = true;
   const collapsed = signal<Set<string>>(new Set());
@@ -401,6 +404,7 @@ export function RootSidebar(props: {
     const hovered = signal(false);
     const focusedWithin = signal(false);
     const menuOpen = signal(false);
+    holdSidebarHover(menuOpen);
     const isSelected = () =>
       sessionKey(item().ref) === (props.selected() && sessionKey(props.selected()!));
     const canAct = () => !item().mirrored && isRootConnected(item().ref.rootId);
@@ -667,7 +671,7 @@ export function RootSidebar(props: {
       }}
     >
       <If when={inlineTitleBar && !props.dialog}>
-        <SidebarTitleRow toggle={props.toggle} />
+        <SidebarTitleRow toggle={props.toggle} pin={props.pin} hover={props.hover} />
       </If>
 
       <View style={{ gap: 2 }}>
