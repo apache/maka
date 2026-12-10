@@ -4310,5 +4310,22 @@
   "Use actual duration on timeline": "Tatsächliche Dauer auf der Zeitleiste verwenden",
   "Reset timeline zoom": "Zeitleisten-Zoom zurücksetzen",
   "{count} records": "{count} Einträge",
-  "Token usage": "Verbrauch"
+  "Token usage": "Verbrauch",
+  "Export": "Exportieren",
+  "Exporting…": "Wird exportiert…",
+  "Export as Markdown": "Als Markdown exportieren",
+  "Export as plain text": "Als Klartext exportieren",
+  "Copy as image": "Als Bild kopieren",
+  "Save as image": "Als Bild speichern",
+  "Exported Markdown to {path}": "Markdown nach {path} exportiert",
+  "Exported text to {path}": "Text nach {path} exportiert",
+  "Exported Markdown file.": "Markdown-Datei exportiert.",
+  "Exported text file.": "Textdatei exportiert.",
+  "Copied message as image.": "Nachricht als Bild kopiert.",
+  "Saved image to {path}": "Bild unter {path} gespeichert",
+  "No supported browser found to render an image.": "Kein unterstützter Browser zum Erzeugen eines Bildes gefunden.",
+  "No supported browser found to save an image — opened the HTML version in your browser.": "Kein unterstützter Browser zum Speichern eines Bildes gefunden — die HTML-Version wurde im Browser geöffnet.",
+  "Saving as an image requires the desktop app — downloaded an HTML file instead.": "Das Speichern als Bild erfordert die Desktop-App — stattdessen wurde eine HTML-Datei heruntergeladen.",
+  "Copying as an image requires the desktop app.": "Das Kopieren als Bild erfordert die Desktop-App.",
+  "Could not export message.": "Nachricht konnte nicht exportiert werden."
 }

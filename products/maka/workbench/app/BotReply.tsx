@@ -34,6 +34,11 @@ export { BotWorking } from './BotWorking';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
+import {
+  MessageExportButton,
+  MessageExportSubmenu,
+  resolveBotExportMessages,
+} from './MessageExportMenu';
 import { createMessageSelection } from './messageSelection';
 import {
   Button,
@@ -59,6 +64,7 @@ export function BotReply(props: {
   openInvestigation?(sessionId: string): void;
   /** The worker whose finished run this reply reports, when the Turn was started by one. */
   worker?: { title: () => string; exists: () => boolean; open(): void };
+  conversationTitle?: () => string | undefined;
 }) {
   const recordLabel = () => {
     const title = props.worker?.title().trim() ?? '';
@@ -225,6 +231,12 @@ export function BotReply(props: {
                                 {tr('Copy message')}
                               </Text>
                             </MenuItem>
+                            <MessageExportSubmenu
+                              resolveMessages={() =>
+                                resolveBotExportMessages(message(), props.conversationTitle?.())
+                              }
+                              conversationTitle={props.conversationTitle}
+                            />
                             <If when={!!props.quote && !!selection.current()?.trim()}>
                               <MenuItem
                                 accessibilityLabel={tr('Quote selection')}
@@ -283,6 +295,15 @@ export function BotReply(props: {
                     at={message().at}
                     metrics={() => props.metrics!(message().at)}
                     copy={<LocalMessageCopy text={() => message().text} />}
+                    extra={
+                      <MessageExportButton
+                        compact
+                        resolveMessages={() =>
+                          resolveBotExportMessages(message(), props.conversationTitle?.())
+                        }
+                        conversationTitle={props.conversationTitle}
+                      />
+                    }
                   />
                 </View>
               </If>

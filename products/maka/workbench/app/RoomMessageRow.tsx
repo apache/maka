@@ -27,6 +27,7 @@ import { LoadingIndicator } from './Loading';
 import { DayDivider, NewDivider, type DayLabel } from './TimelineDividers';
 import { MarkdownBody } from './MarkdownBody';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
+import { MessageExportSubmenu, resolveRoomExportMessages } from './MessageExportMenu';
 import { createMessageSelection } from './messageSelection';
 import { RoomDeliveryStrip } from './RoomPanels';
 import {
@@ -104,6 +105,7 @@ export function RoomMessageRow(props: {
   onUserScroll(): void;
   /** A message the Host has not posted yet: no actions, and progress in place of the time. */
   sending?: boolean;
+  roomTitle?: () => string | undefined;
 }) {
   const pickerOpen = signal(false);
   const editComposing = signal(false);
@@ -382,6 +384,22 @@ export function RoomMessageRow(props: {
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy message')}</Text>
           </MenuItem>
+        </If>
+        <If
+          when={
+            Boolean(props.message().content.text) || props.message().content.attachments.length > 0
+          }
+        >
+          <MessageExportSubmenu
+            minWidth={168}
+            conversationTitle={props.roomTitle}
+            resolveMessages={() =>
+              resolveRoomExportMessages(props.message(), {
+                resolveSessionName: props.name,
+                roomTitle: props.roomTitle?.(),
+              })
+            }
+          />
         </If>
         <MenuItem
           accessibilityLabel={tr('Edit message')}

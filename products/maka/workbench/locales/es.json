@@ -4310,5 +4310,22 @@
   "Use actual duration on timeline": "Usar duración real en la línea de tiempo",
   "Reset timeline zoom": "Restablecer zoom de la línea de tiempo",
   "{count} records": "{count} registros",
-  "Token usage": "Uso"
+  "Token usage": "Uso",
+  "Export": "Exportar",
+  "Exporting…": "Exportando…",
+  "Export as Markdown": "Exportar como Markdown",
+  "Export as plain text": "Exportar como texto sin formato",
+  "Copy as image": "Copiar como imagen",
+  "Save as image": "Guardar como imagen",
+  "Exported Markdown to {path}": "Markdown exportado en {path}",
+  "Exported text to {path}": "Texto exportado en {path}",
+  "Exported Markdown file.": "Archivo Markdown exportado.",
+  "Exported text file.": "Archivo de texto exportado.",
+  "Copied message as image.": "Mensaje copiado como imagen.",
+  "Saved image to {path}": "Imagen guardada en {path}",
+  "No supported browser found to render an image.": "No se encontró un navegador compatible para generar la imagen.",
+  "No supported browser found to save an image — opened the HTML version in your browser.": "No se encontró un navegador compatible para guardar la imagen; se abrió la versión HTML en tu navegador.",
+  "Saving as an image requires the desktop app — downloaded an HTML file instead.": "Guardar como imagen requiere la aplicación de escritorio; se descargó un archivo HTML en su lugar.",
+  "Copying as an image requires the desktop app.": "Copiar como imagen requiere la aplicación de escritorio.",
+  "Could not export message.": "No se pudo exportar el mensaje."
 }

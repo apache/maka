@@ -80,6 +80,11 @@ import {
   writeClipboardText,
   type OriginalMessage,
 } from './MessageCopy';
+import {
+  MessageExportButton,
+  MessageExportSubmenu,
+  resolveHistoryExportMessages,
+} from './MessageExportMenu';
 import { MessageQuote } from './MessageQuote';
 import { SelectionToolbar } from './SelectionToolbar';
 import type { ImagePreview } from './ImageThumbnail';
@@ -222,6 +227,7 @@ export function MessageRow({
   editMessage,
   messageEditor,
   failureActions,
+  conversationTitle,
 }: {
   item: () => Row;
   compactChat?: boolean;
@@ -274,7 +280,9 @@ export function MessageRow({
   messageEditor?(row: () => Row, ownerKey: () => string): JSX.Element;
   /** An action beside a failure notice. */
   failureActions?(row: () => Row): JSX.Element;
+  conversationTitle?: () => string | undefined;
 }) {
+  const host = useHost();
   const rowKey = (row: Row) => ownerKey?.() ?? messageKey(row);
   return (
     <Each of={[item()]} key={rowKey}>
@@ -624,6 +632,23 @@ export function MessageRow({
             ? () => void writeClipboardText(passage).catch(reportClipboardError)
             : null;
         };
+        const canExport = () => {
+          const current = row();
+          if (current.field !== 'body') return false;
+          if (current.role === 'user') return true;
+          if (current.role === 'assistant') {
+            return Boolean(localQuickReply || replyActions());
+          }
+          return false;
+        };
+        const resolveExport = (current: () => boolean) =>
+          resolveHistoryExportMessages(host, row(), {
+            sessionId,
+            ownerKey: rowKey(row()),
+            through: through(),
+            conversationTitle: conversationTitle?.(),
+            current,
+          });
         const marks = () => (sideMarks && !user() ? sideMarks(row()) : []);
         // The side questions whose passage TextView underlined in the reply.
         const marked = signal<ReadonlySet<string>>(new Set());
@@ -650,6 +675,12 @@ export function MessageRow({
                 />
               )}
             </Each>
+            <If when={canExport()}>
+              <MessageExportSubmenu
+                resolveMessages={resolveExport}
+                conversationTitle={conversationTitle}
+              />
+            </If>
             <If when={compactChat && hasSources?.() && replyActions()}>
               <Item label={tr('Sources')} select={() => openSources?.()} />
             </If>
@@ -780,13 +811,19 @@ export function MessageRow({
                                 <If
                                   when={finalActions}
                                   else={
-                                    <MessageCopy
-                                      row={row}
-                                      ownerKey={() => rowKey(row())}
-                                      sessionId={sessionId}
-                                      through={through}
-                                      menu={menu}
-                                    />
+                                    <>
+                                      <MessageCopy
+                                        row={row}
+                                        ownerKey={() => rowKey(row())}
+                                        sessionId={sessionId}
+                                        through={through}
+                                        menu={menu}
+                                      />
+                                      <MessageExportButton
+                                        resolveMessages={resolveExport}
+                                        conversationTitle={conversationTitle}
+                                      />
+                                    </>
                                   }
                                 >
                                   {finalActions?.(row, () => rowKey(row()), menu, selection)}
@@ -823,6 +860,13 @@ export function MessageRow({
                         <View class={revealed} style={{ marginLeft: compactCopyInset }}>
                           <CompactReplyFooter
                             copy={<LocalMessageCopy text={() => row().text} />}
+                            extra={
+                              <MessageExportButton
+                                compact
+                                resolveMessages={resolveExport}
+                                conversationTitle={conversationTitle}
+                              />
+                            }
                             at={row().timestamp}
                             metrics={() => replyMetrics(row())}
                           />
@@ -1061,6 +1105,11 @@ export function MessageRow({
                               through={through}
                               menu={menu}
                             />
+                            <MessageExportButton
+                              compact={compactChat}
+                              resolveMessages={resolveExport}
+                              conversationTitle={conversationTitle}
+                            />
                             <If when={quoteMessage !== undefined}>
                               <MessageQuote
                                 compact={compactChat}
@@ -1079,6 +1128,11 @@ export function MessageRow({
                         }
                       >
                         <LocalMessageCopy user text={() => row().text} />
+                        <MessageExportButton
+                          compact
+                          resolveMessages={resolveExport}
+                          conversationTitle={conversationTitle}
+                        />
                       </If>
                       {editMessage?.(row, () => rowKey(row()), menu)}
                     </View>

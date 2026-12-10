@@ -4310,5 +4310,22 @@
   "Use actual duration on timeline": "Показывать реальную длительность на шкале",
   "Reset timeline zoom": "Сбросить масштаб шкалы",
   "{count} records": "{count} записей",
-  "Token usage": "Использование"
+  "Token usage": "Использование",
+  "Export": "Экспорт",
+  "Exporting…": "Экспорт…",
+  "Export as Markdown": "Экспортировать в Markdown",
+  "Export as plain text": "Экспортировать как обычный текст",
+  "Copy as image": "Копировать как изображение",
+  "Save as image": "Сохранить как изображение",
+  "Exported Markdown to {path}": "Markdown сохранён в {path}",
+  "Exported text to {path}": "Текст сохранён в {path}",
+  "Exported Markdown file.": "Файл Markdown экспортирован.",
+  "Exported text file.": "Текстовый файл экспортирован.",
+  "Copied message as image.": "Сообщение скопировано как изображение.",
+  "Saved image to {path}": "Изображение сохранено в {path}",
+  "No supported browser found to render an image.": "Не найден поддерживаемый браузер для создания изображения.",
+  "No supported browser found to save an image — opened the HTML version in your browser.": "Не найден поддерживаемый браузер для сохранения изображения — HTML-версия открыта в браузере.",
+  "Saving as an image requires the desktop app — downloaded an HTML file instead.": "Для сохранения в виде изображения требуется настольное приложение — вместо этого загружен HTML-файл.",
+  "Copying as an image requires the desktop app.": "Для копирования в виде изображения требуется настольное приложение.",
+  "Could not export message.": "Не удалось экспортировать сообщение."
 }

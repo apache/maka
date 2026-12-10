@@ -29,6 +29,7 @@ import { sameValue } from '../../../../plugins/shared/value';
 import { sameHistoryRow, type Row } from './history';
 import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import { MessageCopy } from './MessageCopy';
+import { MessageExportButton, resolveHistoryExportMessages } from './MessageExportMenu';
 import { MessageQuote } from './MessageQuote';
 import { forkTitle, type SessionAction } from './sessionLifecycle';
 import type { MessageMenu } from './messageMenu';
@@ -84,6 +85,7 @@ export function FinalActions(props: {
   side?: {
     ask(row: Row, passage: string | null): void;
   };
+  conversationTitle?: () => string | undefined;
 }) {
   const host = useHost();
   const pending = signal(false);
@@ -183,6 +185,22 @@ export function FinalActions(props: {
       menu={props.menu}
     />
   );
+  const exportAction = () => (
+    <MessageExportButton
+      compact={props.compact}
+      disabled={target() === null}
+      conversationTitle={props.conversationTitle}
+      resolveMessages={(current) =>
+        resolveHistoryExportMessages(host, props.row(), {
+          sessionId: props.sessionId,
+          ownerKey: props.ownerKey(),
+          through: props.through(),
+          conversationTitle: props.conversationTitle?.(),
+          current,
+        })
+      }
+    />
+  );
   const quote = () =>
     props.quote ? (
       <MessageQuote
@@ -203,6 +221,7 @@ export function FinalActions(props: {
       <View style={{ maxWidth: '100%' }}>
         <CompactReplyFooter
           copy={copy()}
+          extra={exportAction()}
           at={props.row().timestamp}
           metrics={() => replyMetrics(props.row())}
         />
@@ -235,6 +254,7 @@ export function FinalActions(props: {
         }}
       >
         {copy()}
+        {exportAction()}
         <If when={props.fork !== undefined}>
           <IconButton
             label={tr('Fork from this turn')}

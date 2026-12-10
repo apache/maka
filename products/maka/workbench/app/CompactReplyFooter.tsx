@@ -29,6 +29,7 @@ export const compactCopyInset = -3;
 
 export function CompactReplyFooter(props: {
   copy: JSX.Element;
+  extra?: JSX.Element;
   at?: number;
   metrics(): ReturnType<typeof replyMetrics>;
 }) {
@@ -54,6 +55,7 @@ export function CompactReplyFooter(props: {
       }}
     >
       {props.copy}
+      {props.extra}
       <If when={details()}>
         <Text
           tooltip={textTooltip(() =>

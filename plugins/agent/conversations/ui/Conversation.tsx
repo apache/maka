@@ -6678,6 +6678,7 @@ export function Conversation(props: ConversationProps) {
             };
             return (
               <BotReply
+                conversationTitle={() => title() ?? undefined}
                 bindToc={tocRow?.bindTextView}
                 metrics={
                   props.compact
@@ -6752,6 +6753,7 @@ export function Conversation(props: ConversationProps) {
           return (
             <MessageRow
               item={row}
+              conversationTitle={() => title() ?? undefined}
               compactChat={props.compact}
               beside={props.side}
               bindToc={bindToc}
@@ -6860,6 +6862,7 @@ export function Conversation(props: ConversationProps) {
               finalActions={(row, ownerKey, menu, selection) => (
                 <FinalActions
                   compact={props.compact}
+                  conversationTitle={() => title() ?? undefined}
                   row={row}
                   ownerKey={ownerKey}
                   sessionId={sessionId}

@@ -21,12 +21,14 @@
 
 mod app_icons;
 mod assets;
+mod browser_export;
 mod community;
 mod diagrams;
 mod dictation;
 mod file_search;
 mod files;
 mod links;
+mod message_export;
 mod mutation;
 pub(crate) mod note_assets;
 mod permission_settings;
@@ -2245,6 +2247,28 @@ impl ApplicationHost {
     ) -> Result<JsonValue, String> {
         drop(this);
         note_assets::export_note_document(format, suggested_title, html).await
+    }
+
+    /// Export message text as Markdown (.md) or plain text (.txt) via the native Save dialog.
+    pub async fn export_message_text(
+        this: Instance<Self>,
+        format: String,
+        suggested_title: String,
+        content: String,
+    ) -> Result<JsonValue, String> {
+        drop(this);
+        message_export::export_message_text(format, suggested_title, content).await
+    }
+
+    /// Export a message share card as a 2x full-height PNG file or PNG data URL for clipboard copy.
+    pub async fn export_message_image(
+        this: Instance<Self>,
+        mode: String,
+        suggested_title: String,
+        html: String,
+    ) -> Result<JsonValue, String> {
+        drop(this);
+        message_export::export_message_image(mode, suggested_title, html).await
     }
 
     /// Confirm one Settings mutation with an optional request-local secret resource.
