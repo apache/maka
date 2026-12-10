@@ -2729,6 +2729,10 @@ pub fn contract() -> Contract {
                     method::<FileRead, Option<FileReadPart>>(MethodMode::Subscription),
                 ),
                 (
+                    "readFileRange".into(),
+                    method::<FileRangeRead, FileRangeResult>(MethodMode::Query),
+                ),
+                (
                     "context".into(),
                     method::<ContextRead, ContextReport>(MethodMode::Query),
                 ),

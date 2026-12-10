@@ -79,14 +79,15 @@ impl Directory {
         expose(self.capture_file(path, version, image_only, cancel))
     }
 
-    fn check_read_policy(
+    pub(super) fn check_read_policy(
         &self,
         path: &WorkspacePath,
         policy: Option<&maka_sandbox::filesystem::Compiled>,
     ) -> io::Result<()> {
         if let Some(policy) = policy {
             let relative =
-                gix::path::from_bstring(path.bytes()?).map_err(|_| error("files_invalid_path"))?;
+                gix::path::from_bstring(path.bytes().map_err(|_| error("files_invalid_path"))?)
+                    .map_err(|_| error("files_invalid_path"))?;
             if !policy.access(&self.root_path().join(relative)).can_read() {
                 return Err(error("files_private"));
             }
@@ -238,7 +239,7 @@ impl Directory {
         Ok(canonical)
     }
 
-    fn file_parent(
+    pub(super) fn file_parent(
         &self,
         path: &WorkspacePath,
         cancel: &AtomicBool,
@@ -398,18 +399,18 @@ impl Directory {
     }
 }
 
-fn same_file(left: &Metadata, right: &Metadata) -> bool {
+pub(super) fn same_file(left: &Metadata, right: &Metadata) -> bool {
     left.is_file() && right.is_file() && left.dev() == right.dev() && left.ino() == right.ino()
 }
 
-fn same_version(left: &Metadata, right: &Metadata) -> io::Result<bool> {
+pub(super) fn same_version(left: &Metadata, right: &Metadata) -> io::Result<bool> {
     Ok(same_file(left, right)
         && left.len() == right.len()
         && left.modified()? == right.modified()?
         && left.created().ok() == right.created().ok())
 }
 
-fn time(time: Option<cap_std::time::SystemTime>) -> Option<(u64, u32)> {
+pub(super) fn time(time: Option<cap_std::time::SystemTime>) -> Option<(u64, u32)> {
     time.and_then(|value| value.into_std().duration_since(std::time::UNIX_EPOCH).ok())
         .map(|value| (value.as_secs(), value.subsec_nanos()))
 }

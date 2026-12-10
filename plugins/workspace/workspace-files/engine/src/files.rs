@@ -37,6 +37,11 @@ mod candidates;
 mod fuzzy;
 mod preview;
 pub use preview::{FileCapture, FileContent, FileSnapshot};
+mod range;
+pub use range::{
+    FileRangeCapture, FileRangeSlice, MAX_BINARY_PREVIEW_BYTES, MAX_RANGE_BASE64_BYTES,
+    MAX_RANGE_BYTES,
+};
 
 const PAGE_SIZE: usize = 128;
 const MAX_PAGE_BYTES: usize = 512 * 1024;

@@ -21,12 +21,13 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use maka_capabilities::call::Scope;
-use maka_fs_tools::files::{Directory, FileCapture, Watch};
+use maka_fs_tools::files::{Directory, FileCapture, FileRangeCapture, MAX_RANGE_BYTES, Watch};
 use maka_host_runtime::application::Context;
 use std::{io, path::Path};
 
 // The existing readFile byte quantum also targets path-observation batches.
 const FILE_STREAM_BYTES: usize = 32 * 1024;
+const MAX_SAFE_JSON_OFFSET: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum DraftWorkspace {
@@ -346,6 +347,89 @@ impl Owner {
                     )
                     .await?;
                 Ok(Value::Null)
+            })
+        })
+        .await
+    }
+
+    pub async fn read_file_range(
+        self: &Arc<Self>,
+        input: FileRangeRead,
+        scope: &Scope,
+    ) -> Result<FileRangeResult, String> {
+        require_user_file_client(&scope.identity)?;
+        let limit = usize::try_from(input.limit).map_err(|_| "agent_files_invalid_range")?;
+        if limit == 0 || limit > MAX_RANGE_BYTES || input.offset > MAX_SAFE_JSON_OFFSET {
+            return Err("agent_files_invalid_range".into());
+        }
+        self.resource_work(scope, move |owner, scope| {
+            Box::pin(async move {
+                let (original, directory) = owner
+                    .file_directory(&input.session_id, None, &scope)
+                    .await?;
+                let sandbox = owner
+                    .capture_sandbox(&original, scope.sandbox_floor())
+                    .await?;
+                let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
+                    let version = input.expected_version.as_deref();
+                    match &input.path {
+                        FileReadPath::Workspace(path) => {
+                            let policy = read_policy(&sandbox)?;
+                            directory.read_permitted_file_range(
+                                path,
+                                input.offset,
+                                limit,
+                                version,
+                                policy.as_ref(),
+                                &cancel,
+                            )
+                        }
+                        FileReadPath::External { absolute } => {
+                            require_local_preview_workspace(&sandbox)?;
+                            Directory::read_external_file_range(
+                                Path::new(absolute),
+                                input.offset,
+                                limit,
+                                version,
+                                &cancel,
+                            )
+                        }
+                    }
+                    .map_err(file_failure)
+                })
+                .await;
+                owner
+                    .check_file_session(&input.session_id, &original, &scope)
+                    .await?;
+                Ok(match capture? {
+                    FileRangeCapture::Ready(slice) => FileRangeResult::Ready {
+                        data_base64: STANDARD.encode(&slice.data),
+                        offset: slice.offset,
+                        bytes_read: slice.bytes_read,
+                        total_bytes: slice.total_bytes,
+                        eof: slice.eof,
+                        version: slice.version,
+                        mime_type: slice.mime_type,
+                    },
+                    FileRangeCapture::VersionMismatch {
+                        current_version,
+                        total_bytes,
+                    } => FileRangeResult::VersionMismatch {
+                        current_version,
+                        total_bytes,
+                    },
+                    FileRangeCapture::Absent => FileRangeResult::Absent,
+                    FileRangeCapture::Unsupported { file_kind } => {
+                        FileRangeResult::Unsupported { file_kind }
+                    }
+                    FileRangeCapture::TooLarge {
+                        total_bytes,
+                        max_bytes,
+                    } => FileRangeResult::TooLarge {
+                        total_bytes,
+                        max_bytes,
+                    },
+                })
             })
         })
         .await
@@ -890,15 +974,709 @@ fn file_failure(error: io::Error) -> String {
     let cause = match error.to_string().as_str() {
         "files_invalid_path" => "agent_files_invalid_path",
         "files_invalid_cursor" => "agent_files_invalid_cursor",
+        "files_invalid_range" => "agent_files_invalid_range",
         "files_private" => "agent_files_private",
         "files_changed" => "agent_files_changed",
         "files_cancelled" => "agent_files_cancelled",
         "files_watch_unavailable" => "agent_files_watch_unavailable",
         _ => "agent_files_unavailable",
     };
+
     if cause != "agent_files_cancelled" {
         tracing::warn!(stage = "files_read", cause, io_kind = ?error.kind(),
             os_code = error.raw_os_error(), "Workspace file observation failed");
     }
     cause.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::durable::RunId;
+    use maka_capabilities::call::Identity;
+    use maka_event_log::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner},
+    };
+    use maka_host_runtime::application::{
+        Attachments, NativeActivation, NativeRegistry, NativeRequest, NativeServices,
+        host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+    };
+    use maka_packages::Package;
+    use maka_plugin_core::{
+        contract::{Availability, Cardinality, Export, Import},
+        operation::{OperationOutcome, OperationResult, Receipt},
+        package::{Declaration, EntryDeclaration, Implementation},
+    };
+    use serde_json::json;
+    use std::io::Write as _;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    fn test_pkg(id: &str, declaration: Declaration) -> Package {
+        let manifest = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "displayName": id,
+            "description": "test",
+            "application": declaration,
+        });
+        let files = BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )]);
+        Package::new(files).expect("test package")
+    }
+
+    fn returned_result(
+        reply: &maka_plugin_core::operation::OperationReply,
+    ) -> Result<Value, String> {
+        match &reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => Ok(value.clone()),
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Failure { diagnostic },
+                    },
+                ..
+            } => Err(diagnostic.clone()),
+            other => panic!("unexpected operation receipt: {other:?}"),
+        }
+    }
+
+    struct FileRangeFixture {
+        _dir: tempfile::TempDir,
+        ws_dir: std::path::PathBuf,
+        outside_dir: std::path::PathBuf,
+        _host: Arc<Host>,
+        services: NativeServices,
+    }
+
+    impl FileRangeFixture {
+        async fn start() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ws_dir = dir.path().join("ws");
+            let outside_dir = dir.path().join("outside");
+            std::fs::create_dir_all(&ws_dir).expect("create workspace");
+            std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+            let root = Arc::new(
+                RootOwner::create(
+                    &dir.path().join("root"),
+                    &RootNamespaces {
+                        ownership: dir.path().join("ownership"),
+                        control: dir.path().join("control"),
+                    },
+                )
+                .expect("create root"),
+            );
+
+            let mut migrations = ROOT_MIGRATIONS.to_vec();
+            migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+            let store = Arc::new(
+                RootStore::open(root, &migrations)
+                    .await
+                    .expect("open store"),
+            );
+            let data = store.data_writer().expect("data writer");
+            let state = maka_agent_state::Store::new(
+                data.clone(),
+                maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+            )
+            .expect("agent state");
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+            let mut native = NativeRegistry::default();
+            crate::provide(
+                &mut native,
+                Arc::new(maka_providers::catalog::Catalog::new(
+                    maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+                )),
+                state,
+                std::env::current_exe().expect("current exe"),
+            )
+            .expect("provide agent");
+            native
+                .insert(
+                    "test.gateway".into(),
+                    Arc::new(move |ctx, _| {
+                        let tx = tx.clone();
+                        Box::pin(async move {
+                            if let Some(sender) = tx.lock().await.take() {
+                                let _ = sender.send(ctx.services());
+                            }
+                            NativeActivation {
+                                exports: Ok(BTreeMap::new()),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert gateway");
+
+            let agent_pkg = test_pkg(
+                "test.agent",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: crate::IMPLEMENTATION.into(),
+                        },
+                        configuration: crate::configuration_schema().into(),
+                        imports: BTreeMap::new(),
+                        exports: BTreeMap::from([(
+                            crate::EXPORT.into(),
+                            Export {
+                                contract: crate::contract(),
+                                availability: Availability::Required,
+                            },
+                        )]),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+            let gateway_pkg = test_pkg(
+                "test.gateway",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: "test.gateway".into(),
+                        },
+                        configuration: json!({"type": "object"}).into(),
+                        imports: BTreeMap::from([(
+                            "agent".into(),
+                            Import {
+                                contract: crate::contract(),
+                                cardinality: Cardinality::One,
+                            },
+                        )]),
+                        exports: BTreeMap::new(),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+
+            let deployment = Uuid::new_v4();
+            let gateway_key = Uuid::from_u128(1);
+            let source = store
+                .commit_application(
+                    deployment,
+                    0,
+                    serde_json::from_value(json!({
+                        "instances": {
+                            "agent": {
+                                "key": Uuid::from_u128(2),
+                                "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                                "usePackage": "host",
+                                "configuration": {
+                                    "values": {
+                                        "permissions": {
+                                            "access": "read_only",
+                                            "requestPermissions": false
+                                        },
+                                        "tools": []
+                                    }
+                                }
+                            },
+                            "gateway": {
+                                "key": gateway_key,
+                                "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                                "usePackage": "host",
+                                "bindings": {
+                                    "agent": [{"kind": "instance", "path": ["agent"], "export": crate::EXPORT}]
+                                }
+                            }
+                        }
+                    }))
+                    .expect("application spec"),
+                    vec![],
+                    vec![agent_pkg, gateway_pkg],
+                )
+                .await
+                .expect("commit application");
+
+            let configuration = HostConfiguration::PublicHost {
+                endpoints: serde_json::from_value(json!({
+                    "agent": {
+                        "consumer": [gateway_key],
+                        "import": "agent",
+                        "grant": {
+                            "methods": ["create", "readFileRange"],
+                            "recovery": false
+                        }
+                    }
+                }))
+                .expect("endpoints"),
+                product_methods: Default::default(),
+            };
+            store
+                .select_committed_application_launch(
+                    source,
+                    serde_json::to_value(&configuration).expect("host config json"),
+                )
+                .await
+                .expect("select launch");
+
+            let host = Host::open_with_options(
+                store.clone(),
+                deployment,
+                native,
+                None,
+                configuration,
+                Options {
+                    lifecycle_mode: LifecycleMode::Ephemeral,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open host");
+
+            let services = rx.await.expect("gateway services");
+            Self {
+                _dir: dir,
+                ws_dir,
+                outside_dir,
+                _host: host,
+                services,
+            }
+        }
+
+        fn native_req(&self) -> NativeRequest {
+            self.services
+                .request(Identity::Native, CancellationToken::new())
+                .expect("native request")
+        }
+
+        fn remote_req(&self) -> NativeRequest {
+            self.services
+                .request(
+                    Identity::Remote {
+                        request_id: Uuid::new_v4(),
+                    },
+                    CancellationToken::new(),
+                )
+                .expect("remote request")
+        }
+
+        fn agent_req(&self, session_id: &str) -> NativeRequest {
+            self.services
+                .request(
+                    Identity::Agent {
+                        execution: ExecutionIdentity {
+                            session_id: session_id.into(),
+                            turn_id: "turn-1".into(),
+                            run_id: RunId::new(),
+                        },
+                        operation_id: Some("op-1".into()),
+                    },
+                    CancellationToken::new(),
+                )
+                .expect("agent request")
+        }
+
+        async fn query(
+            &self,
+            req: &NativeRequest,
+            method: &str,
+            input: Value,
+        ) -> Result<Value, String> {
+            req.call("agent", 0, method.into(), input, Attachments::new())
+                .map_err(|error| error.to_string())?
+                .await
+                .map_err(|error| error.to_string())
+        }
+
+        async fn create_session(&self) -> String {
+            let user = self.remote_req();
+            let reply = user
+                .mutate(
+                    "agent",
+                    0,
+                    "create".into(),
+                    json!({
+                        "title": "file-range-test",
+                        "automaticTitle": false,
+                        "labels": [],
+                        "tools": [],
+                        "workspace": { "kind": "directory", "path": self.ws_dir.to_string_lossy() }
+                    }),
+                    Uuid::new_v4(),
+                    json!({}),
+                    Attachments::new(),
+                )
+                .expect("create call")
+                .await
+                .expect("create reply");
+            let created = returned_result(&reply).expect("created session");
+            assert_eq!(created["kind"], "created", "{created}");
+            created["session"]["id"]
+                .as_str()
+                .expect("session id")
+                .to_owned()
+        }
+    }
+
+    fn ws_path(rel: &str) -> Value {
+        json!({ "bytesBase64": STANDARD.encode(rel.as_bytes()) })
+    }
+
+    #[tokio::test]
+    async fn read_file_range_rpc_streams_chunks_verifies_version_and_mime() {
+        let fx = FileRangeFixture::start().await;
+        let session_id = fx.create_session().await;
+
+        let pdf_bytes: Vec<u8> = b"%PDF-1.7\n"
+            .iter()
+            .copied()
+            .chain((0..1500_u16).flat_map(u16::to_le_bytes))
+            .collect();
+        std::fs::write(fx.ws_dir.join("sample.pdf"), &pdf_bytes).expect("write pdf");
+        std::fs::write(fx.ws_dir.join("opaque.bin"), [0xde, 0xad, 0xbe, 0xef]).expect("write bin");
+        let ext_pdf = fx.outside_dir.join("external.pdf");
+        std::fs::write(&ext_pdf, b"%PDF-1.7\nexternal-preview").expect("write external pdf");
+
+        // Chunked sequential read using alternating Native and Remote user identities.
+        let mut collected = Vec::new();
+        let mut offset = 0_u64;
+        let mut version: Option<String> = None;
+        let mut step = 0_usize;
+        loop {
+            let req = if step.is_multiple_of(2) {
+                fx.native_req()
+            } else {
+                fx.remote_req()
+            };
+            step += 1;
+            let mut input = json!({
+                "sessionId": session_id,
+                "path": ws_path("sample.pdf"),
+                "offset": offset,
+                "limit": 700,
+            });
+            if let Some(ref v) = version {
+                input["expectedVersion"] = json!(v);
+            }
+            let raw = fx
+                .query(&req, "readFileRange", input)
+                .await
+                .expect("readFileRange ok");
+            let result: FileRangeResult = serde_json::from_value(raw).expect("decode result");
+            let FileRangeResult::Ready {
+                data_base64,
+                offset: got_offset,
+                bytes_read,
+                total_bytes,
+                eof,
+                version: got_version,
+                mime_type,
+            } = result
+            else {
+                panic!("expected Ready, got {result:?}");
+            };
+            assert_eq!(got_offset, offset);
+            assert_eq!(total_bytes, pdf_bytes.len() as u64);
+            assert_eq!(mime_type, "application/pdf");
+            let chunk = STANDARD.decode(&data_base64).expect("decode base64");
+            assert_eq!(chunk.len() as u64, bytes_read);
+            if let Some(ref expected) = version {
+                assert_eq!(&got_version, expected);
+            } else {
+                version = Some(got_version);
+            }
+            collected.extend_from_slice(&chunk);
+            offset += bytes_read;
+            if eof {
+                break;
+            }
+        }
+        assert_eq!(collected, pdf_bytes);
+
+        // Reading at offset >= total_bytes returns empty payload with eof=true and consistent MIME.
+        let past_raw = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("sample.pdf"),
+                    "offset": pdf_bytes.len() as u64 + 10,
+                    "limit": 128,
+                    "expectedVersion": version,
+                }),
+            )
+            .await
+            .expect("past EOF read ok");
+        let past: FileRangeResult = serde_json::from_value(past_raw).expect("decode past EOF");
+        match past {
+            FileRangeResult::Ready {
+                data_base64,
+                bytes_read,
+                eof,
+                mime_type,
+                ..
+            } => {
+                assert!(data_base64.is_empty());
+                assert_eq!(bytes_read, 0);
+                assert!(eof);
+                assert_eq!(mime_type, "application/pdf");
+            }
+            other => panic!("expected Ready at EOF, got {other:?}"),
+        }
+
+        // Modifying the file triggers VersionMismatch on subsequent range request.
+        let updated_pdf = b"%PDF-1.7\nupdated-document-contents-v2";
+        std::fs::write(fx.ws_dir.join("sample.pdf"), updated_pdf).expect("modify pdf");
+        let mismatch_raw = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("sample.pdf"),
+                    "offset": 0,
+                    "limit": 64,
+                    "expectedVersion": version,
+                }),
+            )
+            .await
+            .expect("mismatch read returns structured variant");
+        let mismatch: FileRangeResult =
+            serde_json::from_value(mismatch_raw).expect("decode mismatch");
+        match mismatch {
+            FileRangeResult::VersionMismatch {
+                current_version,
+                total_bytes,
+            } => {
+                assert_ne!(Some(current_version), version);
+                assert_eq!(total_bytes, updated_pdf.len() as u64);
+            }
+            other => panic!("expected VersionMismatch, got {other:?}"),
+        }
+
+        // Unknown binary falls back to application/octet-stream.
+        let bin_raw = fx
+            .query(
+                &fx.native_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("opaque.bin"),
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .expect("opaque bin ok");
+        let bin: FileRangeResult = serde_json::from_value(bin_raw).expect("decode bin");
+        match bin {
+            FileRangeResult::Ready { mime_type, eof, .. } => {
+                assert_eq!(mime_type, "application/octet-stream");
+                assert!(eof);
+            }
+            other => panic!("expected Ready for bin, got {other:?}"),
+        }
+
+        // External file path works on local workspaces.
+        let ext_raw = fx
+            .query(
+                &fx.native_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_id,
+                    "path": { "absolute": ext_pdf.to_string_lossy() },
+                    "offset": 9,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .expect("external read ok");
+        let ext: FileRangeResult = serde_json::from_value(ext_raw).expect("decode external");
+        match ext {
+            FileRangeResult::Ready {
+                data_base64,
+                mime_type,
+                eof,
+                ..
+            } => {
+                assert_eq!(STANDARD.decode(&data_base64).unwrap(), b"external-preview");
+                assert_eq!(mime_type, "application/pdf");
+                assert!(eof);
+            }
+            other => panic!("expected Ready for external pdf, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_file_range_rpc_enforces_security_auth_and_error_boundaries() {
+        let fx = FileRangeFixture::start().await;
+        let session_id = fx.create_session().await;
+
+        std::fs::write(fx.ws_dir.join("ok.pdf"), b"%PDF-1.7\nbody").expect("write ok");
+        std::fs::create_dir(fx.ws_dir.join("folder")).expect("create folder");
+        let outside_secret = fx.outside_dir.join("secret.pdf");
+        std::fs::write(&outside_secret, b"%PDF-1.7\nsecret").expect("write secret");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, fx.ws_dir.join("escape.pdf"))
+            .expect("create escape symlink");
+
+        // Sparse file > 64 MiB returns TooLarge.
+        {
+            let mut huge = std::fs::File::create(fx.ws_dir.join("huge.pdf")).expect("create huge");
+            huge.write_all(b"%PDF-1.7\n").expect("write header");
+            huge.set_len(MAX_BINARY_PREVIEW_BYTES + 1)
+                .expect("set sparse len");
+        }
+
+        // Unauthorized caller (Agent identity) must be rejected.
+        let agent_err = fx
+            .query(
+                &fx.agent_req(&session_id),
+                "readFileRange",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("ok.pdf"),
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            agent_err.contains("user client"),
+            "expected user client authorization failure, got: {agent_err}"
+        );
+
+        // Invalid limits (0 and > MAX_RANGE_BYTES) are rejected.
+        for bad_limit in [0_u64, (MAX_RANGE_BYTES as u64) + 1] {
+            let err = fx
+                .query(
+                    &fx.remote_req(),
+                    "readFileRange",
+                    json!({
+                        "sessionId": session_id,
+                        "path": ws_path("ok.pdf"),
+                        "offset": 0,
+                        "limit": bad_limit,
+                    }),
+                )
+                .await;
+            assert!(err.is_err(), "expected limit={bad_limit} to fail");
+        }
+
+        // Path traversal is rejected.
+        let traversal = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("../outside/secret.pdf"),
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(traversal, "agent_files_invalid_path");
+
+        // Symlink escape inside workspace returns Unsupported(Symlink).
+        #[cfg(unix)]
+        {
+            let link_raw = fx
+                .query(
+                    &fx.remote_req(),
+                    "readFileRange",
+                    json!({
+                        "sessionId": session_id,
+                        "path": ws_path("escape.pdf"),
+                        "offset": 0,
+                        "limit": 64,
+                    }),
+                )
+                .await
+                .expect("symlink returns structured Unsupported");
+            assert_eq!(
+                serde_json::from_value::<FileRangeResult>(link_raw).unwrap(),
+                FileRangeResult::Unsupported {
+                    file_kind: FileKind::Symlink,
+                }
+            );
+        }
+
+        // Absent, Directory, and TooLarge structured outcomes.
+        let absent_raw = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("missing.pdf"),
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .expect("absent ok");
+        assert_eq!(
+            serde_json::from_value::<FileRangeResult>(absent_raw).unwrap(),
+            FileRangeResult::Absent
+        );
+
+        let dir_raw = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("folder"),
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .expect("dir ok");
+        assert_eq!(
+            serde_json::from_value::<FileRangeResult>(dir_raw).unwrap(),
+            FileRangeResult::Unsupported {
+                file_kind: FileKind::Directory,
+            }
+        );
+
+        let huge_raw = fx
+            .query(
+                &fx.remote_req(),
+                "readFileRange",
+                json!({
+                    "sessionId": session_id,
+                    "path": ws_path("huge.pdf"),
+                    "offset": 0,
+                    "limit": 64,
+                }),
+            )
+            .await
+            .expect("too large ok");
+        assert_eq!(
+            serde_json::from_value::<FileRangeResult>(huge_raw).unwrap(),
+            FileRangeResult::TooLarge {
+                total_bytes: MAX_BINARY_PREVIEW_BYTES + 1,
+                max_bytes: MAX_BINARY_PREVIEW_BYTES,
+            }
+        );
+
+        // External sandbox guard rejects remote/external workspaces for external paths & read_policy.
+        let external_sandbox = maka_sandbox::Sandbox::External {
+            network: maka_sandbox::Network::Denied,
+        };
+        assert!(require_local_preview_workspace(&external_sandbox).is_err());
+        assert!(read_policy(&external_sandbox).is_err());
+    }
 }
