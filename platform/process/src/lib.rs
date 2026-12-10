@@ -28,6 +28,8 @@ mod directory;
 mod environment;
 pub mod isolated;
 pub mod lifetime;
+#[cfg(unix)]
+pub mod login_path;
 pub mod pipe;
 pub use command::Command;
 #[cfg(target_os = "linux")]

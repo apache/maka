@@ -19,6 +19,51 @@
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn wsl_stdio_starts_host_with_the_login_shell_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut fixture = CandidateFixture::new(directory.path().join("root"));
+    let shell = directory.path().join("login-shell");
+    let expected_path = "/from-login-shell:/usr/bin:/bin";
+    fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\nexport PATH='{expected_path}'\nexport MAKA_PROFILE_TEST=private\nexec /bin/sh -c \"$4\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+
+    fixture.child = Some(
+        Command::new(crate::maka_executable())
+            .arg(maka_wsl_bridge::HELPER)
+            .arg(&fixture.root)
+            .env("SHELL", shell)
+            .env_remove("TERM")
+            .env_remove("COLORTERM")
+            .env_remove("MAKA_SKIP_SHELL_ENV")
+            .env_remove("MAKA_PROFILE_TEST")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    fixture.wait_for_registration();
+    let discovery = discovery::read(&fixture.root).unwrap();
+    let environment = fs::read(format!("/proc/{}/environ", discovery.pid.get())).unwrap();
+    let mut entries = environment.split(|&byte| byte == 0);
+    assert_eq!(
+        entries
+            .clone()
+            .find_map(|entry| entry.strip_prefix(b"PATH=")),
+        Some(expected_path.as_bytes())
+    );
+    assert!(!entries.any(|entry| entry.starts_with(b"MAKA_PROFILE_TEST=")));
+}
+
 #[test]
 fn host_logs_reads_captured_stderr_without_an_installed_deployment() {
     use base64::Engine;

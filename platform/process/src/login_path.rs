@@ -48,7 +48,7 @@ pub fn resolve() -> Option<OsString> {
     match capture(&shell, DEFAULT_TIMEOUT) {
         Ok(path) => Some(path),
         Err(error) => {
-            eprintln!("maka-desktop-shell: login shell PATH: {error}");
+            eprintln!("maka: login shell PATH: {error}");
             None
         }
     }
