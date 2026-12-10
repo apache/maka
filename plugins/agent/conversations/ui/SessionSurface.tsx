@@ -1777,15 +1777,20 @@ export function createConversationUi(
     selected() === context.sessionId &&
     (context.sessionId === null || handle()?.sessionId === context.sessionId) &&
     (context.instance === null ? overlay() === null : closeOverlay(context.instance));
-  const interrupt = createTerminalInterrupt({
-    session: handle,
-    blocked: () => overlay() !== null || !(shell()?.visible() ?? false),
-    report,
-    dismissOverlay: () => {
-      const current = overlay();
-      return current !== null ? closeOverlay(current.instance) : (shell()?.dismissRoute() ?? false);
-    },
-  });
+  const terminalInterrupt =
+    platform.idiom === 'terminal'
+      ? createTerminalInterrupt({
+          session: handle,
+          blocked: () => overlay() !== null || !(shell()?.visible() ?? false),
+          report,
+          dismissOverlay: () => {
+            const current = overlay();
+            return current !== null
+              ? closeOverlay(current.instance)
+              : (shell()?.dismissRoute() ?? false);
+          },
+        })
+      : null;
   const commandSessions = (context: ActionContext) => {
     if (closeCommand(context)) open({ kind: 'search', sessionId: context.sessionId });
   };
@@ -2514,7 +2519,11 @@ export function createConversationUi(
   });
   const bindKeys = (input?: ComposerFocusHandle, into?: (() => void)[]) => {
     if (input) {
-      unbindEditorKeys.push(input.bindKey('ctrl+c', interrupt.interrupt, { fallback: true }));
+      if (terminalInterrupt) {
+        unbindEditorKeys.push(
+          input.bindKey('ctrl+c', terminalInterrupt.interrupt, { fallback: true }),
+        );
+      }
       unbindEditorKeys.push(
         input.bindKey('mod+[', () => {
           if (overlay() === null) handle()?.stepSibling?.(-1);
@@ -4780,7 +4789,7 @@ export function createConversationUi(
                 );
               }}
             </Each>
-            <TerminalInterrupt state={interrupt} />
+            {terminalInterrupt && <TerminalInterrupt state={terminalInterrupt} />}
           </View>
         </viewRuntimeContext.Provider>
       );
