@@ -366,7 +366,11 @@ pub(super) async fn control(
         };
         let response = client.local_owner_control(request).await?;
         match response {
-            Response::RemoteAccessStatus(value) => to_value(value?),
+            Response::RemoteAccessStatus(value) => {
+                let mut status = to_value(value?)?;
+                status["localComputerName"] = default_host_name().into();
+                Ok(status)
+            }
             Response::RemoteAccessUpdated(value) => to_value(value?),
             Response::BuiltinServerStatus(value) | Response::BuiltinServerUpdated(value) => {
                 to_value(value?)
