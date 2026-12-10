@@ -64,6 +64,7 @@ import {
   quietHoverStyle,
   radius,
   raisedShadow,
+  controlShadow,
   sheetStyle,
   stateLayer,
   textTooltip,
@@ -735,7 +736,7 @@ const fieldStyle = (disabled?: boolean, error?: boolean) => ({
   borderRadius: inputBorderRadius(),
   paddingHorizontal: terminal ? 0 : 10,
   paddingVertical: terminal ? 0 : 4,
-  ...raisedShadow(),
+  ...controlShadow(),
 });
 
 /** Two or three short choices shown side by side; each is a button named by its title. */
@@ -930,7 +931,7 @@ export function SettingsSearch(props: {
         borderWidth: lineWidth(),
         borderColor: focused() ? ink(isDark() ? 0.32 : 0.24) : C.line,
         borderRadius: inputBorderRadius(),
-        ...raisedShadow(),
+        ...controlShadow(),
         ...interactiveTransition(),
         ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
@@ -1100,7 +1101,7 @@ export function SettingsInput(props: {
                     borderWidth: lineWidth(),
                     borderColor: props.error ? C.danger : focused() ? C.accent : C.line,
                     borderRadius: inputBorderRadius(),
-                    ...raisedShadow(),
+                    ...controlShadow(),
                   }
             }
           >

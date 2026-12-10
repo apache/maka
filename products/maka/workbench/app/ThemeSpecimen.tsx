@@ -39,7 +39,7 @@ import {
  * every color but the warning and every part of the shape. */
 export function Specimen(props: { look(): Look | null; dark?: boolean }) {
   const C = lookColors(props.look, props.dark);
-  const { radius, lineWidth, letterSpacing, raisedShadow } = lookShape(props.look, props.dark);
+  const { radius, lineWidth, letterSpacing, controlShadow } = lookShape(props.look, props.dark);
   const { sheetElevation } = lookDepth(props.look, props.dark);
   const sampleTextStyle = () => ({
     ...secondaryTextStyle,
@@ -103,7 +103,7 @@ export function Specimen(props: { look(): Look | null; dark?: boolean }) {
               paddingVertical: 6,
               borderRadius: radius(PILL),
               backgroundColor: C.action,
-              ...raisedShadow(),
+              ...controlShadow(),
             }}
           >
             {line(tr('Send'), C.onAction, { fontWeight: fontWeights.medium })}
@@ -124,7 +124,7 @@ const alphaHex = (alpha: number) =>
  * the composer with a menu open over it, then a switch and a focused button. */
 export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
   const C = lookColors(props.look, props.dark);
-  const { radius, lineWidth, letterSpacing, raisedShadow } = lookShape(props.look, props.dark);
+  const { radius, lineWidth, letterSpacing, controlShadow } = lookShape(props.look, props.dark);
   const { sheetElevation, floatingElevation, raisedControlStyle, fieldHighlight } = lookDepth(
     props.look,
     props.dark,
@@ -434,7 +434,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
             paddingVertical: 5,
             borderRadius: radius(PILL),
             backgroundColor: C.action,
-            ...raisedShadow(),
+            ...controlShadow(),
             outlineStyle: 'solid',
             outlineWidth: 2,
             outlineOffset: 2,

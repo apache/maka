@@ -224,9 +224,15 @@ export function lookShape(look: () => Look | null, dark?: boolean) {
       const value = shaped();
       return value ? shapeValue(value, 'letter-spacing') : 0;
     },
-    /** The shadow under a field, a primary button or a card: a style to spread, empty for none. */
+    /** The shadow under a card, a message or the composer: a style to spread, empty for none. */
     raisedShadow: () => {
       const shadow = shadowOf(1);
+      return shadow ? { boxShadow: shadow } : {};
+    },
+    /** The shadow under a control (a button, a field, a switch): the raised one at half its offset
+     * and blur, so a small control keeps its shape. */
+    controlShadow: () => {
+      const shadow = shadowOf(0.5);
       return shadow ? { boxShadow: shadow } : {};
     },
     /** The shadow under what floats: the look's, farther and wider, or `builtIn` where it has none. */
@@ -234,9 +240,8 @@ export function lookShape(look: () => Look | null, dark?: boolean) {
   };
 }
 /** The shape of the look in effect. */
-export const { radius, lineWidth, letterSpacing, raisedShadow, floatingShadow } = lookShape(() =>
-  appearance.look(),
-);
+export const { radius, lineWidth, letterSpacing, raisedShadow, controlShadow, floatingShadow } =
+  lookShape(() => appearance.look());
 type Tone = keyof typeof DARK;
 // The desktop window's regions. The sidebar (`chrome`) and the content `panel` are the canvas; the
 // panel is framed by a line. On the panel, a container (a message, a tool's card, the composer's
@@ -568,7 +573,7 @@ export const swatchFocusStyle = () =>
  * `dark` names; terminals draw none. */
 export function lookDepth(look: () => Look | null, dark?: boolean) {
   const colors = lookColors(look, dark);
-  const { raisedShadow, floatingShadow } = lookShape(look, dark);
+  const { raisedShadow, controlShadow, floatingShadow } = lookShape(look, dark);
   const terminal = platform.idiom === 'terminal';
   const elevation = () => lookElevation(look());
   const darkInk = () => darkBackground(colors.background);
@@ -610,7 +615,7 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
       const value = look();
       const high = !!value && lookChoice(value, 'contrast') === 'high';
       const ring = `inset 0 0 0 1px ${high ? colors.line : inked(0.07)}`;
-      const own = raisedShadow();
+      const own = controlShadow();
       const boxShadow =
         'boxShadow' in own
           ? `${ring}, ${own.boxShadow}`
@@ -866,7 +871,7 @@ export function ActionButton(props: {
         gap: 6,
         flexShrink: 0,
         backgroundColor: primaryFill() ? C.action : quiet() ? undefined : C.cardRaised,
-        ...(primaryFill() ? raisedShadow() : {}),
+        ...(primaryFill() ? controlShadow() : {}),
         // A segment's selected choice: the white key of a segmented control.
         ...(segment() ? raisedControlStyle() : {}),
         ...props.style,

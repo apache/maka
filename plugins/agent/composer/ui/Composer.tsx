@@ -29,7 +29,7 @@ import {
   lineWidth,
   PILL,
   radius,
-  raisedShadow,
+  controlShadow,
   textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
@@ -570,7 +570,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         ...composerIconSlot,
         backgroundColor: C.action,
         borderRadius: radius(PILL),
-        ...raisedShadow(),
+        ...controlShadow(),
       }}
       hoverStyle={{ backgroundColor: C.actionHover }}
       focusVisibleStyle={actionFocusStyle()}
