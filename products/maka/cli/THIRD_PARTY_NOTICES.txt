@@ -659,7 +659,7 @@ thiserror-impl@1.0.69 (MIT OR Apache-2.0); authors declared by package: David To
 thiserror-impl@2.0.21 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 thiserror@1.0.69 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 thiserror@2.0.21 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
-tokio-rustls-acme@0.10.0 (Apache-2.0 OR MIT); authors declared by package: dignifiedquire <me@dignifiedquire.com>, Florian Uekermann <florian@uekermann.me>
+tokio-rustls-acme@0.11.0 (Apache-2.0 OR MIT); authors declared by package: dignifiedquire <me@dignifiedquire.com>, Florian Uekermann <florian@uekermann.me>
 typed-path@0.13.0 (MIT OR Apache-2.0); authors declared by package: Chip Senkbeil <chip@senkbeil.org>
 unicode-id-start@1.5.0 ((MIT OR Apache-2.0) AND Unicode-3.0); authors declared by package: David Tolnay <dtolnay@gmail.com>, Boshen <boshenc@gmail.com>
 unicode-ident@1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
@@ -776,7 +776,7 @@ https://crates.io/api/v1/crates/thiserror-impl/1.0.69/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/thiserror-impl/2.0.21/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/thiserror/1.0.69/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/thiserror/2.0.21/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/tokio-rustls-acme/0.10.0/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/tokio-rustls-acme/0.11.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/typed-path/0.13.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/unicode-id-start/1.5.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/unicode-ident/1.0.27/download :: LICENSE-MIT
@@ -1031,11 +1031,11 @@ limitations under the License.
 
 ================================================================================
 
-aead@0.5.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
+aead@0.6.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 
-https://crates.io/api/v1/crates/aead/0.5.2/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/aead/0.6.1/download :: LICENSE-MIT
 
-Copyright (c) 2019 The RustCrypto Project Developers
+Copyright (c) 2019-2026 The RustCrypto Project Developers
 Copyright (c) 2019 MobileCoin, LLC
 
 Permission is hereby granted, free of charge, to any
@@ -1064,12 +1064,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-aead@0.5.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 aead@0.6.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-aes-gcm@0.10.3 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 aes-gcm@0.11.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 aes-kw@0.3.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-aes@0.8.3 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 aes@0.9.3 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 base16ct@1.0.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 base64ct@1.8.3 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
@@ -1079,7 +1076,6 @@ block-padding@0.4.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto
 cbc@0.2.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 chacha20@0.10.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 chacha20poly1305@0.11.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
-cipher@0.4.4 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 cipher@0.5.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 const-oid@0.10.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 cpubits@0.1.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
@@ -1090,24 +1086,20 @@ crypto-common@0.1.7 (MIT OR Apache-2.0); authors declared by package: RustCrypto
 crypto-common@0.2.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 cshake@0.2.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 ctr@0.10.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-ctr@0.9.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 der@0.8.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 der_derive@0.8.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 digest@0.10.7 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 digest@0.11.3 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 elliptic-curve@0.14.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
-ghash@0.5.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 ghash@0.6.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 hkdf@0.12.4 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 hkdf@0.13.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 hmac@0.12.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 hmac@0.13.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 hybrid-array@0.4.15 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-inout@0.1.4 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 inout@0.2.5 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 keccak@0.2.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 md-5@0.11.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-opaque-debug@0.3.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 p256@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 p384@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers, Frank Denis <github@pureftpd.org>
 p521@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
@@ -1116,7 +1108,6 @@ pem-rfc7468@1.0.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto D
 pkcs1@0.8.0-rc.5 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 pkcs8@0.11.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 poly1305@0.9.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
-polyval@0.6.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 polyval@0.7.3 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 primefield@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 primeorder@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
@@ -1131,16 +1122,12 @@ shake@0.1.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Develop
 signature@3.0.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 spki@0.8.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 sponge-cursor@0.1.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-universal-hash@0.5.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 universal-hash@0.6.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 wnaf@0.14.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 
-https://crates.io/api/v1/crates/aead/0.5.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/aead/0.6.1/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/aes-gcm/0.10.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/aes-gcm/0.11.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/aes-kw/0.3.1/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/aes/0.8.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/aes/0.9.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/base16ct/1.0.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/base64ct/1.8.3/download :: LICENSE-APACHE
@@ -1150,7 +1137,6 @@ https://crates.io/api/v1/crates/block-padding/0.4.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cbc/0.2.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/chacha20/0.10.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/chacha20poly1305/0.11.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/cipher/0.4.4/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cipher/0.5.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/const-oid/0.10.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cpubits/0.1.1/download :: LICENSE-APACHE
@@ -1161,24 +1147,20 @@ https://crates.io/api/v1/crates/crypto-common/0.1.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/crypto-common/0.2.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cshake/0.2.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/ctr/0.10.1/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/ctr/0.9.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/der/0.8.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/der_derive/0.8.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/digest/0.10.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/digest/0.11.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/elliptic-curve/0.14.2/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/ghash/0.5.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/ghash/0.6.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/hkdf/0.12.4/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/hkdf/0.13.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/hmac/0.12.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/hmac/0.13.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/hybrid-array/0.4.15/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/inout/0.1.4/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/inout/0.2.5/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/keccak/0.2.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/md-5/0.11.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/opaque-debug/0.3.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/p256/0.14.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/p384/0.14.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/p521/0.14.0/download :: LICENSE-APACHE
@@ -1187,7 +1169,6 @@ https://crates.io/api/v1/crates/pem-rfc7468/1.0.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/pkcs1/0.8.0-rc.5/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/pkcs8/0.11.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/poly1305/0.9.1/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/polyval/0.6.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/polyval/0.7.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/primefield/0.14.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/primeorder/0.14.0/download :: LICENSE-APACHE
@@ -1202,7 +1183,6 @@ https://crates.io/api/v1/crates/shake/0.1.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/signature/3.0.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/spki/0.8.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/sponge-cursor/0.1.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/universal-hash/0.5.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/universal-hash/0.6.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/wnaf/0.14.1/download :: LICENSE-APACHE
 
@@ -1410,71 +1390,6 @@ limitations under the License.
 
 ================================================================================
 
-aead@0.6.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-
-https://crates.io/api/v1/crates/aead/0.6.1/download :: LICENSE-MIT
-
-Copyright (c) 2019-2026 The RustCrypto Project Developers
-Copyright (c) 2019 MobileCoin, LLC
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-
-aes-gcm@0.10.3 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
-
-https://crates.io/api/v1/crates/aes-gcm/0.10.3/download :: LICENSE-MIT
-
-Copyright (c) 2019 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-
 aes-gcm@0.11.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 chacha20@0.10.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 chacha20poly1305@0.11.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
@@ -1549,38 +1464,6 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-aes@0.8.3 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-
-https://crates.io/api/v1/crates/aes/0.8.3/download :: LICENSE-MIT
-
-Copyright (c) 2018 Artyom Pavlov
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-
 aes@0.9.3 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 
 https://crates.io/api/v1/crates/aes/0.9.3/download :: LICENSE-MIT
@@ -1614,12 +1497,12 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-agent-client-protocol-derive@5.6.1 (Apache-2.0); authors declared by package: Zed <hi@zed.dev>
-agent-client-protocol-schema@1.22.0 (Apache-2.0); authors declared by package: Zed <hi@zed.dev>
-agent-client-protocol@5.6.1 (Apache-2.0); authors declared by package: Zed <hi@zed.dev>
+agent-client-protocol-derive@5.7.0 (Apache-2.0); authors declared by package: Zed <hi@zed.dev>
+agent-client-protocol-schema@1.23.1 (Apache-2.0); authors declared by package: Zed <hi@zed.dev>
+agent-client-protocol@5.7.0 (Apache-2.0); authors declared by package: Zed <hi@zed.dev>
 
-https://raw.githubusercontent.com/agentclientprotocol/agent-client-protocol/065b57951b6b2a91ac5eddd249e145d1f6d54545/LICENSE
-https://raw.githubusercontent.com/agentclientprotocol/rust-sdk/4656755a625c6747ecde84b3358a0a9e8af9f9b0/LICENSE
+https://raw.githubusercontent.com/agentclientprotocol/agent-client-protocol/791a6153d3299e40d4e86e3a92e2e336c0ea7e77/LICENSE
+https://raw.githubusercontent.com/agentclientprotocol/rust-sdk/1e6f090ed714158e0cdda63eb3f01a6362c69f0b/LICENSE
 
 Apache License
                            Version 2.0, January 2004
@@ -2056,7 +1939,7 @@ tempfile@3.27.0 (MIT OR Apache-2.0); authors declared by package: Steven Allen <
 tendril@0.4.3 (MIT/Apache-2.0); authors declared by package: Keegan McAllister <mcallister.keegan@gmail.com>, Simon Sapin <simon.sapin@exyr.org>, Chris Morgan <me@chrismorgan.info>
 tendril@0.5.1 (MIT OR Apache-2.0); authors declared by package: Keegan McAllister <mcallister.keegan@gmail.com>, Simon Sapin <simon.sapin@exyr.org>, Chris Morgan <me@chrismorgan.info>
 thread_local@1.1.10 (MIT OR Apache-2.0); authors declared by package: Amanieu d'Antras <amanieu@gmail.com>
-tokio-rustls-acme@0.10.0 (Apache-2.0 OR MIT); authors declared by package: dignifiedquire <me@dignifiedquire.com>, Florian Uekermann <florian@uekermann.me>
+tokio-rustls-acme@0.11.0 (Apache-2.0 OR MIT); authors declared by package: dignifiedquire <me@dignifiedquire.com>, Florian Uekermann <florian@uekermann.me>
 ttf-parser@0.25.1 (MIT OR Apache-2.0); authors declared by package: Caleb Maclennan <caleb@alerque.com>, Laurenz Stampfl <laurenz.stampfl@gmail.com>, Yevhenii Reizner <razrfalcon@gmail.com>, خالد حسني (Khaled Hosny) <khaled@aliftype.com>
 tungstenite@0.24.0 (MIT OR Apache-2.0); authors declared by package: Alexey Galakhov, Daniel Abramov
 tungstenite@0.28.0 (MIT OR Apache-2.0); authors declared by package: Alexey Galakhov, Daniel Abramov
@@ -2294,7 +2177,7 @@ https://crates.io/api/v1/crates/tempfile/3.27.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/tendril/0.4.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/tendril/0.5.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/thread_local/1.1.10/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/tokio-rustls-acme/0.10.0/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/tokio-rustls-acme/0.11.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/ttf-parser/0.25.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/tungstenite/0.24.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/tungstenite/0.28.0/download :: LICENSE-APACHE
@@ -10104,11 +9987,9 @@ SOFTWARE.
 
 cbc@0.2.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 ctr@0.10.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-ctr@0.9.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 
 https://crates.io/api/v1/crates/cbc/0.2.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/ctr/0.10.1/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/ctr/0.9.2/download :: LICENSE-MIT
 
 Copyright (c) 2018-2022 RustCrypto Developers
 Copyright (c) 2018 Artyom Pavlov
@@ -10819,38 +10700,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-
-================================================================================
-
-cipher@0.4.4 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-
-https://crates.io/api/v1/crates/cipher/0.4.4/download :: LICENSE-MIT
-
-Copyright (c) 2016-2020 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
@@ -19583,38 +19432,6 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-ghash@0.5.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
-
-https://crates.io/api/v1/crates/ghash/0.5.1/download :: LICENSE-MIT
-
-Copyright (c) 2019 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-
 gif@0.14.2 (MIT OR Apache-2.0); authors declared by package: The image-rs Developers
 
 https://crates.io/api/v1/crates/gif/0.14.2/download :: LICENSE-MIT
@@ -21735,39 +21552,6 @@ THIS SOFTWARE.
 
 ================================================================================
 
-inout@0.1.4 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-
-https://crates.io/api/v1/crates/inout/0.1.4/download :: LICENSE-MIT
-
-Copyright (c) 2022 The RustCrypto Project Developers
-Copyright (c) 2022 Artyom Pavlov
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-
 inout@0.2.5 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 
 https://crates.io/api/v1/crates/inout/0.2.5/download :: LICENSE-MIT
@@ -22199,14 +21983,12 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ================================================================================
 
-iroh-base@1.5.0 (MIT OR Apache-2.0); authors declared by package: n0 team
-iroh-dns@1.5.0 (MIT OR Apache-2.0); authors declared by package: n0 team
+iroh-base@1.6.0 (MIT OR Apache-2.0); authors declared by package: n0 team
+iroh-dns@1.6.0 (MIT OR Apache-2.0); authors declared by package: n0 team
 n0-dns-resolver@0.1.1 (MIT OR Apache-2.0); authors declared by package: n0 team
-sorted-index-buffer@0.2.1 (MIT OR Apache-2.0); authors declared by package: rklaehn <rklaehn@protonmail.com>, n0 team
 
 https://crates.io/api/v1/crates/n0-dns-resolver/0.1.1/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/sorted-index-buffer/0.2.1/download :: LICENSE-APACHE
-https://raw.githubusercontent.com/n0-computer/iroh/ea3bbb6ab41fa23816d7f9e3220ab77d444435b2/LICENSE-APACHE
+https://raw.githubusercontent.com/n0-computer/iroh/9432590936f1bb9b7ad6d3933d5584c0da1478fd/LICENSE-APACHE
 
 Apache License
                         Version 2.0, January 2004
@@ -22412,14 +22194,12 @@ limitations under the License.
 
 ================================================================================
 
-iroh-base@1.5.0 (MIT OR Apache-2.0); authors declared by package: n0 team
-iroh-dns@1.5.0 (MIT OR Apache-2.0); authors declared by package: n0 team
+iroh-base@1.6.0 (MIT OR Apache-2.0); authors declared by package: n0 team
+iroh-dns@1.6.0 (MIT OR Apache-2.0); authors declared by package: n0 team
 n0-dns-resolver@0.1.1 (MIT OR Apache-2.0); authors declared by package: n0 team
-sorted-index-buffer@0.2.1 (MIT OR Apache-2.0); authors declared by package: rklaehn <rklaehn@protonmail.com>, n0 team
 
 https://crates.io/api/v1/crates/n0-dns-resolver/0.1.1/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/sorted-index-buffer/0.2.1/download :: LICENSE-MIT
-https://raw.githubusercontent.com/n0-computer/iroh/ea3bbb6ab41fa23816d7f9e3220ab77d444435b2/LICENSE-MIT
+https://raw.githubusercontent.com/n0-computer/iroh/9432590936f1bb9b7ad6d3933d5584c0da1478fd/LICENSE-MIT
 
 Copyright 2025 N0, INC.
 
@@ -22705,9 +22485,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-iroh-relay@1.5.0 (MIT OR Apache-2.0); authors declared by package: n0 team
+iroh-relay@1.6.0 (MIT OR Apache-2.0); authors declared by package: n0 team
 
-https://crates.io/api/v1/crates/iroh-relay/1.5.0/download :: LICENSE-BSD3
+https://crates.io/api/v1/crates/iroh-relay/1.6.0/download :: LICENSE-BSD3
 
 Parts of the code has been derived from tailscale, which is under the following license.
 
@@ -22742,9 +22522,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 
-iroh@1.5.0 (MIT OR Apache-2.0); authors declared by package: dignifiedquire <me@dignifiedquire.com>, n0 team
+iroh@1.6.0 (MIT OR Apache-2.0); authors declared by package: dignifiedquire <me@dignifiedquire.com>, n0 team
 
-https://crates.io/api/v1/crates/iroh/1.5.0/download :: LICENSE-BSD3
+https://crates.io/api/v1/crates/iroh/1.6.0/download :: LICENSE-BSD3
 
 Parts of the code has been derived from tailscale, which is under the following license.
 Specifically the following files are most relevant
@@ -26206,11 +25986,12 @@ MIT License
 ================================================================================
 
 n0-future@0.3.2 (MIT OR Apache-2.0); authors declared by package: Philipp Krüger <philipp@n0.computer>, n0 team
-netwatch@0.20.2 (MIT OR Apache-2.0); authors declared by package: n0 team
+netwatch@0.20.3 (MIT OR Apache-2.0); authors declared by package: n0 team
 portmapper@0.20.2 (MIT OR Apache-2.0); authors declared by package: n0 team
 
 https://crates.io/api/v1/crates/n0-future/0.3.2/download :: LICENSE-APACHE
 https://raw.githubusercontent.com/n0-computer/net-tools/334793cfdaf3487db0c721b9312179a8ae3b0dcb/LICENSE-APACHE
+https://raw.githubusercontent.com/n0-computer/net-tools/900a2e64d244f21bbf0dfd610506d511fae5a45a/LICENSE-APACHE
 
 Apache License
                         Version 2.0, January 2004
@@ -26417,11 +26198,12 @@ limitations under the License.
 ================================================================================
 
 n0-future@0.3.2 (MIT OR Apache-2.0); authors declared by package: Philipp Krüger <philipp@n0.computer>, n0 team
-netwatch@0.20.2 (MIT OR Apache-2.0); authors declared by package: n0 team
+netwatch@0.20.3 (MIT OR Apache-2.0); authors declared by package: n0 team
 portmapper@0.20.2 (MIT OR Apache-2.0); authors declared by package: n0 team
 
 https://crates.io/api/v1/crates/n0-future/0.3.2/download :: LICENSE-MIT
 https://raw.githubusercontent.com/n0-computer/net-tools/334793cfdaf3487db0c721b9312179a8ae3b0dcb/LICENSE-MIT
+https://raw.githubusercontent.com/n0-computer/net-tools/900a2e64d244f21bbf0dfd610506d511fae5a45a/LICENSE-MIT
 
 Copyright 2023 N0, INC.
 
@@ -26505,9 +26287,9 @@ SOFTWARE.
 
 ================================================================================
 
-netdev@0.47.0 (MIT); authors declared by package: shellrow <shellrow@foctal.com>
+netdev@0.48.1 (MIT); authors declared by package: shellrow <shellrow@foctal.com>
 
-https://crates.io/api/v1/crates/netdev/0.47.0/download :: LICENSE
+https://crates.io/api/v1/crates/netdev/0.48.1/download :: LICENSE
 
 MIT License
 
@@ -27116,13 +26898,13 @@ SOFTWARE.
 
 ================================================================================
 
-noq-proto@1.5.0 (MIT OR Apache-2.0)
-noq-udp@1.5.0 (MIT OR Apache-2.0)
-noq@1.5.0 (MIT OR Apache-2.0)
+noq-proto@1.7.0 (MIT OR Apache-2.0)
+noq-udp@1.7.0 (MIT OR Apache-2.0)
+noq@1.7.0 (MIT OR Apache-2.0)
 
-https://crates.io/api/v1/crates/noq-proto/1.5.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/noq-udp/1.5.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/noq/1.5.0/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/noq-proto/1.7.0/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/noq-udp/1.7.0/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/noq/1.7.0/download :: LICENSE-APACHE
 
 Apache License
                            Version 2.0, January 2004
@@ -27329,13 +27111,13 @@ Apache License
 
 ================================================================================
 
-noq-proto@1.5.0 (MIT OR Apache-2.0)
-noq-udp@1.5.0 (MIT OR Apache-2.0)
-noq@1.5.0 (MIT OR Apache-2.0)
+noq-proto@1.7.0 (MIT OR Apache-2.0)
+noq-udp@1.7.0 (MIT OR Apache-2.0)
+noq@1.7.0 (MIT OR Apache-2.0)
 
-https://crates.io/api/v1/crates/noq-proto/1.5.0/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/noq-udp/1.5.0/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/noq/1.5.0/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/noq-proto/1.7.0/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/noq-udp/1.7.0/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/noq/1.7.0/download :: LICENSE-MIT
 
 Copyright (c) 2018-2025 The quinn Developers
 Copyright (c) 2025 N0, Inc.
@@ -29428,38 +29210,6 @@ HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
 OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
-
-================================================================================
-
-opaque-debug@0.3.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-
-https://crates.io/api/v1/crates/opaque-debug/0.3.1/download :: LICENSE-MIT
-
-Copyright (c) 2018-2024 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
@@ -35852,38 +35602,6 @@ poly1305@0.9.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Deve
 https://crates.io/api/v1/crates/poly1305/0.9.1/download :: LICENSE-MIT
 
 Copyright (c) 2015-2026 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-
-polyval@0.6.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
-
-https://crates.io/api/v1/crates/polyval/0.6.2/download :: LICENSE-MIT
-
-Copyright (c) 2019-2023 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -45949,38 +45667,6 @@ unicode-truncate@2.0.1 (MIT OR Apache-2.0); authors declared by package: Aetf <a
 https://crates.io/api/v1/crates/unicode-truncate/2.0.1/download :: LICENSE-MIT
 
 Copyright (c) 2019 Aetf <aetf at unlimitedcodeworks dot xyz>
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-
-universal-hash@0.5.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-
-https://crates.io/api/v1/crates/universal-hash/0.5.1/download :: LICENSE-MIT
-
-Copyright (c) 2019-2020 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

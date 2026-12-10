@@ -113,10 +113,8 @@ impl Shell {
         config.context = config
             .context
             .with(maka_workbench::Foreground(self.foreground.clone()));
-        // The workbench's exit gesture (Ctrl+C twice) closes the window, as
-        // it ends the terminal.
         let exit = self.exit.clone();
-        config.host.handle("terminal.exit", move |_| {
+        config.host.handle("desktop.quit", move |_| {
             let _ = exit.send(());
         });
         let folder = self.folder.clone();

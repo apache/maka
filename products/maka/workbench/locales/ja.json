@@ -536,6 +536,7 @@
   "Click to insert · Alt/Shift-click to send": "クリックで入力欄に挿入 · Alt/Shift+クリックで送信",
   "Click to send · Alt/Shift-click to insert": "クリックで送信 · Alt/Shift+クリックで入力欄に挿入",
   "Click-to-activate native WebView card": "クリックで有効化するネイティブ WebView カード",
+  "Client devices": "クライアントデバイス",
   "Client only": "クライアントのみ",
   "Clipboard": "クリップボード",
   "Clipboard format": "形式",
@@ -1538,6 +1539,7 @@
   "Host + Client (different servers)": "ホスト + クライアント（別のサーバー）",
   "Host Peer ID": "ホストのピア ID",
   "Host a Server": "サーバーを実行",
+  "Host computers": "ホストコンピューター",
   "Host observed a different session.": "ホストが別のセッションを検出しました。",
   "Host only": "ホストのみ",
   "Host returned an unexpected conversation action result.": "ホストが予期しない会話アクション結果を返しました。",
@@ -1714,6 +1716,7 @@
   "Linked Pages": "リンク先ページ",
   "Linked checkout": "リンクされたチェックアウト",
   "Linked pages & backlinks": "リンク先ページとバックリンク",
+  "Linked to Host: {name}": "関連付けられたホスト: {name}",
   "Links": "リンク",
   "List": "リスト",
   "List notes": "ノート一覧",
@@ -4350,5 +4353,11 @@
   "Could not export message.": "メッセージをエクスポートできませんでした。",
   "Rendering image…": "画像を生成しています…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "画像をコピーしましたが、メッセージが長すぎるため内容が切り詰められました。全文は Markdown でのエクスポートをおすすめします。",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "{path} に画像を保存しましたが、メッセージが長すぎるため内容が切り詰められました。全文は Markdown でのエクスポートをおすすめします。"
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "{path} に画像を保存しましたが、メッセージが長すぎるため内容が切り詰められました。全文は Markdown でのエクスポートをおすすめします。",
+  "Reachable addresses": "接続可能アドレス",
+  "Additional addresses (optional)": "追加アドレス（任意）",
+  "Extra VPN IPs or domains bundled into invitations and certificates.": "招待リンクと証明書に含める追加の VPN IP やドメイン。",
+  "LAN": "LAN",
+  "VPN": "VPN",
+  "Public": "公開"
 }

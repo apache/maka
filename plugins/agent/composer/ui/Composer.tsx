@@ -415,8 +415,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     platform.idiom !== 'terminal' &&
     (props.session() !== null || pending() !== null) &&
     (draggingOverEditor() || (props.fileDragging?.() ?? false));
-  const controlCClearsDraft =
-    platform.idiom === 'terminal' || keymap.label('mod+c') !== keymap.label('ctrl+c');
+  const controlCClearsDraft = platform.idiom === 'terminal';
   effect(() => {
     const owner = props.session();
     if (

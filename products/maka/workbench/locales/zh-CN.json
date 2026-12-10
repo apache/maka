@@ -536,6 +536,7 @@
   "Click to insert · Alt/Shift-click to send": "点击填入输入框 · 按住 Alt/Shift 点击直接发送",
   "Click to send · Alt/Shift-click to insert": "点击直接发送 · 按住 Alt/Shift 点击填入输入框",
   "Click-to-activate native WebView card": "点击激活的原生 WebView 卡片",
+  "Client devices": "客户端设备",
   "Client only": "仅客户端",
   "Clipboard": "剪贴板",
   "Clipboard format": "格式",
@@ -1538,6 +1539,7 @@
   "Host + Client (different servers)": "Host + 客户端（不同服务器）",
   "Host Peer ID": "主机节点 ID",
   "Host a Server": "作为服务器",
+  "Host computers": "Host 电脑",
   "Host observed a different session.": "Host 读取了其他对话。",
   "Host only": "仅 Host",
   "Host returned an unexpected conversation action result.": "主机返回了意外的对话操作结果。",
@@ -1714,6 +1716,7 @@
   "Linked Pages": "链接页面",
   "Linked checkout": "已关联检出",
   "Linked pages & backlinks": "链接页面与反向链接",
+  "Linked to Host: {name}": "关联 Host：{name}",
   "Links": "链接",
   "List": "列表",
   "List notes": "列出笔记",
@@ -4350,5 +4353,11 @@
   "Could not export message.": "无法导出消息。",
   "Rendering image…": "正在生成图片…",
   "Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.": "已复制图片，但消息过长导致内容已截断，完整内容建议导出为 Markdown。",
-  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "已保存图片到 {path}，但消息过长导致内容已截断，完整内容建议导出为 Markdown。"
+  "Saved image to {path}, but content was truncated because the message is too long. Export as Markdown for the full content.": "已保存图片到 {path}，但消息过长导致内容已截断，完整内容建议导出为 Markdown。",
+  "Reachable addresses": "可达地址",
+  "Additional addresses (optional)": "额外地址（可选）",
+  "Extra VPN IPs or domains bundled into invitations and certificates.": "打包进邀请链接和证书的额外 VPN IP 或域名。",
+  "LAN": "局域网",
+  "VPN": "VPN",
+  "Public": "公网"
 }

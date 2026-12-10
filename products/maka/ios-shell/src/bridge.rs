@@ -776,9 +776,15 @@ impl Bridge {
             "ios.enrollServer" => {
                 let _update = self.server_update.lock().await;
                 let input: ServerEnrollment = decode(data)?;
-                let server = ServerConnection::enroll(&self.server_path, &self.identity, input)
-                    .await
-                    .map_err(error)?;
+                let previous = self.server.lock().unwrap().clone();
+                let server = ServerConnection::enroll(
+                    &self.server_path,
+                    &self.identity,
+                    input,
+                    previous.as_ref(),
+                )
+                .await
+                .map_err(error)?;
                 *self.server.lock().unwrap() = Some(server);
                 Ok(Value::Null)
             }

@@ -20,7 +20,7 @@
 use crate::{Result, peer::validate_bearer, tls};
 use iroh_relay::server::{
     Access, AccessControl, CertConfig, ClientRequest, QuicConfig, RelayConfig, RelayService,
-    Server, ServerConfig, TlsConfig,
+    Server, ServerConfig, TlsConfig, http_server::TlsConfig as HttpTlsConfig,
 };
 use rustls::{
     ServerConfig as RustlsConfig,
@@ -276,6 +276,104 @@ impl RelayTls {
         Self::prepare_self_signed(state_dir, sans, true).await
     }
 
+    /// Reuse an existing persisted self-signed certificate whenever it already covers every
+    /// entry in `required_sans` (preserving the published TLS leaf pin across upgrades and
+    /// transient interface changes). When creating a new certificate or rotating for a missing
+    /// required SAN, generate a certificate covering all `desired_sans`.
+    pub async fn stage_self_signed_covering(
+        state_dir: std::path::PathBuf,
+        required_sans: Vec<String>,
+        any_of_sans: Vec<String>,
+        desired_sans: Vec<String>,
+    ) -> Result<(Self, Vec<String>, Option<StagedTlsCommit>)> {
+        use std::{fs, io};
+        tokio::task::spawn_blocking(move || {
+            let state_dir = maka_event_log::root::prepare_directory(&state_dir)?;
+            let path = state_dir.join("server-tls.json");
+            let mut previous_bytes = None;
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => match Self::load_stored_covering(&path, metadata, &required_sans, &any_of_sans) {
+                    Ok((creds, stored_sans)) => return Ok((creds, stored_sans, None)),
+                    Err(LoadStoredError::SanMismatch(old_bytes)) => {
+                        tracing::info!(
+                            "staging rotated built-in Maka Server self-signed TLS certificate for updated SANs"
+                        );
+                        previous_bytes = Some(old_bytes);
+                    }
+                    Err(error) => return Err(error.into()),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let credentials = Self::self_signed(desired_sans.clone())?;
+            let stored = StoredSelfSigned {
+                sans: desired_sans.clone(),
+                cert_der: hex::encode(credentials.certificate_der()),
+                key_der: hex::encode(credentials.key.secret_der()),
+            };
+            let payload = serde_json::to_vec(&stored)?;
+            Ok((
+                credentials,
+                desired_sans.clone(),
+                Some(StagedTlsCommit {
+                    state_dir,
+                    path,
+                    sans: desired_sans,
+                    payload,
+                    previous_bytes,
+                }),
+            ))
+        })
+        .await?
+    }
+
+    fn load_stored_covering(
+        path: &std::path::Path,
+        metadata: std::fs::Metadata,
+        required_sans: &[String],
+        any_of_sans: &[String],
+    ) -> std::result::Result<(Self, Vec<String>), LoadStoredError> {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        if !metadata.is_file() {
+            return Err(LoadStoredError::Fatal(
+                "server-tls.json must be a regular file".into(),
+            ));
+        }
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(LoadStoredError::Fatal(
+                "server-tls.json contains a private key and must be accessible only to the owner"
+                    .into(),
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        let stored: StoredSelfSigned =
+            serde_json::from_slice(&bytes).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        let covers_required = required_sans
+            .iter()
+            .all(|req| stored.sans.iter().any(|existing| existing == req));
+        let covers_any = any_of_sans.is_empty()
+            || any_of_sans
+                .iter()
+                .any(|cand| stored.sans.iter().any(|existing| existing == cand));
+        if !covers_required || !covers_any {
+            return Err(LoadStoredError::SanMismatch(bytes));
+        }
+        let cert_der =
+            hex::decode(stored.cert_der).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        let key_der = hex::decode(stored.key_der).map_err(|e| LoadStoredError::Fatal(e.into()))?;
+        let key = PrivateKeyDer::try_from(key_der)
+            .map_err(|e| LoadStoredError::Fatal(e.to_string().into()))?;
+        Ok((
+            Self {
+                chain: vec![CertificateDer::from(cert_der)],
+                key,
+            },
+            stored.sans,
+        ))
+    }
+
     fn load_stored(
         path: &std::path::Path,
         metadata: std::fs::Metadata,
@@ -365,6 +463,40 @@ impl RelayTls {
         Sha256::digest(self.certificate_der()).into()
     }
 
+    /// Verify that the leaf certificate is currently within its validity window.
+    pub fn verify_leaf_currently_valid(&self) -> Result<()> {
+        let (_, cert) = x509_parser::parse_x509_certificate(self.certificate_der())
+            .map_err(|_| "invalid X.509 leaf certificate encoding")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i128;
+        let validity = cert.validity();
+        if now < i128::from(validity.not_before.timestamp()) {
+            return Err("TLS leaf certificate is not yet valid".into());
+        }
+        if now > i128::from(validity.not_after.timestamp()) {
+            return Err("TLS leaf certificate has expired".into());
+        }
+        Ok(())
+    }
+
+    /// Return true when the leaf certificate's SANs match `host` (bare hostname or IP).
+    pub fn leaf_covers_host(&self, host: &str) -> bool {
+        let trimmed = host.trim().trim_matches(['[', ']']);
+        let name = if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            rustls::pki_types::ServerName::from(ip)
+        } else if let Ok(dns) = rustls::pki_types::ServerName::try_from(trimmed.to_owned()) {
+            dns
+        } else {
+            return false;
+        };
+        let Ok(parsed) = rustls::server::ParsedCertificate::try_from(&self.chain[0]) else {
+            return false;
+        };
+        rustls::client::verify_server_name(&parsed, &name).is_ok()
+    }
+
     pub(crate) fn config(
         &self,
         versions: &[&'static rustls::SupportedProtocolVersion],
@@ -440,11 +572,15 @@ impl RelayServer {
             validate_bearer(token)?;
             relay.access = Arc::new(BearerDigest(Sha256::digest(token.as_bytes()).into()));
         }
+        let mut companion_tls_config = None;
         if let Some(addr) = https {
             let mut server_config = credentials
                 .expect("validated HTTPS credentials")
                 .config(&[&rustls::version::TLS13, &rustls::version::TLS12])?;
             server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            if addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) {
+                companion_tls_config = Some(HttpTlsConfig::new(Arc::new(server_config.clone())));
+            }
             relay.tls = Some(TlsConfig::new(addr, CertConfig::Manual { server_config }));
         }
         let mut config = ServerConfig::default();
@@ -460,18 +596,33 @@ impl RelayServer {
         }
         let server = Server::spawn(config).await?;
         let mut plain_listener = JoinSet::new();
+        let service = server
+            .relay_service()
+            .expect("configured relay service")
+            .clone();
         let http_addr = if let Some((tcp, addr)) = plain {
-            let service = server
-                .relay_service()
-                .expect("configured relay service")
-                .clone();
-            plain_listener.spawn(serve_plain(tcp, service));
+            plain_listener.spawn(serve_listener(tcp, service.clone(), None));
             Some(addr)
         } else if https.is_none() {
             server.http_addr()
         } else {
             None
         };
+        // Attach a companion IPv6-only listener on the same port sharing RelayService when
+        // listening on 0.0.0.0 so IPv6 clients work identically across macOS/Linux/Windows.
+        if let Some(bound_https) = server.https_addr()
+            && bound_https.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            && let Some(tls_cfg) = companion_tls_config
+            && let Some(v6_tcp) = crate::network::bind_ipv6_companion(bound_https.port())
+        {
+            plain_listener.spawn(serve_listener(v6_tcp, service.clone(), Some(tls_cfg)));
+        } else if https.is_none()
+            && let Some(bound_http) = server.http_addr()
+            && bound_http.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            && let Some(v6_tcp) = crate::network::bind_ipv6_companion(bound_http.port())
+        {
+            plain_listener.spawn(serve_listener(v6_tcp, service, None));
+        }
         Ok(Self {
             server,
             supervisor_joined: false,
@@ -520,7 +671,11 @@ impl RelayServer {
     }
 }
 
-async fn serve_plain(listener: TcpListener, service: RelayService) -> Result<()> {
+async fn serve_listener(
+    listener: TcpListener,
+    service: RelayService,
+    tls: Option<HttpTlsConfig>,
+) -> Result<()> {
     // Same TLS/HTTP establishment and upgrade budget as iroh-relay's listener.
     const IROH_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
     let mut tasks = JoinSet::new();
@@ -529,7 +684,11 @@ async fn serve_plain(listener: TcpListener, service: RelayService) -> Result<()>
             Some(result) = tasks.join_next() => result?,
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                tasks.spawn(service.clone().handle_connection(stream, None, IROH_ESTABLISH_TIMEOUT));
+                tasks.spawn(service.clone().handle_connection(
+                    stream,
+                    tls.clone(),
+                    IROH_ESTABLISH_TIMEOUT,
+                ));
             }
         }
     }
