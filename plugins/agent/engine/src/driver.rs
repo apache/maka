@@ -2708,6 +2708,7 @@ impl Engine {
                         let classified_error = ports.classify_recovered_operation(&reply);
                         let (recorded, content) =
                             maka_agent_state::operation::prepare_reply(reply).await?;
+                        let existing = view.tools.get(&tool_key(&key));
                         let mut facts = vec![
                             Fact::ToolOriginalBound {
                                 tool: key.clone(),
@@ -2719,7 +2720,9 @@ impl Engine {
                             },
                         ];
                         let mut blobs: Vec<ContentBlob> = content.into_iter().collect();
-                        if let Some(is_error) = classified_error {
+                        if let Some(is_error) = classified_error
+                            && existing.is_none_or(|tool| tool.host_returned.is_none())
+                        {
                             let blob = maka_agent_state::operation::recovered_host_return(
                                 &recorded, is_error,
                             )?;
