@@ -1263,9 +1263,9 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
     dir()?.hosts.find((h) => h.rootId === rootId)?.displayName ?? null;
 
   return (
-    <If when={dir() || dirError()}>
-      <SettingsSection title={tr('Computers & devices on this server')}>
-        <If when={dirError()}>
+    <>
+      <If when={dirError()}>
+        <SettingsSection title={tr('Computers & devices on this server')}>
           <SettingsRow
             label={tr('Error')}
             description={dirError()!}
@@ -1278,8 +1278,10 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
               />
             }
           />
-        </If>
-        <If when={dir()}>
+        </SettingsSection>
+      </If>
+      <If when={dir()}>
+        <SettingsSection title={tr('Host computers')}>
           <If when={dir()!.hosts.length === 0}>
             <SettingsRow label={tr('No computers enrolled yet.')} />
           </If>
@@ -1312,20 +1314,28 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
               />
             )}
           </Each>
+        </SettingsSection>
+        <SettingsSection title={tr('Client devices')}>
+          <If when={dir()!.devices.length === 0}>
+            <SettingsRow label={tr('No devices enrolled.')} />
+          </If>
           <Each of={dir()!.devices} key={(item) => item.peerId}>
             {(item) => {
               const isSelf = () => item().peerId === selfPeerId();
+              const linkedHost = () => {
+                const rootId = item().hostRootId;
+                return rootId ? hostNameFor(rootId) : null;
+              };
               return (
                 <SettingsRow
                   label={item().displayName}
                   description={[
                     item().role === 'control' ? tr('Control') : tr('Device'),
-                    isSelf()
-                      ? tr('This computer')
-                      : item().hostRootId && hostNameFor(item().hostRootId!)
-                        ? hostNameFor(item().hostRootId!)!
-                        : shortPeerId(item().peerId),
-                  ].join(' · ')}
+                    isSelf() ? tr('This computer') : shortPeerId(item().peerId),
+                    linkedHost() ? tr('Linked to Host: {name}', { name: linkedHost()! }) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
                   trailing={
                     <If when={canRevoke() && !isSelf()}>
                       <SettingsButton
@@ -1348,9 +1358,9 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
               );
             }}
           </Each>
-        </If>
-      </SettingsSection>
-    </If>
+        </SettingsSection>
+      </If>
+    </>
   );
 }
 
