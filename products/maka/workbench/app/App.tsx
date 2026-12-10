@@ -434,7 +434,6 @@ function App(
       settingsOpened.set(false);
       settingsActivatingWsl.set(null);
       settingsRootId.set(null);
-      settingsHandle.set(null);
     });
   };
   const activeSettingsRootId = computed<string | null>(() => {
@@ -484,6 +483,16 @@ function App(
     }
     return null;
   });
+  const settingsPendingRuntime = () => {
+    if (settingsActivatingWsl() !== null) return null;
+    const id = activeSettingsRootId();
+    if (!id) return null;
+    if (platform.os !== 'web' && id === localRootId) return runtime;
+    if (!activeSettingsRoot()?.connected) return null;
+    if (scopedUi()?.rootId === id) return scopedUi()!.runtime;
+    if (settingsScopedUi()?.rootId === id) return settingsScopedUi()!.runtime;
+    return null;
+  };
   const session = signal<ConversationSessionHandle | null>(null);
   windowTitle(() =>
     settingsOpened()
@@ -1789,18 +1798,30 @@ function App(
     ) {
       return;
     }
-    cancelStageOpen();
-    navigationGeneration++;
-    settingsWslGen++;
-    batch(() => {
-      settingsActivatingWsl.set(null);
-      settingsRootId.set(resolvedTarget);
-      settingsModel.set(model);
-      settingsPage.set(page);
-      settingsNavigation.set(settingsNavigation() + 1);
-      if (!settingsMounted()) settingsMounted.set(true);
-      settingsOpened.set(true);
-    });
+    const apply = () => {
+      if (!alive || blocked()) return;
+      cancelStageOpen();
+      navigationGeneration++;
+      settingsWslGen++;
+      batch(() => {
+        settingsActivatingWsl.set(null);
+        settingsRootId.set(resolvedTarget);
+        settingsModel.set(model);
+        settingsPage.set(page);
+        settingsNavigation.set(settingsNavigation() + 1);
+        if (!settingsMounted()) settingsMounted.set(true);
+        settingsOpened.set(true);
+      });
+    };
+    if (settingsOpened() && resolvedTarget !== activeSettingsRootId()) {
+      const guard = settingsHandle();
+      if (guard?.busy()) return;
+      if (guard) {
+        guard.leave(apply);
+        return;
+      }
+    }
+    apply();
   };
   const closeSettings = () => {
     if (!alive || blocked()) return;
@@ -1886,6 +1907,7 @@ function App(
       viewRuntime()?.updateError() != null || (!isLocal() && !currentRoot()?.connected),
     openSession,
     openSettings(model, page) {
+      if (settingsOpened() && model === undefined && page === undefined) return;
       openSettingsFor(defaultSettingsRootId(page), model, page);
     },
     sidebarShown: sidebarExpanded,
@@ -2690,9 +2712,10 @@ function App(
                   </View>
                   <If
                     when={
-                      settingsActivatingWsl() !== null ||
-                      (platform.os !== 'web' && activeSettingsRootId() === localRootId) ||
-                      Boolean(activeSettingsRoot()?.connected)
+                      settingsPendingRuntime()?.updateError() == null &&
+                      (settingsActivatingWsl() !== null ||
+                        (platform.os !== 'web' && activeSettingsRootId() === localRootId) ||
+                        Boolean(activeSettingsRoot()?.connected))
                     }
                     else={
                       <View
@@ -2700,7 +2723,7 @@ function App(
                           flex: 1,
                           alignItems: 'center',
                           justifyContent: 'center',
-                          gap: 6,
+                          gap: 8,
                           padding: 24,
                         }}
                       >
@@ -2722,6 +2745,12 @@ function App(
                         </Text>
                         <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                           {(() => {
+                            const err = settingsPendingRuntime()?.updateError();
+                            if (err != null) {
+                              return renderText(
+                                errorText(err, 'Could not connect to the computer.'),
+                              );
+                            }
                             const target = activeSettingsRoot();
                             return target?.state === 'reconnecting'
                               ? tr('Reconnecting…')
@@ -2730,6 +2759,20 @@ function App(
                                 : tr('Offline');
                           })()}
                         </Text>
+                        <If when={settingsPendingRuntime()?.updateError() != null}>
+                          <Button
+                            accessibilityLabel={tr('Retry')}
+                            onPress={() => settingsPendingRuntime()?.retryUpdates()}
+                            style={controlStyle()}
+                            hoverStyle={controlHoverStyle()}
+                            focusStyle={quietFocusStyle()}
+                            activeStyle={quietActiveStyle()}
+                          >
+                            <Text style={{ ...bodyTextStyle, color: C.accentText }}>
+                              {tr('Retry')}
+                            </Text>
+                          </Button>
+                        </If>
                       </View>
                     }
                   >
