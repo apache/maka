@@ -20,7 +20,7 @@
 use crate::{Result, peer::validate_bearer, tls};
 use iroh_relay::server::{
     Access, AccessControl, CertConfig, ClientRequest, QuicConfig, RelayConfig, RelayService,
-    Server, ServerConfig, TlsConfig,
+    Server, ServerConfig, TlsConfig, http_server::TlsConfig as HttpTlsConfig,
 };
 use rustls::{
     ServerConfig as RustlsConfig,
@@ -532,11 +532,15 @@ impl RelayServer {
             validate_bearer(token)?;
             relay.access = Arc::new(BearerDigest(Sha256::digest(token.as_bytes()).into()));
         }
+        let mut companion_tls_config = None;
         if let Some(addr) = https {
             let mut server_config = credentials
                 .expect("validated HTTPS credentials")
                 .config(&[&rustls::version::TLS13, &rustls::version::TLS12])?;
             server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            if addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) {
+                companion_tls_config = Some(HttpTlsConfig::new(Arc::new(server_config.clone())));
+            }
             relay.tls = Some(TlsConfig::new(addr, CertConfig::Manual { server_config }));
         }
         let mut config = ServerConfig::default();
@@ -552,18 +556,33 @@ impl RelayServer {
         }
         let server = Server::spawn(config).await?;
         let mut plain_listener = JoinSet::new();
+        let service = server
+            .relay_service()
+            .expect("configured relay service")
+            .clone();
         let http_addr = if let Some((tcp, addr)) = plain {
-            let service = server
-                .relay_service()
-                .expect("configured relay service")
-                .clone();
-            plain_listener.spawn(serve_plain(tcp, service));
+            plain_listener.spawn(serve_listener(tcp, service.clone(), None));
             Some(addr)
         } else if https.is_none() {
             server.http_addr()
         } else {
             None
         };
+        // Attach a companion IPv6-only listener on the same port sharing RelayService when
+        // listening on 0.0.0.0 so IPv6 clients work identically across macOS/Linux/Windows.
+        if let Some(bound_https) = server.https_addr()
+            && bound_https.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            && let Some(tls_cfg) = companion_tls_config
+            && let Some(v6_tcp) = crate::network::bind_ipv6_companion(bound_https.port())
+        {
+            plain_listener.spawn(serve_listener(v6_tcp, service.clone(), Some(tls_cfg)));
+        } else if https.is_none()
+            && let Some(bound_http) = server.http_addr()
+            && bound_http.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            && let Some(v6_tcp) = crate::network::bind_ipv6_companion(bound_http.port())
+        {
+            plain_listener.spawn(serve_listener(v6_tcp, service, None));
+        }
         Ok(Self {
             server,
             supervisor_joined: false,
@@ -612,7 +631,11 @@ impl RelayServer {
     }
 }
 
-async fn serve_plain(listener: TcpListener, service: RelayService) -> Result<()> {
+async fn serve_listener(
+    listener: TcpListener,
+    service: RelayService,
+    tls: Option<HttpTlsConfig>,
+) -> Result<()> {
     // Same TLS/HTTP establishment and upgrade budget as iroh-relay's listener.
     const IROH_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
     let mut tasks = JoinSet::new();
@@ -621,7 +644,11 @@ async fn serve_plain(listener: TcpListener, service: RelayService) -> Result<()>
             Some(result) = tasks.join_next() => result?,
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                tasks.spawn(service.clone().handle_connection(stream, None, IROH_ESTABLISH_TIMEOUT));
+                tasks.spawn(service.clone().handle_connection(
+                    stream,
+                    tls.clone(),
+                    IROH_ESTABLISH_TIMEOUT,
+                ));
             }
         }
     }

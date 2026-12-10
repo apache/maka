@@ -35,7 +35,9 @@ use maka_remote_transport::{
         InviteRequest, InviteRole, MakaServer, MakaServerConfig, MakaServerInviter,
         WebGatewayLimits,
     },
-    network::{ServerAddressKind, classify_ipv4, detect_reachable_ipv4s, validate_advertised_host},
+    network::{
+        ServerAddressKind, classify_ip, detect_reachable_addresses, validate_advertised_host,
+    },
     server::{RelayTls, StagedTlsCommit},
 };
 use std::{
@@ -495,7 +497,7 @@ pub(super) async fn start(
     let bind_ip = effective_bind_ip(&config).map_err(HostError::from)?;
     let https = uses_https(&config, bind_ip);
     let detected = if bind_ip.is_unspecified() {
-        tokio::task::spawn_blocking(detect_reachable_ipv4s)
+        tokio::task::spawn_blocking(detect_reachable_addresses)
             .await
             .unwrap_or_default()
     } else {
@@ -503,7 +505,10 @@ pub(super) async fn start(
     };
 
     // Build unified ordered reachable hosts: explicit user hosts first (preserving configured
-    // primary), then OS-detected LAN/VPN/public IPv4 addresses, deduplicated.
+    // primary), then OS-detected LAN/VPN/public IPv4 & IPv6 addresses, deduplicated.
+    // Raw IPv6 literals are omitted in HTTPS mode while upstream iroh-relay rejects bracketed
+    // IPv6 ServerName values (DNS hostnames with IPv6 AAAA records work over the dual-stack
+    // listener, and plaintext HTTP mode supports raw IPv6 literals directly).
     let mut host_entries: Vec<(String, BuiltinServerAddressKind)> = Vec::new();
     let mut push_host = |raw: &str, default_kind: BuiltinServerAddressKind| {
         let Ok(host) = validate_advertised_host(raw) else {
@@ -514,13 +519,13 @@ pub(super) async fn start(
         }
         if !host_entries.iter().any(|(existing, _)| existing == &host) {
             let kind = match host.parse::<IpAddr>() {
-                Ok(IpAddr::V4(ip)) => match classify_ipv4(ip, None) {
+                Ok(ip) => match classify_ip(ip, None) {
                     ServerAddressKind::Lan => BuiltinServerAddressKind::Lan,
                     ServerAddressKind::Vpn => BuiltinServerAddressKind::Vpn,
                     ServerAddressKind::Public => BuiltinServerAddressKind::Public,
                     ServerAddressKind::Custom => BuiltinServerAddressKind::Custom,
                 },
-                _ => default_kind,
+                Err(_) => default_kind,
             };
             host_entries.push((host, kind));
         }
@@ -534,6 +539,9 @@ pub(super) async fn start(
         }
         if bind_ip.is_unspecified() {
             for addr in &detected {
+                if https && addr.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
+                    continue;
+                }
                 let kind = match addr.kind {
                     ServerAddressKind::Lan => BuiltinServerAddressKind::Lan,
                     ServerAddressKind::Vpn => BuiltinServerAddressKind::Vpn,

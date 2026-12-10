@@ -4153,6 +4153,63 @@ async fn multi_channel_relay_projection_and_unspecified_host_rejection() {
     assert_eq!(local_dir.hosts[0].relay_urls[0].url, expected_local_relay);
 
     server.shutdown().await.unwrap();
+
+    // 6. Dual-stack IPv6 companion listener: binding 0.0.0.0:0 also accepts IPv6 connections
+    //    on the exact same port (when IPv6 loopback is enabled on the host OS).
+    let (v6_server, v6_ready) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir.path().join("dual-stack-server"),
+        relay_http: Some(([0, 0, 0, 0], 0).into()),
+        relay_https: None,
+        quic: None,
+        api_http: Some(([0, 0, 0, 0], 0).into()),
+        api_https: None,
+        advertise_host: Some("192.168.124.8".into()),
+        extra_advertise_hosts: vec!["fd7a:115c:a1e0::42".into()],
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: MakaServerLimits::default(),
+        web_origins: Vec::new(),
+        web_limits: WebGatewayLimits::default(),
+        web_ui: None,
+        allow_insecure_http: true,
+    })
+    .await
+    .unwrap();
+    let v6_api_port = v6_ready.api_http_addr.unwrap().port();
+    let v6_relay_port = v6_ready.relay_http_addr.unwrap().port();
+    assert!(
+        v6_ready
+            .server_urls
+            .iter()
+            .any(|u| u.contains("[fd7a:115c:a1e0::42]")),
+        "HTTP multi-channel server_urls must advertise bracketed IPv6 origins: {:?}",
+        v6_ready.server_urls
+    );
+    if tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, v6_api_port))
+        .await
+        .is_ok()
+    {
+        let v6_client =
+            MakaServerClient::new(&format!("http://[::1]:{v6_api_port}/"), TlsTrust::System)
+                .unwrap();
+        let v6_health = v6_client.health().await.unwrap();
+        assert!(v6_health.ok);
+        assert_eq!(
+            v6_health.relay_urls[0].url,
+            format!("http://127.0.0.1:{v6_relay_port}/")
+        );
+        // Verify IPv6 companion relay listener is also accepting connections on the same port.
+        assert!(
+            tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, v6_relay_port))
+                .await
+                .is_ok(),
+            "companion IPv6 relay listener must accept connections on [::1]:{v6_relay_port}"
+        );
+    }
+    v6_server.shutdown().await.unwrap();
 }
 
 #[tokio::test]

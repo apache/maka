@@ -498,6 +498,19 @@ impl MakaServer {
                 api::ListenerScope::External
             };
             let router = api::router((*api).clone(), allow_web_http, options.web_ui, scope);
+            if let Some(addr) = api_http_addr
+                && addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                && let Some(v6_listener) = crate::network::bind_ipv6_companion(addr.port())
+            {
+                tasks.spawn(serve(
+                    v6_listener,
+                    None,
+                    router.clone(),
+                    stop.clone(),
+                    api_connections,
+                    allow_web_http && api.web.is_some(),
+                ));
+            }
             tasks.spawn(serve(
                 listener,
                 None,
@@ -514,6 +527,19 @@ impl MakaServer {
                 options.web_ui,
                 api::ListenerScope::External,
             );
+            if let Some(addr) = api_https_addr
+                && addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                && let Some(v6_listener) = crate::network::bind_ipv6_companion(addr.port())
+            {
+                tasks.spawn(serve(
+                    v6_listener,
+                    api_tls.clone(),
+                    router.clone(),
+                    stop.clone(),
+                    api_connections,
+                    api.web.is_some(),
+                ));
+            }
             tasks.spawn(serve(
                 listener,
                 api_tls,
