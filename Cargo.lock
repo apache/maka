@@ -7417,6 +7417,7 @@ dependencies = [
  "maka-event-log",
  "maka-host-runtime",
  "maka-network",
+ "maka-process",
  "maka-sandbox",
  "maka-terminal-shell",
  "maka-ui-build",

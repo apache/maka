@@ -35,10 +35,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
 pub fn resolve() -> Option<OsString> {
-    if std::env::var_os("MAKA_SKIP_SHELL_ENV").as_deref() == Some(OsStr::new("1"))
-        || non_empty("TERM")
-        || non_empty("COLORTERM")
-    {
+    if std::env::var_os("MAKA_SKIP_SHELL_ENV").as_deref() == Some(OsStr::new("1")) {
         return None;
     }
     let shell = select_shell(
@@ -48,14 +45,10 @@ pub fn resolve() -> Option<OsString> {
     match capture(&shell, DEFAULT_TIMEOUT) {
         Ok(path) => Some(path),
         Err(error) => {
-            eprintln!("maka-desktop-shell: login shell PATH: {error}");
+            eprintln!("maka: login shell PATH: {error}");
             None
         }
     }
-}
-
-fn non_empty(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
 fn executable(path: &Path) -> bool {

@@ -36,6 +36,10 @@ pub(super) fn entry() -> ExitCode {
         if !root.is_absolute() || args.next().is_some() {
             return Err("WSL stdio helper needs exactly one absolute Root path".into());
         }
+        if let Some(path) = maka_process::login_path::resolve() {
+            // SAFETY: this entry point is still single-threaded, before Tokio starts.
+            unsafe { std::env::set_var("PATH", path) };
+        }
         let runtime = tokio::runtime::Runtime::new()?;
         let result = runtime.block_on(serve(root));
         // Tokio stdin's blocking read is not cancellable. This helper exits next.
