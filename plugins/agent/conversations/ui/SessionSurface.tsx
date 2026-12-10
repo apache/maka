@@ -143,6 +143,7 @@ import {
   isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
 import { Conversation, type Control, type ConversationHandle } from './Conversation';
+import { createSessionSwitchCoordinator } from './sessionSwitchCoordinator';
 import {
   RecallSearch,
   type RecallAnchor,
@@ -843,6 +844,18 @@ export function createConversationUi(
       controlsKnown.set(true);
     }
   };
+  const switchCoordinator = createSessionSwitchCoordinator({
+    onActiveChange: (active) => {
+      if (alive) switching.set(active);
+    },
+    onPreempt: () => {
+      if (pendingReveal !== null) {
+        const stale = pendingReveal;
+        pendingReveal = null;
+        stale.resolve();
+      }
+    },
+  });
   const switchSession = async (
     id: string,
     source: ActionContext = {
@@ -850,14 +863,16 @@ export function createConversationUi(
       instance: overlay()?.instance ?? null,
     },
     anchor?: RecallAnchor,
+    options?: { preempt?: boolean },
   ): Promise<boolean> => {
+    const preempt = options?.preempt ?? false;
     const current = () =>
       alive && selected() === source.sessionId && (overlay()?.instance ?? null) === source.instance;
-    if (!current() || switching() || reloading()) return false;
+    if (!current() || reloading() || (!preempt && switching())) return false;
     const priorFork = forkNotice();
     const owner = handle();
     const sourceOverlay = overlay();
-    if (selected() === id) {
+    if (!preempt && selected() === id) {
       if (owner?.sessionId !== id) return false;
       if (priorFork && priorFork.id !== id && forkNotice()?.id === priorFork.id) {
         forkNotice.set(null);
@@ -865,38 +880,65 @@ export function createConversationUi(
       if (anchor) await owner.reveal(anchor, current);
       return true;
     }
-    switching.set(true);
-    try {
-      const revealed = anchor
-        ? new Promise<void>((resolve, reject) => {
-            pendingReveal = {
+    return switchCoordinator.runTarget(id, async (isLatest) => {
+      const stillLatest = () => alive && isLatest();
+      const revealCurrent = () =>
+        stillLatest() && selected() === id && (overlay() === null || overlay() === sourceOverlay);
+      let armedReveal: {
+        request: NonNullable<typeof pendingReveal>;
+        promise: Promise<void>;
+      } | null = null;
+      try {
+        if (anchor && handle()?.sessionId !== id) {
+          let request!: NonNullable<typeof pendingReveal>;
+          const promise = new Promise<void>((resolve, reject) => {
+            request = {
               sessionId: id,
               anchor,
-              current: () =>
-                alive && selected() === id && (overlay() === null || overlay() === sourceOverlay),
+              current: revealCurrent,
               resolve,
               reject,
             };
-          })
-        : null;
-      const committed = await shell()!.openSession(id);
-      if (!committed) return false;
-      if (priorFork && priorFork.id !== id && forkNotice()?.id === priorFork.id) {
-        forkNotice.set(null);
+          });
+          pendingReveal = request;
+          armedReveal = { request, promise };
+        }
+        const committed = await shell()!.openSession(id);
+        if (!committed || !stillLatest()) return false;
+        if (priorFork && priorFork.id !== id && forkNotice()?.id === priorFork.id) {
+          forkNotice.set(null);
+        }
+        if (source.sessionId === null && pendingWorkspace())
+          pendingDraftGeneration.set(pendingDraftGeneration() + 1);
+        if (overlay() === sourceOverlay) overlay.set(null);
+        status.set('');
+        if (anchor) {
+          if (armedReveal !== null && pendingReveal === armedReveal.request) {
+            pendingReveal = null;
+            const mounted = handle();
+            if (mounted?.sessionId === id) {
+              await mounted.reveal(anchor, revealCurrent);
+            } else {
+              armedReveal.request.resolve();
+            }
+          } else if (armedReveal !== null) {
+            await armedReveal.promise;
+          } else {
+            const mounted = handle();
+            if (mounted?.sessionId === id) {
+              await mounted.reveal(anchor, revealCurrent);
+            }
+          }
+        }
+        return stillLatest() && selected() === id;
+      } catch (reason) {
+        if (stillLatest() && (current() || (selected() === id && overlay() === null)))
+          report(reason);
+        return false;
+      } finally {
+        if (armedReveal !== null && pendingReveal === armedReveal.request) pendingReveal = null;
       }
-      if (source.sessionId === null && pendingWorkspace())
-        pendingDraftGeneration.set(pendingDraftGeneration() + 1);
-      if (overlay() === sourceOverlay) overlay.set(null);
-      status.set('');
-      if (revealed) await revealed;
-      return alive && selected() === id;
-    } catch (reason) {
-      if (current() || (alive && selected() === id && overlay() === null)) report(reason);
-      return false;
-    } finally {
-      if (pendingReveal?.sessionId === id) pendingReveal = null;
-      if (alive) switching.set(false);
-    }
+    });
   };
   const controlLabels: Readonly<Partial<Record<string, MessageKey>>> = {
     changeGoal: 'Update goal',
@@ -2694,7 +2736,7 @@ export function createConversationUi(
             });
           if (original.method === 'openBot' && result.kind === 'opened') {
             botSession.set(result.sessionId);
-            await switchSession(result.sessionId);
+            await switchSession(result.sessionId, { sessionId: selected(), instance: null });
           }
           if (original.method === 'create' && original.id === pendingCreateAttempt()) {
             updatePending({
@@ -2704,8 +2746,11 @@ export function createConversationUi(
                   : null,
             });
           } else if (original.method === 'create' && result.kind === 'created') {
-            await switchSession(result.session.id);
-            if (selected() === result.session.id && !result.session.backend)
+            const opened = await switchSession(result.session.id, {
+              sessionId: selected(),
+              instance: null,
+            });
+            if (opened && selected() === result.session.id && !result.session.backend)
               open({
                 kind: 'models',
                 sessionId: result.session.id,
@@ -2830,7 +2875,7 @@ export function createConversationUi(
   const expandedProjects = signal<ReadonlySet<string>>(new Set());
   const stepSession = (step: 1 | -1) => {
     const current = overlay();
-    if (switching() || (current && current.kind !== 'sessions')) return;
+    if (current && current.kind !== 'sessions') return;
     const visible = visibleWorkspaceSessions();
     const mode =
       platform.idiom !== 'terminal' && browsing.filter() === 'all'
@@ -2843,7 +2888,8 @@ export function createConversationUi(
       attachBubbles: platform.idiom !== 'terminal' && browsing.filter() === 'all',
     });
     const rendered = new Set(groups.flatMap((group) => group.sessions));
-    const anchor = rendered.has(selected() ?? '') ? selected() : selectedRoot();
+    const currentId = switchCoordinator.targetId() ?? selected();
+    const anchor = rendered.has(currentId ?? '') ? currentId : selectedRoot();
     const rows = browserOrder(
       groups,
       collapsedGroups(),
@@ -2858,43 +2904,39 @@ export function createConversationUi(
     let at = index === -1 ? 0 : index + step;
     while (at >= 0 && at < rows.length && sides.has(rows[at])) at += direction;
     const next = rows[at];
-    if (next && next !== selected()) void selectBrowsed(next, selected());
+    if (next && next !== currentId) void selectBrowsed(next, selected());
   };
   // A listed side question opens as its card beside the conversation it was asked from, so
-  // the user stays there. One whose conversation was removed opens as a conversation: null.
-  const openBrowsedSide = async (
+  // the user stays there. If the parent was removed, App falls back to opening the side question
+  // as a standalone conversation under the same navigation generation.
+  const openBrowsedSide = (
     id: string,
     source: ActionContext,
-  ): Promise<'opened' | 'blocked' | null> => {
+    options?: { preempt?: boolean },
+  ): Promise<'opened' | 'opened-standalone' | 'blocked'> | null => {
     const branch = browsing.sessions().find((session) => session.id === id)?.branch;
     const open = shell()?.openSideQuestion;
     if (!branch?.side || !open) return null;
     const parent = branch.sessionId;
+    const preempt = options?.preempt ?? false;
     const current = () =>
       alive && selected() === source.sessionId && (overlay()?.instance ?? null) === source.instance;
-    if (!current() || switching() || reloading()) return 'blocked';
+    if (!current() || reloading() || (!preempt && switching())) return Promise.resolve('blocked');
     const sourceOverlay = overlay();
-    switching.set(true);
-    try {
-      if (parent !== selected() && !browsing.sessions().some((session) => session.id === parent)) {
-        try {
-          await host.query('agent', 'observe', { sessionId: parent });
-        } catch (reason) {
-          if (unavailableSession(reason)) return null;
-          throw reason;
-        }
-        if (!current()) return 'blocked';
+    return switchCoordinator.run(async (isLatest) => {
+      const stillLatest = () => alive && isLatest();
+      try {
+        if (!(await open(id, parent)) || !stillLatest()) return 'blocked';
+        const currentSelected = selected();
+        if (currentSelected !== parent && currentSelected !== id) return 'blocked';
+        if (overlay() === sourceOverlay) overlay.set(null);
+        status.set('');
+        return currentSelected === id ? 'opened-standalone' : 'opened';
+      } catch (reason) {
+        if (stillLatest() && current()) report(reason);
+        return 'blocked';
       }
-      if (!(await open(id, parent)) || !alive || selected() !== parent) return 'blocked';
-      if (overlay() === sourceOverlay) overlay.set(null);
-      status.set('');
-      return 'opened';
-    } catch (reason) {
-      if (current()) report(reason);
-      return 'blocked';
-    } finally {
-      if (alive) switching.set(false);
-    }
+    });
   };
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
@@ -2933,30 +2975,38 @@ export function createConversationUi(
       automationsView.set(null);
     }
   });
-  const commitSelectBrowsed = async (id: string, origin: string | null) => {
+  const commitSelectBrowsed = async (
+    id: string,
+    origin: string | null,
+  ): Promise<boolean | 'superseded'> => {
     const current = overlay();
     const instance = current?.kind === 'sessions' ? current.instance : null;
-    if (automationsOpen() && id === selected()) {
-      closeAutomations();
-      if (instance !== null) closeOverlay(instance);
-      browserFocus.set(false);
-      handle()?.focus();
-      return true;
-    }
     const source = { sessionId: origin, instance: current?.instance ?? null };
-    const side = await openBrowsedSide(id, source);
-    if (side === 'blocked') return false;
-    if (side === null && (!(await switchSession(id, source)) || !alive || selected() !== id))
-      return false;
+    const sideAttempt = openBrowsedSide(id, source, { preempt: true });
+    let claimedSequence = switchCoordinator.sequence();
+    const side = sideAttempt === null ? null : await sideAttempt;
+    if (side === 'blocked') {
+      return switchCoordinator.sequence() !== claimedSequence ? 'superseded' : false;
+    }
+    if (side === null) {
+      const attempt = switchSession(id, source, undefined, { preempt: true });
+      claimedSequence = switchCoordinator.sequence();
+      if (!(await attempt) || !alive || selected() !== id) {
+        return switchCoordinator.sequence() !== claimedSequence ? 'superseded' : false;
+      }
+    }
     closeAutomations();
     if (instance !== null) closeOverlay(instance);
     browserFocus.set(false);
-    if (side === null) handle()?.focus();
+    if (side === null || side === 'opened-standalone') handle()?.focus();
     return true;
   };
-  const selectBrowsed = async (id: string, origin: string | null) => {
+  const selectBrowsed = async (
+    id: string,
+    origin: string | null,
+  ): Promise<boolean | 'superseded'> => {
     if (automationsOpen() && automationsLeaveGuard) {
-      let deferred: Promise<boolean> | null = null;
+      let deferred: Promise<boolean | 'superseded'> | null = null;
       const immediate = automationsLeaveGuard(() => {
         deferred = commitSelectBrowsed(id, origin);
       });
@@ -2975,6 +3025,7 @@ export function createConversationUi(
       target.sessionId,
       { sessionId: origin, instance },
       target.anchor,
+      { preempt: true },
     );
     if (!opened || !alive || selected() !== target.sessionId) return false;
     closeAutomations();
@@ -3789,7 +3840,7 @@ export function createConversationUi(
               dismissOnPress: false,
               onPress: () => {
                 void openBrowsed({ id: currentFork.source, origin: selected() }).then((opened) => {
-                  if (opened && alive && forkNotice()?.id === currentFork.id) {
+                  if (opened === true && alive && forkNotice()?.id === currentFork.id) {
                     forkNotice.set(null);
                   }
                 });
@@ -3824,7 +3875,7 @@ export function createConversationUi(
               dismissOnPress: false,
               onPress: () => {
                 void openBrowsed({ id: recovered.id, origin: selected() }).then((opened) => {
-                  if (opened && alive && recoveredFork()?.id === recovered.id) {
+                  if (opened === true && alive && recoveredFork()?.id === recovered.id) {
                     recoveredFork.set(null);
                   }
                 });
