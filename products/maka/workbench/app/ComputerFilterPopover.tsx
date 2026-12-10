@@ -152,16 +152,13 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
           )}
           selected={open() || activeFilterRoot() !== null}
           style={{
+            width: 28,
             height: 28,
-            minWidth: 28,
-            paddingHorizontal: activeFilterRoot() ? 7 : 0,
-            flexDirection: 'row',
+            flexShrink: 0,
             alignItems: 'center',
             justifyContent: 'center',
-            gap: 5,
             borderRadius: radius(8),
             backgroundColor: activeFilterRoot() ? stateLayer('selected') : 'transparent',
-            maxWidth: 120,
           }}
           selectedStyle={{ backgroundColor: stateLayer('selected') }}
           surface="subtle"
@@ -178,9 +175,9 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
                     : 'globe'
               }
               size={14}
-              color={activeFilterRoot() ? C.text : C.muted}
+              color={activeFilterRoot() ? C.accentText : C.muted}
             />
-            <If when={!activeFilterRoot() && attentionTone() !== null}>
+            <If when={activeFilterRoot() !== null || attentionTone() !== null}>
               <View
                 style={{
                   position: 'absolute',
@@ -194,23 +191,6 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
               />
             </If>
           </View>
-          <If when={activeFilterRoot() !== null}>
-            <Text
-              style={[
-                {
-                  ...menuDetailTextStyle,
-                  fontWeight: fontWeights.medium,
-                  color: C.text,
-                  flexShrink: 1,
-                },
-                { numberOfLines: 1 },
-              ]}
-            >
-              {activeFilterRoot()!.kind === 'local'
-                ? tr('This computer')
-                : activeFilterRoot()!.name}
-            </Text>
-          </If>
         </Button>
       }
     >

@@ -1635,20 +1635,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             gap: 4,
           }}
         >
-          <Text
-            role="header"
-            style={[
-              {
-                ...sectionHeaderTextStyle(),
-                flex: 1,
-                minWidth: 0,
-                paddingLeft: 8,
-              },
-              { numberOfLines: 1, textOverflow: 'ellipsis' },
-            ]}
-          >
-            {tr('Conversations')}
-          </Text>
+          <ConversationSortSwitch
+            value={sidebarPreferences.sortMode()}
+            onChange={(mode) => sidebarPreferences.setSortMode(mode)}
+          />
+          <View style={{ flex: 1, minWidth: 4 }} />
           <If when={canMarkAllRead()}>
             <Button
               accessibilityLabel={tr('Mark all as read')}
@@ -1658,6 +1649,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               style={{
                 width: 28,
                 height: 28,
+                flexShrink: 0,
                 alignItems: 'center',
                 justifyContent: 'center',
                 borderRadius: radius(8),
@@ -1684,10 +1676,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <ComputerFilterPopover fleet={props.fleet!} />
           </If>
-          <ConversationSortSwitch
-            value={sidebarPreferences.sortMode()}
-            onChange={(mode) => sidebarPreferences.setSortMode(mode)}
-          />
         </View>
       </If>
       <If when={platform.idiom === 'terminal'}>
