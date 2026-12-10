@@ -30,6 +30,9 @@ impl RootSubscription {
         self.receiver.borrow_and_update();
     }
     pub fn has_changed(&self) -> Result<bool, StoreError> {
+        if self.stop.is_cancelled() {
+            return Err(StoreError::ConnectionClosed);
+        }
         self.receiver
             .has_changed()
             .map_err(|_| StoreError::ConnectionClosed)
