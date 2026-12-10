@@ -129,10 +129,30 @@ export interface DiscordSettingsStore {
   pendingPairings(): FlattenedPairing[];
   reviewedPairings(): FlattenedPairing[];
   installationName(installationId: readonly string[]): string;
+  mount(): void;
+  unmount(): void;
   dispose(): void;
 }
 
 const REFRESH_INTERVAL_MS = 5_000;
+
+export function generateUuid(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 export function accountLabel(account: DiscordChannelAccount): string {
   return typeof account.config?.label === 'string' ? account.config.label.trim() : '';
@@ -188,6 +208,7 @@ export function createDiscordSettingsStore(
   const confirmRemoveId = signal<string | null>(null);
 
   let disposed = false;
+  let mounted = false;
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
 
   const clearError = () => errorKey.set(null);
@@ -361,7 +382,7 @@ export function createDiscordSettingsStore(
       return false;
     }
 
-    const accountId = existing ? existing.id : crypto.randomUUID();
+    const accountId = existing ? existing.id : generateUuid();
     const label = labelDraft().trim();
     const config: Record<string, unknown> = {
       chatScope: chatScopeDraft(),
@@ -421,12 +442,14 @@ export function createDiscordSettingsStore(
       apiBaseUrl?: string | null;
     };
     let targetAccountId: string | null = null;
+    let usedStoredCredential = false;
 
     if (account) {
       if (!account.enabled || !account.credentialConfigured) {
         return;
       }
       targetAccountId = account.id;
+      usedStoredCredential = true;
       input = {
         accountId: account.id,
         generation: account.generation,
@@ -449,6 +472,7 @@ export function createDiscordSettingsStore(
         return;
       }
       targetAccountId = existing?.id ?? null;
+      usedStoredCredential = !rawToken && Boolean(existing?.credentialConfigured);
       input = {
         botToken: rawToken || null,
         accountId: existing?.id ?? null,
@@ -468,7 +492,7 @@ export function createDiscordSettingsStore(
           username: result.username,
           accountId: targetAccountId,
         });
-        if (targetAccountId) {
+        if (usedStoredCredential && targetAccountId) {
           profiles.set({
             ...profiles(),
             [targetAccountId]: { botId: result.botId, username: result.username },
@@ -632,20 +656,31 @@ export function createDiscordSettingsStore(
     return found ? found.name : (installationId[installationId.length - 1] ?? 'maka');
   };
 
-  const dispose = () => {
-    disposed = true;
+  const mount = () => {
+    if (disposed) return;
+    mounted = true;
+    if (refreshTimer === null) {
+      refreshTimer = setInterval(() => {
+        if (!disposed && mounted && !busy()) {
+          void load(true);
+        }
+      }, REFRESH_INTERVAL_MS);
+    }
+    void load(false);
+  };
+
+  const unmount = () => {
+    mounted = false;
     if (refreshTimer !== null) {
       clearInterval(refreshTimer);
       refreshTimer = null;
     }
   };
 
-  void load(false);
-  refreshTimer = setInterval(() => {
-    if (!disposed && !busy()) {
-      void load(true);
-    }
-  }, REFRESH_INTERVAL_MS);
+  const dispose = () => {
+    disposed = true;
+    unmount();
+  };
 
   return {
     accounts,
@@ -675,6 +710,8 @@ export function createDiscordSettingsStore(
     pendingPairings,
     reviewedPairings,
     installationName,
+    mount,
+    unmount,
     dispose,
   };
 }

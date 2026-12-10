@@ -109,12 +109,9 @@ test('validateBotToken and serializeCredential trim, strip Bot prefix, and rejec
   assert.throws(() => protocol.validateBotToken('token\nnewline'));
 });
 
-test('intentsForChatScope requests only DIRECT_MESSAGES in dm mode and adds privileged intents in dm_and_mentions', () => {
+test('intentsForChatScope avoids privileged MESSAGE_CONTENT intent in both dm and dm_and_mentions', () => {
   assert.equal(protocol.intentsForChatScope('dm'), 1 << 12);
-  assert.equal(
-    protocol.intentsForChatScope('dm_and_mentions'),
-    (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15),
-  );
+  assert.equal(protocol.intentsForChatScope('dm_and_mentions'), (1 << 0) | (1 << 9) | (1 << 12));
 });
 
 test('parseMessageCreate filters bot/self loops, enforces chatScope, and strips leading mentions', () => {
@@ -249,5 +246,5 @@ test('fatal Gateway close codes 4004 and 4014 are recognized with readable diagn
   assert.equal(protocol.isFatalGatewayCloseCode(4014), true);
   assert.equal(protocol.isFatalGatewayCloseCode(1006), false);
   assert.match(protocol.describeFatalGatewayCloseCode(4004), /4004.*Authentication failed/i);
-  assert.match(protocol.describeFatalGatewayCloseCode(4014), /4014.*MESSAGE CONTENT INTENT/i);
+  assert.match(protocol.describeFatalGatewayCloseCode(4014), /4014.*Disallowed intent/i);
 });

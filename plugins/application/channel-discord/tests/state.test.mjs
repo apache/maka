@@ -316,3 +316,135 @@ test('disabled account skips inline testConnection and pairing proactive toggle 
     store.dispose();
   }
 });
+
+test('store defers load and polling to mount() and stops polling on unmount()', async () => {
+  let queryCount = 0;
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const activeTimers = new Set();
+  let nextHandle = 1;
+  globalThis.setInterval = (fn) => {
+    const id = nextHandle++;
+    activeTimers.add({ id, fn });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    for (const item of activeTimers) {
+      if (item.id === id) activeTimers.delete(item);
+    }
+  };
+
+  try {
+    const settings = {
+      query: async () => {
+        queryCount += 1;
+        return {
+          channels: [DISCORD_ACC],
+          installations: [{ id: ['inst-1'], name: 'Main Assistant' }],
+        };
+      },
+      mutation: async () => okReply({ kind: 'applied', revision: 3, generation: 3 }),
+    };
+    const discord = {
+      query: async () => ({ profiles: [] }),
+      mutation: async () => okReply({ activeAccounts: 1 }),
+    };
+    const host = {
+      settingsMutation: async () => okReply({ kind: 'applied', revision: 3, generation: 3 }),
+    };
+
+    const store = stateMod.createDiscordSettingsStore(settings, discord, host);
+    // Constructor must NOT fire queries or start background interval
+    assert.equal(queryCount, 0);
+    assert.equal(activeTimers.size, 0);
+
+    store.mount();
+    assert.equal(activeTimers.size, 1);
+    await Promise.resolve();
+    assert.equal(queryCount, 1);
+
+    // Tick the mounted interval
+    const [timer] = [...activeTimers];
+    timer.fn();
+    await Promise.resolve();
+    assert.equal(queryCount, 2);
+
+    // Unmount clears the interval so background IPC stops when settings close
+    store.unmount();
+    assert.equal(activeTimers.size, 0);
+    store.dispose();
+  } finally {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+  }
+});
+
+test('draft botToken testConnection does not pollute existing account profiles after cancelling edit', async () => {
+  const settings = {
+    query: async () => ({
+      channels: [DISCORD_ACC],
+      installations: [{ id: ['inst-1'], name: 'Main Assistant' }],
+    }),
+    mutation: async () => okReply({ kind: 'applied', revision: 3, generation: 3 }),
+  };
+  const discord = {
+    query: async (method) => {
+      if (method === 'accountProfiles') {
+        return { profiles: [{ accountId: DISCORD_ACC.id, botId: '999', username: 'LiveBot' }] };
+      }
+      return {
+        ok: true,
+        botId: '777',
+        username: 'DraftBot',
+        globalName: null,
+        discriminator: null,
+      };
+    },
+    mutation: async () => okReply({ activeAccounts: 1 }),
+  };
+  const host = {
+    settingsMutation: async () => okReply({ kind: 'applied', revision: 3, generation: 3 }),
+  };
+
+  const store = stateMod.createDiscordSettingsStore(settings, discord, host);
+  try {
+    await store.load(false);
+    assert.deepEqual(store.profiles()[DISCORD_ACC.id], { botId: '999', username: 'LiveBot' });
+
+    store.startEdit(DISCORD_ACC);
+    store.botTokenDraft.set('draft-test-token-value');
+    await store.testConnection();
+    assert.deepEqual(store.testFeedback(), {
+      kind: 'ok',
+      botId: '777',
+      username: 'DraftBot',
+      accountId: DISCORD_ACC.id,
+    });
+    // Online account profile must remain untouched
+    assert.deepEqual(store.profiles()[DISCORD_ACC.id], { botId: '999', username: 'LiveBot' });
+
+    store.discardDraft();
+    assert.deepEqual(store.profiles()[DISCORD_ACC.id], { botId: '999', username: 'LiveBot' });
+  } finally {
+    store.dispose();
+  }
+});
+
+test('generateUuid falls back cleanly when crypto.randomUUID is unavailable (e.g. LAN HTTP web-nsh)', () => {
+  const origCrypto = globalThis.crypto;
+  Object.defineProperty(globalThis, 'crypto', {
+    value: {
+      getRandomValues: (arr) => {
+        for (let i = 0; i < arr.length; i += 1) arr[i] = (i * 17 + 3) & 0xff;
+        return arr;
+      },
+    },
+    configurable: true,
+  });
+  try {
+    const id = stateMod.generateUuid();
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
+  }
+});

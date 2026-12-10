@@ -6,11 +6,12 @@
   "error.pairFailed": "無法更新發送者審批狀態。",
   "error.removeFailed": "無法移除 Discord 機械人。",
   "error.saveFailed": "無法儲存 Discord 機械人設定。",
+  "form.chatScopeDescription": "預設僅接收私訊最安全；切換為「私訊與伺服器 @Bot」後，亦會回覆伺服器頻道中直接 @機械人的訊息。",
   "form.label": "機械人名稱",
   "form.labelPlaceholder": "個人 Discord 機械人",
   "form.saveButton": "新增機械人",
   "form.updateButton": "儲存更改",
-  "page.lede": "透過 Gateway v10 WebSocket 連接 Discord 機械人，無需公開 Webhook。未知發送者在您批准前將保持暫停。",
+  "page.lede": "直接連接 Discord 機械人，無需公開 Webhook。未知發送者在您批准前將保持暫停。",
   "pairing.approveButton": "批准",
   "pairing.approvedBadge": "已批准",
   "pairing.emptyPending": "目前沒有等待審批的發送者。",
@@ -32,5 +33,6 @@
   "status.connected": "已連接",
   "status.connecting": "連接中…",
   "status.error": "連接錯誤",
-  "status.reconnecting": "重新連接中…"
+  "status.reconnecting": "重新連接中…",
+  "test.success": "連接成功：@{username}（ID: {botId}）。"
 }

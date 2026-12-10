@@ -393,16 +393,15 @@ export function serializeCredential(raw: string): string {
 
 /**
  * Compute Discord Gateway intents bitmask for the configured chat scope.
- * - `dm`: DIRECT_MESSAGES only (DM content is delivered without privileged MESSAGE_CONTENT intent).
- * - `dm_and_mentions`: GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT.
+ * Both DMs and direct @Bot mentions in server channels receive message content
+ * in Discord Gateway v10 without requesting the privileged MESSAGE_CONTENT intent.
+ * - `dm`: DIRECT_MESSAGES.
+ * - `dm_and_mentions`: GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES.
  */
 export function intentsForChatScope(scope: DiscordChatScope): number {
   if (scope === 'dm_and_mentions') {
     return (
-      DISCORD_INTENTS.GUILDS |
-      DISCORD_INTENTS.GUILD_MESSAGES |
-      DISCORD_INTENTS.DIRECT_MESSAGES |
-      DISCORD_INTENTS.MESSAGE_CONTENT
+      DISCORD_INTENTS.GUILDS | DISCORD_INTENTS.GUILD_MESSAGES | DISCORD_INTENTS.DIRECT_MESSAGES
     );
   }
   return DISCORD_INTENTS.DIRECT_MESSAGES;
@@ -474,7 +473,7 @@ export function describeFatalGatewayCloseCode(code: number): string {
     case 4013:
       return 'Discord Gateway closed (4013): Invalid Gateway intents.';
     case 4014:
-      return 'Discord Gateway closed (4014): Disallowed intent. Enable MESSAGE CONTENT INTENT in Discord Developer Portal.';
+      return 'Discord Gateway closed (4014): Disallowed intent. Check your bot Gateway intents in Discord Developer Portal.';
     default:
       return `Discord Gateway closed with fatal code ${code}.`;
   }

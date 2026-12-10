@@ -28,14 +28,13 @@
   "form.apiBaseUrlDescription": "預設為 https://discord.com/api/v10，自訂位址必須使用 https:// 協定。",
   "form.apiBaseUrlPlaceholder": "https://discord.com/api/v10",
   "form.botToken": "Bot Token",
-  "form.botTokenDescription": "加密儲存於 Vault 並透過 Authorization: Bot 標頭傳送，絕不以明文寫入設定。",
+  "form.botTokenDescription": "加密儲存於 Vault 中，不會以明文寫入設定。",
   "form.botTokenKeepPlaceholder": "留空則保留已儲存的 Token",
   "form.botTokenPlaceholder": "貼上 Discord Bot Token",
   "form.cancelEditButton": "取消",
   "form.chatScope": "訊息範圍",
-  "form.chatScopeDescription": "預設僅接收私訊最安全；使用伺服器頻道 @Bot 需於 Discord Developer Portal 開啟 MESSAGE CONTENT INTENT。",
+  "form.chatScopeDescription": "預設僅接收私訊最安全；切換為「私訊與伺服器 @Bot」後，也會回覆伺服器頻道中直接 @機器人的訊息。",
   "form.installation": "助理：{name}",
-  "form.intentNotice": "提示：若需在伺服器頻道回應 @Bot 並讀取訊息內容，請在 Discord Developer Portal -> Bot -> Privileged Gateway Intents 開啟 MESSAGE CONTENT INTENT。",
   "form.label": "機器人名稱",
   "form.labelPlaceholder": "個人 Discord 機器人",
   "form.noInstallation": "目前沒有可用的助理。",
@@ -45,7 +44,7 @@
   "form.testButton": "測試連線",
   "form.testingButton": "測試中…",
   "form.updateButton": "儲存變更",
-  "page.lede": "透過 Gateway v10 WebSocket 連線 Discord 機器人，無需公開 Webhook。未知傳送者在您核准前將保持暫停。",
+  "page.lede": "直接連線 Discord 機器人，無需公開 Webhook。未知傳送者在您核准前將保持暫停。",
   "page.title": "Discord",
   "pairing.accountMeta": "{account} · 頻道 {conversationId}",
   "pairing.approveButton": "核准",
@@ -78,5 +77,5 @@
   "status.stopped": "已停止",
   "status.unknown": "狀態：{status}",
   "test.failed": "連線測試失敗：{message}",
-  "test.success": "連線成功：@{username}（ID: {botId}）。如使用伺服器頻道，請確認已在 Discord Developer Portal 開啟 MESSAGE CONTENT INTENT。"
+  "test.success": "連線成功：@{username}（ID: {botId}）。"
 }

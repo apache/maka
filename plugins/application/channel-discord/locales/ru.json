@@ -28,14 +28,13 @@
   "form.apiBaseUrlDescription": "По умолчанию https://discord.com/api/v10. Пользовательские адреса должны использовать https://.",
   "form.apiBaseUrlPlaceholder": "https://discord.com/api/v10",
   "form.botToken": "Bot Token",
-  "form.botTokenDescription": "Хранится зашифрованным в Vault и передаётся в заголовке Authorization: Bot. Никогда не сохраняется открытым текстом.",
+  "form.botTokenDescription": "Хранится зашифрованным в Vault и никогда не сохраняется в конфигурации открытым текстом.",
   "form.botTokenKeepPlaceholder": "Оставьте пустым, чтобы сохранить текущий токен",
   "form.botTokenPlaceholder": "Вставьте Discord Bot Token",
   "form.cancelEditButton": "Отмена",
   "form.chatScope": "Область сообщений",
-  "form.chatScopeDescription": "По умолчанию безопаснее только личные сообщения. Для @упоминаний на сервере включите MESSAGE CONTENT INTENT в Discord Developer Portal.",
+  "form.chatScopeDescription": "По умолчанию безопаснее только личные сообщения. Переключите на «ЛС и @упоминания», чтобы бот также отвечал на прямые @упоминания в каналах сервера.",
   "form.installation": "Ассистент: {name}",
-  "form.intentNotice": "Совет: для @упоминаний и текста сообщений на сервере включите MESSAGE CONTENT INTENT в Discord Developer Portal -> Bot -> Privileged Gateway Intents.",
   "form.label": "Название бота",
   "form.labelPlaceholder": "Личный бот Discord",
   "form.noInstallation": "Доступных ассистентов пока нет.",
@@ -45,7 +44,7 @@
   "form.testButton": "Проверить подключение",
   "form.testingButton": "Проверка…",
   "form.updateButton": "Сохранить изменения",
-  "page.lede": "Подключайте ботов Discord через Gateway v10 WebSocket без публичного Webhook. Неизвестные отправители приостановлены до одобрения.",
+  "page.lede": "Подключайте ботов Discord напрямую без публичного Webhook. Неизвестные отправители приостановлены до одобрения.",
   "page.title": "Discord",
   "pairing.accountMeta": "{account} · Канал {conversationId}",
   "pairing.approveButton": "Одобрить",
@@ -78,5 +77,5 @@
   "status.stopped": "Остановлено",
   "status.unknown": "Статус: {status}",
   "test.failed": "Проверка подключения не удалась: {message}",
-  "test.success": "Подключено как @{username} (ID: {botId}). Не забудьте включить MESSAGE CONTENT INTENT в Discord Developer Portal для серверных каналов."
+  "test.success": "Подключено как @{username} (ID: {botId})."
 }

@@ -108,6 +108,8 @@ export function DiscordSettings(props: {
   input?: SettingsPageInput<JSX.Element> | undefined;
 }): JSX.Element {
   const { store, t } = props;
+  store.mount();
+  cleanup(() => store.unmount());
   const discard = createSettingsDiscard(
     () => store.isDirty(),
     () => store.discardDraft(),
@@ -154,10 +156,7 @@ export function DiscordSettings(props: {
         </If>
 
         <SettingsAnchor id="discord-config">
-          <SettingsSection
-            title={isEditing() ? t('section.editAccount') : t('section.addAccount')}
-            note={t('form.intentNotice')}
-          >
+          <SettingsSection title={isEditing() ? t('section.editAccount') : t('section.addAccount')}>
             <SettingsInput
               label={t('form.label')}
               placeholder={t('form.labelPlaceholder')}

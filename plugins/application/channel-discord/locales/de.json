@@ -28,14 +28,13 @@
   "form.apiBaseUrlDescription": "Standard ist https://discord.com/api/v10. Benutzerdefinierte Endpunkte müssen https:// verwenden.",
   "form.apiBaseUrlPlaceholder": "https://discord.com/api/v10",
   "form.botToken": "Bot-Token",
-  "form.botTokenDescription": "Verschlüsselt im Vault gespeichert und über den Header Authorization: Bot gesendet. Niemals im Klartext gespeichert.",
+  "form.botTokenDescription": "Wird verschlüsselt im Vault gespeichert und niemals im Klartext abgelegt.",
   "form.botTokenKeepPlaceholder": "Leer lassen, um gespeichertes Token zu behalten",
   "form.botTokenPlaceholder": "Discord-Bot-Token einfügen",
   "form.cancelEditButton": "Abbrechen",
   "form.chatScope": "Nachrichtenbereich",
-  "form.chatScopeDescription": "Nur Direktnachrichten ist standardmäßig am sichersten. Für Server-@Erwähnungen ist MESSAGE CONTENT INTENT im Discord Developer Portal erforderlich.",
+  "form.chatScopeDescription": "Nur Direktnachrichten ist standardmäßig am sichersten. Mit DMs & @Erwähnungen antwortet der Bot auch bei direkten @Erwähnungen in Server-Kanälen.",
   "form.installation": "Assistent: {name}",
-  "form.intentNotice": "Hinweis: Aktivieren Sie für Server-Kanäle und Nachrichtentexte MESSAGE CONTENT INTENT unter Discord Developer Portal -> Bot -> Privileged Gateway Intents.",
   "form.label": "Bot-Bezeichnung",
   "form.labelPlaceholder": "Persönlicher Discord-Bot",
   "form.noInstallation": "Derzeit ist kein Assistent verfügbar.",
@@ -45,7 +44,7 @@
   "form.testButton": "Verbindung testen",
   "form.testingButton": "Teste…",
   "form.updateButton": "Änderungen speichern",
-  "page.lede": "Verbinden Sie Discord-Bots per Gateway v10 WebSocket ohne öffentlichen Webhook. Unbekannte Absender pausieren bis zur Freigabe.",
+  "page.lede": "Verbinden Sie Discord-Bots direkt ohne öffentlichen Webhook. Unbekannte Absender pausieren bis zur Freigabe.",
   "page.title": "Discord",
   "pairing.accountMeta": "{account} · Kanal {conversationId}",
   "pairing.approveButton": "Freigeben",
@@ -78,5 +77,5 @@
   "status.stopped": "Gestoppt",
   "status.unknown": "Status: {status}",
   "test.failed": "Verbindungstest fehlgeschlagen: {message}",
-  "test.success": "Verbunden als @{username} (ID: {botId}). Aktivieren Sie MESSAGE CONTENT INTENT im Discord Developer Portal für Server-Kanäle."
+  "test.success": "Verbunden als @{username} (ID: {botId})."
 }

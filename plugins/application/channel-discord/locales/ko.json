@@ -28,14 +28,13 @@
   "form.apiBaseUrlDescription": "기본값은 https://discord.com/api/v10입니다. 사용자 지정 주소는 https://만 허용됩니다.",
   "form.apiBaseUrlPlaceholder": "https://discord.com/api/v10",
   "form.botToken": "Bot Token",
-  "form.botTokenDescription": "Vault에 암호화 저장되며 Authorization: Bot 헤더로 전송됩니다. 일반 설정에 평문으로 저장되지 않습니다.",
+  "form.botTokenDescription": "Vault에 암호화되어 저장되며 일반 설정에는 평문으로 기록되지 않습니다.",
   "form.botTokenKeepPlaceholder": "저장된 토큰을 유지하려면 비워 두세요",
   "form.botTokenPlaceholder": "Discord Bot Token 붙여넣기",
   "form.cancelEditButton": "취소",
   "form.chatScope": "메시지 범위",
-  "form.chatScopeDescription": "기본값인 DM 전용이 가장 안전합니다. 서버 @멘션을 사용하려면 Discord Developer Portal에서 MESSAGE CONTENT INTENT를 활성화하세요.",
+  "form.chatScopeDescription": "기본값인 DM 전용이 가장 안전합니다. DM 및 @멘션으로 전환하면 서버 채널에서 봇을 직접 @멘션했을 때도 응답합니다.",
   "form.installation": "어시스턴트: {name}",
-  "form.intentNotice": "팁: 서버 채널에서 @멘션과 메시지 내용을 수신하려면 Discord Developer Portal -> Bot -> Privileged Gateway Intents에서 MESSAGE CONTENT INTENT를 활성화하세요.",
   "form.label": "봇 이름",
   "form.labelPlaceholder": "개인 Discord 봇",
   "form.noInstallation": "사용 가능한 어시스턴트가 아직 없습니다.",
@@ -45,7 +44,7 @@
   "form.testButton": "연결 테스트",
   "form.testingButton": "테스트 중…",
   "form.updateButton": "변경 사항 저장",
-  "page.lede": "공개 Webhook 없이 Gateway v10 WebSocket으로 Discord 봇을 연결합니다. 알 수 없는 발신자는 승인 전까지 일시 중지됩니다.",
+  "page.lede": "공개 Webhook 없이 Discord 봇을 직접 연결합니다. 알 수 없는 발신자는 승인 전까지 일시 중지됩니다.",
   "page.title": "Discord",
   "pairing.accountMeta": "{account} · 채널 {conversationId}",
   "pairing.approveButton": "승인",
@@ -78,5 +77,5 @@
   "status.stopped": "중지됨",
   "status.unknown": "상태: {status}",
   "test.failed": "연결 테스트 실패: {message}",
-  "test.success": "@{username}(ID: {botId})로 연결되었습니다. 서버 채널을 사용하는 경우 Discord Developer Portal에서 MESSAGE CONTENT INTENT를 활성화하세요."
+  "test.success": "@{username}(ID: {botId})로 연결되었습니다."
 }

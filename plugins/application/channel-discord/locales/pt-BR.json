@@ -28,14 +28,13 @@
   "form.apiBaseUrlDescription": "Padrão: https://discord.com/api/v10. Endpoints personalizados devem usar https://.",
   "form.apiBaseUrlPlaceholder": "https://discord.com/api/v10",
   "form.botToken": "Bot Token",
-  "form.botTokenDescription": "Armazenado criptografado no Vault e enviado no cabeçalho Authorization: Bot. Nunca salvo em texto simples.",
+  "form.botTokenDescription": "Armazenado criptografado no Vault e nunca salvo em texto simples na configuração.",
   "form.botTokenKeepPlaceholder": "Deixe em branco para manter o token salvo",
   "form.botTokenPlaceholder": "Cole o Bot Token do Discord",
   "form.cancelEditButton": "Cancelar",
   "form.chatScope": "Escopo de mensagens",
-  "form.chatScopeDescription": "Apenas mensagens diretas é o padrão mais seguro. @menções em servidores exigem MESSAGE CONTENT INTENT no Discord Developer Portal.",
+  "form.chatScopeDescription": "Apenas mensagens diretas é o padrão mais seguro. Altere para MDs e @menções para responder também quando mencionado em canais de servidor.",
   "form.installation": "Assistente: {name}",
-  "form.intentNotice": "Dica: Para @menções em canais de servidor e leitura de texto, ative MESSAGE CONTENT INTENT em Discord Developer Portal -> Bot -> Privileged Gateway Intents.",
   "form.label": "Rótulo do bot",
   "form.labelPlaceholder": "Bot pessoal do Discord",
   "form.noInstallation": "Nenhum assistente disponível ainda.",
@@ -45,7 +44,7 @@
   "form.testButton": "Testar conexão",
   "form.testingButton": "Testando…",
   "form.updateButton": "Salvar alterações",
-  "page.lede": "Conecte bots do Discord via Gateway v10 WebSocket sem webhook público. Remetentes desconhecidos ficam pausados até aprovação.",
+  "page.lede": "Conecte bots do Discord diretamente sem webhook público. Remetentes desconhecidos ficam pausados até aprovação.",
   "page.title": "Discord",
   "pairing.accountMeta": "{account} · Canal {conversationId}",
   "pairing.approveButton": "Aprovar",
@@ -78,5 +77,5 @@
   "status.stopped": "Parado",
   "status.unknown": "Status: {status}",
   "test.failed": "Falha no teste de conexão: {message}",
-  "test.success": "Conectado como @{username} (ID: {botId}). Lembre-se de ativar MESSAGE CONTENT INTENT no Discord Developer Portal ao usar canais de servidor."
+  "test.success": "Conectado como @{username} (ID: {botId})."
 }

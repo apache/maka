@@ -28,14 +28,13 @@
   "form.apiBaseUrlDescription": "默认为 https://discord.com/api/v10，自定义地址必须使用 https:// 协议。",
   "form.apiBaseUrlPlaceholder": "https://discord.com/api/v10",
   "form.botToken": "Bot Token",
-  "form.botTokenDescription": "加密存入 Vault 并通过 Authorization: Bot 请求头发送，绝不落盘明文配置。",
+  "form.botTokenDescription": "加密保存在 Vault 中，不会以明文写入配置。",
   "form.botTokenKeepPlaceholder": "留空则保留已保存的 Token",
   "form.botTokenPlaceholder": "粘贴 Discord Bot Token",
   "form.cancelEditButton": "取消",
   "form.chatScope": "消息范围",
-  "form.chatScopeDescription": "默认仅接收私信更安全；使用服务器频道 @Bot 需在 Discord Developer Portal 开启 MESSAGE CONTENT INTENT。",
+  "form.chatScopeDescription": "默认仅接收私信更安全；切换为「私信与频道 @Bot」后，也会回复服务器频道中直接 @机器人的消息。",
   "form.installation": "助手：{name}",
-  "form.intentNotice": "提示：若需在服务器频道中响应 @Bot 与读取消息正文，请在 Discord Developer Portal -> Bot -> Privileged Gateway Intents 中开启 MESSAGE CONTENT INTENT。",
   "form.label": "机器人名称",
   "form.labelPlaceholder": "个人 Discord 机器人",
   "form.noInstallation": "当前没有可用的助手。",
@@ -45,7 +44,7 @@
   "form.testButton": "测试连通性",
   "form.testingButton": "测试中…",
   "form.updateButton": "保存更改",
-  "page.lede": "通过 Gateway v10 WebSocket 连接 Discord 机器人，无需公网 Webhook。未知发送者在您批准前将保持暂停。",
+  "page.lede": "直接连接 Discord 机器人，无需公网 Webhook。未知发送者在您批准前将保持暂停。",
   "page.title": "Discord",
   "pairing.accountMeta": "{account} · 频道 {conversationId}",
   "pairing.approveButton": "批准",
@@ -78,5 +77,5 @@
   "status.stopped": "已停止",
   "status.unknown": "状态：{status}",
   "test.failed": "连通性测试失败：{message}",
-  "test.success": "连接成功：@{username}（ID: {botId}）。如使用服务器频道，请确保已在 Discord Developer Portal 开启 MESSAGE CONTENT INTENT。"
+  "test.success": "连接成功：@{username}（ID: {botId}）。"
 }

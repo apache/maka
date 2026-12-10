@@ -125,7 +125,7 @@ export interface OutboxItemRecord {
   id: number;
   accountId: string;
   generation: number;
-  inboxSequence?: number;
+  inboxSequence?: number | null;
   botOutboxSequence: number;
   chunkIndex: number;
   conversationId: string;
@@ -930,15 +930,21 @@ export class DiscordAccountWorker {
     if (parsed.kind !== 'message') return;
 
     const msg = parsed.message;
-    const admission = await this.runtime.submitInbound({
-      id: this.accountId,
-      generation: this.generation,
-      conversationId: msg.conversationId,
-      senderId: msg.senderId,
-      externalMessageId: msg.externalMessageId,
-      text: msg.text,
-      replyTarget: msg.replyTarget,
-    });
+    let admission: AdmissionResult;
+    try {
+      admission = await this.runtime.submitInbound({
+        id: this.accountId,
+        generation: this.generation,
+        conversationId: msg.conversationId,
+        senderId: msg.senderId,
+        externalMessageId: msg.externalMessageId,
+        text: msg.text,
+        replyTarget: msg.replyTarget,
+      });
+    } catch {
+      // Transient inbound admission failure must not tear down the Gateway socket or clear resume state.
+      return;
+    }
 
     if (this.stopped || isFenced(admission)) {
       this.stop();
@@ -946,7 +952,7 @@ export class DiscordAccountWorker {
     }
 
     if (admission.outcome === 'pairing_required') {
-      await this.maybeSendPairingGuide(msg.replyTarget, msg.senderId);
+      void this.maybeSendPairingGuide(msg.replyTarget, msg.senderId).catch(() => {});
     }
   }
 
@@ -1174,7 +1180,8 @@ export class DiscordAccountWorker {
     for (let chunkIndex = startChunk; chunkIndex < chunks.length; chunkIndex += 1) {
       if (this.stopped || this.fatalStopped) return false;
       const chunk = chunks[chunkIndex]!;
-      const result = await this.sendChunkWithRateLimit(target, chunk, chunkIndex === 0);
+      const includeReference = chunkIndex === 0 && item.inboxSequence != null;
+      const result = await this.sendChunkWithRateLimit(target, chunk, includeReference);
 
       if (this.stopped) return false;
 
@@ -1479,7 +1486,11 @@ export class DiscordRuntimeCoordinator {
 
       const json: unknown = JSON.parse(response.body);
       const profile = parseCurrentUserResponse(json);
-      if (typeof input.accountId === 'string' && input.accountId.trim().length > 0) {
+      if (
+        !suppliedToken &&
+        typeof input.accountId === 'string' &&
+        input.accountId.trim().length > 0
+      ) {
         this.profiles.set(input.accountId, {
           botId: profile.botId,
           username: profile.username,

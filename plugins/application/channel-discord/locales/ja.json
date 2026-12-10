@@ -28,14 +28,13 @@
   "form.apiBaseUrlDescription": "デフォルトは https://discord.com/api/v10 です。カスタム URL は https:// のみ対応します。",
   "form.apiBaseUrlPlaceholder": "https://discord.com/api/v10",
   "form.botToken": "Bot Token",
-  "form.botTokenDescription": "Vault に暗号化保存され、Authorization: Bot ヘッダーで送信されます。平文設定には保存されません。",
+  "form.botTokenDescription": "Vault に暗号化して保存され、平文の設定ファイルには保存されません。",
   "form.botTokenKeepPlaceholder": "保存済みのトークンを維持する場合は空欄",
   "form.botTokenPlaceholder": "Discord Bot Token を貼り付け",
   "form.cancelEditButton": "キャンセル",
   "form.chatScope": "メッセージ範囲",
-  "form.chatScopeDescription": "デフォルトの DM のみが最も安全です。サーバー @メンションには Discord Developer Portal で MESSAGE CONTENT INTENT が必要です。",
+  "form.chatScopeDescription": "デフォルトの DM のみが最も安全です。「DM と @メンション」に切り替えると、サーバーチャンネルで直接 @メンションされた場合も返信します。",
   "form.installation": "アシスタント: {name}",
-  "form.intentNotice": "ヒント: サーバーチャンネルで @メンションと本文を受信するには、Discord Developer Portal -> Bot -> Privileged Gateway Intents で MESSAGE CONTENT INTENT を有効にしてください。",
   "form.label": "ボットラベル",
   "form.labelPlaceholder": "個人用 Discord ボット",
   "form.noInstallation": "利用可能なアシスタントがありません。",
@@ -45,7 +44,7 @@
   "form.testButton": "接続テスト",
   "form.testingButton": "テスト中…",
   "form.updateButton": "変更を保存",
-  "page.lede": "公開 Webhook なしで Gateway v10 WebSocket 経由で Discord ボットを接続します。未知の送信者は承認されるまで一時停止されます。",
+  "page.lede": "公開 Webhook なしで Discord ボットを直接接続します。未知の送信者は承認されるまで一時停止されます。",
   "page.title": "Discord",
   "pairing.accountMeta": "{account} · チャンネル {conversationId}",
   "pairing.approveButton": "承認",
@@ -78,5 +77,5 @@
   "status.stopped": "停止",
   "status.unknown": "状態: {status}",
   "test.failed": "接続テスト失敗: {message}",
-  "test.success": "@{username}（ID: {botId}）として接続しました。サーバーチャンネルを使う場合は Discord Developer Portal で MESSAGE CONTENT INTENT を有効にしてください。"
+  "test.success": "@{username}（ID: {botId}）として接続しました。"
 }

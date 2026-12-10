@@ -28,14 +28,13 @@
   "form.apiBaseUrlDescription": "Par défaut https://discord.com/api/v10. Les points de terminaison personnalisés doivent utiliser https://.",
   "form.apiBaseUrlPlaceholder": "https://discord.com/api/v10",
   "form.botToken": "Bot Token",
-  "form.botTokenDescription": "Stocké chiffré dans Vault et envoyé via l’en-tête Authorization: Bot. Jamais enregistré en clair.",
+  "form.botTokenDescription": "Stocké chiffré dans Vault et jamais enregistré en clair dans la configuration.",
   "form.botTokenKeepPlaceholder": "Laisser vide pour conserver le jeton enregistré",
   "form.botTokenPlaceholder": "Coller le Bot Token Discord",
   "form.cancelEditButton": "Annuler",
   "form.chatScope": "Portée des messages",
-  "form.chatScopeDescription": "Messages privés uniquement est le mode par défaut le plus sûr. Les @mentions sur serveur nécessitent MESSAGE CONTENT INTENT dans Discord Developer Portal.",
+  "form.chatScopeDescription": "Messages privés uniquement est le mode par défaut le plus sûr. Passez à MP et @mentions pour répondre aussi aux @mentions directes dans les salons serveur.",
   "form.installation": "Assistant : {name}",
-  "form.intentNotice": "Conseil : pour les @mentions en salon serveur et le texte des messages, activez MESSAGE CONTENT INTENT dans Discord Developer Portal -> Bot -> Privileged Gateway Intents.",
   "form.label": "Nom du bot",
   "form.labelPlaceholder": "Bot Discord personnel",
   "form.noInstallation": "Aucun assistant disponible pour le moment.",
@@ -45,7 +44,7 @@
   "form.testButton": "Tester la connexion",
   "form.testingButton": "Test en cours…",
   "form.updateButton": "Enregistrer",
-  "page.lede": "Connectez des bots Discord via Gateway v10 WebSocket sans webhook public. Les expéditeurs inconnus restent en pause jusqu’à approbation.",
+  "page.lede": "Connectez des bots Discord directement sans webhook public. Les expéditeurs inconnus restent en pause jusqu’à approbation.",
   "page.title": "Discord",
   "pairing.accountMeta": "{account} · Salon {conversationId}",
   "pairing.approveButton": "Approuver",
@@ -78,5 +77,5 @@
   "status.stopped": "Arrêté",
   "status.unknown": "Statut : {status}",
   "test.failed": "Échec du test de connexion : {message}",
-  "test.success": "Connecté en tant que @{username} (ID : {botId}). Pensez à activer MESSAGE CONTENT INTENT dans Discord Developer Portal pour les salons serveur."
+  "test.success": "Connecté en tant que @{username} (ID : {botId})."
 }

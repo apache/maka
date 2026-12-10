@@ -458,7 +458,7 @@ test('Dead resume_gateway_url connect failure falls back to /gateway/bot and fre
 test('Fatal close codes 4004 and 4014 immediately stop reconnect loop and report clear error', async () => {
   for (const [code, expectedPattern] of [
     [4004, /4004.*Authentication failed/i],
-    [4014, /4014.*MESSAGE CONTENT INTENT/i],
+    [4014, /4014.*Disallowed intent/i],
   ]) {
     const h = createHarness();
     h.coordinator.start();
@@ -511,7 +511,7 @@ test('Inbound MESSAGE_CREATE strips mention, ignores bot/self, and sends pairing
       t: null,
     });
     await waitFor(() => sock.sent.some((p) => p.op === 2));
-    assert.equal(sock.sent[0].d.intents, (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15));
+    assert.equal(sock.sent[0].d.intents, (1 << 0) | (1 << 9) | (1 << 12));
     h.wsServer.pushJson(sock.socketId, {
       op: 0,
       s: 1,
@@ -590,6 +590,7 @@ test('Outbox handles typing feedback, 2000-char chunking with surrogate pairs, a
         id: 77,
         accountId: ACCOUNT_ID,
         generation: 1,
+        inboxSequence: 1,
         botOutboxSequence: 1,
         chunkIndex: 0,
         conversationId: 'ch-dm',
@@ -683,6 +684,24 @@ test('testConnection blocks cross-origin exfiltration of stored Vault token and 
     assert.equal(exfilRes.errorCode, 'endpoint_changed_requires_token');
     assert.equal(h.httpCalls.length, callsBefore);
 
+    // Item 3: Draft botToken test with an accountId must NOT overwrite online accountProfiles
+    const draftRes = await h.coordinator.testConnection(
+      { botToken: 'draft-token-only', accountId: ACCOUNT_ID, generation: 1 },
+      {
+        fetch: async () => ({
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ id: 'draft-bot-777', username: 'DraftBot', discriminator: '0' }),
+        }),
+      },
+    );
+    assert.equal(draftRes.ok, true);
+    assert.equal(draftRes.username, 'DraftBot');
+    assert.deepEqual(h.coordinator.accountProfiles(), {
+      profiles: [{ accountId: ACCOUNT_ID, botId: 'bot-999', username: 'MakaDiscordBot' }],
+    });
+
     // Network error never leaks raw botToken
     const failRes = await h.coordinator.testConnection(
       { botToken: TEST_TOKEN },
@@ -695,6 +714,140 @@ test('testConnection blocks cross-origin exfiltration of stored Vault token and 
     assert.equal(failRes.ok, false);
     assert.ok(!failRes.message.includes(TEST_TOKEN));
   } finally {
+    await h.coordinator.cleanup();
+  }
+});
+
+test('Proactive outbox items (inboxSequence=null) omit message_reference', async () => {
+  const postedBodies = [];
+  const h = createHarness({
+    outboxQueue: [
+      {
+        id: 88,
+        accountId: ACCOUNT_ID,
+        generation: 1,
+        inboxSequence: null,
+        botOutboxSequence: 2,
+        chunkIndex: 0,
+        conversationId: 'ch-dm',
+        senderId: 'u-1',
+        replyTarget: { channelId: 'ch-dm', guildId: null, messageId: 'm-stale-old' },
+        text: 'scheduled update',
+        attempts: 0,
+        updatedAt: 2000,
+      },
+    ],
+    onHttp: async (req) => {
+      if (req.url.endsWith('/gateway/bot')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ url: 'wss://gateway.discord.gg' }),
+        };
+      }
+      if (req.url.endsWith('/messages')) {
+        postedBodies.push(JSON.parse(req.body));
+        return { status: 200, ok: true, headers: {}, body: JSON.stringify({ id: 'proactive-1' }) };
+      }
+      return { status: 200, ok: true, headers: {}, body: '{}' };
+    },
+  });
+
+  h.coordinator.start();
+  try {
+    await waitFor(() => h.outboxAcks.length === 1);
+    assert.equal(postedBodies.length, 1);
+    assert.equal(postedBodies[0].content, 'scheduled update');
+    assert.equal(postedBodies[0].message_reference, undefined);
+    assert.equal(h.outboxAcks[0].outcome, 'delivered');
+  } finally {
+    await h.coordinator.cleanup();
+  }
+});
+
+test('Transient submitInbound error does not close Gateway WS and pairing guide does not block recv loop', async () => {
+  let attempt = 0;
+  let releaseGuide;
+  const guidePending = new Promise((resolve) => {
+    releaseGuide = resolve;
+  });
+
+  const h = createHarness({
+    onInbound: (input) => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error('transient_sqlite_busy');
+      }
+      if (input.externalMessageId === 'm-pair') {
+        return { outcome: 'pairing_required' };
+      }
+      return { outcome: 'accepted', sequence: attempt, feedbackStage: 'accepted' };
+    },
+    onHttp: async (req) => {
+      if (req.url.endsWith('/gateway/bot')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ url: 'wss://gateway.discord.gg' }),
+        };
+      }
+      if (req.url.endsWith('/messages')) {
+        await guidePending;
+        return { status: 200, ok: true, headers: {}, body: JSON.stringify({ id: 'guide-1' }) };
+      }
+      return { status: 200, ok: true, headers: {}, body: '{}' };
+    },
+  });
+
+  h.coordinator.start();
+  try {
+    await waitFor(() => h.wsServer.connections.length === 1);
+    const sock = h.wsServer.connections[0];
+    h.wsServer.pushJson(sock.socketId, {
+      op: 10,
+      d: { heartbeat_interval: 60_000 },
+      s: null,
+      t: null,
+    });
+    await waitFor(() => sock.sent.some((p) => p.op === 2));
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 1,
+      t: 'READY',
+      d: { user: { id: 'bot-999', username: 'MakaBot' }, session_id: 'sess-1' },
+    });
+    await waitFor(() => h.statuses.some((s) => s.status === 'connected'));
+
+    // 1. Transient submitInbound error must NOT close sock
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 2,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-err', channel_id: 'dm-1', content: 'first', author: { id: 'u-1' } },
+    });
+    // 2. pairing_required triggers slow async pairing guide
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 3,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-pair', channel_id: 'dm-1', content: 'need pair', author: { id: 'u-2' } },
+    });
+    // 3. Subsequent message must STILL be processed on the SAME socket even while guide POST is in-flight!
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 4,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-after', channel_id: 'dm-1', content: 'unblocked', author: { id: 'u-3' } },
+    });
+
+    await waitFor(() => h.inbounds.some((m) => m.externalMessageId === 'm-after'));
+    assert.equal(h.wsServer.connections.length, 1);
+    assert.equal(sock.closed, false);
+    releaseGuide();
+  } finally {
+    releaseGuide();
     await h.coordinator.cleanup();
   }
 });

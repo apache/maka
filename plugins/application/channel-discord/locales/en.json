@@ -28,14 +28,13 @@
   "form.apiBaseUrlDescription": "Defaults to https://discord.com/api/v10. Custom endpoints must use https://.",
   "form.apiBaseUrlPlaceholder": "https://discord.com/api/v10",
   "form.botToken": "Bot Token",
-  "form.botTokenDescription": "Stored encrypted in Vault and sent via Authorization: Bot header. Never saved in plain config.",
+  "form.botTokenDescription": "Stored encrypted in Vault and never saved in plain configuration.",
   "form.botTokenKeepPlaceholder": "Leave blank to keep stored token",
   "form.botTokenPlaceholder": "Paste Discord Bot Token",
   "form.cancelEditButton": "Cancel",
   "form.chatScope": "Message scope",
-  "form.chatScopeDescription": "Direct messages only is safest by default. Server @mentions requires MESSAGE CONTENT INTENT in Discord Developer Portal.",
+  "form.chatScopeDescription": "Direct messages only is safest by default. Switch to DMs & @mentions to also reply when mentioned in server channels.",
   "form.installation": "Assistant: {name}",
-  "form.intentNotice": "Tip: For server channel @mentions and message text, enable MESSAGE CONTENT INTENT under Discord Developer Portal -> Bot -> Privileged Gateway Intents.",
   "form.label": "Bot label",
   "form.labelPlaceholder": "Personal Discord bot",
   "form.noInstallation": "No assistant is available yet.",
@@ -45,7 +44,7 @@
   "form.testButton": "Test connection",
   "form.testingButton": "Testing…",
   "form.updateButton": "Save changes",
-  "page.lede": "Connect Discord bots over Gateway v10 WebSocket without a public webhook. Unknown senders stay paused until you approve them.",
+  "page.lede": "Connect Discord bots directly without a public webhook. Unknown senders stay paused until you approve them.",
   "page.title": "Discord",
   "pairing.accountMeta": "{account} · Channel {conversationId}",
   "pairing.approveButton": "Approve",
@@ -78,5 +77,5 @@
   "status.stopped": "Stopped",
   "status.unknown": "Status: {status}",
   "test.failed": "Connection test failed: {message}",
-  "test.success": "Connected as @{username} (ID: {botId}). Remember to enable MESSAGE CONTENT INTENT in Discord Developer Portal if using server channels."
+  "test.success": "Connected as @{username} (ID: {botId})."
 }
