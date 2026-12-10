@@ -1113,11 +1113,11 @@ export function SidebarToggle(props: {
   );
 }
 
-/** Segmented container for pane header views (Chat / Trajectory). */
-export function ViewSegmentGroup(props: { children: JSX.Element }) {
+export function ViewSegmentGroup(props: { children: JSX.Element; accessibilityLabel?: string }) {
   return (
     <View
       role="tablist"
+      accessibilityLabel={props.accessibilityLabel}
       style={{
         flexDirection: 'row',
         alignItems: 'center',
@@ -1132,15 +1132,21 @@ export function ViewSegmentGroup(props: { children: JSX.Element }) {
   );
 }
 
-/** One segment of a pane's views in its header: a compact segmented control. */
-export function ViewSegment(props: { label: string; selected: boolean; onPress: () => void }) {
+export function ViewSegment(props: {
+  label: string;
+  selected: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
   return (
     <Button
       role="tab"
       accessibilityLabel={props.label}
       selected={props.selected}
+      disabled={props.disabled}
       onPress={props.onPress}
       surface={props.selected ? 'bare' : 'quiet'}
+      disabledStyle={controlDisabledStyle}
       style={{
         height: 24,
         paddingHorizontal: 9,
