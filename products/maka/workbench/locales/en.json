@@ -4369,5 +4369,18 @@
   "Copy image": "Copy image",
   "Save image": "Save image",
   "messageExport.selectedCount": "{count, plural, =0 {No messages selected} one {# message selected} other {# messages selected}}",
-  "messageExport.cardMessageCount": "{count, plural, one {# message} other {# messages}}"
+  "messageExport.cardMessageCount": "{count, plural, one {# message} other {# messages}}",
+  "fileViewer.source": "Source",
+  "Comma": "Comma",
+  "Semicolon": "Semicolon",
+  "Tab": "Tab",
+  "Column {index}": "Column {index}",
+  "CSV table": "CSV table",
+  "No data rows": "No data rows",
+  "This table file is empty.": "This table file is empty.",
+  "View source": "View source",
+  "{rows} rows × {cols} columns · {delimiter}": "{rows} rows × {cols} columns · {delimiter}",
+  "Showing the first {rows} rows. Switch to Source to view the full file.": "Showing the first {rows} rows. Switch to Source to view the full file.",
+  "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.",
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file."
 }

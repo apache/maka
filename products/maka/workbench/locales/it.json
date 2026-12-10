@@ -4369,5 +4369,18 @@
   "Copy image": "Copia immagine",
   "Save image": "Salva immagine",
   "messageExport.selectedCount": "{count, plural, =0 {Nessun messaggio selezionato} one {# messaggio selezionato} other {# messaggi selezionati}}",
-  "messageExport.cardMessageCount": "{count, plural, one {# messaggio} other {# messaggi}}"
+  "messageExport.cardMessageCount": "{count, plural, one {# messaggio} other {# messaggi}}",
+  "fileViewer.source": "Sorgente",
+  "Comma": "Virgola",
+  "Semicolon": "Punto e virgola",
+  "Tab": "Tabulazione",
+  "Column {index}": "Colonna {index}",
+  "CSV table": "Tabella CSV",
+  "No data rows": "Nessuna riga di dati",
+  "This table file is empty.": "Questo file di tabella è vuoto.",
+  "View source": "Visualizza sorgente",
+  "{rows} rows × {cols} columns · {delimiter}": "{rows} righe × {cols} colonne · {delimiter}",
+  "Showing the first {rows} rows. Switch to Source to view the full file.": "Visualizzazione delle prime {rows} righe. Passa a Sorgente per vedere il file completo.",
+  "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Visualizzazione delle prime {cols} colonne ({omitted} altre omesse). Passa a Sorgente per vedere il file completo.",
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "Anteprima interrotta al limite di dimensione dopo {rows} righe. Passa a Sorgente per vedere il file completo."
 }

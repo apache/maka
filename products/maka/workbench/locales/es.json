@@ -4369,5 +4369,18 @@
   "Copy image": "Copiar imagen",
   "Save image": "Guardar imagen",
   "messageExport.selectedCount": "{count, plural, =0 {Ningún mensaje seleccionado} one {# mensaje seleccionado} other {# mensajes seleccionados}}",
-  "messageExport.cardMessageCount": "{count, plural, one {# mensaje} other {# mensajes}}"
+  "messageExport.cardMessageCount": "{count, plural, one {# mensaje} other {# mensajes}}",
+  "fileViewer.source": "Código fuente",
+  "Comma": "Coma",
+  "Semicolon": "Punto y coma",
+  "Tab": "Tabulación",
+  "Column {index}": "Columna {index}",
+  "CSV table": "Tabla CSV",
+  "No data rows": "Sin filas de datos",
+  "This table file is empty.": "Este archivo de tabla está vacío.",
+  "View source": "Ver código fuente",
+  "{rows} rows × {cols} columns · {delimiter}": "{rows} filas × {cols} columnas · {delimiter}",
+  "Showing the first {rows} rows. Switch to Source to view the full file.": "Se muestran las primeras {rows} filas. Cambia a Código fuente para ver el archivo completo.",
+  "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "Se muestran las primeras {cols} columnas ({omitted} más omitidas). Cambia a Código fuente para ver el archivo completo.",
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "La vista previa se detuvo en el límite de tamaño tras {rows} filas. Cambia a Código fuente para ver el archivo completo."
 }

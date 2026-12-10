@@ -100,7 +100,11 @@ import {
   stateLayer,
   textTooltip,
   fontSizes,
+  ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
+import { CsvTableView } from './viewers/CsvTableView';
+import { defaultFileViewMode, type FileViewMode, matchBuiltinFileViewer } from './viewers/registry';
 import {
   isWorkspacePath,
   type WorkspaceFileAnchor,
@@ -857,6 +861,11 @@ function SourceEditorView(props: {
 }) {
   const model = props.model;
   const fileMenu = signal(false);
+  const builtinViewer = matchBuiltinFileViewer(model.target.title);
+  const viewMode = signal<FileViewMode>(
+    defaultFileViewMode(builtinViewer, Boolean(model.anchor())),
+  );
+  const showingPreview = () => builtinViewer !== null && viewMode() === 'preview';
   const markdown = /\.(?:md|markdown|mdown|mkd)$/i.test(model.target.title);
   const formatted = signal(
     markdown && !model.anchor() && props.view().bytes <= AUTO_FORMAT_MARKDOWN_BYTES,
@@ -961,13 +970,23 @@ function SourceEditorView(props: {
     flashTimer = setTimeout(() => flashRange.set(null), 2200);
   };
 
+  let lastHandledAnchor = model.anchor();
   effect(() => {
     const currentAnchor = model.anchor();
     const _ver = props.view().version;
     void _ver;
     if (currentAnchor) {
+      const isNewAnchor = currentAnchor !== lastHandledAnchor;
+      lastHandledAnchor = currentAnchor;
       formatted.set(false);
-      setTimeout(() => applyAnchor(currentAnchor), 0);
+      if (isNewAnchor) {
+        viewMode.set('source');
+      }
+      if (!showingPreview()) {
+        setTimeout(() => applyAnchor(currentAnchor), 0);
+      }
+    } else {
+      lastHandledAnchor = undefined;
     }
   });
 
@@ -981,8 +1000,18 @@ function SourceEditorView(props: {
     draftNote.set({ startLine: span.startLine, endLine: span.endLine });
   };
 
+  const selectViewMode = (mode: FileViewMode) => {
+    if (mode === 'preview') {
+      finding.set(false);
+    }
+    viewMode.set(mode);
+  };
+
   const openFind = async () => {
     formatted.set(false);
+    if (showingPreview()) {
+      viewMode.set('source');
+    }
     const raw = editorRef ? await editorRef.selectedText() : '';
     const selected = raw.trim();
     if (selected && !selected.includes('\n')) findQuery.set(selected);
@@ -1073,9 +1102,26 @@ function SourceEditorView(props: {
       style={{ flex: 1, minHeight: 0, gap: 6 }}
     >
       <View
-        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }}
+        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
       >
         <ExternalPathLabel path={model.externalPath} />
+        <If when={builtinViewer !== null}>
+          <ViewSegmentGroup>
+            <ViewSegment
+              label={tr(builtinViewer!.labelKey)}
+              selected={showingPreview()}
+              onPress={() => selectViewMode('preview')}
+            />
+            <ViewSegment
+              label={tr('fileViewer.source')}
+              selected={!showingPreview()}
+              onPress={() => selectViewMode('source')}
+            />
+          </ViewSegmentGroup>
+        </If>
+        <If when={builtinViewer !== null && !model.externalPath}>
+          <View style={{ flex: 1, minWidth: 0 }} />
+        </If>
         <If when={model.state().kind === 'text'}>
           <RevealFile model={model} />
           <OpenExternalFile model={model} />
@@ -1112,7 +1158,7 @@ function SourceEditorView(props: {
           }
         >
           <View style={{ gap: 2 }}>
-            <If when={!formatted()}>
+            <If when={!formatted() && !showingPreview()}>
               <FileAction
                 iconInMenu={softWrap() ? 'check' : 'wrap'}
                 label={tr('Wrap lines')}
@@ -1388,7 +1434,15 @@ function SourceEditorView(props: {
           </If>
         )}
       </Each>
-      <If when={!formatted()}>
+      <If when={showingPreview() && builtinViewer?.id === 'csv'}>
+        <CsvTableView
+          fileName={model.target.title}
+          view={props.view}
+          editedText={() => model.buffer()?.text ?? null}
+          onOpenSource={() => selectViewMode('source')}
+        />
+      </If>
+      <If when={!formatted() && !showingPreview()}>
         <ContextMenu
           offset={4}
           margin={8}

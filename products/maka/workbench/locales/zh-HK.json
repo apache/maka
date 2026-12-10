@@ -549,5 +549,12 @@
   "Skip this time": "跳過今次",
   "Reachable addresses": "可達地址",
   "Additional addresses (optional)": "額外地址（可選）",
-  "Extra VPN IPs or domains bundled into invitations and certificates.": "打包入邀請連結同證書嘅額外 VPN IP 或域名。"
+  "Extra VPN IPs or domains bundled into invitations and certificates.": "打包入邀請連結同證書嘅額外 VPN IP 或域名。",
+  "Tab": "跳格字元",
+  "No data rows": "無資料行",
+  "This table file is empty.": "此表格檔案為空。",
+  "View source": "查看原始碼",
+  "Showing the first {rows} rows. Switch to Source to view the full file.": "只顯示前 {rows} 行。切換到原始碼可查看完整檔案。",
+  "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "只顯示前 {cols} 欄（已略過其餘 {omitted} 欄）。切換到原始碼可查看完整檔案。",
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "已達預覽大小上限，只顯示前 {rows} 行。切換到原始碼可查看完整檔案。"
 }

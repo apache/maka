@@ -4369,5 +4369,18 @@
   "Copy image": "画像をコピー",
   "Save image": "画像を保存",
   "messageExport.selectedCount": "{count, plural, =0 {メッセージ未選択} other {# 件のメッセージを選択中}}",
-  "messageExport.cardMessageCount": "{count, plural, other {# 件のメッセージ}}"
+  "messageExport.cardMessageCount": "{count, plural, other {# 件のメッセージ}}",
+  "fileViewer.source": "ソース",
+  "Comma": "カンマ",
+  "Semicolon": "セミコロン",
+  "Tab": "タブ",
+  "Column {index}": "列 {index}",
+  "CSV table": "CSV テーブル",
+  "No data rows": "データ行なし",
+  "This table file is empty.": "このテーブルファイルは空です。",
+  "View source": "ソースを表示",
+  "{rows} rows × {cols} columns · {delimiter}": "{rows} 行 × {cols} 列 · {delimiter}",
+  "Showing the first {rows} rows. Switch to Source to view the full file.": "先頭 {rows} 行のみ表示しています。ファイル全体を見るにはソースに切り替えてください。",
+  "Showing the first {cols} columns ({omitted} more omitted). Switch to Source to view the full file.": "先頭 {cols} 列のみ表示しています（他 {omitted} 列省略）。ファイル全体を見るにはソースに切り替えてください。",
+  "Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.": "プレビューサイズの上限に達したため {rows} 行で停止しました。ファイル全体を見るにはソースに切り替えてください。"
 }
