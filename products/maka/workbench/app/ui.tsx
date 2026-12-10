@@ -20,7 +20,7 @@
 import { tr } from './locale';
 import { Text, View } from 'nsh';
 import type { JSX, ViewRef, ViewStyle } from 'nsh';
-import { Button as BaseButton, Menu, MenuItem, TitleBar, Tooltip } from 'nsh/base';
+import { Button as BaseButton, Menu, MenuItem, Tooltip } from 'nsh/base';
 import {
   cleanup,
   colorScheme,
@@ -1036,16 +1036,24 @@ export function SidebarTitleRow(props: {
   hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
 }) {
   return (
-    <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
-      {/* TitleBar sits at x=12 inside the sidebar and clears L; match the collapsed header at max(16, L). */}
-      <View style={{ paddingLeft: Math.max(0, 16 - Math.max(12, controlsLeft(true))) }}>
-        <SidebarToggle
-          expanded={!props.pin}
-          toggle={props.pin ?? props.toggle}
-          hover={props.pin ? undefined : props.hover}
-        />
-      </View>
-    </TitleBar>
+    <View
+      desktop={windowDrag}
+      style={{
+        height: TITLE_BAR_HEIGHT,
+        flexDirection: 'row',
+        alignItems: 'center',
+        flexShrink: 0,
+        // Sits at x=12 inside the sidebar; match the collapsed header at max(16, L) on frame 0
+        // without waiting for nsh/base TitleBar's async measure() round-trip.
+        paddingLeft: Math.max(4, controlsLeft(true) - 12),
+      }}
+    >
+      <SidebarToggle
+        expanded={!props.pin}
+        toggle={props.pin ?? props.toggle}
+        hover={props.pin ? undefined : props.hover}
+      />
+    </View>
   );
 }
 

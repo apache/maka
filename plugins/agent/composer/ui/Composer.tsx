@@ -698,18 +698,19 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         paddingBottom: hero() || platform.idiom !== 'terminal' ? 16 : 8,
       }}
     >
+      <If when={hero() && platform.idiom !== 'terminal'}>
+        <View style={[{ flexGrow: 1, flexShrink: 1, flexBasis: 0 }, { pointerEvents: 'none' }]} />
+      </If>
       <If when={hero()}>
         {/* The completion menu opens over the hero: it steps aside rather than show cut. */}
         <View
           testID="composer-hero"
           style={{
             flexShrink: 0,
-            gap: compact() ? 8 : noConnections() ? 12 : 16,
+            gap: compact() ? 8 : 16,
             // The tray's band counts toward the space under the hero, so the field sits where
             // it would without one.
-            paddingBottom:
-              (noConnections() ? (compact() ? 16 : 24) : 12) -
-              (platform.idiom === 'terminal' ? 0 : COMPOSER_TRAY_INSET),
+            paddingBottom: 12 - (platform.idiom === 'terminal' ? 0 : COMPOSER_TRAY_INSET),
             ...(platform.idiom === 'terminal'
               ? {}
               : {
@@ -728,7 +729,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               justifyContent: 'center',
               gap: platform.idiom === 'terminal' ? 12 : 4,
               paddingTop: compact() ? 8 : 16,
-              paddingBottom: noConnections() ? 0 : compact() ? 8 : 16,
+              paddingBottom: compact() ? 8 : 16,
             }}
           >
             <If when={windowSize().height >= 336}>
@@ -777,45 +778,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               >
                 <Text style={{ color: C.muted, fontSize: fontSizes.secondary }}>
                   {tr('Connections & models')}
-                </Text>
-              </Button>
-            </View>
-          </If>
-          <If when={noConnections()}>
-            <View style={{ alignItems: 'center', gap: compact() ? 8 : 12 }}>
-              <Text
-                style={{
-                  color: C.muted,
-                  fontSize: fontSizes.secondary,
-                  textAlign: 'center',
-                  maxWidth: 420,
-                }}
-              >
-                {tr(
-                  'Conversations need a model. Add a connection with your API key or account first.',
-                )}
-              </Text>
-              <Button
-                accessibilityLabel={tr('Add a model connection')}
-                onPress={props.settings}
-                style={{
-                  ...controlStyle(),
-                  alignSelf: 'center',
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 8,
-                  backgroundColor: C.action,
-                }}
-                surface="action"
-              >
-                <Text
-                  style={{
-                    color: C.onAction,
-                    fontSize: fontSizes.secondary,
-                    fontWeight: fontWeights.medium,
-                  }}
-                >
-                  {tr('Add a model connection')}
                 </Text>
               </Button>
             </View>
@@ -1559,6 +1521,70 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           </Text>
         </If>
       </View>
+      <If when={hero() && platform.idiom !== 'terminal'}>
+        <View
+          style={{
+            flexGrow: 1,
+            flexShrink: 1,
+            flexBasis: 0,
+            // NSH defaults minHeight to 0 (Yoga semantics); keep the CTA floor independent of
+            // noConnections() so delayed connection reads never shift the hero on 640x480 windows.
+            minHeight: compact() ? 100 : 112,
+            alignItems: 'center',
+            justifyContent: 'flex-start',
+          }}
+        >
+          <If when={noConnections()}>
+            <View
+              style={{
+                alignItems: 'center',
+                gap: compact() ? 8 : 12,
+                paddingTop: compact() ? 16 : 20,
+                opacity: completion.opened() === null ? 1 : 0,
+                pointerEvents: completion.opened() === null ? 'auto' : 'none',
+                transitionProperty: 'opacity',
+                transitionDuration: 120,
+              }}
+            >
+              <Text
+                style={{
+                  color: C.muted,
+                  fontSize: fontSizes.secondary,
+                  textAlign: 'center',
+                  maxWidth: 420,
+                }}
+              >
+                {tr(
+                  'Conversations need a model. Add a connection with your API key or account first.',
+                )}
+              </Text>
+              <Button
+                accessibilityLabel={tr('Add a model connection')}
+                onPress={props.settings}
+                style={{
+                  ...controlStyle(),
+                  alignSelf: 'center',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  backgroundColor: C.action,
+                }}
+                surface="action"
+              >
+                <Text
+                  style={{
+                    color: C.onAction,
+                    fontSize: fontSizes.secondary,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
+                  {tr('Add a model connection')}
+                </Text>
+              </Button>
+            </View>
+          </If>
+        </View>
+      </If>
     </View>
   );
 }
