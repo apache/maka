@@ -80,7 +80,7 @@ async fn invite_cli_prints_an_enrollable_link_and_preserves_the_receipt() {
         "server",
         "invite",
         "--server",
-        server.control.server_url(),
+        &server.control.server_url(),
         "--admin-token",
         &server.admin,
         "--role",
@@ -303,7 +303,7 @@ impl Server {
         join.args([
             "host",
             "join",
-            self.control.server_url(),
+            &self.control.server_url(),
             "--cert-sha256",
             &self.pin,
             "--token",
@@ -1022,7 +1022,7 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
                 "config",
                 "publish",
                 "--server",
-                server.control.server_url(),
+                &server.control.server_url(),
                 "--token",
                 &server.admin,
                 "--cert-sha256",
@@ -1039,7 +1039,7 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
             "config",
             "show",
             "--server",
-            server.control.server_url(),
+            &server.control.server_url(),
             "--token",
             &server.admin,
             "--cert-sha256",
@@ -4188,10 +4188,7 @@ async fn multi_channel_relay_projection_and_unspecified_host_rejection() {
         "HTTP multi-channel server_urls must advertise bracketed IPv6 origins: {:?}",
         v6_ready.server_urls
     );
-    if tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, v6_api_port))
-        .await
-        .is_ok()
-    {
+    if std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok() {
         let v6_client =
             MakaServerClient::new(&format!("http://[::1]:{v6_api_port}/"), TlsTrust::System)
                 .unwrap();
@@ -4349,6 +4346,15 @@ async fn multi_endpoint_enrollment_happy_eyeballs_and_roaming_failover() {
         .unwrap()
         .expect("persisted membership");
     assert_eq!(reloaded.server_url(), live_url);
+
+    // Disposed connection must never resurrect a removed membership file.
+    conn2.dispose().await;
+    ServerConnection::remove(&membership_path).await.unwrap();
+    conn2.persist_current().await.unwrap();
+    assert!(
+        !membership_path.exists(),
+        "disposed ServerConnection must not write back a deleted server.json"
+    );
 
     server.shutdown().await.unwrap();
 }

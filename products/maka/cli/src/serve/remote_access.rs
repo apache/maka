@@ -1178,7 +1178,6 @@ async fn sync_directory(
     const HEARTBEAT: Duration = Duration::from_secs(5);
     const BACKOFF_LIMIT: Duration = Duration::from_secs(30);
 
-    let mut client = client.clone();
     let mut request = HeartbeatRequest {
         relay_urls: membership.relay_urls.clone(),
         capabilities: vec!["native-peer".into()],
@@ -1347,7 +1346,8 @@ async fn sync_directory(
                         "Maka Server switched to reachable endpoint {}",
                         next_client.server_url()
                     );
-                    client = next_client;
+                    client.switch_endpoint(&next_client);
+                    web_enabled.send_modify(|_| {});
                     delay = HEARTBEAT;
                 } else {
                     log::warn!("Maka Server heartbeat or directory sync failed: {error}");
@@ -1393,7 +1393,10 @@ async fn sync_directory(
                     .roam_to_reachable(host.root_owner().clone())
                     .await
             {
-                client = next_client;
+                if client.server_url() != next_client.server_url() {
+                    client.switch_endpoint(&next_client);
+                    web_enabled.send_modify(|_| {});
+                }
             }
             router.network_change().await;
             delay = HEARTBEAT;

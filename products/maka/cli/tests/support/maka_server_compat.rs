@@ -141,7 +141,7 @@ pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> F
         .args([
             "host",
             "join",
-            client.server_url(),
+            &client.server_url(),
             "--token",
             &invite.token,
             "--cert-sha256",

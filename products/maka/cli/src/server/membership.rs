@@ -323,11 +323,9 @@ pub(crate) async fn enroll(
     let peer_id = identity.public_key().to_string();
     if let Some(existing) = Membership::load(owner.canonical_path().to_owned()).await? {
         existing.verify_identity(root_id.as_str(), &peer_id)?;
-        let same_server = existing.server_url == client.server_url()
-            || existing
-                .server_urls
-                .iter()
-                .any(|url| url == client.server_url());
+        let active_url = client.server_url();
+        let same_server = existing.server_url == active_url
+            || existing.server_urls.iter().any(|url| url == &active_url);
         if !same_server {
             return Err("this State Root has already joined a different Maka Server".into());
         }
@@ -353,7 +351,7 @@ pub(crate) async fn enroll(
     let mut membership = Membership::from_enrollment(
         root_id,
         peer_id.try_into()?,
-        client.server_url(),
+        &client.server_url(),
         request.trust,
         joined,
     );

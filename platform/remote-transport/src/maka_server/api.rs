@@ -66,7 +66,7 @@ pub(super) struct CoLocatedRelay {
 }
 
 impl CoLocatedRelay {
-    fn route_for_host(&self, host: &str) -> Option<RelayEndpoint> {
+    pub(super) fn route_for_host(&self, host: &str) -> Option<RelayEndpoint> {
         let scheme = if self.https { "https" } else { "http" };
         let formatted = if host.contains(':') {
             format!("[{host}]")
@@ -90,6 +90,10 @@ pub(super) struct Public {
     pub(super) relay_urls: Vec<RelayEndpoint>,
     pub(super) local_relay_url: Option<RelayEndpoint>,
     pub(super) co_located_relay: Option<CoLocatedRelay>,
+    /// All known relay routes belonging to this server's own co-located relay (canonical,
+    /// loopback, and every advertised host in `server_urls`) so a Host roaming between channels
+    /// has its prior channel's relay normalized immediately on the very first heartbeat.
+    pub(super) own_relay_routes: Vec<RelayEndpoint>,
     pub(super) relay_auth_token: Option<String>,
 }
 
@@ -126,6 +130,7 @@ impl Public {
         for route in routes {
             let is_own = self.local_relay_url.as_ref() == Some(&route)
                 || self.relay_urls.contains(&route)
+                || self.own_relay_routes.contains(&route)
                 || caller_relays.contains(&route);
             if is_own {
                 for canonical in &self.relay_urls {

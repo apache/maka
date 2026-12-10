@@ -814,10 +814,19 @@ impl FleetClient {
             .await
             .map_err(error)?;
         self.clear_server_managed_remotes();
-        *self.server().await?.lock().unwrap() = Some(ExternalAttachment {
-            instance_id: Uuid::new_v4().to_string(),
-            connection: server,
-        });
+        let previous = self
+            .server()
+            .await?
+            .lock()
+            .unwrap()
+            .replace(ExternalAttachment {
+                instance_id: Uuid::new_v4().to_string(),
+                connection: server.clone(),
+            });
+        if let Some(old) = previous {
+            old.connection.dispose().await;
+            server.persist_current().await.map_err(error)?;
+        }
         Ok(())
     }
 
@@ -841,10 +850,19 @@ impl FleetClient {
         .await
         .map_err(error)?;
         self.clear_server_managed_remotes();
-        *self.server().await?.lock().unwrap() = Some(ExternalAttachment {
-            instance_id: Uuid::new_v4().to_string(),
-            connection: server,
-        });
+        let previous = self
+            .server()
+            .await?
+            .lock()
+            .unwrap()
+            .replace(ExternalAttachment {
+                instance_id: Uuid::new_v4().to_string(),
+                connection: server.clone(),
+            });
+        if let Some(old) = previous {
+            old.connection.dispose().await;
+            server.persist_current().await.map_err(error)?;
+        }
         Ok(())
     }
 
@@ -933,10 +951,13 @@ impl FleetClient {
 
     pub async fn leave_server(&self) -> Result<()> {
         let _update = self.server_update.lock().await;
+        let previous = self.server().await?.lock().unwrap().take();
+        if let Some(old) = previous {
+            old.connection.dispose().await;
+        }
         ServerConnection::remove(&self.server_path())
             .await
             .map_err(error)?;
-        *self.server().await?.lock().unwrap() = None;
         if matches!(
             *self.ephemeral_server.lock().unwrap(),
             EphemeralState::Detached

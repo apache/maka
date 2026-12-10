@@ -340,7 +340,13 @@ impl MakaServer {
             .https_addr()
             .or(relay.http_addr())
             .expect("bound relay listener");
-        let co_located_relay = Some(api::CoLocatedRelay {
+        let shares_host_surface = match (api_addr.ip(), relay_primary_addr.ip()) {
+            (a, b) if a == b => true,
+            (a, b) if a.is_unspecified() && b.is_unspecified() => true,
+            (a, b) if a.is_loopback() && b.is_loopback() => true,
+            _ => false,
+        };
+        let co_located_relay = shares_host_surface.then(|| api::CoLocatedRelay {
             https: relay.https_addr().is_some(),
             port: relay_primary_addr.port(),
             quic_port: relay.quic_addr().map(|addr| addr.port()),
@@ -478,14 +484,34 @@ impl MakaServer {
             store,
             notifications,
             web,
-            public: Arc::new(api::Public {
-                server_url,
-                server_urls,
-                cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
-                relay_urls,
-                local_relay_url,
-                co_located_relay,
-                relay_auth_token: options.relay_auth_token,
+            public: Arc::new({
+                let mut own_relay_routes = relay_urls.clone();
+                if let Some(local) = &local_relay_url
+                    && !own_relay_routes.contains(local)
+                {
+                    own_relay_routes.push(local.clone());
+                }
+                if let Some(co) = &co_located_relay {
+                    for url_str in &server_urls {
+                        if let Ok(parsed) = Url::parse(url_str)
+                            && let Some(host) = parsed.host_str()
+                            && let Some(route) = co.route_for_host(host.trim_matches(['[', ']']))
+                            && !own_relay_routes.contains(&route)
+                        {
+                            own_relay_routes.push(route);
+                        }
+                    }
+                }
+                api::Public {
+                    server_url,
+                    server_urls,
+                    cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
+                    relay_urls,
+                    local_relay_url,
+                    co_located_relay,
+                    own_relay_routes,
+                    relay_auth_token: options.relay_auth_token,
+                }
             }),
         });
         if let Some(listener) = http {

@@ -94,31 +94,8 @@ impl MakaServerReadClient {
         trust: TlsTrust,
         allow_insecure_http: bool,
     ) -> Result<Self, ServerReadError> {
-        let origin = Url::parse(server_url).map_err(|_| ServerReadError::InvalidOrigin)?;
-        let host = origin.host_str().ok_or(ServerReadError::InvalidOrigin)?;
-        if !origin.username().is_empty()
-            || origin.password().is_some()
-            || origin.query().is_some()
-            || origin.fragment().is_some()
-            || origin.path() != "/"
-        {
-            return Err(ServerReadError::InvalidOrigin);
-        }
-        let parsed_ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
-        if parsed_ip.is_some_and(|ip| ip.is_unspecified()) {
-            return Err(ServerReadError::InvalidOrigin);
-        }
-        let is_loopback =
-            host.eq_ignore_ascii_case("localhost") || parsed_ip.is_some_and(|ip| ip.is_loopback());
-        match origin.scheme() {
-            "https" => {}
-            "http" if is_loopback || allow_insecure_http => {
-                if trust != TlsTrust::System {
-                    return Err(ServerReadError::InsecureTrust);
-                }
-            }
-            _ => return Err(ServerReadError::InvalidOrigin),
-        }
+        let origin =
+            normalize_server_origin(server_url, trust != TlsTrust::System, allow_insecure_http)?;
         let tls = trust.client_config(&origin).map_err(ServerReadError::Tls)?;
         let http = Client::builder()
             .redirect(Policy::none())
@@ -378,6 +355,9 @@ struct ActiveServerState {
 #[derive(Clone)]
 pub struct ServerConnection {
     state: std::sync::Arc<std::sync::RwLock<ActiveServerState>>,
+    /// Serializes disk membership writes against `dispose()` so an in-flight roaming probe
+    /// on a retired connection can never resurrect a deleted or replaced `server.json`.
+    persist_guard: std::sync::Arc<tokio::sync::Mutex<bool>>,
     token: std::sync::Arc<str>,
 }
 
@@ -457,6 +437,7 @@ impl ServerConnection {
                         allow_insecure_http: membership.allow_insecure_http,
                         persist_path: Some(persist_path),
                     })),
+                    persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
                     token: membership.device_token.into(),
                 })
             })
@@ -533,6 +514,7 @@ impl ServerConnection {
                 allow_insecure_http: input.allow_insecure_http,
                 persist_path: None,
             })),
+            persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
             token: token.into(),
         })
     }
@@ -588,11 +570,24 @@ impl ServerConnection {
                 allow_insecure_http,
                 persist_path: Some(path.to_owned()),
             })),
+            persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
             token: token.into(),
         })
     }
 
-    async fn maybe_persist_current(&self) {
+    /// Permanently retire this connection's permission to persist membership updates to disk.
+    /// Waits for any in-flight disk commit to finish before returning.
+    pub async fn dispose(&self) {
+        let mut disposed = self.persist_guard.lock().await;
+        *disposed = true;
+    }
+
+    /// Persist the current active endpoint and candidate list to disk unless disposed.
+    pub async fn persist_current(&self) -> Result<(), ServerReadError> {
+        let disposed = self.persist_guard.lock().await;
+        if *disposed {
+            return Ok(());
+        }
         let snapshot = {
             let guard = self.state.read().unwrap();
             guard.persist_path.clone().map(|path| {
@@ -609,8 +604,13 @@ impl ServerConnection {
             })
         };
         if let Some((path, membership)) = snapshot {
-            let _ = write_membership_atomic(path, membership).await;
+            write_membership_atomic(path, membership).await?;
         }
+        Ok(())
+    }
+
+    async fn maybe_persist_current(&self) {
+        let _ = self.persist_current().await;
     }
 
     async fn update_server_urls_from_health(&self, reported: &[String]) {
@@ -927,16 +927,50 @@ fn merge_raw_candidates(primary: &str, extras: &[String]) -> Vec<String> {
     out
 }
 
+fn normalize_server_origin(
+    server_url: &str,
+    custom_tls_trust: bool,
+    allow_insecure_http: bool,
+) -> Result<Url, ServerReadError> {
+    let origin = Url::parse(server_url).map_err(|_| ServerReadError::InvalidOrigin)?;
+    let host = origin.host_str().ok_or(ServerReadError::InvalidOrigin)?;
+    if !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+        || origin.path() != "/"
+    {
+        return Err(ServerReadError::InvalidOrigin);
+    }
+    let parsed_ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+    if parsed_ip.is_some_and(|ip| ip.is_unspecified()) {
+        return Err(ServerReadError::InvalidOrigin);
+    }
+    let is_loopback =
+        host.eq_ignore_ascii_case("localhost") || parsed_ip.is_some_and(|ip| ip.is_loopback());
+    match origin.scheme() {
+        "https" => Ok(origin),
+        "http" if is_loopback || allow_insecure_http => {
+            if custom_tls_trust {
+                return Err(ServerReadError::InsecureTrust);
+            }
+            Ok(origin)
+        }
+        _ => Err(ServerReadError::InvalidOrigin),
+    }
+}
+
 fn collect_valid_urls(
     primary: &str,
     extras: &[String],
     pin: Option<&str>,
     allow_insecure_http: bool,
 ) -> Vec<String> {
+    let has_pin = pin.is_some();
     let mut out = Vec::new();
     for raw in std::iter::once(primary).chain(extras.iter().map(String::as_str)) {
-        if let Ok(c) = client(raw.trim(), pin, allow_insecure_http) {
-            let canonical = c.origin.to_string();
+        if let Ok(origin) = normalize_server_origin(raw.trim(), has_pin, allow_insecure_http) {
+            let canonical = origin.to_string();
             if !out.contains(&canonical) {
                 out.push(canonical);
             }

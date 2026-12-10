@@ -283,6 +283,7 @@ impl RelayTls {
     pub async fn stage_self_signed_covering(
         state_dir: std::path::PathBuf,
         required_sans: Vec<String>,
+        any_of_sans: Vec<String>,
         desired_sans: Vec<String>,
     ) -> Result<(Self, Vec<String>, Option<StagedTlsCommit>)> {
         use std::{fs, io};
@@ -291,7 +292,7 @@ impl RelayTls {
             let path = state_dir.join("server-tls.json");
             let mut previous_bytes = None;
             match fs::symlink_metadata(&path) {
-                Ok(metadata) => match Self::load_stored_covering(&path, metadata, &required_sans) {
+                Ok(metadata) => match Self::load_stored_covering(&path, metadata, &required_sans, &any_of_sans) {
                     Ok((creds, stored_sans)) => return Ok((creds, stored_sans, None)),
                     Err(LoadStoredError::SanMismatch(old_bytes)) => {
                         tracing::info!(
@@ -330,6 +331,7 @@ impl RelayTls {
         path: &std::path::Path,
         metadata: std::fs::Metadata,
         required_sans: &[String],
+        any_of_sans: &[String],
     ) -> std::result::Result<(Self, Vec<String>), LoadStoredError> {
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
@@ -348,10 +350,14 @@ impl RelayTls {
         let bytes = std::fs::read(path).map_err(|e| LoadStoredError::Fatal(e.into()))?;
         let stored: StoredSelfSigned =
             serde_json::from_slice(&bytes).map_err(|e| LoadStoredError::Fatal(e.into()))?;
-        if !required_sans
+        let covers_required = required_sans
             .iter()
-            .all(|req| stored.sans.iter().any(|existing| existing == req))
-        {
+            .all(|req| stored.sans.iter().any(|existing| existing == req));
+        let covers_any = any_of_sans.is_empty()
+            || any_of_sans
+                .iter()
+                .any(|cand| stored.sans.iter().any(|existing| existing == cand));
+        if !covers_required || !covers_any {
             return Err(LoadStoredError::SanMismatch(bytes));
         }
         let cert_der =
@@ -455,6 +461,40 @@ impl RelayTls {
 
     pub fn cert_sha256(&self) -> [u8; 32] {
         Sha256::digest(self.certificate_der()).into()
+    }
+
+    /// Verify that the leaf certificate is currently within its validity window.
+    pub fn verify_leaf_currently_valid(&self) -> Result<()> {
+        let (_, cert) = x509_parser::parse_x509_certificate(self.certificate_der())
+            .map_err(|_| "invalid X.509 leaf certificate encoding")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i128;
+        let validity = cert.validity();
+        if now < i128::from(validity.not_before.timestamp()) {
+            return Err("TLS leaf certificate is not yet valid".into());
+        }
+        if now > i128::from(validity.not_after.timestamp()) {
+            return Err("TLS leaf certificate has expired".into());
+        }
+        Ok(())
+    }
+
+    /// Return true when the leaf certificate's SANs match `host` (bare hostname or IP).
+    pub fn leaf_covers_host(&self, host: &str) -> bool {
+        let trimmed = host.trim().trim_matches(['[', ']']);
+        let name = if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            rustls::pki_types::ServerName::from(ip)
+        } else if let Ok(dns) = rustls::pki_types::ServerName::try_from(trimmed.to_owned()) {
+            dns
+        } else {
+            return false;
+        };
+        let Ok(parsed) = rustls::server::ParsedCertificate::try_from(&self.chain[0]) else {
+            return false;
+        };
+        rustls::client::verify_server_name(&parsed, &name).is_ok()
     }
 
     pub(crate) fn config(
