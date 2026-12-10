@@ -2691,9 +2691,22 @@ pub(crate) fn tool_admission_revision(
     }
     Ok(Some(recorded.revision))
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSteeringRefs {
+    pub steps: Vec<ContentRef>,
+    pub external_steering: Vec<ContentRef>,
+}
+/// Read all recorded step request refs and external steering descriptor refs for a Run
+/// in chronological order, without relying on sparse frontier loading.
+pub(crate) fn run_steering_refs(c: &Connection, run: RunId) -> Result<RunSteeringRefs, StoreError> {
+    Ok(RunSteeringRefs {
+        steps: step_requests(c, run)?,
+        external_steering: external_steering_descriptors(c, run)?,
+    })
+}
 pub(crate) fn step_requests(c: &Connection, run: RunId) -> Result<Vec<ContentRef>, StoreError> {
     let mut statement =
-        c.prepare_cached("SELECT body FROM agent_steps WHERE run=?1 ORDER BY key ASC")?;
+        c.prepare_cached("SELECT body FROM agent_steps WHERE run=?1 ORDER BY rowid ASC")?;
     let mut rows = statement.query(params![run.to_string()])?;
     let mut requests = Vec::new();
     while let Some(row) = rows.next()? {

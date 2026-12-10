@@ -60,6 +60,7 @@ impl Owner {
         unprepared: MessageInput,
         preprepared: Option<(MessageInput, std::collections::BTreeSet<String>)>,
         origin: Option<MessageOrigin>,
+        from_channel: bool,
         key: &str,
         target: &RunView,
         basis: &CapturedRun,
@@ -132,6 +133,7 @@ impl Owner {
             submitted_placement: Placement::CurrentTurn,
             disposition: MessageDisposition::Steering,
             submitted_intent: None,
+            from_channel,
         };
         let (request, contents) = self
             .freeze_request(session, source, basis, required_tools, key, parent)

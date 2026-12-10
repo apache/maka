@@ -65,6 +65,7 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "SessionStop",
     "SessionManage",
     settings_tools::GET,
+    settings_tools::UPDATE,
 ];
 const PAGE: usize = 100;
 const RECORD_KEY: &str = "bot";
@@ -1087,6 +1088,13 @@ impl Owner {
         })
         .await
     }
+    pub(crate) async fn is_bot_session(&self, session: &str) -> Result<bool, String> {
+        if !self.settings.bot {
+            return Ok(false);
+        }
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        Ok(self.bot.is(session))
+    }
     pub(crate) async fn has_bot_history(&self, session: &str) -> Result<bool, String> {
         self.bot.is_or_was(session).await
     }
@@ -1234,6 +1242,12 @@ const ABILITIES: &[Ability] = &[
     Ability {
         tools: &["Skill", "SkillSearch"],
         render: |language, members| maka_agent_facts::i18n::bot::ability_skills(language, members),
+    },
+    Ability {
+        tools: &[settings_tools::GET, settings_tools::UPDATE],
+        render: |language, members| {
+            maka_agent_facts::i18n::bot::ability_settings(language, members)
+        },
     },
 ];
 

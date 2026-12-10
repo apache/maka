@@ -2598,3 +2598,46 @@ async fn inbound_reply_uses_reply_target_rotated_by_proactive_delivery() {
     );
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn channel_inbox_contains_operation_identifies_admitted_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let dep = Uuid::new_v4();
+    let ch = Uuid::new_v4();
+    let inst = InstanceId(vec![Uuid::new_v4()]);
+    store
+        .save_channel(dep, save_req(ch, inst, 0, CredentialAction::Keep), None)
+        .await
+        .unwrap();
+    store
+        .pair_channel(dep, pair_req(ch, 1, PairingDecision::Approved))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("ext-prov-1", "hi"))
+            .await
+            .unwrap(),
+        Admission::Accepted { .. }
+    ));
+    let pending = store
+        .channel_pending_inbox(dep, ch, 1)
+        .await
+        .unwrap()
+        .expect("pending inbox");
+    assert!(
+        store
+            .channel_inbox_contains_operation(pending.operation_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .channel_inbox_contains_operation(Uuid::new_v4())
+            .await
+            .unwrap()
+    );
+}

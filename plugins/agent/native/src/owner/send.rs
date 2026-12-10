@@ -725,6 +725,14 @@ impl Owner {
             }
             Err(error) => return Err(error.into()),
         };
+        let from_channel = origin.is_none()
+            && self.settings.bot
+            && self.bot.is(&id)
+            && self
+                .configuration
+                .channel_inbox_contains_operation(operation.operation)
+                .await
+                .map_err(|error| error.to_string())?;
         let initial_steering = active.is_some() && matches!(active_delivery, ActiveDelivery::Steer);
         if !initial_steering {
             self.check_pinned_model(&id, &basis)?;
@@ -874,6 +882,7 @@ impl Owner {
                     unprepared,
                     Some((message, required_tools)),
                     origin,
+                    from_channel,
                     key,
                     view,
                     &basis,
@@ -916,6 +925,7 @@ impl Owner {
                 MessageDisposition::TurnStarted
             },
             submitted_intent: None,
+            from_channel,
         };
         let message_id = source.message.message_id.clone();
         let (request, contents) = self
