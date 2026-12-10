@@ -255,6 +255,7 @@ export interface QuickOpenSessionOptions {
 export interface QuickPanelInput {
   readonly params?: unknown;
   back(): void;
+  close?(): void;
   enter(entryId: string, query?: string): void;
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
 }
@@ -270,7 +271,7 @@ export interface QuickToolInput {
   /** Open this tool's contributed settings inside the launcher. */
   openSettings(): void;
   /** Open a panel contributed by the same instance. */
-  openPanel(viewId: string, options?: QuickPanelOptions): void;
+  openPanel(viewId: string, options?: QuickPanelOptions): boolean | Promise<boolean> | void;
   /** Open a conversation session in the launcher or the main window. */
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
   /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */

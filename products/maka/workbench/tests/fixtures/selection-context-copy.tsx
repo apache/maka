@@ -26,6 +26,7 @@ import {
   Text,
   View,
   type InputRef,
+  type JSX,
   type ViewRef,
 } from 'nsh';
 import { Input } from 'nsh/base';
@@ -56,7 +57,15 @@ import {
   createMessageBatchExportController,
   MessageSelectionBar,
 } from '../../app/MessageSelectionBar';
+import type { UiService } from '../../../../../packages/plugin-sdk/src/index.js';
+import type {
+  QuickPanelInput,
+  QuickToolHandle,
+  QuickToolInput,
+} from '../../../../../packages/plugin-sdk/src/workbench-views.js';
+import { openQuickToolPanel } from '../../app/quick-tool-host';
 import { toast } from '../../app/toastStore';
+import { activate as activateQuickQa } from '../../../../../plugins/application/quick-qa/ui/index';
 
 const ASSISTANT_TEXT =
   'Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron';
@@ -254,6 +263,195 @@ mount(() => {
 
   const activeSession = signal('s1');
   const readingMode = signal<'chat' | 'trajectory'>('chat');
+  const quickQaEnabled = signal(true);
+  const rejectQuickQaOpen = signal(false);
+  const launcherOpened = signal(false);
+  const launcherActiveEntry = signal<string | null>(null);
+  const launcherCloseCount = signal(0);
+  let nextQuickQaPanelId = 0;
+  const quickQaPanel = signal<{ id: number; viewId: string; params?: unknown } | null>(null);
+  const quickQaHandle = signal<QuickToolHandle | null>(null);
+  const lastSamplePrompt = signal('none');
+  const staleCancelled = signal(false);
+  const completedSamples = signal(0);
+  let releaseSlowStream: (() => void) | null = null;
+
+  const agentService: UiService = {
+    query: async (method: string) => {
+      if (method === 'list') return { sessions: [], revision: 1, after: null };
+      throw new Error('unexpected agent query: ' + method);
+    },
+    mutation: async (method: string) => {
+      if (method === 'openBot') {
+        return {
+          reply: {
+            receipt: {
+              kind: 'recorded',
+              outcome: {
+                kind: 'returned',
+                result: {
+                  kind: 'success',
+                  value: { kind: 'opened', sessionId: 'bot-session' },
+                },
+              },
+            },
+          },
+        } as never;
+      }
+      throw new Error('unexpected agent mutation: ' + method);
+    },
+    beginMutation: async (method: string, input: unknown) => {
+      if (method !== 'sample') throw new Error('unexpected beginMutation: ' + method);
+      const payload = input as { messages?: Array<{ role: string; content: string }> };
+      const last = payload.messages?.at(-1)?.content ?? '';
+      lastSamplePrompt.set(last.replace(/\n/g, '|'));
+      const isSlow = last.includes('Slow question');
+      let step = 0;
+      return {
+        cancel() {
+          if (isSlow) staleCancelled.set(true);
+        },
+        async next() {
+          await waitTick();
+          if (isSlow) {
+            if (step === 0) {
+              step = 1;
+              return { kind: 'progress', value: { text: 'Stale streaming partial…' } };
+            }
+            if (step === 1) {
+              step = 2;
+              await new Promise<void>((resolve) => {
+                releaseSlowStream = resolve;
+              });
+              return { kind: 'progress', value: { text: ' STALE_RESURRECTED' } };
+            }
+            if (step === 2) {
+              step = 3;
+              return {
+                kind: 'finished',
+                reply: {
+                  receipt: {
+                    kind: 'returned',
+                    result: {
+                      kind: 'success',
+                      value: {
+                        modelId: 'test-model',
+                        text: 'Stale streaming partial… STALE_RESURRECTED',
+                        usage: { inputTokens: 10, outputTokens: 8 },
+                        durationMs: 25,
+                      },
+                    },
+                  },
+                },
+              };
+            }
+            return null;
+          }
+          if (step === 0) {
+            step = 1;
+            return { kind: 'progress', value: { text: 'Quick answer: **concise** explanation.' } };
+          }
+          if (step === 1) {
+            step = 2;
+            completedSamples.set(completedSamples() + 1);
+            return {
+              kind: 'finished',
+              reply: {
+                receipt: {
+                  kind: 'returned',
+                  result: {
+                    kind: 'success',
+                    value: {
+                      modelId: 'test-model',
+                      text: 'Quick answer: **concise** explanation.',
+                      usage: { inputTokens: 10, outputTokens: 8 },
+                      durationMs: 25,
+                    },
+                  },
+                },
+              },
+            };
+          }
+          return null;
+        },
+      } as never;
+    },
+    subscribe: async () => {
+      throw new Error('unexpected agent subscribe');
+    },
+  };
+
+  const quickQaModule = activateQuickQa({
+    services: { agent: [agentService] },
+    application: {
+      query: host.query,
+      mutation: async () => ({ reply: {} }),
+      beginMutation: async () => {
+        throw new Error('unused');
+      },
+      subscribe: async () => {
+        throw new Error('unused');
+      },
+    } as never,
+  } as never);
+  const quickQaToolExport = quickQaModule.exports.tool as {
+    render(props: { input: QuickToolInput }): JSX.Element;
+  };
+  const quickQaPanelExport = quickQaModule.exports.question as {
+    render(props: { input: QuickPanelInput }): JSX.Element;
+  };
+  const closeLauncher = () => {
+    quickQaPanel.set(null);
+    launcherOpened.set(false);
+    launcherActiveEntry.set(null);
+    launcherCloseCount.set(launcherCloseCount() + 1);
+  };
+  const quickQaToolInput: QuickToolInput = {
+    startDictation: async () => {},
+    open: () => launcherOpened.set(true),
+    openSettings: () => {},
+    openPanel: (viewId, options) =>
+      openQuickToolPanel(
+        'quick-qa',
+        viewId,
+        {
+          enabled: quickQaEnabled,
+          opened: launcherOpened,
+          conversing: () => rejectQuickQaOpen(),
+          close: async () => !rejectQuickQaOpen(),
+          show: () => launcherOpened.set(true),
+          clearSurface: () => quickQaPanel.set(null),
+          canOpen: () => quickQaEnabled() && viewId === 'question',
+          setPanel: (next) =>
+            quickQaPanel.set({
+              id: ++nextQuickQaPanelId,
+              viewId: next.viewId,
+              params: next.params,
+            }),
+        },
+        options,
+      ),
+    openSession: async () => false,
+    openStageUri: async () => false,
+    currentSession: () => 's1',
+    visible: launcherOpened,
+    activeEntry: launcherActiveEntry,
+    openSystemPermissions: () => {},
+    enter: (id) => {
+      quickQaPanel.set(null);
+      launcherOpened.set(true);
+      launcherActiveEntry.set(id);
+    },
+    close: closeLauncher,
+    report: () => {},
+    attach: (handle) => quickQaHandle.set(handle),
+    query: () => '',
+  };
+  const historySummary = () => {
+    const items = quickQaHandle()?.items() ?? [];
+    const first = items[0];
+    return first ? `${first.title}::${first.detail ?? ''}` : 'none';
+  };
   const primaryFocused = signal(false);
   const siblingFocused = signal(false);
   const siblingEscapes = signal(0);
@@ -370,7 +568,10 @@ mount(() => {
     return (
       <View style={{ padding: 16, gap: 16, width: 700 }}>
         <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
-        <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
+          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
+        </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Button
             accessibilityLabel="Switch session"
@@ -383,6 +584,45 @@ mount(() => {
             onPress={() => readingMode.set(readingMode() === 'chat' ? 'trajectory' : 'chat')}
           >
             <Text>Switch view</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Toggle Quick Q&A"
+            onPress={() => {
+              const next = !quickQaEnabled();
+              quickQaEnabled.set(next);
+              if (!next) {
+                quickQaPanel.set(null);
+                launcherOpened.set(false);
+              }
+            }}
+          >
+            <Text>Toggle Quick Q&A</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Toggle reject open"
+            onPress={() => rejectQuickQaOpen.set(!rejectQuickQaOpen())}
+          >
+            <Text>Toggle reject open</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Show QA history"
+            onPress={() => {
+              quickQaPanel.set(null);
+              launcherOpened.set(true);
+              launcherActiveEntry.set('history');
+            }}
+          >
+            <Text>Show QA history</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Release stale stream"
+            onPress={() => {
+              const release = releaseSlowStream;
+              releaseSlowStream = null;
+              release?.();
+            }}
+          >
+            <Text>Release stale stream</Text>
           </Button>
           <View
             onFocusIn={() => siblingFocused.set(true)}
@@ -399,6 +639,26 @@ mount(() => {
             </Button>
           </View>
         </View>
+        <If when={quickQaEnabled()}>{quickQaToolExport.render({ input: quickQaToolInput })}</If>
+        <Each of={quickQaPanel() ? [quickQaPanel()!] : []} key={(panel) => String(panel.id)}>
+          {(panel) => (
+            <View style={{ borderWidth: 1, borderRadius: 12 }}>
+              {quickQaPanelExport.render({
+                input: {
+                  params: panel().params,
+                  back: () => quickQaPanel.set(null),
+                  close: closeLauncher,
+                  enter: (id) => {
+                    quickQaPanel.set(null);
+                    launcherOpened.set(true);
+                    launcherActiveEntry.set(id);
+                  },
+                  openSession: async () => false,
+                },
+              })}
+            </View>
+          )}
+        </Each>
         <View
           onFocusIn={() => primaryFocused.set(true)}
           onFocusOut={() => primaryFocused.set(false)}

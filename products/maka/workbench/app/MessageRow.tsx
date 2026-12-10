@@ -25,6 +25,8 @@ import { platform, reduceMotion } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { createMessageMenu, type MessageMenu } from './messageMenu';
 import { createMessageSelection, type MessageSelection } from './messageSelection';
+import { isQuickQaSelectionAvailable } from './quickQaAvailability';
+import { quickQaSelection } from './quickQaSelection';
 import type { SideMark } from './sideQuestions';
 import type { MessageSenders } from './messageSenders';
 import { Icon } from './Icon';
@@ -642,6 +644,14 @@ export function MessageRow({
             ? () => void writeClipboardText(passage).catch(reportClipboardError)
             : null;
         };
+        const askQuickQa = () => {
+          if (localQuickReply || !isQuickQaSelectionAvailable()) return null;
+          const passage = selection.current();
+          if (!passage || !/\S/.test(passage)) return null;
+          return () => {
+            if (quickQaSelection.open(passage)) selection.clear();
+          };
+        };
         const canExport = () =>
           isMessageExportSupported() &&
           isHistoryRowExportable(row(), {
@@ -684,6 +694,9 @@ export function MessageRow({
           >
             <If when={copySelection() !== null}>
               <Item label={tr('Copy selection')} select={() => copySelection()?.()} />
+            </If>
+            <If when={askQuickQa() !== null}>
+              <Item label={tr('Quick Q&A')} select={() => askQuickQa()?.()} />
             </If>
             <Each
               of={menu!.commands().filter((command) => command.action() !== null)}

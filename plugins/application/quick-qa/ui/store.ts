@@ -31,6 +31,10 @@ import type {
 import type { Output } from '../../../../products/maka/workbench/app/host';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
+  formatQuickQaPrompt,
+  type QuickQaQuote,
+} from '../../../../products/maka/workbench/app/quickQaSelection';
+import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
 } from '../../../../products/maka/workbench/app/quickToolsSettingsBus';
@@ -61,6 +65,11 @@ function returnedSample(reply: OperationReply): SampleResult {
   throw Error(tr('Quick question failed.'));
 }
 
+export interface QuickThreadQuote {
+  text: string;
+  truncated?: boolean;
+}
+
 export interface QuickThread {
   id: string;
   turns: {
@@ -69,6 +78,7 @@ export interface QuickThread {
     askedAt?: number;
     answeredAt?: number;
     replyInfo?: AgentHistoryChunk['replyInfo'];
+    quote?: QuickThreadQuote;
   }[];
   updatedAt: number;
 }
@@ -88,11 +98,12 @@ export function createQuickQuestion(
   const thread = signal<QuickThread | null>(null);
   const running = signal(false);
   const error = signal('');
+  let runId = 0;
   let active: UiMutation | undefined;
   let stopped = false;
-  let scope = '';
   const prefix = async () => QUICK_HISTORY_PREFIX + (await openBot()) + '.';
-  const save = (value: QuickThread) => Storage.setItem(scope + value.id, JSON.stringify(value));
+  const save = (runScope: string, value: QuickThread) =>
+    Storage.setItem(runScope + value.id, JSON.stringify(value));
   const list = async (): Promise<QuickThread[]> => {
     const root = await prefix();
     const keys = (await Storage.keys()).filter((key) => key.startsWith(root));
@@ -103,8 +114,22 @@ export function createQuickQuestion(
     stopped = true;
     active?.cancel();
   };
+  const reset = () => {
+    runId += 1;
+    stopped = true;
+    const previous = active;
+    active = undefined;
+    previous?.cancel();
+    running.set(false);
+    thread.set(null);
+    error.set('');
+  };
   cleanup(stop);
-  const ask = async (text: string, existing: QuickThread | null) => {
+  const ask = async (
+    text: string,
+    existing: QuickThread | null,
+    quote?: QuickQaQuote | QuickThreadQuote | null,
+  ) => {
     const question = text.trim();
     if (!question || running()) return;
     if (existing && isPromoted?.(existing.id)) {
@@ -116,40 +141,61 @@ export function createQuickQuestion(
       error.set(tr('Continue in the main window to keep chatting.'));
       return;
     }
+    const turnQuote: QuickThreadQuote | undefined = quote
+      ? { text: quote.text, ...(quote.truncated ? { truncated: true } : {}) }
+      : undefined;
+    const run = ++runId;
+    const isCurrent = () => run === runId;
+    let runScope = '';
     error.set('');
-    scope = '';
     running.set(true);
     stopped = false;
     const askedAt = Date.now();
     let value: QuickThread = {
       id: existing?.id ?? randomUUID(),
       updatedAt: askedAt,
-      turns: [...previous, { question, askedAt, answer: '' }],
+      turns: [
+        ...previous,
+        { question, askedAt, answer: '', ...(turnQuote ? { quote: turnQuote } : {}) },
+      ],
     };
     thread.set(value);
     try {
       const sessionId = await openBot();
-      scope = QUICK_HISTORY_PREFIX + sessionId + '.';
-      await save(value);
-      if (stopped) return;
+      if (!isCurrent()) return;
+      runScope = QUICK_HISTORY_PREFIX + sessionId + '.';
+      await save(runScope, value);
+      if (!isCurrent() || stopped) return;
       if (!beginSample) throw Error(tr('Quick question failed.'));
       const messages: { role: 'user' | 'assistant'; content: string }[] = [];
       for (const turn of previous) {
-        messages.push({ role: 'user', content: turn.question });
+        messages.push({
+          role: 'user',
+          content: formatQuickQaPrompt(turn.question, turn.quote ?? null),
+        });
         if (turn.answer) messages.push({ role: 'assistant', content: turn.answer });
       }
-      messages.push({ role: 'user', content: question });
-      active = await beginSample({
+      messages.push({ role: 'user', content: formatQuickQaPrompt(question, turnQuote ?? null) });
+      const mutation = await beginSample({
         system: "Answer the user's question directly and concisely in their language.",
         sessionId,
         messages,
         thinkingLevel: 'least',
         maxTokens: 2048,
       });
-      if (stopped) active.cancel();
+      if (!isCurrent()) {
+        mutation.cancel();
+        return;
+      }
+      active = mutation;
+      if (stopped) mutation.cancel();
       let answer = '';
       for (;;) {
-        const event = await active.next();
+        const event = await mutation.next();
+        if (!isCurrent()) {
+          mutation.cancel();
+          return;
+        }
         if (!event || event.kind === 'not_dispatched') throw Error(tr('Quick question failed.'));
         if (
           event.kind === 'progress' &&
@@ -159,7 +205,13 @@ export function createQuickQuestion(
           typeof event.value.text === 'string'
         ) {
           answer += event.value.text;
-          value = { ...value, turns: [...previous, { question, askedAt, answer }] };
+          value = {
+            ...value,
+            turns: [
+              ...previous,
+              { question, askedAt, answer, ...(turnQuote ? { quote: turnQuote } : {}) },
+            ],
+          };
           thread.set(value);
         }
         if (event.kind === 'finished') {
@@ -179,6 +231,7 @@ export function createQuickQuestion(
                 answer: output.text || answer,
                 answeredAt: Date.now(),
                 replyInfo,
+                ...(turnQuote ? { quote: turnQuote } : {}),
               },
             ],
           };
@@ -188,15 +241,19 @@ export function createQuickQuestion(
         }
       }
     } catch (cause) {
-      if (!stopped) error.set(String(cause));
+      if (isCurrent() && !stopped) error.set(String(cause));
     } finally {
       try {
-        if (scope) await save(value);
+        if (runScope && (isCurrent() || value.turns.some((turn) => turn.answer.length > 0))) {
+          await save(runScope, value);
+        }
       } catch (cause) {
-        error.set(String(cause));
+        if (isCurrent()) error.set(String(cause));
       }
-      active = undefined;
-      running.set(false);
+      if (isCurrent()) {
+        active = undefined;
+        running.set(false);
+      }
     }
   };
   return {
@@ -205,6 +262,7 @@ export function createQuickQuestion(
     error,
     ask,
     stop,
+    reset,
     list,
     async remove(id: string) {
       await Storage.removeItem((await prefix()) + id);
@@ -305,8 +363,8 @@ export function createQuickQaStore(agent: UiService) {
         const receipt = await agent.mutation('import', {
           kind: 'quick_question',
           thread: item.id,
-          turns: item.turns.map(({ question: q, answer, replyInfo }) => ({
-            question: q,
+          turns: item.turns.map(({ question: q, answer, replyInfo, quote }) => ({
+            question: formatQuickQaPrompt(q, quote ?? null),
             answer,
             replyInfo,
           })),
