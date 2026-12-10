@@ -41,7 +41,8 @@ import {
 } from './botWorkerStatus';
 import { createDropSession, DragGhostOverlay, dragSupported } from './dragDrop';
 import { Icon } from './Icon';
-import { LoadingIndicator } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
   pinnedPromptPillState,
@@ -455,6 +456,7 @@ export function BotWorkerPills(props: {
               }
             });
 
+            const workingSlow = delayed(() => worker().activity === 'working', LOADING_DELAY_MS);
             const parsed = () => parseWorkerPillTitle(worker().title);
             const status = () => workerStatus(worker(), tr);
             const shortLabel = () => parsed().shortLabel;
@@ -563,7 +565,7 @@ export function BotWorkerPills(props: {
               >
                 <View style={{ flexShrink: 0 }}>
                   <If
-                    when={worker().activity === 'working'}
+                    when={workingSlow()}
                     else={
                       <View
                         style={

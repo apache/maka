@@ -492,3 +492,104 @@ fn sidebar_hover_peek_windows_top_chrome_mode_switch_releases_hover() {
     app.wait_for(SIDEBAR_DOCKED).unwrap();
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
 }
+
+fn boot_reveal_app(idiom: Idiom) -> nsh_testing::Headless {
+    let mut app = fixture_app_with(
+        "tests/fixtures/boot-reveal-overlay.tsx",
+        Size::new(px(960.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom,
+            ..Environment::default()
+        },
+        true,
+    );
+    app.wait_for("text:dismissed:none").unwrap();
+    app
+}
+
+#[test]
+fn boot_overlay_covers_root_load_without_spinner_and_unmounts_on_ready() {
+    let mut app = boot_reveal_app(Idiom::Desktop);
+
+    // Past LOADING_DELAY_MS while root plugin is still loading: only the overlay boot mark renders
+    // (no duplicate centered LoadingState spinner from renderContribution(..., { loading: false })).
+    app.run_for(Duration::from_millis(260)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar[Loading…]"), Ok(true));
+    assert_eq!(app.screen().matches("text:root-mounted"), Ok(false));
+
+    // Root plugin mounts underneath the overlay while warming up; overlay remains until ready.
+    app.press("role:button[Resolve Root Plugin]").unwrap();
+    app.wait_for("text:root-mounted").unwrap();
+    assert_eq!(app.screen().matches("text:dismissed:none"), Ok(true));
+
+    // Reporting workbench ready fades out and unmounts the overlay, restoring clicks and text input.
+    app.press("role:button[Report Workbench Ready]").unwrap();
+    app.run_for(Duration::from_millis(250)).unwrap();
+    app.wait_for("text:dismissed:ready").unwrap();
+    assert_eq!(
+        app.screen().matches("role:progressbar[Loading…]"),
+        Ok(false)
+    );
+
+    app.press("role:button[Main Action]").unwrap();
+    app.wait_for("text:clicks:1").unwrap();
+    app.type_text("text:Type here…", "hello").unwrap();
+    app.wait_for("text:typed:hello").unwrap();
+}
+
+#[test]
+fn boot_overlay_releases_on_hard_timeout_when_ready_never_arrives() {
+    let mut app = boot_reveal_app(Idiom::Desktop);
+    app.press("role:button[Resolve Root Plugin]").unwrap();
+    app.wait_for("text:root-mounted").unwrap();
+
+    app.run_for(Duration::from_millis(1000)).unwrap();
+    assert_eq!(app.screen().matches("text:dismissed:none"), Ok(true));
+
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.wait_for("text:dismissed:timeout").unwrap();
+    assert_eq!(
+        app.screen().matches("role:progressbar[Loading…]"),
+        Ok(false)
+    );
+
+    app.press("role:button[Main Action]").unwrap();
+    app.wait_for("text:clicks:1").unwrap();
+}
+
+#[test]
+fn boot_overlay_releases_immediately_on_startup_error() {
+    let mut app = boot_reveal_app(Idiom::Desktop);
+    app.run_for(Duration::from_millis(260)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar[Loading…]"), Ok(true));
+
+    app.press("role:button[Trigger Boot Error]").unwrap();
+    app.wait_for("text:dismissed:error").unwrap();
+    assert_eq!(
+        app.screen().matches("role:progressbar[Loading…]"),
+        Ok(false)
+    );
+
+    app.press("role:button[Retry Boot]").unwrap();
+    app.wait_for("text:retries:1").unwrap();
+}
+
+#[test]
+fn boot_overlay_supports_terminal_idiom_and_unmounts_immediately_on_ready() {
+    let mut app = boot_reveal_app(Idiom::Terminal);
+    app.run_for(Duration::from_millis(260)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar[Loading…]"), Ok(true));
+
+    app.press("role:button[Resolve Root Plugin]").unwrap();
+    app.wait_for("text:root-mounted").unwrap();
+    app.press("role:button[Report Workbench Ready]").unwrap();
+    app.wait_for("text:dismissed:ready").unwrap();
+    assert_eq!(
+        app.screen().matches("role:progressbar[Loading…]"),
+        Ok(false)
+    );
+
+    app.press("role:button[Main Action]").unwrap();
+    app.wait_for("text:clicks:1").unwrap();
+}

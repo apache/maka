@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { LoadingIndicator, SidebarListSkeleton } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
 import {
   Button,
   radius,
@@ -914,6 +915,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     return items;
   });
+  const showLoadingMore = delayed(() => browser.loading() && rowIds().length > 0, LOADING_DELAY_MS);
   const toggleGroup = (key: string) => {
     const next = new Set(collapsed());
     if (!next.delete(key)) next.add(key);
@@ -3406,7 +3408,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           </Each>
         )}
       </List>
-      <If when={browser.loading() && rowIds().length > 0}>
+      <If when={showLoadingMore()}>
         <LoadingIndicator />
       </If>
 

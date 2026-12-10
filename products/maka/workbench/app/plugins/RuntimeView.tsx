@@ -197,12 +197,14 @@ export function renderContribution(
   plugins: Plugins,
   reference: UiContributionRef,
   input: UiContributionProps<JSX.Element>,
+  options?: UiViewRenderOptions<JSX.Element>,
 ) {
   return (
     <ContributionView
       plugins={plugins}
       contribution={() => plugins.resolveContribution(reference)}
       input={input}
+      options={options}
     />
   );
 }

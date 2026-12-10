@@ -29,7 +29,8 @@ import type {
 import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { Host, Output } from './host';
 import { Icon } from './Icon';
-import { LoadingIndicator, ShimmerText } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { InteractionAction } from './InteractionComposer';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { tr } from './locale';
@@ -508,6 +509,7 @@ function RoomSearchPopoverBody(props: {
   const results = signal<SearchMatch[]>([]);
   const loading = signal(false);
   const error = signal('');
+  const showSearchLoading = delayed(loading, LOADING_DELAY_MS);
   let gen = 0;
 
   effect(() => {
@@ -558,7 +560,7 @@ function RoomSearchPopoverBody(props: {
           onChange={({ value }) => query.set(value)}
           style={{ ...captionTextStyle, color: C.text, flex: 1 }}
         />
-        <If when={loading()}>
+        <If when={showSearchLoading()}>
           <LoadingIndicator size={12} />
         </If>
       </View>
