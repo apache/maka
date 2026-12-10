@@ -4017,6 +4017,8 @@
   "desktopLeases.permissionsHeading": "Erforderliche macOS-Berechtigungen",
   "desktopLeases.requestedAccess": "Angeforderter Zugriff",
   "desktopLeases.supersedeWarning": "Dadurch wird der aktuelle Zugriff von {plugin} widerrufen.",
+  "desktopLeases.windowsScopeHeading": "Windows-Geltungsbereich",
+  "desktopLeases.windowsScopeNote": "Gilt nur für normale Desktop-Fenster. Als Administrator ausgeführte Apps, UAC-Eingabeaufforderungen, sichere Systembildschirme und manche geschützte Passwortfelder werden nicht abgedeckt.",
   "dictation.error.already_active": "Das Diktat ist bereits aktiv.",
   "dictation.error.app_bundle_required": "Öffnen Sie Maka.app, um das Diktat zu verwenden.",
   "dictation.error.chat_window_required": "Öffnen Sie zuerst das Chat-Fenster.",

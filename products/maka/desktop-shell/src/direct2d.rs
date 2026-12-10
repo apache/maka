@@ -148,6 +148,7 @@ fn run(
             active.send_replace(is_active);
         },
     );
+    crate::windows::key_mapping::clear_all();
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     let _ = quit_tx.send(true);
     let _ = runtime.block_on(reload_task);
@@ -366,6 +367,7 @@ fn handle_reload(request: Request, config: &nsh_engine::EngineConfig) {
                     params.insert("startHidden".into(), JsonValue::Bool(true));
                 }
                 config.host.set_params(params);
+                crate::windows::key_mapping::clear_all();
                 crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
                 view.load_with_config(config);
             });
