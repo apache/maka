@@ -153,17 +153,44 @@ impl Packages {
 
     pub(super) fn resolve_remote_ui(&self, catalog: &mut UiCatalog) {
         let state = self.0.lock().unwrap();
-        for instance in &mut catalog.instances {
-            if let Some(local) = state
+        catalog.instances.retain_mut(|instance| {
+            if state
                 .instances
                 .values()
-                .find(|local| local.package.id == instance.package.id)
+                .any(|local| local.package == instance.package)
             {
-                instance
-                    .package
-                    .revision
-                    .clone_from(&local.package.revision);
+                return true;
             }
+            let mut candidate: Option<&Arc<UiInstance>> = None;
+            for local in state
+                .instances
+                .values()
+                .filter(|local| local.package.id == instance.package.id)
+            {
+                match candidate {
+                    None => candidate = Some(local),
+                    Some(prev) if prev.package.revision == local.package.revision => {}
+                    Some(_) => return false,
+                }
+            }
+            let Some(local) = candidate else {
+                return false;
+            };
+            instance
+                .package
+                .revision
+                .clone_from(&local.package.revision);
+            instance.module.clone_from(&local.module);
+            instance.contributions.clone_from(&local.contributions);
+            true
+        });
+        if let Some(ui) = catalog.ui.as_ref()
+            && !catalog
+                .instances
+                .iter()
+                .any(|instance| instance.instance == ui.instance)
+        {
+            catalog.ui = None;
         }
     }
 
@@ -384,7 +411,24 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
-    fn sample_instance(instance: &str, package_id: &str, revision: &str) -> UiInstance {
+    fn sample_instance(
+        instance: &str,
+        package_id: &str,
+        revision: &str,
+        module: &str,
+        contribution_keys: &[&str],
+    ) -> UiInstance {
+        let contributions = contribution_keys
+            .iter()
+            .map(|key| {
+                (
+                    (*key).to_owned(),
+                    maka_plugin_core::package::UiContribution::View {
+                        contract: (*key).to_owned(),
+                    },
+                )
+            })
+            .collect();
         UiInstance {
             instance: InstanceId(vec![Uuid::new_v4()]),
             path: vec![instance.to_owned()],
@@ -394,20 +438,23 @@ mod tests {
             },
             presentation: Default::default(),
             configuration: serde_json::Value::Null,
-            module: "ui/index.js".to_owned(),
+            module: module.to_owned(),
             definition_basis: format!("def-{instance}-{revision}"),
             binding_basis: format!("bind-{instance}-{revision}"),
             imports: BTreeMap::new(),
-            contributions: BTreeMap::new(),
+            contributions,
             desktop_capabilities: Vec::new(),
         }
     }
 
     #[test]
-    fn resolve_remote_ui_maps_installed_packages_to_local_revision_only() {
+    fn resolve_remote_ui_syncs_manifest_prefers_exact_match_and_filters_unenabled() {
         let local_rev = format!("sha256-{}", "a".repeat(64));
         let remote_rev = format!("sha256-{}", "b".repeat(64));
         let unknown_rev = format!("sha256-{}", "c".repeat(64));
+        let multi_rev_a = format!("sha256-{}", "d".repeat(64));
+        let multi_rev_b = format!("sha256-{}", "e".repeat(64));
+        let multi_rev_remote = format!("sha256-{}", "f".repeat(64));
 
         let desktop = Packages::default();
         desktop.observe(UiCatalog {
@@ -417,11 +464,29 @@ mod tests {
                 revision: 1,
             },
             ui: None,
-            instances: vec![sample_instance(
-                "conversations",
-                "core.conversations",
-                &local_rev,
-            )],
+            instances: vec![
+                sample_instance(
+                    "settings",
+                    "maka.agent.settings",
+                    &local_rev,
+                    "ui/local-settings.js",
+                    &["general", "channels"],
+                ),
+                sample_instance(
+                    "multi-a",
+                    "core.multi",
+                    &multi_rev_a,
+                    "ui/multi-a.js",
+                    &["a"],
+                ),
+                sample_instance(
+                    "multi-b",
+                    "core.multi",
+                    &multi_rev_b,
+                    "ui/multi-b.js",
+                    &["b"],
+                ),
+            ],
         });
 
         let remote_source = DeploymentRef {
@@ -433,8 +498,38 @@ mod tests {
             source: remote_source.clone(),
             ui: None,
             instances: vec![
-                sample_instance("conversations", "core.conversations", &remote_rev),
-                sample_instance("third-party", "community.remote-only", &unknown_rev),
+                // Cross-version match: remote lacks "channels" contribution and uses older module path.
+                sample_instance(
+                    "settings",
+                    "maka.agent.settings",
+                    &remote_rev,
+                    "ui/old-settings.js",
+                    &["general"],
+                ),
+                // Exact PackageRef match when local has two revisions of core.multi: must keep multi_rev_b.
+                sample_instance(
+                    "multi-exact",
+                    "core.multi",
+                    &multi_rev_b,
+                    "ui/multi-b.js",
+                    &["b"],
+                ),
+                // Ambiguous cross-version match (local has both multi_rev_a and multi_rev_b): omitted.
+                sample_instance(
+                    "multi-ambiguous",
+                    "core.multi",
+                    &multi_rev_remote,
+                    "ui/multi-remote.js",
+                    &["remote"],
+                ),
+                // Remote-only / locally disabled plugin: omitted so VM cache cannot revive it.
+                sample_instance(
+                    "third-party",
+                    "community.remote-only",
+                    &unknown_rev,
+                    "ui/third.js",
+                    &["third"],
+                ),
             ],
         };
 
@@ -442,24 +537,29 @@ mod tests {
         remote_observed.observe(remote_catalog.clone());
         desktop.resolve_remote_ui(&mut remote_catalog);
 
-        // Matching package.id resolves to the local authorized module revision, while remote
-        // source and binding bases stay intact for bindUi against the remote Host.
-        let conv = &remote_catalog.instances[0];
-        assert_eq!(conv.package.revision, local_rev);
+        assert_eq!(remote_catalog.instances.len(), 2);
+
+        // 1. Cross-version package syncs revision, module, and contributions to match local bundle,
+        //    while remote_observed keeps remote metadata intact for bindUi.
+        let settings = &remote_catalog.instances[0];
+        assert_eq!(settings.package.revision, local_rev);
+        assert_eq!(settings.module, "ui/local-settings.js");
+        assert!(settings.contributions.contains_key("general"));
+        assert!(settings.contributions.contains_key("channels"));
         assert_eq!(
-            conv.definition_basis,
-            format!("def-conversations-{remote_rev}")
+            settings.definition_basis,
+            format!("def-settings-{remote_rev}")
         );
-        assert!(desktop.module(&module_id(&conv.package)).is_some());
+        assert!(desktop.module(&module_id(&settings.package)).is_some());
         let (bound_source, bound_meta) = remote_observed
-            .current_ui(&conv.instance)
+            .current_ui(&settings.instance)
             .expect("remote instance observed");
         assert_eq!(bound_source, remote_source);
         assert_eq!(bound_meta.package.revision, remote_rev);
 
-        // Uninstalled remote-only package stays unmapped and is rejected by local Loader.
-        let third_party = &remote_catalog.instances[1];
-        assert_eq!(third_party.package.revision, unknown_rev);
-        assert!(desktop.module(&module_id(&third_party.package)).is_none());
+        // 2. Exact PackageRef match is preserved even when another local revision of the same id exists.
+        let multi_exact = &remote_catalog.instances[1];
+        assert_eq!(multi_exact.package.revision, multi_rev_b);
+        assert_eq!(multi_exact.module, "ui/multi-b.js");
     }
 }

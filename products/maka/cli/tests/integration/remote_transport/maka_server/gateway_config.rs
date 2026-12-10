@@ -4866,12 +4866,16 @@ async fn legacy_wildcard_relay_url_in_membership_heals_on_restart() {
         let (host_child2, _ready2, client2) = start_host(&sandbox).await;
         let mut healed = false;
         for _ in 0..40 {
+            let disk_healed = std::fs::read(&membership_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|doc| doc["relayUrls"][0]["url"] == expected_relay);
             let dir = api_client.directory(&dev_token).await.unwrap();
-            if dir
+            let dir_healed = dir
                 .hosts
                 .iter()
-                .any(|h| h.online && h.relay_urls.iter().any(|r| r.url == expected_relay))
-            {
+                .any(|h| h.online && h.relay_urls.iter().any(|r| r.url == expected_relay));
+            if disk_healed && dir_healed {
                 healed = true;
                 break;
             }
@@ -4879,11 +4883,8 @@ async fn legacy_wildcard_relay_url_in_membership_heals_on_restart() {
         }
         assert!(
             healed,
-            "Host with legacy 0.0.0.0 relay URL must self-heal and come online after restart"
+            "Host with legacy 0.0.0.0 relay URL must self-heal on disk and in directory after restart"
         );
-        let updated: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&membership_path).unwrap()).unwrap();
-        assert_eq!(updated["relayUrls"][0]["url"], expected_relay);
 
         drop(client2);
         stop(host_child2).await;

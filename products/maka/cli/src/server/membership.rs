@@ -88,7 +88,7 @@ impl Membership {
             .relay_urls
             .retain(|route| !is_unspecified_relay_route(route));
         if membership.relay_urls.len() != before {
-            eprintln!(
+            log::warn!(
                 "Stripped {} legacy wildcard relay URL(s) from saved maka-server.json; server heartbeat will repopulate canonical routes",
                 before - membership.relay_urls.len()
             );
@@ -487,9 +487,9 @@ impl Membership {
 fn is_unspecified_relay_route(route: &RelayEndpoint) -> bool {
     reqwest::Url::parse(&route.url)
         .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .and_then(|host| {
-            host.trim_matches(['[', ']'])
+        .and_then(|url| {
+            url.host_str()?
+                .trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
                 .ok()
         })

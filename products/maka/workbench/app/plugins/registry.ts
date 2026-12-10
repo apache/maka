@@ -432,6 +432,7 @@ export function createPlugins(application = nativeHost, local = application === 
     if (state.kind === 'active') state.closeBindings();
   };
   const sameRuntimeInstance = (existing: PluginEntry, next: UiInstance) =>
+    existing.instance.package.revision === next.package.revision &&
     existing.instance.definitionBasis === next.definitionBasis &&
     existing.instance.bindingBasis === next.bindingBasis &&
     sameCapabilities(existing.instance.desktopCapabilities, next.desktopCapabilities);
