@@ -29,6 +29,14 @@ impl RootSubscription {
     pub fn borrow_and_update(&mut self) {
         self.receiver.borrow_and_update();
     }
+    pub fn has_changed(&self) -> Result<bool, StoreError> {
+        if self.stop.is_cancelled() {
+            return Err(StoreError::ConnectionClosed);
+        }
+        self.receiver
+            .has_changed()
+            .map_err(|_| StoreError::ConnectionClosed)
+    }
     pub async fn changed(&mut self) -> Result<(), StoreError> {
         tokio::select! {
             biased;
