@@ -86,6 +86,7 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         .build();
     let start = RefCell::new(Some((config, placement, endpoint, epoch, root, requests)));
     let closing = detach.clone();
+    let updating_exit = updating_rx.clone();
     app.connect_activate(move |app| {
         let Some((config, placement, endpoint, epoch, root, requests)) = start.take() else {
             if let Some(window) = app.active_window() {
@@ -142,8 +143,9 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
     let result = app.run_with_args::<&str>(&[]);
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     updater_exit.wait_for_in_flight_swap();
-    // Covers display initialization failures and shutdown without close-request.
-    glib::MainContext::default().block_on(detach.start());
+    // Run host::quit only after GTK exits and any in-flight update swap settles,
+    // matching AppKit and Direct2D so closing never races the live UI.
+    glib::MainContext::default().block_on(detach.start(!*updating_exit.borrow()));
     if result == glib::ExitCode::SUCCESS {
         Ok(())
     } else {
@@ -185,10 +187,10 @@ impl Quit {
         if self.residency.replace(Residency::Quitting) == Residency::Quitting {
             return;
         }
+        self.detach.mark_quitting();
         let app = window
             .application()
             .expect("the window belongs to its application");
-        let hold = app.hold();
         self.placement.save(window);
         for window in app.windows() {
             window.set_visible(false);
@@ -196,12 +198,7 @@ impl Quit {
         self.view.stop();
         window.set_child(None::<&gtk::Widget>);
         window.destroy();
-        let detached = self.detach.start();
-        glib::MainContext::default().spawn_local(async move {
-            detached.await;
-            app.quit();
-            drop(hold);
-        });
+        app.quit();
     }
 }
 
@@ -383,7 +380,7 @@ fn follow(
                     _ = &mut stopped => break,
                     request = current.reloading.recv() => {
                         let Some(request) = request else { return; };
-                        if detach.0.borrow().quitting { return; }
+                        if detach.is_quitting() { return; }
                         match request {
                             Request::Pause(ready) => view.pause_input(move |result| { let _ = ready.send(result); }),
                             Request::Resume => view.resume_input(),
@@ -398,20 +395,23 @@ fn follow(
                 }
             }
             while *updating.borrow_and_update() {
-                if detach.0.borrow().quitting || window.upgrade().is_none() {
+                if detach.is_quitting() || window.upgrade().is_none() {
                     return;
                 }
                 if updating.changed().await.is_err() {
                     return;
                 }
             }
-            if detach.0.borrow().quitting || window.upgrade().is_none() {
+            if detach.is_quitting() || window.upgrade().is_none() {
                 return;
             }
             crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
             let Some((stale, moving)) = detach.take() else { return; };
             let _ = detach.close(stale).await;
             drop(moving);
+            if detach.is_quitting() || window.upgrade().is_none() {
+                return;
+            }
             let mut wait = reached.elapsed() < STEADY;
             if !wait { pause = FIRST_PAUSE; }
             let (connection, moving) = loop {
@@ -420,7 +420,7 @@ fn follow(
                     pause = (pause * 2).min(RECONNECT_LIMIT);
                 }
                 while *updating.borrow_and_update() {
-                    if detach.0.borrow().quitting || window.upgrade().is_none() {
+                    if detach.is_quitting() || window.upgrade().is_none() {
                         return;
                     }
                     if updating.changed().await.is_err() {
@@ -437,9 +437,15 @@ fn follow(
                 }
             };
             let Connection { bindings, config, endpoint, epoch } = connection;
-            if let Err(bindings) = detach.put(bindings) {
-                let _ = runtime.spawn(host::quit(bindings)).await;
-                return;
+            match detach.put(bindings) {
+                PutResult::Accepted => {}
+                PutResult::DeferredToShutdown => return,
+                PutResult::QuitNow(bindings) => {
+                    if !*updating.borrow() {
+                        let _ = runtime.spawn(host::quit(bindings)).await;
+                    }
+                    return;
+                }
             }
             drop(moving);
             active_host.send_replace((endpoint.clone(), epoch));
@@ -454,11 +460,21 @@ fn follow(
 #[derive(Clone)]
 struct Detach(Rc<RefCell<DetachState>>);
 
+enum PutResult {
+    Accepted,
+    /// Quit started before GTK exited; bindings are parked for post-exit detach.
+    DeferredToShutdown,
+    /// Post-exit detach is already waiting on `moving`; caller must quit now.
+    QuitNow(Bindings),
+}
+
 struct DetachState {
     /// The client's bindings; out while the window moves to another Host.
     bindings: Option<Bindings>,
-    /// Set by the first [`Detach::start`].
+    /// Set once shutdown begins so reconnection stops before GTK exits.
     quitting: bool,
+    /// Set by the first post-exit [`Detach::start`].
+    started: bool,
     /// Set while the window moves its client to another Host; see [`Moving`].
     moving: watch::Sender<bool>,
     /// Runs the bindings until the process ends.
@@ -471,24 +487,37 @@ impl Detach {
         Self(Rc::new(RefCell::new(DetachState {
             bindings: Some(bindings),
             quitting: false,
+            started: false,
             moving: watch::Sender::new(false),
             runtime,
             done: watch::Sender::new(false),
         })))
     }
 
-    /// Starts detaching (once) and returns a future that ends when it has.
-    fn start(&self) -> impl Future<Output = ()> + use<> {
+    fn mark_quitting(&self) {
+        self.0.borrow_mut().quitting = true;
+    }
+
+    fn is_quitting(&self) -> bool {
+        self.0.borrow().quitting
+    }
+
+    /// Starts detaching (once) after GTK exits and returns a future that ends when it has.
+    fn start(&self, quit_host: bool) -> impl Future<Output = ()> + use<> {
         let mut state = self.0.borrow_mut();
-        if !state.quitting {
+        if !state.started {
             state.quitting = true;
+            state.started = true;
             let done = state.done.clone();
             match state.bindings.take() {
-                Some(bindings) => {
+                Some(bindings) if quit_host => {
                     state.runtime.spawn(async move {
                         host::quit(bindings).await;
                         done.send_replace(true);
                     });
+                }
+                Some(_bindings) => {
+                    done.send_replace(true);
                 }
                 // Between two Hosts no client is connected; a move under way
                 // (the stale client closing, or the next Host being reached)
@@ -526,14 +555,18 @@ impl Detach {
         Some(Moving(state.moving.clone()))
     }
 
-    /// Gives the client the next Host's bindings, or returns them during quit.
-    fn put(&self, bindings: Bindings) -> Result<(), Bindings> {
+    /// Gives the client the next Host's bindings, or parks/returns them during quit.
+    fn put(&self, bindings: Bindings) -> PutResult {
         let mut state = self.0.borrow_mut();
-        if state.quitting {
-            return Err(bindings);
+        if state.started {
+            return PutResult::QuitNow(bindings);
         }
         state.bindings = Some(bindings);
-        Ok(())
+        if state.quitting {
+            PutResult::DeferredToShutdown
+        } else {
+            PutResult::Accepted
+        }
     }
 
     /// Closes `bindings` taken from the window, whatever their Host

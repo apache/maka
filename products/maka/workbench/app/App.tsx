@@ -526,6 +526,10 @@ function App(
     if (settingsScopedUi()?.rootId === id) return settingsScopedUi()!.runtime;
     return null;
   };
+  const settingsPendingError = () => {
+    const err = settingsPendingRuntime()?.updateError() ?? null;
+    return err !== null && !appUpdater.isInstalling() ? err : null;
+  };
   const session = signal<ConversationSessionHandle | null>(null);
   windowTitle(() =>
     settingsOpened()
@@ -1788,7 +1792,7 @@ function App(
     if (platform.idiom === 'terminal') return;
     currentLocale();
     const reason = runtime.updateError();
-    if (reason === null) {
+    if (reason === null || appUpdater.isInstalling()) {
       toast.dismiss(CONNECTION_TOAST_ID);
       return;
     }
@@ -1987,7 +1991,8 @@ function App(
     paneVisible: conversationPaneVisible,
     blocked,
     connectionLost: () =>
-      viewRuntime()?.updateError() != null || (!isLocal() && !currentRoot()?.connected),
+      !appUpdater.isInstalling() &&
+      (viewRuntime()?.updateError() != null || (!isLocal() && !currentRoot()?.connected)),
     openSession,
     openSettings(model, page) {
       if (settingsOpened() && model === undefined && page === undefined) return;
@@ -2150,7 +2155,7 @@ function App(
       visible: () => shell.visible() && sides().indexOf(pane) < sideRoom(),
       paneVisible: () => conversationPaneVisible() && sides().indexOf(pane) < sideRoom(),
       blocked,
-      connectionLost: () => runtime.updateError() !== null,
+      connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
       openSession: (id) => openSide(pane, id),
       openSettings: shell.openSettings,
       sidebarShown: () => true,
@@ -2342,7 +2347,7 @@ function App(
     ...shell,
     fleet,
     sessionId: () => (isLocal() ? selected() : null),
-    connectionLost: () => runtime.updateError() != null,
+    connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
     openSession: (id) => openSessionOn(localRootId, id),
     get openBeside() {
       return isLocal() && platform.idiom !== 'terminal' && sideRoom() > 0 ? openBeside : undefined;
@@ -2846,7 +2851,7 @@ function App(
                   </View>
                   <If
                     when={
-                      settingsPendingRuntime()?.updateError() == null &&
+                      settingsPendingError() == null &&
                       (settingsActivatingWsl() !== null ||
                         (platform.os !== 'web' && activeSettingsRootId() === localRootId) ||
                         Boolean(activeSettingsRoot()?.connected))
@@ -2879,7 +2884,7 @@ function App(
                         </Text>
                         <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                           {(() => {
-                            const err = settingsPendingRuntime()?.updateError();
+                            const err = settingsPendingError();
                             if (err != null) {
                               return renderText(
                                 errorText(err, 'Could not connect to the computer.'),
@@ -2893,7 +2898,7 @@ function App(
                                 : tr('Offline');
                           })()}
                         </Text>
-                        <If when={settingsPendingRuntime()?.updateError() != null}>
+                        <If when={settingsPendingError() != null}>
                           <Button
                             accessibilityLabel={tr('Retry')}
                             onPress={() => settingsPendingRuntime()?.retryUpdates()}
@@ -2962,7 +2967,13 @@ function App(
           </View>
         </WorkspaceSurface>
       </If>
-      <If when={platform.idiom === 'terminal' && runtime.updateError() !== null}>
+      <If
+        when={
+          platform.idiom === 'terminal' &&
+          runtime.updateError() !== null &&
+          !appUpdater.isInstalling()
+        }
+      >
         <View
           style={{
             flexDirection: 'row',

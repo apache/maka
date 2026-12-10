@@ -52,6 +52,7 @@ import {
 import { DesktopLeaseDialog } from './DesktopLeaseDialog';
 import { openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { LOADING_DELAY_MS, LoadingState } from './Loading';
+import { appUpdater } from './appUpdater';
 import { nativeDesktop } from './nativeDesktop';
 
 function BrandBootState() {
@@ -101,6 +102,7 @@ function BrandBootState() {
 
 function Bootstrap() {
   installWorkbenchLocaleCatalog();
+  appUpdater.init();
   nativeDesktop();
   const restored = signal(false);
   void initializeAppearance().then(() => restored.set(true));
@@ -111,6 +113,10 @@ function Bootstrap() {
   initializeComposerToolbar();
   initializeSidebarPreferences();
   const plugins = createPlugins();
+  const bootstrapUpdateError = () => {
+    const reason = plugins.runtime.updateError();
+    return reason !== null && !appUpdater.isInstalling() ? reason : null;
+  };
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <PluginInstances plugins={plugins} />
@@ -131,22 +137,22 @@ function Bootstrap() {
             backgroundColor: C.background,
           }}
         >
-          <If when={plugins.runtime.updateError() === null && !plugins.runtime.ready()}>
+          <If when={bootstrapUpdateError() === null && !plugins.runtime.ready()}>
             <BrandBootState />
           </If>
-          <If when={plugins.runtime.updateError() !== null || plugins.runtime.ready()}>
+          <If when={bootstrapUpdateError() !== null || plugins.runtime.ready()}>
             <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.secondary }}>
-              {plugins.runtime.updateError() !== null
+              {bootstrapUpdateError() !== null
                 ? renderText(
                     errorText(
-                      plugins.runtime.updateError(),
+                      bootstrapUpdateError(),
                       'Could not load the workbench. Retry the connection.',
                     ),
                   )
                 : tr('This deployment has no root UI selected.')}
             </Text>
           </If>
-          <If when={plugins.runtime.updateError() !== null}>
+          <If when={bootstrapUpdateError() !== null}>
             <Button
               accessibilityLabel={tr('Retry')}
               onPress={plugins.runtime.retryUpdates}

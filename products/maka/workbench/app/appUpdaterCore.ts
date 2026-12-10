@@ -287,7 +287,7 @@ export function createAppUpdaterWithSignal(
     } catch (error) {
       const current = snapshot();
       const message = error instanceof Error ? error.message : String(error);
-      if (current && current.error !== message) {
+      if (current && (current.status === 'installing' || current.error !== message)) {
         snapshot.set({
           ...current,
           status: current.status === 'ready' ? 'ready' : 'error',
@@ -346,6 +346,8 @@ export function createAppUpdaterWithSignal(
     return current.countdown ?? null;
   };
 
+  const isInstalling = () => snapshot()?.status === 'installing';
+
   const progressPercent = () => {
     const progress = snapshot()?.progress;
     if (!progress || !progress.total || progress.total <= 0) return null;
@@ -367,6 +369,7 @@ export function createAppUpdaterWithSignal(
     cancelScheduledRestart,
     openDownload,
     sidebarVisible,
+    isInstalling,
     progressPercent,
   };
 }
