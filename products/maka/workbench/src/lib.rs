@@ -388,6 +388,122 @@ mod tests {
             !app.screen().matches("role:button[Select message]").unwrap(),
             "terminal UI must not expose message selection checkboxes"
         );
+        assert!(
+            !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
+            "terminal UI must not expose Quick Q&A context menu item"
+        );
+    }
+
+    #[test]
+    fn selection_context_menu_opens_quick_qa_panel_and_hides_when_disabled() {
+        use nsh_core::prelude::px;
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:quick-qa:enabled=true|open=false|quote=none|prompt=none")
+            .unwrap();
+
+        // Without a text selection, Quick Q&A must not appear in context menus.
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy message]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
+            "Quick Q&A must stay hidden when no text is selected"
+        );
+        app.press_key("escape").unwrap();
+
+        // Drag-selecting text in MessageRow exposes Quick Q&A and opens QuickQuestionPanel with quoted context.
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+
+        app.wait_for("role:button[Remove quote]").unwrap();
+        app.wait_for("text:Ask about the selected text…").unwrap();
+        assert!(
+            app.screen()
+                .matches("text:/quick-qa:enabled=true\\|open=true\\|quote=.+/")
+                .unwrap(),
+            "Quick Q&A panel must receive the selected passage"
+        );
+
+        // Clearing the quote removes the context banner; Escape closes the panel.
+        app.press("role:button[Remove quote]").unwrap();
+        app.wait_for("text:quick-qa:enabled=true|open=true|quote=none|prompt=none")
+            .unwrap();
+        assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
+        app.press_key("escape").unwrap();
+        app.wait_for("text:quick-qa:enabled=true|open=false|quote=none|prompt=none")
+            .unwrap();
+
+        // Selecting text in RoomMessageRow opens Quick Q&A, submits with quoted context, clears quote, and streams answer.
+        app.drag(
+            "text:/Room one two three/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Room one two three/").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+
+        app.type_text("text:Ask about the selected text…", "What is this?")
+            .unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:/Quick answer:/").unwrap();
+        app.wait_for("text:What is this?").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "pending quote must clear after submitting the quick question"
+        );
+        assert!(
+            app.screen()
+                .matches("text:/prompt=Quoted context:\\|> .+\\|\\|Question:\\|What is this\\?/")
+                .unwrap(),
+            "submitted prompt must include structured quoted context and user question"
+        );
+        app.press_key("escape").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|quote=none/")
+            .unwrap();
+
+        // Selecting text in BotReply also triggers Quick Q&A cleanly.
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.press("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|quote=none/")
+            .unwrap();
+
+        // Disabling quick-qa hides the Quick Q&A menu item even when text is selected.
+        app.press("role:button[Toggle Quick Q&A]").unwrap();
+        app.wait_for("text:/quick-qa:enabled=false/").unwrap();
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
+            "Quick Q&A must hide when the quick-qa tool is disabled"
+        );
     }
 
     #[test]

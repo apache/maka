@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, keymap, List, openUrl, signal, Text, View, type ListRef } from 'nsh';
+import {
+  cleanup,
+  effect,
+  keymap,
+  List,
+  openUrl,
+  signal,
+  Text,
+  View,
+  type InputRef,
+  type ListRef,
+} from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
 import { BotWorking } from '../../../../products/maka/workbench/app/BotWorking';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
@@ -25,6 +36,10 @@ import type { Row } from '../../../../products/maka/workbench/app/history';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { MessageRow } from '../../../../products/maka/workbench/app/MessageRow';
+import {
+  previewQuickQaQuote,
+  type QuickQaQuote,
+} from '../../../../products/maka/workbench/app/quickQaSelection';
 import {
   CompactInputBar,
   compactTranscriptSize,
@@ -41,12 +56,15 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   quietFocusStyle,
+  radius,
   selectedRowStyle,
 } from '../../../../products/maka/workbench/app/ui';
 import type { createQuickQuestion } from './store';
 
 export function QuickQuestionPanel(props: {
   question: ReturnType<typeof createQuickQuestion>;
+  pendingQuote?(): QuickQaQuote | null;
+  clearPendingQuote?(): void;
   promoting(): boolean;
   promote(): void;
   back(): void;
@@ -54,6 +72,8 @@ export function QuickQuestionPanel(props: {
   const { question } = props;
   const draft = signal('');
   const menu = signal(false);
+  let inputRef: InputRef | undefined;
+  const activeQuote = () => props.pendingQuote?.() ?? null;
   const busy = () => question.running() || props.promoting();
   const back = () => {
     if (menu()) menu.set(false);
@@ -62,12 +82,18 @@ export function QuickQuestionPanel(props: {
   };
   cleanup(keymap.bind('escape', back, { when: 'always' }));
   cleanup(keymap.bind('mod+k', () => menu.set(!menu()), { when: 'always' }));
+  effect(() => {
+    if (activeQuote()) inputRef?.focus();
+  });
   const submit = () => {
-    const text = draft().trim();
-    if (!text || busy()) return;
+    if (busy()) return;
+    const quote = activeQuote();
+    const text = draft().trim() || (quote ? tr('Explain the selected text') : '');
+    if (!text) return;
     draft.set('');
+    if (quote) props.clearPendingQuote?.();
     list?.scrollToEnd({ animated: false });
-    void question.ask(text, question.thread());
+    void question.ask(text, question.thread(), quote);
   };
   let list: ListRef | undefined;
   const transcriptSize = compactTranscriptSize();
@@ -89,6 +115,20 @@ export function QuickQuestionPanel(props: {
           timestamp: role === 'assistant' ? turn.answeredAt : turn.askedAt,
           role,
           text,
+          quotes:
+            role === 'user' && turn.quote
+              ? (() => {
+                  const preview = previewQuickQaQuote(turn.quote.text);
+                  return [
+                    {
+                      text: preview,
+                      ...(turn.quote.truncated && !preview.endsWith('…')
+                        ? { truncated: true }
+                        : {}),
+                    },
+                  ];
+                })()
+              : undefined,
           field: 'body',
           prefix: true,
           replyInfo: role === 'assistant' ? turn.replyInfo : undefined,
@@ -105,11 +145,25 @@ export function QuickQuestionPanel(props: {
     const current = rows();
     return transcriptSize.height(current.length, (index) => current[index]!.key);
   };
+  const placeholder = () => {
+    if (activeQuote()) return tr('Ask about the selected text…');
+    return question.thread()?.turns.length ? tr('Ask a follow-up') : tr('Quick question');
+  };
+  const quotePreview = () => {
+    const quote = activeQuote();
+    if (!quote) return '';
+    const text = previewQuickQaQuote(quote.text, 240);
+    return quote.truncated && !text.endsWith('…') ? text + '…' : text;
+  };
+  const hasTranscript = () => rows().length > 0 || question.running() || !!question.error();
   return (
     <View style={{ flexShrink: 1, minHeight: 0 }}>
       <CompactInputBar
+        attach={(node) => {
+          inputRef = node;
+        }}
         label={tr('Quick question')}
-        placeholder={tr('Ask a follow-up')}
+        placeholder={placeholder()}
         value={draft()}
         change={(value) => draft.set(value)}
         submit={submit}
@@ -142,7 +196,7 @@ export function QuickQuestionPanel(props: {
               }
             >
               <MenuItem
-                disabled={busy()}
+                disabled={busy() || !question.thread()?.turns.length}
                 style={menuRowStyle()}
                 hoverStyle={menuRowHoverStyle()}
                 focusStyle={menuRowHoverStyle()}
@@ -175,60 +229,109 @@ export function QuickQuestionPanel(props: {
           </>
         }
       />
-      <View
-        style={{
-          flexShrink: 1,
-          minHeight: 0,
-          borderTopWidth: lineWidth(),
-          borderTopColor: C.lineSoft,
-        }}
-      >
-        <List
-          ref={list}
-          each={rows()}
-          keyExtractor={(row) => row.key}
-          alignment="bottom"
-          estimatedItemSize={96}
-          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 32 }}
-          style={{ height: listHeight(), flexShrink: 1, minHeight: 0 }}
-          contentStyle={{ paddingVertical: 16, paddingHorizontal: 16 }}
-        >
-          {(row) => (
-            <View onLayout={({ bounds }) => transcriptSize.measure(row().key, bounds.size.height)}>
-              <MessageRow
-                item={row}
-                compactChat
-                localQuickReply
-                sessionId={question.thread()!.id}
-                through={() => 0}
-                previewImage={() => {}}
-                toolMaxHeight={() => 400}
-                userScroll={() => {}}
-                openLink={async (target) => {
-                  if (/^https?:\/\//i.test(target)) await openUrl(target);
-                }}
-              />
-            </View>
-          )}
-        </List>
-        <If when={question.running() && !question.thread()?.turns.at(-1)?.answer}>
-          <View style={{ paddingHorizontal: 16 }}>
-            <BotWorking detail={() => ''} />
-          </View>
-        </If>
-        <If when={!!question.error()}>
-          <View style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
-            <InlineCallout
-              tone={
-                question.error() === tr('Continue in the main window to keep chatting.')
-                  ? 'warning'
-                  : 'danger'
-              }
-              message={question.error()}
+      <If when={activeQuote() !== null}>
+        <View style={{ paddingHorizontal: 16, paddingBottom: 10 }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingVertical: 6,
+              paddingLeft: 10,
+              paddingRight: 6,
+              borderRadius: radius(8),
+              backgroundColor: C.card,
+              borderWidth: lineWidth(),
+              borderColor: C.lineSoft,
+            }}
+          >
+            <View
+              style={{
+                width: 2,
+                alignSelf: 'stretch',
+                borderRadius: 1,
+                backgroundColor: C.accent,
+                flexShrink: 0,
+              }}
+            />
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                { numberOfLines: 2, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {quotePreview()}
+            </Text>
+            <IconButton
+              compact
+              label={tr('Remove quote')}
+              icon="close"
+              onPress={() => {
+                props.clearPendingQuote?.();
+                inputRef?.focus();
+              }}
             />
           </View>
-        </If>
-      </View>
+        </View>
+      </If>
+      <If when={hasTranscript()}>
+        <View
+          style={{
+            flexShrink: 1,
+            minHeight: 0,
+            borderTopWidth: lineWidth(),
+            borderTopColor: C.lineSoft,
+          }}
+        >
+          <List
+            ref={list}
+            each={rows()}
+            keyExtractor={(row) => row.key}
+            alignment="bottom"
+            estimatedItemSize={96}
+            maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 32 }}
+            style={{ height: listHeight(), flexShrink: 1, minHeight: 0 }}
+            contentStyle={{ paddingVertical: 16, paddingHorizontal: 16 }}
+          >
+            {(row) => (
+              <View
+                onLayout={({ bounds }) => transcriptSize.measure(row().key, bounds.size.height)}
+              >
+                <MessageRow
+                  item={row}
+                  compactChat
+                  localQuickReply
+                  sessionId={question.thread()!.id}
+                  through={() => 0}
+                  previewImage={() => {}}
+                  toolMaxHeight={() => 400}
+                  userScroll={() => {}}
+                  openLink={async (target) => {
+                    if (/^https?:\/\//i.test(target)) await openUrl(target);
+                  }}
+                />
+              </View>
+            )}
+          </List>
+          <If when={question.running() && !question.thread()?.turns.at(-1)?.answer}>
+            <View style={{ paddingHorizontal: 16 }}>
+              <BotWorking detail={() => ''} />
+            </View>
+          </If>
+          <If when={!!question.error()}>
+            <View style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
+              <InlineCallout
+                tone={
+                  question.error() === tr('Continue in the main window to keep chatting.')
+                    ? 'warning'
+                    : 'danger'
+                }
+                message={question.error()}
+              />
+            </View>
+          </If>
+        </View>
+      </If>
     </View>
   );
 }

@@ -255,6 +255,7 @@ export interface QuickOpenSessionOptions {
 export interface QuickPanelInput {
   readonly params?: unknown;
   back(): void;
+  close?(): void;
   enter(entryId: string, query?: string): void;
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
 }

@@ -30,6 +30,10 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Output } from '../../../../products/maka/workbench/app/host';
 import { tr } from '../../../../products/maka/workbench/app/locale';
+import {
+  formatQuickQaPrompt,
+  type QuickQaQuote,
+} from '../../../../products/maka/workbench/app/quickQaSelection';
 import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
 
 const SYNC_QUESTIONS_KEY = 'maka.quick-launcher.sync-questions';
@@ -57,6 +61,11 @@ function returnedSample(reply: OperationReply): SampleResult {
   throw Error(tr('Quick question failed.'));
 }
 
+export interface QuickThreadQuote {
+  text: string;
+  truncated?: boolean;
+}
+
 export interface QuickThread {
   id: string;
   turns: {
@@ -65,6 +74,7 @@ export interface QuickThread {
     askedAt?: number;
     answeredAt?: number;
     replyInfo?: AgentHistoryChunk['replyInfo'];
+    quote?: QuickThreadQuote;
   }[];
   updatedAt: number;
 }
@@ -100,7 +110,11 @@ export function createQuickQuestion(
     active?.cancel();
   };
   cleanup(stop);
-  const ask = async (text: string, existing: QuickThread | null) => {
+  const ask = async (
+    text: string,
+    existing: QuickThread | null,
+    quote?: QuickQaQuote | QuickThreadQuote | null,
+  ) => {
     const question = text.trim();
     if (!question || running()) return;
     if (existing && isPromoted?.(existing.id)) {
@@ -112,6 +126,9 @@ export function createQuickQuestion(
       error.set(tr('Continue in the main window to keep chatting.'));
       return;
     }
+    const turnQuote: QuickThreadQuote | undefined = quote
+      ? { text: quote.text, ...(quote.truncated ? { truncated: true } : {}) }
+      : undefined;
     error.set('');
     scope = '';
     running.set(true);
@@ -120,7 +137,10 @@ export function createQuickQuestion(
     let value: QuickThread = {
       id: existing?.id ?? randomUUID(),
       updatedAt: askedAt,
-      turns: [...previous, { question, askedAt, answer: '' }],
+      turns: [
+        ...previous,
+        { question, askedAt, answer: '', ...(turnQuote ? { quote: turnQuote } : {}) },
+      ],
     };
     thread.set(value);
     try {
@@ -131,10 +151,13 @@ export function createQuickQuestion(
       if (!beginSample) throw Error(tr('Quick question failed.'));
       const messages: { role: 'user' | 'assistant'; content: string }[] = [];
       for (const turn of previous) {
-        messages.push({ role: 'user', content: turn.question });
+        messages.push({
+          role: 'user',
+          content: formatQuickQaPrompt(turn.question, turn.quote ?? null),
+        });
         if (turn.answer) messages.push({ role: 'assistant', content: turn.answer });
       }
-      messages.push({ role: 'user', content: question });
+      messages.push({ role: 'user', content: formatQuickQaPrompt(question, turnQuote ?? null) });
       active = await beginSample({
         system: "Answer the user's question directly and concisely in their language.",
         sessionId,
@@ -155,7 +178,13 @@ export function createQuickQuestion(
           typeof event.value.text === 'string'
         ) {
           answer += event.value.text;
-          value = { ...value, turns: [...previous, { question, askedAt, answer }] };
+          value = {
+            ...value,
+            turns: [
+              ...previous,
+              { question, askedAt, answer, ...(turnQuote ? { quote: turnQuote } : {}) },
+            ],
+          };
           thread.set(value);
         }
         if (event.kind === 'finished') {
@@ -175,6 +204,7 @@ export function createQuickQuestion(
                 answer: output.text || answer,
                 answeredAt: Date.now(),
                 replyInfo,
+                ...(turnQuote ? { quote: turnQuote } : {}),
               },
             ],
           };
@@ -216,6 +246,20 @@ export function createQuickQaStore(agent: UiService) {
     return result.sessionId;
   };
   let promoted: { threadId: string; sessionId: string } | null = null;
+  let nextPendingQuoteId = 0;
+  const pendingQuoteState = signal<{ id: number; quote: QuickQaQuote } | null>(null);
+  const pendingQuote = () => pendingQuoteState()?.quote ?? null;
+  const setPendingQuote = (quote: QuickQaQuote): number => {
+    const id = ++nextPendingQuoteId;
+    pendingQuoteState.set({ id, quote });
+    return id;
+  };
+  const clearPendingQuote = (expectedId?: number) => {
+    const current = pendingQuoteState();
+    if (!current) return;
+    if (expectedId !== undefined && current.id !== expectedId) return;
+    pendingQuoteState.set(null);
+  };
   const question = createQuickQuestion(
     openBot,
     (input) => agent.beginMutation('sample', input),
@@ -292,8 +336,8 @@ export function createQuickQaStore(agent: UiService) {
         const receipt = await agent.mutation('import', {
           kind: 'quick_question',
           thread: item.id,
-          turns: item.turns.map(({ question: q, answer, replyInfo }) => ({
-            question: q,
+          turns: item.turns.map(({ question: q, answer, replyInfo, quote }) => ({
+            question: formatQuickQaPrompt(q, quote ?? null),
             answer,
             replyInfo,
           })),
@@ -353,6 +397,9 @@ export function createQuickQaStore(agent: UiService) {
   return {
     openBot,
     question,
+    pendingQuote,
+    setPendingQuote,
+    clearPendingQuote,
     promoting,
     library,
     libraryStatus,

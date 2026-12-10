@@ -1541,6 +1541,7 @@ function QuickToolPanel(props: {
   viewId: string;
   params?: unknown;
   back(): void;
+  close(): void;
   enter(entryId: string, query?: string): void;
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
 }) {
@@ -1554,6 +1555,7 @@ function QuickToolPanel(props: {
         {
           params: props.params,
           back: props.back,
+          close: props.close,
           enter: props.enter,
           openSession: props.openSession,
         },
@@ -1844,6 +1846,9 @@ export function QuickLauncher(
         viewId={current.viewId}
         params={current.params}
         back={back}
+        close={() => {
+          void props.close();
+        }}
         enter={(id, text) =>
           batch(() => {
             back();

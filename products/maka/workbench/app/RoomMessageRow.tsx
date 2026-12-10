@@ -36,6 +36,7 @@ import {
 import { isRoomMessageExportable } from './messageExportSelectionCore';
 import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
 import { createMessageSelection } from './messageSelection';
+import { normalizeQuickQaQuote, quickQaSelection } from './quickQaSelection';
 import { RoomDeliveryStrip } from './RoomPanels';
 import {
   defaultDoubleClickReaction,
@@ -118,6 +119,10 @@ export function RoomMessageRow(props: {
   const pickerOpen = signal(false);
   const editComposing = signal(false);
   const selection = createMessageSelection();
+  const quickQaAvailable = signal(platform.idiom !== 'terminal' && quickQaSelection.isAvailable());
+  if (platform.idiom !== 'terminal') {
+    cleanup(quickQaSelection.subscribe(() => quickQaAvailable.set(quickQaSelection.isAvailable())));
+  }
   const canExport = () =>
     isMessageExportSupported() &&
     isRoomMessageExportable(props.message(), { sending: props.sending });
@@ -341,6 +346,15 @@ export function RoomMessageRow(props: {
     return passage ? () => copyText(passage) : null;
   };
 
+  const askQuickQa = () => {
+    if (!quickQaAvailable()) return null;
+    const passage = selection.current();
+    if (!passage || !normalizeQuickQaQuote(passage)) return null;
+    return () => {
+      if (quickQaSelection.open(passage)) selection.clear();
+    };
+  };
+
   const contextMenuContent = () => (
     <>
       <If when={!isDeleted()}>
@@ -389,6 +403,17 @@ export function RoomMessageRow(props: {
           focusStyle={menuRowHoverStyle()}
         >
           <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy selection')}</Text>
+        </MenuItem>
+      </If>
+      <If when={!isDeleted() && askQuickQa() !== null}>
+        <MenuItem
+          accessibilityLabel={tr('Quick Q&A')}
+          onSelect={() => askQuickQa()?.()}
+          style={{ ...menuRowStyle(), minWidth: 168 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Quick Q&A')}</Text>
         </MenuItem>
       </If>
       <MenuItem

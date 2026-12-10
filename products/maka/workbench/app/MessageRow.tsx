@@ -25,6 +25,7 @@ import { platform, reduceMotion } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { createMessageMenu, type MessageMenu } from './messageMenu';
 import { createMessageSelection, type MessageSelection } from './messageSelection';
+import { normalizeQuickQaQuote, quickQaSelection } from './quickQaSelection';
 import type { SideMark } from './sideQuestions';
 import type { MessageSenders } from './messageSenders';
 import { Icon } from './Icon';
@@ -635,12 +636,28 @@ export function MessageRow({
             <Text style={{ ...captionTextStyle, color: C.text }}>{props.label}</Text>
           </MenuItem>
         );
+        const quickQaAvailable = signal(
+          platform.idiom !== 'terminal' && !localQuickReply && quickQaSelection.isAvailable(),
+        );
+        if (platform.idiom !== 'terminal' && !localQuickReply) {
+          cleanup(
+            quickQaSelection.subscribe(() => quickQaAvailable.set(quickQaSelection.isAvailable())),
+          );
+        }
         // The passage selected as the menu opened; the selection may go as it opens.
         const copySelection = () => {
           const passage = selection.current();
           return passage
             ? () => void writeClipboardText(passage).catch(reportClipboardError)
             : null;
+        };
+        const askQuickQa = () => {
+          if (!quickQaAvailable()) return null;
+          const passage = selection.current();
+          if (!passage || !normalizeQuickQaQuote(passage)) return null;
+          return () => {
+            if (quickQaSelection.open(passage)) selection.clear();
+          };
         };
         const canExport = () =>
           isMessageExportSupported() &&
@@ -684,6 +701,9 @@ export function MessageRow({
           >
             <If when={copySelection() !== null}>
               <Item label={tr('Copy selection')} select={() => copySelection()?.()} />
+            </If>
+            <If when={askQuickQa() !== null}>
+              <Item label={tr('Quick Q&A')} select={() => askQuickQa()?.()} />
             </If>
             <Each
               of={menu!.commands().filter((command) => command.action() !== null)}

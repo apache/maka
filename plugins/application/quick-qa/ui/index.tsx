@@ -32,6 +32,12 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
+import {
+  QUICK_QA_HISTORY_DETAIL_CHARS,
+  previewQuickQaQuote,
+  quickQaSelection,
+  type QuickQaQuote,
+} from '../../../../products/maka/workbench/app/quickQaSelection';
 import { afterKeyword, matchOf } from '../../../shared/quick-search';
 import { QuickQuestionPanel } from './panel';
 import { QuickQaSettings, quickQaSettingsSearch } from './settings';
@@ -39,6 +45,8 @@ import { createQuickQaStore, type QuickQaStore } from './store';
 
 interface PanelParams {
   readonly fromHistory?: boolean;
+  readonly fromSelection?: boolean;
+  readonly quoteId?: number;
 }
 
 const keywords = () =>
@@ -62,6 +70,18 @@ function QuickQaTool(props: {
     }
   });
 
+  const openFromSelection = (quote: QuickQaQuote): boolean => {
+    if (store.question.running()) store.question.stop();
+    store.question.thread.set(null);
+    store.question.error.set('');
+    const quoteId = store.setPendingQuote(quote);
+    input.openPanel('question', {
+      params: { fromSelection: true, quoteId } satisfies PanelParams,
+    });
+    return true;
+  };
+  cleanup(quickQaSelection.register({ open: openFromSelection }));
+
   let creating = false;
   const openHistorySession = async (id: string) => {
     if (creating) return;
@@ -82,6 +102,7 @@ function QuickQaTool(props: {
       if (!input.visible()) return;
       if (!store.syncQuestions()) {
         if (store.question.running()) return;
+        store.clearPendingQuote();
         const pending = store.question.ask(text, null);
         input.openPanel('question', { params: { fromHistory: false } satisfies PanelParams });
         await pending;
@@ -128,6 +149,14 @@ function QuickQaTool(props: {
           {
             id: 'history/' + item.id,
             title: item.title,
+            ...(item.local?.turns[0]?.quote
+              ? {
+                  detail: previewQuickQaQuote(
+                    item.local.turns[0].quote.text,
+                    QUICK_QA_HISTORY_DETAIL_CHARS,
+                  ),
+                }
+              : {}),
             icon: 'note' as const,
             source: tr('Quick Q&A'),
             action: tr('Open'),
@@ -139,6 +168,7 @@ function QuickQaTool(props: {
               }
               if (store.question.running() && store.question.thread()?.id !== item.id) return;
               if (!store.question.running()) {
+                store.clearPendingQuote();
                 store.question.thread.set(item.local);
                 store.question.error.set('');
               }
@@ -158,22 +188,38 @@ function QuickQaPanelView(props: {
   host: ReturnType<typeof createHost>;
   panelOpen: Signal<boolean>;
 }) {
+  const params = props.input.params as PanelParams | undefined;
+  const fromHistory = params?.fromHistory === true;
+  const fromSelection = params?.fromSelection === true;
+  const quoteId = params?.quoteId;
   effect(() => {
     props.panelOpen.set(true);
-    cleanup(() => props.panelOpen.set(false));
+    cleanup(() => {
+      props.panelOpen.set(false);
+      // Scope cleanup to this panel's quote id so re-opening with a newer selection is not wiped.
+      if (quoteId !== undefined) props.store.clearPendingQuote(quoteId);
+      else props.store.clearPendingQuote();
+    });
   });
-  const fromHistory = (props.input.params as PanelParams | undefined)?.fromHistory === true;
   return (
     <HostProvider value={props.host}>
       <QuickQuestionPanel
         question={props.store.question}
+        pendingQuote={props.store.pendingQuote}
+        clearPendingQuote={() => props.store.clearPendingQuote()}
         promoting={props.store.promoting}
         promote={() =>
           void props.store.promote((id) => props.input.openSession(id, { target: 'main' }))
         }
         back={() => {
-          if (fromHistory) props.input.back();
-          else props.input.enter('history');
+          if (fromSelection) {
+            if (props.input.close) props.input.close();
+            else props.input.back();
+          } else if (fromHistory) {
+            props.input.back();
+          } else {
+            props.input.enter('history');
+          }
         }}
       />
     </HostProvider>

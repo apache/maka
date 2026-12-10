@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, platform, Text, View } from 'nsh';
+import { cleanup, computed, platform, signal, Text, View } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MarkdownImageView } from './MarkdownImage';
@@ -44,6 +44,7 @@ import {
 import { botSelectionId, isBotMessageExportable } from './messageExportSelectionCore';
 import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
 import { createMessageSelection } from './messageSelection';
+import { normalizeQuickQaQuote, quickQaSelection } from './quickQaSelection';
 import {
   Button,
   C,
@@ -73,6 +74,10 @@ export function BotReply(props: {
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
 }) {
+  const quickQaAvailable = signal(platform.idiom !== 'terminal' && quickQaSelection.isAvailable());
+  if (platform.idiom !== 'terminal') {
+    cleanup(quickQaSelection.subscribe(() => quickQaAvailable.set(quickQaSelection.isAvailable())));
+  }
   const recordLabel = () => {
     const title = props.worker?.title().trim() ?? '';
     return title
@@ -122,6 +127,14 @@ export function BotReply(props: {
                     const copySelection = () => {
                       const passage = selection.current();
                       return passage ? () => copyText(passage) : null;
+                    };
+                    const askQuickQa = () => {
+                      if (!quickQaAvailable()) return null;
+                      const passage = selection.current();
+                      if (!passage || !normalizeQuickQaQuote(passage)) return null;
+                      return () => {
+                        if (quickQaSelection.open(passage)) selection.clear();
+                      };
                     };
                     const initialSeg = seg();
                     const toc =
@@ -241,6 +254,19 @@ export function BotReply(props: {
                               >
                                 <Text style={{ ...captionTextStyle, color: C.text }}>
                                   {tr('Copy selection')}
+                                </Text>
+                              </MenuItem>
+                            </If>
+                            <If when={askQuickQa() !== null}>
+                              <MenuItem
+                                accessibilityLabel={tr('Quick Q&A')}
+                                onSelect={() => askQuickQa()?.()}
+                                style={{ ...menuRowStyle(), minWidth: 160 }}
+                                hoverStyle={menuRowHoverStyle()}
+                                focusStyle={menuRowHoverStyle()}
+                              >
+                                <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  {tr('Quick Q&A')}
                                 </Text>
                               </MenuItem>
                             </If>

@@ -57,6 +57,9 @@ import {
   MessageSelectionBar,
 } from '../../app/MessageSelectionBar';
 import { toast } from '../../app/toastStore';
+import { quickQaSelection, type QuickQaQuote } from '../../app/quickQaSelection';
+import { QuickQuestionPanel } from '../../../../../plugins/application/quick-qa/ui/panel';
+import { createQuickQuestion } from '../../../../../plugins/application/quick-qa/ui/store';
 
 const ASSISTANT_TEXT =
   'Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron';
@@ -254,6 +257,50 @@ mount(() => {
 
   const activeSession = signal('s1');
   const readingMode = signal<'chat' | 'trajectory'>('chat');
+  const quickQaEnabled = signal(true);
+  const quickQaOpen = signal(false);
+  const pendingQuote = signal<QuickQaQuote | null>(null);
+  const lastSamplePrompt = signal('none');
+  const quickQuestion = createQuickQuestion(
+    async () => 'bot-session',
+    async (input) => {
+      const payload = input as { messages?: Array<{ role: string; content: string }> };
+      const last = payload.messages?.at(-1)?.content ?? '';
+      lastSamplePrompt.set(last.replace(/\n/g, '|'));
+      let step = 0;
+      return {
+        cancel() {},
+        async next() {
+          await waitTick();
+          if (step === 0) {
+            step = 1;
+            return { kind: 'progress', value: { text: 'Quick answer: **concise** explanation.' } };
+          }
+          if (step === 1) {
+            step = 2;
+            return {
+              kind: 'finished',
+              reply: {
+                receipt: {
+                  kind: 'returned',
+                  result: {
+                    kind: 'success',
+                    value: {
+                      modelId: 'test-model',
+                      text: 'Quick answer: **concise** explanation.',
+                      usage: { inputTokens: 10, outputTokens: 8 },
+                      durationMs: 25,
+                    },
+                  },
+                },
+              },
+            };
+          }
+          return null;
+        },
+      } as never;
+    },
+  );
   const primaryFocused = signal(false);
   const siblingFocused = signal(false);
   const siblingEscapes = signal(0);
@@ -367,10 +414,27 @@ mount(() => {
       }
     });
 
+    effect(() => {
+      if (!quickQaEnabled()) return;
+      return quickQaSelection.register({
+        open(quote) {
+          if (quickQuestion.running()) quickQuestion.stop();
+          quickQuestion.thread.set(null);
+          quickQuestion.error.set('');
+          pendingQuote.set(quote);
+          quickQaOpen.set(true);
+          return true;
+        },
+      });
+    });
+
     return (
       <View style={{ padding: 16, gap: 16, width: 700 }}>
         <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
-        <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
+          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaOpen()}|quote=${pendingQuote()?.text ?? 'none'}|prompt=${lastSamplePrompt()}`}</Text>
+        </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Button
             accessibilityLabel="Switch session"
@@ -383,6 +447,19 @@ mount(() => {
             onPress={() => readingMode.set(readingMode() === 'chat' ? 'trajectory' : 'chat')}
           >
             <Text>Switch view</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Toggle Quick Q&A"
+            onPress={() => {
+              const next = !quickQaEnabled();
+              quickQaEnabled.set(next);
+              if (!next) {
+                quickQaOpen.set(false);
+                pendingQuote.set(null);
+              }
+            }}
+          >
+            <Text>Toggle Quick Q&A</Text>
           </Button>
           <View
             onFocusIn={() => siblingFocused.set(true)}
@@ -399,6 +476,21 @@ mount(() => {
             </Button>
           </View>
         </View>
+        <If when={quickQaOpen()}>
+          <View style={{ borderWidth: 1, borderRadius: 12 }}>
+            <QuickQuestionPanel
+              question={quickQuestion}
+              pendingQuote={pendingQuote}
+              clearPendingQuote={() => pendingQuote.set(null)}
+              promoting={() => false}
+              promote={() => {}}
+              back={() => {
+                pendingQuote.set(null);
+                quickQaOpen.set(false);
+              }}
+            />
+          </View>
+        </If>
         <View
           onFocusIn={() => primaryFocused.set(true)}
           onFocusOut={() => primaryFocused.set(false)}
