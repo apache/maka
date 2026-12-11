@@ -45,7 +45,7 @@ import {
   strokeAt,
   thoughtTail,
 } from './thinkingMark';
-import { durations, easeOut, C, captionTextStyle } from './ui';
+import { durations, easeOut, C, captionTextStyle, radius } from './ui';
 import { Icon } from './Icon';
 
 export function LoadingIndicator(props: { label?: string; size?: number; color?: string }) {
@@ -306,7 +306,7 @@ export function SettingsSkeleton(props?: {
           <View
             style={{
               backgroundColor: C.surface,
-              borderRadius: 12,
+              borderRadius: radius(12),
               overflow: 'hidden',
             }}
           >

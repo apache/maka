@@ -73,7 +73,7 @@ function FixedAnchor(props: { icon: 'plus' | 'send'; color: string }) {
       style={{
         width: 28,
         height: 28,
-        borderRadius: 14,
+        borderRadius: radius(PILL),
         backgroundColor: C.cardRaised,
         alignItems: 'center',
         justifyContent: 'center',

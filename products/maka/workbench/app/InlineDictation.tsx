@@ -28,7 +28,9 @@ import {
   C,
   composerIconSlot,
   layered,
+  PILL,
   quietHoverStyle,
+  radius,
   textTooltip,
   fontSizes,
 } from './ui';
@@ -383,7 +385,7 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
       onPress={run}
       style={{
         ...composerIconSlot,
-        borderRadius: composerIconSlot.height / 2,
+        borderRadius: radius(PILL),
         backgroundColor: name === 'close' ? undefined : name === 'send' ? C.action : C.pressed,
       }}
       surface={name === 'send' ? 'action' : name === 'close' ? 'quiet' : 'filled'}
