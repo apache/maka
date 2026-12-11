@@ -3827,3 +3827,209 @@ ok")
     .await
     .unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn adopt_cancels_in_flight_background_js_activate_and_activates_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &dir.path().join("root"),
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+
+    let ping_contract = Contract {
+        name: "test.AdoptCancelPing".into(),
+        version: 1,
+        transport: Transport::Remote,
+        interface: Interface::Service {
+            methods: BTreeMap::from([(
+                "ping".into(),
+                Method {
+                    mode: MethodMode::Query,
+                    input: json!({ "type": "object" }).into(),
+                    output: json!({ "type": "object" }).into(),
+                    progress: None,
+                    resources: BTreeMap::new(),
+                },
+            )]),
+        },
+    };
+
+    let pid_file = dir.path().join("adopt-child.pid");
+    let slow_js = format!(
+        r#"
+        const PING = {ping};
+        const PID_FILE = {pid_file};
+        export async function activate(_config, host) {{
+            const {{ processId }} = await host.invoke({{
+                operation: 'processSpawn',
+                command: '/bin/sh',
+                args: ['-c', 'echo $$ > "$1"; exec sleep 60', '_', PID_FILE],
+            }});
+            await host.invoke({{ operation: 'processRead', processId }});
+            return {{ svc: {{ contract: PING, service: ['svc'] }} }};
+        }}
+        export const svc = {{
+            async ping() {{ return {{ ok: true, gen: 'v1' }}; }}
+        }};
+        "#,
+        ping = serde_json::to_string(&ping_contract).unwrap(),
+        pid_file = serde_json::to_string(&pid_file.to_string_lossy()).unwrap(),
+    );
+    let fast_js = format!(
+        r#"
+        const PING = {ping};
+        export async function activate(_config, _host) {{
+            return {{ svc: {{ contract: PING, service: ['svc'] }} }};
+        }}
+        export const svc = {{
+            async ping() {{ return {{ ok: true, gen: 'v2' }}; }}
+        }};
+        "#,
+        ping = serde_json::to_string(&ping_contract).unwrap(),
+    );
+
+    let slow_pkg = Package::new(BTreeMap::from([
+        (
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.js.adopt.slow",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "javascript", "module": "slow.mjs", "realm": "dedicated" },
+                        "configuration": { "type": "object" },
+                        "exports": {
+                            "svc": { "contract": ping_contract, "availability": "required" }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        ),
+        ("slow.mjs".into(), slow_js.into_bytes()),
+    ]))
+    .unwrap();
+    let fast_pkg = Package::new(BTreeMap::from([
+        (
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.js.adopt.fast",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "javascript", "module": "fast.mjs", "realm": "dedicated" },
+                        "configuration": { "type": "object" },
+                        "exports": {
+                            "svc": { "contract": ping_contract, "availability": "required" }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        ),
+        ("fast.mjs".into(), fast_js.into_bytes()),
+    ]))
+    .unwrap();
+
+    let bg_key = Uuid::new_v4();
+    let deployment = Uuid::new_v4();
+    store
+        .commit_application(
+            deployment,
+            0,
+            serde_json::from_value(json!({
+                "instances": {
+                    "bg": {
+                        "key": bg_key,
+                        "package": { "source": "pinned", "package": slow_pkg.application_ref() },
+                        "usePackage": "host"
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![slow_pkg],
+        )
+        .await
+        .unwrap();
+
+    let loaded = store.load_application(deployment).await.unwrap().unwrap();
+    let policy = Arc::new(maka_host_runtime::application::transport::PeerPolicy::default());
+    let application = maka_host_runtime::application::Application::start_loaded(
+        store.clone(),
+        loaded,
+        NativeRegistry::default(),
+        policy.issuer(),
+        policy,
+        Some(maka_host_js::factory(Default::default())),
+    )
+    .unwrap();
+
+    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let child_pid: i32 = loop {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < pid_deadline,
+            "slow JS plugin must spawn child process during activate()"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let rev2 = store
+        .commit_application(
+            deployment,
+            1,
+            serde_json::from_value(json!({
+                "instances": {
+                    "bg": {
+                        "key": bg_key,
+                        "package": { "source": "pinned", "package": fast_pkg.application_ref() },
+                        "usePackage": "host"
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![fast_pkg],
+        )
+        .await
+        .unwrap();
+
+    application.adopt_committed(rev2).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), application.ready())
+        .await
+        .expect("adopt must cancel slow JS activate and let replacement become ready")
+        .expect("replacement activation must succeed");
+
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !alive {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < exit_deadline,
+            "child process {child_pid} must be terminated when adopt cancels slow activate()"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(application.client().snapshot().cleanup_error.is_none());
+    application.shutdown().await.unwrap();
+    store.drain().await;
+}

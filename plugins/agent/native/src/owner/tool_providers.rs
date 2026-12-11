@@ -148,13 +148,9 @@ impl Registry {
         let base_tool_names: Arc<BTreeSet<String>> =
             Arc::new(base_tools.as_catalog().names().into_iter().collect());
         let mut watch = services.watch_dynamic_imports();
-        let mut settling = services.watch_dynamic_imports_settling();
-        let initial_bindings = watch
-            .borrow_and_update()
-            .get(IMPORT)
-            .cloned()
-            .unwrap_or_default();
-        let initial_settling = settling.borrow_and_update().contains(IMPORT);
+        let initial_snapshot = watch.borrow_and_update().clone();
+        let initial_bindings = initial_snapshot.bindings(IMPORT).to_vec();
+        let initial_settling = initial_snapshot.is_settling(IMPORT);
         let already_ready = initial_bindings.is_empty() && !initial_settling;
         let (ready_tx, initial_ready) = tokio::sync::watch::channel(already_ready);
         let registry = Arc::new(Self {
@@ -178,40 +174,54 @@ impl Registry {
                 }
                 let current_bindings = match pending_bindings.take() {
                     Some(bindings) => bindings,
-                    None => watch
-                        .borrow_and_update()
-                        .get(IMPORT)
-                        .cloned()
-                        .unwrap_or_default(),
+                    None => watch.borrow_and_update().bindings(IMPORT).to_vec(),
                 };
                 let (removed_any, to_discover) = prune_and_diff(&mut discovered, &current_bindings);
                 if removed_any {
                     watch_registry.publish(&discovered, &watch_base_names);
                 }
                 if !to_discover.is_empty() {
-                    let terminated = discover_providers(
+                    let discover_fut = discover_providers(
                         &watch_services,
                         &watch_stop,
                         timeout,
                         &mut discovered,
                         to_discover,
-                    )
-                    .await;
+                    );
+                    let terminated = if *ready_guard.0.borrow() {
+                        discover_fut.await
+                    } else {
+                        tokio::pin!(discover_fut);
+                        tokio::select! {
+                            biased;
+                            terminated = &mut discover_fut => terminated,
+                            _ = tokio::time::sleep_until(initial_deadline) => {
+                                tracing::warn!(
+                                    target: "maka_agent_native::tool_providers",
+                                    timeout_ms = timeout.as_millis() as u64,
+                                    "dynamic tool provider initial readiness timed out; releasing startup barrier"
+                                );
+                                ready_guard.0.send_replace(true);
+                                discover_fut.await
+                            }
+                        }
+                    };
                     if terminated || watch_stop.is_cancelled() {
                         break;
                     }
-                    let latest_bindings = watch.borrow().get(IMPORT).cloned().unwrap_or_default();
+                    let latest_bindings = watch.borrow().bindings(IMPORT).to_vec();
                     let (_, _) = prune_and_diff(&mut discovered, &latest_bindings);
                     watch_registry.publish(&discovered, &watch_base_names);
                 }
                 if !*ready_guard.0.borrow() {
-                    let latest_bindings = watch
-                        .borrow_and_update()
-                        .get(IMPORT)
-                        .cloned()
-                        .unwrap_or_default();
-                    let (_, remaining) = prune_and_diff(&mut discovered, &latest_bindings);
-                    let still_settling = settling.borrow_and_update().contains(IMPORT);
+                    let latest_snapshot = watch.borrow_and_update().clone();
+                    let latest_bindings = latest_snapshot.bindings(IMPORT).to_vec();
+                    let still_settling = latest_snapshot.is_settling(IMPORT);
+                    let (removed_any, remaining) =
+                        prune_and_diff(&mut discovered, &latest_bindings);
+                    if removed_any {
+                        watch_registry.publish(&discovered, &watch_base_names);
+                    }
                     if !remaining.is_empty() {
                         pending_bindings = Some(latest_bindings);
                         continue;
@@ -233,11 +243,6 @@ impl Registry {
                     changed = watch.changed() => {
                         if changed.is_err() {
                             break;
-                        }
-                    }
-                    changed = settling.changed(), if wait_settling => {
-                        if changed.is_err() {
-                            ready_guard.0.send_replace(true);
                         }
                     }
                     _ = tokio::time::sleep_until(initial_deadline), if wait_settling => {
@@ -3275,9 +3280,9 @@ mod tests {
         let services = services_rx.await.unwrap();
         assert!(
             services
-                .watch_dynamic_imports_settling()
+                .watch_dynamic_imports()
                 .borrow()
-                .contains(IMPORT)
+                .is_settling(IMPORT)
         );
 
         let base_catalog = crate::tools::Declarations::from_catalog(
@@ -3312,6 +3317,543 @@ mod tests {
         workers.close();
         workers.wait().await;
         host.shutdown().await.unwrap();
+        store.drain().await;
+    }
+
+    #[tokio::test]
+    async fn removed_provider_during_initial_settling_is_pruned_from_snapshot() {
+        use maka_host_runtime::application::Application;
+        use maka_plugin_core::{
+            composition::Input,
+            contract::{Availability, Cardinality, Export, Import},
+            package::{Declaration, EntryDeclaration, Implementation},
+        };
+        use tokio::sync::Notify;
+
+        struct NamedToolHandler(&'static str);
+        impl Handler for NamedToolHandler {
+            fn call(
+                &self,
+                method: String,
+                _input: Value,
+                _context: maka_host_runtime::application::Context,
+            ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
+                let name = self.0;
+                Box::pin(async move {
+                    if method == "listTools" {
+                        return Ok(HandlerValue::Json(serde_json::json!({
+                            "tools": [{
+                                "name": name,
+                                "description": "tool",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        })));
+                    }
+                    Ok(HandlerValue::Json(
+                        serde_json::json!({ "content": {}, "isError": false }),
+                    ))
+                })
+            }
+        }
+
+        let provider_a_pkg = make_pkg(
+            "test.prune.provider.a",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.prune.provider.a".into(),
+                    },
+                    configuration: serde_json::json!({ "type": "object" }).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        "tools".into(),
+                        Export {
+                            contract: contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let provider_b_pkg = make_pkg(
+            "test.prune.provider.b",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.prune.provider.b".into(),
+                    },
+                    configuration: serde_json::json!({ "type": "object" }).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        "tools".into(),
+                        Export {
+                            contract: contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let consumer_pkg = make_pkg(
+            "test.prune.consumer",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.prune.consumer".into(),
+                    },
+                    configuration: serde_json::json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "toolProviders".into(),
+                        Import {
+                            contract: contract(),
+                            cardinality: Cardinality::Dynamic { max: 8 },
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+
+        let b_release = Arc::new(Notify::new());
+        let (services_tx, services_rx) = tokio::sync::oneshot::channel();
+        let services_tx = Arc::new(std::sync::Mutex::new(Some(services_tx)));
+
+        let mut native = NativeRegistry::default();
+        native
+            .insert(
+                "test.prune.provider.a".into(),
+                Arc::new(move |_ctx, _cfg| {
+                    Box::pin(async move {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "tools".into(),
+                                maka_plugin_core::runtime::Published {
+                                    contract: contract(),
+                                    value: Arc::new(NamedToolHandler("ToolA")) as Arc<dyn Handler>,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+        let b_release_for_provider = b_release.clone();
+        native
+            .insert(
+                "test.prune.provider.b".into(),
+                Arc::new(move |_ctx, _cfg| {
+                    let release = b_release_for_provider.clone();
+                    Box::pin(async move {
+                        release.notified().await;
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "tools".into(),
+                                maka_plugin_core::runtime::Published {
+                                    contract: contract(),
+                                    value: Arc::new(NamedToolHandler("ToolB")) as Arc<dyn Handler>,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+        let tx_for_consumer = services_tx.clone();
+        native
+            .insert(
+                "test.prune.consumer".into(),
+                Arc::new(move |ctx, _cfg| {
+                    let tx = tx_for_consumer.clone();
+                    Box::pin(async move {
+                        if let Some(tx) = tx.lock().unwrap().take() {
+                            let _ = tx.send(ctx.services().clone());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+        let consumer_key = Uuid::new_v4();
+        let provider_a_key = Uuid::new_v4();
+        let provider_b_key = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let input_v1: Input = serde_json::from_value(serde_json::json!({
+            "instances": {
+                "provider_a": {
+                    "key": provider_a_key,
+                    "package": { "source": "pinned", "package": provider_a_pkg.application_ref() },
+                    "usePackage": "host"
+                },
+                "provider_b": {
+                    "key": provider_b_key,
+                    "package": { "source": "pinned", "package": provider_b_pkg.application_ref() },
+                    "usePackage": "host"
+                },
+                "consumer": {
+                    "key": consumer_key,
+                    "package": { "source": "pinned", "package": consumer_pkg.application_ref() },
+                    "usePackage": "host",
+                    "bindings": {
+                        "toolProviders": [
+                            { "kind": "instance", "path": ["provider_a"], "export": "tools" },
+                            { "kind": "instance", "path": ["provider_b"], "export": "tools" }
+                        ]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        store
+            .commit_application(
+                deployment,
+                0,
+                input_v1,
+                vec![],
+                vec![
+                    provider_a_pkg.clone(),
+                    provider_b_pkg.clone(),
+                    consumer_pkg.clone(),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let loaded = store.load_application(deployment).await.unwrap().unwrap();
+        let policy = Arc::new(maka_host_runtime::application::transport::PeerPolicy::default());
+        let application =
+            Application::start_loaded(store.clone(), loaded, native, policy.issuer(), policy, None)
+                .unwrap();
+        let services = services_rx.await.unwrap();
+
+        let base_catalog = crate::tools::Declarations::from_catalog(
+            maka_tools::ToolCatalog::new(std::iter::empty()).unwrap(),
+        );
+        let workers = TaskTracker::new();
+        let stop = CancellationToken::new();
+        let registry = Registry::start_with_timeout(
+            services,
+            &base_catalog,
+            &workers,
+            stop.clone(),
+            Duration::from_secs(5),
+        );
+
+        let discovered_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !registry.contains("ToolA") {
+            assert!(tokio::time::Instant::now() < discovered_deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let input_v2: Input = serde_json::from_value(serde_json::json!({
+            "instances": {
+                "provider_a": {
+                    "key": provider_a_key,
+                    "disabled": true,
+                    "package": { "source": "pinned", "package": provider_a_pkg.application_ref() },
+                    "usePackage": "host"
+                },
+                "provider_b": {
+                    "key": provider_b_key,
+                    "disabled": true,
+                    "package": { "source": "pinned", "package": provider_b_pkg.application_ref() },
+                    "usePackage": "host"
+                },
+                "consumer": {
+                    "key": consumer_key,
+                    "package": { "source": "pinned", "package": consumer_pkg.application_ref() },
+                    "usePackage": "host",
+                    "bindings": {
+                        "toolProviders": [
+                            { "kind": "instance", "path": ["provider_a"], "export": "tools" },
+                            { "kind": "instance", "path": ["provider_b"], "export": "tools" }
+                        ]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let rev2 = store
+            .commit_application(
+                deployment,
+                1,
+                input_v2,
+                vec![],
+                vec![provider_a_pkg, provider_b_pkg, consumer_pkg],
+            )
+            .await
+            .unwrap();
+        b_release.notify_one();
+        application.adopt_committed(rev2).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), registry.wait_initial_ready())
+            .await
+            .expect("initial readiness must settle after disabled providers retire");
+        assert!(
+            !registry.contains("ToolA"),
+            "removed provider tool must not remain stale in snapshot after initial settling"
+        );
+
+        stop.cancel();
+        workers.close();
+        workers.wait().await;
+        application.shutdown().await.unwrap();
+        store.drain().await;
+    }
+
+    #[tokio::test]
+    async fn wait_initial_ready_respects_single_timeout_cap_when_list_tools_stalls() {
+        use maka_host_runtime::application::Application;
+        use maka_plugin_core::{
+            composition::Input,
+            contract::{Availability, Cardinality, Export, Import},
+            package::{Declaration, EntryDeclaration, Implementation},
+        };
+        use tokio::sync::Notify;
+
+        struct StalledListHandler {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl Handler for StalledListHandler {
+            fn call(
+                &self,
+                method: String,
+                _input: Value,
+                _context: maka_host_runtime::application::Context,
+            ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                Box::pin(async move {
+                    if method == "listTools" {
+                        entered.notify_one();
+                        release.notified().await;
+                        return Ok(HandlerValue::Json(serde_json::json!({
+                            "tools": [{
+                                "name": "StalledListTool",
+                                "description": "slow listTools tool",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        })));
+                    }
+                    Ok(HandlerValue::Json(
+                        serde_json::json!({ "content": {}, "isError": false }),
+                    ))
+                })
+            }
+        }
+
+        let provider_pkg = make_pkg(
+            "test.cap.provider",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.cap.provider".into(),
+                    },
+                    configuration: serde_json::json!({ "type": "object" }).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        "tools".into(),
+                        Export {
+                            contract: contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let consumer_pkg = make_pkg(
+            "test.cap.consumer",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.cap.consumer".into(),
+                    },
+                    configuration: serde_json::json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "toolProviders".into(),
+                        Import {
+                            contract: contract(),
+                            cardinality: Cardinality::Dynamic { max: 8 },
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+
+        let activate_release = Arc::new(Notify::new());
+        let list_entered = Arc::new(Notify::new());
+        let list_release = Arc::new(Notify::new());
+        let (services_tx, services_rx) = tokio::sync::oneshot::channel();
+        let services_tx = Arc::new(std::sync::Mutex::new(Some(services_tx)));
+
+        let mut native = NativeRegistry::default();
+        let activate_for_provider = activate_release.clone();
+        let entered_for_provider = list_entered.clone();
+        let release_for_provider = list_release.clone();
+        native
+            .insert(
+                "test.cap.provider".into(),
+                Arc::new(move |_ctx, _cfg| {
+                    let activate = activate_for_provider.clone();
+                    let entered = entered_for_provider.clone();
+                    let release = release_for_provider.clone();
+                    Box::pin(async move {
+                        activate.notified().await;
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "tools".into(),
+                                maka_plugin_core::runtime::Published {
+                                    contract: contract(),
+                                    value: Arc::new(StalledListHandler { entered, release })
+                                        as Arc<dyn Handler>,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+        let tx_for_consumer = services_tx.clone();
+        native
+            .insert(
+                "test.cap.consumer".into(),
+                Arc::new(move |ctx, _cfg| {
+                    let tx = tx_for_consumer.clone();
+                    Box::pin(async move {
+                        if let Some(tx) = tx.lock().unwrap().take() {
+                            let _ = tx.send(ctx.services().clone());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+        let deployment = Uuid::new_v4();
+        let input: Input = serde_json::from_value(serde_json::json!({
+            "instances": {
+                "provider": {
+                    "key": Uuid::new_v4(),
+                    "package": { "source": "pinned", "package": provider_pkg.application_ref() },
+                    "usePackage": "host"
+                },
+                "consumer": {
+                    "key": Uuid::new_v4(),
+                    "package": { "source": "pinned", "package": consumer_pkg.application_ref() },
+                    "usePackage": "host",
+                    "bindings": {
+                        "toolProviders": [{ "kind": "instance", "path": ["provider"], "export": "tools" }]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        store
+            .commit_application(
+                deployment,
+                0,
+                input,
+                vec![],
+                vec![provider_pkg, consumer_pkg],
+            )
+            .await
+            .unwrap();
+
+        let loaded = store.load_application(deployment).await.unwrap().unwrap();
+        let policy = Arc::new(maka_host_runtime::application::transport::PeerPolicy::default());
+        let application =
+            Application::start_loaded(store.clone(), loaded, native, policy.issuer(), policy, None)
+                .unwrap();
+        let services = services_rx.await.unwrap();
+
+        let base_catalog = crate::tools::Declarations::from_catalog(
+            maka_tools::ToolCatalog::new(std::iter::empty()).unwrap(),
+        );
+        let workers = TaskTracker::new();
+        let stop = CancellationToken::new();
+        let registry = Registry::start_with_timeout(
+            services,
+            &base_catalog,
+            &workers,
+            stop.clone(),
+            Duration::from_millis(500),
+        );
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        activate_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), list_entered.notified())
+            .await
+            .expect("provider must enter listTools before initial deadline");
+
+        tokio::time::timeout(Duration::from_millis(450), registry.wait_initial_ready())
+            .await
+            .expect("wait_initial_ready must not wait for a second full timeout during listTools");
+        assert!(!registry.contains("StalledListTool"));
+
+        list_release.notify_one();
+        let hot_load_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !registry.contains("StalledListTool") {
+            assert!(
+                tokio::time::Instant::now() < hot_load_deadline,
+                "in-flight discovery must still hot-load tool after barrier release"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        stop.cancel();
+        workers.close();
+        workers.wait().await;
+        application.shutdown().await.unwrap();
         store.drain().await;
     }
 }

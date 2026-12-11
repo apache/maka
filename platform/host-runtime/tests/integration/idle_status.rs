@@ -588,3 +588,162 @@ async fn priority_endpoint_startup_does_not_wait_for_slow_background_plugin_and_
     host.shutdown().await.unwrap();
     store.drain().await;
 }
+
+#[tokio::test]
+async fn failed_endpoints_start_preserves_prior_peer_pairing_invites() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("root");
+    private_directory(&root_dir).unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &root_dir,
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+
+    let now_ms = 1_700_000_000_000_u64;
+    let prior_grant = "previous-publication-grant".to_string();
+    let invite_id = "prior-invite".to_string();
+    {
+        let config_store = maka_config::ConfigurationStore::for_root(root.clone())
+            .await
+            .unwrap();
+        config_store
+            .create_host_peer_pairing_invite(
+                maka_config::access::NewHostPeerPairingInvite {
+                    invite_id: invite_id.clone(),
+                    secret_hash: [7_u8; 32],
+                    host_grant: prior_grant.clone(),
+                    label: None,
+                    expires_at_ms: now_ms + 60_000,
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                },
+                now_ms,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            config_store
+                .host_peer_pairing_invite_state(invite_id.clone(), prior_grant.clone(), now_ms)
+                .await
+                .unwrap(),
+            maka_config::access::PairingInviteState::Pending
+        );
+    }
+
+    let store = Arc::new(
+        RootStore::open(root.clone(), ROOT_MIGRATIONS)
+            .await
+            .unwrap(),
+    );
+    let failing_pkg = package(
+        "test.failing.core",
+        json!({
+            "implementation": {"kind": "native", "implementation": "test.failing.core"},
+            "configuration": {"type": "object"},
+            "exports": {"svc": {"contract": idle_contract(), "availability": "required"}}
+        }),
+    );
+    let gateway_pkg = package(
+        "test.failing.gateway",
+        json!({
+            "implementation": {"kind": "native", "implementation": GATEWAY},
+            "configuration": {"type": "object"},
+            "imports": {"svc": {"contract": idle_contract(), "cardinality": {"kind": "one"}}}
+        }),
+    );
+
+    let failing_key = Uuid::new_v4();
+    let gateway_key = Uuid::new_v4();
+    let deployment = Uuid::new_v4();
+    let source = store
+        .commit_application(
+            deployment,
+            0,
+            serde_json::from_value(json!({
+                "instances": {
+                    "core": {
+                        "key": failing_key,
+                        "package": {"source": "pinned", "package": failing_pkg.application_ref()},
+                        "usePackage": "host"
+                    },
+                    "gateway": {
+                        "key": gateway_key,
+                        "package": {"source": "pinned", "package": gateway_pkg.application_ref()},
+                        "usePackage": "host",
+                        "bindings": {
+                            "svc": [{"kind": "instance", "path": ["core"], "export": "svc"}]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![failing_pkg, gateway_pkg],
+        )
+        .await
+        .unwrap();
+    let configuration = Configuration::PublicHost {
+        endpoints: serde_json::from_value(json!({
+            "svc": {
+                "consumer": [gateway_key],
+                "import": "svc",
+                "grant": {"methods": ["nonexistent_method"], "recovery": false}
+            }
+        }))
+        .unwrap(),
+        product_methods: Default::default(),
+    };
+    store
+        .select_committed_application_launch(source, serde_json::to_value(&configuration).unwrap())
+        .await
+        .unwrap();
+
+    let mut native = NativeRegistry::default();
+    native
+        .insert(
+            "test.failing.core".into(),
+            Arc::new(move |_ctx, _cfg| {
+                Box::pin(async move {
+                    NativeActivation {
+                        exports: Ok(BTreeMap::new()),
+                        owner: Arc::new(()),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let err = Host::open_with_options(
+        store.clone(),
+        deployment,
+        native,
+        None,
+        configuration,
+        Options {
+            lifecycle_mode: LifecycleMode::Ephemeral,
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .expect("Host::open must fail when Endpoints::start rejects invalid grant");
+    assert!(!err.is_empty());
+
+    let config_store = maka_config::ConfigurationStore::for_root(root)
+        .await
+        .unwrap();
+    assert_eq!(
+        config_store
+            .host_peer_pairing_invite_state(invite_id, prior_grant, now_ms)
+            .await
+            .unwrap(),
+        maka_config::access::PairingInviteState::Pending,
+        "failed startup must not prune prior publication pairing invites"
+    );
+    store.drain().await;
+}

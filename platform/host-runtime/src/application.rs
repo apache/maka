@@ -37,8 +37,8 @@ pub use caller::Caller;
 pub use completion::{HandlerError, HandlerResult, HandlerValue};
 pub use context::Context;
 pub use native_context::{
-    NativeContext, NativePersistence, NativeRequest, NativeServices, PeerRootSummary,
-    RootCallError, RootIngressGrant, RootRouter, SelectedNativeMethod,
+    DynamicImportsSnapshot, NativeContext, NativePersistence, NativeRequest, NativeServices,
+    PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, SelectedNativeMethod,
 };
 pub use resource_ingress::{
     CallResources, RESOURCE_CHUNK_LIMIT, ResourceCapture, ResourceCapturer, ResourceDescriptor,

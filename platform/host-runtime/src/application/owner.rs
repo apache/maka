@@ -76,8 +76,8 @@ struct Observation {
 struct Owned {
     exports: Arc<BTreeMap<String, Binding>>,
     imports: Arc<BTreeMap<String, Vec<Binding>>>,
-    dynamic_imports: Option<watch::Sender<Arc<BTreeMap<String, Vec<Binding>>>>>,
-    dynamic_imports_settling: Option<watch::Sender<Arc<BTreeSet<String>>>>,
+    dynamic_imports: Option<watch::Sender<Arc<DynamicImportsSnapshot>>>,
+    retire_token: CancellationToken,
     resource: Resource,
     lifecycle: ActivationLifecycle,
 }
@@ -993,12 +993,15 @@ impl Owner {
                 .status(activation)
                 .is_ok_and(|s| s.phase == Phase::Retiring)
                 && let Some(owned) = self.owned.get_mut(id)
-                && owned.lifecycle.retire()
-                && let Some(native) = owned.lifecycle.native_owner()
-                && std::panic::catch_unwind(AssertUnwindSafe(|| native.retiring())).is_err()
             {
-                self.other_cleanup_error
-                    .get_or_insert("native retirement notification panicked".into());
+                owned.retire_token.cancel();
+                if owned.lifecycle.retire()
+                    && let Some(native) = owned.lifecycle.native_owner()
+                    && std::panic::catch_unwind(AssertUnwindSafe(|| native.retiring())).is_err()
+                {
+                    self.other_cleanup_error
+                        .get_or_insert("native retirement notification panicked".into());
+                }
             }
             if self
                 .runtime
@@ -1149,12 +1152,18 @@ impl Owner {
                         .map(|bindings| (name.clone(), bindings))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            Some(watch::channel(Arc::new(initial)).0)
+            let initial_settling = self.settling_dynamic_imports(&instance.identity);
+            Some(
+                watch::channel(Arc::new(DynamicImportsSnapshot::new(
+                    initial,
+                    initial_settling,
+                )))
+                .0,
+            )
         } else {
             None
         };
-        let dynamic_imports_settling = has_dynamic
-            .then(|| watch::channel(Arc::new(self.settling_dynamic_imports(&instance.identity))).0);
+        let retire_token = self.closing_token.child_token();
         self.init_started
             .insert(instance.identity.clone(), tokio::time::Instant::now());
         // This fence precedes every asynchronous initialization step, including
@@ -1169,7 +1178,7 @@ impl Owner {
                 exports: Arc::default(),
                 imports: Arc::new(imports),
                 dynamic_imports,
-                dynamic_imports_settling,
+                retire_token,
                 resource,
                 lifecycle: ActivationLifecycle::Initializing { vm: None },
             },
@@ -1207,13 +1216,6 @@ impl Owner {
                         imports: self.owned[activation.instance()].imports.clone(),
                         dynamic_imports: self.owned[activation.instance()]
                             .dynamic_imports
-                            .as_ref()
-                            .map_or_else(
-                                || watch::channel(Arc::default()).1,
-                                watch::Sender::subscribe,
-                            ),
-                        dynamic_imports_settling: self.owned[activation.instance()]
-                            .dynamic_imports_settling
                             .as_ref()
                             .map_or_else(
                                 || watch::channel(Arc::default()).1,
@@ -1332,14 +1334,13 @@ impl Owner {
                                 activation: activation.clone(),
                                 imports: self.owned[activation.instance()].imports.clone(),
                                 dynamic_imports: watch::channel(Arc::default()).1,
-                                dynamic_imports_settling: watch::channel(Arc::default()).1,
                                 exports: self.owned[activation.instance()].exports.clone(),
                                 dispatch: self.dispatch.clone(),
                                 issuer: self.issuer.clone(),
                                 preparation_resources: self.preparation_resources.clone(),
                             },
                             state: instance_state,
-                            shutdown: self.closing_token.child_token(),
+                            shutdown: self.owned[activation.instance()].retire_token.clone(),
                         };
                         let close_module = module.clone();
                         let close: Close = Box::pin(async move {
@@ -3144,43 +3145,43 @@ impl Owner {
     }
     fn sync_dynamic_imports(&self) {
         for (id, owned) in &self.owned {
-            if let Some(sender) = &owned.dynamic_imports {
-                let next = self
-                    .activations
-                    .get(id)
-                    .filter(|activation| {
-                        self.runtime
-                            .phase(activation)
-                            .is_ok_and(|phase| phase != Phase::Retiring)
-                    })
-                    .and_then(|activation| {
-                        let instance = self.runtime.instance(activation).ok()?;
-                        let entry = instance.host_entry()?;
-                        let mut map = BTreeMap::new();
-                        for (name, import) in &entry.imports {
-                            if import.cardinality.is_dynamic() {
-                                let bindings = self
-                                    .capture_dynamic_bindings(activation, name)
-                                    .unwrap_or_default();
-                                map.insert(name.clone(), bindings);
-                            }
+            let Some(sender) = &owned.dynamic_imports else {
+                continue;
+            };
+            let next_bindings = self
+                .activations
+                .get(id)
+                .filter(|activation| {
+                    self.runtime
+                        .phase(activation)
+                        .is_ok_and(|phase| phase != Phase::Retiring)
+                })
+                .and_then(|activation| {
+                    let instance = self.runtime.instance(activation).ok()?;
+                    let entry = instance.host_entry()?;
+                    let mut map = BTreeMap::new();
+                    for (name, import) in &entry.imports {
+                        if import.cardinality.is_dynamic() {
+                            let bindings = self
+                                .capture_dynamic_bindings(activation, name)
+                                .unwrap_or_default();
+                            map.insert(name.clone(), bindings);
                         }
-                        Some(map)
-                    })
-                    .unwrap_or_default();
-                let unchanged = {
-                    let current = sender.borrow();
-                    same_dynamic_bindings(&current, &next)
-                };
-                if !unchanged {
-                    sender.send_replace(Arc::new(next));
-                }
-            }
-            if let Some(settling) = &owned.dynamic_imports_settling {
-                let next_settling = self.settling_dynamic_imports(id);
-                if **settling.borrow() != next_settling {
-                    settling.send_replace(Arc::new(next_settling));
-                }
+                    }
+                    Some(map)
+                })
+                .unwrap_or_default();
+            let next_settling = self.settling_dynamic_imports(id);
+            let unchanged = {
+                let current = sender.borrow();
+                current.settling_set() == &next_settling
+                    && same_dynamic_bindings(current.bindings_map(), &next_bindings)
+            };
+            if !unchanged {
+                sender.send_replace(Arc::new(DynamicImportsSnapshot::new(
+                    next_bindings,
+                    next_settling,
+                )));
             }
         }
     }

@@ -315,8 +315,6 @@ impl Host {
                 .canonical_path()
                 .join(maka_remote_pairing::HOST_IDENTITY_FILE);
             let access_root = root.clone();
-            let grant_for_access = access_grant.clone();
-            let device_for_access = device_grant.clone();
             let endpoints_fut = async {
                 let started = tokio::time::Instant::now();
                 let res = Endpoints::start(&application_client, endpoints).await;
@@ -330,17 +328,10 @@ impl Host {
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())
             };
-            let access_fut = async {
+            let access_open_fut = async {
                 let started = tokio::time::Instant::now();
                 match maka_config::ConfigurationStore::for_root(access_root).await {
-                    Ok(opened) => {
-                        let access = Arc::new(opened);
-                        let prepared = access
-                            .prepare_host_peer_access(grant_for_access, device_for_access)
-                            .await
-                            .map_err(|error| error.to_string());
-                        (Ok(access), prepared, None, started.elapsed())
-                    }
+                    Ok(opened) => (Ok(Arc::new(opened)), None, started.elapsed()),
                     Err(error) => {
                         let cleanup = matches!(
                             &error,
@@ -349,26 +340,35 @@ impl Host {
                             )
                         )
                         .then(|| error.to_string());
-                        (Err(error.to_string()), Ok(()), cleanup, started.elapsed())
+                        (Err(error.to_string()), cleanup, started.elapsed())
                     }
                 }
             };
             let (
                 (endpoints_res, endpoints_start),
                 identity_res,
-                (access_res, peer_access_res, cleanup_err, access_prepare),
-            ) = tokio::join!(endpoints_fut, identity_fut, access_fut);
+                (access_res, cleanup_err, access_open_elapsed),
+            ) = tokio::join!(endpoints_fut, identity_fut, access_open_fut);
             if let Some(err) = cleanup_err {
                 access_cleanup = Some(err);
             }
-            match access_res {
-                Ok(access) => access_owner = Some(access),
+            let access = match access_res {
+                Ok(access) => {
+                    access_owner = Some(access.clone());
+                    access
+                }
                 Err(error) => return Err(error),
-            }
+            };
             let identity = identity_res?;
             endpoints_res?;
-            peer_access_res?;
-            let access = access_owner.as_ref().expect("configuration opened").clone();
+            // Mutates persisted peer grants and prunes prior pairing invites, so
+            // it must only run after endpoint startup and identity load succeed.
+            let peer_access_started = tokio::time::Instant::now();
+            access
+                .prepare_host_peer_access(access_grant.clone(), device_grant.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            let access_prepare = access_open_elapsed + peer_access_started.elapsed();
             let release_started = tokio::time::Instant::now();
             // Only this running revision and newer ones can still have callers.
             if let Err(error) = store.release_superseded_application_sources(&source).await {
