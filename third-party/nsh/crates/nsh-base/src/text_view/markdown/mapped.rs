@@ -42,6 +42,10 @@ impl Deref for Source {
 }
 impl Source {
     pub(super) fn original(text: &str) -> Self {
+        Self::at(text, 0)
+    }
+
+    pub(super) fn at(text: &str, offset: usize) -> Self {
         Self {
             text: text.to_owned(),
             pieces: if text.is_empty() {
@@ -49,7 +53,7 @@ impl Source {
             } else {
                 vec![Piece {
                     rendered: 0..text.len(),
-                    original: 0..text.len(),
+                    original: offset..offset + text.len(),
                     literal: true,
                 }]
             },
