@@ -893,7 +893,7 @@ export function PullRequestTab(props: {
                         style={{
                           height: 24,
                           paddingHorizontal: 8,
-                          borderRadius: 12,
+                          borderRadius: radius(PILL),
                           backgroundColor: `${statusBadge(detail()!).color}22`,
                           flexDirection: 'row',
                           alignItems: 'center',

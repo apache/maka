@@ -1620,14 +1620,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       justifyContent: 'center',
                       borderRadius: radius(8),
                     }}
-                    trackClass="w-[32px] h-[16px] p-[3px] rounded-full flex-row items-center checked:justify-end"
+                    trackClass="w-[32px] h-[16px] p-[3px] flex-row items-center checked:justify-end"
                     trackStyle={{
+                      borderRadius: radius(PILL),
                       backgroundColor: sidebarPreferences.isPinned(item().id)
                         ? C.accent
                         : C.pressed,
                     }}
-                    thumbClass="size-[10px] rounded-full"
+                    thumbClass="size-[10px]"
                     thumbStyle={{
+                      borderRadius: Math.max(0, radius(PILL) - 3),
                       backgroundColor: sidebarPreferences.isPinned(item().id)
                         ? C.onAccent
                         : C.secondary,

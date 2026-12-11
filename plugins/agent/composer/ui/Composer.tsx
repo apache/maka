@@ -29,7 +29,7 @@ import {
   lineWidth,
   PILL,
   radius,
-  raisedShadow,
+  controlShadow,
   textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
@@ -569,8 +569,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       style={{
         ...composerIconSlot,
         backgroundColor: C.action,
-        borderRadius: composerIconSlot.height / 2,
-        ...raisedShadow(),
+        borderRadius: radius(PILL),
+        ...controlShadow(),
       }}
       hoverStyle={{ backgroundColor: C.actionHover }}
       focusVisibleStyle={actionFocusStyle()}
@@ -1263,7 +1263,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   }
                   style={{
                     ...composerIconSlot,
-                    borderRadius: composerIconSlot.height / 2,
+                    borderRadius: radius(PILL),
                   }}
                   hoverStyle={{ backgroundColor: stateLayer('hover') }}
                   activeStyle={{ backgroundColor: stateLayer('press') }}
@@ -1382,7 +1382,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                     }}
                     style={{
                       ...composerIconSlot,
-                      borderRadius: composerIconSlot.height / 2,
+                      borderRadius: radius(PILL),
                     }}
                   >
                     <Icon name="mic" size={composerToolbarIconSize} color={C.secondary} />
