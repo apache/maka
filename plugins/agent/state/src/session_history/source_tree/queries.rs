@@ -267,6 +267,8 @@ impl Query for EventExists {
     }
 }
 
+pub(crate) const TERMINATED_AT_SQL: &str = "SELECT f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256 FROM agent_session_history h INDEXED BY agent_session_history_run JOIN agent_facts f ON f.sequence=h.sequence JOIN contents b ON b.id=f.body_content_id WHERE h.namespace_id=? AND h.run=? AND h.step IS NULL AND h.kind='run_terminated' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.sequence<=?";
+
 pub(super) struct TerminatedAt(
     pub(super) HistoryNamespace,
     pub(super) HistoryCut,
@@ -281,7 +283,17 @@ impl Query for TerminatedAt {
         else {
             return Ok(None);
         };
-        let row: Option<(u32, Vec<u8>, String)> = c.query_row("SELECT f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256 FROM agent_session_history h INDEXED BY agent_session_history_run JOIN agent_facts f ON f.sequence=h.sequence JOIN contents b ON b.id=f.body_content_id WHERE h.namespace_id=? AND h.run=? AND h.step IS NULL AND h.kind='run_terminated' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.sequence<=?",params![namespace_id,self.2.to_string(),sql::bind_u64(self.1.through_sequence)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let row: Option<(u32, Vec<u8>, String)> = c
+            .query_row(
+                TERMINATED_AT_SQL,
+                params![
+                    namespace_id,
+                    self.2.to_string(),
+                    sql::bind_u64(self.1.through_sequence)?
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
         let Some((version, bytes, digest)) = row else {
             return Ok(None);
         };
@@ -327,6 +339,15 @@ impl Query for RunAt {
     }
 }
 
+pub(crate) const FINAL_ATTEMPT_AT_SQL: &str = r#"SELECT r.current_attempt
+               FROM agent_runs r
+               JOIN agent_session_history h INDEXED BY agent_session_history_run
+                 ON h.namespace_id=?5 AND h.run=r.run
+                 AND h.step IS NULL AND h.kind='run_terminated'
+                 AND h.kind NOT IN ('cell','external_task_observed','external_effect')
+               WHERE r.run=?1 AND r.owner=?2 AND r.session=?3 AND h.sequence<=?4
+                 AND r.terminal='"completed"' AND r.current_attempt IS NOT NULL"#;
+
 pub(super) struct FinalAttemptAt(
     pub(super) HistoryNamespace,
     pub(super) HistoryCut,
@@ -342,13 +363,7 @@ impl Query for FinalAttemptAt {
         };
         let attempt: Option<String> = c
             .query_row(
-                r#"SELECT r.current_attempt
-               FROM agent_runs r
-               JOIN agent_session_history h
-                 ON h.namespace_id=?5 AND h.run=r.run
-                 AND h.step IS NULL AND h.kind='run_terminated'
-               WHERE r.run=?1 AND r.owner=?2 AND r.session=?3 AND h.sequence<=?4
-                 AND r.terminal='"completed"' AND r.current_attempt IS NOT NULL"#,
+                FINAL_ATTEMPT_AT_SQL,
                 params![
                     self.2.to_string(),
                     serde_json::to_string(&self.0.owner)?,

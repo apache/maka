@@ -24,6 +24,10 @@ use maka_plugin_core::operation::OperationCleanup;
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeMap;
 
+pub(crate) const FORK_ADMITTED_RUNS_SQL: &str = "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY sequence";
+pub(crate) const FORK_RUN_END_SQL: &str = "SELECT max(f.sequence) FROM agent_facts f INDEXED BY agent_facts_run_sequence JOIN agent_session_history h ON h.sequence=f.sequence WHERE f.run=? AND h.namespace_id=? AND h.kind<>?";
+pub(crate) const FORK_VALIDATE_BASELINE_SQL: &str = "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step IS NULL AND kind='run_terminated' AND kind NOT IN ('cell','external_task_observed','external_effect')";
+
 impl SessionHistory {
     pub async fn fork_cut(&self, position: ForkPosition) -> Result<HistoryCut, StoreError> {
         self.query_hot(ForkCut(self.namespace.clone(), position))
@@ -94,15 +98,9 @@ pub(in crate::session_history) fn ranges(
     else {
         return Ok(vec![]);
     };
-    let mut statement = c.prepare_cached(
-        "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY sequence",
-    )?;
+    let mut statement = c.prepare_cached(FORK_ADMITTED_RUNS_SQL)?;
     let mut rows = statement.query(params![namespace_id])?;
-    let mut last = c.prepare_cached(
-        "SELECT max(h.sequence) FROM agent_facts f INDEXED BY agent_facts_run_sequence
-         JOIN agent_session_history h ON h.sequence=f.sequence
-         WHERE f.run=? AND h.namespace_id=? AND h.kind<>?",
-    )?;
+    let mut last = c.prepare_cached(FORK_RUN_END_SQL)?;
     let mut ranges = vec![];
     while let Some(row) = rows.next()? {
         let run = sql::identity(row.get(0)?)?;
@@ -295,7 +293,11 @@ pub(in crate::session_history) fn validate_baseline(
     else {
         return Err(rusqlite::Error::QueryReturnedNoRows.into());
     };
-    let through=c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step IS NULL AND kind='run_terminated' AND kind NOT IN ('cell','external_task_observed','external_effect')",params![namespace_id,marker.to_string()],|row|sql::read_u64(row,0))?;
+    let through = c.query_row(
+        FORK_VALIDATE_BASELINE_SQL,
+        params![namespace_id, marker.to_string()],
+        |row| sql::read_u64(row, 0),
+    )?;
     if through != cut.through_sequence {
         return Err(invalid(
             "fork baseline guard is not its actual complete marker fence",

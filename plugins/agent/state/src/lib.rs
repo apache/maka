@@ -595,7 +595,7 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
     },
     maka_event_log::migration::Migration {
         version: 93,
-        description: "restore agent_session_history_session index on namespace_id",
+        description: "restore agent_session_history namespace_id and run FK indexes",
         sql: include_str!("../migrations/0093_restore_session_history_namespace_index.sql"),
         configure: None,
         data: None,

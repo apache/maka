@@ -15,9 +15,12 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Restore the full (namespace_id, sequence) index dropped in 0090.
+-- Restore full (namespace_id) and (run) indexes invalidated by 0090.
 -- agent_session_history's PRIMARY KEY is sequence alone, and 0090 narrowed
--- agent_session_history_kind to a partial index, leaving namespace-scoped
--- tail/head/catch-up queries with no usable index.
+-- agent_session_history_kind / agent_session_history_run to partial indexes,
+-- leaving namespace-scoped queries, foreign-key checks on DELETE FROM
+-- agent_run_specs, and covered-run replay without full index coverage.
 CREATE INDEX IF NOT EXISTS agent_session_history_session
     ON agent_session_history(namespace_id);
+CREATE INDEX IF NOT EXISTS agent_session_history_run_fk
+    ON agent_session_history(run);

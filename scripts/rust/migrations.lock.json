@@ -368,7 +368,7 @@
       },
       "plugins/agent/state/migrations/0093_restore_session_history_namespace_index.sql": {
         "version": 93,
-        "sha384": "6260ac2a8a2551d8d4ee2f7b87172872ee5210469e193c6c04bd0164039374b19a5c417c4f612df0c6b64654161d94bf"
+        "sha384": "b9a4bda979c3beee726d4462feb8129ef3bc50e904e4050dcc44b4e0cdd5be62ac8994d20e4e27559526e5eabf381e16"
       }
     },
     "checkpoint-repository": {

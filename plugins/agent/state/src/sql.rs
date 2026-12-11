@@ -3652,72 +3652,128 @@ mod external_steering_index {
             .collect();
         maka_event_log::migration::run(&db, &migrations).unwrap();
 
-        let explain = |sql: &str| -> Vec<String> {
+        let explain = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Vec<String> {
             db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
-                .query_map([], |row| row.get(3))
+                .query_map(args, |row| row.get(3))
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap()
         };
 
-        let cases = [
-            (
-                "needs_catch_up_session",
-                "SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=1",
-                "agent_session_history_session",
-            ),
-            (
-                "history_head",
-                "SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=1 AND sequence<=100 ORDER BY sequence DESC LIMIT 1",
-                "agent_session_history_session",
-            ),
-            (
-                "history_items_prev_prefix",
-                "SELECT p.prefix_digest FROM agent_session_history p WHERE p.namespace_id=1 AND p.sequence<100 ORDER BY p.sequence DESC LIMIT 1",
-                "agent_session_history_session",
-            ),
-            (
-                "terminated_at",
-                "SELECT f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256 FROM agent_session_history h INDEXED BY agent_session_history_run JOIN agent_facts f ON f.sequence=h.sequence JOIN contents b ON b.id=f.body_content_id WHERE h.namespace_id=1 AND h.run='r1' AND h.step IS NULL AND h.kind='run_terminated' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.sequence<=100",
-                "agent_session_history_run",
-            ),
-            (
-                "history_latest_run",
-                "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=1 AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=100 ORDER BY sequence DESC LIMIT 1",
-                "agent_session_history_kind",
-            ),
-            (
-                "recall_excluded_tail",
-                "SELECT f.run,maka_content_bytes(x.payload,x.encoding) FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_facts f ON f.sequence=h.sequence JOIN contents x ON x.id=f.body_content_id WHERE h.namespace_id=1 AND h.kind='context_compacted' AND h.kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY h.sequence DESC LIMIT 1",
-                "agent_session_history_kind",
-            ),
-            (
-                "fork_ranges",
-                "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=1 AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY sequence",
-                "agent_session_history_kind",
-            ),
-            (
-                "fork_check_baseline",
-                "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=1 AND run='r1' AND step IS NULL AND kind='run_terminated' AND kind NOT IN ('cell','external_task_observed','external_effect')",
-                "agent_session_history_run",
-            ),
-        ];
+        let assert_indexed =
+            |label: &str, sql: &str, args: &[&dyn rusqlite::ToSql], expected_substring: &str| {
+                let plan = explain(sql, args);
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|d| d.starts_with("SCAN agent_session_history")
+                            || d.starts_with("SCAN h")
+                            || d.starts_with("SCAN p")),
+                    "{label} must not full-scan agent_session_history: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|d| d.contains(expected_substring)),
+                    "{label} must match '{expected_substring}': {plan:?}"
+                );
+            };
 
-        for (label, sql, expected_index) in cases {
-            let plan = explain(sql);
-            assert!(
-                !plan
-                    .iter()
-                    .any(|d| d.starts_with("SCAN agent_session_history")
-                        || d.starts_with("SCAN h")
-                        || d.starts_with("SCAN p")),
-                "{label} must not full-scan agent_session_history: {plan:?}"
-            );
-            assert!(
-                plan.iter().any(|d| d.contains(expected_index)),
-                "{label} must use {expected_index}: {plan:?}"
-            );
+        assert_indexed(
+            "needs_catch_up_session",
+            crate::recall::index::NEEDS_CATCH_UP_LATEST_SQL,
+            params![1i64],
+            "SEARCH agent_session_history USING COVERING INDEX agent_session_history_session (namespace_id=?)",
+        );
+        assert_indexed(
+            "history_head",
+            crate::session_history::HISTORY_HEAD_SQL,
+            params![1i64, 100i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_session (namespace_id=? AND rowid<?)",
+        );
+        assert_indexed(
+            "history_items",
+            crate::session_history::HISTORY_ITEMS_SQL,
+            params!["[1,2]", 1i64, 100i64],
+            "SEARCH p USING INDEX agent_session_history_session (namespace_id=? AND rowid<?)",
+        );
+        assert_indexed(
+            "terminated_at",
+            crate::session_history::source_tree::TERMINATED_AT_SQL,
+            params![1i64, "r1", 100i64],
+            "SEARCH h USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
+            "final_attempt_at",
+            crate::session_history::source_tree::FINAL_ATTEMPT_AT_SQL,
+            params!["r1", "owner", "s1", 100i64, 1i64],
+            "SEARCH h USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
+            "history_latest_run",
+            crate::session_history::HISTORY_LATEST_RUN_SQL,
+            params![1i64, 100i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_kind (namespace_id=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
+            "recall_excluded_tail",
+            crate::recall::query::RECALL_EXCLUDED_TAIL_SQL,
+            params![1i64],
+            "SEARCH h USING COVERING INDEX agent_session_history_kind (namespace_id=? AND kind=?)",
+        );
+        assert_indexed(
+            "fork_admitted_runs",
+            crate::session_history::FORK_ADMITTED_RUNS_SQL,
+            params![1i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_kind (namespace_id=? AND kind=?)",
+        );
+        assert_indexed(
+            "fork_run_end_drives_from_facts",
+            crate::session_history::FORK_RUN_END_SQL,
+            params!["r1", 1i64, "title_diagnostic"],
+            "SEARCH f USING COVERING INDEX agent_facts_run_sequence (run=?)",
+        );
+        assert_indexed(
+            "fork_validate_baseline",
+            crate::session_history::FORK_VALIDATE_BASELINE_SQL,
+            params![1i64, "r1"],
+            "SEARCH agent_session_history USING INDEX agent_session_history_run (run=? AND step=? AND kind=?)",
+        );
+        assert_indexed(
+            "runs_replay_covered_rev",
+            crate::session_history::RUNS_REPLAY_COVERED_REV_SQL,
+            params![1i64, "r1", 100i64],
+            "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
+        );
+
+        // Verify PRAGMA foreign_keys = ON DELETE FROM agent_run_specs checks
+        // agent_session_history(run) via index rather than scanning the table.
+        db.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        let history_rootpage: i64 = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='agent_session_history'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fk_ops: Vec<(String, i64, i64)> = db
+            .prepare("EXPLAIN DELETE FROM agent_run_specs WHERE run=?1")
+            .unwrap()
+            .query_map(["r1"], |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut history_table_cursors = Vec::new();
+        for (op, p1, p2) in &fk_ops {
+            if op == "OpenRead" && *p2 == history_rootpage {
+                history_table_cursors.push(*p1);
+            }
         }
+        let scans_history_table = fk_ops
+            .iter()
+            .any(|(op, p1, _)| op == "Rewind" && history_table_cursors.contains(p1));
+        assert!(
+            !scans_history_table,
+            "DELETE FROM agent_run_specs FK check must not full-scan agent_session_history: {fk_ops:?}"
+        );
     }
 }

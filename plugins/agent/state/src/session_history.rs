@@ -40,7 +40,13 @@ mod sql;
 pub mod tool_result_source;
 pub use continuation::ContinuationSource;
 pub(crate) use continuation::admit_continuation;
+#[cfg(test)]
+pub(crate) use fork::{FORK_ADMITTED_RUNS_SQL, FORK_RUN_END_SQL, FORK_VALIDATE_BASELINE_SQL};
 pub use sql::decode_prefix_digest;
+#[cfg(test)]
+pub(crate) use sql::{
+    HISTORY_HEAD_SQL, HISTORY_ITEMS_SQL, HISTORY_LATEST_RUN_SQL, RUNS_REPLAY_COVERED_REV_SQL,
+};
 pub(crate) use sql::{
     HistoryBatchCursor, encode_prefix_digest, index_new_fact, index_queue, index_retained_known,
     read_prefix_digest,
