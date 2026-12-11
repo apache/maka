@@ -1147,8 +1147,13 @@ fn commit_freeze_in_tx(
         // Delete per-run hot rows in strict FK child-before-parent order.
         c.prepare_cached("DELETE FROM agent_history_content_refs WHERE run=?1")?
             .execute([run])?;
-        c.prepare_cached("DELETE FROM agent_session_history WHERE run=?1")?
-            .execute([run])?;
+        c.prepare_cached(
+            "DELETE FROM agent_session_history
+             WHERE sequence IN (
+                 SELECT sequence FROM agent_facts INDEXED BY agent_facts_run_sequence WHERE run=?1
+             )",
+        )?
+        .execute([run])?;
         c.prepare_cached("DELETE FROM agent_cells WHERE run=?1")?
             .execute([run])?;
         c.prepare_cached("DELETE FROM agent_diagnostic_coverage WHERE run=?1")?
