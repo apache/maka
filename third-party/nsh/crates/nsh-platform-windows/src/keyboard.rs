@@ -997,37 +997,29 @@ pub(crate) fn context_menu(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> 
         let at = field
             .to_root()
             .and_then(|m| m.map(corner.x.0, corner.y.0))
-            .map(|at| in_main_window(surface, &field, at));
+            .map(|at| screen_point(surface, &field, at));
         crate::text_input::context_menu(surface, &field, at);
     }
     true
 }
 
-/// `at`, a point in the window `view` shows in (the window's points), in
-/// the main window's points, where the platform's menus are placed from:
-/// the app's own windows are top-level windows of their own.
-pub(crate) fn in_main_window(surface: &Surface, view: &NshView, (x, y): (f32, f32)) -> (f32, f32) {
-    use windows::Win32::{
-        Foundation::POINT,
-        Graphics::Gdi::{ClientToScreen, ScreenToClient},
-    };
+/// Converts `(x, y)` (in the points of the window showing `view`) into
+/// physical screen pixels using that window's actual DPI and screen origin.
+pub(crate) fn screen_point(
+    surface: &Surface,
+    view: &NshView,
+    (x, y): (f32, f32),
+) -> windows::Win32::Foundation::POINT {
+    use windows::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen};
     let window = crate::app_window::hwnd_showing(surface, view);
-    let main = surface.hwnd();
-    if window == main {
-        return (x, y);
-    }
-    let scale = surface.scale();
+    let scale = crate::chrome::scale_of(surface, window);
     let mut p = POINT {
         x: (x * scale).round() as i32,
         y: (y * scale).round() as i32,
     };
-    // SAFETY: plain coordinate queries on windows of this thread, with a
-    // local point.
-    unsafe {
-        let _ = ClientToScreen(window, &mut p);
-        let _ = ScreenToClient(main, &mut p);
-    }
-    (p.x as f32 / scale, p.y as f32 / scale)
+    // SAFETY: plain coordinate query on a window of this thread, with a local point.
+    let _ = unsafe { ClientToScreen(window, &mut p) };
+    p
 }
 
 /// Whether key down `event` asks for a context menu: the Menu key
