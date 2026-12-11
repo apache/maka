@@ -3133,6 +3133,7 @@
   "Show in File Explorer": "在文件资源管理器中显示",
   "Show message source": "显示消息原文",
   "Show more": "显示更多",
+  "Show less": "收起",
   "Show more conversations in {name}": "展开 {name} 中的更多会话",
   "Show original columns": "显示原始列",
   "Show original tool data": "显示原始工具数据",

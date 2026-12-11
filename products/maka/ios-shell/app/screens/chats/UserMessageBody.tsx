@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, signal, Text, token, type JSX } from 'nsh';
+import { computed, Text, token, windowSize, type JSX } from 'nsh';
 import {
   userMessagePreview,
   userMessagePreviewLines,
@@ -27,9 +27,14 @@ import { hapticSelection } from '../../state/preferences';
 import { type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
 
-export function UserMessageBody(props: { text(): string; children?: JSX.Element }) {
-  const preview = computed(() => userMessagePreview(props.text()));
-  const expanded = signal(false);
+export function UserMessageBody(props: {
+  text(): string;
+  expanded: boolean;
+  onToggle(): void;
+  children?: JSX.Element;
+}) {
+  const preview = computed(() => userMessagePreview(props.text(), windowSize().width < 600));
+  const expanded = () => props.expanded;
   const label = () => (expanded() ? tr('Collapse message') : tr('Expand message'));
 
   return (
@@ -59,7 +64,7 @@ export function UserMessageBody(props: { text(): string; children?: JSX.Element 
           accessibilityState={{ expanded: expanded() }}
           onPress={() => {
             hapticSelection();
-            expanded.update((value) => !value);
+            props.onToggle();
           }}
           style={{
             alignSelf: 'flex-start',
@@ -68,6 +73,7 @@ export function UserMessageBody(props: { text(): string; children?: JSX.Element 
             minHeight: 44,
             gap: 6,
             paddingHorizontal: 8,
+            marginLeft: -8,
             borderRadius: 8,
           }}
         >
@@ -76,7 +82,9 @@ export function UserMessageBody(props: { text(): string; children?: JSX.Element 
             size={13}
             color={token('tertiary-foreground')}
           />
-          <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{label()}</Text>
+          <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+            {expanded() ? tr('Show less') : tr('Show more')}
+          </Text>
         </Button>
       </If>
     </>

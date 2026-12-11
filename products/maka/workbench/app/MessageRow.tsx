@@ -1069,6 +1069,7 @@ export function MessageRow({
                       <MessageQuotes quotes={() => row().quotes ?? []} />
                       <UserMessageBody
                         text={() => row().text}
+                        expanded={expanded}
                         menu={menu ? withMenu : undefined}
                         onCollapse={selection.clear}
                       >

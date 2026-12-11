@@ -38,3 +38,25 @@ test('short lines are folded when the message has many of them', () => {
     'one\ntwo\nthree\nfour\nfive…',
   );
 });
+
+test('five lines copied with trailing line breaks do not need a preview', () => {
+  for (const ending of ['\n', '\r\n', '\n\n  ']) {
+    assert.equal(userMessagePreview('a\nb\nc\nd\ne' + ending), null);
+  }
+});
+
+test('session and room references count by their display labels, not target URIs', () => {
+  const id = 'ma_' + '1'.repeat(100);
+  const local = '[#Local](maka://session/' + id + ')';
+  const remote = '[@Remote](maka://root/' + 'a'.repeat(64) + '/session/' + id + ')';
+  const text = [local, remote, local].join(' ');
+  assert.equal(userMessagePreview(text, true), null);
+  const preview = userMessagePreview(text + '\na\nb\nc\nd\ne');
+  assert.equal(preview, '#Local @Remote #Local\na\nb\nc\nd…');
+});
+
+test('narrow transcripts fold wide-script text sooner without folding desktop ASCII at the safety cap', () => {
+  assert.equal(userMessagePreview('x'.repeat(321)), null);
+  assert.equal(userMessagePreview('界'.repeat(81), true), '界'.repeat(80) + '…');
+  assert.equal(userMessagePreview('x'.repeat(81), true), null);
+});

@@ -759,6 +759,8 @@
   "Add \"{name}\"": "添加“{name}”",
   "Collapse message": "收起消息",
   "Expand message": "展开消息",
+  "Show more": "展开",
+  "Show less": "收起",
   "Could not load skills.": "无法加载技能。",
   "No skills match this search.": "没有符合搜索条件的技能。",
   "Selected": "已选"

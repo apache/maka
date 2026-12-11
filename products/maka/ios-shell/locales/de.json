@@ -759,6 +759,8 @@
   "Add \"{name}\"": "„{name}“ hinzufügen",
   "Collapse message": "Nachricht einklappen",
   "Expand message": "Nachricht ausklappen",
+  "Show more": "Mehr anzeigen",
+  "Show less": "Weniger anzeigen",
   "Could not load skills.": "Fähigkeiten konnten nicht geladen werden.",
   "No skills match this search.": "Keine Fähigkeiten entsprechen dieser Suche.",
   "Selected": "Ausgewählt"

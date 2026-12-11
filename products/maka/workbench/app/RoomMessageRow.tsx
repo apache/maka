@@ -120,6 +120,7 @@ export function RoomMessageRow(props: {
 }) {
   const pickerOpen = signal(false);
   const editComposing = signal(false);
+  const expanded = signal(false);
   const selection = createMessageSelection();
   const canExport = () =>
     isMessageExportSupported() &&
@@ -327,6 +328,7 @@ export function RoomMessageRow(props: {
         <If when={isHuman()} else={messageBody()}>
           <UserMessageBody
             text={() => props.message().content.text}
+            expanded={expanded}
             menu={bodyMenu}
             onCollapse={selection.clear}
           >

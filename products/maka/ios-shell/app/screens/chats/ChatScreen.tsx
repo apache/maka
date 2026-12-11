@@ -550,7 +550,12 @@ function UserBubble(props: { children?: JSX.Element }) {
   );
 }
 
-function RoomTranscriptItem(props: { message: AgentRoomMessage; onPreview: OnAttachmentPreview }) {
+function RoomTranscriptItem(props: {
+  message: AgentRoomMessage;
+  onPreview: OnAttachmentPreview;
+  expanded: boolean;
+  onToggle(): void;
+}) {
   const isHuman = () => props.message.author.kind === 'human';
   return (
     <View
@@ -594,7 +599,11 @@ function RoomTranscriptItem(props: { message: AgentRoomMessage; onPreview: OnAtt
               />
             }
           >
-            <UserMessageBody text={() => props.message.content.text} />
+            <UserMessageBody
+              text={() => props.message.content.text}
+              expanded={props.expanded}
+              onToggle={props.onToggle}
+            />
           </If>
         </If>
         <If when={props.message.deletedAt == null}>
@@ -1310,6 +1319,13 @@ export function ChatScreen(
     scrollToBottom(false);
   });
 
+  const expandedUserMessages = signal<ReadonlySet<string>>(new Set());
+  const toggleUserMessage = (key: string) =>
+    expandedUserMessages.update((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
   const expandedTurns = signal<ReadonlySet<string>>(new Set());
   const activityReads = signal<Record<string, ActivityRead | undefined>>({});
   const turnPages = new Map<
@@ -1578,7 +1594,11 @@ export function ChatScreen(
           <HistoryQuotes quotes={props.turn.quotes ?? []} />
           <Each of={props.turn.bodies} key={(row) => row.key}>
             {(row) => (
-              <UserMessageBody text={() => row().text}>
+              <UserMessageBody
+                text={() => row().text}
+                expanded={expandedUserMessages().has(props.turn.key)}
+                onToggle={() => toggleUserMessage(props.turn.key)}
+              >
                 <MessageBody
                   row={row()}
                   limitReached={quoteLimitReached()}
@@ -2231,34 +2251,41 @@ export function ChatScreen(
           footer={
             <View style={{ gap: 16 }}>
               <Each of={ctrl.optimisticSends()} key={(send) => send.id}>
-                {(send) => (
-                  <UserBubble>
-                    <HistoryQuotes
-                      quotes={send().draft.quotes.map(({ reference }) => ({
-                        text: reference.text,
-                        label: reference.label ?? reference.source?.sessionName ?? null,
-                        truncated: false,
-                        ...(reference.note
-                          ? { note: { text: reference.note, truncated: false } }
-                          : {}),
-                      }))}
-                    />
-                    <If when={send().draft.input.text}>
-                      <UserMessageBody text={() => send().draft.input.text} />
-                    </If>
-                    <Each of={send().draft.links} key={(link) => link.id}>
-                      {(link) => (
-                        <Text style={{ ...type.body, color: token('primary') }}>
-                          {link().title}
-                        </Text>
-                      )}
-                    </Each>
-                    <UploadedAttachments
-                      items={send().draft.attachments}
-                      onPreview={openRemotePreview}
-                    />
-                  </UserBubble>
-                )}
+                {(send) => {
+                  const expanded = signal(false);
+                  return (
+                    <UserBubble>
+                      <HistoryQuotes
+                        quotes={send().draft.quotes.map(({ reference }) => ({
+                          text: reference.text,
+                          label: reference.label ?? reference.source?.sessionName ?? null,
+                          truncated: false,
+                          ...(reference.note
+                            ? { note: { text: reference.note, truncated: false } }
+                            : {}),
+                        }))}
+                      />
+                      <If when={send().draft.input.text}>
+                        <UserMessageBody
+                          text={() => send().draft.input.text}
+                          expanded={expanded()}
+                          onToggle={() => expanded.update((value) => !value)}
+                        />
+                      </If>
+                      <Each of={send().draft.links} key={(link) => link.id}>
+                        {(link) => (
+                          <Text style={{ ...type.body, color: token('primary') }}>
+                            {link().title}
+                          </Text>
+                        )}
+                      </Each>
+                      <UploadedAttachments
+                        items={send().draft.attachments}
+                        onPreview={openRemotePreview}
+                      />
+                    </UserBubble>
+                  );
+                }}
               </Each>
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
@@ -2322,6 +2349,8 @@ export function ChatScreen(
                   <RoomTranscriptItem
                     message={(row() as RoomTranscriptRow).message}
                     onPreview={openRemotePreview}
+                    expanded={expandedUserMessages().has(row().key)}
+                    onToggle={() => toggleUserMessage(row().key)}
                   />
                 </If>
               )}

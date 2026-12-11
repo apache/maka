@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, signal, Text, type JSX } from 'nsh';
+import { computed, Text, windowSize, type JSX, type Signal } from 'nsh';
 import { tr } from './locale';
 import {
   Button,
@@ -34,14 +34,15 @@ import {
 
 export function UserMessageBody(props: {
   text(): string;
+  expanded: Signal<boolean>;
   children: JSX.Element;
   menu?(body: JSX.Element): JSX.Element;
   onCollapse?(): void;
 }) {
-  const preview = computed(() => userMessagePreview(props.text()));
-  const expanded = signal(false);
+  const preview = computed(() => userMessagePreview(props.text(), windowSize().width < 600));
+  const expanded = () => props.expanded();
   const label = () => (expanded() ? tr('Collapse message') : tr('Expand message'));
-  const previewBody = (
+  const previewBody = () => (
     <Text
       style={{
         ...readingTextStyle(),
@@ -57,7 +58,7 @@ export function UserMessageBody(props: {
   return (
     <>
       <If when={preview() !== null && !expanded()} else={props.children}>
-        {props.menu ? props.menu(previewBody) : previewBody}
+        {props.menu ? props.menu(previewBody()) : previewBody()}
       </If>
       <If when={preview() !== null}>
         <Button
@@ -65,10 +66,11 @@ export function UserMessageBody(props: {
           accessibilityState={{ expanded: expanded() }}
           onPress={() => {
             if (expanded()) props.onCollapse?.();
-            expanded.update((value) => !value);
+            props.expanded.update((value) => !value);
           }}
           style={{
             ...controlStyle(),
+            marginLeft: -controlStyle().paddingHorizontal,
             alignSelf: 'flex-start',
             flexDirection: 'row',
             alignItems: 'center',
@@ -76,7 +78,9 @@ export function UserMessageBody(props: {
           }}
         >
           <DisclosureChevron open={expanded()} size={14} />
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{label()}</Text>
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            {expanded() ? tr('Show less') : tr('Show more')}
+          </Text>
         </Button>
       </If>
     </>
