@@ -1538,9 +1538,7 @@ function App(
         activatingWsl.set(null);
         wslError.set(null);
         pendingAutomations.set(options?.automations ?? null);
-        if (!options?.automations) {
-          activatingAutomationsWsl.set(null);
-        }
+        activatingAutomationsWsl.set(null);
         activatingBotWsl.set(null);
         setSelection(next);
         if (changesRoot) {
@@ -1648,15 +1646,15 @@ function App(
         replaceDistroRoot(distro, confirmed);
         void refreshRoots().catch(reportRoots);
         syncWsl();
+        if (botWslGen === gen) activatingBotWsl.set(null);
         if (botWslGen !== gen || navigationGeneration !== navGen) return;
-        activatingBotWsl.set(null);
         openBotOn(confirmed.rootId);
       })
       .catch((reason) => {
         if (!alive) return;
         syncWsl();
+        if (botWslGen === gen) activatingBotWsl.set(null);
         if (botWslGen !== gen || navigationGeneration !== navGen) return;
-        activatingBotWsl.set(null);
         toast.show({
           tone: 'danger',
           message: renderText(errorText(reason, 'Could not connect to WSL.')),
@@ -1717,15 +1715,15 @@ function App(
         replaceDistroRoot(distro, confirmed);
         void refreshRoots().catch(reportRoots);
         syncWsl();
+        if (automationsWslGen === gen) activatingAutomationsWsl.set(null);
         if (automationsWslGen !== gen || navigationGeneration !== navGen) return;
-        activatingAutomationsWsl.set(null);
         openAutomationsOn(confirmed.rootId, null);
       })
       .catch((reason) => {
         if (!alive) return;
         syncWsl();
+        if (automationsWslGen === gen) activatingAutomationsWsl.set(null);
         if (automationsWslGen !== gen || navigationGeneration !== navGen) return;
-        activatingAutomationsWsl.set(null);
         toast.show({
           tone: 'danger',
           message: renderText(errorText(reason, 'Could not connect to WSL.')),

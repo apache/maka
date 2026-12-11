@@ -384,15 +384,21 @@ export function createRootCatalog(
           delay = 250;
           if (page.revision === lastRevision) continue;
           try {
-            const rows = await assembleChildren<AgentSession, AgentSessionPage>(page, (previous) =>
-              client.query('agent', 'list', {
-                ...workerQuery,
-                position: {
-                  kind: 'after',
-                  revision: previous.revision,
-                  cursor: previous.after!,
-                },
-              }),
+            const rows = await assembleChildren<AgentSession, AgentSessionPage>(
+              page,
+              (previous) => {
+                if (!stillWatching()) {
+                  return Promise.resolve({ ...previous, sessions: [], after: null });
+                }
+                return client.query('agent', 'list', {
+                  ...workerQuery,
+                  position: {
+                    kind: 'after',
+                    revision: previous.revision,
+                    cursor: previous.after!,
+                  },
+                });
+              },
             );
             if (!stillWatching()) break;
             lastRevision = page.revision;
