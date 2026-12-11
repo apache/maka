@@ -20,9 +20,8 @@
 use super::*;
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -335,7 +334,7 @@ fn serialize_bounded(file: &mut PersistedProbeFile) -> Option<Vec<u8>> {
 }
 
 fn load_disk_file(path: &Path, expected_root_id: &str) -> Option<PersistedProbeFile> {
-    let metadata = match fs::metadata(path) {
+    let symlink_meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
@@ -343,18 +342,48 @@ fn load_disk_file(path: &Path, expected_root_id: &str) -> Option<PersistedProbeF
             return None;
         }
     };
+    if symlink_meta.file_type().is_symlink() || !symlink_meta.is_file() {
+        tracing::warn!("Ignoring symlink or non-regular external probe cache file");
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::debug!(%error, "Failed to open external probe cache");
+            return None;
+        }
+    };
+    let metadata = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            tracing::debug!(%error, "External probe cache fd metadata unavailable");
+            return None;
+        }
+    };
     if !metadata.is_file() || metadata.len() > MAX_CACHE_FILE_BYTES as u64 {
         tracing::warn!("Ignoring oversized or non-regular external probe cache file");
         return None;
     }
-    let bytes = match fs::read(path) {
-        Ok(bytes) if bytes.len() <= MAX_CACHE_FILE_BYTES => bytes,
-        Ok(_) => return None,
-        Err(error) => {
-            tracing::debug!(%error, "Failed to read external probe cache");
-            return None;
-        }
-    };
+    let mut bytes = Vec::new();
+    if let Err(error) = file
+        .take((MAX_CACHE_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+    {
+        tracing::debug!(%error, "Failed to read external probe cache");
+        return None;
+    }
+    if bytes.len() > MAX_CACHE_FILE_BYTES {
+        tracing::warn!("Ignoring external probe cache exceeding read cap");
+        return None;
+    }
     let mut parsed: PersistedProbeFile = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -399,9 +428,7 @@ fn load_disk_file(path: &Path, expected_root_id: &str) -> Option<PersistedProbeF
 }
 
 fn write_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!("{filename}.tmp.{}.{seq}", std::process::id()));
+    let tmp_path = dir.join(format!("{filename}.tmp.{}", uuid::Uuid::new_v4().simple()));
     let dst_path = dir.join(filename);
 
     let mut options = OpenOptions::new();
@@ -414,7 +441,7 @@ fn write_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<()>
     let write_result = (|| -> std::io::Result<()> {
         let mut file = options.open(&tmp_path)?;
         file.write_all(bytes)?;
-        file.flush()?;
+        file.sync_data()?;
         drop(file);
         fs::rename(&tmp_path, &dst_path)
     })();
@@ -430,12 +457,20 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
 }
 
+const VALID_ALIAS_EFFORTS: &[&str] = &[
+    "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
 fn safe_text(value: Option<&Value>, max_bytes: usize) -> Option<String> {
-    let text = value?.as_str()?.trim();
-    if text.is_empty() || text.len() > max_bytes || text.chars().any(char::is_control) {
+    let raw = value?.as_str()?;
+    if raw.len() > max_bytes || raw.chars().any(char::is_control) {
         return None;
     }
-    Some(text.to_owned())
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 pub(super) fn sanitize_catalog_snapshot(expected_runtime: &str, value: &Value) -> Option<Value> {
@@ -503,7 +538,9 @@ pub(super) fn sanitize_catalog_snapshot(expected_runtime: &str, value: &Value) -
                         if let (Some(alias_id), Some(effort)) = (
                             safe_text(alias_obj.get("id"), MAX_TEXT_BYTES),
                             safe_text(alias_obj.get("effort"), 64),
-                        ) {
+                        ) && VALID_ALIAS_EFFORTS.contains(&effort.as_str())
+                            && maka_agent_facts::executor::Effort::try_from(effort.clone()).is_ok()
+                        {
                             clean_aliases
                                 .push(serde_json::json!({"id": alias_id, "effort": effort}));
                         }
@@ -606,8 +643,7 @@ enum SanitizedUsageLimits {
 
 fn valid_optional_text(text: Option<&str>) -> bool {
     text.is_none_or(|s| {
-        let trimmed = s.trim();
-        !trimmed.is_empty() && trimmed.len() <= MAX_TEXT_BYTES && !s.chars().any(char::is_control)
+        s.len() <= MAX_TEXT_BYTES && !s.trim().is_empty() && !s.chars().any(char::is_control)
     })
 }
 
@@ -865,5 +901,71 @@ mod tests {
         let parsed: PersistedProbeFile = serde_json::from_slice(&raw).unwrap();
         assert_eq!(parsed.catalog.len(), MAX_CATALOG_ENTRIES);
         assert!(raw.len() <= MAX_CACHE_FILE_BYTES);
+    }
+
+    #[test]
+    fn sanitize_drops_invalid_alias_efforts_and_rejects_oversized_whitespace_text() {
+        let catalog = serde_json::json!({
+            "runtime": "antigravity",
+            "installation": {"kind": "available"},
+            "authentication": {"kind": "unknown"},
+            "models": {
+                "kind": "ok",
+                "models": [
+                    {
+                        "id": "gemini-3-pro",
+                        "aliases": [
+                            {"id": "gemini-3-pro-high", "effort": "high"},
+                            {"id": "gemini-3-pro-bogus", "effort": "bogus-effort"}
+                        ]
+                    }
+                ]
+            }
+        });
+        let clean = sanitize_catalog_snapshot("antigravity", &catalog).expect("valid catalog");
+        let aliases = clean["models"]["models"][0]["aliases"].as_array().unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0]["effort"], "high");
+
+        let padded_label = format!("{}{}", " ".repeat(MAX_TEXT_BYTES), "Gemini");
+        let oversized_usage = serde_json::json!({
+            "kind": "ready",
+            "limits": [
+                {
+                    "kind": "unlimited",
+                    "label": padded_label
+                }
+            ]
+        });
+        assert!(sanitize_usage_limits_snapshot(&oversized_usage).is_none());
+    }
+
+    #[tokio::test]
+    async fn load_disk_file_rejects_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ProbeCache::new(dir.path().to_path_buf(), "root-sec".into());
+        let fp = test_fingerprint("antigravity", 200);
+        let stop = CancellationToken::new();
+        let snap = serde_json::json!({
+            "runtime": "antigravity",
+            "installation": {"kind": "available"},
+            "authentication": {"kind": "unknown"},
+            "models": {"kind": "ok", "models": [{"id": "m1"}]}
+        });
+        cache.store_catalog(fp.clone(), &snap, &stop).await;
+
+        #[cfg(unix)]
+        {
+            let real_copy = dir.path().join("real-cache.json");
+            fs::rename(cache.file_path(), &real_copy).unwrap();
+            std::os::unix::fs::symlink(&real_copy, cache.file_path()).unwrap();
+            let symlink_reader = ProbeCache::new(dir.path().to_path_buf(), "root-sec".into());
+            assert!(symlink_reader.get_catalog(&fp).await.is_none());
+            fs::remove_file(cache.file_path()).unwrap();
+        }
+
+        fs::write(cache.file_path(), vec![b' '; MAX_CACHE_FILE_BYTES + 16]).unwrap();
+        let oversized_reader = ProbeCache::new(dir.path().to_path_buf(), "root-sec".into());
+        assert!(oversized_reader.get_catalog(&fp).await.is_none());
     }
 }
