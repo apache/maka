@@ -40,11 +40,12 @@ function makeMockHost(opts: {
   totalBytes: number;
   version: () => string;
   absent?: boolean;
-  viewerUrlFails?: boolean;
+  viewerUrlFailCount?: number;
   onRangeRead: () => void;
   onFullReadCalled: () => void;
   onOpenExternal: () => void;
 }): Host {
+  let remainingViewerFailures = opts.viewerUrlFailCount ?? 0;
   return {
     localFolderPicker: true,
     readFile: async () => {
@@ -99,7 +100,10 @@ function makeMockHost(opts: {
       opts.onOpenExternal();
     },
     pdfViewerUrl: async () => {
-      if (opts.viewerUrlFails) throw new Error('Viewer runtime unavailable');
+      if (remainingViewerFailures > 0) {
+        remainingViewerFailures -= 1;
+        throw new Error('Viewer runtime unavailable');
+      }
       return 'http://127.0.0.1:1/v/test-token/index.html';
     },
   } as unknown as Host;
@@ -110,7 +114,7 @@ function makePdfModel(
   opts: {
     totalBytes: number;
     absent?: boolean;
-    viewerUrlFails?: boolean;
+    viewerUrlFailCount?: number;
     onRangeRead: () => void;
     onFullReadCalled: () => void;
     onOpenExternal: () => void;
@@ -122,7 +126,7 @@ function makePdfModel(
     totalBytes: opts.totalBytes,
     version: () => `v${versionCounter()}`,
     absent: opts.absent,
-    viewerUrlFails: opts.viewerUrlFails,
+    viewerUrlFailCount: opts.viewerUrlFailCount,
     onRangeRead: opts.onRangeRead,
     onFullReadCalled: opts.onFullReadCalled,
     onOpenExternal: opts.onOpenExternal,
@@ -171,7 +175,7 @@ function Harness() {
   });
   const brokenRuntime = makePdfModel('broken.pdf', {
     totalBytes: 4096,
-    viewerUrlFails: true,
+    viewerUrlFailCount: 1,
     onRangeRead: () => rangeReads.set(rangeReads() + 1),
     onFullReadCalled: () => fullReads.set(fullReads() + 1),
     onOpenExternal: () => externalOpens.set(externalOpens() + 1),

@@ -20,7 +20,10 @@
 // Matches MAX_RANGE_BYTES in plugins/workspace/workspace-files/engine/src/files/range.rs.
 export const MAX_RANGE_CHUNK_BYTES = 256 * 1024;
 export const PDF_INITIAL_PROBE_BYTES = 64 * 1024;
+// Cap a single bridge range_request so an untrusted WebView cannot trigger unbounded Host allocation.
+export const MAX_BRIDGE_REQUEST_BYTES = 4 * 1024 * 1024;
 export const MAX_SAFE_OFFSET = Number.MAX_SAFE_INTEGER;
+const MAX_VIEWER_MESSAGE_CHARS = 512;
 
 export type ByteRangeSlice = {
   offset: number;
@@ -74,6 +77,179 @@ export type PdfRangeReplyMessage =
       code: 'version_mismatch' | 'absent' | 'unsupported' | 'load_failed';
       message: string;
     };
+
+export type PdfZoomMode = 'fit-width' | 'custom';
+
+export type PdfViewerErrorCode = 'password' | 'invalid' | 'version_mismatch' | 'load_failed';
+
+export type ViewerInboundMessage =
+  | { type: 'ready' }
+  | {
+      type: 'loaded';
+      docId: number;
+      pageCount: number;
+      currentPage: number;
+      scale: number;
+      zoomMode: PdfZoomMode;
+    }
+  | { type: 'page_change'; docId: number; currentPage: number; pageCount: number }
+  | { type: 'scale_change'; docId: number; scale: number; zoomMode: PdfZoomMode }
+  | {
+      type: 'search_state';
+      docId: number;
+      query: string;
+      matchIndex: number;
+      matchCount: number;
+      searching: boolean;
+    }
+  | PdfRangeRequestMessage
+  | {
+      type: 'error';
+      docId: number;
+      code: PdfViewerErrorCode;
+      message: string;
+    };
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isZoomMode(value: unknown): value is PdfZoomMode {
+  return value === 'fit-width' || value === 'custom';
+}
+
+function isViewerErrorCode(value: unknown): value is PdfViewerErrorCode {
+  return (
+    value === 'password' ||
+    value === 'invalid' ||
+    value === 'version_mismatch' ||
+    value === 'load_failed'
+  );
+}
+
+function isBoundedScale(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 10;
+}
+
+export function parseViewerInboundMessage(raw: string): ViewerInboundMessage | null {
+  if (typeof raw !== 'string') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const msg = parsed as Record<string, unknown>;
+  switch (msg.type) {
+    case 'ready':
+      return { type: 'ready' };
+    case 'range_request':
+      if (
+        !isPositiveSafeInt(msg.docId) ||
+        !isPositiveSafeInt(msg.requestId) ||
+        !isNonNegativeSafeInt(msg.offset) ||
+        !isNonNegativeSafeInt(msg.limit)
+      ) {
+        return null;
+      }
+      return {
+        type: 'range_request',
+        docId: msg.docId,
+        requestId: msg.requestId,
+        offset: msg.offset,
+        limit: msg.limit,
+      };
+    case 'loaded':
+      if (
+        !isPositiveSafeInt(msg.docId) ||
+        !isPositiveSafeInt(msg.pageCount) ||
+        !isPositiveSafeInt(msg.currentPage) ||
+        msg.currentPage > msg.pageCount ||
+        !isBoundedScale(msg.scale) ||
+        !isZoomMode(msg.zoomMode)
+      ) {
+        return null;
+      }
+      return {
+        type: 'loaded',
+        docId: msg.docId,
+        pageCount: msg.pageCount,
+        currentPage: msg.currentPage,
+        scale: msg.scale,
+        zoomMode: msg.zoomMode,
+      };
+    case 'page_change':
+      if (
+        !isPositiveSafeInt(msg.docId) ||
+        !isPositiveSafeInt(msg.pageCount) ||
+        !isPositiveSafeInt(msg.currentPage) ||
+        msg.currentPage > msg.pageCount
+      ) {
+        return null;
+      }
+      return {
+        type: 'page_change',
+        docId: msg.docId,
+        currentPage: msg.currentPage,
+        pageCount: msg.pageCount,
+      };
+    case 'scale_change':
+      if (
+        !isPositiveSafeInt(msg.docId) ||
+        !isBoundedScale(msg.scale) ||
+        !isZoomMode(msg.zoomMode)
+      ) {
+        return null;
+      }
+      return {
+        type: 'scale_change',
+        docId: msg.docId,
+        scale: msg.scale,
+        zoomMode: msg.zoomMode,
+      };
+    case 'search_state':
+      if (
+        !isPositiveSafeInt(msg.docId) ||
+        typeof msg.query !== 'string' ||
+        msg.query.length > MAX_VIEWER_MESSAGE_CHARS ||
+        !isNonNegativeSafeInt(msg.matchIndex) ||
+        !isNonNegativeSafeInt(msg.matchCount) ||
+        msg.matchIndex > msg.matchCount ||
+        typeof msg.searching !== 'boolean'
+      ) {
+        return null;
+      }
+      return {
+        type: 'search_state',
+        docId: msg.docId,
+        query: msg.query,
+        matchIndex: msg.matchIndex,
+        matchCount: msg.matchCount,
+        searching: msg.searching,
+      };
+    case 'error':
+      if (
+        !isPositiveSafeInt(msg.docId) ||
+        !isViewerErrorCode(msg.code) ||
+        typeof msg.message !== 'string'
+      ) {
+        return null;
+      }
+      return {
+        type: 'error',
+        docId: msg.docId,
+        code: msg.code,
+        message: msg.message.slice(0, MAX_VIEWER_MESSAGE_CHARS),
+      };
+    default:
+      return null;
+  }
+}
 
 export function isPdfFileName(name: string): boolean {
   const leaf = name.split(/[\\/]/).pop() ?? name;
@@ -186,7 +362,8 @@ export function planByteRangeSlices(
   ) {
     return [];
   }
-  const end = Math.min(totalBytes, offset + limit);
+  const clampedLimit = Math.min(limit, totalBytes - offset);
+  const end = offset + clampedLimit;
   const slices: ByteRangeSlice[] = [];
   let cursor = offset;
   while (cursor < end) {
@@ -197,21 +374,35 @@ export function planByteRangeSlices(
   return slices;
 }
 
-function escapeHtmlAttr(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;');
+const STRICT_HTTP_ORIGIN_RE =
+  /^https?:\/\/(?:\[[0-9a-f:]+\]|[a-z0-9-]+(?:\.[a-z0-9-]+)*)(?::(\d{1,5}))?$/i;
+
+function normalizeStrictHttpOrigin(origin: string): string {
+  const trimmed = origin.trim().replace(/\/+$/, '');
+  const match = STRICT_HTTP_ORIGIN_RE.exec(trimmed);
+  if (!match) {
+    throw new Error('Invalid PDF viewer asset origin');
+  }
+  if (match[1] !== undefined) {
+    const port = Number(match[1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('Invalid PDF viewer asset origin');
+    }
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Invalid PDF viewer asset origin');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== trimmed) {
+    throw new Error('Invalid PDF viewer asset origin');
+  }
+  return parsed.origin;
 }
 
 export function buildWebPdfShellHtml(origin: string): string {
-  const trimmed = origin.trim().replace(/\/+$/, '');
-  if (!/^https?:\/\/[^/\s"'<>]+$/i.test(trimmed)) {
-    throw new Error('Invalid PDF viewer asset origin');
-  }
-  const safeOrigin = escapeHtmlAttr(trimmed);
+  const safeOrigin = normalizeStrictHttpOrigin(origin);
   const csp = `default-src 'none'; script-src 'self' ${safeOrigin} 'wasm-unsafe-eval'; style-src 'self' ${safeOrigin} 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';`;
   return [
     '<!doctype html>',
@@ -220,6 +411,7 @@ export function buildWebPdfShellHtml(origin: string): string {
     '  <meta charset="utf-8">',
     '  <meta name="viewport" content="width=device-width, initial-scale=1">',
     `  <meta http-equiv="Content-Security-Policy" content="${csp}">`,
+    `  <meta name="maka-host-origin" content="${safeOrigin}">`,
     `  <link rel="stylesheet" href="${safeOrigin}/pdf-viewer/viewer.css">`,
     '</head>',
     '<body>',
@@ -246,6 +438,7 @@ export function createPdfRangeBridge(options: {
   postReply: (reply: PdfRangeReplyMessage) => void;
   onVersionMismatch?: (info: { currentVersion: string; totalBytes: number }) => void;
   maxChunkBytes?: number;
+  maxRequestBytes?: number;
 }): PdfRangeBridge {
   const {
     docId,
@@ -255,6 +448,7 @@ export function createPdfRangeBridge(options: {
     postReply,
     onVersionMismatch,
     maxChunkBytes = MAX_RANGE_CHUNK_BYTES,
+    maxRequestBytes = MAX_BRIDGE_REQUEST_BYTES,
   } = options;
   let disposed = false;
   let initialBytes: Uint8Array | null = null;
@@ -272,6 +466,20 @@ export function createPdfRangeBridge(options: {
   return {
     async handleRangeRequest(request) {
       if (disposed || request.docId !== docId) return;
+      if (
+        !isNonNegativeSafeInt(request.offset) ||
+        !isNonNegativeSafeInt(request.limit) ||
+        request.limit > maxRequestBytes
+      ) {
+        send({
+          type: 'range_error',
+          docId,
+          requestId: request.requestId,
+          code: 'load_failed',
+          message: 'PDF byte range request exceeds maximum size.',
+        });
+        return;
+      }
       const slices = planByteRangeSlices(request.offset, request.limit, totalBytes, maxChunkBytes);
       if (slices.length === 0) {
         send({

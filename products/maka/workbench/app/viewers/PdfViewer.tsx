@@ -63,9 +63,11 @@ import {
   createPdfRangeBridge,
   formatByteSize,
   parsePdfHeaderVersion,
+  parseViewerInboundMessage,
   type PdfRangeBridge,
   type PdfRangeReader,
-  type PdfRangeRequestMessage,
+  type PdfViewerErrorCode,
+  type PdfZoomMode,
 } from './pdfTransport';
 
 export type PdfFileView = Extract<FileView, { kind: 'pdf' }>;
@@ -83,40 +85,12 @@ export type PdfViewerModel = {
   pdfViewerOrigin?: () => Promise<string>;
 };
 
-type ZoomMode = 'fit-width' | 'custom';
+type ZoomMode = PdfZoomMode;
 
 type ViewerErrorState = {
-  code: 'password' | 'invalid' | 'version_mismatch' | 'load_failed';
+  code: PdfViewerErrorCode;
   message: string;
 };
-
-type ViewerInboundMessage =
-  | { type: 'ready' }
-  | {
-      type: 'loaded';
-      docId: number;
-      pageCount: number;
-      currentPage: number;
-      scale: number;
-      zoomMode: ZoomMode;
-    }
-  | { type: 'page_change'; docId: number; currentPage: number; pageCount: number }
-  | { type: 'scale_change'; docId: number; scale: number; zoomMode: ZoomMode }
-  | {
-      type: 'search_state';
-      docId: number;
-      query: string;
-      matchIndex: number;
-      matchCount: number;
-      searching: boolean;
-    }
-  | PdfRangeRequestMessage
-  | {
-      type: 'error';
-      docId: number;
-      code: 'password' | 'invalid' | 'version_mismatch' | 'load_failed';
-      message: string;
-    };
 
 type WebViewSource =
   | { kind: 'loading' }
@@ -315,6 +289,8 @@ export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView
   let webViewRef: WebViewRef | undefined;
   let findInputRef: InputRef | undefined;
   let activeDocId = 0;
+  let sourceGeneration = 0;
+  let lastResetKey = '';
   let activeBridge: PdfRangeBridge | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -368,49 +344,70 @@ export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView
     webViewRef = undefined;
   });
 
-  // Resolve the offline viewer asset source once per mount.
-  void (async () => {
-    try {
-      if (platform.os === 'web') {
-        const origin = await model.pdfViewerOrigin?.();
-        if (!mounted) return;
-        if (!origin) {
-          source.set({
-            kind: 'error',
-            message: tr('PDF preview runtime is unavailable in this environment.'),
-          });
-          return;
+  const resolveSource = () => {
+    const gen = (sourceGeneration += 1);
+    source.set({ kind: 'loading' });
+    void (async () => {
+      try {
+        if (platform.os === 'web') {
+          const origin = await model.pdfViewerOrigin?.();
+          if (!mounted || gen !== sourceGeneration) return;
+          if (!origin) {
+            source.set({
+              kind: 'error',
+              message: tr('PDF preview runtime is unavailable in this environment.'),
+            });
+            return;
+          }
+          source.set({ kind: 'html', html: buildWebPdfShellHtml(origin) });
+        } else {
+          const url = await model.pdfViewerUrl?.();
+          if (!mounted || gen !== sourceGeneration) return;
+          if (!url) {
+            source.set({
+              kind: 'error',
+              message: tr('PDF preview runtime is unavailable in this environment.'),
+            });
+            return;
+          }
+          source.set({ kind: 'src', url });
         }
-        source.set({ kind: 'html', html: buildWebPdfShellHtml(origin) });
-      } else {
-        const url = await model.pdfViewerUrl?.();
-        if (!mounted) return;
-        if (!url) {
-          source.set({
-            kind: 'error',
-            message: tr('PDF preview runtime is unavailable in this environment.'),
-          });
-          return;
-        }
-        source.set({ kind: 'src', url });
+      } catch (reason) {
+        if (!mounted || gen !== sourceGeneration) return;
+        source.set({
+          kind: 'error',
+          message:
+            reason instanceof Error && reason.message
+              ? reason.message
+              : tr('Could not initialize the PDF viewer.'),
+        });
       }
-    } catch (reason) {
-      if (!mounted) return;
-      source.set({
-        kind: 'error',
-        message:
-          reason instanceof Error && reason.message
-            ? reason.message
-            : tr('Could not initialize the PDF viewer.'),
-      });
-    }
-  })();
+    })();
+  };
 
-  // Open or reload the active PDF whenever the WebView boots or file version/revision changes.
+  resolveSource();
+
+  const reloadViewer = () => {
+    viewerError.set(null);
+    versionMismatch.set(false);
+    loadingDoc.set(true);
+    if (source().kind === 'error') {
+      resolveSource();
+    }
+    model.refresh();
+  };
+
   effect(() => {
     const ready = webReady();
     const pdf = props.pdf();
-    const _rev = model.revision();
+    const rev = model.revision();
+    const resetKey = `${rev}:${pdf.version}:${pdf.totalBytes}`;
+    if (resetKey !== lastResetKey) {
+      lastResetKey = resetKey;
+      viewerError.set(null);
+      versionMismatch.set(false);
+      loadingDoc.set(true);
+    }
     if (!ready) return;
 
     disposeBridge();
@@ -461,14 +458,12 @@ export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView
     });
   });
 
-  // Sync Maka theme changes into the running PDF viewer.
   effect(() => {
     const palette = currentThemePalette();
     if (!webReady()) return;
     postToViewer({ type: 'theme', palette });
   });
 
-  // Escape closes the find bar cleanly.
   effect(() => {
     if (finding() && !hasOpenModalSurface()) {
       return keymap.bind('escape', () => closeSearch(), { when: 'always' });
@@ -477,13 +472,8 @@ export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView
 
   const handleMessage = (raw: string) => {
     if (!mounted) return;
-    let parsed: ViewerInboundMessage;
-    try {
-      parsed = JSON.parse(raw) as ViewerInboundMessage;
-    } catch {
-      return;
-    }
-    if (!parsed || typeof parsed !== 'object') return;
+    const parsed = parseViewerInboundMessage(raw);
+    if (!parsed) return;
     switch (parsed.type) {
       case 'ready':
         webReady.set(true);
@@ -743,11 +733,7 @@ export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView
               onPress={() => void model.openInDefaultApp?.()}
             />
           </If>
-          <ToolbarIconButton
-            icon="refresh"
-            label={tr('Reload PDF')}
-            onPress={() => model.refresh()}
-          />
+          <ToolbarIconButton icon="refresh" label={tr('Reload PDF')} onPress={reloadViewer} />
         </View>
       </View>
 
@@ -812,7 +798,7 @@ export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView
         <InlineCallout
           tone="warning"
           message={tr('This PDF changed on disk. Reload to view the latest version.')}
-          action={{ label: tr('Reload'), onPress: () => model.refresh() }}
+          action={{ label: tr('Reload'), onPress: reloadViewer }}
         />
       </If>
 
@@ -839,6 +825,7 @@ export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView
                     if (!node) webReady.set(false);
                   }}
                   src={(source() as { kind: 'src'; url: string }).url}
+                  allowNavigation={['127.0.0.1']}
                   incognito
                   scrollable
                   javaScriptEnabled
@@ -861,6 +848,7 @@ export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView
                     if (!node) webReady.set(false);
                   }}
                   html={(source() as { kind: 'html'; html: string }).html}
+                  allowNavigation={[]}
                   incognito
                   scrollable
                   javaScriptEnabled
@@ -938,11 +926,7 @@ export function PdfViewer(props: { model: PdfViewerModel; pdf: () => PdfFileView
                 hoverStyle={controlHoverStyle()}
                 activeStyle={quietActiveStyle()}
                 focusStyle={controlFocusStyle()}
-                onPress={() => {
-                  viewerError.set(null);
-                  versionMismatch.set(false);
-                  model.refresh();
-                }}
+                onPress={reloadViewer}
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reload')}</Text>
               </Button>

@@ -26,8 +26,10 @@ import {
   createPdfRangeBridge,
   formatByteSize,
   isPdfFileName,
+  MAX_BRIDGE_REQUEST_BYTES,
   MAX_RANGE_CHUNK_BYTES,
   parsePdfHeaderVersion,
+  parseViewerInboundMessage,
   planByteRangeSlices,
 } from '../app/viewers/pdfTransport.ts';
 
@@ -53,6 +55,12 @@ test('planByteRangeSlices splits oversized requests into <= 256 KiB chunks and h
 
   // Clamps to totalBytes at EOF.
   assert.deepEqual(planByteRangeSlices(900, 500, 1000), [{ offset: 900, limit: 100 }]);
+
+  // Safe integer boundary near Number.MAX_SAFE_INTEGER avoids offset + limit rounding overflow.
+  const nearMax = Number.MAX_SAFE_INTEGER;
+  assert.deepEqual(planByteRangeSlices(nearMax - 100, 1000, nearMax), [
+    { offset: nearMax - 100, limit: 100 },
+  ]);
 
   // Rejects invalid bounds cleanly.
   assert.deepEqual(planByteRangeSlices(-1, 100, 1000), []);
@@ -240,6 +248,101 @@ test('buildWebPdfShellHtml emits strict offline CSP with zero inline scripts and
     assert.match(match[1], /\bsrc="/);
     assert.equal(match[2].trim(), '');
   }
+  assert.ok(html.includes('<meta name="maka-host-origin" content="https://maka.local:8443">'));
+  // IPv6 loopback origin is accepted cleanly.
+  assert.ok(
+    buildWebPdfShellHtml('http://[::1]:8080').includes('http://[::1]:8080/pdf-viewer/viewer.js'),
+  );
+  // Rejects CSP injection delimiters, credentials, paths, bad ports, and non-HTTP schemes.
+  assert.throws(() => buildWebPdfShellHtml('https://maka.local;script-src'));
+  assert.throws(() => buildWebPdfShellHtml('https://maka.local,evil.test'));
+  assert.throws(() => buildWebPdfShellHtml('https://user:pass@maka.local'));
+  assert.throws(() => buildWebPdfShellHtml('https://maka.local/subpath'));
+  assert.throws(() => buildWebPdfShellHtml('https://maka.local:99999'));
   assert.throws(() => buildWebPdfShellHtml('javascript:alert(1)'));
   assert.throws(() => buildWebPdfShellHtml('file:///etc/passwd'));
+});
+
+test('createPdfRangeBridge rejects oversized single range_request before allocating or calling RPC', async () => {
+  const replies = [];
+  let rpcCalls = 0;
+  const bridge = createPdfRangeBridge({
+    docId: 4,
+    version: 'v1',
+    totalBytes: 1024 * 1024 * 1024,
+    initialChunkBase64: '',
+    readRange: async () => {
+      rpcCalls += 1;
+      throw new Error('must not be called');
+    },
+    postReply: (reply) => replies.push(reply),
+  });
+
+  await bridge.handleRangeRequest({
+    type: 'range_request',
+    docId: 4,
+    requestId: 9,
+    offset: 0,
+    limit: MAX_BRIDGE_REQUEST_BYTES + 1,
+  });
+  assert.equal(rpcCalls, 0);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].type, 'range_error');
+  assert.equal(replies[0].code, 'load_failed');
+});
+
+test('parseViewerInboundMessage validates message types, bounds, and enums strictly', () => {
+  assert.deepEqual(parseViewerInboundMessage(JSON.stringify({ type: 'ready' })), { type: 'ready' });
+  assert.deepEqual(
+    parseViewerInboundMessage(
+      JSON.stringify({
+        type: 'loaded',
+        docId: 1,
+        pageCount: 10,
+        currentPage: 2,
+        scale: 1.25,
+        zoomMode: 'fit-width',
+      }),
+    ),
+    {
+      type: 'loaded',
+      docId: 1,
+      pageCount: 10,
+      currentPage: 2,
+      scale: 1.25,
+      zoomMode: 'fit-width',
+    },
+  );
+  // Reject malformed JSON, out-of-range page, NaN/zero scale, unknown error code, invalid range_request.
+  assert.equal(parseViewerInboundMessage('{bad json'), null);
+  assert.equal(parseViewerInboundMessage(JSON.stringify({ type: 'unknown' })), null);
+  assert.equal(
+    parseViewerInboundMessage(
+      JSON.stringify({ type: 'page_change', docId: 1, currentPage: 5, pageCount: 3 }),
+    ),
+    null,
+  );
+  assert.equal(
+    parseViewerInboundMessage(
+      JSON.stringify({ type: 'scale_change', docId: 1, scale: 0, zoomMode: 'custom' }),
+    ),
+    null,
+  );
+  assert.equal(
+    parseViewerInboundMessage(
+      JSON.stringify({ type: 'error', docId: 1, code: 'xss', message: 'boom' }),
+    ),
+    null,
+  );
+  assert.equal(
+    parseViewerInboundMessage(
+      JSON.stringify({ type: 'range_request', docId: 1, requestId: 1, offset: -5, limit: 10 }),
+    ),
+    null,
+  );
+  const longError = parseViewerInboundMessage(
+    JSON.stringify({ type: 'error', docId: 2, code: 'invalid', message: 'x'.repeat(1000) }),
+  );
+  assert.equal(longError?.type, 'error');
+  assert.equal(longError.message.length, 512);
 });

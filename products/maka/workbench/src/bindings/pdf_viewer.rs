@@ -30,6 +30,7 @@ use uuid::Uuid;
 const PDF_VIEWER_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
 const MAX_REQUEST_HEAD_BYTES: usize = 8 * 1024;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
 struct EmbeddedAssets {
     index_html: Vec<u8>,
@@ -93,7 +94,10 @@ impl LoopbackServer {
     }
 
     pub(super) async fn serve(self, cancel: CancellationToken) {
-        let assets = embedded_assets();
+        // Offload first-use zstd decompression (~2 MiB) off Tokio async worker threads.
+        let Ok(assets) = tokio::task::spawn_blocking(embedded_assets).await else {
+            return;
+        };
         let prefix = Arc::<str>::from(format!("/v/{}/", self.token));
         loop {
             let accepted = tokio::select! {
@@ -101,7 +105,11 @@ impl LoopbackServer {
                 res = self.listener.accept() => res,
             };
             let Ok((stream, _peer)) = accepted else {
-                continue;
+                // Avoid a 100% CPU spin on transient EMFILE/ENFILE exhaustion.
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                }
             };
             let assets = assets.clone();
             let prefix = prefix.clone();
@@ -285,7 +293,6 @@ mod tests {
 
         let client = reqwest::Client::new();
 
-        // Valid tokenized index.html returns 200 with strict offline CSP.
         let ok = client.get(&url).send().await.unwrap();
         assert_eq!(ok.status(), reqwest::StatusCode::OK);
         let csp = ok
@@ -302,7 +309,6 @@ mod tests {
         let html = ok.text().await.unwrap();
         assert!(html.contains("./viewer.js"));
 
-        // Valid tokenized worker asset serves JavaScript.
         let worker_url = url.replace("index.html", "pdf.worker.mjs");
         let worker = client.get(&worker_url).send().await.unwrap();
         assert_eq!(worker.status(), reqwest::StatusCode::OK);
@@ -312,7 +318,6 @@ mod tests {
         );
         assert!(worker.bytes().await.unwrap().len() > 10_000);
 
-        // Wrong token or unknown path is rejected with 404.
         let bad_token = client
             .get(format!("http://127.0.0.1:{port}/v/wrongtoken/index.html"))
             .send()
@@ -330,11 +335,9 @@ mod tests {
             .unwrap();
         assert_eq!(traversal.status(), reqwest::StatusCode::NOT_FOUND);
 
-        // Non-GET/HEAD methods are rejected with 405.
         let post = client.post(&url).send().await.unwrap();
         assert_eq!(post.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
 
-        // Cancelling the token shuts down the accept loop cleanly.
         cancel.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(2), handle)
             .await

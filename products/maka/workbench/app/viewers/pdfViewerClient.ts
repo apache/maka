@@ -117,9 +117,7 @@ type PageRecord = {
 
 type SearchMatch = {
   pageNumber: number;
-  spanIndex: number;
-  start: number;
-  end: number;
+  occurrenceInPage: number;
 };
 
 const MIN_SCALE = 0.25;
@@ -261,6 +259,7 @@ const container = document.getElementById('viewer-container') as HTMLDivElement;
 const pagesRoot = document.getElementById('pages') as HTMLDivElement;
 
 let activeDocId = 0;
+let openSeq = 0;
 let loadingTask: PDFDocumentLoadingTask | null = null;
 let pdfDoc: PDFDocumentProxy | null = null;
 let transport: BridgeRangeTransport | null = null;
@@ -423,10 +422,10 @@ function classifyPdfError(err: unknown): {
 }
 
 function applyHighlightsToPage(record: PageRecord): void {
-  const spans = Array.from(record.textLayerDiv.querySelectorAll('span'));
-  if (!spans.length) return;
+  const allSpans = Array.from(record.textLayerDiv.querySelectorAll('span:not(.markedContent)'));
+  if (!allSpans.length) return;
 
-  for (const span of spans) {
+  for (const span of allSpans) {
     if (span.dataset.rawText !== undefined) {
       span.textContent = span.dataset.rawText;
       delete span.dataset.rawText;
@@ -434,35 +433,38 @@ function applyHighlightsToPage(record: PageRecord): void {
   }
 
   if (!searchQuery || !searchMatches.length) return;
-  const pageMatches = searchMatches
-    .map((m, globalIndex) => ({ ...m, globalIndex }))
-    .filter((m) => m.pageNumber === record.pageNumber);
-  if (!pageMatches.length) return;
+  const activeMatch = activeMatchIndex >= 0 ? searchMatches[activeMatchIndex] : undefined;
+  const activeOccurrenceInPage =
+    activeMatch && activeMatch.pageNumber === record.pageNumber ? activeMatch.occurrenceInPage : -1;
+  const needle = searchQuery.toLowerCase();
+  if (!needle) return;
 
-  const bySpan = new Map<number, Array<{ start: number; end: number; globalIndex: number }>>();
-  for (const m of pageMatches) {
-    const list = bySpan.get(m.spanIndex) ?? [];
-    list.push({ start: m.start, end: m.end, globalIndex: m.globalIndex });
-    bySpan.set(m.spanIndex, list);
-  }
-
-  for (const [spanIndex, ranges] of bySpan) {
-    const span = spans[spanIndex];
-    if (!span) continue;
+  // Match against rendered leaf text spans directly rather than getTextContent() item indices,
+  // because PDF.js v5 inserts .markedContent wrapper spans and omits empty items.
+  let occurrenceCursor = 0;
+  for (const span of allSpans) {
+    if (span.childElementCount > 0) continue;
     const raw = span.textContent ?? '';
+    if (!raw) continue;
+    const hay = raw.toLowerCase();
+    let idx = hay.indexOf(needle, 0);
+    if (idx === -1) continue;
+
     span.dataset.rawText = raw;
     const frag = document.createDocumentFragment();
     let cursor = 0;
-    for (const r of ranges) {
-      if (r.start > cursor) {
-        frag.appendChild(document.createTextNode(raw.slice(cursor, r.start)));
+    while (idx !== -1) {
+      if (idx > cursor) {
+        frag.appendChild(document.createTextNode(raw.slice(cursor, idx)));
       }
       const mark = document.createElement('mark');
       mark.className =
-        r.globalIndex === activeMatchIndex ? 'pdf-match pdf-match-active' : 'pdf-match';
-      mark.textContent = raw.slice(r.start, r.end);
+        occurrenceCursor === activeOccurrenceInPage ? 'pdf-match pdf-match-active' : 'pdf-match';
+      mark.textContent = raw.slice(idx, idx + needle.length);
       frag.appendChild(mark);
-      cursor = r.end;
+      occurrenceCursor += 1;
+      cursor = idx + needle.length;
+      idx = hay.indexOf(needle, cursor);
     }
     if (cursor < raw.length) {
       frag.appendChild(document.createTextNode(raw.slice(cursor)));
@@ -741,16 +743,18 @@ async function runSearch(query: string): Promise<void> {
       continue;
     }
     if (gen !== searchGeneration || docId !== activeDocId) return;
+    let occurrenceInPage = 0;
     for (let s = 0; s < spanTexts.length; s += 1) {
-      const hay = spanTexts[s].toLowerCase();
+      const text = spanTexts[s];
+      if (!text) continue;
+      const hay = text.toLowerCase();
       let idx = 0;
       while ((idx = hay.indexOf(needle, idx)) !== -1) {
         matches.push({
           pageNumber: p,
-          spanIndex: s,
-          start: idx,
-          end: idx + needle.length,
+          occurrenceInPage,
         });
+        occurrenceInPage += 1;
         idx += needle.length;
       }
     }
@@ -794,8 +798,10 @@ async function openDocument(
   initialChunkBase64: string,
   theme?: ThemePalette,
 ): Promise<void> {
-  await disposeActiveDocument();
+  const seq = (openSeq += 1);
   activeDocId = docId;
+  await disposeActiveDocument();
+  if (seq !== openSeq || docId !== activeDocId) return;
   if (theme) applyTheme(theme);
 
   if (totalBytes <= 0) {
@@ -991,15 +997,141 @@ container.addEventListener(
   { passive: false },
 );
 
-window.addEventListener('message', (event) => {
-  if (typeof event.data !== 'string') return;
-  let parsed: HostToViewerMessage;
-  try {
-    parsed = JSON.parse(event.data) as HostToViewerMessage;
-  } catch {
-    return;
+const expectedHostOrigin =
+  document.querySelector<HTMLMetaElement>('meta[name="maka-host-origin"]')?.content ?? '';
+
+function isTrustedHostEvent(event: MessageEvent): boolean {
+  if (window.parent !== window) {
+    if (event.source !== window.parent) return false;
+    if (expectedHostOrigin && event.origin !== expectedHostOrigin) return false;
+    return true;
   }
-  if (!parsed || typeof parsed !== 'object') return;
+  // Desktop WebViews deliver postMessage via synthetic window.dispatchEvent(new MessageEvent(...)),
+  // which has source === null and origin === ''.
+  return event.source === null && event.origin === '';
+}
+
+function isValidThemePalette(value: unknown): value is ThemePalette {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const p = value as Record<string, unknown>;
+  return (
+    typeof p.background === 'string' &&
+    typeof p.surface === 'string' &&
+    typeof p.text === 'string' &&
+    typeof p.muted === 'string' &&
+    typeof p.border === 'string' &&
+    typeof p.accent === 'string' &&
+    typeof p.selection === 'string' &&
+    typeof p.isDark === 'boolean'
+  );
+}
+
+function parseHostMessage(raw: string): HostToViewerMessage | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const msg = parsed as Record<string, unknown>;
+  switch (msg.type) {
+    case 'open':
+      if (
+        typeof msg.docId !== 'number' ||
+        !Number.isSafeInteger(msg.docId) ||
+        msg.docId < 1 ||
+        typeof msg.totalBytes !== 'number' ||
+        !Number.isSafeInteger(msg.totalBytes) ||
+        msg.totalBytes < 0 ||
+        typeof msg.initialChunkBase64 !== 'string' ||
+        (msg.theme !== undefined && !isValidThemePalette(msg.theme))
+      ) {
+        return null;
+      }
+      return {
+        type: 'open',
+        docId: msg.docId,
+        totalBytes: msg.totalBytes,
+        initialChunkBase64: msg.initialChunkBase64,
+        theme: msg.theme,
+      };
+    case 'range_response':
+      if (
+        typeof msg.docId !== 'number' ||
+        !Number.isSafeInteger(msg.docId) ||
+        msg.docId < 1 ||
+        typeof msg.requestId !== 'number' ||
+        !Number.isSafeInteger(msg.requestId) ||
+        msg.requestId < 1 ||
+        typeof msg.dataBase64 !== 'string'
+      ) {
+        return null;
+      }
+      return {
+        type: 'range_response',
+        docId: msg.docId,
+        requestId: msg.requestId,
+        dataBase64: msg.dataBase64,
+      };
+    case 'range_error':
+      if (
+        typeof msg.docId !== 'number' ||
+        !Number.isSafeInteger(msg.docId) ||
+        msg.docId < 1 ||
+        typeof msg.requestId !== 'number' ||
+        !Number.isSafeInteger(msg.requestId) ||
+        msg.requestId < 1 ||
+        (msg.code !== 'version_mismatch' &&
+          msg.code !== 'absent' &&
+          msg.code !== 'unsupported' &&
+          msg.code !== 'load_failed') ||
+        typeof msg.message !== 'string'
+      ) {
+        return null;
+      }
+      return {
+        type: 'range_error',
+        docId: msg.docId,
+        requestId: msg.requestId,
+        code: msg.code,
+        message: msg.message,
+      };
+    case 'theme':
+      if (!isValidThemePalette(msg.palette)) return null;
+      return { type: 'theme', palette: msg.palette };
+    case 'goto_page':
+      if (typeof msg.page !== 'number' || !Number.isSafeInteger(msg.page) || msg.page < 1) {
+        return null;
+      }
+      return { type: 'goto_page', page: msg.page };
+    case 'zoom':
+      if (
+        (msg.mode !== 'fit-width' && msg.mode !== 'custom') ||
+        (msg.scale !== undefined && (typeof msg.scale !== 'number' || !Number.isFinite(msg.scale)))
+      ) {
+        return null;
+      }
+      return { type: 'zoom', mode: msg.mode, scale: msg.scale };
+    case 'search':
+      if (typeof msg.query !== 'string') return null;
+      return { type: 'search', query: msg.query };
+    case 'search_navigate':
+      if (msg.direction !== 'next' && msg.direction !== 'prev') return null;
+      return { type: 'search_navigate', direction: msg.direction };
+    case 'search_clear':
+      return { type: 'search_clear' };
+    case 'dispose':
+      return { type: 'dispose' };
+    default:
+      return null;
+  }
+}
+
+window.addEventListener('message', (event) => {
+  if (!isTrustedHostEvent(event) || typeof event.data !== 'string') return;
+  const parsed = parseHostMessage(event.data);
+  if (!parsed) return;
   switch (parsed.type) {
     case 'open':
       void openDocument(parsed.docId, parsed.totalBytes, parsed.initialChunkBase64, parsed.theme);
@@ -1033,6 +1165,7 @@ window.addEventListener('message', (event) => {
       void runSearch('');
       break;
     case 'dispose':
+      openSeq += 1;
       activeDocId = 0;
       void disposeActiveDocument();
       break;
@@ -1040,6 +1173,7 @@ window.addEventListener('message', (event) => {
 });
 
 window.addEventListener('pagehide', () => {
+  openSeq += 1;
   activeDocId = 0;
   void disposeActiveDocument();
 });
