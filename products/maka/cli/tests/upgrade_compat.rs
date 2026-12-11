@@ -1685,6 +1685,9 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "agent_memory_run_termination",
                     "agent_usage_call_session_time",
                 ] {
+                    if dropped == "agent_session_history_run_fk" && versions.contains(&93) {
+                        continue;
+                    }
                     let present: bool = conn
                         .query_row(
                             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
@@ -1707,9 +1710,17 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     assert!(exists, "v63 must add contents.{col} on {rel}");
                 }
                 let has_packs = versions.contains(&91);
+                let has_loose = versions.contains(&94);
                 let invalid_rows: i64 = conn
                     .query_row(
-                        if has_packs {
+                        if has_loose {
+                            "SELECT COUNT(*) FROM contents
+                             WHERE encoding NOT IN (0, 1, 2, 3, 4, 5)
+                                OR (encoding = 0 AND (logical_bytes IS NOT NULL OR pack_id IS NOT NULL OR loose_id IS NOT NULL))
+                                OR (encoding IN (1, 2, 3) AND (logical_bytes IS NULL OR logical_bytes < 0 OR pack_id IS NOT NULL OR loose_id IS NOT NULL))
+                                OR (encoding = 4 AND (logical_bytes IS NULL OR logical_bytes < 0 OR pack_id IS NULL OR loose_id IS NOT NULL OR length(payload) != 20))
+                                OR (encoding = 5 AND (logical_bytes IS NULL OR logical_bytes < 0 OR pack_id IS NOT NULL OR loose_id IS NULL OR length(payload) != 8))"
+                        } else if has_packs {
                             "SELECT COUNT(*) FROM contents
                              WHERE encoding NOT IN (0, 1, 2, 3, 4)
                                 OR (encoding = 0 AND (logical_bytes IS NOT NULL OR pack_id IS NOT NULL))
@@ -1756,6 +1767,28 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         |row| row.get(0),
                     )
                     .unwrap();
+                if has_loose {
+                    let loose_decoded_ok: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents
+                             WHERE encoding = 5
+                               AND length(maka_content_bytes(payload, encoding)) = logical_bytes",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let loose_total: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents WHERE encoding = 5",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        loose_decoded_ok, loose_total,
+                        "v94 loose_contents rows must decode to exact logical_bytes on {rel}"
+                    );
+                }
                 assert_eq!(
                     dict_decoded_ok, dict_total,
                     "v63 dictionary-compressed (encoding=3) rows must decode to logical_bytes on {rel}"
@@ -1789,6 +1822,9 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "agent_facts_diagnostics_tail",
                     "agent_session_history_session",
                 ] {
+                    if dropped == "agent_session_history_session" && versions.contains(&93) {
+                        continue;
+                    }
                     let exists: bool = conn
                         .query_row(
                             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",
@@ -1834,6 +1870,59 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 assert_eq!(
                     bad_usage_origins, 0,
                     "v90 agent_usage_calls.origin_json decode invariant violated on {rel}"
+                );
+            }
+            if has_runs > 0 && versions.contains(&93) {
+                for (index_name, expected_col) in [
+                    ("agent_session_history_session", "namespace_id"),
+                    ("agent_session_history_run_fk", "run"),
+                ] {
+                    let cols: Vec<String> = conn
+                        .prepare(&format!("PRAGMA index_info('{index_name}')"))
+                        .unwrap()
+                        .query_map([], |row| row.get::<_, String>(2))
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap();
+                    assert_eq!(
+                        cols,
+                        vec![expected_col.to_string()],
+                        "v93 must restore {index_name}({expected_col}) on {rel}"
+                    );
+                }
+            }
+            if versions.contains(&94) {
+                let has_loose_table: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='loose_contents')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    has_loose_table,
+                    "v94 must create loose_contents table on {rel}"
+                );
+                let has_loose_idx: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='contents_loose_id')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    has_loose_idx,
+                    "v94 must create contents_loose_id index on {rel}"
+                );
+                let fk_violations: i64 = conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .query_map([], |_| Ok(()))
+                    .unwrap()
+                    .count() as i64;
+                assert_eq!(
+                    fk_violations, 0,
+                    "v94 foreign key integrity violated on {rel}"
                 );
             }
             if has_runs > 0 && versions.contains(&92) {
@@ -1973,9 +2062,20 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 if has_contents {
                     let mismatched: i64 = conn
                         .query_row(
-                            "SELECT COUNT(*) FROM contents c
-                             LEFT JOIN content_payload_sizes s ON s.id = c.id
-                             WHERE s.payload_bytes IS NULL OR s.payload_bytes != length(c.payload)",
+                            if versions.contains(&94) {
+                                "SELECT COUNT(*) FROM contents c
+                                 LEFT JOIN content_payload_sizes s ON s.id = c.id
+                                 WHERE s.payload_bytes IS NULL
+                                    OR s.payload_bytes != CASE
+                                        WHEN c.encoding = 5 AND c.loose_id IS NOT NULL
+                                        THEN (SELECT length(l.payload) FROM loose_contents l WHERE l.id = c.loose_id)
+                                        ELSE length(c.payload)
+                                    END"
+                            } else {
+                                "SELECT COUNT(*) FROM contents c
+                                 LEFT JOIN content_payload_sizes s ON s.id = c.id
+                                 WHERE s.payload_bytes IS NULL OR s.payload_bytes != length(c.payload)"
+                            },
                             [],
                             |row| row.get(0),
                         )
@@ -4754,9 +4854,13 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                         "SELECT COUNT(*)
                          FROM agent_content_pins p
                          JOIN contents c ON c.id = p.content_id
+                         LEFT JOIN loose_contents l ON l.id = c.loose_id
                          WHERE p.run = ?1
                            AND c.id > ?2
-                           AND c.encoding IN (1, 2, 3)
+                           AND (
+                               c.encoding IN (1, 2, 3, 4)
+                               OR (c.encoding = 5 AND l.inner_encoding IN (1, 2, 3))
+                           )
                            AND c.logical_bytes IS NOT NULL",
                         rusqlite::params![&continuation_run_id, max_id_before],
                         |r| r.get(0),

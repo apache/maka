@@ -1385,9 +1385,7 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
               </Text>
               <SettingsButton
                 label={tr('Compact database')}
-                disabled={
-                  owner.busy() || (dbReclaimable() === 0 && details().pendingContentReleases === 0)
-                }
+                disabled={owner.busy()}
                 onPress={owner.compactDatabase}
               />
             </View>

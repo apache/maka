@@ -109,6 +109,7 @@ export interface DiscordSettingsStore {
   readonly chatScopeDraft: Signal<DiscordChatScope>;
   readonly confirmRemoveId: Signal<string | null>;
   isDirty(): boolean;
+  canTestForm(): boolean;
   discardDraft(): void;
   startEdit(account: DiscordChannelAccount): void;
   load(silent?: boolean): Promise<void>;
@@ -229,6 +230,68 @@ export function createDiscordSettingsStore(
       chatScopeDraft() !== baseScope ||
       botTokenDraft().trim().length > 0
     );
+  };
+
+  const validateFormTestRequest = ():
+    | {
+        ok: true;
+        input: {
+          botToken: string | null;
+          accountId: string | null;
+          generation: number | null;
+          apiBaseUrl: string | null;
+        };
+        targetAccountId: string | null;
+        usedStoredCredential: boolean;
+      }
+    | { ok: false; errorKey: DiscordMessageKey | null } => {
+    const rawApiUrl = apiBaseUrlDraft().trim();
+    let normalizedDraftUrl: string = DEFAULT_DISCORD_API_BASE_URL;
+    if (rawApiUrl.length > 0) {
+      try {
+        normalizedDraftUrl = validateApiBaseUrl(rawApiUrl);
+      } catch {
+        return { ok: false, errorKey: 'error.invalidApiBaseUrl' };
+      }
+    }
+    const existing = findEditingAccount();
+    const rawToken = botTokenDraft().trim();
+    if (!rawToken) {
+      if (!existing || !existing.credentialConfigured) {
+        return { ok: false, errorKey: 'error.tokenRequired' };
+      }
+      if (!existing.enabled) {
+        return { ok: false, errorKey: null };
+      }
+      const savedRaw = accountApiBaseUrl(existing);
+      let normalizedSavedUrl: string = DEFAULT_DISCORD_API_BASE_URL;
+      if (savedRaw.length > 0) {
+        try {
+          normalizedSavedUrl = validateApiBaseUrl(savedRaw);
+        } catch {
+          return { ok: false, errorKey: 'error.invalidApiBaseUrl' };
+        }
+      }
+      if (normalizedDraftUrl !== normalizedSavedUrl) {
+        return { ok: false, errorKey: 'error.tokenRequired' };
+      }
+    }
+    return {
+      ok: true,
+      targetAccountId: existing?.id ?? null,
+      usedStoredCredential: !rawToken && Boolean(existing?.credentialConfigured),
+      input: {
+        botToken: rawToken || null,
+        accountId: existing?.id ?? null,
+        generation: existing?.generation ?? null,
+        apiBaseUrl: rawApiUrl || null,
+      },
+    };
+  };
+
+  const canTestForm = (): boolean => {
+    if (busy() || testing()) return false;
+    return validateFormTestRequest().ok;
   };
 
   const discardDraft = (): void => {
@@ -427,7 +490,7 @@ export function createDiscordSettingsStore(
   };
 
   const testConnection = async (account?: DiscordChannelAccount): Promise<void> => {
-    if (testing() || disposed) return;
+    if (busy() || testing() || disposed) return;
     if (!discord) {
       errorKey.set('error.serviceUnavailable');
       return;
@@ -456,29 +519,14 @@ export function createDiscordSettingsStore(
         apiBaseUrl: accountApiBaseUrl(account) || null,
       };
     } else {
-      const rawApiUrl = apiBaseUrlDraft().trim();
-      if (rawApiUrl.length > 0) {
-        try {
-          validateApiBaseUrl(rawApiUrl);
-        } catch {
-          errorKey.set('error.invalidApiBaseUrl');
-          return;
-        }
-      }
-      const existing = findEditingAccount();
-      const rawToken = botTokenDraft().trim();
-      if (!rawToken && (!existing || !existing.credentialConfigured)) {
-        errorKey.set('error.tokenRequired');
+      const validated = validateFormTestRequest();
+      if (!validated.ok) {
+        if (validated.errorKey) errorKey.set(validated.errorKey);
         return;
       }
-      targetAccountId = existing?.id ?? null;
-      usedStoredCredential = !rawToken && Boolean(existing?.credentialConfigured);
-      input = {
-        botToken: rawToken || null,
-        accountId: existing?.id ?? null,
-        generation: existing?.generation ?? null,
-        apiBaseUrl: rawApiUrl || null,
-      };
+      targetAccountId = validated.targetAccountId;
+      usedStoredCredential = validated.usedStoredCredential;
+      input = validated.input;
     }
 
     testing.set(true);
@@ -698,6 +746,7 @@ export function createDiscordSettingsStore(
     chatScopeDraft,
     confirmRemoveId,
     isDirty,
+    canTestForm,
     discardDraft,
     startEdit,
     load,

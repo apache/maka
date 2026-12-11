@@ -3938,6 +3938,9 @@ pub(super) fn rebuild_session_rows(
 /// Fast read-only check: returns true when a session has authoritative
 /// session-history facts past its durable `agent_recall_heads` watermark
 /// (bounded by `through` when provided), or has an out-of-range watermark.
+pub(crate) const NEEDS_CATCH_UP_LATEST_SQL: &str =
+    "SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?";
+
 pub(crate) fn needs_catch_up_session(
     c: &Connection,
     owner: &str,
@@ -3948,7 +3951,7 @@ pub(crate) fn needs_catch_up_session(
         return Ok(false);
     };
     let latest: Option<i64> = c
-        .prepare_cached("SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?")?
+        .prepare_cached(NEEDS_CATCH_UP_LATEST_SQL)?
         .query_row([ns_id], |r| r.get(0))?;
     let Some(latest) = latest else {
         return Ok(false);
