@@ -18,7 +18,8 @@
  */
 
 use super::{
-    ActiveCountdown, Controller, IdleProbeFn, RuntimeHooks, Status, can_background_recheck,
+    ActiveCountdown, Controller, IdleProbeFn, ReleaseNotesFetchFn, RuntimeHooks, Status,
+    can_background_recheck,
     prefs::{
         DEFAULT_SCHEDULED_RESTART_TIME, PREFERENCES_FILE, PreferencesStore, UpdaterPreferences,
         UpdaterPreferencesPatch, parse_hh_mm,
@@ -155,6 +156,7 @@ impl TestHarness {
         let hooks = RuntimeHooks {
             clock: Arc::clone(&clock) as Arc<dyn WallClock>,
             is_host_idle,
+            fetch_release_notes: Arc::new(|_info, _version| Box::pin(async { Ok(None) })),
             countdown_duration: COUNTDOWN_DURATION,
         };
         let controller = Controller::build(
@@ -1076,6 +1078,22 @@ fn build_controller_in(
     version: &str,
     channel: Channel,
 ) -> Arc<Controller> {
+    build_controller_with_notes_fetch(
+        root,
+        data_dir,
+        version,
+        channel,
+        Arc::new(|_info, _version| Box::pin(async { Ok(None) })),
+    )
+}
+
+fn build_controller_with_notes_fetch(
+    root: &std::path::Path,
+    data_dir: &std::path::Path,
+    version: &str,
+    channel: Channel,
+    fetch_release_notes: ReleaseNotesFetchFn,
+) -> Arc<Controller> {
     let clock = FakeClock::new(LocalWallTime::from_ymd_hms(2026, 4, 15, 10, 0, 0));
     let is_host_idle: IdleProbeFn = Arc::new(|_endpoint, _epoch| Box::pin(async { Ok(true) }));
     let (_host_tx, host_rx) = watch::channel((root.join("host.sock"), Uuid::new_v4()));
@@ -1084,6 +1102,7 @@ fn build_controller_in(
     let hooks = RuntimeHooks {
         clock,
         is_host_idle,
+        fetch_release_notes,
         countdown_duration: COUNTDOWN_DURATION,
     };
     Controller::build(
@@ -1156,12 +1175,98 @@ async fn whats_new_lifecycle_covers_first_install_upgrade_precached_notes_dismis
         Some("## Highlights\n- Channels integration\n- Faster startup")
     );
 
-    // Downgrade to 0.3.5 stays silent and preserves the 0.4.0 high-water mark.
+    // Downgrade to 0.3.5 stays silent and preserves the 0.4.0 high-water mark even if dismissed.
     let downgrade = build_controller_in(dir.path(), &data_dir, "0.3.5", Channel::Release);
     assert!(!downgrade.snapshot().whats_new.should_present);
     assert_eq!(downgrade.snapshot().whats_new.previous_version, None);
+    downgrade.dismiss_whats_new().await.unwrap();
     let store = PreferencesStore::load(&data_dir);
     assert_eq!(store.last_seen_version(), Some("0.4.0"));
+}
+
+#[tokio::test]
+async fn load_release_notes_deduplicates_concurrent_fetches_and_respects_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("client");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release_gate_ref = Arc::clone(&release_gate);
+    let started_ref = Arc::clone(&started);
+
+    let controller = build_controller_with_notes_fetch(
+        dir.path(),
+        &data_dir,
+        "0.4.0",
+        Channel::Release,
+        Arc::new(move |_info, version| {
+            let calls = Arc::clone(&calls_ref);
+            let gate = Arc::clone(&release_gate_ref);
+            let started = Arc::clone(&started_ref);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                gate.notified().await;
+                Ok(Some(maka_updater::FetchedReleaseNotes {
+                    version,
+                    notes: "## Highlights\n- Single-flight notes".into(),
+                    url: Some("https://github.com/apache/maka/releases/tag/v0.4.0".into()),
+                }))
+            })
+        }),
+    );
+
+    let c1 = Arc::clone(&controller);
+    let c2 = Arc::clone(&controller);
+    let t1 = tokio::spawn(async move { c1.load_release_notes().await });
+    started.notified().await;
+    let t2 = tokio::spawn(async move { c2.load_release_notes().await });
+    tokio::task::yield_now().await;
+    release_gate.notify_waiters();
+
+    let s1 = t1.await.unwrap().unwrap();
+    let s2 = t2.await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        s1.whats_new.notes.as_deref(),
+        Some("## Highlights\n- Single-flight notes")
+    );
+    assert_eq!(s1.whats_new.notes, s2.whats_new.notes);
+
+    // Shutdown cancels an in-flight notes fetch without stalling or overwriting notes.
+    let dir2 = tempfile::tempdir().unwrap();
+    let data_dir2 = dir2.path().join("client");
+    std::fs::create_dir_all(&data_dir2).unwrap();
+    let started2 = Arc::new(tokio::sync::Notify::new());
+    let started2_ref = Arc::clone(&started2);
+    let controller2 = build_controller_with_notes_fetch(
+        dir2.path(),
+        &data_dir2,
+        "0.5.0",
+        Channel::Release,
+        Arc::new(move |_info, _version| {
+            let started = Arc::clone(&started2_ref);
+            Box::pin(async move {
+                started.notify_one();
+                std::future::pending::<Result<Option<maka_updater::FetchedReleaseNotes>, String>>()
+                    .await
+            })
+        }),
+    );
+
+    let c3 = Arc::clone(&controller2);
+    let task = tokio::spawn(async move { c3.load_release_notes().await });
+    started2.notified().await;
+    controller2.shutdown.send_replace(true);
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("load_release_notes should exit promptly on shutdown")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.whats_new.notes, None);
 }
 
 #[tokio::test]

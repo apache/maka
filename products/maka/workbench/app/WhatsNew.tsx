@@ -65,10 +65,16 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
   const snap = () => controller.snapshot();
   const version = () => snap()?.currentVersion ?? '';
   const previousVersion = () => snap()?.previousVersion ?? null;
-  const sanitizedNotes = () => sanitizeReleaseNotesMarkdown(snap()?.notes);
-  const highlights = () => summarizeReleaseNotes(snap()?.notes, 2);
+  const routeOptions = () => ({
+    allowSystemPermissions: platform.os === 'macos' && platform.idiom !== 'terminal',
+  });
+  const sanitizedNotes = () => sanitizeReleaseNotesMarkdown(snap()?.notes, routeOptions());
+  const highlights = () =>
+    summarizeReleaseNotes(snap()?.notes, 2).map((text, index) => ({
+      id: `${index}:${text}`,
+      text,
+    }));
   const safeReleaseUrl = () => sanitizeWhatsNewExternalUrl(snap()?.releaseUrl);
-  const routeOptions = () => ({ isWeb: platform.os === 'web' });
   const actionLinks = () =>
     props.openSettings ? extractActionableSettingsLinks(snap()?.notes, routeOptions()) : [];
 
@@ -157,7 +163,7 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
             }
           >
             <View style={{ gap: 4 }}>
-              <Each of={highlights()} key={(item) => item}>
+              <Each of={highlights()} key={(item) => item.id}>
                 {(item) => (
                   <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
                     <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
@@ -167,7 +173,7 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
                         { numberOfLines: 1 },
                       ]}
                     >
-                      {item()}
+                      {item().text}
                     </Text>
                   </View>
                 )}
@@ -269,7 +275,7 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
                     html: false,
                     images: false,
                     math: false,
-                    alerts: true,
+                    alerts: false,
                     links: true,
                     preserveLineBreaks: true,
                   }}

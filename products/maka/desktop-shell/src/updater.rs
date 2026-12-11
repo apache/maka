@@ -31,7 +31,9 @@ use self::{
         ScheduleAction, SchedulerTracker, SystemWallClock, WallClock, active_window,
     },
 };
-use maka_updater::{AvailableUpdate, BuildInfo, Channel, Progress, StagedUpdate};
+use maka_updater::{
+    AvailableUpdate, BuildInfo, Channel, FetchedReleaseNotes, Progress, StagedUpdate,
+};
 use nsh_engine::{HostChannel, JsonValue};
 use serde::Serialize;
 use std::{
@@ -205,9 +207,20 @@ type IdleProbeFn = Arc<
         + Sync,
 >;
 
+type ReleaseNotesFetchFn = Arc<
+    dyn Fn(
+            BuildInfo,
+            String,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Option<FetchedReleaseNotes>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct RuntimeHooks {
     clock: Arc<dyn WallClock>,
     is_host_idle: IdleProbeFn,
+    fetch_release_notes: ReleaseNotesFetchFn,
     countdown_duration: Duration,
 }
 
@@ -218,6 +231,13 @@ impl RuntimeHooks {
             is_host_idle: Arc::new(|endpoint, epoch| {
                 Box::pin(async move {
                     maka_updater::is_host_idle(&endpoint, epoch)
+                        .await
+                        .map_err(|error| error.to_string())
+                })
+            }),
+            fetch_release_notes: Arc::new(|info, version| {
+                Box::pin(async move {
+                    maka_updater::fetch_release_notes(&info, &version)
                         .await
                         .map_err(|error| error.to_string())
                 })
@@ -329,6 +349,7 @@ pub(crate) struct Controller {
     prefs_notify: Arc<Notify>,
     scheduler_notify: Arc<Notify>,
     persist_lock: tokio::sync::Mutex<()>,
+    notes_fetch_lock: tokio::sync::Mutex<()>,
     downloads: Mutex<DownloadSlot>,
     state: Mutex<State>,
 }
@@ -413,6 +434,7 @@ impl Controller {
             prefs_notify: Arc::new(Notify::new()),
             scheduler_notify: Arc::new(Notify::new()),
             persist_lock: tokio::sync::Mutex::new(()),
+            notes_fetch_lock: tokio::sync::Mutex::new(()),
             downloads: Mutex::new(DownloadSlot {
                 closing: false,
                 active: None,
@@ -596,15 +618,35 @@ impl Controller {
 
     pub(crate) async fn load_release_notes(&self) -> Result<Snapshot, String> {
         let current = self.snapshot();
-        if current.whats_new.notes.is_some() || self.info.channel == Channel::Dev {
+        if *self.shutdown.borrow()
+            || current.whats_new.notes.is_some()
+            || self.info.channel == Channel::Dev
+        {
             return Ok(current);
         }
-        let fetched = maka_updater::fetch_release_notes(&self.info, &self.info.version)
-            .await
-            .map_err(|error| error.to_string())?;
+        let mut shutdown = self.shutdown.subscribe();
+        let _fetch_guard = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&closed| closed) => return Ok(self.snapshot()),
+            guard = self.notes_fetch_lock.lock() => guard,
+        };
+        let current = self.snapshot();
+        if *shutdown.borrow() || current.whats_new.notes.is_some() {
+            return Ok(current);
+        }
+        let fetch_future =
+            (self.hooks.fetch_release_notes)(self.info.clone(), self.info.version.clone());
+        let fetched = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&closed| closed) => return Ok(self.snapshot()),
+            result = fetch_future => result?,
+        };
         let Some(fetched) = fetched else {
             return Ok(self.snapshot());
         };
+        if *shutdown.borrow() {
+            return Ok(self.snapshot());
+        }
         self.cache_release_notes(&fetched.version, &fetched.notes, fetched.url.as_deref())
             .await
     }

@@ -268,7 +268,12 @@ impl PreferencesStore {
 
     pub(crate) fn plan_mark_version_seen(&self, version: &str) -> Option<PersistedUpdaterState> {
         let trimmed = version.trim();
-        if trimmed.is_empty() || self.state.last_seen_version.as_deref() == Some(trimmed) {
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self.state.last_seen_version.as_deref()
+            && maka_updater::compare_versions(existing, trimmed) != std::cmp::Ordering::Less
+        {
             return None;
         }
         let mut next = self.state.clone();

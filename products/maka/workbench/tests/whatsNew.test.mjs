@@ -20,97 +20,60 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  compareSemver,
-  createWhatsNewStorageStateMachine,
   extractActionableSettingsLinks,
-  isVersionUpgrade,
   parseSafeInternalSettingsRoute,
   resolveWhatsNewLink,
   sanitizeReleaseNotesMarkdown,
   sanitizeWhatsNewExternalUrl,
   summarizeReleaseNotes,
-  WHATS_NEW_STORAGE_LAST_SEEN_KEY,
 } from '../app/whatsNewCore.ts';
 
-function makeMemoryStorage() {
-  const map = new Map();
-  return {
-    map,
-    async getItem(key) {
-      return map.has(key) ? map.get(key) : null;
-    },
-    async setItem(key, value) {
-      map.set(key, value);
-    },
-  };
-}
-
-test('version upgrade detection handles SemVer, prereleases, same version, and downgrades', () => {
-  assert.equal(isVersionUpgrade(null, '0.3.0'), false);
-  assert.equal(isVersionUpgrade('0.3.0', '0.3.0'), false);
-  assert.equal(isVersionUpgrade('0.4.0', '0.3.9'), false);
-  assert.equal(isVersionUpgrade('0.3.0', '0.4.0'), true);
-  assert.equal(isVersionUpgrade('0.4.0-nightly.1', '0.4.0-nightly.2'), true);
-  assert.equal(isVersionUpgrade('0.4.0-nightly.2', '0.4.0'), true);
-  assert.equal(isVersionUpgrade('0.4.0', '0.4.0-nightly.3'), false);
-  assert.equal(compareSemver('invalid', '0.3.0'), null);
-});
-
-test('storage state machine stays silent on fresh install, presents once on upgrade with pre-cached notes, and resists downgrade', async () => {
-  const storage = makeMemoryStorage();
-
-  const fresh = createWhatsNewStorageStateMachine(storage, { currentVersion: '0.3.0' });
-  const first = await fresh.evaluateOnStartup();
-  assert.equal(first.shouldPresent, false);
-  assert.equal(first.previousVersion, null);
-  assert.equal(storage.map.get(WHATS_NEW_STORAGE_LAST_SEEN_KEY), '0.3.0');
-
-  await fresh.cacheReleaseNotes(
-    '0.4.0',
-    '## Highlights\n- New Channels support\n- Faster startup',
-    'https://github.com/apache/maka/releases/tag/v0.4.0',
-  );
-
-  const sameRestart = await fresh.evaluateOnStartup();
-  assert.equal(sameRestart.shouldPresent, false);
-
-  const upgraded = createWhatsNewStorageStateMachine(storage, { currentVersion: '0.4.0' });
-  const onUpgrade = await upgraded.evaluateOnStartup();
-  assert.equal(onUpgrade.shouldPresent, true);
-  assert.equal(onUpgrade.previousVersion, '0.3.0');
-  assert.equal(onUpgrade.notes, '## Highlights\n- New Channels support\n- Faster startup');
-  assert.equal(onUpgrade.releaseUrl, 'https://github.com/apache/maka/releases/tag/v0.4.0');
-
-  await upgraded.dismiss();
-  const afterDismiss = await upgraded.evaluateOnStartup();
-  assert.equal(afterDismiss.shouldPresent, false);
-  assert.equal(afterDismiss.notes, '## Highlights\n- New Channels support\n- Faster startup');
-
-  const downgrade = createWhatsNewStorageStateMachine(storage, { currentVersion: '0.3.5' });
-  const onDowngrade = await downgrade.evaluateOnStartup();
-  assert.equal(onDowngrade.shouldPresent, false);
-  assert.equal(storage.map.get(WHATS_NEW_STORAGE_LAST_SEEN_KEY), '0.4.0');
-});
-
-test('external URL and internal route filters strictly reject unsafe protocols and injections', () => {
+test('external URL filter strictly allows public HTTPS and rejects loopback, private, local, and malformed URLs', () => {
   assert.equal(
     sanitizeWhatsNewExternalUrl('https://github.com/apache/maka/releases/tag/v0.4.0'),
     'https://github.com/apache/maka/releases/tag/v0.4.0',
   );
-  assert.equal(sanitizeWhatsNewExternalUrl('http://github.com/apache/maka'), null);
-  assert.equal(sanitizeWhatsNewExternalUrl('javascript:alert(1)'), null);
-  assert.equal(sanitizeWhatsNewExternalUrl('file:///etc/passwd'), null);
-  assert.equal(sanitizeWhatsNewExternalUrl('data:text/html,<script>alert(1)</script>'), null);
-  assert.equal(sanitizeWhatsNewExternalUrl('https://user:pass@github.com/apache/maka'), null);
-  assert.equal(sanitizeWhatsNewExternalUrl(' https://github.com/apache/maka '), null);
+  for (const rejected of [
+    'http://github.com/apache/maka',
+    'javascript:alert(1)',
+    'file:///etc/passwd',
+    'data:text/html,<script>alert(1)</script>',
+    'https://user:pass@github.com/apache/maka',
+    ' https://github.com/apache/maka ',
+    'https://:443/foo',
+    'https://evil.com\\foo',
+    'https://localhost/releases',
+    'https://sub.localhost/releases',
+    'https://printer.local/releases',
+    'https://service.internal/releases',
+    'https://127.0.0.1/releases',
+    'https://[::1]/releases',
+    'https://[::ffff:127.0.0.1]/releases',
+    'https://169.254.169.254/latest/meta-data',
+    'https://10.0.0.1/secret',
+    'https://172.16.0.1/secret',
+    'https://192.168.1.1/secret',
+    'https://100.64.0.1/secret',
+    'https://[fd00::1]/secret',
+    'https://[fe80::1]/secret',
+  ]) {
+    assert.equal(sanitizeWhatsNewExternalUrl(rejected), null, rejected);
+  }
+});
 
+test('internal route filter enforces whitelist and platform-gated system-permissions', () => {
   assert.equal(parseSafeInternalSettingsRoute('maka-settings://channels'), 'channels');
+  assert.equal(parseSafeInternalSettingsRoute('maka-settings://system-permissions'), null);
   assert.equal(
-    parseSafeInternalSettingsRoute('maka-settings://system-permissions', { isWeb: true }),
+    parseSafeInternalSettingsRoute('maka-settings://system-permissions', {
+      allowSystemPermissions: false,
+    }),
     null,
   );
   assert.equal(
-    parseSafeInternalSettingsRoute('maka-settings://system-permissions', { isWeb: false }),
+    parseSafeInternalSettingsRoute('maka-settings://system-permissions', {
+      allowSystemPermissions: true,
+    }),
     'system-permissions',
   );
   assert.equal(parseSafeInternalSettingsRoute('maka-settings://../evil'), null);
@@ -124,35 +87,60 @@ test('external URL and internal route filters strictly reject unsafe protocols a
   assert.equal(resolveWhatsNewLink('javascript:void(0)'), null);
 });
 
-test('markdown sanitizer strips comments/images/unsafe links and extracts highlights & actionable settings routes', () => {
+test('markdown sanitizer blocks reference definitions, angle-bracket links, bare http autolinks, comments, and images', () => {
   const raw = [
     '<!-- release-notes-bot -->',
     '## What changed',
     '![tracker](https://tracker.invalid/pixel.png)',
+    '![ref-img][img1]',
     '- Connect Discord & Telegram in [Channels](maka-settings://channels) or [click](javascript:alert(1)).',
+    '- Angle bypass [xss](<javascript:alert(1)>) and <javascript:alert(2)> and <http://evil.example/x>.',
+    '- Ref bypass [evil][badref] and [safe][goodref] and bare http://insecure.example/test and https://127.0.0.1/admin.',
     '- Try updated [Quick Tools](https://github.com/apache/maka/releases/tag/v0.4.0) and message predictions.',
     '- Read [local](file:///etc/hosts) safely.',
+    '',
+    '[badref]: javascript:alert(1)',
+    '[badref2]: <http://evil.example/phish>',
+    '[goodref]: https://github.com/apache/maka/releases/tag/v0.4.0',
+    '[img1]: https://tracker.invalid/ref.png',
   ].join('\n');
 
-  const sanitized = sanitizeReleaseNotesMarkdown(raw);
+  const sanitized = sanitizeReleaseNotesMarkdown(raw, { allowSystemPermissions: false });
   assert.equal(sanitized.includes('release-notes-bot'), false);
-  assert.equal(sanitized.includes('tracker.invalid'), false);
-  assert.equal(sanitized.includes('javascript:'), false);
+  assert.equal(sanitized.includes('tracker.invalid/pixel.png'), false);
+  assert.equal(sanitized.includes('[badref]:'), false);
+  assert.equal(sanitized.includes('[badref2]:'), false);
+  assert.equal(sanitized.includes('](javascript:'), false);
+  assert.equal(sanitized.includes('](<javascript:'), false);
+  assert.equal(sanitized.includes('<javascript:'), false);
+  assert.equal(sanitized.includes('<http://evil.example/x>'), false);
+  assert.equal(sanitized.includes('\x60http://insecure.example/test\x60'), true);
+  assert.equal(sanitized.includes('\x60https://127.0.0.1/admin\x60.'), true);
   assert.equal(sanitized.includes('file:///'), false);
   assert.equal(sanitized.includes('[Channels](maka-settings://channels)'), true);
+  assert.equal(
+    sanitized.includes('[goodref]: https://github.com/apache/maka/releases/tag/v0.4.0'),
+    true,
+  );
   assert.equal(
     sanitized.includes('[Quick Tools](https://github.com/apache/maka/releases/tag/v0.4.0)'),
     true,
   );
 
-  const highlights = summarizeReleaseNotes(raw, 2);
-  assert.equal(highlights.length, 2);
-  assert.equal(highlights[0].includes('Channels'), true);
-  assert.equal(highlights[1].includes('Quick Tools'), true);
-
-  const actions = extractActionableSettingsLinks(raw, { isWeb: false });
+  const actions = extractActionableSettingsLinks(raw, { allowSystemPermissions: false });
   assert.deepEqual(
     actions.map((a) => a.route),
     ['channels', 'plugins', 'general'],
   );
+});
+
+test('summarizeReleaseNotes deduplicates identical highlights and skips reference definitions', () => {
+  const raw = [
+    '## Highlights',
+    '- Faster startup',
+    '- Faster startup',
+    '- Improved Channels routing',
+    '[ref]: https://github.com/apache/maka/releases/tag/v0.4.0',
+  ].join('\n');
+  assert.deepEqual(summarizeReleaseNotes(raw, 2), ['Faster startup', 'Improved Channels routing']);
 });

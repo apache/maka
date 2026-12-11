@@ -18,10 +18,6 @@
  */
 
 export const MAX_RELEASE_NOTES_CHARS = 32 * 1024;
-export const MAX_CACHED_NOTES_ENTRIES = 5;
-export const WHATS_NEW_STORAGE_LAST_SEEN_KEY = 'maka.whatsNew.lastSeenVersion';
-export const WHATS_NEW_STORAGE_NOTES_CACHE_KEY = 'maka.whatsNew.cachedNotes';
-export const DEFAULT_RELEASES_URL = 'https://github.com/apache/maka/releases';
 
 export const WHATS_NEW_SETTINGS_ROUTES = [
   'general',
@@ -43,7 +39,7 @@ export type WhatsNewSettingsRoute = (typeof WHATS_NEW_SETTINGS_ROUTES)[number];
 const SETTINGS_ROUTE_SET = new Set<string>(WHATS_NEW_SETTINGS_ROUTES);
 
 export type WhatsNewRouteOptions = {
-  isWeb?: boolean;
+  allowSystemPermissions?: boolean;
 };
 
 export type ActionableSettingsLink = {
@@ -98,77 +94,89 @@ const KEYWORD_ROUTES: readonly { route: WhatsNewSettingsRoute; pattern: RegExp }
   },
 ];
 
-type ParsedSemver = {
-  major: number;
-  minor: number;
-  patch: number;
-  prerelease: readonly (number | string)[];
-};
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
-const SEMVER_RE =
-  /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
+function isNonPublicIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && (b & 0xc0) === 64) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && c === 2) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
+  return false;
+}
 
-export function parseSemver(raw: string | null | undefined): ParsedSemver | null {
-  if (typeof raw !== 'string') return null;
-  const match = SEMVER_RE.exec(raw.trim());
-  if (!match) return null;
-  const major = Number(match[1]);
-  const minor = Number(match[2]);
-  const patch = Number(match[3]);
+function isNonPublicIpv6(rawHost: string): boolean {
+  const addr = rawHost.toLowerCase();
+  if (addr === '::' || addr === '::1') return true;
+  if (addr.startsWith('::ffff:')) {
+    const tail = addr.slice('::ffff:'.length);
+    const ipv4 = IPV4_RE.exec(tail);
+    if (ipv4) {
+      return isNonPublicIpv4Octets(
+        Number(ipv4[1]),
+        Number(ipv4[2]),
+        Number(ipv4[3]),
+        Number(ipv4[4]),
+      );
+    }
+    const hexParts = tail.split(':');
+    if (hexParts.length === 2) {
+      const hi = Number.parseInt(hexParts[0]!, 16);
+      const lo = Number.parseInt(hexParts[1]!, 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        return isNonPublicIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff);
+      }
+    }
+    return true;
+  }
+  const firstChunk = addr.split(':')[0] ?? '';
+  const firstWord = Number.parseInt(firstChunk || '0', 16);
+  if (!Number.isFinite(firstWord)) return true;
+  if ((firstWord & 0xfe00) === 0xfc00) return true;
+  if ((firstWord & 0xffc0) === 0xfe80) return true;
+  if ((firstWord & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function isPublicHostname(hostname: string): boolean {
+  if (!hostname) return false;
+  if (hostname.startsWith('[') && hostname.endsWith(']')) {
+    return !isNonPublicIpv6(hostname.slice(1, -1));
+  }
+  if (hostname.includes(':')) {
+    return !isNonPublicIpv6(hostname);
+  }
+  const ipv4 = IPV4_RE.exec(hostname);
+  if (ipv4) {
+    return !isNonPublicIpv4Octets(
+      Number(ipv4[1]),
+      Number(ipv4[2]),
+      Number(ipv4[3]),
+      Number(ipv4[4]),
+    );
+  }
+  const domain = hostname.replace(/\.+$/, '').toLowerCase();
+  if (!domain) return false;
   if (
-    !Number.isSafeInteger(major) ||
-    !Number.isSafeInteger(minor) ||
-    !Number.isSafeInteger(patch)
+    domain === 'localhost' ||
+    domain.endsWith('.localhost') ||
+    domain.endsWith('.local') ||
+    domain.endsWith('.internal')
   ) {
-    return null;
+    return false;
   }
-  const prerelease = match[4]
-    ? match[4].split('.').map((part) => (/^\d+$/.test(part) ? Number(part) : part))
-    : [];
-  return { major, minor, patch, prerelease };
-}
-
-export function compareSemver(a: string, b: string): number | null {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa || !pb) return null;
-  if (pa.major !== pb.major) return pa.major - pb.major;
-  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
-  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
-  const aPre = pa.prerelease;
-  const bPre = pb.prerelease;
-  if (aPre.length === 0 && bPre.length === 0) return 0;
-  if (aPre.length === 0) return 1;
-  if (bPre.length === 0) return -1;
-  const len = Math.min(aPre.length, bPre.length);
-  for (let i = 0; i < len; i++) {
-    const x = aPre[i]!;
-    const y = bPre[i]!;
-    if (x === y) continue;
-    if (typeof x === 'number' && typeof y === 'number') return x - y;
-    if (typeof x === 'number') return -1;
-    if (typeof y === 'number') return 1;
-    return x < y ? -1 : 1;
-  }
-  return aPre.length - bPre.length;
-}
-
-export function isVersionUpgrade(
-  previousSeenVersion: string | null | undefined,
-  currentVersion: string | null | undefined,
-): boolean {
-  if (!previousSeenVersion || !currentVersion) return false;
-  const prev = previousSeenVersion.trim();
-  const curr = currentVersion.trim();
-  if (!prev || !curr || prev === curr) return false;
-  const cmp = compareSemver(curr, prev);
-  return cmp !== null && cmp > 0;
+  return true;
 }
 
 export function sanitizeWhatsNewExternalUrl(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length !== raw.length) return null;
+  if (!trimmed || trimmed.length !== raw.length || trimmed.includes('\\')) return null;
   for (let i = 0; i < trimmed.length; i++) {
     const code = trimmed.charCodeAt(i);
     if (code <= 0x20 || code === 0x7f) return null;
@@ -177,6 +185,7 @@ export function sanitizeWhatsNewExternalUrl(raw: string | null | undefined): str
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:') return null;
     if (!parsed.hostname || parsed.username || parsed.password) return null;
+    if (!isPublicHostname(parsed.hostname)) return null;
     return parsed.toString();
   } catch {
     return null;
@@ -188,7 +197,7 @@ export function isAllowedSettingsRoute(
   options?: WhatsNewRouteOptions,
 ): route is WhatsNewSettingsRoute {
   if (!SETTINGS_ROUTE_SET.has(route)) return false;
-  if (options?.isWeb && route === 'system-permissions') return false;
+  if (route === 'system-permissions' && options?.allowSystemPermissions !== true) return false;
   return true;
 }
 
@@ -216,32 +225,102 @@ export function resolveWhatsNewLink(
   return null;
 }
 
-export function sanitizeReleaseNotesMarkdown(raw: string | null | undefined): string {
+const INLINE_CODE_RE = /\x60([^\x60]+)\x60/g;
+const CODE_FENCE = '\x60\x60\x60';
+const REF_DEF_RE = /^\s*\[([^\]]+)\]:\s*(?:<([^>\n]+)>|([^\s]+))(.*)$/;
+
+function formatSafeLink(label: string, target: string, options?: WhatsNewRouteOptions): string {
+  const resolved = resolveWhatsNewLink(target, options);
+  if (!resolved) return label;
+  return resolved.kind === 'external'
+    ? '[' + label + '](' + resolved.url + ')'
+    : '[' + label + '](maka-settings://' + resolved.route + ')';
+}
+
+function sanitizeProseLine(line: string, options?: WhatsNewRouteOptions): string {
+  let out = line
+    .replace(/!\[([^\]]*)\]\(<[^>\n]*>(?:\s+"[^"]*")?\)/g, (_m, alt: string) => alt.trim())
+    .replace(/!\[([^\]]*)\]\([^)\n]*\)/g, (_m, alt: string) => alt.trim())
+    .replace(/!\[([^\]]*)\]\[[^\]]*\]/g, (_m, alt: string) => alt.trim());
+
+  out = out.replace(
+    /\[([^\]]+)\]\(<([^>\n]+)>(?:\s+"[^"]*")?\)/g,
+    (_m, label: string, target: string) => formatSafeLink(label, target, options),
+  );
+  out = out.replace(
+    /\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
+    (_m, label: string, target: string) => formatSafeLink(label, target, options),
+  );
+
+  out = out.replace(/<([a-zA-Z][a-zA-Z0-9+.-]*:[^>\s]+)>/g, (_m, target: string) => {
+    const resolved = resolveWhatsNewLink(target, options);
+    if (!resolved) return '\x60' + target + '\x60';
+    return resolved.kind === 'external'
+      ? '<' + resolved.url + '>'
+      : '<maka-settings://' + resolved.route + '>';
+  });
+
+  const segments = out.split(/(\x60[^\x60]*\x60)/g);
+  for (let i = 0; i < segments.length; i += 2) {
+    segments[i] = segments[i]!.replace(/(?<![(\[<])\bhttps?:\/\/[^\s<>()\[\]]+/gi, (match) => {
+      const trailing = /[.,;:!?]+$/.exec(match)?.[0] ?? '';
+      const core = trailing ? match.slice(0, -trailing.length) : match;
+      if (sanitizeWhatsNewExternalUrl(core)) return match;
+      return '\x60' + core + '\x60' + trailing;
+    });
+  }
+  return segments.join('');
+}
+
+export function sanitizeReleaseNotesMarkdown(
+  raw: string | null | undefined,
+  options?: WhatsNewRouteOptions,
+): string {
   if (typeof raw !== 'string') return '';
   let text = raw.replace(/\r\n?/g, '\n').replace(/<!--[\s\S]*?-->/g, '');
   if (text.length > MAX_RELEASE_NOTES_CHARS) {
     text = text.slice(0, MAX_RELEASE_NOTES_CHARS);
   }
-  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, (_match, alt: string) => alt.trim());
-  text = text.replace(
-    /\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
-    (_match, label: string, target: string) => {
-      const resolved = resolveWhatsNewLink(target);
-      if (!resolved) return label;
-      return resolved.kind === 'external'
-        ? '[' + label + '](' + resolved.url + ')'
-        : '[' + label + '](maka-settings://' + resolved.route + ')';
-    },
-  );
-  return text.replace(/\n{3,}/g, '\n\n').trim();
-}
 
-const INLINE_CODE_RE = /\x60([^\x60]+)\x60/g;
-const CODE_FENCE = '\x60\x60\x60';
+  const lines = text.split('\n');
+  const kept: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith(CODE_FENCE) || trimmed.startsWith('~~~')) {
+      inFence = !inFence;
+      kept.push(line);
+      continue;
+    }
+    if (inFence) {
+      kept.push(line);
+      continue;
+    }
+    const refMatch = REF_DEF_RE.exec(line);
+    if (refMatch) {
+      const label = refMatch[1]!;
+      const target = refMatch[2] ?? refMatch[3] ?? '';
+      const resolved = resolveWhatsNewLink(target, options);
+      if (resolved) {
+        const safeTarget =
+          resolved.kind === 'external' ? resolved.url : 'maka-settings://' + resolved.route;
+        kept.push('[' + label + ']: ' + safeTarget);
+      }
+      continue;
+    }
+    kept.push(sanitizeProseLine(line, options));
+  }
+
+  return kept
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 function stripInlineMarkdown(line: string): string {
   return line
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\[[^\]]*\]/g, '$1')
     .replace(INLINE_CODE_RE, '$1')
     .replace(/(\*\*|__|\*|_)(.*?)\1/g, '$2')
     .replace(/\s+/g, ' ')
@@ -253,6 +332,7 @@ export function summarizeReleaseNotes(raw: string | null | undefined, maxItems =
   if (!sanitized || maxItems <= 0) return [];
   const bullets: string[] = [];
   const paragraphs: string[] = [];
+  const seen = new Set<string>();
   for (const rawLine of sanitized.split('\n')) {
     const line = rawLine.trim();
     if (
@@ -260,7 +340,8 @@ export function summarizeReleaseNotes(raw: string | null | undefined, maxItems =
       line.startsWith('#') ||
       line.startsWith(CODE_FENCE) ||
       line === '---' ||
-      line === '***'
+      line === '***' ||
+      REF_DEF_RE.test(line)
     ) {
       continue;
     }
@@ -268,6 +349,8 @@ export function summarizeReleaseNotes(raw: string | null | undefined, maxItems =
     const cleaned = stripInlineMarkdown(bulletMatch ? bulletMatch[1]! : line);
     if (!cleaned) continue;
     const clipped = cleaned.length > 110 ? cleaned.slice(0, 107).trimEnd() + '…' : cleaned;
+    if (seen.has(clipped)) continue;
+    seen.add(clipped);
     if (bulletMatch) {
       bullets.push(clipped);
       if (bullets.length >= maxItems) return bullets;
@@ -307,136 +390,4 @@ export function extractActionableSettingsLinks(
   }
 
   return result;
-}
-
-export type KeyValueStorage = {
-  getItem(key: string): Promise<string | null>;
-  setItem(key: string, value: string): Promise<void>;
-};
-
-export type CachedReleaseNotesEntry = {
-  version: string;
-  notes: string;
-  url?: string | null;
-};
-
-export type StorageWhatsNewState = {
-  currentVersion: string;
-  previousVersion: string | null;
-  shouldPresent: boolean;
-  notes: string | null;
-  releaseUrl: string;
-};
-
-function parseNotesCache(raw: string | null): Record<string, CachedReleaseNotesEntry> {
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, CachedReleaseNotesEntry> = {};
-    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!val || typeof val !== 'object') continue;
-      const entry = val as Record<string, unknown>;
-      if (typeof entry.notes !== 'string' || !entry.notes.trim()) continue;
-      out[key] = {
-        version: key,
-        notes: entry.notes.slice(0, MAX_RELEASE_NOTES_CHARS),
-        url: sanitizeWhatsNewExternalUrl(typeof entry.url === 'string' ? entry.url : null),
-      };
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-export function createWhatsNewStorageStateMachine(
-  storage: KeyValueStorage,
-  options: {
-    currentVersion: string;
-    defaultReleaseUrl?: string;
-  },
-) {
-  const currentVersion = options.currentVersion.trim();
-  const defaultReleaseUrl =
-    sanitizeWhatsNewExternalUrl(options.defaultReleaseUrl) ?? DEFAULT_RELEASES_URL;
-
-  const evaluateOnStartup = async (): Promise<StorageWhatsNewState> => {
-    const [lastSeenRaw, cacheRaw] = await Promise.all([
-      storage.getItem(WHATS_NEW_STORAGE_LAST_SEEN_KEY),
-      storage.getItem(WHATS_NEW_STORAGE_NOTES_CACHE_KEY),
-    ]);
-    const cache = parseNotesCache(cacheRaw);
-    const cached = cache[currentVersion];
-    const releaseUrl = cached?.url ?? defaultReleaseUrl;
-    const notes = cached?.notes ?? null;
-    const lastSeen = lastSeenRaw?.trim() || null;
-
-    if (!lastSeen) {
-      if (currentVersion) {
-        await storage.setItem(WHATS_NEW_STORAGE_LAST_SEEN_KEY, currentVersion);
-      }
-      return {
-        currentVersion,
-        previousVersion: null,
-        shouldPresent: false,
-        notes,
-        releaseUrl,
-      };
-    }
-
-    if (isVersionUpgrade(lastSeen, currentVersion)) {
-      return {
-        currentVersion,
-        previousVersion: lastSeen,
-        shouldPresent: true,
-        notes,
-        releaseUrl,
-      };
-    }
-
-    return {
-      currentVersion,
-      previousVersion: null,
-      shouldPresent: false,
-      notes,
-      releaseUrl,
-    };
-  };
-
-  const cacheReleaseNotes = async (
-    version: string,
-    notes: string,
-    url?: string | null,
-  ): Promise<void> => {
-    const cleanVersion = version.trim();
-    const cleanNotes = notes.trim().slice(0, MAX_RELEASE_NOTES_CHARS);
-    if (!cleanVersion || !cleanNotes) return;
-    const cache = parseNotesCache(await storage.getItem(WHATS_NEW_STORAGE_NOTES_CACHE_KEY));
-    cache[cleanVersion] = {
-      version: cleanVersion,
-      notes: cleanNotes,
-      url: sanitizeWhatsNewExternalUrl(url ?? null),
-    };
-    const keys = Object.keys(cache);
-    while (keys.length > MAX_CACHED_NOTES_ENTRIES) {
-      keys.sort((a, b) => compareSemver(a, b) ?? a.localeCompare(b));
-      const victim = keys.find((k) => k !== currentVersion && k !== cleanVersion);
-      if (!victim) break;
-      delete cache[victim];
-      keys.splice(keys.indexOf(victim), 1);
-    }
-    await storage.setItem(WHATS_NEW_STORAGE_NOTES_CACHE_KEY, JSON.stringify(cache));
-  };
-
-  const dismiss = async (): Promise<void> => {
-    if (!currentVersion) return;
-    await storage.setItem(WHATS_NEW_STORAGE_LAST_SEEN_KEY, currentVersion);
-  };
-
-  return {
-    evaluateOnStartup,
-    cacheReleaseNotes,
-    dismiss,
-  };
 }
