@@ -1,5 +1,5 @@
 {
-  "account.appTokenDescription": "用於 Socket Mode 長連接，需具備 connections:write 權限，並加密儲存於 Vault。",
+  "account.appTokenDescription": "用於 Socket Mode 長連接，需具備 connections:write 權限。",
   "account.chatScopeDescription": "預設建議只限私訊。啟用頻道模式後，在頻道中 @提及機械人亦會回覆。",
   "account.chatScopeDm": "只限私訊",
   "account.labelInput": "帳戶名稱",

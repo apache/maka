@@ -351,3 +351,21 @@ test('pairing approval, proactive toggle, and unsaved navigation guard work clea
   nav.detach();
   store.dispose();
 });
+
+test('saveForm sets resetGeneration true when saving an errored account so fatal workers restart cleanly', async () => {
+  const { store, calls } = createHarness([
+    makeAccount({ id: 'acc-err', status: 'error', statusDetail: 'slack_auth_error:missing_scope' }),
+    makeAccount({ id: 'acc-ok', status: 'connected' }),
+  ]);
+  await store.load(false);
+
+  store.startEdit(store.accounts().find((a) => a.id === 'acc-err'));
+  assert.equal(await store.saveForm(), true);
+  assert.equal(calls.hostMutations[0].input.resetGeneration, true);
+
+  store.startEdit(store.accounts().find((a) => a.id === 'acc-ok'));
+  assert.equal(await store.saveForm(), true);
+  assert.equal(calls.hostMutations[1].input.resetGeneration, false);
+
+  store.dispose();
+});

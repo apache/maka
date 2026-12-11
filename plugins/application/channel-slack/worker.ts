@@ -472,9 +472,11 @@ export class SlackAccountWorker {
       credResult = await this.runtime.readCredential(this.accountId, this.generation);
     } catch (error) {
       if (this.stopped) return;
-      await this.handleFatalError(
+      await this.safeReportStatus(
+        'error',
         error instanceof Error ? error.message : 'credential_read_failed',
       );
+      this.stop();
       return;
     }
     if (this.stopped || isFenced(credResult) || credResult.kind !== 'found') {
@@ -562,6 +564,7 @@ export class SlackAccountWorker {
       let connectionActive = true;
       let receivedHello = false;
       let immediateReconnect = false;
+      let caughtError = false;
       let disconnectDetail: string | null = null;
       let watchdogLifetimeMs = this.options.connectionWatchdogMs;
       const connWatchdogSleeps = new SleepRegistry(this.timers);
@@ -635,17 +638,14 @@ export class SlackAccountWorker {
             if (envelope.approximateConnectionTimeSeconds !== undefined) {
               const approxMs =
                 envelope.approximateConnectionTimeSeconds * 1_000 + CONNECTION_WATCHDOG_GRACE_MS;
-              watchdogLifetimeMs = Math.min(
-                MAX_CONNECTION_WATCHDOG_MS,
-                Math.min(this.options.connectionWatchdogMs, approxMs),
-              );
+              watchdogLifetimeMs = Math.min(MAX_CONNECTION_WATCHDOG_MS, approxMs);
             }
             connWatchdogSleeps.wakeAll();
             if (!(await this.safeReportStatus('connected', null))) {
               connectionActive = false;
               return;
             }
-            if (!this.botUserId) void this.refreshBotIdentity(false);
+            if (!this.botUserId) void this.refreshBotIdentity(true);
             continue;
           }
 
@@ -690,6 +690,7 @@ export class SlackAccountWorker {
           await this.handleFatalError(error.message);
           return;
         }
+        caughtError = true;
         consecutiveFailures += 1;
         const status = consecutiveFailures >= 5 ? 'error' : 'reconnecting';
         const detail = error instanceof Error ? error.message : 'ws_connection_failed';
@@ -721,9 +722,10 @@ export class SlackAccountWorker {
         if (!(await this.safeReportStatus('reconnecting', null))) return;
         continue;
       }
-      if (consecutiveFailures === 0) {
-        consecutiveFailures = 1;
-        if (!(await this.safeReportStatus('reconnecting', disconnectDetail))) return;
+      if (!caughtError) {
+        consecutiveFailures += 1;
+        const status = consecutiveFailures >= 5 ? 'error' : 'reconnecting';
+        if (!(await this.safeReportStatus(status, disconnectDetail))) return;
       }
       await this.inboundSleeps.sleep(
         computeBackoffMs(consecutiveFailures - 1, this.timers.random, {
@@ -1236,6 +1238,12 @@ export class SlackRuntimeCoordinator {
           ...(identity.teamName ? { teamName: identity.teamName } : {}),
           ...(identity.teamId ? { teamId: identity.teamId } : {}),
         });
+        const existingWorker = this.workers.get(accountId);
+        if (!this.closed && existingWorker?.isStopped()) {
+          existingWorker.stop();
+          this.workers.delete(accountId);
+          await this.reconcileNow().catch(() => {});
+        }
       }
       return {
         ok: true,

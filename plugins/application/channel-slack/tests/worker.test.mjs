@@ -1149,3 +1149,406 @@ test('HTTP 429 Retry-After: 0 enforces at least 1000ms backoff instead of tight-
 
   await coord.cleanup();
 });
+
+test('hello approximate_connection_time preserves grace period at 3600s and honors 18000s without 1h clamp', async () => {
+  const bot = syntheticBotToken('approx');
+  const app = syntheticAppToken('approx');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: {},
+        body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+      };
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    { backoffBaseMs: 100, backoffMaxMs: 100 },
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1, 'socket 1 connected');
+
+  // 1) approximate_connection_time = 3600s -> must preserve full 15s grace period (3_615_000ms)
+  ws.pushText(1, {
+    type: 'hello',
+    debug_info: { approximate_connection_time: 3_600 },
+  });
+  await waitFor(() => runtime.statuses.some((s) => s.status === 'connected'), 'connected 1');
+
+  await fake.advanceBy(3_600_000);
+  assert.equal(
+    ws.events.closes.some((c) => c.socketId === 1),
+    false,
+    'must not tear down healthy socket at 3600s before 15s grace period',
+  );
+  await fake.advanceBy(14_999);
+  assert.equal(
+    ws.events.closes.some((c) => c.socketId === 1),
+    false,
+    'grace period must remain active through 3614.999s',
+  );
+  await fake.advanceBy(1);
+  await waitFor(
+    () =>
+      ws.events.closes.some(
+        (c) => c.socketId === 1 && c.code === 1011 && c.reason === 'connection_timeout',
+      ),
+    'socket 1 connection_timeout after 3615s',
+  );
+
+  // 2) approximate_connection_time = 18000s (5h) -> must NOT be clamped to 1h default
+  await fake.advanceBy(200);
+  await waitFor(() => ws.events.connects.length === 2, 'socket 2 connected');
+  ws.pushText(2, {
+    type: 'hello',
+    debug_info: { approximate_connection_time: 18_000 },
+  });
+  await flushMicrotasks();
+
+  await fake.advanceBy(3_615_000);
+  assert.equal(
+    ws.events.closes.some((c) => c.socketId === 2),
+    false,
+    '5h session must not be killed at 1h',
+  );
+  await fake.advanceBy(18_000_000 - 3_615_000);
+  assert.equal(
+    ws.events.closes.some((c) => c.socketId === 2),
+    false,
+    '5h session must stay alive through 18000s before 15s grace expires',
+  );
+  await fake.advanceBy(15_000);
+  await waitFor(
+    () =>
+      ws.events.closes.some(
+        (c) => c.socketId === 2 && c.code === 1011 && c.reason === 'connection_timeout',
+      ),
+    'socket 2 connection_timeout after 18015s',
+  );
+
+  await coord.cleanup();
+});
+
+test('repeated hello_timeout escalates exponential backoff and transitions status to error on 5th failure', async () => {
+  const bot = syntheticBotToken('esc');
+  const app = syntheticAppToken('esc');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: {},
+        body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+      };
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    { helloTimeoutMs: 500, backoffBaseMs: 100, backoffMaxMs: 5_000 },
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1, 'connect 1');
+
+  // With random() === 0.5, jitter multiplier is 1.0 -> expected backoffs: 100, 200, 400, 800
+  const expectedBackoffs = [100, 200, 400, 800];
+  for (let i = 0; i < expectedBackoffs.length; i += 1) {
+    const expected = expectedBackoffs[i];
+    await fake.advanceBy(500);
+    await waitFor(() => ws.events.closes.length >= i + 1, `hello_timeout ${i + 1}`);
+    assert.equal(
+      runtime.statuses.some((s) => s.status === 'error'),
+      false,
+      `must remain reconnecting before 5th failure (at failure ${i + 1})`,
+    );
+
+    await fake.advanceBy(expected - 1);
+    assert.equal(ws.events.connects.length, i + 1, `backoff ${i + 1} must wait full ${expected}ms`);
+    await fake.advanceBy(1);
+    await waitFor(() => ws.events.connects.length === i + 2, `connect ${i + 2}`);
+  }
+
+  // 5th consecutive hello_timeout escalates status to error
+  await fake.advanceBy(500);
+  await waitFor(
+    () => runtime.statuses.some((s) => s.status === 'error' && s.detail === 'hello_timeout'),
+    'escalated to error on 5th consecutive hello_timeout',
+  );
+
+  await coord.cleanup();
+});
+
+test('transient startup auth.test failure retries on hello bypassing 60s cooldown so channel @mention is admitted', async () => {
+  const bot = syntheticBotToken('id');
+  const app = syntheticAppToken('id');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers(10_000);
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  let authCalls = 0;
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        authCalls += 1;
+        if (authCalls === 1) {
+          return { status: 503, ok: false, headers: {}, body: 'temporarily_unavailable' };
+        }
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: {},
+        body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+      };
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    { botIdentityRetryCooldownMs: 60_000 },
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1 && authCalls === 1, 'initial auth.test 503');
+
+  // 5s later (well inside 60s cooldown), hello arrives -> forces auth.test refresh immediately
+  await fake.advanceBy(5_000);
+  ws.pushText(1, { type: 'hello' });
+  await waitFor(
+    () => authCalls === 2 && coord.accountProfiles().profiles.length === 1,
+    'auth.test recovered on hello',
+  );
+
+  ws.pushText(1, {
+    type: 'events_api',
+    envelope_id: 'env-mention-after-recovery',
+    payload: {
+      type: 'event_callback',
+      event_id: 'Ev_Recover_1',
+      event: {
+        type: 'message',
+        channel: 'C500',
+        channel_type: 'channel',
+        user: 'U_HUMAN',
+        text: '<@U_BOT> deploy now',
+        ts: '500.1',
+      },
+    },
+  });
+  await waitFor(
+    () => runtime.inbounds.length === 1,
+    'channel @mention admitted after identity recovery',
+  );
+  assert.equal(runtime.inbounds[0].text, 'deploy now');
+
+  await coord.cleanup();
+});
+
+test('transient readCredential failure recovers automatically on next reconcileNow', async () => {
+  const bot = syntheticBotToken('cred');
+  const app = syntheticAppToken('cred');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  let credCalls = 0;
+  runtime.client.readCredential = async (id, generation) => {
+    credCalls += 1;
+    if (credCalls === 1) {
+      throw new Error('settings_store_unavailable');
+    }
+    return { kind: 'found', secret, generation };
+  };
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: {},
+        body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+      };
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    {},
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(
+    () =>
+      runtime.statuses.some(
+        (s) => s.status === 'error' && s.detail === 'settings_store_unavailable',
+      ),
+    'transient credential error reported',
+  );
+
+  // Next reconcile must automatically restart the worker (not wedged as terminalStopped)
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1, 'auto-recovered on next reconcile');
+  ws.pushText(1, { type: 'hello' });
+  await waitFor(
+    () => runtime.statuses.some((s) => s.status === 'connected'),
+    'connected after recovery',
+  );
+
+  await coord.cleanup();
+});
+
+test('successful saved-account testConnection recovers a terminalStopped worker after external Slack fix', async () => {
+  const bot = syntheticBotToken('recover');
+  const app = syntheticAppToken('recover');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  let scopeFixed = false;
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      if (req.url.endsWith('/apps.connections.open')) {
+        if (!scopeFixed) {
+          return {
+            status: 200,
+            ok: true,
+            headers: {},
+            body: JSON.stringify({ ok: false, error: 'missing_scope' }),
+          };
+        }
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t2' }),
+        };
+      }
+      throw new Error(`unexpected ${req.url}`);
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    {},
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(
+    () => runtime.statuses.some((s) => s.status === 'error' && s.detail?.includes('missing_scope')),
+    'fatal missing_scope reported',
+  );
+  assert.equal(ws.events.connects.length, 0);
+
+  // User fixes scopes externally in Slack, then clicks Test connection in Settings
+  scopeFixed = true;
+  const res = await coord.testConnection({ accountId: 'acc-1' });
+  assert.equal(res.ok, true);
+
+  await waitFor(
+    () => ws.events.connects.length === 1,
+    'worker restarted after testConnection succeeded',
+  );
+  ws.pushText(1, { type: 'hello' });
+  await waitFor(
+    () => runtime.statuses.some((s) => s.status === 'connected'),
+    'recovered to connected',
+  );
+
+  await coord.cleanup();
+});

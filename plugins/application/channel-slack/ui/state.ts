@@ -450,7 +450,7 @@ export function createSlackSettingsStore(
           enabled: existing ? existing.enabled : true,
           config,
           credential: serializedSecret ? 'replace' : 'keep',
-          resetGeneration: false,
+          resetGeneration: existing?.status === 'error',
           resetPairings: false,
         },
         serializedSecret,
