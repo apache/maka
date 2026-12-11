@@ -1087,14 +1087,31 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
     .unwrap();
     assert_eq!(sweep.frozen_sessions, 1);
 
-    // Re-verify direct-from-frozen Store::find_run (used by Native continuation availability
-    // before continuation_source) AND SessionHistory::successor without opening history first.
+    // A mismatched-session scoped lookup MUST return None WITHOUT thawing the cold session.
+    assert!(
+        fx.store
+            .find_run_in_session(&fx.owner, "ma_other_session", run)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let owner_json_chk = serde_json::to_string(&fx.owner).unwrap();
+    let (_, _, still_archived, _) = data
+        .query(SessionTableCounts(owner_json_chk, session.into()))
+        .await
+        .unwrap();
+    assert!(
+        still_archived,
+        "mismatched find_run_in_session must not thaw another session"
+    );
+
+    // Matching scoped lookup directly from frozen state auto-thaws and loads retry projections.
     let loaded_from_cold = fx
         .store
-        .find_run(run)
+        .find_run_in_session(&fx.owner, session, run)
         .await
         .unwrap()
-        .expect("find_run auto-thaws cold run");
+        .expect("find_run_in_session auto-thaws matching cold run");
     assert_eq!(loaded_from_cold.terminal, Some(Terminal::Completed));
     assert_eq!(loaded_from_cold.retries, 1);
 

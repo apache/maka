@@ -955,8 +955,36 @@ impl Store {
             .await
     }
     pub async fn find_run(&self, run: RunId) -> Result<Option<RunView>, StoreError> {
-        let _ = crate::cold_archive::ensure_thawed_by_run(&self.data, run).await?;
-        self.data.query(FindRun(run)).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, FindRun(run)).await
+    }
+    /// Load a run only if it belongs to `(owner, session)`; checks scope inside the same
+    /// snapshot before thawing so mismatched lookups never thaw another session's cold archive.
+    pub async fn find_run_in_session(
+        &self,
+        owner: &RunOwner,
+        session: &str,
+        run: RunId,
+    ) -> Result<Option<RunView>, StoreError> {
+        let owner_json = serde_json::to_string(owner)?;
+        for _ in 0..4 {
+            match self
+                .data
+                .query(FindRunInSession {
+                    owner_json: owner_json.clone(),
+                    session: session.to_owned(),
+                    run,
+                })
+                .await?
+            {
+                ScopedRunRead::Hot(view) => return Ok(view),
+                ScopedRunRead::Cold => {
+                    let _ = crate::cold_archive::ensure_thawed(&self.data, owner, session).await?;
+                }
+            }
+        }
+        Err(invalid(
+            "cold session archive refroze concurrently while reading scoped run",
+        ))
     }
     /// Read all recorded step request refs and external steering descriptor refs for a Run
     /// in chronological order, including completed historical steps omitted by sparse frontiers.
@@ -964,8 +992,8 @@ impl Store {
         &self,
         run: RunId,
     ) -> Result<crate::sql::RunSteeringRefs, StoreError> {
-        let _ = crate::cold_archive::ensure_thawed_by_run(&self.data, run).await?;
-        self.data.query(ReadRunSteeringRefs(run)).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadRunSteeringRefs(run))
+            .await
     }
     /// Whether a tool outside `except` returned a result or an error in this Run,
     /// either as a direct call or inside a code cell. Calls made in the
@@ -976,26 +1004,27 @@ impl Store {
         current: Option<ModelAttemptId>,
         except: &[&str],
     ) -> Result<bool, StoreError> {
-        let _ = crate::cold_archive::ensure_thawed_by_run(&self.data, run).await?;
-        self.data
-            .query(RunToolReturned {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            RunToolReturned {
                 run,
                 current: current.map(|attempt| attempt.to_string()),
                 except: except.iter().map(|name| name.to_string()).collect(),
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn fact(&self, run: RunId, id: FactId) -> Result<Option<RecordedFact>, StoreError> {
-        let _ = crate::cold_archive::ensure_thawed_by_run(&self.data, run).await?;
-        self.data.query(ReadFact { run, id }).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadFact { run, id }).await
     }
     pub async fn fact_barrier(
         &self,
         run: RunId,
         id: FactId,
     ) -> Result<Option<RecordedFact>, StoreError> {
-        let _ = crate::cold_archive::ensure_thawed_by_run(&self.data, run).await?;
-        self.data.query_barrier(ReadFact { run, id }).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, true, ReadFact { run, id }).await
     }
     pub async fn ready_runs(
         &self,
@@ -1973,6 +2002,7 @@ impl Statement for Rebuild {
     }
 }
 
+#[derive(Clone)]
 struct RunToolReturned {
     run: RunId,
     current: Option<String>,
@@ -2025,6 +2055,7 @@ impl Query for ReadExternalSteeringDescriptors {
         sql::external_steering_descriptors(c, self.0)
     }
 }
+#[derive(Clone)]
 struct FindRun(RunId);
 impl Query for FindRun {
     type Output = Option<RunView>;
@@ -2036,6 +2067,39 @@ impl Query for FindRun {
         }
     }
 }
+enum ScopedRunRead {
+    Hot(Option<RunView>),
+    Cold,
+}
+struct FindRunInSession {
+    owner_json: String,
+    session: String,
+    run: RunId,
+}
+impl Query for FindRunInSession {
+    type Output = ScopedRunRead;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let belongs: bool = c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_run_specs WHERE run=?1 AND owner=?2 AND session=?3)",
+        )?.query_row(
+            rusqlite::params![self.run.to_string(), &self.owner_json, &self.session],
+            |row| row.get(0),
+        )?;
+        if !belongs {
+            return Ok(ScopedRunRead::Hot(None));
+        }
+        if crate::cold_archive::is_archived_sync(c, &self.owner_json, &self.session)? {
+            return Ok(ScopedRunRead::Cold);
+        }
+        Ok(ScopedRunRead::Hot(Some(sql::load(
+            c,
+            self.run,
+            &[],
+            false,
+        )?)))
+    }
+}
+#[derive(Clone)]
 struct ReadRunSteeringRefs(RunId);
 impl Query for ReadRunSteeringRefs {
     type Output = crate::sql::RunSteeringRefs;
@@ -2043,6 +2107,7 @@ impl Query for ReadRunSteeringRefs {
         sql::run_steering_refs(c, self.0)
     }
 }
+#[derive(Clone)]
 struct ReadFact {
     run: RunId,
     id: FactId,

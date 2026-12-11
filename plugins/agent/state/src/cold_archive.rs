@@ -1812,36 +1812,119 @@ impl Statement for CommitThaw {
     }
 }
 
-struct FindArchivedSessionByRun(String);
+enum RunSnapshot<T> {
+    Hot(T),
+    Cold { owner_json: String, session: String },
+}
 
-impl Query for FindArchivedSessionByRun {
-    type Output = Option<(String, String)>;
+struct WithRunArchiveCheck<Q> {
+    run: String,
+    query: Q,
+}
+
+impl<Q: Query> Query for WithRunArchiveCheck<Q> {
+    type Output = RunSnapshot<Q::Output>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        Ok(c.prepare_cached(
-            "SELECT a.owner, a.session
-             FROM agent_run_specs s
-             JOIN agent_session_archives a
-               ON a.owner = s.owner AND a.session = s.session
-             WHERE s.run = ?1",
-        )?
-        .query_row([&self.0], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?)
+        let archived: Option<(String, String)> = c
+            .prepare_cached(
+                "SELECT a.owner, a.session
+                 FROM agent_run_specs s
+                 JOIN agent_session_archives a
+                   ON a.owner = s.owner AND a.session = s.session
+                 WHERE s.run = ?1",
+            )?
+            .query_row([&self.run], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((owner_json, session)) = archived {
+            return Ok(RunSnapshot::Cold {
+                owner_json,
+                session,
+            });
+        }
+        self.query.execute(c).map(RunSnapshot::Hot)
     }
 }
 
-/// Transparent on-demand async thaw keyed by a single `RunId`.
-/// Hot runs pay only a single indexed reader lookup and never touch the writer lane.
-pub async fn ensure_thawed_by_run(
+/// Runs a `RunId`-keyed query and its cold-archive check inside the same SQLite read snapshot.
+/// Hot runs take a single reader round-trip; cold runs thaw and retry cleanly.
+pub(crate) async fn query_run_or_thaw<Q>(
     data: &DataWriter,
     run: maka_agent_facts::durable::RunId,
-) -> Result<bool, StoreError> {
-    let Some((owner_json, session)) = data
-        .query(FindArchivedSessionByRun(run.to_string()))
-        .await?
-    else {
-        return Ok(false);
-    };
-    ensure_thawed_owner_json(data, &owner_json, &session).await
+    barrier: bool,
+    query: Q,
+) -> Result<Q::Output, StoreError>
+where
+    Q: Query + Clone + Send + 'static,
+    Q::Output: Send + 'static,
+{
+    let run_str = run.to_string();
+    for _ in 0..4 {
+        let wrapped = WithRunArchiveCheck {
+            run: run_str.clone(),
+            query: query.clone(),
+        };
+        let result = if barrier {
+            data.query_barrier(wrapped).await?
+        } else {
+            data.query(wrapped).await?
+        };
+        match result {
+            RunSnapshot::Hot(value) => return Ok(value),
+            RunSnapshot::Cold {
+                owner_json,
+                session,
+            } => {
+                let _ = ensure_thawed_owner_json(data, &owner_json, &session).await?;
+            }
+        }
+    }
+    Err(invalid(
+        "cold session archive refroze concurrently while reading run",
+    ))
+}
+
+struct WithSessionArchiveCheck<Q> {
+    owner_json: String,
+    session: String,
+    query: Q,
+}
+
+impl<Q: Query> Query for WithSessionArchiveCheck<Q> {
+    type Output = Option<Q::Output>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        if is_archived_sync(c, &self.owner_json, &self.session)? {
+            return Ok(None);
+        }
+        self.query.execute(c).map(Some)
+    }
+}
+
+/// Runs a session-scoped query and its cold-archive check inside the same SQLite read snapshot.
+pub(crate) async fn query_session_or_thaw<Q>(
+    data: &DataWriter,
+    owner: &RunOwner,
+    session: &str,
+    query: Q,
+) -> Result<Q::Output, StoreError>
+where
+    Q: Query + Clone + Send + 'static,
+    Q::Output: Send + 'static,
+{
+    let owner_json = serde_json::to_string(owner)?;
+    for _ in 0..4 {
+        let wrapped = WithSessionArchiveCheck {
+            owner_json: owner_json.clone(),
+            session: session.to_owned(),
+            query: query.clone(),
+        };
+        if let Some(value) = data.query(wrapped).await? {
+            return Ok(value);
+        }
+        let _ = ensure_thawed_owner_json(data, &owner_json, session).await?;
+    }
+    Err(invalid(
+        "cold session archive refroze concurrently while reading session",
+    ))
 }
 
 /// Fast O(1) reader-lane check; decompresses off-lock and thaws atomically only when cold.
