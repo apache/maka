@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, platform, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, platform, signal, Text, View, type JSX } from 'nsh';
 import { ContextMenu, Input, Menu, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { HistoryAttachments } from './Attachments';
@@ -27,6 +27,7 @@ import { LoadingIndicator } from './Loading';
 import { DayDivider, NewDivider, type DayLabel } from './TimelineDividers';
 import { isCopyableLinkUrl, openInlineLinkContextMenu } from './LinkContextMenu';
 import { MarkdownBody } from './MarkdownBody';
+import { UserMessageBody } from './UserMessageBody';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
   createMessageExporter,
@@ -120,6 +121,7 @@ export function RoomMessageRow(props: {
 }) {
   const pickerOpen = signal(false);
   const editComposing = signal(false);
+  const expanded = signal(false);
   const selection = createMessageSelection();
   const canExport = () =>
     isMessageExportSupported() &&
@@ -212,6 +214,93 @@ export function RoomMessageRow(props: {
     </If>
   );
 
+  const bodyMenu = (trigger: JSX.Element) => (
+    <ContextMenu
+      offset={4}
+      margin={8}
+      popupStyle={floatingStyle()}
+      disabled={props.sending}
+      onOpenChange={({ open }) => selection.holdForMenu(open)}
+      trigger={trigger}
+    >
+      {contextMenuContent()}
+    </ContextMenu>
+  );
+
+  // Keep selection scoped to prose so the outer double-click quick-react still fires.
+  const messageBody = () =>
+    bodyMenu(
+      <View
+        ref={(node) => selection.bindArea('body', node)}
+        selectable
+        onSelectionChange={(event) => selection.set(event.text, 'body')}
+      >
+        <If
+          when={inlineSegments() !== null}
+          else={
+            <MarkdownBody
+              selectable={false}
+              selection={selection}
+              row={() => ({
+                key: props.message().id + ':' + String(props.message().editedAt ?? 0),
+                messageId: props.message().id,
+                field: 'body',
+                role: isHuman() ? 'user' : 'assistant',
+                text: props.message().content.text,
+                prefix: true,
+                closedAt: props.message().at,
+              })}
+              sourceId={props.message().id}
+              sessionId={props.sessionId}
+              openLink={props.onOpenLink}
+              userScroll={props.onUserScroll}
+            />
+          }
+        >
+          <Text style={{ ...readingTextStyle(), color: C.text }}>
+            <Each
+              of={inlineSegments() ?? []}
+              key={(segment, index) =>
+                segment.kind === 'text'
+                  ? `${index}:t\0${segment.text}`
+                  : `${index}:m\0${segment.target}\0${segment.label}`
+              }
+            >
+              {(item) => {
+                const segment = item();
+                return segment.kind === 'text' ? (
+                  <Text>{segment.text}</Text>
+                ) : (
+                  <Text
+                    role="link"
+                    style={{
+                      color: C.accentText,
+                      textDecorationLine: 'underline',
+                      textDecorationColor: C.accentText + '66',
+                    }}
+                    onPress={() => void props.onOpenLink(segment.target, () => false)}
+                    onContextMenu={
+                      isCopyableLinkUrl(segment.target)
+                        ? (event) =>
+                            openInlineLinkContextMenu(event.pagePosition, {
+                              url: segment.target,
+                              onOpen: () => void props.onOpenLink(segment.target, () => false),
+                              selection,
+                              onError: props.onError,
+                            })
+                        : undefined
+                    }
+                  >
+                    {segment.label}
+                  </Text>
+                );
+              }}
+            </Each>
+          </Text>
+        </If>
+      </View>,
+    );
+
   const bodySection = () => (
     <>
       <If when={isDeleted()}>
@@ -249,90 +338,16 @@ export function RoomMessageRow(props: {
         </View>
       </If>
       <If when={!isDeleted() && !props.isEditing() && Boolean(props.message().content.text)}>
-        {/* Keep selectable scoped to prose so outer double-click quick-react still fires,
-            while binding ContextMenu directly to the selectable trigger so right-click opens
-            the Room menu instead of the default selectable-text menu. */}
-        <ContextMenu
-          offset={4}
-          margin={8}
-          popupStyle={floatingStyle()}
-          disabled={props.sending}
-          onOpenChange={({ open }) => selection.holdForMenu(open)}
-          trigger={
-            <View
-              ref={(node) => selection.bindArea('body', node)}
-              selectable
-              onSelectionChange={(event) => selection.set(event.text, 'body')}
-            >
-              <If
-                when={inlineSegments() !== null}
-                else={
-                  <MarkdownBody
-                    selectable={false}
-                    selection={selection}
-                    row={() => ({
-                      key: props.message().id + ':' + String(props.message().editedAt ?? 0),
-                      messageId: props.message().id,
-                      field: 'body',
-                      role: isHuman() ? 'user' : 'assistant',
-                      text: props.message().content.text,
-                      prefix: true,
-                      closedAt: props.message().at,
-                    })}
-                    sourceId={props.message().id}
-                    sessionId={props.sessionId}
-                    openLink={props.onOpenLink}
-                    userScroll={props.onUserScroll}
-                  />
-                }
-              >
-                <Text style={{ ...readingTextStyle(), color: C.text }}>
-                  <Each
-                    of={inlineSegments() ?? []}
-                    key={(segment, index) =>
-                      segment.kind === 'text'
-                        ? `${index}:t\0${segment.text}`
-                        : `${index}:m\0${segment.target}\0${segment.label}`
-                    }
-                  >
-                    {(item) => {
-                      const segment = item();
-                      return segment.kind === 'text' ? (
-                        <Text>{segment.text}</Text>
-                      ) : (
-                        <Text
-                          role="link"
-                          style={{
-                            color: C.accentText,
-                            textDecorationLine: 'underline',
-                            textDecorationColor: C.accentText + '66',
-                          }}
-                          onPress={() => void props.onOpenLink(segment.target, () => false)}
-                          onContextMenu={
-                            isCopyableLinkUrl(segment.target)
-                              ? (event) =>
-                                  openInlineLinkContextMenu(event.pagePosition, {
-                                    url: segment.target,
-                                    onOpen: () =>
-                                      void props.onOpenLink(segment.target, () => false),
-                                    selection,
-                                    onError: props.onError,
-                                  })
-                              : undefined
-                          }
-                        >
-                          {segment.label}
-                        </Text>
-                      );
-                    }}
-                  </Each>
-                </Text>
-              </If>
-            </View>
-          }
-        >
-          {contextMenuContent()}
-        </ContextMenu>
+        <If when={isHuman()} else={messageBody()}>
+          <UserMessageBody
+            text={() => props.message().content.text}
+            expanded={expanded}
+            menu={bodyMenu}
+            onCollapse={selection.clear}
+          >
+            {messageBody()}
+          </UserMessageBody>
+        </If>
       </If>
       <If when={!isDeleted() && props.message().content.attachments.length > 0}>
         <HistoryAttachments

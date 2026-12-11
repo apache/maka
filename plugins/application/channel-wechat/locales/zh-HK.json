@@ -32,6 +32,7 @@
   "section.reviewedPairings": "已批准與已拒絕發送者",
   "status.connected": "已連接",
   "status.connecting": "連接中…",
+  "status.context_expired": "已連接，微信已暫停推送，請在微信中發送一條訊息以恢復",
   "status.error": "連接異常",
   "status.reconnecting": "重新連接中…"
 }

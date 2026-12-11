@@ -757,6 +757,10 @@
   "Search skills": "Search skills",
   "{count} selected": "{count} selected",
   "Add \"{name}\"": "Add \"{name}\"",
+  "Collapse message": "Collapse message",
+  "Expand message": "Expand message",
+  "Show more": "Show more",
+  "Show less": "Show less",
   "Could not load skills.": "Could not load skills.",
   "No skills match this search.": "No skills match this search.",
   "Selected": "Selected"

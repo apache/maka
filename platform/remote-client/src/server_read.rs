@@ -21,13 +21,20 @@ use crate::{
     DeviceIdentity, RegisteredRootId, RemoteClientError, RemoteHostConnection, RootId,
     ServerDirectorySnapshot, ServerHostEntry, link::Link,
 };
-use maka_remote_pairing::{RelayEndpoint, parse_peer_id, valid_relay_bearer};
-use maka_remote_transport::{PeerEndpoint, Relay, TlsTrust};
+use maka_remote_pairing::{DevicePublicKey, RelayEndpoint, parse_peer_id, valid_relay_bearer};
+use maka_remote_transport::{PeerEndpoint, Relay, RelayAuthRejected, TlsTrust};
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{io, net::IpAddr, path::Path, time::Duration};
+use std::{
+    io,
+    net::IpAddr,
+    path::Path,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use thiserror::Error;
+use tokio::sync::Mutex;
 
 #[derive(Debug, Error)]
 pub enum ServerReadError {
@@ -359,6 +366,7 @@ pub struct ServerConnection {
     /// on a retired connection can never resurrect a deleted or replaced `server.json`.
     persist_guard: std::sync::Arc<tokio::sync::Mutex<bool>>,
     token: std::sync::Arc<str>,
+    endpoints: Arc<Mutex<Vec<DirectoryEndpoint>>>,
 }
 
 #[derive(Deserialize)]
@@ -389,6 +397,13 @@ pub struct ServerDirectory {
     pub revoked: Vec<RootId>,
     relays: Vec<RelayEndpoint>,
     relay_token: Option<String>,
+    endpoints: Arc<Mutex<Vec<DirectoryEndpoint>>>,
+}
+
+struct DirectoryEndpoint {
+    device: DevicePublicKey,
+    routes: Vec<(RelayEndpoint, Option<String>)>,
+    peer: Weak<PeerEndpoint>,
 }
 
 impl ServerConnection {
@@ -439,6 +454,7 @@ impl ServerConnection {
                     })),
                     persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
                     token: membership.device_token.into(),
+                    endpoints: Default::default(),
                 })
             })
             .transpose()
@@ -518,6 +534,7 @@ impl ServerConnection {
             })),
             persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
             token: token.into(),
+            endpoints: Default::default(),
         })
     }
 
@@ -592,6 +609,7 @@ impl ServerConnection {
             })),
             persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
             token: token.into(),
+            endpoints: Default::default(),
         })
     }
 
@@ -809,6 +827,7 @@ impl ServerConnection {
             revoked,
             relays: health.relay_urls,
             relay_token: snapshot.relay_auth_token,
+            endpoints: self.endpoints.clone(),
         })
     }
 
@@ -836,6 +855,57 @@ impl ServerConnection {
 }
 
 impl ServerDirectory {
+    async fn endpoint(
+        &self,
+        identity: &DeviceIdentity,
+        routes: &[RelayEndpoint],
+    ) -> Result<Arc<PeerEndpoint>, RemoteClientError> {
+        if routes.is_empty() {
+            return Err(RemoteClientError::NoNativeRoute);
+        }
+        let mut routes = routes
+            .iter()
+            .map(|route| {
+                let token = if self.relays.contains(route) {
+                    self.relay_token.clone()
+                } else {
+                    None
+                };
+                (route.clone(), token)
+            })
+            .collect::<Vec<_>>();
+        routes.sort_unstable_by(|(a, _), (b, _)| a.url.cmp(&b.url));
+        let device = identity.public_key();
+        let mut endpoints = self.endpoints.lock().await;
+        endpoints.retain(|entry| entry.peer.strong_count() != 0);
+        if let Some(peer) = endpoints.iter().find_map(|entry| {
+            if entry.device == device && entry.routes == routes {
+                entry.peer.upgrade()
+            } else {
+                None
+            }
+        }) {
+            return Ok(peer);
+        }
+        let relays = routes
+            .iter()
+            .map(|(route, token)| Relay::new(route, None, token.clone()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(RemoteClientError::Transport)?;
+        // A second registration of the same endpoint ID at a relay deactivates the first.
+        let peer = Arc::new(
+            PeerEndpoint::bind(identity, &relays, false)
+                .await
+                .map_err(RemoteClientError::Transport)?,
+        );
+        endpoints.push(DirectoryEndpoint {
+            device,
+            routes,
+            peer: Arc::downgrade(&peer),
+        });
+        Ok(peer)
+    }
+
     pub async fn connect(
         &self,
         identity: &DeviceIdentity,
@@ -843,29 +913,14 @@ impl ServerDirectory {
     ) -> Result<RemoteHostConnection, RemoteClientError> {
         let dial = async {
             let key = parse_peer_id(host.peer_id.as_str())?;
-            let relays = host
-                .relay_urls
-                .iter()
-                .map(|route| {
-                    let token = self
-                        .relays
-                        .iter()
-                        .any(|relay| relay == route)
-                        .then(|| self.relay_token.clone())
-                        .flatten();
-                    Relay::new(route, None, token).map_err(RemoteClientError::Transport)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if relays.is_empty() {
-                return Err(RemoteClientError::NoNativeRoute);
-            }
-            let endpoint = PeerEndpoint::bind(identity, &relays, false)
-                .await
-                .map_err(RemoteClientError::Transport)?;
+            let endpoint = self.endpoint(identity, &host.relay_urls).await?;
             let peer = endpoint
-                .connect(&key)
+                .connect_shared(&key)
                 .await
-                .map_err(RemoteClientError::Transport)?;
+                .map_err(|cause| match cause.downcast::<RelayAuthRejected>() {
+                    Ok(rejected) => RemoteClientError::RelayAuth(*rejected),
+                    Err(cause) => RemoteClientError::Transport(cause),
+                })?;
             RemoteHostConnection::connect(
                 Link::peer(endpoint, peer),
                 host.root_id.as_str(),

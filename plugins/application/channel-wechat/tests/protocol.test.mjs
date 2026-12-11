@@ -591,3 +591,40 @@ test('parseIlinkJson preserves exact 64-bit integer message_id values without co
   assert.throws(() => protocol.parseIlinkJson('{"message_id": -}'), SyntaxError);
   assert.throws(() => protocol.parseIlinkJson('{"message_id": "unclosed'), SyntaxError);
 });
+
+test('checkSendMessageResponseCode treats -2 as non-retryable context_expired without altering getupdates code handling', () => {
+  assert.deepEqual(protocol.checkSendMessageResponseCode({ ret: 0 }), { ret: 0 });
+
+  assert.throws(
+    () => protocol.checkSendMessageResponseCode({ ret: -2 }),
+    (err) => err.kind === 'context_expired' && err.code === -2 && err.retryable === false,
+  );
+  assert.throws(
+    () => protocol.checkSendMessageResponseCode({ errcode: -2 }),
+    (err) => err.kind === 'context_expired' && err.code === -2 && err.retryable === false,
+  );
+  assert.throws(
+    () => protocol.checkSendMessageResponseCode({ errcode: -14, ret: -2 }),
+    (err) => err.kind === 'session_expired' && err.code === -14 && err.retryable === false,
+  );
+  assert.throws(
+    () => protocol.checkSendMessageResponseCode({ errcode: -2, ret: -14 }),
+    (err) => err.kind === 'session_expired' && err.code === -14 && err.retryable === false,
+  );
+  assert.throws(
+    () => protocol.checkIlinkResponseCode({ errcode: -2, ret: -14 }),
+    (err) => err.kind === 'session_expired' && err.code === -14 && err.retryable === false,
+  );
+  assert.throws(
+    () => protocol.checkIlinkResponseCode({ errcode: -14, ret: 'invalid' }),
+    (err) => err.kind === 'protocol',
+  );
+  assert.throws(
+    () => protocol.checkSendMessageResponseCode({ ret: -1 }),
+    (err) => err.kind === 'api_error' && err.code === -1 && err.retryable === true,
+  );
+  assert.throws(
+    () => protocol.checkIlinkResponseCode({ ret: -2 }),
+    (err) => err.kind === 'api_error' && err.code === -2 && err.retryable === true,
+  );
+});

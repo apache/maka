@@ -593,6 +593,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 93,
+        description: "restore agent_session_history namespace_id and run FK indexes",
+        sql: include_str!("../migrations/0093_restore_session_history_namespace_index.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 fn v87_session_is_quiescent(

@@ -874,3 +874,132 @@ async fn ipv6_http_relay_registers_but_https_literal_is_rejected_at_configuratio
     .await
     .expect("IPv6 HTTP relay registration timed out");
 }
+
+#[tokio::test]
+async fn shared_endpoint_distinguishes_visible_relay_rejection_and_keeps_other_candidates() {
+    use maka_remote_transport::RelayAuthRejected;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::{TcpListener, TcpSocket},
+    };
+
+    timeout(DEADLINE * 2, async {
+        let mut proxies = tokio::task::JoinSet::new();
+        let mut routes = Vec::new();
+        for probe_ok in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let route = RelayEndpoint {
+                url: format!("http://{}", listener.local_addr().unwrap()),
+                cert_sha256: None,
+                quic_port: None,
+            };
+            let (observed, receiver) = mpsc::unbounded_channel();
+            routes.push((route, receiver));
+            proxies.spawn(async move {
+                let mut requests = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        Some(result) = requests.join_next() => result.unwrap(),
+                        result = listener.accept() => {
+                            let (stream, _) = result.unwrap();
+                            let observed = observed.clone();
+                            requests.spawn(async move {
+                                let mut stream = BufReader::new(stream);
+                                let mut line = String::new();
+                                stream.read_line(&mut line).await.unwrap();
+                                let upgrade = line.starts_with("GET /relay ");
+                                while !line.is_empty() && line != "\r\n" {
+                                    line.clear();
+                                    stream.read_line(&mut line).await.unwrap();
+                                }
+                                let status = if upgrade || !probe_ok { "401 Unauthorized" } else { "200 OK" };
+                                let response = format!(
+                                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                if let Err(error) = stream.get_mut().write_all(response.as_bytes()).await {
+                                    assert!(matches!(error.kind(),
+                                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset));
+                                }
+                                if upgrade {
+                                    observed.send(()).unwrap();
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        for ((route, upgrades), visible) in routes.iter_mut().zip([true, false]) {
+            let relay = Relay::new(route, None, None).unwrap();
+            let identity = DeviceIdentity::generate().unwrap();
+            let target = DeviceIdentity::generate().unwrap().public_key();
+            let endpoint = PeerEndpoint::bind(&identity, &[relay], true).await.unwrap();
+            let result = timeout(Duration::from_secs(5), endpoint.connect_shared(&target)).await;
+            assert!(upgrades.try_recv().is_ok(), "fixture never served a relay upgrade");
+            if visible {
+                assert!(matches!(result, Ok(Err(error)) if error.is::<RelayAuthRejected>()));
+            } else {
+                assert!(result.is_err(), "non-home rejection must not be inferred");
+            }
+            endpoint.close().await;
+        }
+
+        let (denied, upgrades) = &mut routes[0];
+        while upgrades.try_recv().is_ok() {}
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let good_addr = socket.local_addr().unwrap();
+        let good_route = RelayEndpoint {
+            url: format!("http://{good_addr}"),
+            cert_sha256: None,
+            quic_port: None,
+        };
+        let (_dir, host) = logs_host().await;
+        let host_key = host.device_identity().public_key();
+        let identity = DeviceIdentity::generate().unwrap();
+        host.grant_peer_access(PeerId::new(identity.public_key().to_string()).unwrap())
+            .await
+            .unwrap();
+        let good_relay = || Relay::new(&good_route, None, Some(TOKEN.into())).unwrap();
+        let denied = Relay::new(denied, None, None).unwrap();
+        let endpoint = PeerEndpoint::bind(&identity, &[denied, good_relay()], true).await.unwrap();
+        let cancel = CancellationToken::new();
+        let _cancel = cancel.clone().drop_guard();
+        let ready = async {
+            timeout(Duration::from_secs(5), upgrades.recv())
+                .await.expect("first candidate was not dialed").unwrap();
+            drop(socket);
+            let relay = RelayServer::bind(Some(good_addr), None, None, None, Some(TOKEN)).await.unwrap();
+            let transport = HostPeerTransport::bind(&host, &[good_relay()], true)
+                .await.unwrap().require_existing_grant();
+            transport.wait_for_relay().await.unwrap();
+            let (sender, ingress) = HostPeerTransport::ingress();
+            let transport_task = tokio::spawn(transport.serve(sender, cancel.clone(), |_, _| {}));
+            let host_task = tokio::spawn({
+                let host = host.clone();
+                let cancel = cancel.clone();
+                async move { host.serve_peer_streams(ingress, cancel).await }
+            });
+            (relay, transport_task, host_task)
+        };
+        let (connection, (relay, transport_task, host_task)) = tokio::join!(
+            timeout(Duration::from_secs(5), endpoint.connect_shared(&host_key)),
+            ready
+        );
+        let client = connection
+            .expect("authorized relay candidate exceeded the directory dial deadline")
+            .expect("authorized relay candidate did not connect")
+            .connect_client().await.unwrap();
+        read_logs(&client).await;
+        drop(client);
+        endpoint.close().await;
+        cancel.cancel();
+        transport_task.await.unwrap().unwrap();
+        host_task.await.unwrap().unwrap();
+        host.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("shared relay authentication and candidate test timed out");
+}
