@@ -518,6 +518,8 @@ async function renderPage(record: PageRecord, docId: number): Promise<void> {
 
     record.textLayerDiv.replaceChildren();
     pdfjsLib.setLayerDimensions(record.textLayerDiv, viewport);
+    // PDF.js v5 TextLayer computes font-size from --total-scale-factor, which setLayerDimensions does not set.
+    record.textLayerDiv.style.setProperty('--total-scale-factor', String(viewport.scale));
     const textLayer = new pdfjsLib.TextLayer({
       textContentSource: page.streamTextContent(),
       container: record.textLayerDiv,
