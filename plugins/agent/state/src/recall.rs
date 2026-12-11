@@ -43,7 +43,7 @@ pub(crate) mod blocks;
 pub(crate) mod index;
 pub(crate) mod migrate_v58;
 pub(crate) mod migrate_v89;
-mod query;
+pub(crate) mod query;
 pub(crate) use query::{checked_source_cut, checked_source_range};
 pub(crate) mod terms;
 pub use find::{Find, FindPage, Found, Landmark};

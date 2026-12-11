@@ -394,7 +394,7 @@ struct Candidate {
     matched: Vec<String>,
     score: f64,
 }
-fn operation_receipt_settled(c: &Connection, sequence: u64) -> Result<bool, StoreError> {
+pub(crate) fn operation_receipt_settled(c: &Connection, sequence: u64) -> Result<bool, StoreError> {
     use maka_agent_facts::cells::CellEvent;
     let bytes: Vec<u8> = c
         .prepare_cached(

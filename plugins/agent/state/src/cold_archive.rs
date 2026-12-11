@@ -51,7 +51,7 @@ const DEFAULT_SWEEP_MAX_SESSIONS: usize = 64;
 
 // Only strictly informational telemetry facts whose removal leaves fold::RunView replay
 // and live continuation 100% state-machine equivalent.
-const PRUNABLE_TRACE_KINDS: &[&str] = &["model_first_token_observed", "budget_charged"];
+const PRUNABLE_TRACE_KINDS: &[&str] = &["model_first_token_observed"];
 
 const TOOL_OUTPUT_KINDS: &[&str] = &["local_tool_returned", "host_tool_result_recorded"];
 
@@ -1178,6 +1178,42 @@ fn commit_freeze_in_tx(
         crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
     );
     c.prepare_cached(&freeze_recall_sql)?.execute([ns_id])?;
+    let settlement_candidates: Vec<(i64, i64)> = {
+        let mut stmt = c.prepare_cached(
+            "SELECT d.id, d.sequence
+             FROM agent_recall_messages d
+             JOIN agent_session_history h
+               ON h.namespace_id = d.namespace_id AND h.sequence = d.sequence AND h.run = d.run
+             WHERE d.namespace_id = ?1
+               AND d.transcript_visible = 1
+               AND (
+                   h.kind = 'operation_observed'
+                   OR (
+                       h.kind = 'cell' AND NOT h.tool_start
+                       AND (
+                           SELECT json_extract(maka_content_text(b.payload, b.encoding), '$.fact.event.kind')
+                           FROM agent_facts f
+                           JOIN contents b ON b.id = f.body_content_id
+                           WHERE f.sequence = h.sequence
+                       ) = 'child_observed'
+                   )
+               )",
+        )?;
+        stmt.query_map([ns_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    if !settlement_candidates.is_empty() {
+        let mut hide = c.prepare_cached(
+            "UPDATE agent_recall_messages SET transcript_visible = 0 WHERE id = ?1",
+        )?;
+        for (row_id, seq) in settlement_candidates {
+            if let Ok(seq_u64) = u64::try_from(seq)
+                && !crate::recall::query::operation_receipt_settled(c, seq_u64)?
+            {
+                hide.execute([row_id])?;
+            }
+        }
+    }
 
     // Enqueue all content IDs referenced by these runs for deferred GC (shared blobs survive
     // because content_references still tracks other live runs, artifacts, and snapshots).
@@ -1705,6 +1741,7 @@ struct ArchiveVersion {
     tail_prefix_digest: Vec<u8>,
     pruned_trace_facts: i64,
     pruned_blob_bytes: i64,
+    pruned_checked_min_blob_bytes: Option<i64>,
 }
 
 struct ReadArchivePayload {
@@ -1716,7 +1753,8 @@ impl Query for ReadArchivePayload {
     type Output = Option<(i64, ArchiveVersion, Vec<u8>)>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         Ok(c.prepare_cached(
-            "SELECT namespace_id, tail_sequence, tail_prefix_digest, pruned_trace_facts, pruned_blob_bytes, payload
+            "SELECT namespace_id, tail_sequence, tail_prefix_digest, pruned_trace_facts,
+                    pruned_blob_bytes, pruned_checked_min_blob_bytes, payload
              FROM agent_session_archives WHERE owner=?1 AND session=?2",
         )?
         .query_row(params![self.owner_json, self.session], |r| {
@@ -1727,8 +1765,9 @@ impl Query for ReadArchivePayload {
                     tail_prefix_digest: r.get(2)?,
                     pruned_trace_facts: r.get(3)?,
                     pruned_blob_bytes: r.get(4)?,
+                    pruned_checked_min_blob_bytes: r.get(5)?,
                 },
-                r.get(5)?,
+                r.get(6)?,
             ))
         })
         .optional()?)
@@ -1756,7 +1795,8 @@ impl Statement for CommitThaw {
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let cur: Option<ArchiveVersion> = c
             .prepare_cached(
-                "SELECT tail_sequence, tail_prefix_digest, pruned_trace_facts, pruned_blob_bytes
+                "SELECT tail_sequence, tail_prefix_digest, pruned_trace_facts,
+                        pruned_blob_bytes, pruned_checked_min_blob_bytes
                  FROM agent_session_archives WHERE namespace_id=?1 AND owner=?2 AND session=?3",
             )?
             .query_row(params![self.ns_id, &self.owner_json, &self.session], |r| {
@@ -1765,6 +1805,7 @@ impl Statement for CommitThaw {
                     tail_prefix_digest: r.get(1)?,
                     pruned_trace_facts: r.get(2)?,
                     pruned_blob_bytes: r.get(3)?,
+                    pruned_checked_min_blob_bytes: r.get(4)?,
                 })
             })
             .optional()?;
@@ -2208,12 +2249,7 @@ fn prune_decoded_archive(
         .meta
         .history_content_refs
         .retain(|r| kept_sequences.contains(&r.first_sequence));
-    archive.meta.cells.clear();
-    archive.meta.external_effects.clear();
-    archive.meta.diagnostics.clear();
-    archive.meta.diagnostic_coverage.clear();
-    archive.meta.tools.clear();
-    archive.meta.attempts.clear();
+
     archive
         .meta
         .model_items
@@ -2343,7 +2379,7 @@ pub fn prune_archive_traces_sync(
     let row: Option<(i64, ArchiveVersion, i64, Vec<u8>)> = c
         .prepare_cached(
             "SELECT namespace_id, tail_sequence, tail_prefix_digest, pruned_trace_facts,
-                    pruned_blob_bytes, compressed_bytes, payload
+                    pruned_blob_bytes, pruned_checked_min_blob_bytes, compressed_bytes, payload
              FROM agent_session_archives WHERE owner=?1 AND session=?2",
         )?
         .query_row(params![owner_json, session], |r| {
@@ -2354,20 +2390,24 @@ pub fn prune_archive_traces_sync(
                     tail_prefix_digest: r.get(2)?,
                     pruned_trace_facts: r.get(3)?,
                     pruned_blob_bytes: r.get(4)?,
+                    pruned_checked_min_blob_bytes: r.get(5)?,
                 },
-                r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })
         .optional()?;
     let Some((ns_id, expected, before_compressed, payload)) = row else {
         return Ok(PruneOutcome::NotArchived);
     };
-    if expected.pruned_trace_facts > 0 || expected.pruned_blob_bytes > 0 {
+    let min_blob_i64 = i64::try_from(min_blob_bytes).unwrap_or(i64::MAX);
+    if expected
+        .pruned_checked_min_blob_bytes
+        .is_some_and(|checked| checked <= min_blob_i64)
+    {
         return Ok(PruneOutcome::AlreadyPruned);
     }
     let decoded = decode_archive(&payload)?;
-    let min_blob_i64 = i64::try_from(min_blob_bytes).unwrap_or(i64::MAX);
     let Some(pruned) = prune_decoded_archive(decoded, min_blob_bytes)? else {
         mark_prune_checked_in_tx(c, ns_id, &expected, min_blob_i64)?;
         return Ok(PruneOutcome::NoOp);
@@ -2405,15 +2445,20 @@ fn mark_prune_checked_in_tx(
              WHERE namespace_id = ?1
                AND tail_sequence = ?3
                AND tail_prefix_digest = ?4
-               AND pruned_trace_facts = 0
-               AND pruned_blob_bytes = 0",
+               AND pruned_trace_facts = ?5
+               AND pruned_blob_bytes = ?6",
         )?
         .execute(params![
             ns_id,
             min_blob_i64,
             expected.tail_sequence,
             expected.tail_prefix_digest.as_slice(),
+            expected.pruned_trace_facts,
+            expected.pruned_blob_bytes,
         ])?;
+    if changed > 0 {
+        let _ = crate::recall::blocks::slim_namespace_for_stale_archive(c, ns_id)?;
+    }
     Ok(changed > 0)
 }
 
@@ -2431,7 +2476,8 @@ fn commit_prune_in_tx(
 ) -> Result<PruneOutcome, StoreError> {
     let cur: Option<ArchiveVersion> = c
         .prepare_cached(
-            "SELECT tail_sequence, tail_prefix_digest, pruned_trace_facts, pruned_blob_bytes
+            "SELECT tail_sequence, tail_prefix_digest, pruned_trace_facts,
+                    pruned_blob_bytes, pruned_checked_min_blob_bytes
              FROM agent_session_archives WHERE namespace_id=?1",
         )?
         .query_row([ns_id], |r| {
@@ -2440,13 +2486,17 @@ fn commit_prune_in_tx(
                 tail_prefix_digest: r.get(1)?,
                 pruned_trace_facts: r.get(2)?,
                 pruned_blob_bytes: r.get(3)?,
+                pruned_checked_min_blob_bytes: r.get(4)?,
             })
         })
         .optional()?;
     let Some(cur) = cur else {
         return Ok(PruneOutcome::NotArchived);
     };
-    if cur.pruned_trace_facts > 0 || cur.pruned_blob_bytes > 0 {
+    if cur
+        .pruned_checked_min_blob_bytes
+        .is_some_and(|checked| checked <= min_blob_i64)
+    {
         return Ok(PruneOutcome::AlreadyPruned);
     }
     if cur != *expected {
@@ -2457,9 +2507,9 @@ fn commit_prune_in_tx(
     c.prepare_cached(
         "UPDATE agent_session_archives
          SET fact_count=?2,
-             pruned_trace_facts=?3,
-             pruned_blob_bytes=?4,
-             pruned_checked_min_blob_bytes=?5,
+             pruned_trace_facts=pruned_trace_facts + ?3,
+             pruned_blob_bytes=pruned_blob_bytes + ?4,
+             pruned_checked_min_blob_bytes=MIN(COALESCE(pruned_checked_min_blob_bytes, ?5), ?5),
              uncompressed_bytes=?6,
              compressed_bytes=?7,
              tail_sequence=?8,
@@ -2629,7 +2679,7 @@ impl Query for ReadPruneTarget {
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         Ok(c.prepare_cached(
             "SELECT namespace_id, tail_sequence, tail_prefix_digest, pruned_trace_facts,
-                    pruned_blob_bytes, compressed_bytes, payload
+                    pruned_blob_bytes, pruned_checked_min_blob_bytes, compressed_bytes, payload
              FROM agent_session_archives WHERE owner=?1 AND session=?2",
         )?
         .query_row(params![self.owner_json, self.session], |r| {
@@ -2640,9 +2690,10 @@ impl Query for ReadPruneTarget {
                     tail_prefix_digest: r.get(2)?,
                     pruned_trace_facts: r.get(3)?,
                     pruned_blob_bytes: r.get(4)?,
+                    pruned_checked_min_blob_bytes: r.get(5)?,
                 },
-                r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })
         .optional()?)
@@ -2729,10 +2780,13 @@ pub async fn prune_archive_traces(
     else {
         return Ok(PruneOutcome::NotArchived);
     };
-    if expected.pruned_trace_facts > 0 || expected.pruned_blob_bytes > 0 {
+    let min_blob_i64 = i64::try_from(min_blob_bytes).unwrap_or(i64::MAX);
+    if expected
+        .pruned_checked_min_blob_bytes
+        .is_some_and(|checked| checked <= min_blob_i64)
+    {
         return Ok(PruneOutcome::AlreadyPruned);
     }
-    let min_blob_i64 = i64::try_from(min_blob_bytes).unwrap_or(i64::MAX);
     let work = tokio::task::spawn_blocking(
         move || -> Result<Option<(PrunedArchiveResult, EncodedArchive)>, StoreError> {
             let decoded = decode_archive(&payload)?;
@@ -2846,9 +2900,7 @@ impl Query for FindLifecycleCandidates {
             let mut stmt = c.prepare_cached(
                 "SELECT owner, session, compressed_bytes
                  FROM agent_session_archives
-                 WHERE pruned_trace_facts = 0
-                   AND pruned_blob_bytes = 0
-                   AND (pruned_checked_min_blob_bytes IS NULL OR pruned_checked_min_blob_bytes > ?2)
+                 WHERE (pruned_checked_min_blob_bytes IS NULL OR pruned_checked_min_blob_bytes > ?2)
                    AND last_activity_ms <= ?1
                  ORDER BY last_activity_ms ASC
                  LIMIT ?3",

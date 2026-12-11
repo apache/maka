@@ -381,36 +381,103 @@ async fn tier1_lossless_freeze_auto_thaw_and_live_continuation() {
     assert!(cut_continued.through_sequence > cut_after.through_sequence);
 }
 
+async fn append_completed_attempt_with_first_token(
+    fx: &Fixture,
+    claim: &DriverClaim,
+    head: Head,
+    t0: u64,
+    tokens: u64,
+) -> Head {
+    let step = StepId::new();
+    let attempt = maka_agent_facts::durable::ModelAttemptId::new();
+    let surface = ContentBlob::json(&CompositionSurface {
+        system_prompt: None,
+        tools: Vec::new(),
+        sources: Vec::new(),
+    })
+    .unwrap();
+    let req = ContentBlob::json(&step_spec(
+        step,
+        surface.reference().clone(),
+        fx.empty.reference().clone(),
+    ))
+    .unwrap();
+    fx.store
+        .append(
+            claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step,
+                        request: req.reference().clone(),
+                        adjudications: Vec::new(),
+                    },
+                    UnixMillis((t0 + 5) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared { attempt, step },
+                    UnixMillis((t0 + 6) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: json!({}),
+                    },
+                    UnixMillis((t0 + 7) as i64),
+                ),
+                Change::new(
+                    Fact::ModelFirstTokenObserved { attempt },
+                    UnixMillis((t0 + 8) as i64),
+                ),
+                Change::new(Fact::BudgetCharged { tokens }, UnixMillis((t0 + 9) as i64)),
+                Change::new(
+                    Fact::ModelClosed {
+                        attempt,
+                        outcome: maka_agent_facts::accounting::Outcome::Success,
+                        diagnostic: None,
+                        usage: maka_agent_facts::model::ModelUsage::default(),
+                        protocol: json!({}),
+                    },
+                    UnixMillis((t0 + 10) as i64),
+                ),
+                Change::new(
+                    Fact::ModelCleanupObserved {
+                        attempt,
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                    UnixMillis((t0 + 11) as i64),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis((t0 + 20) as i64),
+                ),
+            ],
+            vec![fx.empty.clone(), surface, req],
+        )
+        .await
+        .unwrap()
+        .head
+}
+
 #[tokio::test]
 async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
     let fx = Fixture::open().await;
     let session = "sess-stale-tier2";
     let t0 = 1_700_000_000_000u64;
-    let (_run, head, claim) = fx.admit_at(session, t0).await;
-
-    let mut changes = Vec::new();
-    for i in 0..10u64 {
-        changes.push(Change::new(
-            Fact::BudgetCharged { tokens: 100 + i },
-            UnixMillis((t0 + (i + 1) * 10) as i64),
-        ));
-    }
-    changes.push(Change::new(
-        Fact::RunTerminated {
-            terminal: Terminal::Completed,
-            diagnostic: None,
-        },
-        UnixMillis((t0 + 200) as i64),
-    ));
-    let head = fx
-        .store
-        .append(&claim, head, changes, vec![])
-        .await
-        .unwrap()
-        .head;
-    assert_eq!(head.revision, 12);
+    let (run, head, claim) = fx.admit_at(session, t0).await;
+    let head = append_completed_attempt_with_first_token(&fx, &claim, head, t0, 321).await;
+    assert_eq!(head.revision, 9);
 
     let data = fx.root.data_writer().unwrap();
+    let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
+    let cut_before = history.capture().await.unwrap();
+    let view_before = history.view_at(&cut_before, run).await.unwrap();
+    assert_eq!(view_before.tokens, 321);
+
     let now_ms = t0 + 100 * MS_PER_DAY;
     let policy = StorageLifecyclePolicy {
         cold_archive_after_days: Some(14),
@@ -424,7 +491,7 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
         .unwrap();
     assert_eq!(sweep.frozen_sessions, 1);
     assert_eq!(sweep.pruned_sessions, 1);
-    assert_eq!(sweep.pruned_trace_facts, 10);
+    assert_eq!(sweep.pruned_trace_facts, 1);
 
     let owner_json = serde_json::to_string(&fx.owner).unwrap();
     let (facts, hist, archived, pruned) = data
@@ -434,17 +501,23 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
     assert_eq!(facts, 0);
     assert_eq!(hist, 0);
     assert!(archived);
-    assert_eq!(pruned, 10);
+    assert_eq!(pruned, 1);
 
-    // Thaw verifies re-chained prefix_digest and contiguous revisions (1..=2).
-    let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
+    // Thaw verifies re-chained prefix_digest, contiguous revisions (1..=8), preserved BudgetCharged
+    // token count via full fold replay (view_at), and preserved attempts projections (find_run).
     let cut = history.capture().await.unwrap();
     let page = history.page(&cut, 0, 100).await.unwrap();
-    assert_eq!(page.items.len(), 2);
-    assert_eq!(page.items[0].recorded.revision, 1);
-    assert_eq!(page.items[1].recorded.revision, 2);
-    assert_eq!(page.items[0].recorded.fact.kind(), "run_admitted");
-    assert_eq!(page.items[1].recorded.fact.kind(), "run_terminated");
+    assert_eq!(page.items.len(), 8);
+    for (idx, item) in page.items.iter().enumerate() {
+        assert_eq!(item.recorded.revision, (idx + 1) as u64);
+        assert_ne!(item.recorded.fact.kind(), "model_first_token_observed");
+    }
+    let view_after = history.view_at(&cut, run).await.unwrap();
+    assert_eq!(view_after.tokens, 321);
+    assert_eq!(view_after.terminal, Some(Terminal::Completed));
+    let loaded = fx.store.find_run(run).await.unwrap().unwrap();
+    assert_eq!(loaded.tokens, 321);
+    assert_eq!(loaded.attempts.len(), 1);
 
     // Admitting a new run on a previously pruned & thawed session works seamlessly.
     let (_run2, head2, claim2) = fx.admit_at(session, now_ms + 1000).await;
@@ -465,7 +538,7 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
         .unwrap();
     let cut2 = history.capture().await.unwrap();
     let page2 = history.page(&cut2, 0, 100).await.unwrap();
-    assert_eq!(page2.items.len(), 4);
+    assert_eq!(page2.items.len(), 10);
 }
 
 #[tokio::test]
@@ -518,27 +591,7 @@ async fn tier2_stale_trace_pruning_slims_recall_blocks_and_keeps_conversation_se
     let t0 = 1_700_000_000_000u64;
     let (run, head, claim) = fx.admit_at(session, t0).await;
 
-    fx.store
-        .append(
-            &claim,
-            head,
-            vec![
-                Change::new(
-                    Fact::BudgetCharged { tokens: 42 },
-                    UnixMillis((t0 + 10) as i64),
-                ),
-                Change::new(
-                    Fact::RunTerminated {
-                        terminal: Terminal::Completed,
-                        diagnostic: None,
-                    },
-                    UnixMillis((t0 + 20) as i64),
-                ),
-            ],
-            vec![],
-        )
-        .await
-        .unwrap();
+    let _ = append_completed_attempt_with_first_token(&fx, &claim, head, t0, 42).await;
 
     let data = fx.root.data_writer().unwrap();
     let owner_json = serde_json::to_string(&fx.owner).unwrap();
@@ -983,27 +1036,7 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
     let t0 = 1_700_000_000_000u64;
     let (run, head, claim) = fx.admit_at(session, t0).await;
 
-    fx.store
-        .append(
-            &claim,
-            head,
-            vec![
-                Change::new(
-                    Fact::BudgetCharged { tokens: 15 },
-                    UnixMillis((t0 + 10) as i64),
-                ),
-                Change::new(
-                    Fact::RunTerminated {
-                        terminal: Terminal::Completed,
-                        diagnostic: None,
-                    },
-                    UnixMillis((t0 + 20) as i64),
-                ),
-            ],
-            vec![],
-        )
-        .await
-        .unwrap();
+    let _ = append_completed_attempt_with_first_token(&fx, &claim, head, t0, 15).await;
 
     let data = fx.root.data_writer().unwrap();
     let owner_json = serde_json::to_string(&fx.owner).unwrap();

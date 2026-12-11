@@ -399,7 +399,12 @@ pub(super) fn delete_policy_sessions_fts(
     Ok(())
 }
 
-fn sqlite_unicode61_matches(text: &str, fts_query: &str) -> bool {
+/// Batch-verify all logical messages in one block inside a single in-memory SQLite transaction
+/// using the exact `unicode61` FTS5 tokenizer, returning the index of the first matching message.
+fn find_first_unicode61_match(
+    messages: &[std::borrow::Cow<'_, str>],
+    fts_query: &str,
+) -> Option<usize> {
     use std::cell::RefCell;
     thread_local! {
         static MATCHER: RefCell<Option<Connection>> = const { RefCell::new(None) };
@@ -417,22 +422,30 @@ fn sqlite_unicode61_matches(text: &str, fts_query: &str) -> bool {
                 *guard = Some(conn);
             }
         }
-        let Some(conn) = guard.as_ref() else {
-            return false;
-        };
-        let _ = conn.execute("DELETE FROM msg_match", []);
-        if conn
-            .execute("INSERT INTO msg_match(body) VALUES (?1)", [text])
-            .is_err()
+        let conn = guard.as_mut()?;
+        let tx = conn.transaction().ok()?;
+        let _ = tx.execute("DELETE FROM msg_match", []);
         {
-            return false;
+            let mut ins = tx
+                .prepare_cached("INSERT INTO msg_match(rowid, body) VALUES (?1, ?2)")
+                .ok()?;
+            for (idx, body) in messages.iter().enumerate() {
+                if !body.is_empty() {
+                    let _ = ins.execute(params![idx as i64, body.as_ref()]);
+                }
+            }
         }
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM msg_match WHERE msg_match MATCH ?1)",
-            [fts_query],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false)
+        let hit = tx
+            .prepare_cached(
+                "SELECT rowid FROM msg_match WHERE msg_match MATCH ?1 ORDER BY rowid LIMIT 1",
+            )
+            .ok()?
+            .query_row([fts_query], |r| r.get::<_, i64>(0))
+            .optional()
+            .ok()?
+            .and_then(|id| usize::try_from(id).ok());
+        let _ = tx.rollback();
+        hit
     })
 }
 
@@ -444,9 +457,39 @@ pub(super) fn snippet_from_parts(
     terms: &[String],
     fts_query: &str,
 ) -> Option<String> {
-    if terms.is_empty() || fts_query.is_empty() {
-        return parts.first().map(|p| build_snippet(p.body_text(), terms));
+    if parts.is_empty() {
+        return None;
     }
+    if terms.is_empty() || fts_query.is_empty() {
+        return Some(build_snippet(parts[0].body_text(), terms));
+    }
+    // Single-term queries cannot cross-match across separate messages: mirror_messages_fts
+    // already proved at least one message in this block contains the term.
+    if terms.len() == 1 {
+        for part in parts {
+            let text = part.body_text();
+            if !text.is_empty()
+                && token_spans(text)
+                    .into_iter()
+                    .any(|(s, e)| token_matches(&text[s..e], terms))
+            {
+                return Some(build_snippet(text, terms));
+            }
+        }
+        let messages = collect_logical_messages(parts);
+        if let Some(idx) = find_first_unicode61_match(&messages, fts_query) {
+            return Some(build_snippet(&messages[idx], terms));
+        }
+        return Some(build_snippet(parts[0].body_text(), terms));
+    }
+
+    let messages = collect_logical_messages(parts);
+    let idx = find_first_unicode61_match(&messages, fts_query)?;
+    Some(build_snippet(&messages[idx], terms))
+}
+
+fn collect_logical_messages(parts: &[StoredPart]) -> Vec<std::borrow::Cow<'_, str>> {
+    let mut messages = Vec::new();
     let mut i = 0;
     while i < parts.len() {
         let msg_id = parts[i].source_message_id();
@@ -455,22 +498,17 @@ pub(super) fn snippet_from_parts(
             j += 1;
         }
         if j == i + 1 {
-            let text = parts[i].body_text();
-            if !text.is_empty() && sqlite_unicode61_matches(text, fts_query) {
-                return Some(build_snippet(text, terms));
-            }
+            messages.push(std::borrow::Cow::Borrowed(parts[i].body_text()));
         } else {
             let mut combined = String::new();
             for p in &parts[i..j] {
                 combined.push_str(p.body_text());
             }
-            if !combined.is_empty() && sqlite_unicode61_matches(&combined, fts_query) {
-                return Some(build_snippet(&combined, terms));
-            }
+            messages.push(std::borrow::Cow::Owned(combined));
         }
         i = j;
     }
-    None
+    messages
 }
 
 /// Migrate a v1 `mirror_messages` table in place into v2 `mirror_message_blocks` + contentless FTS5
