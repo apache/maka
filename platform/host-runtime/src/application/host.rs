@@ -113,7 +113,6 @@ pub struct AuthenticatedPeerStream {
 
 #[derive(Clone, Debug, Default)]
 pub struct StartupTimings {
-    pub application_start: Duration,
     pub endpoints_start: Duration,
     pub access_prepare: Duration,
     pub release_superseded: Duration,
@@ -298,7 +297,6 @@ impl Host {
                 .values()
                 .map(|endpoint| endpoint.consumer.clone())
                 .collect();
-            let application_started = tokio::time::Instant::now();
             application_owner = Some(Application::start_loaded_with_options(
                 store.clone(),
                 loaded,
@@ -309,7 +307,6 @@ impl Host {
                 options.shutdown_recovery_grace,
                 priority_consumers,
             )?);
-            let application_start = application_started.elapsed();
             let application_client = application_owner
                 .as_ref()
                 .expect("application started")
@@ -380,7 +377,6 @@ impl Host {
             let release_superseded = release_started.elapsed();
             let slowest_plugin = application_client.snapshot().slowest_init;
             let startup_timings = StartupTimings {
-                application_start,
                 endpoints_start,
                 access_prepare,
                 release_superseded,
@@ -671,6 +667,7 @@ impl Host {
             prepare_ms = prepare.as_millis() as u64,
             endpoints_start_ms = host.endpoints_start.as_millis() as u64,
             access_prepare_ms = host.access_prepare.as_millis() as u64,
+            release_superseded_ms = host.release_superseded.as_millis() as u64,
             host_open_ms = host_open.as_millis() as u64,
             publish_registration_ms = publish_registration.as_millis() as u64,
             total_ms = total.as_millis() as u64,

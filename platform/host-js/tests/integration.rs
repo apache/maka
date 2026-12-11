@@ -3355,11 +3355,12 @@ async fn slow_background_js_plugin_does_not_block_host_open_and_shutdown_kills_c
         let slow_js = format!(
             r#"
             const PING = {ping};
+            const PID_FILE = {pid_file};
             export async function activate(_config, host) {{
                 const {{ processId }} = await host.invoke({{
                     operation: 'processSpawn',
                     command: '/bin/sh',
-                    args: ['-c', 'echo $$ > {pid_file}; exec sleep 60'],
+                    args: ['-c', 'echo $$ > "$1"; exec sleep 60', '_', PID_FILE],
                 }});
                 await host.invoke({{ operation: 'processRead', processId }});
                 return {{ svc: {{ contract: PING, service: ['svc'] }} }};
@@ -3369,7 +3370,7 @@ async fn slow_background_js_plugin_does_not_block_host_open_and_shutdown_kills_c
             }};
             "#,
             ping = serde_json::to_string(&ping_contract).unwrap(),
-            pid_file = pid_file.display(),
+            pid_file = serde_json::to_string(&pid_file.to_string_lossy()).unwrap(),
         );
 
         let slow_pkg = Package::new(BTreeMap::from([
@@ -3568,6 +3569,259 @@ async fn slow_background_js_plugin_does_not_block_host_open_and_shutdown_kills_c
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
+        store.drain().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shared_realm_shutdown_isolates_stuck_activate_from_active_sibling_close() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        private_directory(&root_dir).unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &root_dir,
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stuck_entered = Arc::new(tokio::sync::Notify::new());
+        let sibling_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stuck_entered_srv = stuck_entered.clone();
+        let sibling_closed_srv = sibling_closed.clone();
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/stuck-entered") {
+                    stuck_entered_srv.notify_one();
+                } else if req.contains("/sibling-closed") {
+                    sibling_closed_srv.store(true, Ordering::SeqCst);
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK
+Content-Length: 2
+Connection: close
+
+ok")
+                    .await;
+            }
+        });
+
+        let ping_contract = Contract {
+            name: "test.SharedRealmPing".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([(
+                    "ping".into(),
+                    Method {
+                        mode: MethodMode::Query,
+                        input: json!({ "type": "object" }).into(),
+                        output: json!({ "type": "object" }).into(),
+                        progress: None,
+                        resources: BTreeMap::new(),
+                    },
+                )]),
+            },
+        };
+
+        let active_js = format!(
+            r#"
+            const PING = {ping};
+            let hostRef;
+            export async function activate(_config, host) {{
+                hostRef = host;
+                return {{ svc: {{ contract: PING, service: ['svc'] }} }};
+            }}
+            export async function close() {{
+                await new Promise((resolve) => setTimeout(resolve, 650));
+                await hostRef.invoke({{ operation: 'fetch', url: {close_url}, method: 'POST' }});
+            }}
+            export const svc = {{
+                async ping() {{ return {{ ok: true }}; }}
+            }};
+            "#,
+            ping = serde_json::to_string(&ping_contract).unwrap(),
+            close_url = serde_json::to_string(&format!("http://{addr}/sibling-closed")).unwrap(),
+        );
+        let stuck_js = format!(
+            r#"
+            const PING = {ping};
+            export async function activate(_config, host) {{
+                await host.invoke({{ operation: 'fetch', url: {entered_url}, method: 'POST' }});
+                await new Promise(() => {{}});
+                return {{ svc: {{ contract: PING, service: ['svc'] }} }};
+            }}
+            export const svc = {{
+                async ping() {{ return {{ ok: true }}; }}
+            }};
+            "#,
+            ping = serde_json::to_string(&ping_contract).unwrap(),
+            entered_url = serde_json::to_string(&format!("http://{addr}/stuck-entered")).unwrap(),
+        );
+
+        let active_pkg = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "test.js.shared.active",
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "javascript", "module": "active.mjs", "realm": "shared" },
+                            "configuration": { "type": "object" },
+                            "exports": {
+                                "svc": { "contract": ping_contract, "availability": "required" }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            ("active.mjs".into(), active_js.into_bytes()),
+        ]))
+        .unwrap();
+        let stuck_pkg = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "test.js.shared.stuck",
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "javascript", "module": "stuck.mjs", "realm": "shared" },
+                            "configuration": { "type": "object" },
+                            "exports": {
+                                "svc": { "contract": ping_contract, "availability": "required" }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            ("stuck.mjs".into(), stuck_js.into_bytes()),
+        ]))
+        .unwrap();
+        let gateway_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.js.shared.gateway",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": maka_host_runtime::application::transport::GATEWAY },
+                        "configuration": { "type": "object" },
+                        "imports": {
+                            "svc": { "contract": ping_contract, "cardinality": { "kind": "one" } }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let active_key = Uuid::new_v4();
+        let stuck_key = Uuid::new_v4();
+        let gateway_key = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "active_shared": {
+                            "key": active_key,
+                            "package": { "source": "pinned", "package": active_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "stuck_shared": {
+                            "key": stuck_key,
+                            "package": { "source": "pinned", "package": stuck_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "svc": [{ "kind": "instance", "path": ["active_shared"], "export": "svc" }]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+                vec![],
+                vec![active_pkg, stuck_pkg, gateway_pkg],
+            )
+            .await
+            .unwrap();
+
+        let configuration = Configuration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "svc": {
+                    "consumer": [gateway_key],
+                    "import": "svc",
+                    "grant": { "methods": ["ping"], "recovery": false }
+                }
+            }))
+            .unwrap(),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let host = Host::open_with_options(
+            store.clone(),
+            deployment,
+            NativeRegistry::default(),
+            Some(maka_host_js::factory(Default::default())),
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), stuck_entered.notified())
+            .await
+            .expect("background stuck shared plugin must enter activate()");
+
+        tokio::time::timeout(Duration::from_secs(4), host.shutdown())
+            .await
+            .expect("shutdown must cancel stuck shared activate within bounded time")
+            .unwrap();
+        assert!(
+            sibling_closed.load(Ordering::SeqCst),
+            "cancelling stuck shared activate() must not terminate sibling plugin's close() hook"
+        );
+
+        server_task.abort();
         store.drain().await;
     })
     .await

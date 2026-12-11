@@ -576,7 +576,6 @@ async fn priority_endpoint_startup_does_not_wait_for_slow_background_plugin_and_
         "startup timings must capture slowest initialized plugin"
     );
 
-    // Background plugin starts automatically right after priority endpoint consumers settle.
     tokio::time::timeout(Duration::from_secs(3), bg_entered.notified())
         .await
         .expect("background plugin must begin initializing after priority wave settles");

@@ -77,7 +77,7 @@ struct Owned {
     exports: Arc<BTreeMap<String, Binding>>,
     imports: Arc<BTreeMap<String, Vec<Binding>>>,
     dynamic_imports: Option<watch::Sender<Arc<BTreeMap<String, Vec<Binding>>>>>,
-    dynamic_imports_settling: Option<watch::Sender<bool>>,
+    dynamic_imports_settling: Option<watch::Sender<Arc<BTreeSet<String>>>>,
     resource: Resource,
     lifecycle: ActivationLifecycle,
 }
@@ -815,8 +815,8 @@ impl Owner {
                 self.initialization_failures
                     .insert(retired.instance().clone());
             }
-            self.sync_observers();
         }
+        self.sync_observers();
     }
     fn priority_settled(&self) -> bool {
         self.priority.iter().all(|id| {
@@ -870,6 +870,7 @@ impl Owner {
                         )
                     }) {
                         self.initialization_failures.insert(instance.identity);
+                        self.sync_dynamic_imports();
                         progressed = true;
                         continue;
                     }
@@ -1153,7 +1154,7 @@ impl Owner {
             None
         };
         let dynamic_imports_settling = has_dynamic
-            .then(|| watch::channel(self.has_settling_dynamic_targets(&instance.identity)).0);
+            .then(|| watch::channel(Arc::new(self.settling_dynamic_imports(&instance.identity))).0);
         self.init_started
             .insert(instance.identity.clone(), tokio::time::Instant::now());
         // This fence precedes every asynchronous initialization step, including
@@ -1214,7 +1215,10 @@ impl Owner {
                         dynamic_imports_settling: self.owned[activation.instance()]
                             .dynamic_imports_settling
                             .as_ref()
-                            .map_or_else(|| watch::channel(false).1, watch::Sender::subscribe),
+                            .map_or_else(
+                                || watch::channel(Arc::default()).1,
+                                watch::Sender::subscribe,
+                            ),
                         exports: self.owned[activation.instance()].exports.clone(),
                         dispatch: self.dispatch.clone(),
                         issuer: self.issuer.clone(),
@@ -1328,7 +1332,7 @@ impl Owner {
                                 activation: activation.clone(),
                                 imports: self.owned[activation.instance()].imports.clone(),
                                 dynamic_imports: watch::channel(Arc::default()).1,
-                                dynamic_imports_settling: watch::channel(false).1,
+                                dynamic_imports_settling: watch::channel(Arc::default()).1,
                                 exports: self.owned[activation.instance()].exports.clone(),
                                 dispatch: self.dispatch.clone(),
                                 issuer: self.issuer.clone(),
@@ -3092,45 +3096,51 @@ impl Owner {
             self.active_packages.send_replace(Arc::new(active));
         }
     }
-    fn has_settling_dynamic_targets(&self, consumer: &InstanceId) -> bool {
+    fn settling_dynamic_imports(&self, consumer: &InstanceId) -> BTreeSet<String> {
+        let mut settling = BTreeSet::new();
         if !self.starting || self.closing {
-            return false;
+            return settling;
         }
         let Some(instance) = self.runtime.desired().instances().get(consumer) else {
-            return false;
+            return settling;
         };
         let Some(entry) = instance.host_entry() else {
-            return false;
+            return settling;
         };
-        entry.imports.iter().any(|(name, import)| {
-            import.cardinality.is_dynamic()
-                && instance
-                    .bindings
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .any(|binding| {
-                        let maka_plugin_core::plan::Provider::Local {
-                            instance: target, ..
-                        } = &binding.provider
-                        else {
-                            return false;
-                        };
-                        let Some(target_instance) = self.runtime.desired().instances().get(target)
-                        else {
-                            return false;
-                        };
-                        if target_instance.disabled || self.initialization_failures.contains(target)
-                        {
-                            return false;
-                        }
-                        !self.activations.get(target).is_some_and(|activation| {
-                            self.runtime
-                                .status(activation)
-                                .is_ok_and(|s| s.phase == Phase::Active)
-                        })
+        for (name, import) in &entry.imports {
+            if !import.cardinality.is_dynamic() {
+                continue;
+            }
+            let has_settling = instance
+                .bindings
+                .get(name)
+                .into_iter()
+                .flatten()
+                .any(|binding| {
+                    let maka_plugin_core::plan::Provider::Local {
+                        instance: target, ..
+                    } = &binding.provider
+                    else {
+                        return false;
+                    };
+                    let Some(target_instance) = self.runtime.desired().instances().get(target)
+                    else {
+                        return false;
+                    };
+                    if target_instance.disabled || self.initialization_failures.contains(target) {
+                        return false;
+                    }
+                    !self.activations.get(target).is_some_and(|activation| {
+                        self.runtime
+                            .status(activation)
+                            .is_ok_and(|s| s.phase == Phase::Active)
                     })
-        })
+                });
+            if has_settling {
+                settling.insert(name.clone());
+            }
+        }
+        settling
     }
     fn sync_dynamic_imports(&self) {
         for (id, owned) in &self.owned {
@@ -3167,9 +3177,9 @@ impl Owner {
                 }
             }
             if let Some(settling) = &owned.dynamic_imports_settling {
-                let next_settling = self.has_settling_dynamic_targets(id);
-                if *settling.borrow() != next_settling {
-                    settling.send_replace(next_settling);
+                let next_settling = self.settling_dynamic_imports(id);
+                if **settling.borrow() != next_settling {
+                    settling.send_replace(Arc::new(next_settling));
                 }
             }
         }

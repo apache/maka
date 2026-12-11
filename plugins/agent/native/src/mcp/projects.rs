@@ -437,6 +437,10 @@ impl Projects {
     pub fn base(&self) -> Arc<Catalog> {
         self.with_tool_providers(self.base.clone())
     }
+    pub async fn base_ready(&self) -> Arc<Catalog> {
+        self.tool_providers.wait_initial_ready().await;
+        self.base()
+    }
     pub(crate) fn for_new_session(&self, catalog: &Arc<Catalog>) -> Arc<Catalog> {
         let raw = Self::strip_plugin_overlay(catalog);
         let workspace = if raw.client_mcp.is_some() {
@@ -708,6 +712,7 @@ impl Projects {
     }
     /// Completion reads a captured catalog without opening transports or changing admission.
     pub async fn observed(&self, workspace: Option<&Workspace>) -> Result<Arc<Catalog>, String> {
+        self.tool_providers.wait_initial_ready().await;
         let mut proposal = self.propose(workspace.cloned()).await?;
         if !self.trusted(&proposal).await? {
             proposal = self.propose(None).await?;
@@ -977,20 +982,20 @@ impl Projects {
         workspace: &Workspace,
         floor: &maka_sandbox::Sandbox,
     ) -> Result<Prepared, String> {
+        self.tool_providers.wait_initial_ready().await;
         if !super::floor_allows_mcp(floor) {
             return Ok(Prepared::Ready(self.base()));
         }
-        self.tool_providers.wait_initial_ready().await;
         self.prepared(self.proposal(workspace).await?, floor).await
     }
     pub async fn capture_global(
         self: &Arc<Self>,
         floor: &maka_sandbox::Sandbox,
     ) -> Result<Arc<Catalog>, String> {
+        self.tool_providers.wait_initial_ready().await;
         if !super::floor_allows_mcp(floor) {
             return Ok(self.base());
         }
-        self.tool_providers.wait_initial_ready().await;
         match self.prepared(self.propose(None).await?, floor).await? {
             Prepared::Ready(revision) => Ok(revision),
             Prepared::Startup(proposal) => self.start(*proposal, floor).await,

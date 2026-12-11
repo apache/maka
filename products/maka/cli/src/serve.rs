@@ -119,9 +119,12 @@ pub(super) async fn run(
     expected_root: Option<&str>,
     remote: Option<Remote>,
 ) -> Result<(), maka_host_runtime::HostError> {
+    let startup_started = tokio::time::Instant::now();
     let cancellation = CancellationToken::new();
     let _signals = super::signals::watch(cancellation.clone())?;
+    let root_open_started = tokio::time::Instant::now();
     let mut owner = open_owner(path, expected_root).await?;
+    let root_open_elapsed = root_open_started.elapsed();
     if expected_root.is_none() {
         owner = tokio::task::spawn_blocking(move || -> Result<_, HostError> {
             let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
@@ -131,7 +134,16 @@ pub(super) async fn run(
         })
         .await??;
     }
-    run_owned(owner, websocket, expected_root, remote, cancellation).await
+    run_owned_timed(
+        owner,
+        websocket,
+        expected_root,
+        remote,
+        cancellation,
+        startup_started,
+        root_open_elapsed,
+    )
+    .await
 }
 
 pub(super) async fn open_owner(
@@ -183,7 +195,27 @@ pub(super) async fn run_owned(
     remote: Option<Remote>,
     cancellation: CancellationToken,
 ) -> Result<(), HostError> {
-    let startup_started = tokio::time::Instant::now();
+    run_owned_timed(
+        owner,
+        websocket,
+        expected_root,
+        remote,
+        cancellation,
+        tokio::time::Instant::now(),
+        std::time::Duration::ZERO,
+    )
+    .await
+}
+
+async fn run_owned_timed(
+    owner: RootOwner,
+    websocket: Option<SocketAddr>,
+    expected_root: Option<&str>,
+    remote: Option<Remote>,
+    cancellation: CancellationToken,
+    startup_started: tokio::time::Instant,
+    root_open_elapsed: std::time::Duration,
+) -> Result<(), HostError> {
     let background = BackgroundRouting::load(owner.canonical_path()).await;
     let routing = match (remote, background) {
         (Some(remote), BackgroundRouting::Saved) => Routing::Override(remote),
@@ -225,6 +257,7 @@ pub(super) async fn run_owned(
         cancellation,
         router,
         startup_started,
+        root_open_elapsed,
     )
     .await
 }
@@ -264,6 +297,7 @@ async fn serve_product(
     cancellation: CancellationToken,
     router: Arc<root_routes::DirectoryRouter>,
     startup_started: tokio::time::Instant,
+    root_open_elapsed: std::time::Duration,
 ) -> Result<(), HostError> {
     let result = async {
         let host = &product.host;
@@ -310,7 +344,7 @@ async fn serve_product(
         let registration = host.publish_registration(&endpoint.path, websocket_addr)?;
         product.log_startup(
             "serve",
-            std::time::Duration::ZERO,
+            root_open_elapsed,
             publish_started.elapsed(),
             startup_started.elapsed(),
         );

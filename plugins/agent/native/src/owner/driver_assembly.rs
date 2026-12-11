@@ -172,7 +172,7 @@ impl Owner {
         let external_bridge = matches!(&view.spec.backend, BackendSpec::Executor { selection, .. } if selection.executor == "external");
         let host_tools = !read_only_discovery && !is_bot && (model.is_some() || external_bridge);
         let catalog = if !host_tools {
-            self.mcp_projects.base()
+            self.mcp_projects.base_ready().await
         } else {
             let floor = self
                 .capture_sandbox(

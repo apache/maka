@@ -45,7 +45,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -68,16 +68,13 @@ impl backend::Factory for Factory {
 struct Realm(Vm);
 impl backend::Realm for Realm {
     fn load(&self, name: String, source: String) -> Result<Arc<dyn backend::Module>> {
-        let vm = self.0.clone();
         self.0
             .load(name, source)
             .map(|module| {
                 Arc::new(Module {
-                    vm,
                     module,
                     runtime: Arc::new(Mutex::new(None)),
                     owner: Arc::new(Mutex::new(None)),
-                    abandoned_activation: Arc::new(AtomicBool::new(false)),
                 }) as Arc<dyn backend::Module>
             })
             .map_err(message)
@@ -830,11 +827,9 @@ impl maka_js_runtime::plugin::RequestBridge for InstanceBridge {
 }
 
 struct Module {
-    vm: Vm,
     module: maka_js_runtime::plugin::Module,
     runtime: Arc<Mutex<Option<Arc<ActivationRuntime>>>>,
     owner: Arc<Mutex<Option<ContextOwner>>>,
-    abandoned_activation: Arc<AtomicBool>,
 }
 impl backend::Module for Module {
     fn activate(
@@ -848,14 +843,19 @@ impl backend::Module for Module {
         let runtime = ActivationRuntime::new(instance);
         let runtime_slot = self.runtime.clone();
         let owner_slot = self.owner.clone();
-        let abandoned = self.abandoned_activation.clone();
         Box::pin(async move {
             let owner = ContextOwner::new(Arc::new(InstanceBridge(runtime.clone())));
+            let activate_cancel = CancellationToken::new();
             let outcome = {
                 let activated = async {
                     let actual: BTreeMap<String, HostActivation> = serde_json::from_value(
                         module
-                            .call_with_context(vec!["activate".into()], vec![configuration], &owner)
+                            .call_with_context_cancellable(
+                                vec!["activate".into()],
+                                vec![configuration],
+                                &owner,
+                                activate_cancel.clone(),
+                            )
                             .await
                             .map_err(message)?,
                     )
@@ -894,12 +894,8 @@ impl backend::Module for Module {
                     result = &mut activated => result,
                     _ = host_shutdown.cancelled() => {
                         runtime.close().await;
-                        if tokio::time::timeout(Duration::from_millis(500), &mut activated)
-                            .await
-                            .is_err()
-                        {
-                            abandoned.store(true, Ordering::Release);
-                        }
+                        activate_cancel.cancel();
+                        let _ = (&mut activated).await;
                         Err("plugin activation was cancelled".into())
                     }
                 }
@@ -924,11 +920,9 @@ impl backend::Module for Module {
         })
     }
     fn close(&self) -> BoxFuture<'static, Result<()>> {
-        let vm = self.vm.clone();
         let module = self.module.clone();
         let runtime = self.runtime.lock().unwrap().take();
         let owner = self.owner.lock().unwrap().take();
-        let abandoned = self.abandoned_activation.load(Ordering::Acquire);
         Box::pin(async move {
             let mut hook_error: Option<String> = None;
             if let Some(runtime) = runtime {
@@ -947,17 +941,7 @@ impl backend::Module for Module {
             } else {
                 drop(owner);
             }
-            let close_res = if abandoned {
-                match tokio::time::timeout(Duration::from_millis(500), module.close()).await {
-                    Ok(result) => result.map_err(message),
-                    Err(_) => {
-                        vm.terminate("plugin activation cancelled during shutdown");
-                        module.close().await.map_err(message)
-                    }
-                }
-            } else {
-                module.close().await.map_err(message)
-            };
+            let close_res = module.close().await.map_err(message);
             match (close_res, hook_error) {
                 (Err(err), _) => Err(err),
                 (Ok(()), Some(err)) => Err(err),

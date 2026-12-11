@@ -205,6 +205,7 @@ impl Servers {
             None
         };
         let batch_cancel = cancellation.child_token();
+        let root_error: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
         let outcomes =
             futures_util::future::join_all(to_connect.into_iter().map(|(index, config)| {
                 let route = match &config.transport {
@@ -216,15 +217,18 @@ impl Servers {
                 };
                 let cancel = batch_cancel.clone();
                 let sibling_cancel = batch_cancel.clone();
+                let root_error = root_error.clone();
                 async move {
                     let result = Connection::connect_cancellable(config.clone(), route, cancel)
                         .await
                         .map_err(|error| {
+                            let formatted =
+                                format!("MCP server {}: {}", config.name, error.message);
+                            if !sibling_cancel.is_cancelled() {
+                                let _ = root_error.set(formatted.clone());
+                            }
                             sibling_cancel.cancel();
-                            (
-                                format!("MCP server {}: {}", config.name, error.message),
-                                error.material,
-                            )
+                            (formatted, error.material)
                         });
                     (index, config, result)
                 }
@@ -248,7 +252,7 @@ impl Servers {
                 }
             }
         }
-        if let Some(mut message) = first_error {
+        if let Some(mut message) = root_error.get().cloned().or(first_error) {
             let mut started = Self::default();
             for (_, config, connection) in newly_opened {
                 started.servers.push(Server {
@@ -546,5 +550,79 @@ impl ToolPreparer for RunBinding {
                 })
             }))
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+
+    #[tokio::test]
+    async fn concurrent_reopen_preserves_root_cause_error_over_sibling_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let configuration = maka_config::ConfigurationStore::for_root(root)
+            .await
+            .unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let configs = vec![
+            ServerConfiguration {
+                name: "slow_first".into(),
+                transport: Transport::Stdio {
+                    command: "/bin/sh".into(),
+                    args: vec!["-c".into(), "exec sleep 30".into()],
+                    cwd: cwd.clone(),
+                    env: BTreeMap::new(),
+                    pass_env: Vec::new(),
+                },
+                tools: None,
+                read_only_tools: Vec::new(),
+                preapproved: false,
+                startup_timeout_ms: 10_000,
+                call_timeout_ms: 10_000,
+            },
+            ServerConfiguration {
+                name: "fast_failing_second".into(),
+                transport: Transport::Stdio {
+                    command: "/nonexistent-maka-mcp-binary-for-test".into(),
+                    args: Vec::new(),
+                    cwd,
+                    env: BTreeMap::new(),
+                    pass_env: Vec::new(),
+                },
+                tools: None,
+                read_only_tools: Vec::new(),
+                preapproved: false,
+                startup_timeout_ms: 10_000,
+                call_timeout_ms: 10_000,
+            },
+        ];
+
+        let err = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Servers::open(&configs, &configuration),
+        )
+        .await
+        .expect("concurrent MCP open must abort slow sibling promptly when second server fails")
+        {
+            Ok(_) => panic!("expected MCP startup failure"),
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("fast_failing_second"),
+            "root-cause error must identify the failing server, got: {}",
+            err.message
+        );
+        configuration.shutdown().await.unwrap();
     }
 }
