@@ -86,26 +86,36 @@ export function mergeMountedCatalogHead<T extends CatalogRowFields>(
   if (incoming.length === 0) return false;
 
   const mountedIndex = new Map<string, number>();
+  const maxPruneIndex = Math.max(0, previousHeadCount) - 1;
+  let lastHeadRow: T | undefined;
   let index = 0;
-  for (const id of mounted.keys()) {
+  for (const [id, row] of mounted) {
     mountedIndex.set(id, index);
+    if (index === maxPruneIndex) lastHeadRow = row;
     index += 1;
   }
 
-  // Allow any stable row (including the first old tail row shifted into head) to
-  // supply anchor evidence, but clamp pruning to previousHeadCount - 1 so untouched
-  // tail rows are never dropped even if a later tail row had its fields refreshed.
-  const maxPruneIndex = Math.max(0, previousHeadCount) - 1;
+  // Allow stable tail rows shifted upward by head deletions to supply anchor
+  // evidence (clamped to previousHeadCount - 1), while rejecting tail rows whose
+  // in-place refreshed order already precedes the previous head's last row.
   let cutoff = -1;
   for (let i = incoming.length - 1; i >= 0; i -= 1) {
     const next = incoming[i]!;
     const prevIndex = mountedIndex.get(next.id);
     if (prevIndex === undefined) continue;
     const prev = mounted.get(next.id);
-    if (prev && prev.pinned === next.pinned && prev.updatedAt === next.updatedAt) {
-      cutoff = Math.min(prevIndex, maxPruneIndex);
-      break;
+    if (!prev || prev.pinned !== next.pinned || prev.updatedAt !== next.updatedAt) continue;
+    if (
+      prevIndex > maxPruneIndex &&
+      lastHeadRow &&
+      ((Boolean(prev.pinned) && !Boolean(lastHeadRow.pinned)) ||
+        (Boolean(prev.pinned) === Boolean(lastHeadRow.pinned) &&
+          prev.updatedAt > lastHeadRow.updatedAt))
+    ) {
+      continue;
     }
+    cutoff = Math.min(prevIndex, maxPruneIndex);
+    break;
   }
 
   const incomingIds = new Set(incoming.map((session) => session.id));

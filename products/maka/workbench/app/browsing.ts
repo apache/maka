@@ -455,9 +455,13 @@ export function createBrowsing(
             let boundary = through;
             try {
               let publishedHead = false;
-              if (boundary && !rows.has(boundary) && tail.after) {
-                catalog.publishHead(tail);
+              const publishHead = () => {
+                catalog.publishHead(next);
+                needsYouCount.set(next.needsYouCount);
                 publishedHead = true;
+              };
+              if (boundary && !rows.has(boundary) && tail.after) {
+                publishHead();
                 const located = await list(read, { kind: 'at', cursor: boundary });
                 if (!owns(read)) return;
                 sameRevision(located, next.revision);
@@ -476,8 +480,7 @@ export function createBrowsing(
                       (rows.has(through) && tail.sessions.at(-1)?.id !== through);
                 if ((reached && (!read.extend || extended)) || !tail.after) break;
                 if (!publishedHead && tail === next) {
-                  catalog.publishHead(tail);
-                  publishedHead = true;
+                  publishHead();
                 } else if (tail !== next) {
                   catalog.publishStatus(tail);
                 }

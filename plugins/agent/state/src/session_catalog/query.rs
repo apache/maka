@@ -224,6 +224,7 @@ static PENDING_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH pending_sessions AS (
  SELECT DISTINCT session FROM agent_interaction_pending
+ WHERE session>=?2 AND session<?3 AND substr(session,1,length(?2))=?2
 )
 SELECT COUNT(*)
 FROM pending_sessions ps
@@ -234,8 +235,7 @@ LEFT JOIN agent_catalog_controls k ON k.owner=?1 AND k.session=s.id
 LEFT JOIN agent_rooms room ON room.owner=?1 AND room.session=s.id
 LEFT JOIN agent_namespaces ns ON ns.owner=?1 AND ns.session=s.id
 LEFT JOIN agent_session_history source ON source.sequence=(SELECT marker.sequence FROM agent_session_history marker INDEXED BY agent_session_history_historical WHERE marker.namespace_id=ns.id AND marker.historical=1 ORDER BY marker.sequence DESC LIMIT 1)
-WHERE s.id>=?2 AND s.id<?3 AND substr(s.id,1,length(?2))=?2
- AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+WHERE NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
  {CANDIDATE_FILTERS}
  AND EXISTS(
   SELECT 1 FROM agent_interaction_pending p

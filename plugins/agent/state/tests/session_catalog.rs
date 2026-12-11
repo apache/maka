@@ -671,3 +671,186 @@ async fn catalog_pagination_cursors_and_pending_count_match_exact_boundaries() {
     assert_eq!(before_missing.previous_cursor.as_deref(), Some("s_2"));
     assert_eq!(before_missing.next_cursor, None);
 }
+
+async fn establish_pending_interactions(
+    store: &Store,
+    owner: &RunOwner,
+    session_id: &str,
+    request_ids: &[&str],
+    now: u64,
+) {
+    let empty = ContentBlob::json(&json!({})).unwrap();
+    let input_text = MessageInput::from("pending check".to_string());
+    let msg = RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: format!("m-{session_id}-{now}"),
+            submitted_content_digest: input_text.content_digest().unwrap(),
+            content: input_text.clone(),
+            origin: None,
+        },
+        unprepared_content: input_text,
+        submitted_placement: Placement::CurrentTurn,
+        disposition: MessageDisposition::Steering,
+        submitted_intent: None,
+        from_channel: false,
+    };
+    let input = ContentBlob::json(&RunInput::Message {
+        content: msg.message.content.clone(),
+        request_fingerprint: None,
+        source_messages: vec![msg],
+    })
+    .unwrap();
+    let spec = RunSpec {
+        schema_version: SCHEMA_VERSION,
+        session_id: session_id.into(),
+        owner: owner.clone(),
+        turn_id: Uuid::new_v4().to_string(),
+        origin: RunOrigin::Local,
+        trigger: Trigger::Message {
+            message_id: format!("m-{session_id}-{now}"),
+        },
+        workspace: "/tmp".into(),
+        permission_basis: maka_sandbox::workspace::PermissionBasis {
+            boundary_revision: 1,
+            binding: maka_sandbox::workspace::BindingStamp {
+                id: Uuid::new_v4(),
+                permission_epoch: 1,
+            },
+        },
+        permission_ceiling: maka_sandbox::Permissions {
+            sandbox: maka_sandbox::Sandbox::Disabled,
+            approval: maka_sandbox::Approval::Never,
+        },
+        network_approval_ceiling: None,
+        filesystem_approval_ceiling: None,
+        backend: BackendSpec::Model {
+            binding: test_binding(),
+            descriptor: empty.reference().clone(),
+        },
+        collaboration: CollaborationMode::Agent,
+        language: Language::EN,
+        tool_discovery: false,
+        allowed_tools: None,
+        mcp_revision: None,
+        compaction_prompt: None,
+        memory_projection: None,
+        memory_admission: Default::default(),
+        automatic_memory_epoch: None,
+        system_prompt: empty.reference().clone(),
+        tool_selection: empty.reference().clone(),
+        input: input.reference().clone(),
+        budget: Budget {
+            tokens: None,
+            retries: 1,
+            deadline: None,
+        },
+        budget_basis: None,
+    };
+    let admitted = store
+        .admit(Admission::new(
+            spec,
+            UnixMillis(now as i64),
+            vec![empty, input],
+        ))
+        .await
+        .unwrap();
+    let run = admitted.facts[0].run;
+    let head = admitted.head;
+    let claim = store.claim(run).await.unwrap();
+    for (idx, req_id) in request_ids.iter().enumerate() {
+        let record = InteractionRecord {
+            execution: ExecutionIdentity {
+                session_id: session_id.into(),
+                turn_id: Uuid::new_v4().to_string(),
+                run_id: run,
+            },
+            request_id: (*req_id).into(),
+            created_at: now + 10 + idx as u64,
+            request: InteractionRequest::Question {
+                tool_use_id: format!("tool-{req_id}"),
+                questions: vec![InteractionQuestion {
+                    question: "Proceed?".into(),
+                    options: vec![
+                        QuestionOption {
+                            label: "Yes".into(),
+                            description: None,
+                        },
+                        QuestionOption {
+                            label: "No".into(),
+                            description: None,
+                        },
+                    ],
+                }],
+            },
+            outcome: None,
+        };
+        store
+            .interactions()
+            .establish(&claim, head, record, None, vec![])
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pending_session_count_dedups_and_respects_prefix_archive_and_child_sessions() {
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let catalog =
+        SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
+
+    create_session(&root, "s_root", "Root", 1_000, None).await;
+    create_session(&root, "s_child", "Child", 1_100, Some("s_root")).await;
+    create_session(&root, "s_archived", "Archived", 1_200, None).await;
+    root.set_session_archived::<serde_json::Value>("s_archived", true, 1_250)
+        .await
+        .unwrap();
+    create_session(&root, "other_root", "Other", 1_300, None).await;
+
+    // Two pending interactions on one session must deduplicate to 1.
+    establish_pending_interactions(&store, &owner, "s_root", &["req-1", "req-2"], 2_000).await;
+    // Archived session and other-prefix session must not inflate root_filter() count.
+    establish_pending_interactions(&store, &owner, "s_archived", &["req-arch"], 2_100).await;
+    establish_pending_interactions(&store, &owner, "other_root", &["req-other"], 2_200).await;
+
+    let with_root_only = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            root_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_root_only.pending_session_count, 1);
+
+    // Pending child session is still counted even when roots_only = true.
+    establish_pending_interactions(&store, &owner, "s_child", &["req-child"], 2_300).await;
+    let with_child_pending = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            root_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_child_pending.pending_session_count, 2);
+
+    // Archived-only filter sees only the archived pending session.
+    let mut archived_filter = root_filter();
+    archived_filter.base.archived_only = true;
+    let archived_page = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            archived_filter,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(archived_page.pending_session_count, 1);
+}

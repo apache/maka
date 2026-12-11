@@ -161,6 +161,35 @@ test('mergeMountedCatalogHead prunes archived last row of previous head without 
   assert.deepEqual([...mounted.keys()], ['s1', 's2', 's4', 's5', 's6']);
 });
 
+test('mergeMountedCatalogHead keeps displaced head row when an in-place-refreshed tail row bubbles into head', () => {
+  const mounted = new Map([
+    ['s1', row('s1', { pinned: true, updatedAt: 1000 })],
+    ['s2', row('s2', { pinned: true, updatedAt: 900 })],
+    ['s3', row('s3', { updatedAt: 800 })],
+    ['s4', row('s4', { updatedAt: 700 })],
+    ['s5', row('s5', { updatedAt: 600 })],
+  ]);
+
+  assert.equal(
+    updateMountedCatalogStatus(mounted, [row('s5', { updatedAt: 2000, activity: 'working' })]),
+    true,
+  );
+
+  // s5 bubbles into head [s1, s2, s5], pushing still-live s3 to page 2.
+  // s3 must remain mounted in the tail instead of being pruned as a deleted head row.
+  const changed = mergeMountedCatalogHead(
+    mounted,
+    [
+      row('s1', { pinned: true, updatedAt: 1000 }),
+      row('s2', { pinned: true, updatedAt: 900 }),
+      row('s5', { updatedAt: 2000, activity: 'working' }),
+    ],
+    3,
+  );
+  assert.equal(changed, true);
+  assert.deepEqual([...mounted.keys()], ['s1', 's2', 's5', 's3', 's4']);
+});
+
 test('updateMountedCatalogStatus refreshes mounted metadata and status without inserting unknown rows', () => {
   const mounted = new Map([['s2', row('s2', { title: 'Before', activity: 'idle' })]]);
 
