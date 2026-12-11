@@ -18,6 +18,8 @@
  */
 
 mod controls;
+#[cfg(test)]
+mod e2e_tests;
 use super::capture_budget::{GOAL_ALLOWANCE_CHANGED, QueuedBudget};
 use super::scheduler::Retry;
 use super::*;
@@ -32,18 +34,30 @@ use maka_agent_state::{
 use maka_plugin_core::operation::OperationCleanup;
 use tokio::time::Instant;
 
+const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
 type AdmissionWaits = FuturesUnordered<BoxFuture<'static, ()>>;
 type AdmissionGuards = (runs::Ordered, Option<tokio::sync::OwnedMutexGuard<()>>);
-type AdmissionResult = (
-    String,
-    RequestId,
-    u64,
-    Result<AdmissionOutcome, AdmissionError>,
-);
+
+#[derive(Clone, Copy, Default)]
+struct AdmissionEpochs {
+    observation: u64,
+    queue: u64,
+    sources: u64,
+}
+
+struct AdmissionResult {
+    session: String,
+    request: RequestId,
+    attempt: AdmissionEpochs,
+    result: Result<AdmissionOutcome, AdmissionError>,
+}
+
 type AdmissionJob = BoxFuture<'static, AdmissionResult>;
 
 // A `Deferred` attempt leaves the pending head in place, so its completion must
 // not re-scan the same request; only an external observation may retry it.
+#[derive(Debug, PartialEq, Eq)]
 enum AdmissionOutcome {
     Settled,
     Deferred,
@@ -57,11 +71,51 @@ enum Admitted {
     Rescan,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockScope {
+    /// Cannot succeed for this request within the current activation.
+    Activation,
+    /// Blocked until a Queue topic commit advances `AdmissionEpochs::queue`.
+    Queue { epoch: u64 },
+}
+
+struct BlockedAdmission {
+    request: RequestId,
+    scope: BlockScope,
+    error: String,
+}
+
+impl BlockedAdmission {
+    fn is_parked(&self, request: &RequestId, queue_epoch: u64) -> bool {
+        &self.request == request
+            && match self.scope {
+                BlockScope::Activation => true,
+                BlockScope::Queue { epoch } => epoch == queue_epoch,
+            }
+    }
+}
+
+struct RetryAdmission {
+    request: RequestId,
+    retry: Retry,
+    attempts: u32,
+    last_error: String,
+    last_logged_at: Instant,
+    suppressed_logs: u64,
+}
+
+impl RetryAdmission {
+    fn is_waiting(&self, request: &RequestId, now: Instant) -> bool {
+        &self.request == request && self.retry.at() > now
+    }
+}
+
 #[derive(Default)]
 struct Admissions {
     in_flight: BTreeSet<String>,
     deferred: BTreeMap<String, RequestId>,
-    retries: BTreeMap<String, (RequestId, Retry)>,
+    blocked: BTreeMap<String, BlockedAdmission>,
+    retries: BTreeMap<String, RetryAdmission>,
     jobs: FuturesUnordered<AdmissionJob>,
 }
 
@@ -70,49 +124,194 @@ impl Admissions {
         self.retries
             .iter()
             .filter(|(session, _)| !self.in_flight.contains(*session))
-            .map(|(_, (_, retry))| retry.at())
+            .map(|(_, entry)| entry.retry.at())
             // A deadline that already elapsed woke us once. Re-arming it would
             // spin through failed scans instead of the producer-wide backoff.
             .filter(|at| *at > now)
             .min()
     }
+
+    fn wake_retries_now(&mut self, now: Instant) {
+        for (session, entry) in &mut self.retries {
+            if !self.in_flight.contains(session) {
+                entry.retry = entry.retry.wake_now(now);
+            }
+        }
+    }
+
+    fn is_skipped(
+        &self,
+        session: &str,
+        request: &RequestId,
+        queue_epoch: u64,
+        now: Instant,
+    ) -> bool {
+        self.deferred
+            .get(session)
+            .is_some_and(|deferred| deferred == request)
+            || self
+                .blocked
+                .get(session)
+                .is_some_and(|blocked| blocked.is_parked(request, queue_epoch))
+            || self
+                .retries
+                .get(session)
+                .is_some_and(|retried| retried.is_waiting(request, now))
+    }
+
+    fn retain_pending(
+        &mut self,
+        unresolved: &BTreeSet<String>,
+        pending: &BTreeMap<String, RequestId>,
+    ) {
+        self.retries.retain(|session, entry| {
+            unresolved.contains(session) || pending.get(session) == Some(&entry.request)
+        });
+        self.blocked.retain(|session, entry| {
+            unresolved.contains(session) || pending.get(session) == Some(&entry.request)
+        });
+    }
 }
 
-fn settle_admission(admissions: &mut Admissions, epoch: u64, outcome: AdmissionResult) {
-    let (session, request, attempt_epoch, result) = outcome;
+fn settle_admission(
+    admissions: &mut Admissions,
+    current: AdmissionEpochs,
+    outcome: AdmissionResult,
+    now: Instant,
+) {
+    let AdmissionResult {
+        session,
+        request,
+        attempt,
+        result,
+    } = outcome;
     admissions.in_flight.remove(&session);
     match result {
         Ok(AdmissionOutcome::Settled | AdmissionOutcome::Rescan) => {
             admissions.deferred.remove(&session);
+            admissions.blocked.remove(&session);
             admissions.retries.remove(&session);
         }
         Ok(AdmissionOutcome::Deferred) => {
+            admissions.blocked.remove(&session);
             admissions.retries.remove(&session);
             // The attempt may predate an observation that already made this
             // request admissible.
-            if attempt_epoch == epoch {
+            if attempt.observation == current.observation {
                 admissions.deferred.insert(session, request);
             }
         }
         Err(AdmissionError::Retry(error)) => {
             admissions.deferred.remove(&session);
-            tracing::error!(%session, %error, "Original queued admission requires reconciliation");
+            admissions.blocked.remove(&session);
             let previous = admissions
                 .retries
                 .get(&session)
-                .filter(|(retried, _)| retried == &request)
-                .map(|(_, retry)| *retry);
+                .filter(|entry| entry.request == request);
+            let mut next_retry = Retry::after_failure(previous.map(|entry| entry.retry), now);
+            // A capability/source change that arrived while this attempt was in
+            // flight or in the same biased select wave must not be lost behind
+            // backoff; wake once while preserving delay and log-throttle state.
+            if attempt.sources != current.sources {
+                next_retry = next_retry.wake_now(now);
+            }
+            let attempts = previous.map_or(1, |entry| entry.attempts.saturating_add(1));
+            let (last_logged_at, suppressed_logs) = match previous {
+                Some(entry)
+                    if entry.last_error == error
+                        && now.saturating_duration_since(entry.last_logged_at)
+                            < RETRY_LOG_INTERVAL =>
+                {
+                    let suppressed = entry.suppressed_logs.saturating_add(1);
+                    tracing::debug!(
+                        %session,
+                        %error,
+                        attempt = attempts,
+                        suppressed,
+                        next_retry_ms = next_retry.delay().as_millis() as u64,
+                        "Original queued admission retry deferred"
+                    );
+                    (entry.last_logged_at, suppressed)
+                }
+                Some(entry) => {
+                    tracing::error!(
+                        %session,
+                        %error,
+                        attempt = attempts,
+                        suppressed = entry.suppressed_logs,
+                        next_retry_ms = next_retry.delay().as_millis() as u64,
+                        "Original queued admission requires reconciliation"
+                    );
+                    (now, 0)
+                }
+                None => {
+                    tracing::error!(
+                        %session,
+                        %error,
+                        attempt = attempts,
+                        next_retry_ms = next_retry.delay().as_millis() as u64,
+                        "Original queued admission requires reconciliation"
+                    );
+                    (now, 0)
+                }
+            };
             admissions.retries.insert(
                 session,
-                (request, Retry::after_failure(previous, Instant::now())),
+                RetryAdmission {
+                    request,
+                    retry: next_retry,
+                    attempts,
+                    last_error: error,
+                    last_logged_at,
+                    suppressed_logs,
+                },
+            );
+        }
+        Err(AdmissionError::BlockedUntilQueueChange(error)) => {
+            admissions.deferred.remove(&session);
+            admissions.retries.remove(&session);
+            let already_logged = admissions.blocked.get(&session).is_some_and(|entry| {
+                entry.request == request
+                    && matches!(entry.scope, BlockScope::Queue { .. })
+                    && entry.error == error
+            });
+            if !already_logged {
+                tracing::warn!(
+                    %session,
+                    %error,
+                    "Queued admission is blocked until the queue changes"
+                );
+            }
+            admissions.blocked.insert(
+                session,
+                BlockedAdmission {
+                    request,
+                    scope: BlockScope::Queue {
+                        epoch: attempt.queue,
+                    },
+                    error,
+                },
             );
         }
         Err(AdmissionError::Permanent(error)) => {
+            admissions.deferred.remove(&session);
             admissions.retries.remove(&session);
-            tracing::warn!(%session, %error, "Queued admission is permanently blocked");
-            if attempt_epoch == epoch {
-                admissions.deferred.insert(session, request);
+            let already_logged = admissions.blocked.get(&session).is_some_and(|entry| {
+                entry.request == request
+                    && entry.scope == BlockScope::Activation
+                    && entry.error == error
+            });
+            if !already_logged {
+                tracing::warn!(%session, %error, "Queued admission is permanently blocked");
             }
+            admissions.blocked.insert(
+                session,
+                BlockedAdmission {
+                    request,
+                    scope: BlockScope::Activation,
+                    error,
+                },
+            );
         }
     }
 }
@@ -185,7 +384,7 @@ impl Owner {
         let mut authority_due: Option<UnixMillis> = None;
         let mut retry: Option<Retry> = None;
         let mut admissions = Admissions::default();
-        let mut epoch: u64 = 0;
+        let mut epochs = AdmissionEpochs::default();
         let mut completed: Option<AdmissionResult> = None;
         loop {
             if self.stop.is_cancelled() {
@@ -196,16 +395,28 @@ impl Owner {
             // attempts against the newest observation rather than the one that
             // dispatched them.
             let mut observed = false;
+            let mut queue_observed = false;
+            let mut sources_observed = false;
             match sources.has_changed() {
                 Ok(true) => {
                     sources.borrow_and_update();
                     cause = ReadyCause::CapabilitySourceChanged;
                     observed = true;
+                    sources_observed = true;
                 }
                 Ok(false) => {}
                 Err(_) => return,
             }
-            for subscription in [&mut queue, &mut runs, &mut completions] {
+            match queue.has_changed() {
+                Ok(true) => {
+                    queue.borrow_and_update();
+                    observed = true;
+                    queue_observed = true;
+                }
+                Ok(false) => {}
+                Err(_) => return,
+            }
+            for subscription in [&mut runs, &mut completions] {
                 match subscription.has_changed() {
                     Ok(true) => {
                         subscription.borrow_and_update();
@@ -216,16 +427,23 @@ impl Owner {
                 }
             }
             if observed {
-                epoch = epoch.wrapping_add(1);
+                epochs.observation = epochs.observation.wrapping_add(1);
                 admissions.deferred.clear();
             }
+            if queue_observed {
+                epochs.queue = epochs.queue.wrapping_add(1);
+            }
+            if sources_observed {
+                epochs.sources = epochs.sources.wrapping_add(1);
+                admissions.wake_retries_now(Instant::now());
+            }
             if let Some(outcome) = completed.take() {
-                settle_admission(&mut admissions, epoch, outcome);
+                settle_admission(&mut admissions, epochs, outcome, Instant::now());
             }
             // Coalesce the completions already available so one scan serves the
             // whole wave instead of rescanning once per job.
             while let Some(outcome) = admissions.jobs.next().now_or_never().flatten() {
-                settle_admission(&mut admissions, epoch, outcome);
+                settle_admission(&mut admissions, epochs, outcome, Instant::now());
             }
             let first_failure = retry.is_none();
             let at = UnixMillis(now() as i64);
@@ -245,7 +463,7 @@ impl Owner {
             }
             let scan_now = Instant::now();
             let mut admission_waits = match self
-                .schedule_ready_at(at, cause, &mut admissions, epoch, scan_now)
+                .schedule_ready_at(at, cause, &mut admissions, epochs, scan_now)
                 .await
             {
                 Ok((waits, wake_failed)) => {
@@ -305,8 +523,10 @@ impl Owner {
             settle_reads(failed, &mut cause, &mut retry, Instant::now());
             if failed {
                 // The failed pass may have missed the change that made a parked
-                // session admissible, so re-evaluate every parked session.
-                epoch = epoch.wrapping_add(1);
+                // session admissible, so re-evaluate deferred and queue-blocked
+                // sessions (activation-permanent blocks remain parked).
+                epochs.observation = epochs.observation.wrapping_add(1);
+                epochs.queue = epochs.queue.wrapping_add(1);
                 admissions.deferred.clear();
             }
             let due = ordinary_due.into_iter().chain(authority_due).min();
@@ -331,31 +551,34 @@ impl Owner {
                 changed = sources.changed() => {
                     if changed.is_err() { return; }
                     cause = ReadyCause::CapabilitySourceChanged;
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
+                    epochs.sources = epochs.sources.wrapping_add(1);
                     admissions.deferred.clear();
+                    admissions.wake_retries_now(Instant::now());
                 },
                 changed = queue.changed() => {
                     if changed.is_err() { return; }
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
+                    epochs.queue = epochs.queue.wrapping_add(1);
                     admissions.deferred.clear();
                 },
                 changed = runs.changed() => {
                     if changed.is_err() { return; }
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
                     admissions.deferred.clear();
                 },
                 _ = self.wake_notify.notified() => {
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
                     admissions.deferred.clear();
                 },
                 changed = completions.changed() => {
                     if changed.is_err() { return; }
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
                     admissions.deferred.clear();
                 },
                 _ = admission_waits.next(), if !admission_waits.is_empty() => {},
                 _ = deadline => {
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
                     admissions.deferred.clear();
                     if authority_due.is_some_and(|due| due.0 <= now() as i64) {
                         cause = ReadyCause::CapabilitySourceChanged;
@@ -385,7 +608,7 @@ impl Owner {
         at: UnixMillis,
         cause: ReadyCause,
         admissions: &mut Admissions,
-        attempt_epoch: u64,
+        attempt: AdmissionEpochs,
         now: Instant,
     ) -> Result<(AdmissionWaits, bool), String> {
         if let Some(execution) = self.store.checkpoint_execution() {
@@ -476,8 +699,10 @@ impl Owner {
                 }
                 if self.runs.state().await.busy(&session) {
                     // Busy is not a failed attempt; the Run transition will wake
-                    // the scan again when this request becomes admissible.
+                    // the scan again when this request becomes admissible. Keep
+                    // any blocked entry unresolved until the session is idle.
                     admissions.retries.remove(&session);
+                    unresolved.insert(session);
                     continue;
                 }
                 if admissions.in_flight.contains(&session) {
@@ -506,31 +731,24 @@ impl Owner {
                 // The attempted request may differ from the ready head when a
                 // user message passes a waiting Goal.
                 let request = entry.request.id.clone();
-                // Only retried sessions need the pending snapshot; building it
+                // Only tracked sessions need the pending snapshot; building it
                 // for every entry clones ids and grows the map for nothing.
-                if admissions.retries.contains_key(&session) {
+                if admissions.retries.contains_key(&session)
+                    || admissions.blocked.contains_key(&session)
+                {
                     pending.insert(session.clone(), request.clone());
                 }
-                if admissions
-                    .deferred
-                    .get(&session)
-                    .is_some_and(|deferred| deferred == &request)
-                {
-                    continue;
-                }
-                if let Some((retried, retry)) = admissions.retries.get(&session)
-                    && retried == &request
-                    && retry.at() > now
-                {
+                if admissions.is_skipped(&session, &request, attempt.queue, now) {
                     continue;
                 }
                 let is_goal = matches!(entry.request.spec.trigger, Trigger::Goal { .. });
                 let (ordered, goal) = match self.queue_admission(&session, is_goal) {
                     Ok(guards) => guards,
                     Err(wait) => {
-                        // Lock contention is not a failed attempt; unlock wakes
-                        // the scan again.
-                        admissions.retries.remove(&session);
+                        // Lock contention is not a failed attempt; preserve any
+                        // existing retry backoff or block state while waiting
+                        // for unlock.
+                        unresolved.insert(session);
                         waits.push(wait);
                         continue;
                     }
@@ -551,13 +769,16 @@ impl Owner {
                             "agent_admission_task_failed: {error}"
                         ))),
                     };
-                    (session, request, attempt_epoch, result)
+                    AdmissionResult {
+                        session,
+                        request,
+                        attempt,
+                        result,
+                    }
                 }));
             }
         }
-        admissions.retries.retain(|session, (request, _)| {
-            unresolved.contains(session) || pending.get(session) == Some(request)
-        });
+        admissions.retain_pending(&unresolved, &pending);
         // A queue write can wake us before its admission locks are released.
         // Retry on unlock even if there are no further durable changes.
         Ok((waits, wake_failed))
@@ -600,13 +821,15 @@ impl Owner {
             return Ok(AdmissionOutcome::Settled);
         }
         self.require_execution(session).await?;
-        let original = self
+        let Some(original) = self
             .durable
             .queue()
             .entry(session.into(), request.clone())
             .await
             .map_err(|e| e.to_string())?
-            .ok_or("agent_queue_request_unavailable")?;
+        else {
+            return Ok(AdmissionOutcome::Settled);
+        };
         self.require_execution_spec(&original.request.spec).await?;
         let busy = {
             let runs = ordered.state().await;
@@ -650,7 +873,7 @@ impl Owner {
         let current = self.mutable_session(session).await?;
         if current.archived {
             // Restore commits with the Queue topic, which wakes this producer again.
-            return Err(AdmissionError::Permanent(
+            return Err(AdmissionError::BlockedUntilQueueChange(
                 "agent_session_configuration_changed".into(),
             ));
         }
@@ -687,8 +910,15 @@ impl Owner {
                 && queued.spec.budget_basis.is_none()
                 && matches!(&queued.spec.trigger, Trigger::Message { .. }) =>
             {
-                let accepted = self.executors.select(selection.clone())?.accepted;
-                let current = ContentBlob::json(&accepted).map_err(|error| error.to_string())?;
+                // Executors are captured once per activation; a disabled runtime
+                // or invalid selection cannot heal until a new activation starts.
+                let accepted = self
+                    .executors
+                    .select(selection.clone())
+                    .map_err(AdmissionError::Permanent)?
+                    .accepted;
+                let current = ContentBlob::json(&accepted)
+                    .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
                 if current.reference() == descriptor {
                     None
                 } else {
@@ -1302,5 +1532,201 @@ fn settle_reads(failed: bool, cause: &mut ReadyCause, retry: &mut Option<Retry>,
     } else {
         *retry = None;
         *cause = ReadyCause::Ordinary;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(id: &str) -> RequestId {
+        RequestId(id.into())
+    }
+
+    fn outcome(
+        session: &str,
+        request: &str,
+        attempt: AdmissionEpochs,
+        result: Result<AdmissionOutcome, AdmissionError>,
+    ) -> AdmissionResult {
+        AdmissionResult {
+            session: session.into(),
+            request: req(request),
+            attempt,
+            result,
+        }
+    }
+
+    #[test]
+    fn blocked_admissions_park_by_scope_and_unblock_when_head_or_queue_changes() {
+        let mut admissions = Admissions::default();
+        let start = Instant::now();
+        let attempt = AdmissionEpochs {
+            observation: 1,
+            queue: 1,
+            sources: 0,
+        };
+        // Unrelated commits advanced epochs while the attempt was in flight;
+        // activation-permanent blocks must still park instead of re-spawning.
+        let current = AdmissionEpochs {
+            observation: 4,
+            queue: 2,
+            sources: 1,
+        };
+        admissions.in_flight.insert("s1".into());
+        settle_admission(
+            &mut admissions,
+            current,
+            outcome(
+                "s1",
+                "req-codex",
+                attempt,
+                Err(AdmissionError::Permanent(
+                    "External agent runtime is not enabled: codex".into(),
+                )),
+            ),
+            start,
+        );
+        assert_eq!(admissions.retry_at(start), None);
+        admissions.deferred.clear();
+        assert!(admissions.is_skipped("s1", &req("req-codex"), current.queue + 10, start));
+        assert!(!admissions.is_skipped("s1", &req("req-next"), current.queue + 10, start));
+        admissions.retain_pending(
+            &BTreeSet::new(),
+            &BTreeMap::from([("s1".into(), req("req-next"))]),
+        );
+        assert!(admissions.blocked.is_empty());
+
+        let q_epochs = AdmissionEpochs {
+            observation: 2,
+            queue: 3,
+            sources: 0,
+        };
+        settle_admission(
+            &mut admissions,
+            q_epochs,
+            outcome(
+                "s-arch",
+                "req-1",
+                q_epochs,
+                Err(AdmissionError::BlockedUntilQueueChange(
+                    "agent_session_configuration_changed".into(),
+                )),
+            ),
+            start,
+        );
+        admissions.deferred.clear();
+        assert!(admissions.is_skipped("s-arch", &req("req-1"), 3, start));
+        assert!(!admissions.is_skipped("s-arch", &req("req-1"), 4, start));
+    }
+
+    #[test]
+    fn retry_backs_off_throttles_logs_and_wakes_on_sources_epoch() {
+        let mut admissions = Admissions::default();
+        let epochs = AdmissionEpochs {
+            observation: 0,
+            queue: 0,
+            sources: 1,
+        };
+        let t0 = Instant::now();
+        let mut now = t0;
+        for (i, secs) in [1u64, 2, 4, 8, 16, 30, 30].into_iter().enumerate() {
+            admissions.in_flight.insert("s1".into());
+            settle_admission(
+                &mut admissions,
+                epochs,
+                outcome(
+                    "s1",
+                    "req-1",
+                    epochs,
+                    Err(AdmissionError::Retry("busy".into())),
+                ),
+                now,
+            );
+            let entry = &admissions.retries["s1"];
+            assert_eq!(entry.retry.delay(), Duration::from_secs(secs));
+            assert_eq!(
+                admissions.retry_at(now),
+                Some(now + Duration::from_secs(secs))
+            );
+            assert!(admissions.is_skipped("s1", &req("req-1"), 0, now + Duration::from_millis(5)));
+            if i == 0 || now.saturating_duration_since(t0) >= RETRY_LOG_INTERVAL {
+                assert_eq!(entry.suppressed_logs, 0);
+                assert_eq!(entry.last_logged_at, now);
+            } else {
+                assert_eq!(entry.suppressed_logs, i as u64);
+                assert_eq!(entry.last_logged_at, t0);
+            }
+            now += Duration::from_secs(secs);
+        }
+
+        // Error text change re-logs immediately; lock contention preserves backoff.
+        let changed_at = admissions.retries["s1"].last_logged_at + Duration::from_secs(2);
+        settle_admission(
+            &mut admissions,
+            epochs,
+            outcome(
+                "s1",
+                "req-1",
+                epochs,
+                Err(AdmissionError::Retry("locked".into())),
+            ),
+            changed_at,
+        );
+        assert_eq!(admissions.retries["s1"].suppressed_logs, 0);
+        admissions.retain_pending(&BTreeSet::from(["s1".into()]), &BTreeMap::new());
+        assert!(admissions.retries.contains_key("s1"));
+
+        // Capability change arriving while an attempt is in flight (or in the
+        // same biased select wave) wakes immediately while preserving backoff
+        // step and log-throttle state.
+        let wake_at = changed_at + Duration::from_secs(1);
+        let after_source = AdmissionEpochs {
+            sources: 2,
+            ..epochs
+        };
+        admissions.in_flight.insert("s1".into());
+        admissions.wake_retries_now(wake_at);
+        settle_admission(
+            &mut admissions,
+            after_source,
+            outcome(
+                "s1",
+                "req-1",
+                epochs,
+                Err(AdmissionError::Retry("locked".into())),
+            ),
+            wake_at,
+        );
+        assert_eq!(
+            admissions.retries["s1"].retry.delay(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(admissions.retries["s1"].suppressed_logs, 1);
+        assert!(!admissions.is_skipped("s1", &req("req-1"), 0, wake_at));
+
+        // Persisting failure at the new sources epoch resumes backoff without spinning.
+        let post_wake = wake_at + Duration::from_millis(5);
+        settle_admission(
+            &mut admissions,
+            after_source,
+            outcome(
+                "s1",
+                "req-1",
+                after_source,
+                Err(AdmissionError::Retry("locked".into())),
+            ),
+            post_wake,
+        );
+        assert!(admissions.is_skipped(
+            "s1",
+            &req("req-1"),
+            0,
+            post_wake + Duration::from_millis(5)
+        ));
+        assert_eq!(
+            admissions.retry_at(post_wake),
+            Some(post_wake + Duration::from_secs(30))
+        );
     }
 }

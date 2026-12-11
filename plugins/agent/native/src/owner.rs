@@ -255,10 +255,17 @@ pub(super) fn intersect_tools(
 }
 
 /// Why observing persisted admission state cannot proceed.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum AdmissionError {
     /// A later observation may see a state that this one cannot.
     Retry(String),
-    /// The persisted request itself is inconsistent; retrying it changes nothing.
+    /// Blocked until a Queue topic commit occurs (for example, restoring an
+    /// archived session commits with `CommitTopic::Queue`).
+    BlockedUntilQueueChange(String),
+    /// Cannot succeed for this request within the current activation (for
+    /// example, a disabled executor/runtime or an immutable persisted-state
+    /// mismatch). Only replacing/cancelling the request or starting a new
+    /// activation can unblock it.
     Permanent(String),
 }
 impl From<String> for AdmissionError {
@@ -274,14 +281,18 @@ impl From<&str> for AdmissionError {
 impl From<AdmissionError> for String {
     fn from(error: AdmissionError) -> Self {
         match error {
-            AdmissionError::Retry(message) | AdmissionError::Permanent(message) => message,
+            AdmissionError::Retry(message)
+            | AdmissionError::BlockedUntilQueueChange(message)
+            | AdmissionError::Permanent(message) => message,
         }
     }
 }
 impl std::fmt::Display for AdmissionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
-            Self::Retry(message) | Self::Permanent(message) => message,
+            Self::Retry(message)
+            | Self::BlockedUntilQueueChange(message)
+            | Self::Permanent(message) => message,
         };
         formatter.write_str(message)
     }

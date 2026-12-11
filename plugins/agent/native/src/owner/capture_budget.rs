@@ -202,8 +202,8 @@ impl Owner {
                 Ok(QueuedBudget::Ready(None))
             }
             (Some(reference), Some(bytes)) => {
-                let source: BudgetBasis =
-                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                let source: BudgetBasis = serde_json::from_slice(&bytes)
+                    .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
                 let blob = ContentBlob::new(bytes);
                 if blob.reference() != reference {
                     return Err(AdmissionError::Permanent(
@@ -219,7 +219,9 @@ impl Owner {
                 } = &source
                 {
                     if !self.settings.goals {
-                        return Err("background_budget_source_unavailable".into());
+                        return Err(AdmissionError::Permanent(
+                            "background_budget_source_unavailable".into(),
+                        ));
                     }
                     let session = &spec.session_id;
                     let mut saved = self
@@ -260,13 +262,17 @@ impl Owner {
         budget: Budget,
         source: BudgetBasis,
         blob: ContentBlob,
-    ) -> Result<Arc<dyn AdmissionGuard>, String> {
+    ) -> Result<Arc<dyn AdmissionGuard>, AdmissionError> {
         let storage = match &source {
             BudgetBasis::Goal { .. } if self.settings.goals => self.goals.storage.clone(),
             BudgetBasis::Schedule(_) if self.settings.scheduled_tasks => {
                 self.scheduler.budget_storage()
             }
-            _ => return Err("background_budget_source_unavailable".into()),
+            _ => {
+                return Err(AdmissionError::Permanent(
+                    "background_budget_source_unavailable".into(),
+                ));
+            }
         };
         let data = self
             .store
