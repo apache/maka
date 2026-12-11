@@ -1081,4 +1081,78 @@ mod tests {
         app.wait_for("text:bot-side:draft-ask:bf2|opened=side-unmatched|active=false")
             .unwrap();
     }
+
+    #[test]
+    fn final_actions_and_message_row_respect_running_draft_quote_and_keep_selection_on_reject() {
+        use nsh_core::prelude::px;
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        // Enable side questions on assistantRow (FinalActions + MessageRow SelectionToolbar).
+        app.press("role:button[Toggle assistant side]").unwrap();
+        app.press("role:button[Toggle reject assistant ask]")
+            .unwrap();
+
+        // 1. Selecting text in assistantRow and triggering FinalActions Ask when side.ask returns
+        //    false (e.g. Too many quotes) must preserve the user's text selection.
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.press("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.wait_for("role:menuitem[Ask about the selection beside]")
+            .unwrap();
+        app.press_key("escape").unwrap();
+
+        // 2. When an active Bot turn is quoted into DraftQuotes, Ask beside must hide consistently
+        //    across assistantRow (FinalActions footer + context menu + SelectionToolbar), BotReply,
+        //    and DraftQuotes, then return once the active turn finishes.
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=true/").unwrap();
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        app.press("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "running draft quote must hide Ask beside across FinalActions, BotReply, and DraftQuotes"
+        );
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Ask beside]").unwrap(),
+            "running draft quote must hide Ask beside in FinalActions context menu"
+        );
+        app.press_key("escape").unwrap();
+
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "running draft quote must hide Ask beside in MessageRow SelectionToolbar"
+        );
+
+        // Finishing the active turn restores Ask beside across all three surfaces.
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=false/").unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=2").unwrap();
+    }
 }

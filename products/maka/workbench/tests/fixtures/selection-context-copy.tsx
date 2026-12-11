@@ -38,7 +38,11 @@ import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
 import { SideNotes } from '../../app/SideQuestionCard';
-import { canAskDraftQuotes, resolveDraftQuotesAnchor } from '../../app/sideQuestionAnchors';
+import {
+  canAskDraftQuotes,
+  isRunningQuote,
+  resolveDraftQuotesAnchor,
+} from '../../app/sideQuestionAnchors';
 import { DraftQuotes } from '../../../../../plugins/agent/composer/ui/DraftQuotes';
 import type { QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
@@ -268,6 +272,8 @@ mount(() => {
   const activeSession = signal('s1');
   const botShowSideNotes = signal(false);
   const botActiveTurn = signal(false);
+  const assistantSideEnabled = signal(false);
+  const rejectAssistantAsk = signal(false);
   const botScrollTick = signal(0);
   const botActionState = signal('idle');
   const botOpenedSide = signal('none');
@@ -632,6 +638,12 @@ mount(() => {
           >
             <Text>Bot scroll</Text>
           </Button>
+          <Button
+            accessibilityLabel="Toggle assistant side"
+            onPress={() => assistantSideEnabled.set(!assistantSideEnabled())}
+          >
+            <Text>Row side</Text>
+          </Button>
         </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
@@ -740,6 +752,17 @@ mount(() => {
             toolMaxHeight={() => 400}
             quoteMessage={() => true}
             commentMessage={() => true}
+            askSelection={(_row, passage) => {
+              if (rejectAssistantAsk()) return false;
+              botActionState.set(`assistant-ask:${passage.trim()}`);
+              return true;
+            }}
+            canAskSelection={() =>
+              assistantSideEnabled() &&
+              !botDraftQuotes().some((q) =>
+                isRunningQuote(q, 's1', botAnchorRows, botActiveTurn() ? 't1' : null),
+              )
+            }
             multiSelect={batchExport.selection}
             multiSelectId={() => historySelectionId('a1')}
             finalActions={(row, ownerKey, menu, selection, exporter) => (
@@ -753,6 +776,18 @@ mount(() => {
                 exporter={exporter}
                 quote={() => true}
                 comment={() => true}
+                side={{
+                  canAsk: () =>
+                    assistantSideEnabled() &&
+                    !botDraftQuotes().some((q) =>
+                      isRunningQuote(q, 's1', botAnchorRows, botActiveTurn() ? 't1' : null),
+                    ),
+                  ask: (_row, passage) => {
+                    if (rejectAssistantAsk()) return false;
+                    botActionState.set(`assistant-ask:${passage?.trim() || 'whole'}`);
+                    return true;
+                  },
+                }}
               />
             )}
           />
@@ -879,6 +914,12 @@ mount(() => {
           <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
             <Button accessibilityLabel="Focus primary draft" onPress={() => primaryInput?.focus()}>
               <Text>Focus primary draft</Text>
+            </Button>
+            <Button
+              accessibilityLabel="Toggle reject assistant ask"
+              onPress={() => rejectAssistantAsk.set(!rejectAssistantAsk())}
+            >
+              <Text>Reject ask</Text>
             </Button>
             <Input
               ref={(node) => {

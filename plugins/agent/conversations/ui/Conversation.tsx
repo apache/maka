@@ -1275,6 +1275,7 @@ export function Conversation(props: ConversationProps) {
     turnHasPositionAt(rows(), historyRows().byTurn, turnId, anchor);
   const isRunningQuote = (quote: QuoteRef): boolean =>
     isRunningQuoteAt(quote, sessionId, rows(), runTurn());
+  const hasRunningDraftQuote = () => quotes().some(isRunningQuote);
   const positionOfQuote = (quote: QuoteRef): HistoryRowAddress | null =>
     positionOfQuoteAt(quote, sessionId, rows(), runTurn());
   const buildBotQuote = (turnId: string, message: BotTranscriptMessage, text: string): QuoteRef => {
@@ -1334,6 +1335,10 @@ export function Conversation(props: ConversationProps) {
   const sideActions =
     props.askBeside && !props.side
       ? {
+          canAsk: (row: Row) =>
+            !!row.position && row.turnId !== runTurn() && !hasRunningDraftQuote(),
+          canAskBot: (turnId: string) =>
+            turnId !== runTurn() && !hasRunningDraftQuote() && positionOfTurn(turnId) !== null,
           ask: (row: Row, passage: string | null) => {
             if (!row.position || row.turnId === runTurn()) return false;
             const currentQuotes = quotes();
@@ -6885,9 +6890,7 @@ export function Conversation(props: ConversationProps) {
                   commentDraft(buildBotQuote(initial.turnId, message, text))
                 }
                 askBeside={
-                  sideActions &&
-                  initial.turnId !== runTurn() &&
-                  positionOfTurn(initial.turnId) !== null
+                  sideActions && sideActions.canAskBot(initial.turnId)
                     ? (message, passage) => sideActions.askBot(initial.turnId, message, passage)
                     : undefined
                 }
@@ -7077,6 +7080,7 @@ export function Conversation(props: ConversationProps) {
               askSelection={
                 sideActions ? (row, passage) => sideActions.ask(row, passage) : undefined
               }
+              canAskSelection={sideActions ? (row) => sideActions.canAsk(row) : undefined}
               scrollTick={selectionScrollTick}
               replyNotes={
                 sideActions
