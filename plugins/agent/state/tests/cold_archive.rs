@@ -473,6 +473,16 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
     assert_eq!(head.revision, 9);
 
     let data = fx.root.data_writer().unwrap();
+    // Populate agent_diagnostic_coverage at revision 9 before freeze.
+    let diag_before = maka_agent_state::diagnostics::DiagnosticsStore::new(
+        data.clone(),
+        fx.owner.clone(),
+        session.into(),
+    )
+    .unwrap();
+    let diag_head_before = diag_before.head().await.unwrap();
+    assert!(diag_head_before.through > 0);
+
     let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
     let cut_before = history.capture().await.unwrap();
     let view_before = history.view_at(&cut_before, run).await.unwrap();
@@ -493,6 +503,9 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
     assert_eq!(sweep.pruned_sessions, 1);
     assert_eq!(sweep.pruned_trace_facts, 1);
 
+    // Owner startup diagnostics bootstrap must succeed without thawing cold-archived sessions.
+    fx.store.ensure_diagnostics(fx.owner.clone()).await.unwrap();
+
     let owner_json = serde_json::to_string(&fx.owner).unwrap();
     let (facts, hist, archived, pruned) = data
         .query(SessionTableCounts(owner_json.clone(), session.into()))
@@ -503,8 +516,8 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
     assert!(archived);
     assert_eq!(pruned, 1);
 
-    // Thaw verifies re-chained prefix_digest, contiguous revisions (1..=8), preserved BudgetCharged
-    // token count via full fold replay (view_at), and preserved attempts projections (find_run).
+    // Thaw verifies remapped diagnostic_coverage FK (rev 9 -> 8), re-chained prefix_digest,
+    // contiguous revisions (1..=8), preserved BudgetCharged tokens (view_at), and attempts (find_run).
     let cut = history.capture().await.unwrap();
     let page = history.page(&cut, 0, 100).await.unwrap();
     assert_eq!(page.items.len(), 8);
@@ -518,6 +531,9 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
     let loaded = fx.store.find_run(run).await.unwrap().unwrap();
     assert_eq!(loaded.tokens, 321);
     assert_eq!(loaded.attempts.len(), 1);
+    fx.store.ensure_diagnostics(fx.owner.clone()).await.unwrap();
+    let diag_head_after = diag_before.head().await.unwrap();
+    assert_eq!(diag_head_after.through, diag_head_before.through);
 
     // Admitting a new run on a previously pruned & thawed session works seamlessly.
     let (_run2, head2, claim2) = fx.admit_at(session, now_ms + 1000).await;
@@ -936,8 +952,11 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
 
     struct VerifyThawedContract(String);
     impl Query for VerifyThawedContract {
-        type Output = ();
-        fn execute(self, c: &Connection) -> Result<(), maka_event_log::StoreError> {
+        type Output = maka_agent_state::fold::Tool;
+        fn execute(
+            self,
+            c: &Connection,
+        ) -> Result<maka_agent_state::fold::Tool, maka_event_log::StoreError> {
             let facts: Vec<serde_json::Value> = c
                 .prepare(
                     "SELECT maka_content_text(b.payload, b.encoding)
@@ -998,17 +1017,40 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
                 Some(local_digest.as_str())
             );
             assert_eq!(env_doc["result"]["bytes"].as_i64(), Some(local_bytes));
-            Ok(())
+
+            let tool_body: String = c.query_row(
+                "SELECT maka_content_text(body, body_encoding) FROM agent_tools WHERE run = ?1 LIMIT 1",
+                [&self.0],
+                |r| r.get(0),
+            )?;
+            let tool_view: maka_agent_state::fold::Tool = serde_json::from_str(&tool_body).unwrap();
+            assert_eq!(
+                tool_view.local_returned.as_ref().unwrap().result.digest,
+                local_digest
+            );
+            assert_eq!(
+                tool_view.local_returned.as_ref().unwrap().result.bytes,
+                local_bytes as u64
+            );
+            assert_eq!(
+                tool_view.accepted.as_ref().unwrap().result.digest,
+                env_digest
+            );
+            Ok(tool_view)
         }
     }
-    data.query(VerifyThawedContract(run.to_string()))
+    let projected_tool = data
+        .query(VerifyThawedContract(run.to_string()))
         .await
         .unwrap();
 
-    // Verify the Tier-2 pruned completed model run replays cleanly via Store::load (fold::RunView)
-    // and can live-continue on the same session without failure.
+    // Verify the Tier-2 pruned completed model run replays cleanly via Store::load & view_at,
+    // projected agent_tools matches the replayed tool exactly, and live continuation succeeds.
     let loaded = fx.store.find_run(run).await.unwrap().expect("replayed run");
     assert_eq!(loaded.terminal, Some(Terminal::Completed));
+    let view_after = history.view_at(&cut, run).await.unwrap();
+    assert_eq!(view_after.tools.len(), 1);
+    assert_eq!(&projected_tool, view_after.tools.values().next().unwrap());
     let (_run2, head2, claim2) = fx.admit_at(session, now_ms + 1000).await;
     fx.store
         .append(

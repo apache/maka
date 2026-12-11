@@ -116,16 +116,6 @@ pub fn decode_prefix_digest(value: rusqlite::types::ValueRef<'_>) -> rusqlite::R
             }
             Ok(out)
         }
-        rusqlite::types::ValueRef::Text(bytes) => {
-            let text = std::str::from_utf8(bytes).map_err(|err| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(err),
-                )
-            })?;
-            Ok(text.to_owned())
-        }
         other => Err(rusqlite::Error::InvalidColumnType(
             0,
             "prefix_digest".into(),

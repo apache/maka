@@ -1274,7 +1274,8 @@ mod tests {
                    ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sess-1', 0, 'm1', 0, 'user', 'alpha_only_token here', 1001),
                    ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sess-1', 1, 'm2', 0, 'assistant', 'beta_only_token there', 1002),
                    ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sess-1', 2, 'm3', 0, 'assistant', 'gamma_token and delta_token together', 1003),
-                   ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sess-1', 3, 'm4', 0, 'user', 'un café au lait', 1004);
+                   ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sess-1', 3, 'm4', 0, 'assistant', 'cafe' || char(769) || 'ine earlier', 1004),
+                   ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sess-1', 4, 'm5', 0, 'user', 'un café au lait', 1005);
                  INSERT INTO mirror_applied_ops VALUES(99);
                  PRAGMA user_version = 1;",
             )
@@ -1335,9 +1336,15 @@ mod tests {
         assert_eq!(single.hits.len(), 1);
         assert_eq!(single.hits[0].session_id, "sess-1");
 
-        // Diacritic-folded unicode61 query ("cafe" matching "un café") MUST NOT be rejected.
+        // Diacritic-folded unicode61 query ("cafe" matching "un café") MUST pick the actual
+        // unicode61-matching message ("un café au lait") instead of "cafe\u{0301}ine earlier".
         let accented = search(&db, "cafe", Some(10), mk_hosts()).unwrap();
         assert_eq!(accented.hits.len(), 1);
         assert_eq!(accented.hits[0].session_id, "sess-1");
+        assert!(
+            accented.hits[0].snippet.contains("café"),
+            "expected unicode61-matching message snippet, got {:?}",
+            accented.hits[0].snippet
+        );
     }
 }

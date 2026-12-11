@@ -463,26 +463,6 @@ pub(super) fn snippet_from_parts(
     if terms.is_empty() || fts_query.is_empty() {
         return Some(build_snippet(parts[0].body_text(), terms));
     }
-    // Single-term queries cannot cross-match across separate messages: mirror_messages_fts
-    // already proved at least one message in this block contains the term.
-    if terms.len() == 1 {
-        for part in parts {
-            let text = part.body_text();
-            if !text.is_empty()
-                && token_spans(text)
-                    .into_iter()
-                    .any(|(s, e)| token_matches(&text[s..e], terms))
-            {
-                return Some(build_snippet(text, terms));
-            }
-        }
-        let messages = collect_logical_messages(parts);
-        if let Some(idx) = find_first_unicode61_match(&messages, fts_query) {
-            return Some(build_snippet(&messages[idx], terms));
-        }
-        return Some(build_snippet(parts[0].body_text(), terms));
-    }
-
     let messages = collect_logical_messages(parts);
     let idx = find_first_unicode61_match(&messages, fts_query)?;
     Some(build_snippet(&messages[idx], terms))

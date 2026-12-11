@@ -2936,7 +2936,7 @@ pub(crate) fn ensure_headers(c: &Connection, owner: &RunOwner) -> Result<bool, S
     let mut changed = false;
     loop {
         let page: Vec<(String, String)> = c.prepare_cached(
-            "SELECT s.session,s.run FROM agent_run_specs s LEFT JOIN agent_runs r ON r.run=s.run WHERE s.owner=?1 AND (s.session,s.run)>(?2,?3) AND (r.run IS NULL OR r.schema_version<>?4) ORDER BY s.session,s.run LIMIT 128"
+            "SELECT s.session,s.run FROM agent_run_specs s LEFT JOIN agent_runs r ON r.run=s.run WHERE s.owner=?1 AND (s.session,s.run)>(?2,?3) AND (r.run IS NULL OR r.schema_version<>?4) AND NOT EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.owner=s.owner AND a.session=s.session) ORDER BY s.session,s.run LIMIT 128"
         )?.query_map(params![owner, after.0, after.1, HEADER_SCHEMA_VERSION], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         if page.is_empty() {
@@ -2952,6 +2952,8 @@ pub(crate) fn ensure_headers(c: &Connection, owner: &RunOwner) -> Result<bool, S
 
 pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
     let (spec, spec_ref) = spec(c, run)?;
+    let owner_json = serde_json::to_string(&spec.owner)?;
+    let _ = crate::cold_archive::ensure_thawed_in_tx(c, &owner_json, &spec.session_id)?;
     for table in [
         "agent_diagnostics",
         "agent_diagnostic_coverage",

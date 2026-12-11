@@ -92,6 +92,9 @@ impl DiagnosticsStore {
         if !(1..=128).contains(&limit) || max_bytes == 0 {
             return Err(invalid("invalid diagnostic page limit or JSON budget"));
         }
+        let _ =
+            crate::cold_archive::ensure_thawed(&self.data, &self.scope.owner, &self.scope.session)
+                .await?;
         let query = ReadPage {
             scope: self.scope.clone(),
             through,
@@ -105,6 +108,9 @@ impl DiagnosticsStore {
         Box::pin(self.data.write(CatchUpAndPage(query))).await
     }
     pub async fn head(&self) -> Result<DiagnosticHead, StoreError> {
+        let _ =
+            crate::cold_archive::ensure_thawed(&self.data, &self.scope.owner, &self.scope.session)
+                .await?;
         if let Some(head) = self
             .data
             .query_barrier(TryReadHead(self.scope.clone()))
@@ -115,6 +121,9 @@ impl DiagnosticsStore {
         Box::pin(self.data.write(CatchUpAndHead(self.scope.clone()))).await
     }
     pub async fn rebuild(&self) -> Result<(), StoreError> {
+        let _ =
+            crate::cold_archive::ensure_thawed(&self.data, &self.scope.owner, &self.scope.session)
+                .await?;
         self.data.write(Rebuild(self.scope.clone())).await
     }
 }

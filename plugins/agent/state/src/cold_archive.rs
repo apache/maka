@@ -2286,6 +2286,43 @@ fn prune_decoded_archive(
             false
         }
     });
+    archive.meta.external_effects.retain_mut(|e| {
+        if let Some(&new_rev) = rev_map.get(&(e.run.clone(), e.revision)) {
+            e.revision = new_rev;
+            true
+        } else {
+            false
+        }
+    });
+    archive.meta.diagnostic_coverage.retain_mut(|cov| {
+        let latest_covered = archive
+            .meta
+            .facts
+            .iter()
+            .filter(|f| f.run == cov.run && f.sequence <= cov.sequence)
+            .max_by_key(|f| f.sequence);
+        if let Some(f) = latest_covered {
+            cov.revision = f.revision;
+            cov.sequence = f.sequence;
+            true
+        } else {
+            false
+        }
+    });
+    if !all_ref_rewrites.is_empty() {
+        for tool in &mut archive.meta.tools {
+            let mut doc: Value = serde_json::from_str(&tool.body)?;
+            let mut mutated = false;
+            for (old_digest, old_bytes, new_digest, new_bytes) in &all_ref_rewrites {
+                mutated |= replace_content_ref_in_value(
+                    &mut doc, old_digest, *old_bytes, new_digest, *new_bytes,
+                );
+            }
+            if mutated {
+                tool.body = serde_json::to_string(&doc)?;
+            }
+        }
+    }
 
     // Rebuild content_pins strictly from surviving references and compact the blob table so
     // pruned trace blobs are completely dropped from the archive.
