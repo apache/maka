@@ -88,7 +88,8 @@ export function FinalActions(props: {
   comment?(quote: QuoteRef): boolean;
   /** Asks a side question beside this reply. */
   side?: {
-    ask(row: Row, passage: string | null): void;
+    ask(row: Row, passage: string | null): boolean | void;
+    canAsk?(row: Row): boolean;
   };
   exporter?: MessageExporter;
   conversationTitle?: () => string | undefined;
@@ -156,10 +157,13 @@ export function FinalActions(props: {
   };
   const askLabel = () =>
     props.selection?.current()?.trim() ? tr('Ask about the selection beside') : tr('Ask beside');
+  const canAskBeside = () =>
+    props.side !== undefined && target() !== null && props.side.canAsk?.(props.row()) !== false;
   const askBeside = (passage: string | null) => {
-    if (target() === null) return;
-    props.side?.ask(props.row(), passage?.trim() ? passage : null);
-    props.selection?.clear();
+    if (!canAskBeside()) return;
+    if (props.side?.ask(props.row(), passage?.trim() ? passage : null) !== false) {
+      props.selection?.clear();
+    }
   };
   if (props.side)
     props.menu?.add({
@@ -168,7 +172,7 @@ export function FinalActions(props: {
       busy: () => false,
       // The menu holds the passage selected as it opened.
       action: () => {
-        if (target() === null) return null;
+        if (!canAskBeside()) return null;
         const passage = props.selection?.current() ?? null;
         return () => askBeside(passage);
       },
@@ -288,7 +292,7 @@ export function FinalActions(props: {
         </If>
         {props.extra}
         {quote()}
-        <If when={props.side !== undefined && target() !== null}>
+        <If when={canAskBeside()}>
           <IconButton
             label={askLabel()}
             icon="ask"

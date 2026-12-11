@@ -27,7 +27,7 @@ import {
   inputBorderRadius,
   inputTextStyle,
   lineWidth,
-  raisedShadow,
+  controlShadow,
   fontSizes,
   fontWeights,
   menuDetailTextStyle,
@@ -53,7 +53,7 @@ const inputStyle = (disabled?: boolean) => ({
   paddingHorizontal: 12,
   paddingVertical: 4,
   ...inputTextStyle,
-  ...raisedShadow(),
+  ...controlShadow(),
 });
 
 export function SettingsEditor(props: SettingsInputProps) {

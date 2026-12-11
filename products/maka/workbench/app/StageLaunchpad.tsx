@@ -57,6 +57,7 @@ import {
   fontWeights,
   sectionHeaderTextStyle,
   menuDetailTextStyle,
+  PILL,
 } from './ui';
 import { orderWorktrees } from './WorktreePicker';
 import type { WorkspaceFileTarget } from './workspaceFileState';
@@ -380,7 +381,7 @@ export function StageLaunchpad(props: {
           <View
             style={{
               height: 36,
-              borderRadius: 16,
+              borderRadius: radius(16),
               backgroundColor: C.card,
               paddingHorizontal: 12,
               flexDirection: 'row',
@@ -437,7 +438,7 @@ export function StageLaunchpad(props: {
                 style={{
                   width: 24,
                   height: 24,
-                  borderRadius: 12,
+                  borderRadius: radius(PILL),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}

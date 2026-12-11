@@ -394,7 +394,7 @@ pub(super) async fn control(
                 label: None,
                 ttl_secs: None,
             }),
-            Action::List => Request::ListPeerAccess,
+            Action::List => Request::ListPeerPairings,
             Action::Revoke(peer_id) => Request::RevokePeerAccess { peer_id },
             Action::Update(update) => Request::UpdateRemoteAccess(update),
             Action::BuiltinServerStatus => Request::BuiltinServerStatus,

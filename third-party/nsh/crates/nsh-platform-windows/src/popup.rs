@@ -423,6 +423,9 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
 /// rectangle no longer does (or is much larger than it); it is drawn whole
 /// again then.
 fn follow(surface: &Surface, popup: &Popup) {
+    if popup.view.state().props.pointer_events == nsh_core::PointerEvents::None {
+        crate::box_none::set_passing(popup.hwnd, true);
+    }
     let scale = popup.host.scale(surface);
     let needed = needed_rect(&popup.view, client_origin(popup.host.hwnd), scale);
     let current = popup.rect.get();
@@ -547,22 +550,33 @@ pub(crate) fn device_lost(surface: &Surface) {
 /// Whether the overlay of popup `hwnd` is at `screen` (a point on the
 /// screen): its frame, where its views take the pointer. Elsewhere (its
 /// shadow, the room for motion) the popup lets the pointer through.
+fn popup_takes_point(view: &NshView, origin: POINT, scale: f32, screen: POINT) -> bool {
+    let state = view.state();
+    if state.props.pointer_events == nsh_core::PointerEvents::None {
+        return false;
+    }
+    let (x, y) = (
+        (screen.x - origin.x) as f32 / scale,
+        (screen.y - origin.y) as f32 / scale,
+    );
+    let frame = state.frame;
+    x >= frame.origin.x.0
+        && y >= frame.origin.y.0
+        && x < frame.origin.x.0 + frame.size.width.0
+        && y < frame.origin.y.0 + frame.size.height.0
+}
+
 fn takes_point(surface: &Surface, hwnd: HWND, screen: POINT) -> bool {
     let list = surface.popups.list.borrow();
     let Some(popup) = list.iter().find(|p| p.hwnd == hwnd) else {
         return false;
     };
-    let origin = client_origin(popup.host.hwnd);
-    let scale = popup.scale.get();
-    let (x, y) = (
-        (screen.x - origin.x) as f32 / scale,
-        (screen.y - origin.y) as f32 / scale,
-    );
-    let frame = popup.view.state().frame;
-    x >= frame.origin.x.0
-        && y >= frame.origin.y.0
-        && x < frame.origin.x.0 + frame.size.width.0
-        && y < frame.origin.y.0 + frame.size.height.0
+    popup_takes_point(
+        &popup.view,
+        client_origin(popup.host.hwnd),
+        popup.scale.get(),
+        screen,
+    )
 }
 
 /// A press beyond window `hwnd`'s client area and its overlays' popups (its
@@ -793,13 +807,18 @@ fn open(
     scale: f32,
 ) -> Option<Rc<Popup>> {
     register();
+    let mut ex_style =
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED;
+    if view.state().props.pointer_events == nsh_core::PointerEvents::None {
+        ex_style |= WS_EX_TRANSPARENT;
+    }
     // SAFETY: the class is registered. Its data is set once it is made
     // (its creation messages need none), so a failed creation leaks none.
     let hwnd = unsafe {
         CreateWindowExW(
-            // Layered: around its overlay it passes the pointer to any
-            // window below ([`pass_around`]).
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED,
+            // Layered: around its overlay (or everywhere for `pointerEvents: "none"`)
+            // it passes the pointer to any window below ([`pass_around`]).
+            ex_style,
             CLASS,
             w!(""),
             WS_POPUP,
@@ -981,4 +1000,24 @@ unsafe extern "system" fn popup_proc(
     }
     // SAFETY: default handling.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{PointerEvents, ViewKind};
+
+    use super::*;
+
+    #[test]
+    fn pointer_events_none_popup_never_takes_point() {
+        let view = NshView::new(10, ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(10.0, 20.0, 100.0, 40.0);
+        let origin = POINT { x: 100, y: 200 };
+        let inside = POINT { x: 140, y: 230 };
+
+        assert!(popup_takes_point(&view, origin, 1.0, inside));
+
+        view.state_mut().props.pointer_events = PointerEvents::None;
+        assert!(!popup_takes_point(&view, origin, 1.0, inside));
+    }
 }
