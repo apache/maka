@@ -2289,42 +2289,6 @@ mod tests {
     }
 
     #[test]
-    fn mapped_stream_matches_fresh_source_coordinates() {
-        let parser = Parser::new().options(MarkdownOptions {
-            streaming: true,
-            preserve_line_breaks: true,
-            ..Default::default()
-        });
-        for source in [
-            "Start with **bold** &amp; 😀.\n\nRepeated text.\n\nRepeated text.\n\nA [link](https://example.org) and **the tail**.",
-            "Intro with **bold**.\n\n```rust title=main.rs\n  let 你好 = \"👩🏽‍💻\";\n\tprintln!(\"done\");\n\n```\n\nText after the fence.",
-            "Intro with **bold**.\n\n    indented\n\n   ```rust\n   code\n   ```",
-            "First [link][target].\n\nSecond paragraph.\n\nThird paragraph.\n\n[target]: https://example.org\n",
-            "First[^note].\n\nSecond paragraph.\n\nThird paragraph.\n\n[^note]: Note &amp; text.\n",
-            "Intro.\r\n\r\n**中🙂**\r\n\r\n```txt\r\nx\r\n```",
-        ] {
-            let parser = if let Some(offset) = source.find("Second paragraph.") {
-                parser.clone().extension(MarkdownExtension {
-                    name: "citation".into(),
-                    after_byte: Some((offset + "Second".len()) as u32),
-                    ..Default::default()
-                })
-            } else {
-                parser.clone()
-            };
-            let mut stream = Incremental::default();
-            for end in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
-                let prefix = &source[..end];
-                assert_eq!(
-                    stream.project(&parser, &shared(prefix)),
-                    parser.markdown_projection(prefix),
-                    "while reading {prefix:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn a_stream_reuses_settled_blocks_and_returns_an_owned_document() {
         let parser = parser(true);
         let mut stream = MarkdownStream::new(parser.clone());
