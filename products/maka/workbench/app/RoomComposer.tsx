@@ -574,7 +574,7 @@ export function RoomComposer(props: {
         ).reply,
       );
       pendingRoleSessions.delete(slug);
-      rememberUsedRole(slug);
+      rememberUsedRole(slug, host.rootId);
       nextText = replaceInlineRoleMention(nextText, slug, spawned.id, spawned.title);
       commitDraft();
     }

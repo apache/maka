@@ -334,8 +334,62 @@ class WebHostRuntime {
   }
   private readonly uiModuleLoaders = new Map<string, () => Promise<unknown>>();
   private uiCatalogProvider: (() => unknown) | null = null;
-  private recentModelCache: unknown = null;
-  private recentWorkspacesCache: unknown[] = [];
+  private readonly recentModelByRoot = new Map<string, unknown>();
+  private readonly recentWorkspacesByRoot = new Map<string, { path: string }[]>();
+
+  private async readRecentModel(rootId: string): Promise<unknown> {
+    if (this.recentModelByRoot.has(rootId)) return this.recentModelByRoot.get(rootId) ?? null;
+    try {
+      const savedModel = await browserStorageGet(`${STORAGE_RECENT_MODEL_KEY}:${rootId}`);
+      const parsed = savedModel ? JSON.parse(savedModel) : null;
+      this.recentModelByRoot.set(rootId, parsed);
+      return parsed;
+    } catch {
+      this.recentModelByRoot.set(rootId, null);
+      return null;
+    }
+  }
+
+  private async writeRecentModel(rootId: string, value: unknown): Promise<unknown> {
+    this.recentModelByRoot.set(rootId, value);
+    await browserStorageSet(`${STORAGE_RECENT_MODEL_KEY}:${rootId}`, JSON.stringify(value));
+    return value;
+  }
+
+  private async readRecentWorkspaces(rootId: string): Promise<{ path: string }[]> {
+    const cached = this.recentWorkspacesByRoot.get(rootId);
+    if (cached) return cached;
+    try {
+      const savedWs = await browserStorageGet(`${STORAGE_RECENT_WORKSPACES_KEY}:${rootId}`);
+      const parsed = savedWs ? JSON.parse(savedWs) : [];
+      const list = Array.isArray(parsed)
+        ? parsed
+            .map((item) =>
+              typeof item === 'string'
+                ? { path: item }
+                : item &&
+                    typeof item === 'object' &&
+                    typeof (item as { path?: unknown }).path === 'string'
+                  ? { path: (item as { path: string }).path }
+                  : null,
+            )
+            .filter((item): item is { path: string } => item !== null)
+        : [];
+      this.recentWorkspacesByRoot.set(rootId, list);
+      return list;
+    } catch {
+      this.recentWorkspacesByRoot.set(rootId, []);
+      return [];
+    }
+  }
+
+  private async writeRecentWorkspace(rootId: string, path: string): Promise<{ path: string }[]> {
+    const existing = await this.readRecentWorkspaces(rootId);
+    const next = [{ path }, ...existing.filter((item) => item.path !== path)].slice(0, 12);
+    this.recentWorkspacesByRoot.set(rootId, next);
+    await browserStorageSet(`${STORAGE_RECENT_WORKSPACES_KEY}:${rootId}`, JSON.stringify(next));
+    return next;
+  }
 
   registerUiModule(packageId: string, loader: () => Promise<unknown>) {
     this.uiModuleLoaders.set(packageId, loader);
@@ -348,21 +402,6 @@ class WebHostRuntime {
   async initialize(origin: string) {
     this.origin = origin.replace(/\/+$/, '');
     this.locale.set(await getBrowserLocale());
-    try {
-      const savedModel = await browserStorageGet(STORAGE_RECENT_MODEL_KEY);
-      if (savedModel) this.recentModelCache = JSON.parse(savedModel);
-    } catch {
-      this.recentModelCache = null;
-    }
-    try {
-      const savedWs = await browserStorageGet(STORAGE_RECENT_WORKSPACES_KEY);
-      if (savedWs) {
-        const parsed = JSON.parse(savedWs);
-        if (Array.isArray(parsed)) this.recentWorkspacesCache = parsed;
-      }
-    } catch {
-      this.recentWorkspacesCache = [];
-    }
     // Restore persisted credential without rewriting or downgrading its storage location.
     let savedToken: string | null = null;
     try {
@@ -961,32 +1000,17 @@ class WebHostRuntime {
       loadDiagramSvg: () => import('../../workbench/app/mermaid'),
       diagramImage: async (svg: string) => svgToDataUri(svg),
       pathLabel: (path: unknown) => decodeWorkspacePathLabel(path),
-      recentModel: async () => this.recentModelCache,
-      setRecentModel: async (value: unknown) => {
-        this.recentModelCache = value;
-        await browserStorageSet(STORAGE_RECENT_MODEL_KEY, JSON.stringify(value));
-        return value;
-      },
-      recentWorkspaces: async () => this.recentWorkspacesCache,
-      setRecentWorkspace: async (value: unknown) => {
-        this.recentWorkspacesCache = [
-          value,
-          ...this.recentWorkspacesCache.filter(
-            (item) => JSON.stringify(item) !== JSON.stringify(value),
-          ),
-        ].slice(0, 12);
-        await browserStorageSet(
-          STORAGE_RECENT_WORKSPACES_KEY,
-          JSON.stringify(this.recentWorkspacesCache),
-        );
-        return this.recentWorkspacesCache;
-      },
+      recentModel: async () => this.readRecentModel(resolveRoot()),
+      setRecentModel: async (value: unknown) => this.writeRecentModel(resolveRoot(), value),
+      recentWorkspaces: async () => this.readRecentWorkspaces(resolveRoot()),
+      setRecentWorkspace: async (path: string) => this.writeRecentWorkspace(resolveRoot(), path),
       listRoots: async () => this.listRoots(),
       preferredRootId: () => this.activeRootId(),
       onSelectRoot: (listener: (rootId: string) => void) => this.onSelectComputer(listener),
       openServerConsole: (section?: 'fleet' | 'config' | 'storage') =>
         this.openServerConsole(section),
       scopeRoot: async (rootId: string) => this.createScopedHost(rootId),
+      rootRecentModel: async (rootId: string) => this.readRecentModel(rootId),
       rootQuery: async (rootId: string, endpoint: string, method: string, input: unknown) => {
         const rpc = await this.getRpc(rootId);
         return rpc.query(endpoint, method, input);

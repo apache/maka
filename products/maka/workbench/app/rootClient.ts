@@ -19,7 +19,7 @@
 
 import { host } from 'maka/host';
 import type { ConnectRoot, ConnectSsh } from './computerConnection';
-import type { Method, Input, Output } from './host';
+import type { Method, Input, Output, RecentModel } from './host';
 import type { PendingRootWrite, RootMutationReply, RootWrite, RootWriteMethod } from './rootWrites';
 import type { RootInfo, WslEnvironmentInfo } from './scopedRoots';
 
@@ -57,6 +57,10 @@ export const supportsSsh = (): boolean => host.supportsSsh();
 export const connectSsh = (input: ConnectSsh): Promise<void> => host.connectSsh(input);
 export const pendingRootWrites = (rootId: string) =>
   host.rootPendingWrites(rootId) as Promise<PendingRootWrite[]>;
+export const rootRecentModel = (rootId: string): Promise<RecentModel | null> =>
+  typeof host.rootRecentModel === 'function'
+    ? (host.rootRecentModel(rootId) as Promise<RecentModel | null>)
+    : Promise.resolve(null);
 
 export function mutateRoot<M extends RootWriteMethod>(write: RootWrite<M>) {
   return host.rootMutate(

@@ -160,7 +160,7 @@ export function RoleSelect(props: {
 
   const visibleRoles = () => roles().filter((r) => r.availability.kind !== 'disabled');
   const recentRoles = () => {
-    const order = recentRoleSlugs();
+    const order = recentRoleSlugs(host.rootId);
     const map = new Map(visibleRoles().map((r) => [r.slug, r]));
     return order
       .map((slug) => map.get(slug))

@@ -119,6 +119,7 @@ type Row = {
   | { kind: 'command'; command: ComposerCommand }
 );
 type Options = {
+  rootId?: string;
   session(): ComposerSession | null;
   pending(): Pending | null;
   commands(): ComposerCommand[];
@@ -269,7 +270,7 @@ export function createComposerCompletion(options: Options) {
     });
   const promptRow = (read: Read, template: PromptTemplate): Row =>
     row(read, {
-      id: `prompt:${template.id}`,
+      id: `prompt:${template.id}:${template.name}`,
       kind: 'template',
       content: template.content,
       title: `/${template.name}`,
@@ -284,8 +285,8 @@ export function createComposerCompletion(options: Options) {
       commandRow(read, command),
     );
   const promptRows = (read: Read): Row[] =>
-    matchPromptTemplates(promptTemplates.templates(), read.query).map((template) =>
-      promptRow(read, template),
+    matchPromptTemplates(promptTemplates.composerTemplates(options.rootId), read.query).map(
+      (template) => promptRow(read, template),
     );
   const localRows = (read: Read): Row[] => {
     if (read.source === 'add')
@@ -363,7 +364,7 @@ export function createComposerCompletion(options: Options) {
     if (read.source === 'slash') {
       return resolveSlashCompletionItems(
         eligibleCommands(read),
-        promptTemplates.templates(),
+        promptTemplates.composerTemplates(options.rootId),
         read.query,
         Boolean(read.token?.leading),
       ).map((item) =>
@@ -1131,7 +1132,7 @@ export function createComposerCompletion(options: Options) {
           : opened()?.source === 'commands'
             ? tr('No matching commands.')
             : opened()?.source === 'prompts'
-              ? promptTemplates.templates().length === 0
+              ? promptTemplates.composerTemplates(options.rootId).length === 0
                 ? tr('No prompt templates yet.')
                 : tr('No matching prompt templates.')
               : opened()?.source === 'slash'

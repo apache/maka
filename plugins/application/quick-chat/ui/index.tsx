@@ -289,7 +289,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
       const id = await createSession(source, role);
       if (!alive || !input.visible()) return;
       const opened = await input.openSession(id, { target: 'launcher' });
-      if (alive && opened && role) rememberUsedRole(role.slug);
+      if (alive && opened && role) rememberUsedRole(role.slug, host.rootId);
     } catch (reason) {
       report(reason);
     } finally {
