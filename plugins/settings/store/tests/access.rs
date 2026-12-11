@@ -268,25 +268,50 @@ async fn transport_peer_grants_are_durable_and_scoped_to_one_host_publication() 
         store.list_host_peer_local_revocations().await.unwrap(),
         [peer.as_str()]
     );
+    let other = PeerId::new("other-device-key".into()).unwrap();
+    store
+        .grant_host_peer_access(other.clone(), grant.into())
+        .await
+        .unwrap();
+    assert!(store.revoke_host_peer_access(other.clone()).await.unwrap());
     assert!(
         store
             .clear_host_peer_local_revocation(peer.clone())
             .await
             .unwrap()
     );
-    assert!(
-        store
-            .list_host_peer_local_revocations()
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.list_host_peer_local_revocations().await.unwrap(),
+        [other.as_str()]
     );
     assert!(
         store
-            .host_peer_grant(peer, grant.into())
+            .host_peer_grant(peer.clone(), grant.into())
             .await
             .unwrap()
             .is_none()
+    );
+    store
+        .sync_host_peer_access(
+            grant.into(),
+            PeerAccessSync::Snapshot,
+            vec![peer.clone(), other.clone()],
+            Default::default(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .has_host_peer_access(peer, grant.into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .has_host_peer_access(other, grant.into())
+            .await
+            .unwrap()
     );
     store.close().await.unwrap();
 }
