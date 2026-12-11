@@ -322,11 +322,19 @@ impl Directory {
             let chunk = &buffer[..count];
             if !checked_prefix {
                 checked_prefix = true;
+                let sniffed = maka_agent_facts::attachment::sniff_binary_mime(chunk);
                 let is_image_header = matches!(
-                    maka_agent_facts::attachment::sniff_binary_mime(chunk),
+                    sniffed,
                     Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
                 );
-                if (image_only && !is_image_header) || (chunk.contains(&0) && !is_image_header) {
+                let is_pdf_file = target_path
+                    .file_name()
+                    .is_some_and(preview::is_pdf_file_name)
+                    && sniffed == Some("application/pdf");
+                if (image_only && !is_image_header)
+                    || is_pdf_file
+                    || (chunk.contains(&0) && !is_image_header)
+                {
                     return Ok(FileCapture::Binary {
                         bytes: before.len(),
                     });

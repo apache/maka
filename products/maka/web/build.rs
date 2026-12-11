@@ -43,6 +43,9 @@ fn main() {
     watch_path(&web_nsh_dir.join("host.js"));
     watch_path(&web_nsh_dir.join("scripts/build.mjs"));
     watch_tree(&repo_root.join("products/maka/workbench/app/assets"));
+    watch_path(&repo_root.join("products/maka/workbench/scripts/build-pdf-viewer.mjs"));
+    watch_path(&repo_root.join("products/maka/workbench/app/viewers/pdfViewerClient.ts"));
+    watch_path(&repo_root.join("products/maka/workbench/app/viewers/pdfViewer.css"));
     watch_path(&repo_root.join("third-party/nsh/Cargo.toml"));
     watch_path(&repo_root.join("third-party/nsh/Cargo.lock"));
     watch_path(&repo_root.join("third-party/nsh/crates/nsh-platform-web/Cargo.toml"));

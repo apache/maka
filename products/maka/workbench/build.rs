@@ -120,6 +120,45 @@ fn main() {
         )
         .expect("write shared UI surface");
     }
+    build_pdf_viewer_assets(&crate_dir, &output);
+}
+
+fn build_pdf_viewer_assets(crate_dir: &std::path::Path, output: &std::path::Path) {
+    println!("cargo:rerun-if-env-changed=MAKA_JS_DEPS");
+    let script = crate_dir.join("scripts/build-pdf-viewer.mjs");
+    println!("cargo:rerun-if-changed={}", script.display());
+    let raw_dir = output.join("pdf-viewer-raw");
+    let inputs_path = output.join("pdf-viewer-inputs.json");
+    let status = std::process::Command::new("node")
+        .stdin(std::process::Stdio::null())
+        .arg(&script)
+        .arg("--outDir")
+        .arg(&raw_dir)
+        .arg("--includeHtml")
+        .arg("--includeModuleWorker")
+        .arg("--inputsOut")
+        .arg(&inputs_path)
+        .status()
+        .expect("run build-pdf-viewer.mjs");
+    assert!(
+        status.success(),
+        "build-pdf-viewer.mjs failed with status {status}"
+    );
+    let inputs: Vec<String> = serde_json::from_str(
+        &std::fs::read_to_string(&inputs_path).expect("read pdf-viewer-inputs.json"),
+    )
+    .expect("parse pdf-viewer-inputs.json");
+    for input in inputs {
+        println!("cargo:rerun-if-changed={input}");
+    }
+    let out_zst_dir = output.join("pdf-viewer");
+    std::fs::create_dir_all(&out_zst_dir).expect("create pdf-viewer zst dir");
+    for name in ["index.html", "viewer.js", "pdf.worker.mjs", "viewer.css"] {
+        let compressed =
+            zstd::stream::compress_file(raw_dir.join(name), 9).expect("compress pdf viewer asset");
+        maka_ui_build::write_if_changed(&out_zst_dir.join(format!("{name}.zst")), &compressed)
+            .expect("write compressed pdf viewer asset");
+    }
 }
 
 fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path, os: &str) {

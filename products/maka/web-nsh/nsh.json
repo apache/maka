@@ -7,6 +7,9 @@
     "openUrl": {
       "schemes": ["https", "http"]
     },
+    "webview": {
+      "hosts": ["*"]
+    },
     "host": [
       "pickFiles",
       "openBrowser",

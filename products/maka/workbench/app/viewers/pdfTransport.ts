@@ -1,0 +1,414 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+// Matches MAX_RANGE_BYTES in plugins/workspace/workspace-files/engine/src/files/range.rs.
+export const MAX_RANGE_CHUNK_BYTES = 256 * 1024;
+export const PDF_INITIAL_PROBE_BYTES = 64 * 1024;
+export const MAX_SAFE_OFFSET = Number.MAX_SAFE_INTEGER;
+
+export type ByteRangeSlice = {
+  offset: number;
+  limit: number;
+};
+
+export type PdfRangeReadResult =
+  | {
+      kind: 'ready';
+      dataBase64: string;
+      offset: number;
+      bytesRead: number;
+      totalBytes: number;
+      eof: boolean;
+      version: string;
+      mimeType: string;
+    }
+  | {
+      kind: 'version_mismatch';
+      currentVersion: string;
+      totalBytes: number;
+    }
+  | { kind: 'absent' }
+  | { kind: 'unsupported'; fileKind: string };
+
+export type PdfRangeReader = (
+  offset: number,
+  limit: number,
+  expectedVersion: string,
+) => Promise<PdfRangeReadResult>;
+
+export type PdfRangeRequestMessage = {
+  type: 'range_request';
+  docId: number;
+  requestId: number;
+  offset: number;
+  limit: number;
+};
+
+export type PdfRangeReplyMessage =
+  | {
+      type: 'range_response';
+      docId: number;
+      requestId: number;
+      dataBase64: string;
+    }
+  | {
+      type: 'range_error';
+      docId: number;
+      requestId: number;
+      code: 'version_mismatch' | 'absent' | 'unsupported' | 'load_failed';
+      message: string;
+    };
+
+export function isPdfFileName(name: string): boolean {
+  const leaf = name.split(/[\\/]/).pop() ?? name;
+  return /\.pdf$/i.test(leaf);
+}
+
+const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_LOOKUP = new Int16Array(128).fill(-1);
+for (let i = 0; i < B64_ALPHABET.length; i += 1) {
+  B64_LOOKUP[B64_ALPHABET.charCodeAt(i)] = i;
+}
+
+export function base64ToBytes(base64: string): Uint8Array {
+  const cleaned = base64.replace(/[\r\n\s]+/g, '');
+  if (!cleaned) return new Uint8Array(0);
+  const len = cleaned.length;
+  let padding = 0;
+  if (cleaned.endsWith('==')) padding = 2;
+  else if (cleaned.endsWith('=')) padding = 1;
+  const outLen = Math.max(0, Math.floor((len * 3) / 4) - padding);
+  const out = new Uint8Array(outLen);
+  let outIdx = 0;
+  for (let i = 0; i < len; i += 4) {
+    const c0 = cleaned.charCodeAt(i);
+    const c1 = i + 1 < len ? cleaned.charCodeAt(i + 1) : 61;
+    const c2 = i + 2 < len ? cleaned.charCodeAt(i + 2) : 61;
+    const c3 = i + 3 < len ? cleaned.charCodeAt(i + 3) : 61;
+    const v0 = c0 < 128 ? B64_LOOKUP[c0] : -1;
+    const v1 = c1 < 128 ? B64_LOOKUP[c1] : -1;
+    const v2 = c2 === 61 ? 0 : c2 < 128 ? B64_LOOKUP[c2] : -1;
+    const v3 = c3 === 61 ? 0 : c3 < 128 ? B64_LOOKUP[c3] : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
+      throw new Error('Invalid base64 payload');
+    }
+    const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    if (outIdx < outLen) out[outIdx++] = (triple >>> 16) & 0xff;
+    if (outIdx < outLen) out[outIdx++] = (triple >>> 8) & 0xff;
+    if (outIdx < outLen) out[outIdx++] = triple & 0xff;
+  }
+  return out;
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return '';
+  let out = '';
+  const len = bytes.byteLength;
+  for (let i = 0; i < len; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < len;
+    const has2 = i + 2 < len;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    out += B64_ALPHABET[(triple >>> 18) & 0x3f];
+    out += B64_ALPHABET[(triple >>> 12) & 0x3f];
+    out += has1 ? B64_ALPHABET[(triple >>> 6) & 0x3f] : '=';
+    out += has2 ? B64_ALPHABET[triple & 0x3f] : '=';
+  }
+  return out;
+}
+
+export function parsePdfHeaderVersion(initialBase64: string): string | null {
+  if (!initialBase64) return null;
+  let bytes: Uint8Array;
+  try {
+    bytes = base64ToBytes(initialBase64.slice(0, 1400));
+  } catch {
+    return null;
+  }
+  const limit = Math.min(bytes.byteLength, 1024);
+  let header = '';
+  for (let i = 0; i < limit; i += 1) {
+    const code = bytes[i];
+    header += code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : ' ';
+  }
+  const match = /%PDF-(\d+\.\d+)/.exec(header);
+  return match ? match[1] : null;
+}
+
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.floor(bytes)} B`;
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'] as const;
+  let value = bytes / 1024;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx += 1;
+  }
+  const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(digits)} ${units[unitIdx]}`;
+}
+
+export function planByteRangeSlices(
+  offset: number,
+  limit: number,
+  totalBytes: number,
+  maxChunkBytes: number = MAX_RANGE_CHUNK_BYTES,
+): ByteRangeSlice[] {
+  if (
+    !Number.isSafeInteger(offset) ||
+    !Number.isSafeInteger(limit) ||
+    !Number.isSafeInteger(totalBytes) ||
+    !Number.isSafeInteger(maxChunkBytes) ||
+    offset < 0 ||
+    limit <= 0 ||
+    totalBytes <= 0 ||
+    maxChunkBytes <= 0 ||
+    offset >= totalBytes
+  ) {
+    return [];
+  }
+  const end = Math.min(totalBytes, offset + limit);
+  const slices: ByteRangeSlice[] = [];
+  let cursor = offset;
+  while (cursor < end) {
+    const chunk = Math.min(maxChunkBytes, end - cursor);
+    slices.push({ offset: cursor, limit: chunk });
+    cursor += chunk;
+  }
+  return slices;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+}
+
+export function buildWebPdfShellHtml(origin: string): string {
+  const trimmed = origin.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^/\s"'<>]+$/i.test(trimmed)) {
+    throw new Error('Invalid PDF viewer asset origin');
+  }
+  const safeOrigin = escapeHtmlAttr(trimmed);
+  const csp = `default-src 'none'; script-src 'self' ${safeOrigin} 'wasm-unsafe-eval'; style-src 'self' ${safeOrigin} 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';`;
+  return [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '  <meta charset="utf-8">',
+    '  <meta name="viewport" content="width=device-width, initial-scale=1">',
+    `  <meta http-equiv="Content-Security-Policy" content="${csp}">`,
+    `  <link rel="stylesheet" href="${safeOrigin}/pdf-viewer/viewer.css">`,
+    '</head>',
+    '<body>',
+    '  <div id="viewer-container"><div id="pages"></div></div>',
+    `  <script src="${safeOrigin}/pdf-viewer/pdf.worker.classic.js"></script>`,
+    `  <script src="${safeOrigin}/pdf-viewer/viewer.js"></script>`,
+    '</body>',
+    '</html>',
+  ].join('\n');
+}
+
+export type PdfRangeBridge = {
+  handleRangeRequest(request: PdfRangeRequestMessage): Promise<void>;
+  dispose(): void;
+  isDisposed(): boolean;
+};
+
+export function createPdfRangeBridge(options: {
+  docId: number;
+  version: string;
+  totalBytes: number;
+  initialChunkBase64: string;
+  readRange: PdfRangeReader;
+  postReply: (reply: PdfRangeReplyMessage) => void;
+  onVersionMismatch?: (info: { currentVersion: string; totalBytes: number }) => void;
+  maxChunkBytes?: number;
+}): PdfRangeBridge {
+  const {
+    docId,
+    version,
+    totalBytes,
+    readRange,
+    postReply,
+    onVersionMismatch,
+    maxChunkBytes = MAX_RANGE_CHUNK_BYTES,
+  } = options;
+  let disposed = false;
+  let initialBytes: Uint8Array | null = null;
+  try {
+    initialBytes = options.initialChunkBase64 ? base64ToBytes(options.initialChunkBase64) : null;
+  } catch {
+    initialBytes = null;
+  }
+
+  const send = (reply: PdfRangeReplyMessage) => {
+    if (disposed) return;
+    postReply(reply);
+  };
+
+  return {
+    async handleRangeRequest(request) {
+      if (disposed || request.docId !== docId) return;
+      const slices = planByteRangeSlices(request.offset, request.limit, totalBytes, maxChunkBytes);
+      if (slices.length === 0) {
+        send({
+          type: 'range_response',
+          docId,
+          requestId: request.requestId,
+          dataBase64: '',
+        });
+        return;
+      }
+
+      const endOffset = slices[slices.length - 1].offset + slices[slices.length - 1].limit;
+      if (initialBytes && endOffset <= initialBytes.byteLength) {
+        const sub = initialBytes.subarray(request.offset, endOffset);
+        send({
+          type: 'range_response',
+          docId,
+          requestId: request.requestId,
+          dataBase64: bytesToBase64(sub),
+        });
+        return;
+      }
+
+      const expectedTotal = endOffset - request.offset;
+      const assembled = new Uint8Array(expectedTotal);
+      let written = 0;
+
+      for (const slice of slices) {
+        if (disposed) return;
+        let result: PdfRangeReadResult;
+        try {
+          result = await readRange(slice.offset, slice.limit, version);
+        } catch (reason) {
+          if (disposed) return;
+          const message =
+            reason instanceof Error && reason.message
+              ? reason.message
+              : 'Could not read PDF byte range.';
+          send({
+            type: 'range_error',
+            docId,
+            requestId: request.requestId,
+            code: 'load_failed',
+            message,
+          });
+          return;
+        }
+        if (disposed) return;
+
+        if (result.kind === 'version_mismatch') {
+          disposed = true;
+          postReply({
+            type: 'range_error',
+            docId,
+            requestId: request.requestId,
+            code: 'version_mismatch',
+            message: 'This PDF changed on disk while loading.',
+          });
+          onVersionMismatch?.({
+            currentVersion: result.currentVersion,
+            totalBytes: result.totalBytes,
+          });
+          return;
+        }
+
+        if (result.kind === 'absent') {
+          send({
+            type: 'range_error',
+            docId,
+            requestId: request.requestId,
+            code: 'absent',
+            message: 'This file no longer exists.',
+          });
+          return;
+        }
+
+        if (result.kind === 'unsupported') {
+          send({
+            type: 'range_error',
+            docId,
+            requestId: request.requestId,
+            code: 'unsupported',
+            message: 'This file cannot be previewed.',
+          });
+          return;
+        }
+
+        let chunkBytes: Uint8Array;
+        try {
+          chunkBytes = base64ToBytes(result.dataBase64);
+        } catch {
+          send({
+            type: 'range_error',
+            docId,
+            requestId: request.requestId,
+            code: 'load_failed',
+            message: 'Received invalid binary chunk.',
+          });
+          return;
+        }
+
+        if (result.offset !== slice.offset || chunkBytes.byteLength !== result.bytesRead) {
+          send({
+            type: 'range_error',
+            docId,
+            requestId: request.requestId,
+            code: 'load_failed',
+            message: 'PDF byte range response metadata mismatch.',
+          });
+          return;
+        }
+
+        const copyLen = Math.min(chunkBytes.byteLength, expectedTotal - written);
+        assembled.set(chunkBytes.subarray(0, copyLen), written);
+        written += copyLen;
+        if (result.eof || chunkBytes.byteLength < slice.limit) {
+          break;
+        }
+      }
+
+      if (disposed) return;
+      const finalSlice = written === expectedTotal ? assembled : assembled.subarray(0, written);
+      send({
+        type: 'range_response',
+        docId,
+        requestId: request.requestId,
+        dataBase64: bytesToBase64(finalSlice),
+      });
+    },
+
+    dispose() {
+      disposed = true;
+      initialBytes = null;
+    },
+
+    isDisposed() {
+      return disposed;
+    },
+  };
+}
