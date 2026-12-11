@@ -25,7 +25,7 @@ use super::range::{
     same_std_version,
 };
 use super::*;
-use crate::docx::{DocxInvalidReason, DocxParseError, parse_docx};
+use crate::docx::{DocxInvalidReason, DocxParseError, MAX_DOCX_ARCHIVE_BYTES, parse_docx};
 
 /// Extracted Markdown and metadata from an authorized `.docx` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +138,12 @@ impl Directory {
         if expected_version.is_some_and(|expected| expected != version) {
             return Ok(DocxPreviewCapture::Changed);
         }
+        if bytes > MAX_DOCX_ARCHIVE_BYTES {
+            return Ok(DocxPreviewCapture::Invalid {
+                bytes,
+                reason: DocxInvalidReason::XmlTooLarge,
+            });
+        }
 
         let parsed = parse_docx(&file, cancel);
         interrupted(cancel)?;
@@ -213,6 +219,12 @@ fn capture_external_docx(
     let version = external_file_range_version(&target_path, &before)?;
     if expected_version.is_some_and(|expected| expected != version) {
         return Ok(DocxPreviewCapture::Changed);
+    }
+    if bytes > MAX_DOCX_ARCHIVE_BYTES {
+        return Ok(DocxPreviewCapture::Invalid {
+            bytes,
+            reason: DocxInvalidReason::XmlTooLarge,
+        });
     }
 
     let parsed = parse_docx(&file, cancel);

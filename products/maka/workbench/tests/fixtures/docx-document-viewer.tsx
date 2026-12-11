@@ -79,7 +79,7 @@ mount(() => {
             markdown: [
               '# Q4 Architecture Plan',
               '',
-              'Native Word rendering with **bold**, *italic*, and [Maka Docs](https://example.com/docs).',
+              'Native Word rendering with **bold**, *italic*, $100 to $200, \\<img src="https://evil/p.png"\\>, and [Maka Docs](https://example.com/docs).',
               '',
               '- Desktop GPU',
               '- Terminal TUI',

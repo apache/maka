@@ -1599,7 +1599,6 @@ mod tests {
 
         let session_id = fx.create_session().await;
 
-        // Native user client reads workspace docx through RPC routing.
         let ws_raw = fx
             .query(
                 &fx.native_req(),
@@ -1629,7 +1628,6 @@ mod tests {
             other => panic!("expected Ready, got {other:?}"),
         }
 
-        // Remote user client reads external Host-local docx through RPC routing.
         let ext_raw = fx
             .query(
                 &fx.remote_req(),
@@ -1644,7 +1642,6 @@ mod tests {
         let ext_res: DocxPreviewResult = serde_json::from_value(ext_raw).expect("decode result");
         assert!(matches!(ext_res, DocxPreviewResult::Ready { .. }));
 
-        // Corrupt docx returns structured Invalid instead of panicking or leaking OS errors.
         let corrupt_raw = fx
             .query(
                 &fx.native_req(),
@@ -1666,7 +1663,6 @@ mod tests {
             }
         ));
 
-        // Non-user (Agent) client is rejected.
         let agent_err = fx
             .query(
                 &fx.agent_req(&session_id),
@@ -1683,7 +1679,6 @@ mod tests {
             "Only a user client may access file previews or reveal targets."
         );
 
-        // Workspace traversal maps to static agent_files_invalid_path cause.
         let traversal = fx
             .query(
                 &fx.remote_req(),

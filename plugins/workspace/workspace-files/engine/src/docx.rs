@@ -36,6 +36,10 @@ use std::{
 };
 use zip::{ZipArchive, result::ZipError};
 
+/// Maximum total `.docx` archive file size permitted for preview (64 MiB).
+pub const MAX_DOCX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum ZIP central directory entries permitted in a `.docx` archive.
+pub const MAX_DOCX_ZIP_ENTRIES: usize = 8_192;
 /// Maximum uncompressed bytes permitted for a single whitelisted OOXML XML part (16 MiB).
 pub const MAX_DOCX_XML_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum Markdown output bytes returned for Stage preview (512 KiB).
@@ -47,7 +51,13 @@ const MAX_DOCX_NUMBERING: usize = 4_096;
 const MAX_DOCX_TABLE_COLS: usize = 64;
 const MAX_DOCX_STYLE_DEPTH: usize = 16;
 const INITIAL_XML_BUFFER_CAP: usize = 64 * 1024;
+const MAX_OLE2_PROBE_BYTES: usize = 64 * 1024;
+const MAX_OLE2_DIR_SECTORS: usize = 16;
+const MAX_EOCD_SCAN_BYTES: u64 = 65_557;
 const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+// UTF-16LE "EncryptionInfo\0" and "EncryptedPackage\0" in OLE2 CFBF directory entries.
+const UTF16LE_ENCRYPTION_INFO: &[u8] = b"E\0n\0c\0r\0y\0p\0t\0i\0o\0n\0I\0n\0f\0o\0\0\0";
+const UTF16LE_ENCRYPTED_PACKAGE: &[u8] = b"E\0n\0c\0r\0y\0p\0t\0e\0d\0P\0a\0c\0k\0a\0g\0e\0\0\0";
 
 const WHITELIST_DOCUMENT: &str = "word/document.xml";
 const WHITELIST_RELS: &str = "word/_rels/document.xml.rels";
@@ -84,6 +94,8 @@ pub enum DocxParseError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DocxParseLimits {
+    pub max_archive_bytes: u64,
+    pub max_zip_entries: usize,
     pub max_xml_bytes: u64,
     pub max_output_bytes: usize,
 }
@@ -91,6 +103,8 @@ pub struct DocxParseLimits {
 impl Default for DocxParseLimits {
     fn default() -> Self {
         Self {
+            max_archive_bytes: MAX_DOCX_ARCHIVE_BYTES,
+            max_zip_entries: MAX_DOCX_ZIP_ENTRIES,
             max_xml_bytes: MAX_DOCX_XML_BYTES,
             max_output_bytes: MAX_DOCX_OUTPUT_BYTES,
         }
@@ -113,17 +127,36 @@ pub fn parse_docx_with_limits<R: Read + Seek>(
 ) -> Result<ParsedDocx, DocxParseError> {
     check_cancel(cancel)?;
 
-    let mut magic = [0_u8; 8];
-    let magic_len = read_up_to(&mut reader, &mut magic)
+    let archive_len = reader
+        .seek(SeekFrom::End(0))
         .map_err(|_| DocxParseError::Invalid(DocxInvalidReason::CorruptArchive))?;
-    if magic_len == OLE2_MAGIC.len() && magic == OLE2_MAGIC {
-        return Err(DocxParseError::Encrypted);
+    if archive_len > limits.max_archive_bytes {
+        return Err(DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge));
     }
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|_| DocxParseError::Invalid(DocxInvalidReason::CorruptArchive))?;
 
-    let mut archive = ZipArchive::new(reader).map_err(classify_zip_error)?;
+    let mut magic = [0_u8; 8];
+    let magic_len = read_up_to(&mut reader, &mut magic, cancel)?;
+    if magic_len == OLE2_MAGIC.len() && magic == OLE2_MAGIC {
+        if ole2_has_encryption_streams(&mut reader, archive_len, cancel)? {
+            return Err(DocxParseError::Encrypted);
+        }
+        return Err(DocxParseError::Invalid(DocxInvalidReason::CorruptArchive));
+    }
+
+    // Reject central-directory entry count or size bombs before ZipArchive allocates capacity.
+    precheck_zip_eocd(&mut reader, archive_len, &limits, cancel)?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| DocxParseError::Invalid(DocxInvalidReason::CorruptArchive))?;
+
+    let guarded = BufReader::new(CancelSeekReader::new(reader, cancel));
+    let mut archive = ZipArchive::new(guarded).map_err(|err| classify_zip_error(err, cancel))?;
+    if archive.len() > limits.max_zip_entries {
+        return Err(DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge));
+    }
     let entries = locate_whitelisted_entries(&archive, cancel)?;
     let document_index = entries
         .document
@@ -161,7 +194,7 @@ pub fn parse_docx_with_limits<R: Read + Seek>(
     check_cancel(cancel)?;
     let doc_entry = archive
         .by_index(document_index)
-        .map_err(classify_zip_error)?;
+        .map_err(|err| classify_zip_error(err, cancel))?;
     let limited = BoundedCancelReader::new(doc_entry, limits.max_xml_bytes, cancel);
     let mut parser = DocumentParser::new(rels, styles, numbering, limits.max_output_bytes);
     parser.parse_stream(limited, cancel)?;
@@ -252,6 +285,164 @@ fn is_safe_zip_entry_name(name: &str) -> bool {
     true
 }
 
+struct CancelSeekReader<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a, R> CancelSeekReader<'a, R> {
+    fn new(inner: R, cancel: &'a AtomicBool) -> Self {
+        Self { inner, cancel }
+    }
+}
+
+impl<R: Read> Read for CancelSeekReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("docx_cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for CancelSeekReader<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("docx_cancelled"));
+        }
+        self.inner.seek(pos)
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Distinguish password-protected OOXML containers (which carry CFBF streams named
+/// `EncryptionInfo` / `EncryptedPackage`) from unencrypted legacy `.doc` OLE2 files.
+fn ole2_has_encryption_streams<R: Read + Seek>(
+    reader: &mut R,
+    archive_len: u64,
+    cancel: &AtomicBool,
+) -> Result<bool, DocxParseError> {
+    check_cancel(cancel)?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| DocxParseError::Invalid(DocxInvalidReason::CorruptArchive))?;
+    let mut header = [0_u8; 512];
+    let header_len = read_up_to(reader, &mut header, cancel)?;
+    if header_len >= 52 {
+        let sector_shift = u16::from_le_bytes([header[30], header[31]]);
+        let first_dir_sector = u32::from_le_bytes([header[48], header[49], header[50], header[51]]);
+        if (sector_shift == 9 || sector_shift == 12) && first_dir_sector < 0xFFFF_FFFA {
+            let sector_size = 1_u64 << sector_shift;
+            let dir_offset = (u64::from(first_dir_sector) + 1).saturating_mul(sector_size);
+            if dir_offset < archive_len && reader.seek(SeekFrom::Start(dir_offset)).is_ok() {
+                let to_read = usize::try_from(
+                    (archive_len - dir_offset)
+                        .min((MAX_OLE2_DIR_SECTORS as u64).saturating_mul(sector_size))
+                        .min(MAX_OLE2_PROBE_BYTES as u64),
+                )
+                .unwrap_or(0);
+                let mut dir_buf = vec![0_u8; to_read];
+                let n = read_up_to(reader, &mut dir_buf, cancel)?;
+                if contains_subslice(&dir_buf[..n], UTF16LE_ENCRYPTION_INFO)
+                    || contains_subslice(&dir_buf[..n], UTF16LE_ENCRYPTED_PACKAGE)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| DocxParseError::Invalid(DocxInvalidReason::CorruptArchive))?;
+    let probe_len = usize::try_from(archive_len.min(MAX_OLE2_PROBE_BYTES as u64)).unwrap_or(0);
+    let mut prefix = vec![0_u8; probe_len];
+    let n = read_up_to(reader, &mut prefix, cancel)?;
+    Ok(contains_subslice(&prefix[..n], UTF16LE_ENCRYPTION_INFO)
+        || contains_subslice(&prefix[..n], UTF16LE_ENCRYPTED_PACKAGE))
+}
+
+/// Inspect the ZIP End of Central Directory (and ZIP64 EOCD when present) before
+/// `ZipArchive::new` allocates memory proportional to the declared entry count.
+fn precheck_zip_eocd<R: Read + Seek>(
+    reader: &mut R,
+    archive_len: u64,
+    limits: &DocxParseLimits,
+    cancel: &AtomicBool,
+) -> Result<(), DocxParseError> {
+    check_cancel(cancel)?;
+    if archive_len < 22 {
+        return Ok(());
+    }
+    let tail_len = archive_len.min(MAX_EOCD_SCAN_BYTES);
+    let tail_start = archive_len - tail_len;
+    reader
+        .seek(SeekFrom::Start(tail_start))
+        .map_err(|_| DocxParseError::Invalid(DocxInvalidReason::CorruptArchive))?;
+    let mut tail = vec![0_u8; tail_len as usize];
+    let n = read_up_to(reader, &mut tail, cancel)?;
+    let tail = &tail[..n];
+    if tail.len() < 22 {
+        return Ok(());
+    }
+
+    let mut eocd_pos = None;
+    for pos in (0..=tail.len() - 22).rev() {
+        if &tail[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+            if pos + 22 + comment_len == tail.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let Some(pos) = eocd_pos else {
+        return Ok(());
+    };
+
+    let mut total_entries = u64::from(u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]));
+    let mut cd_size = u64::from(u32::from_le_bytes([
+        tail[pos + 12],
+        tail[pos + 13],
+        tail[pos + 14],
+        tail[pos + 15],
+    ]));
+
+    if pos >= 20 && &tail[pos - 20..pos - 16] == b"PK\x06\x07" {
+        let zip64_eocd_offset = u64::from_le_bytes([
+            tail[pos - 12],
+            tail[pos - 11],
+            tail[pos - 10],
+            tail[pos - 9],
+            tail[pos - 8],
+            tail[pos - 7],
+            tail[pos - 6],
+            tail[pos - 5],
+        ]);
+        if zip64_eocd_offset.saturating_add(56) <= archive_len
+            && reader.seek(SeekFrom::Start(zip64_eocd_offset)).is_ok()
+        {
+            let mut z64 = [0_u8; 56];
+            if read_up_to(reader, &mut z64, cancel)? == 56 && &z64[0..4] == b"PK\x06\x06" {
+                total_entries = u64::from_le_bytes([
+                    z64[32], z64[33], z64[34], z64[35], z64[36], z64[37], z64[38], z64[39],
+                ]);
+                cd_size = u64::from_le_bytes([
+                    z64[40], z64[41], z64[42], z64[43], z64[44], z64[45], z64[46], z64[47],
+                ]);
+            }
+        }
+    }
+
+    if total_entries > limits.max_zip_entries as u64 || cd_size > limits.max_xml_bytes {
+        return Err(DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge));
+    }
+    Ok(())
+}
+
 fn read_xml_entry_bounded<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
@@ -259,7 +450,9 @@ fn read_xml_entry_bounded<R: Read + Seek>(
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, DocxParseError> {
     check_cancel(cancel)?;
-    let entry = archive.by_index(index).map_err(classify_zip_error)?;
+    let entry = archive
+        .by_index(index)
+        .map_err(|err| classify_zip_error(err, cancel))?;
     let cap = usize::try_from(entry.size().min(INITIAL_XML_BUFFER_CAP as u64)).unwrap_or(0);
     let mut out = Vec::with_capacity(cap);
     let mut limited = entry.take(max_xml_bytes.saturating_add(1));
@@ -270,7 +463,10 @@ fn read_xml_entry_bounded<R: Read + Seek>(
             Ok(0) => break,
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(DocxParseError::Invalid(DocxInvalidReason::CorruptArchive)),
+            Err(_) => {
+                check_cancel(cancel)?;
+                return Err(DocxParseError::Invalid(DocxInvalidReason::CorruptArchive));
+            }
         };
         out.extend_from_slice(&chunk[..n]);
         if out.len() as u64 > max_xml_bytes {
@@ -306,7 +502,8 @@ impl<R: Read> Read for BoundedCancelReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Relaxed) {
             self.cancelled = true;
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "docx_cancelled"));
+            // Must not use ErrorKind::Interrupted: quick-xml retries Interrupted in a tight loop.
+            return Err(io::Error::other("docx_cancelled"));
         }
         let n = self.inner.read(buf)?;
         self.bytes_read = self.bytes_read.saturating_add(n as u64);
@@ -318,7 +515,10 @@ impl<R: Read> Read for BoundedCancelReader<'_, R> {
     }
 }
 
-fn classify_zip_error(err: ZipError) -> DocxParseError {
+fn classify_zip_error(err: ZipError, cancel: &AtomicBool) -> DocxParseError {
+    if cancel.load(Ordering::Relaxed) {
+        return DocxParseError::Cancelled;
+    }
     match err {
         ZipError::UnsupportedArchive(msg)
             if msg.to_ascii_lowercase().contains("password")
@@ -338,14 +538,22 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), DocxParseError> {
     }
 }
 
-fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+fn read_up_to<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<usize, DocxParseError> {
     let mut total = 0;
     while total < buf.len() {
+        check_cancel(cancel)?;
         match reader.read(&mut buf[total..]) {
             Ok(0) => break,
             Ok(n) => total += n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
+            Err(_) => {
+                check_cancel(cancel)?;
+                return Err(DocxParseError::Invalid(DocxInvalidReason::CorruptArchive));
+            }
         }
     }
     Ok(total)
@@ -408,10 +616,12 @@ pub fn sanitize_external_url(raw: &str) -> Option<String> {
     for ch in trimmed.chars() {
         match ch {
             ' ' => sanitized.push_str("%20"),
+            '"' => sanitized.push_str("%22"),
             '(' => sanitized.push_str("%28"),
             ')' => sanitized.push_str("%29"),
             '<' => sanitized.push_str("%3C"),
             '>' => sanitized.push_str("%3E"),
+            '\\' => sanitized.push_str("%5C"),
             _ => sanitized.push(ch),
         }
     }
@@ -1072,6 +1282,8 @@ struct TableState {
     current_row: Vec<String>,
     current_cell_parts: Vec<String>,
     current_grid_span: usize,
+    accumulated_bytes: usize,
+    truncated: bool,
     in_row: bool,
     in_cell: bool,
     in_tcpr: bool,
@@ -1145,6 +1357,7 @@ struct DocumentParser {
     table_depth: usize,
     table: TableState,
 
+    paragraph_depth: usize,
     in_paragraph: bool,
     in_ppr: bool,
     in_numpr: bool,
@@ -1182,6 +1395,7 @@ impl DocumentParser {
             in_body: false,
             table_depth: 0,
             table: TableState::default(),
+            paragraph_depth: 0,
             in_paragraph: false,
             in_ppr: false,
             in_numpr: false,
@@ -1273,7 +1487,13 @@ impl DocumentParser {
         }
         if matches!(
             name,
-            "del" | "Fallback" | "fldData" | "footnoteReference" | "endnoteReference"
+            "del"
+                | "Fallback"
+                | "fldData"
+                | "footnoteReference"
+                | "endnoteReference"
+                | "drawing"
+                | "pict"
         ) {
             self.skip_depth = 1;
             return;
@@ -1314,13 +1534,16 @@ impl DocumentParser {
                 }
             }
             "p" => {
-                self.in_paragraph = true;
-                self.in_ppr = false;
-                self.in_numpr = false;
-                self.in_pbdr = false;
-                self.paragraph = ParagraphState::default();
-                self.hyperlink_stack.clear();
-                self.field_link = FieldHyperlinkState::default();
+                self.paragraph_depth += 1;
+                if self.paragraph_depth == 1 {
+                    self.in_paragraph = true;
+                    self.in_ppr = false;
+                    self.in_numpr = false;
+                    self.in_pbdr = false;
+                    self.paragraph = ParagraphState::default();
+                    self.hyperlink_stack.clear();
+                    self.field_link = FieldHyperlinkState::default();
+                }
             }
             "pPr" if self.in_paragraph => self.in_ppr = true,
             "numPr" if self.in_ppr => self.in_numpr = true,
@@ -1541,13 +1764,16 @@ impl DocumentParser {
                 self.in_numpr = false;
                 self.in_pbdr = false;
             }
-            "p" if self.in_paragraph => {
-                self.in_paragraph = false;
-                self.in_ppr = false;
-                self.in_numpr = false;
-                self.in_pbdr = false;
-                let para = std::mem::take(&mut self.paragraph);
-                self.flush_paragraph(para);
+            "p" if self.paragraph_depth > 0 => {
+                self.paragraph_depth -= 1;
+                if self.paragraph_depth == 0 {
+                    self.in_paragraph = false;
+                    self.in_ppr = false;
+                    self.in_numpr = false;
+                    self.in_pbdr = false;
+                    let para = std::mem::take(&mut self.paragraph);
+                    self.flush_paragraph(para);
+                }
             }
             "tcPr" if self.table_depth == 1 => self.table.in_tcpr = false,
             "tc" if self.table_depth == 1 && self.table.in_cell => {
@@ -1555,12 +1781,22 @@ impl DocumentParser {
                 self.table.in_tcpr = false;
                 let cell = self.table.current_cell_parts.join(" ");
                 self.table.current_cell_parts.clear();
-                if self.table.current_row.len() < MAX_DOCX_TABLE_COLS {
-                    self.table.current_row.push(cell);
-                }
-                for _ in 1..self.table.current_grid_span {
+                if !self.table.truncated {
+                    let budget = self.output.max_bytes.saturating_sub(self.output.buf.len());
                     if self.table.current_row.len() < MAX_DOCX_TABLE_COLS {
-                        self.table.current_row.push(String::new());
+                        self.table.accumulated_bytes =
+                            self.table.accumulated_bytes.saturating_add(cell.len() + 3);
+                        self.table.current_row.push(cell);
+                    }
+                    for _ in 1..self.table.current_grid_span {
+                        if self.table.current_row.len() < MAX_DOCX_TABLE_COLS {
+                            self.table.accumulated_bytes =
+                                self.table.accumulated_bytes.saturating_add(3);
+                            self.table.current_row.push(String::new());
+                        }
+                    }
+                    if self.table.accumulated_bytes > budget.saturating_add(256) {
+                        self.table.truncated = true;
                     }
                 }
             }
@@ -1568,14 +1804,32 @@ impl DocumentParser {
                 self.table.in_row = false;
                 let row = std::mem::take(&mut self.table.current_row);
                 if !row.is_empty() {
-                    self.table.rows.push(row);
+                    let budget = self.output.max_bytes.saturating_sub(self.output.buf.len());
+                    if self.table.rows.is_empty()
+                        || self.table.accumulated_bytes <= budget.saturating_add(256)
+                    {
+                        self.table.accumulated_bytes =
+                            self.table.accumulated_bytes.saturating_add(2);
+                        self.table.rows.push(row);
+                    } else {
+                        self.table.truncated = true;
+                    }
+                }
+                if self.table.truncated {
+                    let rows = std::mem::take(&mut self.table.rows);
+                    self.flush_table(rows);
+                    self.output.truncated = true;
                 }
             }
             "tbl" if self.table_depth > 0 => {
                 self.table_depth -= 1;
                 if self.table_depth == 0 {
+                    let was_truncated = self.table.truncated;
                     let rows = std::mem::take(&mut self.table.rows);
                     self.flush_table(rows);
+                    if was_truncated {
+                        self.output.truncated = true;
+                    }
                 }
             }
             _ => {}
@@ -1607,13 +1861,18 @@ impl DocumentParser {
         let trimmed_plain = plain.trim();
 
         if self.table_depth > 0 {
-            if !trimmed_plain.is_empty() {
+            if !trimmed_plain.is_empty() && !self.table.truncated {
                 self.paragraph_count += 1;
                 self.word_count += count_words(trimmed_plain);
                 let rendered = render_runs(&para.runs, RenderContext::TableCell);
                 let cell_text = rendered.trim();
                 if !cell_text.is_empty() {
-                    self.table.current_cell_parts.push(cell_text.to_owned());
+                    let budget = self.output.max_bytes.saturating_sub(self.output.buf.len());
+                    if self.table.accumulated_bytes <= budget.saturating_add(256) {
+                        self.table.current_cell_parts.push(cell_text.to_owned());
+                    } else {
+                        self.table.truncated = true;
+                    }
                 }
             }
             return;
@@ -1679,12 +1938,17 @@ impl DocumentParser {
                 ListKind::Ordered => {
                     self.list_counters
                         .retain(|(id, lvl), _| id != &num_id || *lvl <= ilvl);
-                    let entry = self
-                        .list_counters
-                        .entry((num_id.clone(), ilvl))
-                        .and_modify(|n| *n += 1)
-                        .or_insert(def.start);
-                    format!("{entry}. ")
+                    let key = (num_id.clone(), ilvl);
+                    let count = if let Some(existing) = self.list_counters.get_mut(&key) {
+                        *existing = existing.saturating_add(1);
+                        *existing
+                    } else if self.list_counters.len() < MAX_DOCX_NUMBERING {
+                        self.list_counters.insert(key, def.start);
+                        def.start
+                    } else {
+                        def.start
+                    };
+                    format!("{count}. ")
                 }
             };
             let rendered = render_runs(&para.runs, RenderContext::Paragraph);
@@ -1714,38 +1978,46 @@ impl DocumentParser {
                     .join("\n");
                 self.emit_block(&quoted, LastBlock::Normal);
             } else {
-                self.emit_block(content, LastBlock::Normal);
+                let escaped = escape_paragraph_block_starts(content);
+                self.emit_block(&escaped, LastBlock::Normal);
             }
         }
     }
 
     fn flush_table(&mut self, rows: Vec<Vec<String>>) {
+        if self.output.truncated {
+            return;
+        }
         let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
         if max_cols == 0 {
             return;
         }
         let max_cols = max_cols.min(MAX_DOCX_TABLE_COLS);
-        let mut md = String::new();
-
+        if !self.output.is_empty() {
+            self.output.push_str("\n\n");
+        }
         for (row_idx, row) in rows.iter().enumerate() {
-            md.push('|');
+            if self.output.truncated {
+                break;
+            }
+            self.output.push_str("|");
             for col in 0..max_cols {
                 let cell = row.get(col).map(String::as_str).unwrap_or("");
-                md.push(' ');
-                md.push_str(&escape_table_cell(cell));
-                md.push_str(" |");
+                self.output.push_str(" ");
+                self.output.push_str(&escape_table_cell(cell));
+                self.output.push_str(" |");
             }
             if row_idx == 0 {
-                md.push_str("\n|");
+                self.output.push_str("\n|");
                 for _ in 0..max_cols {
-                    md.push_str(" --- |");
+                    self.output.push_str(" --- |");
                 }
             }
             if row_idx + 1 < rows.len() {
-                md.push('\n');
+                self.output.push_str("\n");
             }
         }
-        self.emit_block(&md, LastBlock::Normal);
+        self.last_block = LastBlock::Normal;
     }
 
     fn emit_block(&mut self, block: &str, kind: LastBlock) {
@@ -1786,13 +2058,13 @@ fn render_runs(runs: &[StyledRun], ctx: RenderContext) -> String {
             }
             let mut inner = String::new();
             for r in &runs[idx..end] {
-                inner.push_str(&format_single_run(r, ctx, true));
+                inner.push_str(&format_single_run(r, ctx));
             }
             let (lead, core, trail) = split_outer_whitespace(&inner);
             out.push_str(lead);
             if !core.is_empty() {
                 out.push('[');
-                out.push_str(&escape_link_label(core));
+                out.push_str(core);
                 out.push_str("](");
                 out.push_str(url);
                 out.push(')');
@@ -1800,14 +2072,14 @@ fn render_runs(runs: &[StyledRun], ctx: RenderContext) -> String {
             out.push_str(trail);
             idx = end;
         } else {
-            out.push_str(&format_single_run(&runs[idx], ctx, false));
+            out.push_str(&format_single_run(&runs[idx], ctx));
             idx += 1;
         }
     }
     out
 }
 
-fn format_single_run(run: &StyledRun, ctx: RenderContext, in_link: bool) -> String {
+fn format_single_run(run: &StyledRun, ctx: RenderContext) -> String {
     let normalized = normalize_run_text(&run.text, ctx);
     let (lead, core, trail) = split_outer_whitespace(&normalized);
     if core.is_empty() {
@@ -1817,7 +2089,7 @@ fn format_single_run(run: &StyledRun, ctx: RenderContext, in_link: bool) -> Stri
     let mut formatted = if run.format.code {
         format_code_span(core)
     } else {
-        escape_markdown_inline(core, ctx, in_link)
+        escape_markdown_inline(core, ctx)
     };
 
     if !run.format.code {
@@ -1866,15 +2138,11 @@ fn split_outer_whitespace(s: &str) -> (&str, &str, &str) {
     (&s[..lead_len], core, &s[trail_start..])
 }
 
-fn escape_markdown_inline(s: &str, ctx: RenderContext, in_link: bool) -> String {
+fn escape_markdown_inline(s: &str, ctx: RenderContext) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
-            '\\' | '*' | '_' | '`' | '~' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            '[' | ']' if !in_link => {
+            '\\' | '*' | '_' | '`' | '~' | '[' | ']' | '<' | '>' => {
                 out.push('\\');
                 out.push(ch);
             }
@@ -1887,8 +2155,45 @@ fn escape_markdown_inline(s: &str, ctx: RenderContext, in_link: bool) -> String 
     out
 }
 
-fn escape_link_label(s: &str) -> String {
-    s.replace('[', "\\[").replace(']', "\\]")
+/// Escape block-level Markdown markers at the start of plain paragraph lines so
+/// literal text like `# note`, `- item`, `1. item`, or `---` cannot inject blocks.
+fn escape_paragraph_block_starts(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (idx, line) in s.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let lead = &line[..line.len() - trimmed.len()];
+        out.push_str(lead);
+        if let Some(first) = trimmed.chars().next() {
+            if matches!(first, '#' | '-' | '+' | '=') {
+                out.push('\\');
+                out.push_str(trimmed);
+                continue;
+            }
+            if first.is_ascii_digit() {
+                let digits_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+                if digits_len > 0
+                    && digits_len <= 9
+                    && let Some(rest) = trimmed.get(digits_len..)
+                    && (rest.starts_with(". ")
+                        || rest.starts_with(".\t")
+                        || rest.starts_with(") ")
+                        || rest.starts_with(")\t")
+                        || rest == "."
+                        || rest == ")")
+                {
+                    out.push_str(&trimmed[..digits_len]);
+                    out.push('\\');
+                    out.push_str(rest);
+                    continue;
+                }
+            }
+        }
+        out.push_str(trimmed);
+    }
+    out
 }
 
 fn escape_table_cell(s: &str) -> String {
@@ -2171,25 +2476,55 @@ mod tests {
     }
 
     #[test]
-    fn enforces_xml_bomb_decompression_cap_and_output_truncation() {
-        // 1. XML bomb whose uncompressed payload exceeds max_xml_bytes (e.g. giant comment).
+    fn enforces_xml_archive_entry_and_table_limits_with_truncation() {
         let huge_comment = "A".repeat(4096);
         let bomb_xml = format!(
             r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><!--{huge_comment}--><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>"#
         );
         let bomb_bytes = build_docx(&[("word/document.xml", &bomb_xml)]);
         let err = parse_docx_with_limits(
-            Cursor::new(bomb_bytes),
+            Cursor::new(bomb_bytes.clone()),
             DocxParseLimits {
                 max_xml_bytes: 1024,
                 max_output_bytes: 4096,
+                ..DocxParseLimits::default()
             },
             &AtomicBool::new(false),
         )
         .expect_err("must reject XML bomb");
         assert_eq!(err, DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge));
 
-        // 2. Output character cap gracefully truncates at a valid UTF-8 boundary (Chinese text).
+        let oversize_archive = parse_docx_with_limits(
+            Cursor::new(bomb_bytes),
+            DocxParseLimits {
+                max_archive_bytes: 32,
+                ..DocxParseLimits::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .expect_err("must reject oversize archive");
+        assert_eq!(
+            oversize_archive,
+            DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge)
+        );
+
+        let mut spoofed_eocd = vec![0_u8; 22];
+        spoofed_eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        spoofed_eocd[10..12].copy_from_slice(&50_000_u16.to_le_bytes());
+        let entry_bomb = parse_docx_with_limits(
+            Cursor::new(spoofed_eocd),
+            DocxParseLimits {
+                max_zip_entries: 64,
+                ..DocxParseLimits::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .expect_err("must reject spoofed EOCD entry count before central-dir allocation");
+        assert_eq!(
+            entry_bomb,
+            DocxParseError::Invalid(DocxInvalidReason::XmlTooLarge)
+        );
+
         let long_cjk = "中文内容测试".repeat(120);
         let long_xml = format!(
             r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{long_cjk}</w:t></w:r></w:p></w:body></w:document>"#
@@ -2200,6 +2535,7 @@ mod tests {
             DocxParseLimits {
                 max_xml_bytes: 1024 * 1024,
                 max_output_bytes: 100,
+                ..DocxParseLimits::default()
             },
             &AtomicBool::new(false),
         )
@@ -2207,11 +2543,33 @@ mod tests {
         assert!(parsed.truncated);
         assert!(parsed.markdown.len() <= 100);
         assert!(!parsed.markdown.is_empty());
+
+        let mut rows_xml = String::new();
+        for i in 0..500 {
+            rows_xml.push_str(&format!(
+                "<w:tr><w:tc><w:p><w:r><w:t>Row-{i}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>PayloadValue-{i}</w:t></w:r></w:p></w:tc></w:tr>"
+            ));
+        }
+        let table_xml = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>{rows_xml}</w:tbl></w:body></w:document>"#
+        );
+        let table_bytes = build_docx(&[("word/document.xml", &table_xml)]);
+        let table_parsed = parse_docx_with_limits(
+            Cursor::new(table_bytes),
+            DocxParseLimits {
+                max_output_bytes: 256,
+                ..DocxParseLimits::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .expect("must bound large table memory and truncate");
+        assert!(table_parsed.truncated);
+        assert!(table_parsed.markdown.len() <= 256);
+        assert!(table_parsed.markdown.contains("Row-0"));
     }
 
     #[test]
-    fn rejects_corrupt_zip_encrypted_ole2_missing_document_and_xxe() {
-        // Corrupt archive
+    fn distinguishes_encrypted_ole2_from_legacy_doc_and_blocks_xxe() {
         let corrupt = parse_docx(
             Cursor::new(b"not a zip at all".to_vec()),
             &AtomicBool::new(false),
@@ -2221,21 +2579,28 @@ mod tests {
             Err(DocxParseError::Invalid(DocxInvalidReason::CorruptArchive))
         );
 
-        // Encrypted OLE2 CFBF container
-        let mut ole2 = OLE2_MAGIC.to_vec();
-        ole2.extend_from_slice(&[0_u8; 64]);
-        let enc = parse_docx(Cursor::new(ole2), &AtomicBool::new(false));
-        assert_eq!(enc, Err(DocxParseError::Encrypted));
-
-        // Missing word/document.xml (and ignores traversal entries)
-        let missing = build_docx(&[("../word/document.xml", "<w:document/>")]);
-        let res = parse_docx(Cursor::new(missing), &AtomicBool::new(false));
+        let mut legacy_doc = OLE2_MAGIC.to_vec();
+        legacy_doc.extend_from_slice(&[0_u8; 512]);
+        legacy_doc.extend_from_slice(b"W\0o\0r\0d\0D\0o\0c\0u\0m\0e\0n\0t\0\0\0");
         assert_eq!(
-            res,
+            parse_docx(Cursor::new(legacy_doc), &AtomicBool::new(false)),
+            Err(DocxParseError::Invalid(DocxInvalidReason::CorruptArchive))
+        );
+
+        let mut encrypted_ole2 = OLE2_MAGIC.to_vec();
+        encrypted_ole2.extend_from_slice(&[0_u8; 512]);
+        encrypted_ole2.extend_from_slice(UTF16LE_ENCRYPTION_INFO);
+        assert_eq!(
+            parse_docx(Cursor::new(encrypted_ole2), &AtomicBool::new(false)),
+            Err(DocxParseError::Encrypted)
+        );
+
+        let missing = build_docx(&[("../word/document.xml", "<w:document/>")]);
+        assert_eq!(
+            parse_docx(Cursor::new(missing), &AtomicBool::new(false)),
             Err(DocxParseError::Invalid(DocxInvalidReason::MissingDocument))
         );
 
-        // XXE DTD entity is never expanded
         let xxe_doc = r#"<?xml version="1.0"?>
 <!DOCTYPE foo [ <!ENTITY secret SYSTEM "file:///etc/passwd"> ]>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -2247,7 +2612,6 @@ mod tests {
         assert!(parsed.markdown.contains("Hello"));
         assert!(parsed.markdown.contains("World"));
 
-        // EncryptedPackage ZIP entry
         let enc_pkg = build_docx(&[("EncryptedPackage", "ciphertext")]);
         assert_eq!(
             parse_docx(Cursor::new(enc_pkg), &AtomicBool::new(false)),
@@ -2256,17 +2620,90 @@ mod tests {
     }
 
     #[test]
-    fn handles_field_hyperlinks_tracked_deletions_fallback_vanish_and_grid_span() {
+    fn escapes_markdown_html_injection_url_backslashes_and_preserves_code_brackets_in_links() {
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/path\" TargetMode="External"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/api" TargetMode="External"/>
+</Relationships>"#;
+        let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:r><w:t>&lt;img src="https://evil/p.png"&gt; &lt;a href="javascript:alert(1)"&gt;click&lt;/a&gt;</w:t></w:r></w:p>
+    <w:p><w:r><w:t>&gt; [!CAUTION] spoofed alert</w:t></w:r></w:p>
+    <w:p><w:r><w:t># Not a heading</w:t></w:r></w:p>
+    <w:p><w:r><w:t>- Not a list</w:t></w:r></w:p>
+    <w:p><w:r><w:t>1. Not ordered</w:t></w:r></w:p>
+    <w:p>
+      <w:hyperlink r:id="rId1"><w:r><w:t>TrailingSlash</w:t></w:r></w:hyperlink>
+      <w:r><w:t xml:space="preserve"> and </w:t></w:r>
+      <w:hyperlink r:id="rId2"><w:r><w:rPr><w:rFonts w:ascii="Menlo"/></w:rPr><w:t>arr[0]</w:t></w:r></w:hyperlink>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let bytes = build_docx(&[
+            ("word/_rels/document.xml.rels", rels),
+            ("word/document.xml", document),
+        ]);
+        let parsed = parse_docx(Cursor::new(bytes), &AtomicBool::new(false)).expect("parse");
+        assert!(
+            parsed
+                .markdown
+                .contains(r#"\<img src="https://evil/p.png"\>"#)
+        );
+        assert!(
+            parsed
+                .markdown
+                .contains(r#"\<a href="javascript:alert(1)"\>click\</a\>"#)
+        );
+        assert!(parsed.markdown.contains(r#"\> \[!CAUTION\] spoofed alert"#));
+        assert!(parsed.markdown.contains(r#"\# Not a heading"#));
+        assert!(parsed.markdown.contains(r#"\- Not a list"#));
+        assert!(parsed.markdown.contains(r#"1\. Not ordered"#));
+        assert!(
+            parsed
+                .markdown
+                .contains("[TrailingSlash](https://example.com/path%5C)")
+        );
+        assert!(
+            parsed
+                .markdown
+                .contains("[`arr[0]`](https://example.com/api)")
+        );
+        assert!(!parsed.markdown.contains(r#"`arr\[0\]`"#));
+    }
+
+    #[test]
+    fn handles_nested_drawing_paragraphs_cyclic_styles_and_field_hyperlinks() {
         let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:style w:type="paragraph" w:styleId="CustomQuote">
     <w:name w:val="Quote"/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="CycleA">
+    <w:basedOn w:val="CycleB"/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="CycleB">
+    <w:basedOn w:val="CycleA"/>
   </w:style>
 </w:styles>"#;
         let document = r#"<?xml version="1.0" encoding="UTF-8"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
   <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="CycleA"/></w:pPr>
+      <w:r><w:t>Before drawing </w:t></w:r>
+      <w:r>
+        <w:drawing>
+          <w:txbxContent>
+            <w:p><w:r><w:t>INSIDE_BOX</w:t></w:r></w:p>
+          </w:txbxContent>
+        </w:drawing>
+      </w:r>
+      <w:r><w:t>after drawing</w:t></w:r>
+    </w:p>
     <w:p>
       <w:pPr><w:pStyle w:val="CustomQuote"/></w:pPr>
       <w:r><w:t>Quoted line</w:t></w:r>
@@ -2296,6 +2733,8 @@ mod tests {
 </w:document>"#;
         let bytes = build_docx(&[("word/styles.xml", styles), ("word/document.xml", document)]);
         let parsed = parse_docx(Cursor::new(bytes), &AtomicBool::new(false)).expect("parse");
+        assert!(parsed.markdown.contains("Before drawing after drawing"));
+        assert!(!parsed.markdown.contains("INSIDE_BOX"));
         assert!(parsed.markdown.contains("> Quoted line"));
         assert!(!parsed.markdown.contains("DELETED"));
         assert!(!parsed.markdown.contains("HIDDEN"));
@@ -2309,5 +2748,51 @@ mod tests {
         assert!(!parsed.markdown.contains("javascript:"));
         assert!(parsed.markdown.contains("| Merged Header |  |"));
         assert!(parsed.markdown.contains("| Left | Right |"));
+    }
+
+    #[test]
+    fn cancels_cleanly_mid_stream_without_quick_xml_retry_spin() {
+        // Flip cancel after streaming begins to verify BoundedCancelReader does not return
+        // ErrorKind::Interrupted (which quick-xml retries in an infinite loop).
+        struct CancelOnStreamReader<'a> {
+            inner: Cursor<Vec<u8>>,
+            cancel: &'a AtomicBool,
+            stream_reads: usize,
+        }
+        impl Read for CancelOnStreamReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let cap = buf.len().min(64);
+                let n = self.inner.read(&mut buf[..cap])?;
+                self.stream_reads += 1;
+                if self.stream_reads >= 25 {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for CancelOnStreamReader<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let mut body = String::new();
+        for i in 0..800 {
+            body.push_str(&format!(
+                "<w:p><w:r><w:t>Paragraph number {i} content</w:t></w:r></w:p>"
+            ));
+        }
+        let xml = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+        );
+        let bytes = build_docx(&[("word/document.xml", &xml)]);
+        let cancel = AtomicBool::new(false);
+        let reader = CancelOnStreamReader {
+            inner: Cursor::new(bytes),
+            cancel: &cancel,
+            stream_reads: 0,
+        };
+        let err = parse_docx(reader, &cancel).expect_err("must cancel cleanly");
+        assert_eq!(err, DocxParseError::Cancelled);
     }
 }

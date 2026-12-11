@@ -308,7 +308,13 @@ export function DocxDocumentView(props: {
             <TextView
               markdown={props.view().markdown}
               contentStyle={{ rowGap: 10 }}
-              options={{ preserveLineBreaks: false }}
+              options={{
+                preserveLineBreaks: false,
+                html: false,
+                images: false,
+                math: false,
+                alerts: false,
+              }}
               labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
               contextMenu={textViewLinkContextMenu({ canOpen: true })}
               onContextMenuSelect={(event) =>
