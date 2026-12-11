@@ -78,17 +78,14 @@ fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_deskt
     let mut app = start_pdf_viewer_app(Idiom::Desktop);
     let gone_timeout = Duration::from_secs(5);
 
-    // .pdf files probe through agent.readFileRange, never full host.readFile.
     app.wait_for("text:1.50 MiB").unwrap();
     app.wait_for("text:Fit width").unwrap();
     app.wait_for("text:100%").unwrap();
     app.wait_for("text:fullReads=0").unwrap();
 
-    // Open in default app invokes the model's external opener.
     app.press("role:button[Open in default app]").unwrap();
     app.wait_for("text:externalOpens=1").unwrap();
 
-    // Disk change shows the stale banner and Reload re-probes cleanly.
     app.press("role:button[Mark Stale]").unwrap();
     app.wait_for("text:This PDF changed on disk. Reload to view the latest version.")
         .unwrap();
@@ -99,19 +96,20 @@ fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_deskt
     )
     .unwrap();
 
-    // Unavailable viewer runtime shows an actionable error card with Reload.
     app.press("role:button[Open Broken Runtime PDF]").unwrap();
     app.wait_for("text:Viewer runtime unavailable").unwrap();
+    // Top toolbar Reload (nth=0) retries source resolution and clears the error overlay.
+    app.press("role:button[Reload PDF] >> nth=0").unwrap();
+    app.wait_for_gone("text:Viewer runtime unavailable", gone_timeout)
+        .unwrap();
+    app.wait_for("text:Loading PDF preview…").unwrap();
 
-    // Empty PDF immediately renders the empty-file error state without mounting WebView.
     app.press("role:button[Open Empty PDF]").unwrap();
     app.wait_for("text:This PDF file is empty.").unwrap();
 
-    // Absent PDF renders the standard CurrentFile absent notice.
     app.press("role:button[Open Missing PDF]").unwrap();
     app.wait_for("text:This file no longer exists.").unwrap();
 
-    // Closing Stage disposes the PDF model and unmounts cleanly.
     app.press("role:button[Close Stage]").unwrap();
     app.wait_for("text:Stage Closed").unwrap();
     app.wait_for("text:fullReads=0").unwrap();
@@ -131,7 +129,6 @@ fn pdf_renders_graceful_summary_card_in_terminal_mode() {
     .unwrap();
     app.wait_for("text:fullReads=0").unwrap();
 
-    // Reload button works in terminal mode without crashing.
     app.press("role:button[Reload PDF]").unwrap();
     app.wait_for("text:report.pdf").unwrap();
 }
