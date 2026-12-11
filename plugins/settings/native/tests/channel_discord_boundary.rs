@@ -276,7 +276,7 @@ fn sha1_digest(input: &[u8]) -> [u8; 20] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -1088,9 +1088,17 @@ async fn channel_discord_real_host_js_boundary_roundtrip_and_zero_secret_leak() 
 
         drop(config_store);
         drop(client);
-        stub_stop.cancel();
+        // Cancel the host while the mock Gateway WS is still open to verify close() never hits Host-JS's 5s timeout.
         stop.cancel();
-        let _ = server.await;
+        let serve_res = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("host shutdown timed out while Gateway WS was still open")
+            .unwrap();
+        assert!(
+            serve_res.is_ok(),
+            "host shutdown returned close() hook error: {serve_res:?}"
+        );
+        stub_stop.cancel();
         drop(store);
 
         // 4. Security assertion: 0 occurrences of plaintext Bot Token in application_operations AND raw DB/WAL bytes.
