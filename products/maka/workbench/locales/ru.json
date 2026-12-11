@@ -4428,5 +4428,19 @@
   "Move down": "Переместить вниз",
   "Move {name} up": "Переместить «{name}» вверх",
   "Move {name} down": "Переместить «{name}» вниз",
-  "No fallback commands.": "Нет доступных резервных команд."
+  "No fallback commands.": "Нет доступных резервных команд.",
+  "Put {query} in a URL to fill it with the text typed after the name.": "Добавьте {query} в URL, чтобы подставлять туда текст, введённый после названия.",
+  "{days} days": "{days} дн.",
+  "Cold archive & retention": "Холодный архив и хранение",
+  "Cold archive after": "Архивировать через",
+  "Losslessly compress inactive sessions; auto-restores on open": "Сжимает неактивные сессии без потерь и автоматически распаковывает при открытии",
+  "Prune stale traces after": "Очищать старые трассировки через",
+  "Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory": "Удаляет промежуточные логи инструментов и ячеек в старых архивах, сохраняя сообщения, поиск и память",
+  "Archive explicitly archived sessions": "Включать архивированные вручную сессии",
+  "Include archived sessions regardless of inactivity age": "Сжимать неактивные архивные сессии независимо от срока",
+  "Run lifecycle sweep": "Запустить очистку и архивацию",
+  "No sessions currently eligible": "Подходящих сессий сейчас нет",
+  "{count} sessions ready (~{size} reclaimable)": "Готово сессий: {count} (освободится ~{size})",
+  "Run lifecycle sweep?": "Запустить очистку жизненного цикла?",
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска."
 }

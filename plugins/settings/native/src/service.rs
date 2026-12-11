@@ -330,7 +330,7 @@ impl Handler for Settings {
                 "storageCheckpoints" => super::storage::checkpoints(&log, input).await,
                 "storageCleanup" => {
                     context.operation().ok_or("settings_mutation_required")?;
-                    super::storage::cleanup(&log, input).await
+                    super::storage::cleanup(&log, &store, input).await
                 }
                 "usage" => super::usage::page(&log, input).await,
                 "usageSummary" => super::usage::summary(&log, input).await,

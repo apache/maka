@@ -99,16 +99,28 @@ impl DiagnosticsStore {
             limit,
             max_bytes,
         };
-        if let Some(page) = self.data.query_barrier(TryReadPage(query.clone())).await? {
+        if let Some(page) = crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &self.scope.owner,
+            &self.scope.session,
+            true,
+            TryReadPage(query.clone()),
+        )
+        .await?
+        {
             return Ok(page);
         }
         Box::pin(self.data.write(CatchUpAndPage(query))).await
     }
     pub async fn head(&self) -> Result<DiagnosticHead, StoreError> {
-        if let Some(head) = self
-            .data
-            .query_barrier(TryReadHead(self.scope.clone()))
-            .await?
+        if let Some(head) = crate::cold_archive::query_session_or_thaw(
+            &self.data,
+            &self.scope.owner,
+            &self.scope.session,
+            true,
+            TryReadHead(self.scope.clone()),
+        )
+        .await?
         {
             return Ok(head);
         }
@@ -145,7 +157,9 @@ impl Statement for CatchUpAndPage {
     type Value = DiagnosticPage;
     type Output = DiagnosticPage;
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let changed = index::catch_up_scope(c, &self.0.scope)?;
+        let owner = serde_json::to_string(&self.0.scope.owner)?;
+        let thawed = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.0.scope.session)?;
+        let changed = thawed | index::catch_up_scope(c, &self.0.scope)?;
         let page = read::page(c, self.0.clone())?;
         Ok(Prepared {
             value: page,
@@ -168,7 +182,9 @@ impl Statement for CatchUpAndHead {
     type Value = DiagnosticHead;
     type Output = DiagnosticHead;
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let changed = index::catch_up_scope(c, &self.0)?;
+        let owner = serde_json::to_string(&self.0.owner)?;
+        let thawed = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.0.session)?;
+        let changed = thawed | index::catch_up_scope(c, &self.0)?;
         let head = read::head(c, self.0.clone())?;
         Ok(Prepared {
             value: head,
@@ -191,6 +207,8 @@ impl Statement for Rebuild {
     type Value = ();
     type Output = ();
     fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        let owner = serde_json::to_string(&self.0.owner)?;
+        let _ = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.0.session)?;
         index::rebuild(c, &self.0)?;
         Ok(Prepared {
             value: (),

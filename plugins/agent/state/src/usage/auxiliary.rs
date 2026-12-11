@@ -493,7 +493,8 @@ fn validate_source(c: &Connection, spec: &AuxiliarySpec) -> Result<(), StoreErro
                 )
                 .optional()?
                 .ok_or_else(|| invalid("auxiliary original operation or contract missing"))?;
-            let request = maka_event_log::content::decode_inline_text(
+            let request = maka_event_log::content::decode_inline_text_with_conn(
+                c,
                 rusqlite::types::ValueRef::from(&request_raw),
                 request_enc,
             )?;

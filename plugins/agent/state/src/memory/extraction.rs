@@ -257,11 +257,12 @@ impl Guard {
         // Only the unprepared user text is evidence. The Recall body can append attachment
         // names or contain a plugin-prepared display string; it only supplies span coordinates.
         let mut stmt = c.prepare_cached(
-            "SELECT d.body,h.fact_id,d.at,d.fields_json->>'$[0].end',d.sequence,d.ordinal,
+            "SELECT maka_content_text(d.body,d.body_encoding),h.fact_id,d.at,maka_content_text(d.fields_json,d.fields_encoding)->>'$[0].end',d.sequence,d.ordinal,
                     d.message,q.request,d.body_ref_sequence,d.body_ref_start,d.body_ref_end,
-                    h.kind,run.original_user_run,spec.payload,
-                    q.entry_json,d.references_json->>'$[0].digest',
-                    q.state='delivered' AND q.owner=run.owner AND q.accepted_run=h.run,spec.encoding
+                    h.kind,run.original_user_run,maka_content_text(spec.payload,spec.encoding),
+                    q.entry_json,maka_content_text(d.references_json,d.references_encoding)->>'$[0].digest',
+                    q.state='delivered' AND q.owner=run.owner AND q.accepted_run=h.run,0,
+                    d.block_id,d.block_slot
              FROM json_each(?3) k CROSS JOIN agent_recall_messages d
              JOIN agent_session_history h ON h.sequence=d.sequence AND h.namespace_id=d.namespace_id AND h.run=d.run
              JOIN agent_run_specs run ON run.run=h.run JOIN contents spec ON spec.id=run.spec_content_id
@@ -277,7 +278,7 @@ impl Guard {
             serde_json::to_string(positions)?
         ])?;
         let mut content = c.prepare_cached(
-            "SELECT b.payload,b.encoding FROM contents b WHERE b.content_sha256=?1
+            "SELECT maka_content_text(b.payload,b.encoding),0 FROM contents b WHERE b.content_sha256=?1
              AND (?2 IS NULL OR EXISTS(SELECT 1 FROM agent_queue_content_pins p
                  WHERE p.session=?3 AND p.request=?2 AND p.content_id=b.id))",
         )?;
@@ -340,10 +341,27 @@ impl Guard {
             let digest = queue.as_ref().map_or(spec.input.digest.as_str(), |entry| {
                 entry.request.source.digest.as_str()
             });
-            let indexed = row
-                .get_ref(15)?
-                .as_str_or_null()
-                .map_err(rusqlite::Error::from)?;
+            let slot = if let (Some(bid), Some(bslot)) = (
+                row.get::<_, Option<i64>>(18)?,
+                row.get::<_, Option<i64>>(19)?,
+            ) {
+                Some(crate::recall::blocks::load_slot(c, bid, bslot)?)
+            } else {
+                None
+            };
+            let indexed_owned: Option<String> = if let Some(slot) = &slot {
+                serde_json::from_str::<serde_json::Value>(&slot.references_json)?
+                    .get(0)
+                    .and_then(|v| v.get("digest"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                row.get_ref(15)?
+                    .as_str_or_null()
+                    .map_err(rusqlite::Error::from)?
+                    .map(str::to_owned)
+            };
+            let indexed = indexed_owned.as_deref();
             if indexed != Some(digest)
                 && !(kind == "run_admitted" && indexed == Some(&spec.input.digest))
             {
@@ -354,8 +372,17 @@ impl Guard {
                 }
                 continue;
             }
-            let end = usize::try_from(row.get::<_, i64>(3)?)
-                .map_err(|_| invalid("invalid memory display span"))?;
+            let end_i64: i64 = if let Some(slot) = &slot {
+                serde_json::from_str::<serde_json::Value>(&slot.fields_json)?
+                    .get(0)
+                    .and_then(|v| v.get("end"))
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| invalid("invalid memory display span"))?
+            } else {
+                row.get(3)?
+            };
+            let end =
+                usize::try_from(end_i64).map_err(|_| invalid("invalid memory display span"))?;
             if end > max_text_bytes {
                 page.excluded_sequences.push(unsigned(row.get(4)?)?);
                 continue;
@@ -390,7 +417,10 @@ impl Guard {
                 continue;
             };
             let sequence = unsigned(row.get(4)?)?;
-            let mut text: String = row.get(0)?;
+            let mut text: String = match slot {
+                Some(slot) => slot.body,
+                None => row.get(0)?,
+            };
             if let Some(target) = row.get::<_, Option<i64>>(8)? {
                 text = crate::recall::index::resolve_body_ref(
                     c,

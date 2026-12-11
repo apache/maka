@@ -43,9 +43,10 @@ use std::{
 };
 
 const DEFAULT_COMPACT_BATCHES: usize = 64;
-const DEFAULT_COMPACT_RELEASE_LIMIT: usize = 256;
-const DEFAULT_COMPACT_VACUUM_STEPS: usize = 32;
-const DEFAULT_COMPACT_VACUUM_PAGES: u32 = 512;
+const DEFAULT_COMPACT_RELEASE_LIMIT: usize = 1024;
+const DEFAULT_COMPACT_VACUUM_STEPS: usize = 256;
+const DEFAULT_COMPACT_VACUUM_PAGES: u32 = 8192;
+const DEFAULT_COMPACT_PACK_STEPS: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -285,6 +286,102 @@ impl RootStore {
                 break;
             }
             released_content_rows = released_content_rows.saturating_add(deleted);
+        }
+
+        for _ in 0..DEFAULT_COMPACT_PACK_STEPS {
+            let candidates = self
+                .log
+                .connection
+                .run(|connection| {
+                    crate::content::packs::fetch_pack_candidates(
+                        connection,
+                        crate::content::packs::PACK_MIN_ROWS_COMPACT,
+                        crate::content::packs::PACK_MIN_LOGICAL_COMPACT,
+                    )
+                })
+                .await?;
+            let Some(candidates) = candidates else {
+                break;
+            };
+            let advance_cursor = candidates.next_cursor;
+            let prepared =
+                tokio::task::spawn_blocking(move || crate::content::packs::build_pack(candidates))
+                    .await
+                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))??;
+            let report = self
+                .log
+                .connection
+                .run(move |connection| {
+                    crate::content::packs::apply_pack(connection, prepared, advance_cursor)
+                })
+                .await?;
+            if report.done {
+                break;
+            }
+        }
+        for _ in 0..DEFAULT_COMPACT_PACK_STEPS {
+            let candidates = self
+                .log
+                .connection
+                .run(|connection| crate::content::packs::fetch_app_pack_candidates(connection))
+                .await?;
+            let Some(candidates) = candidates else {
+                break;
+            };
+            let prepared = tokio::task::spawn_blocking(move || {
+                crate::content::packs::build_app_pack(candidates)
+            })
+            .await
+            .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))??;
+            self.log
+                .connection
+                .run(move |connection| crate::content::packs::apply_app_pack(connection, prepared))
+                .await?;
+        }
+        for _ in 0..DEFAULT_COMPACT_PACK_STEPS {
+            let fetch = self
+                .log
+                .connection
+                .run(|connection| crate::content::packs::fetch_repack_candidates(connection))
+                .await?;
+            match fetch {
+                crate::content::packs::RepackFetch::Done => break,
+                crate::content::packs::RepackFetch::AdvancedOnly => continue,
+                crate::content::packs::RepackFetch::Ready(candidates) => {
+                    let prepared = tokio::task::spawn_blocking(move || {
+                        crate::content::packs::build_repack(candidates)
+                    })
+                    .await
+                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))??;
+                    self.log
+                        .connection
+                        .run(move |connection| {
+                            crate::content::packs::apply_repack(connection, prepared)
+                        })
+                        .await?;
+                }
+            }
+        }
+        for _ in 0..DEFAULT_COMPACT_PACK_STEPS {
+            let orphan_ids = self
+                .log
+                .connection
+                .run(|connection| crate::content::packs::list_orphan_pack_ids(connection, 256))
+                .await?;
+            if orphan_ids.is_empty() {
+                break;
+            }
+            self.log.connection.wait_reader_barrier().await?;
+            let deleted = self
+                .log
+                .connection
+                .run(move |connection| {
+                    crate::content::packs::delete_orphan_pack_ids(connection, &orphan_ids)
+                })
+                .await?;
+            if deleted == 0 {
+                break;
+            }
         }
 
         let mut vacuumed_pages = 0u64;

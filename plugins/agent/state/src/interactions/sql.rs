@@ -957,7 +957,7 @@ fn target_pending(
         AuthorizationObligation::Tool { tool: key } => {
             let raw: String = c
                 .query_row(
-                    "SELECT body FROM agent_tools WHERE run=? AND key=?",
+                    "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
                     params![view.run.to_string(), fold::tool_key(key)],
                     |row| row.get(0),
                 )

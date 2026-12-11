@@ -24,21 +24,39 @@ use unicode_normalization::{
 };
 const GRAM_BITS: u32 = 21;
 
+// Bijective prefix-free encoding within FTS5 `ascii` tokenizer's strict
+// alphanumeric alphabet `[0-9a-z]` (underscore is a separator under `ascii`):
+// `0-9` and `a-y` stay 1 byte, `z` is `z0`, scalars < 1224 take 3 bytes
+// (`z[1-y][0-z]`), and higher Unicode scalars take 6 bytes (`zz` + 4 base36).
 fn append_token(result: &mut String, key: u64) {
-    result.push('g');
+    const B36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     for shift in [2 * GRAM_BITS, GRAM_BITS, 0] {
         let scalar = (key >> shift) & ((1 << GRAM_BITS) - 1);
         if scalar == 0 {
             continue;
         }
-        let mut value = scalar - 1;
-        let mut encoded = [b'0'; 4];
-        for digit in encoded.iter_mut().rev() {
-            *digit = b"0123456789abcdefghijklmnopqrstuvwxyz"[(value % 36) as usize];
-            value /= 36;
-        }
-        for byte in encoded {
-            result.push(char::from(byte));
+        let cp = scalar - 1;
+        if (b'0' as u64..=b'9' as u64).contains(&cp) || (b'a' as u64..=b'y' as u64).contains(&cp) {
+            result.push(cp as u8 as char);
+        } else if cp == b'z' as u64 {
+            result.push('z');
+            result.push('0');
+        } else if cp < 34 * 36 {
+            result.push('z');
+            result.push(char::from(B36[1 + (cp / 36) as usize]));
+            result.push(char::from(B36[(cp % 36) as usize]));
+        } else {
+            result.push('z');
+            result.push('z');
+            let mut value = cp;
+            let mut encoded = [b'0'; 4];
+            for digit in encoded.iter_mut().rev() {
+                *digit = B36[(value % 36) as usize];
+                value /= 36;
+            }
+            for byte in encoded {
+                result.push(char::from(byte));
+            }
         }
     }
 }
@@ -68,6 +86,36 @@ fn gram_keys(text: &str, minimum: u32) -> Vec<u64> {
 
 pub(crate) fn grams(text: &str) -> String {
     let keys = gram_keys(text, 1);
+    let mut result = String::new();
+    for key in keys {
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        append_token(&mut result, key);
+    }
+    result
+}
+
+/// Union 1..3-gram tokens across multiple folded messages in one block without creating
+/// cross-message boundary grams.
+pub(crate) fn grams_multi<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut unique = HashSet::<u64>::new();
+    for text in texts {
+        let mut window = 0u64;
+        let mut available = 0u32;
+        for scalar in text.chars() {
+            window = ((window << GRAM_BITS) | (u64::from(u32::from(scalar)) + 1)) & (u64::MAX >> 1);
+            available = (available + 1).min(3);
+            if !unique.insert(window) {
+                continue;
+            }
+            for size in 1..available {
+                unique.insert(window & ((1 << (size * GRAM_BITS)) - 1));
+            }
+        }
+    }
+    let mut keys: Vec<u64> = unique.into_iter().collect();
+    keys.sort_unstable();
     let mut result = String::new();
     for key in keys {
         if !result.is_empty() {

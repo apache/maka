@@ -164,16 +164,20 @@ impl Query for CountMatchingFailedProactiveSummaries {
             .optional()?
             .ok_or_else(|| invalid("proactive summary history namespace missing"))?;
         let mut statement = c.prepare_cached(
-            "SELECT a.body
-             FROM agent_session_history h INDEXED BY agent_session_history_kind
-             JOIN agent_attempts a ON a.run=h.run AND a.key=h.attempt
-             WHERE h.namespace_id=?1
-               AND h.kind='proactive_summary_prepared'
-               AND h.run=?2
-               AND h.sequence>=?3
-               AND (json_extract(a.body,'$.sourceFailure') IS NOT NULL
-                    OR json_extract(a.body,'$.closed.outcome')='error')
-             ORDER BY h.sequence DESC",
+            "SELECT body_text
+             FROM (
+                 SELECT h.sequence, maka_content_text(a.body,a.body_encoding) AS body_text
+                 FROM agent_session_history h INDEXED BY agent_session_history_kind
+                 JOIN agent_attempts a ON a.run=h.run AND a.key=h.attempt
+                 WHERE h.namespace_id=?1
+                   AND h.kind='proactive_summary_prepared'
+                   AND h.kind NOT IN ('cell','external_task_observed','external_effect')
+                   AND h.run=?2
+                   AND h.sequence>=?3
+             )
+             WHERE json_extract(body_text,'$.sourceFailure') IS NOT NULL
+                OR json_extract(body_text,'$.closed.outcome')='error'
+             ORDER BY sequence DESC",
         )?;
         let mut rows = statement.query(params![
             namespace_id,
@@ -231,15 +235,20 @@ fn previous_proactive_summary(
 ) -> Result<Option<SummaryOrigin>, StoreError> {
     let candidate: Option<(String, String)> = c
         .query_row(
-            "SELECT r.run,r.proactive_summary FROM agent_runs current
-         JOIN agent_runs r ON r.owner=current.owner AND r.session=current.session
-         JOIN agent_attempts a ON a.run=r.run AND a.key=r.proactive_summary
-         WHERE current.run=? AND r.admission_sequence<current.admission_sequence
-           AND r.local=1 AND r.cancelled_by_risk=0 AND r.proactive_summary IS NOT NULL
-           AND json_extract(r.terminal,'$') IN ('completed','cancelled')
-           AND json_extract(a.body,'$.closed.outcome')='success'
-           AND json_extract(a.body,'$.cleanup.kind')='confirmed'
-         ORDER BY r.admission_sequence DESC LIMIT 1",
+            "SELECT run, proactive_summary
+         FROM (
+             SELECT r.run, r.proactive_summary, r.admission_sequence,
+                    jsonb(maka_content_text(a.body,a.body_encoding)) AS doc
+             FROM agent_runs current
+             JOIN agent_runs r ON r.owner=current.owner AND r.session=current.session
+             JOIN agent_attempts a ON a.run=r.run AND a.key=r.proactive_summary
+             WHERE current.run=? AND r.admission_sequence<current.admission_sequence
+               AND r.local=1 AND r.cancelled_by_risk=0 AND r.proactive_summary IS NOT NULL
+               AND json_extract(r.terminal,'$') IN ('completed','cancelled')
+         )
+         WHERE json_extract(doc,'$.closed.outcome')='success'
+           AND json_extract(doc,'$.cleanup.kind')='confirmed'
+         ORDER BY admission_sequence DESC LIMIT 1",
             [run.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

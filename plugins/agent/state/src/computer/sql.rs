@@ -206,7 +206,7 @@ fn original_source(
         AuthorizationObligation::Tool { tool: key } => {
             let raw: String = c
                 .query_row(
-                    "SELECT body FROM agent_tools WHERE run=? AND key=?",
+                    "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
                     params![view.run.to_string(), crate::fold::tool_key(key)],
                     |r| r.get(0),
                 )
@@ -575,7 +575,7 @@ fn source_pending(c: &Connection, s: &Subject) -> Result<bool, StoreError> {
         AuthorizationObligation::Tool { tool: key } => {
             let raw: String = c
                 .query_row(
-                    "SELECT body FROM agent_tools WHERE run=? AND key=?",
+                    "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
                     params![
                         s.activity.execution.run_id.to_string(),
                         crate::fold::tool_key(key)

@@ -433,7 +433,12 @@ impl Query for AgentChange {
              JOIN agent_session_history h ON h.namespace_id=n.id AND h.sequence=?3
              WHERE n.owner=?1 AND n.session=?2",
                 params![owner, previous.session, previous.through_sequence],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        maka_agent_state::session_history::decode_prefix_digest(row.get_ref(1)?)?,
+                    ))
+                },
             )
             .optional()?
         else {

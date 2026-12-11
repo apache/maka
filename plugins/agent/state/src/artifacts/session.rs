@@ -314,6 +314,10 @@ impl Statement for Write {
                 provenance.clone(),
             ),
             Self::Copy(copy) => {
+                if let SourceProof::Run { scope, .. } = &copy.source.proof {
+                    let owner = serde_json::to_string(&scope.owner)?;
+                    let _ = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &scope.session)?;
+                }
                 let source = read::original(c, &copy.source)?;
                 let record = PublishedArtifact {
                     artifact: copy.artifact.clone(),
@@ -407,6 +411,7 @@ impl Statement for Rebuild {
     fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
         identity(&self.0.session)?;
         let owner = serde_json::to_string(&self.0.owner)?;
+        let _ = crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.0.session)?;
         c.execute(
             "DELETE FROM agent_artifacts WHERE session=? AND owner=?",
             params![self.0.session, owner],

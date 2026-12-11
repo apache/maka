@@ -528,7 +528,7 @@ impl Query for ReportedModelAt {
              JOIN agent_facts f ON f.sequence=h.sequence
              JOIN contents b ON b.id=f.body_content_id
              WHERE h.namespace_id=?1 AND h.run=?2 AND h.step=?3
-               AND h.kind='model_closed' AND h.attempt=?4 AND h.sequence<=?5",
+               AND h.kind='model_closed' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.attempt=?4 AND h.sequence<=?5",
                 params![
                     namespace_id,
                     self.2.to_string(),
@@ -569,7 +569,7 @@ impl Query for ProjectedToolAt {
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let row: Option<String> = c
             .query_row(
-                "SELECT t.body FROM agent_tools t JOIN agent_runs r ON r.run=t.run
+                "SELECT maka_content_text(t.body,t.body_encoding) FROM agent_tools t JOIN agent_runs r ON r.run=t.run
              JOIN agent_facts f ON f.run=r.run AND f.revision=r.revision
              WHERE t.run=?1 AND t.key=?2 AND r.owner=?3 AND r.session=?4 AND f.sequence<=?5",
                 params![

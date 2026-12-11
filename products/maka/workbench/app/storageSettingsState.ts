@@ -22,7 +22,12 @@ import type { UiTarget } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host, Input, Output } from './host';
 import { tr } from './locale';
 import { createText, errorText } from './text';
-import type { SettingsOperations } from './settingsOperations';
+import type {
+  SettingsAssistantPreferences,
+  SettingsPreferencesUpdated,
+  StorageLifecyclePolicy,
+} from '../../../../packages/plugin-sdk/src/generated/runtime';
+import { settingsRejection, type SettingsOperations } from './settingsOperations';
 import { roomResult } from './roomMessage';
 import { toast } from './toastStore';
 
@@ -75,6 +80,11 @@ export type StorageConfirmRequest =
       kind: 'remove_orphan_plugin';
       dirName: string;
       bytes: number;
+    }
+  | {
+      kind: 'apply_storage_lifecycle';
+      items: number;
+      bytes: number;
     };
 
 export function formatStorageBytes(bytes: number): string {
@@ -124,10 +134,40 @@ export function categoryTitle(id: StorageCategoryId): string {
   }
 }
 
+export interface StorageLifecyclePreview {
+  readonly items: number;
+  readonly bytes: number;
+  readonly skipped: number;
+}
+
+const DEFAULT_LIFECYCLE_POLICY: Required<StorageLifecyclePolicy> = {
+  coldArchiveAfterDays: 14,
+  archiveExplicitlyArchived: true,
+  pruneStaleTracesAfterDays: 90,
+};
+
+function normalizeLifecyclePolicy(
+  policy?: StorageLifecyclePolicy | null,
+): Required<StorageLifecyclePolicy> {
+  return {
+    coldArchiveAfterDays:
+      policy && 'coldArchiveAfterDays' in policy
+        ? (policy.coldArchiveAfterDays ?? null)
+        : DEFAULT_LIFECYCLE_POLICY.coldArchiveAfterDays,
+    archiveExplicitlyArchived:
+      policy?.archiveExplicitlyArchived ?? DEFAULT_LIFECYCLE_POLICY.archiveExplicitlyArchived,
+    pruneStaleTracesAfterDays:
+      policy && 'pruneStaleTracesAfterDays' in policy
+        ? (policy.pruneStaleTracesAfterDays ?? null)
+        : DEFAULT_LIFECYCLE_POLICY.pruneStaleTracesAfterDays,
+  };
+}
+
 export function createStorageSettings(
   host: Host,
   operations: SettingsOperations,
   active: () => boolean,
+  onPreferencesCommitted?: (revision: number) => void,
 ) {
   const overview = signal<StorageOverview | null>(null);
   const loading = signal(false);
@@ -138,6 +178,16 @@ export function createStorageSettings(
   const cleaning = signal(false);
   const confirm = signal<StorageConfirmRequest | null>(null);
   const confirmError = createText();
+
+  // Cold archive & stale-trace retention policy
+  const lifecycleRevision = signal<number | null>(null);
+  const lifecyclePolicy = signal<Required<StorageLifecyclePolicy>>({
+    ...DEFAULT_LIFECYCLE_POLICY,
+  });
+  const lifecycleLoading = signal(false);
+  const lifecyclePreviewing = signal(false);
+  const lifecyclePreview = signal<StorageLifecyclePreview | null>(null);
+  let lifecycleSeq = 0;
 
   // Conversations drill-down
   const sessionsPage = signal<StorageSessionsPage | null>(null);
@@ -162,6 +212,7 @@ export function createStorageSettings(
 
   let alive = true;
   let overviewSeq = 0;
+  let lifecyclePreviewSeq = 0;
   let sessionsSeq = 0;
   let worktreesSeq = 0;
   let checkpointsSeq = 0;
@@ -170,8 +221,90 @@ export function createStorageSettings(
   cleanup(() => {
     alive = false;
     ++overviewSeq;
+    ++lifecycleSeq;
+    ++lifecyclePreviewSeq;
     if (searchTimer) clearTimeout(searchTimer);
   });
+
+  // Always omit `policy` so the backend previews/executes its authoritative persisted policy.
+  const refreshLifecyclePreview = async () => {
+    const seq = ++lifecyclePreviewSeq;
+    lifecyclePreviewing.set(true);
+    try {
+      const res = (await host.mutate('settings', 'storageCleanup', {
+        action: {
+          kind: 'apply_storage_lifecycle',
+          dryRun: true,
+        },
+      })) as StorageCleanupResult;
+      if (!alive || seq !== lifecyclePreviewSeq) return;
+      batch(() => {
+        lifecyclePreview.set({
+          items: res.removedItems,
+          bytes: res.reclaimedBytes,
+          skipped: res.skippedItems,
+        });
+        lifecyclePreviewing.set(false);
+      });
+    } catch {
+      if (!alive || seq !== lifecyclePreviewSeq) return;
+      lifecyclePreviewing.set(false);
+    }
+  };
+
+  const loadLifecyclePolicy = async (silent = false) => {
+    const seq = ++lifecycleSeq;
+    if (!silent) lifecycleLoading.set(true);
+    try {
+      const prefs = (await host.query(
+        'settings',
+        'assistantPreferences',
+        {},
+      )) as SettingsAssistantPreferences;
+      if (!alive || seq !== lifecycleSeq) return;
+      batch(() => {
+        lifecycleRevision.set(prefs.revision);
+        lifecyclePolicy.set(normalizeLifecyclePolicy(prefs.storageLifecycle));
+        lifecycleLoading.set(false);
+      });
+      void refreshLifecyclePreview();
+    } catch (reason) {
+      if (!alive || seq !== lifecycleSeq) return;
+      lifecycleLoading.set(false);
+      if (!silent) operations.report(reason);
+    }
+  };
+
+  const updateLifecyclePolicy = (patch: Partial<StorageLifecyclePolicy>) => {
+    void operations.run(async () => {
+      if (lifecycleRevision() === null) await loadLifecyclePolicy(true);
+      const rev = lifecycleRevision();
+      if (rev === null) return;
+      const next = normalizeLifecyclePolicy({
+        ...lifecyclePolicy(),
+        ...patch,
+      });
+      const result = (await operations.mutate('settings', 'updateAssistantPreferences', {
+        expectedRevision: rev,
+        mutation: { kind: 'storage_lifecycle', value: next },
+      })) as SettingsPreferencesUpdated;
+      if (!alive) return;
+      if (result.kind === 'committed') {
+        batch(() => {
+          lifecycleRevision.set(result.revision);
+          lifecyclePolicy.set(next);
+          lifecyclePreview.set(null);
+        });
+        onPreferencesCommitted?.(result.revision);
+        void refreshLifecyclePreview();
+        return;
+      }
+      if (result.kind === 'revision_conflict') {
+        await loadLifecyclePolicy(true);
+      }
+      throw settingsRejection(result);
+    });
+  };
 
   const loadOverview = async (silent = false) => {
     const seq = ++overviewSeq;
@@ -482,6 +615,29 @@ export function createStorageSettings(
     void runCleanupAction({ kind: 'reclaim_safe', targets: ['clean_worktrees'] });
   };
 
+  const runLifecycleNow = () => {
+    if (lifecycleRevision() === null || cleaning() || lifecycleLoading() || lifecyclePreviewing()) {
+      return;
+    }
+    const p = lifecyclePreview();
+    if (!p || p.items === 0) return;
+    if (lifecyclePolicy().pruneStaleTracesAfterDays !== null) {
+      askConfirm({
+        kind: 'apply_storage_lifecycle',
+        items: p.items,
+        bytes: p.bytes,
+      });
+      return;
+    }
+    lifecyclePreview.set(null);
+    void runCleanupAction({
+      kind: 'apply_storage_lifecycle',
+      dryRun: false,
+    }).then(() => {
+      if (alive) void refreshLifecyclePreview();
+    });
+  };
+
   const askConfirm = (request: StorageConfirmRequest) => {
     batch(() => {
       confirmError.set('');
@@ -676,6 +832,29 @@ export function createStorageSettings(
               (res as StorageCleanupResult).skippedItems,
             );
           }
+        } else if (req.kind === 'apply_storage_lifecycle') {
+          let res: StorageCleanupResult | null = null;
+          await operations.run(async () => {
+            res = (await operations.mutate('settings', 'storageCleanup', {
+              action: {
+                kind: 'apply_storage_lifecycle',
+                dryRun: false,
+              },
+            })) as StorageCleanupResult;
+          });
+          if (!alive) return;
+          batch(() => {
+            confirm.set(null);
+            lifecyclePreview.set(null);
+          });
+          await refreshActiveView(true);
+          void refreshLifecyclePreview();
+          if (res) {
+            announceReclaimed(
+              (res as StorageCleanupResult).reclaimedBytes,
+              (res as StorageCleanupResult).skippedItems,
+            );
+          }
         }
       } catch (reason) {
         if (alive) confirmError.set(errorText(reason, 'Could not read or update settings.'));
@@ -695,6 +874,11 @@ export function createStorageSettings(
     cleaning,
     confirm,
     confirmError,
+    lifecyclePolicy,
+    lifecycleLoaded: () => lifecycleRevision() !== null,
+    lifecycleLoading,
+    lifecyclePreviewing,
+    lifecyclePreview,
     sessionsPage,
     sessionsLoading,
     sessionsError,
@@ -725,13 +909,21 @@ export function createStorageSettings(
     busy: () => cleaning() || operations.navigationBusy(),
     activate() {
       void refreshActiveView(Boolean(overview()));
+      void loadLifecyclePolicy(lifecycleRevision() !== null);
     },
     deactivate() {
       ++overviewSeq;
+      ++lifecycleSeq;
       hoveredCategory.set(null);
     },
     refresh() {
-      if (active() && !cleaning()) void refreshActiveView(true);
+      if (active() && !cleaning()) {
+        void refreshActiveView(true);
+        void loadLifecyclePolicy(true);
+      }
+    },
+    syncPreferencesRevision(nextRevision: number) {
+      if (lifecycleRevision() !== null) lifecycleRevision.set(nextRevision);
     },
     refreshOverviewSilently: () => loadOverview(true),
     back() {
@@ -769,6 +961,8 @@ export function createStorageSettings(
     clearUpdatesCache,
     cleanOrphanCheckpoints,
     cleanIdleWorktrees,
+    updateLifecyclePolicy,
+    runLifecycleNow,
     askConfirm,
     cancelConfirm,
     executeConfirm,

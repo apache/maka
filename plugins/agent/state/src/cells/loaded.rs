@@ -47,7 +47,7 @@ pub(crate) fn apply_tools_loaded(
         ));
     }
     let body: String = c.query_row(
-        "SELECT body FROM agent_tools WHERE run=? AND key=?",
+        "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
         params![recorded.run.to_string(), crate::fold::tool_key(tool)],
         |r| r.get(0),
     )?;

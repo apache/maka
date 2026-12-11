@@ -4428,5 +4428,19 @@
   "Move down": "Sposta giù",
   "Move {name} up": "Sposta su {name}",
   "Move {name} down": "Sposta giù {name}",
-  "No fallback commands.": "Nessun comando di fallback."
+  "No fallback commands.": "Nessun comando di fallback.",
+  "Put {query} in a URL to fill it with the text typed after the name.": "Inserisci {query} in un URL per riempirlo con il testo digitato dopo il nome.",
+  "{days} days": "{days} giorni",
+  "Cold archive & retention": "Archivio a freddo e conservazione",
+  "Cold archive after": "Archivia a freddo dopo",
+  "Losslessly compress inactive sessions; auto-restores on open": "Comprime senza perdite le sessioni inattive; ripristino automatico all’apertura",
+  "Prune stale traces after": "Riduci tracce obsolete dopo",
+  "Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory": "Rimuove le tracce intermedie di strumenti e celle dagli archivi vecchi; mantiene messaggi, ricerca e memoria",
+  "Archive explicitly archived sessions": "Includi sessioni archiviate manualmente",
+  "Include archived sessions regardless of inactivity age": "Include le sessioni archiviate inattive indipendentemente dall’età",
+  "Run lifecycle sweep": "Esegui ciclo di archiviazione",
+  "No sessions currently eligible": "Nessuna sessione idonea al momento",
+  "{count} sessions ready (~{size} reclaimable)": "{count} sessioni pronte (~{size} recuperabili)",
+  "Run lifecycle sweep?": "Eseguire la pulizia del ciclo di vita?",
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archivia le sessioni inattive ed elimina definitivamente le tracce obsolete degli strumenti su {count} sessioni idonee (~{size} recuperabili). I messaggi della conversazione restano ricercabili."
 }

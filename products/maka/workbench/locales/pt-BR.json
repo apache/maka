@@ -4428,5 +4428,19 @@
   "Move down": "Mover para baixo",
   "Move {name} up": "Mover {name} para cima",
   "Move {name} down": "Mover {name} para baixo",
-  "No fallback commands.": "Nenhum comando alternativo."
+  "No fallback commands.": "Nenhum comando alternativo.",
+  "Put {query} in a URL to fill it with the text typed after the name.": "Coloque {query} em uma URL para preenchê-la com o texto digitado após o nome.",
+  "{days} days": "{days} dias",
+  "Cold archive & retention": "Arquivamento a frio e retenção",
+  "Cold archive after": "Arquivar a frio após",
+  "Losslessly compress inactive sessions; auto-restores on open": "Comprime sessões inativas sem perdas; restaura automaticamente ao abrir",
+  "Prune stale traces after": "Limpar rastros antigos após",
+  "Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory": "Remove rastros intermediários de ferramentas e células em arquivos antigos; mantém mensagens, busca e memória",
+  "Archive explicitly archived sessions": "Incluir sessões já arquivadas",
+  "Include archived sessions regardless of inactivity age": "Inclui sessões arquivadas inativas independentemente da idade",
+  "Run lifecycle sweep": "Executar ciclo de arquivamento",
+  "No sessions currently eligible": "Nenhuma sessão elegível no momento",
+  "{count} sessions ready (~{size} reclaimable)": "{count} sessões prontas (~{size} recuperáveis)",
+  "Run lifecycle sweep?": "Executar limpeza do ciclo de vida?",
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Arquivar sessões inativas e remover permanentemente rastros antigos de ferramentas em {count} sessão(ões) elegível(is) (~{size} liberáveis). As mensagens da conversa continuam pesquisáveis."
 }

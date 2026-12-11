@@ -52,24 +52,30 @@ CREATE TABLE mirror_sessions (
     pending_approvals_count INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     history_revision TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+    message_count INTEGER NOT NULL DEFAULT 0 CHECK (message_count >= 0),
+    body_bytes INTEGER NOT NULL DEFAULT 0 CHECK (body_bytes >= 0),
     UNIQUE (root_id, session_id)
 ) STRICT;
 CREATE INDEX mirror_session_project ON mirror_sessions(root_id, project_id, updated_at_ms DESC, session_id);
 CREATE INDEX mirror_session_timeline ON mirror_sessions(updated_at_ms DESC, root_id, session_id);
 CREATE INDEX mirror_session_root_timeline ON mirror_sessions(root_id, updated_at_ms DESC, session_id);
-CREATE TABLE mirror_messages (
+CREATE TABLE mirror_message_blocks (
     id INTEGER PRIMARY KEY,
-    root_id TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    sequence INTEGER NOT NULL CHECK (sequence >= 0),
-    source_message_id TEXT NOT NULL,
-    body_offset INTEGER NOT NULL,
-    role TEXT NOT NULL,
-    body_text TEXT NOT NULL,
-    created_at_ms INTEGER,
-    UNIQUE (root_id, session_id, sequence),
-    FOREIGN KEY (root_id, session_id) REFERENCES mirror_sessions(root_id, session_id) ON DELETE CASCADE
+    session_row_id INTEGER NOT NULL REFERENCES mirror_sessions(id) ON DELETE CASCADE,
+    first_seq INTEGER NOT NULL CHECK (first_seq >= 0),
+    last_seq INTEGER NOT NULL CHECK (last_seq >= first_seq),
+    part_count INTEGER NOT NULL CHECK (part_count > 0),
+    body_bytes INTEGER NOT NULL CHECK (body_bytes >= 0),
+    first_source_id TEXT NOT NULL,
+    last_source_id TEXT NOT NULL,
+    distinct_sources INTEGER NOT NULL CHECK (distinct_sources >= 0),
+    encoding INTEGER NOT NULL CHECK (encoding IN (0, 1, 2, 3)),
+    logical_bytes INTEGER,
+    payload BLOB NOT NULL,
+    UNIQUE (session_row_id, first_seq)
 ) STRICT;
+CREATE INDEX mirror_message_blocks_session_last
+    ON mirror_message_blocks(session_row_id, last_seq);
 CREATE TABLE mirror_approvals (
     root_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
@@ -81,28 +87,20 @@ CREATE TABLE mirror_approvals (
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX mirror_approval_session ON mirror_approvals(root_id, session_id, created_at_ms, request_id);
 CREATE VIRTUAL TABLE mirror_messages_fts USING fts5(
-    root_id UNINDEXED, session_id UNINDEXED, title, body_text, tokenize='unicode61'
+    title, body_text, content='', contentless_delete=1, detail=none, tokenize='unicode61'
 );
-INSERT INTO mirror_messages_fts(mirror_messages_fts,rank) VALUES('secure-delete',1);
--- Negative FTS rowids hold session titles, positive rowids hold message bodies.
+INSERT INTO mirror_messages_fts(mirror_messages_fts, rank) VALUES('secure-delete', 1);
+-- Negative FTS rowids hold session titles; positive rowids hold compressed message blocks.
 CREATE TRIGGER mirror_title_insert AFTER INSERT ON mirror_sessions BEGIN
-    INSERT INTO mirror_messages_fts(rowid,root_id,session_id,title,body_text)
-    VALUES(-new.id,new.root_id,new.session_id,new.title,'');
+    INSERT INTO mirror_messages_fts(rowid, title, body_text)
+    VALUES(-new.id, new.title, '');
 END;
 CREATE TRIGGER mirror_title_update AFTER UPDATE OF title ON mirror_sessions WHEN old.title<>new.title BEGIN
-    UPDATE mirror_messages_fts SET title=new.title WHERE rowid=-new.id;
+    DELETE FROM mirror_messages_fts WHERE rowid=-old.id;
+    INSERT INTO mirror_messages_fts(rowid, title, body_text)
+    VALUES(-new.id, new.title, '');
 END;
 CREATE TRIGGER mirror_title_delete AFTER DELETE ON mirror_sessions BEGIN
     DELETE FROM mirror_messages_fts WHERE rowid=-old.id;
 END;
-CREATE TRIGGER mirror_body_insert AFTER INSERT ON mirror_messages BEGIN
-    INSERT INTO mirror_messages_fts(rowid,root_id,session_id,title,body_text)
-    VALUES(new.id,new.root_id,new.session_id,'',new.body_text);
-END;
-CREATE TRIGGER mirror_body_update AFTER UPDATE OF body_text ON mirror_messages WHEN old.body_text<>new.body_text BEGIN
-    UPDATE mirror_messages_fts SET body_text=new.body_text WHERE rowid=new.id;
-END;
-CREATE TRIGGER mirror_body_delete AFTER DELETE ON mirror_messages BEGIN
-    DELETE FROM mirror_messages_fts WHERE rowid=old.id;
-END;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
