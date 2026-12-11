@@ -131,10 +131,14 @@ mod tests {
             "settings",
             "channelSave",
             &json!({ "credential": "replace" }),
-            Some("discord-bot-secret".into()),
+            Some("channel-bot-secret".into()),
         )
         .expect("replace with secret should succeed");
-        assert!(replaced.contains_key("secret"));
+        let resource = replaced.get("secret").expect("secret attachment present");
+        assert_eq!(
+            resource.read(0..resource.bytes()).unwrap(),
+            b"channel-bot-secret"
+        );
 
         let missing = settings(
             "settings",
@@ -162,13 +166,21 @@ mod tests {
         .expect("delete without secret should succeed");
         assert!(deleted.is_empty());
 
-        let rejected = settings(
+        let rejected_keep = settings(
             "settings",
             "channelSave",
             &json!({ "credential": "keep" }),
             Some("unexpected".into()),
         );
-        assert!(rejected.is_err());
+        assert!(rejected_keep.is_err());
+
+        let rejected_delete = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "delete" }),
+            Some("unexpected".into()),
+        );
+        assert!(rejected_delete.is_err());
 
         let invalid = settings(
             "settings",
