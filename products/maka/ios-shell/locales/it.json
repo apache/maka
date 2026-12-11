@@ -757,6 +757,10 @@
   "Search skills": "Cerca competenze",
   "{count} selected": "{count} selezionati",
   "Add \"{name}\"": "Aggiungi «{name}»",
+  "Collapse message": "Comprimi messaggio",
+  "Expand message": "Espandi messaggio",
+  "Show more": "Mostra altro",
+  "Show less": "Mostra meno",
   "Could not load skills.": "Impossibile caricare le competenze.",
   "No skills match this search.": "Nessuna competenza corrisponde a questa ricerca.",
   "Selected": "Selezionate"

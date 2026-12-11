@@ -757,6 +757,10 @@
   "Search skills": "搜尋技能",
   "{count} selected": "已選 {count} 項",
   "Add \"{name}\"": "新增「{name}」",
+  "Collapse message": "收合訊息",
+  "Expand message": "展開訊息",
+  "Show more": "展開",
+  "Show less": "收合",
   "Could not load skills.": "無法載入技能。",
   "No skills match this search.": "沒有符合搜尋條件的技能。",
   "Selected": "已選"

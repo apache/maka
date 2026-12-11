@@ -61,6 +61,7 @@
   "status.awaiting_login": "Wartet auf QR-Anmeldung",
   "status.connected": "Verbunden",
   "status.connecting": "Verbindet…",
+  "status.context_expired": "Verbunden — WeChat hat die Zustellung pausiert; sende eine Nachricht in WeChat, um fortzufahren",
   "status.disabled": "Deaktiviert",
   "status.error": "Verbindungsfehler",
   "status.reconnecting": "Verbindung wird wiederhergestellt…",
