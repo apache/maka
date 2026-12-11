@@ -267,14 +267,18 @@ export function DingTalkSettings(props: {
                 const meta = () => statusMeta(acc(), t);
                 const cfg = () => readAccountConfig(acc());
                 const confirming = () => store.confirmRemoveId() === acc().id;
-                const endpoint = () => cfg().apiBaseUrl || DINGTALK_DEFAULT_API_BASE_URL;
+                const metaLine = () =>
+                  cfg().apiBaseUrl ? `${cfg().clientId} · ${cfg().apiBaseUrl}` : cfg().clientId;
                 return (
                   <SettingsRow
                     label={accountDisplayLabel(acc(), t('account.defaultLabel'))}
                     description={
                       <View style={{ gap: 2 }}>
                         <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                          {`${cfg().clientId} · ${endpoint()} · ${scopeLabel(cfg().chatScope, t)} · ${
+                          {metaLine()}
+                        </Text>
+                        <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          {`${scopeLabel(cfg().chatScope, t)} · ${
                             acc().credentialConfigured
                               ? t('account.secretConfigured')
                               : t('account.secretMissing')
@@ -445,7 +449,13 @@ export function DingTalkSettings(props: {
                           }}
                         >
                           <View style={{ flex: 1, gap: 2 }}>
-                            <Text style={{ ...captionTextStyle, color: C.primary }}>
+                            <Text
+                              style={{
+                                ...captionTextStyle,
+                                fontWeight: fontWeights.medium,
+                                color: C.text,
+                              }}
+                            >
                               {t('pairing.proactiveLabel')}
                             </Text>
                             <Text style={{ ...captionTextStyle, color: C.muted }}>
