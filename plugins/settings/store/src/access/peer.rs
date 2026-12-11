@@ -165,6 +165,23 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn list_host_peer_local_revocations(&self) -> Result<Vec<String>> {
+        self.transaction(TransactionMode::Deferred, |tx| {
+            Ok(tx
+                .prepare_cached("SELECT peer_id FROM host_peer_local_revocations ORDER BY peer_id")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn clear_host_peer_local_revocation(&self, peer: PeerId) -> Result<bool> {
+        self.transaction(TransactionMode::Immediate, move |tx| {
+            Ok(clear_local_revocation(tx, &peer)?)
+        })
+        .await
+    }
+
     /// Reconcile directory grants. Return peers whose existing grant changed or was removed.
     pub async fn sync_host_peer_access(
         &self,
@@ -240,10 +257,11 @@ impl ConfigurationStore {
     }
 }
 
-fn clear_local_revocation(db: &Connection, peer: &PeerId) -> rusqlite::Result<()> {
-    db.prepare_cached("DELETE FROM host_peer_local_revocations WHERE peer_id = ?")?
-        .execute([peer.as_str()])?;
-    Ok(())
+fn clear_local_revocation(db: &Connection, peer: &PeerId) -> rusqlite::Result<bool> {
+    Ok(db
+        .prepare_cached("DELETE FROM host_peer_local_revocations WHERE peer_id = ?")?
+        .execute([peer.as_str()])?
+        != 0)
 }
 
 pub struct NewHostPeerPairingInvite {

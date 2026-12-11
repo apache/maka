@@ -76,6 +76,7 @@
   "Chat settings changed. Review them and try again.": "채팅 설정이 변경되었습니다. 확인한 뒤 다시 시도하세요.",
   "Chats": "대화",
   "Check connection": "연결 확인",
+  "Check that the computer is online. Ask its owner to check Settings → Remote Access → Local access blocks for the Peer ID in this iPhone’s Diagnostics. If there is a matching block, the owner can clear it before you retry.": "컴퓨터가 온라인인지 확인하세요. 소유자에게 설정 → 원격 액세스 → 로컬 접근 차단에서 이 iPhone의 진단에 표시된 Peer ID를 확인해 달라고 요청하세요. 일치하는 차단이 있으면 소유자가 해제한 뒤 다시 시도할 수 있습니다.",
   "Checking pairing invite…": "페어링 초대 확인 중…",
   "Clear": "지우기",
   "Clear all quotes": "인용 모두 지우기",

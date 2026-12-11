@@ -1181,6 +1181,13 @@ impl ApplicationHost {
         remote_access::control(this, remote_access::Action::Revoke(peer_id)).await
     }
 
+    pub async fn clear_local_peer_revocation(
+        this: Instance<Self>,
+        peer_id: String,
+    ) -> Result<JsonValue, String> {
+        remote_access::control(this, remote_access::Action::ClearLocalRevocation(peer_id)).await
+    }
+
     pub async fn builtin_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
         remote_access::control(this, remote_access::Action::BuiltinServerStatus).await
     }

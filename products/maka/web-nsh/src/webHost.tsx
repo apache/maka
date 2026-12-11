@@ -1233,6 +1233,9 @@ class WebHostRuntime {
       listPairedDevices: async () => [],
       prepareDevicePairing: async () => null,
       revokePairedDevice: async () => {},
+      clearLocalPeerRevocation: async () => {
+        throw new Error('Clearing an access block requires the local Host.');
+      },
       builtinServerStatus: async () => null,
       builtinServerInvite: async () => null,
       fleetServerStatus: async () => null,

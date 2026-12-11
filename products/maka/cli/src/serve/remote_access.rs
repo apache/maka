@@ -1362,7 +1362,12 @@ async fn sync_directory(
             let before_wall = std::time::SystemTime::now();
             let before_mono = std::time::Instant::now();
             tokio::select! {
+                biased;
                 () = stop.cancelled() => break,
+                () = host.directory_refresh_requested() => {
+                    request.since_revision = None;
+                    break;
+                }
                 () = tokio::time::sleep(step) => {}
             }
             if stop.is_cancelled() {

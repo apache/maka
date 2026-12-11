@@ -76,6 +76,7 @@
   "Chat settings changed. Review them and try again.": "Die Chat-Einstellungen wurden geändert. Prüfe sie und versuch es erneut.",
   "Chats": "Chats",
   "Check connection": "Verbindung prüfen",
+  "Check that the computer is online. Ask its owner to check Settings → Remote Access → Local access blocks for the Peer ID in this iPhone’s Diagnostics. If there is a matching block, the owner can clear it before you retry.": "Prüfe, ob der Computer online ist. Bitte den Besitzer, unter Einstellungen → Fernzugriff → Lokale Zugriffssperren nach der Peer-ID aus der Diagnose dieses iPhones zu suchen. Die passende Sperre kann der Besitzer aufheben, bevor du es erneut versuchst.",
   "Checking pairing invite…": "Kopplungseinladung wird geprüft…",
   "Clear": "Leeren",
   "Clear all quotes": "Alle Zitate entfernen",

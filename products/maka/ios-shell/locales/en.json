@@ -76,6 +76,7 @@
   "Chat settings changed. Review them and try again.": "Chat settings changed. Review them and try again.",
   "Chats": "Chats",
   "Check connection": "Check connection",
+  "Check that the computer is online. Ask its owner to check Settings → Remote Access → Local access blocks for the Peer ID in this iPhone’s Diagnostics. If there is a matching block, the owner can clear it before you retry.": "Check that the computer is online. Ask its owner to check Settings → Remote Access → Local access blocks for the Peer ID in this iPhone’s Diagnostics. If there is a matching block, the owner can clear it before you retry.",
   "Checking pairing invite…": "Checking pairing invite…",
   "Clear": "Clear",
   "Clear all quotes": "Clear all quotes",

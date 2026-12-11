@@ -76,6 +76,7 @@
   "Chat settings changed. Review them and try again.": "Настройки чата изменились. Проверьте их и повторите попытку.",
   "Chats": "Чаты",
   "Check connection": "Проверить подключение",
+  "Check that the computer is online. Ask its owner to check Settings → Remote Access → Local access blocks for the Peer ID in this iPhone’s Diagnostics. If there is a matching block, the owner can clear it before you retry.": "Проверьте, что компьютер в сети. Попросите его владельца найти в разделе «Настройки → Удалённый доступ → Локальные блокировки доступа» Peer ID из диагностики этого iPhone. Если есть соответствующая блокировка, владелец может снять её, прежде чем вы повторите попытку.",
   "Checking pairing invite…": "Проверка приглашения…",
   "Clear": "Очистить",
   "Clear all quotes": "Удалить все цитаты",

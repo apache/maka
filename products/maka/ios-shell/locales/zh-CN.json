@@ -76,6 +76,7 @@
   "Chat settings changed. Review them and try again.": "聊天设置已变更。请检查后重试。",
   "Chats": "对话",
   "Check connection": "检查连接",
+  "Check that the computer is online. Ask its owner to check Settings → Remote Access → Local access blocks for the Peer ID in this iPhone’s Diagnostics. If there is a matching block, the owner can clear it before you retry.": "请确认电脑已上线。请那台电脑的所有者在「设置 → 远程访问 → 本机访问阻止记录」中查找这台 iPhone 在「诊断」中显示的 Peer ID。如果有匹配的记录，所有者可解除阻止，然后你再重试。",
   "Checking pairing invite…": "正在校验配对邀请…",
   "Clear": "清除",
   "Clear all quotes": "清除全部引用",

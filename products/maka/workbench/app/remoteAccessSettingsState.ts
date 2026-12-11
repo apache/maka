@@ -42,6 +42,7 @@ type Status = {
   status: 'disabled' | 'starting' | 'connected' | 'error';
   peerId: string;
   connectedRelays: string[];
+  locallyRevokedPeerIds: string[];
   sas: { peerId: string; sas: string; at: number } | null;
   inviteState: 'pending' | 'expired' | 'consumed' | null;
   error: string | null;
@@ -662,6 +663,12 @@ export function createRemoteAccessSettings() {
   return {
     status,
     devices,
+    clearLocalRevocation(peerId: string) {
+      return perform(async (current) => {
+        await host.clearLocalPeerRevocation(peerId);
+        if (current()) await load(generation);
+      });
+    },
     draft,
     builtinStatus,
     builtinDraft,

@@ -177,6 +177,14 @@ export function hostStatusKind(rootId: string): StatusKind {
   }
 }
 
+export function hostConnectionErrorDetail(rootId: string, error: string): string {
+  if (!hostById(rootId)?.mirrored) return error;
+  const hint = tr(
+    'Check that the computer is online. Ask its owner to check Settings → Remote Access → Local access blocks for the Peer ID in this iPhone’s Diagnostics. If there is a matching block, the owner can clear it before you retry.',
+  );
+  return `${error}\n\n${hint}`;
+}
+
 export function hostStatusText(rootId: string): string {
   if (hostReconnectNotice(rootId)) return tr('Reconnecting…');
   const state = hostConnectionState(rootId);

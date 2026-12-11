@@ -442,6 +442,17 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         read_logs(&mut local_a).await;
         assert_revoked(&peers, peer_a).await;
 
+        use maka_host_runtime::application::host::protocol::{Request, Response};
+        let status = Client::remote_access_status(socket, epoch, None).await.unwrap();
+        assert_eq!(status.locally_revoked_peer_ids, [peer_id.clone()]);
+        let cleared = local_a.local_owner_control(Request::ClearPeerLocalRevocation {
+            peer_id: peer_id.clone(),
+        }).await.unwrap();
+        assert!(matches!(cleared, Response::PeerLocalRevocationCleared(Ok(true))));
+        assert!(Client::remote_access_status(socket, epoch, None).await.unwrap().locally_revoked_peer_ids.is_empty());
+        wait_for_grant(socket, epoch, &peer_id).await;
+        let restored = connect(&peers, peer_a).await;
+
         let database = server_sandbox.directory.path().join("server/server.sqlite");
         let (release, writer) = hold_directory_writer(database.clone()).await;
         let stderr = alpha.child.as_mut().unwrap().stderr.take().unwrap();
@@ -495,6 +506,8 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
             .await
             .unwrap();
         assert!(connection_b.access_revoked());
+        timeout(Duration::from_secs(20), restored.closed()).await.unwrap();
+        assert!(restored.access_revoked());
         assert_revoked(&peers, peer_b).await;
         assert!(rejection(client.directory(&rejoined.device_token).await).contains("401"));
         peers.close().await;

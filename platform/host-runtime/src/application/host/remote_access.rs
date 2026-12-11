@@ -25,7 +25,7 @@ pub use maka_config::remote_access::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 pub fn normalize_relay_url(url: String) -> Option<String> {
@@ -350,6 +350,7 @@ impl RemoteAccessControl {
 #[derive(Default)]
 pub(super) struct Runtime {
     supervisor: OnceLock<SupervisorChannel>,
+    directory_refresh: Notify,
     state: Mutex<RuntimeState>,
 }
 
@@ -427,6 +428,7 @@ pub struct RemoteAccessStatus {
     pub status: ConnectionStatus,
     pub peer_id: String,
     pub connected_relays: Vec<String>,
+    pub locally_revoked_peer_ids: Vec<String>,
     pub sas: Option<SasNotice>,
     pub invite_state: Option<PairingInviteState>,
     pub error: Option<String>,
@@ -436,6 +438,23 @@ pub struct RemoteAccessStatus {
 }
 
 impl Host {
+    pub(super) async fn clear_peer_local_revocation(&self, peer: PeerId) -> Result<bool> {
+        let _gate = self.access_gate.lock().await;
+        let cleared = self
+            .access
+            .clear_host_peer_local_revocation(peer)
+            .await
+            .map_err(|error| error.to_string())?;
+        if cleared {
+            self.remote_access.directory_refresh.notify_one();
+        }
+        Ok(cleared)
+    }
+
+    pub async fn directory_refresh_requested(&self) {
+        self.remote_access.directory_refresh.notified().await;
+    }
+
     pub fn remote_access_commands(&self) -> Result<RemoteAccessControl> {
         let (apply, commands) = mpsc::channel(1);
         let (ready_tx, ready) = watch::channel(false);
@@ -715,6 +734,11 @@ impl Host {
             .into_iter()
             .map(|relay| relay.url)
             .collect();
+        let locally_revoked_peer_ids = self
+            .access
+            .list_host_peer_local_revocations()
+            .await
+            .map_err(|error| error.to_string())?;
         let now = now()?;
         let invite_state = match invite_id {
             Some(invite_id) => {
@@ -742,6 +766,7 @@ impl Host {
             status,
             peer_id: self.device_identity().public_key().to_string(),
             connected_relays,
+            locally_revoked_peer_ids,
             invite_state,
             sas: state
                 .sas

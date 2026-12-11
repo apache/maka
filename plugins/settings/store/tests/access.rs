@@ -259,6 +259,30 @@ async fn transport_peer_grants_are_durable_and_scoped_to_one_host_publication() 
         .unwrap();
     assert!(
         store
+            .host_peer_grant(peer.clone(), grant.into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.list_host_peer_local_revocations().await.unwrap(),
+        [peer.as_str()]
+    );
+    assert!(
+        store
+            .clear_host_peer_local_revocation(peer.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .list_host_peer_local_revocations()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
             .host_peer_grant(peer, grant.into())
             .await
             .unwrap()

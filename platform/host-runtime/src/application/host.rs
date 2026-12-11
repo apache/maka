@@ -924,6 +924,12 @@ impl Host {
                 let result = self.revoke_peer_access(peer_id).await;
                 wire::write(&mut output, &Response::Revoked(result)).await
             }
+            Request::ClearPeerLocalRevocation { peer_id } => {
+                authority.local()?;
+                let peer = PeerId::new(peer_id).map_err(|error| error.to_string())?;
+                let result = self.clear_peer_local_revocation(peer).await;
+                wire::write(&mut output, &Response::PeerLocalRevocationCleared(result)).await
+            }
             Request::PeerPairingInfo => {
                 if !matches!(authority, Authority::AuthenticatedPeer { .. }) {
                     return Err("pairing info requires authenticated QUIC".into());

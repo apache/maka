@@ -254,6 +254,43 @@ function RemoteAccessForm({ owner }: Props) {
           </If>
         </If>
 
+        <If
+          when={
+            live().externalServer ||
+            owner.builtinStatus()?.state === 'running' ||
+            live().locallyRevokedPeerIds.length > 0
+          }
+        >
+          <SettingsSection
+            title={tr('Local access blocks')}
+            note={tr(
+              'Clearing a block affects only this computer. A device can reconnect after sync only if Maka Server still authorizes it.',
+            )}
+          >
+            <If when={live().locallyRevokedPeerIds.length === 0}>
+              <SettingsRow label={tr('No local access blocks')} tone="muted" />
+            </If>
+            <Each of={live().locallyRevokedPeerIds} key={(peerId) => peerId}>
+              {(peerId) => (
+                <SettingsRow
+                  label={tr('Device Peer ID')}
+                  description={peerId()}
+                  trailing={
+                    <SettingsButton
+                      label={tr('Clear block')}
+                      disabled={owner.anyBusy()}
+                      onPress={() => void owner.clearLocalRevocation(peerId())}
+                    />
+                  }
+                />
+              )}
+            </Each>
+          </SettingsSection>
+        </If>
+        <If when={owner.actionError() && !owner.confirming()}>
+          <SettingsProblem message={owner.actionError()} />
+        </If>
+
         <SettingsSection title={tr('Direct P2P & manual connection')}>
           <SettingsRow
             label={tr('Advanced direct connection options')}
@@ -398,10 +435,6 @@ function RemoteAccessForm({ owner }: Props) {
                 )}
               </Each>
             </If>
-            <If when={owner.actionError() && !owner.confirming()}>
-              <SettingsRow label={tr('Error')} description={owner.actionError()} tone="danger" />
-            </If>
-
             <If when={mode() === 'off'}>
               <Pairing owner={owner} />
             </If>
