@@ -40242,9 +40242,6 @@ export const contracts: {
                   cellsTruncated: {
                     type: 'boolean',
                   },
-                  hasMoreRows: {
-                    type: 'boolean',
-                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -40266,7 +40263,6 @@ export const contracts: {
                   'omittedRows',
                   'omittedCols',
                   'cellsTruncated',
-                  'hasMoreRows',
                 ],
               },
               {

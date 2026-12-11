@@ -20,11 +20,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  computeShortPageFollowUpOffset,
   computeSpreadsheetFetchOffset,
   formatSpreadsheetBytes,
   isSpreadsheetFileName,
   isSpreadsheetNumericColumn,
   needsSpreadsheetPageFetch,
+  observeEffectiveSpreadsheetPageSize,
 } from '../app/viewers/spreadsheet.ts';
 
 test('recognizes supported spreadsheet extensions case-insensitively', () => {
@@ -73,6 +75,39 @@ test('detects numeric columns while skipping text header row 0', () => {
   assert.equal(isSpreadsheetNumericColumn(rows, 3), false);
   assert.equal(isSpreadsheetNumericColumn([['42']], 0), true);
   assert.equal(isSpreadsheetNumericColumn([['Header']], 0), false);
+});
+
+test('adapts pagination window and margin when backend truncates pages by 512 KiB budget', () => {
+  // 2,000-row sheet where each 512 KiB page holds only 98 rows.
+  const effective = observeEffectiveSpreadsheetPageSize(400, 0, 98, 2_000, 400);
+  assert.equal(effective, 98);
+  // EOF tail page must not shrink effective page size below observed density.
+  assert.equal(observeEffectiveSpreadsheetPageSize(98, 1_960, 40, 2_000, 400), 98);
+
+  // Scrolling to middle [500, 530] centers within the 98-row window so [466, 564) covers [500, 530].
+  const midOffset = computeSpreadsheetFetchOffset(2_000, 500, 530, effective);
+  assert.equal(midOffset, 466);
+  assert.equal(midOffset <= 500 && midOffset + effective >= 530, true);
+
+  // Scrolling to bottom [1970, 2000] fetches [1902, 2000), reaching the final rows.
+  const bottomOffset = computeSpreadsheetFetchOffset(2_000, 1_970, 2_000, effective);
+  assert.equal(bottomOffset, 1_902);
+  assert.equal(bottomOffset + effective >= 2_000, true);
+
+  // Short-page margin clamping prevents ping-pong back to page 0 when loaded=[100, 198) and visible=[125, 155].
+  assert.equal(needsSpreadsheetPageFetch(100, 198, 2_000, 125, 155, 80), false);
+  // Even when prefetch triggers near the top edge [103, 133], the centered offset is 69 (not 0),
+  // so [69, 167) keeps covering [103, 133] instead of snapping back to [0, 98).
+  assert.equal(needsSpreadsheetPageFetch(100, 198, 2_000, 103, 133, 80), true);
+  assert.equal(computeSpreadsheetFetchOffset(2_000, 103, 133, effective), 69);
+
+  // Non-uniform density jump: page 0 was 400 rows, user jumped to [1970, 2000], backend returned
+  // byte-capped [1600, 1698). Follow-up must immediately advance to 1902 so the bottom is covered.
+  assert.equal(computeShortPageFollowUpOffset(2_000, 1_600, 1_698, 1_970, 2_000, 98, false), 1_902);
+  // Final retry snaps directly to visibleStart to guarantee coverage even on steeper density cliffs.
+  assert.equal(computeShortPageFollowUpOffset(2_000, 1_902, 1_950, 1_970, 2_000, 48, true), 1_970);
+  // Already-covered viewport returns null.
+  assert.equal(computeShortPageFollowUpOffset(2_000, 1_902, 2_000, 1_970, 2_000, 98, false), null);
 });
 
 test('formats spreadsheet byte counts cleanly', () => {

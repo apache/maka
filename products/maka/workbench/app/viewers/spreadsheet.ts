@@ -55,9 +55,70 @@ export function needsSpreadsheetPageFetch(
   if (totalRows <= 0) return false;
   if (loadedStart <= 0 && loadedEnd >= totalRows) return false;
   if (visibleStart < loadedStart || visibleEnd > loadedEnd) return true;
-  if (loadedStart > 0 && visibleStart < loadedStart + margin) return true;
-  if (loadedEnd < totalRows && visibleEnd > loadedEnd - margin) return true;
+  // Cap the prefetch margin to at most a third of the spare rows in the loaded page so
+  // byte-capped short pages never ping-pong back to an earlier page while the viewport is covered.
+  const loadedLen = Math.max(0, loadedEnd - loadedStart);
+  const visibleSpan = Math.max(1, visibleEnd - visibleStart);
+  const effectiveMargin = Math.min(margin, Math.max(0, Math.floor((loadedLen - visibleSpan) / 3)));
+  if (loadedStart > 0 && visibleStart < loadedStart + effectiveMargin) return true;
+  if (loadedEnd < totalRows && visibleEnd > loadedEnd - effectiveMargin) return true;
   return false;
+}
+
+/**
+ * Observe the effective row window returned by the backend for a page request.
+ * When a non-EOF page returns fewer rows than requested, the backend hit its 512 KiB JSON
+ * payload budget, so shrink the pagination window to match the observed row density.
+ */
+export function observeEffectiveSpreadsheetPageSize(
+  currentPageSize: number,
+  rowOffset: number,
+  returnedRows: number,
+  totalRows: number,
+  requestedLimit: number = SPREADSHEET_PAGE_ROWS,
+): number {
+  if (returnedRows <= 0 || totalRows <= 0) return currentPageSize;
+  const reachedEnd = rowOffset + returnedRows >= totalRows;
+  if (reachedEnd) return currentPageSize;
+  return Math.max(1, Math.min(requestedLimit, returnedRows));
+}
+
+/**
+ * Compute a follow-up offset when a byte-capped page returned before covering the current viewport.
+ * Returns null once the viewport start is covered or no forward/backward progress is possible.
+ */
+export function computeShortPageFollowUpOffset(
+  totalRows: number,
+  loadedStart: number,
+  loadedEnd: number,
+  visibleStart: number,
+  visibleEnd: number,
+  effectivePageSize: number,
+  snapToVisibleStart: boolean,
+): number | null {
+  if (totalRows <= 0) return null;
+  const clampedStart = Math.max(0, Math.min(totalRows - 1, visibleStart));
+  if (clampedStart >= loadedEnd && loadedEnd < totalRows) {
+    if (snapToVisibleStart) return clampedStart;
+    const candidate = computeSpreadsheetFetchOffset(
+      totalRows,
+      clampedStart,
+      visibleEnd,
+      effectivePageSize,
+    );
+    return candidate > loadedStart ? candidate : clampedStart;
+  }
+  if (clampedStart < loadedStart && loadedStart > 0) {
+    if (snapToVisibleStart) return clampedStart;
+    const candidate = computeSpreadsheetFetchOffset(
+      totalRows,
+      clampedStart,
+      visibleEnd,
+      effectivePageSize,
+    );
+    return candidate < loadedStart ? candidate : clampedStart;
+  }
+  return null;
 }
 
 /**

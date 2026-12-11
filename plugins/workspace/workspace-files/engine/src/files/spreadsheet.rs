@@ -19,16 +19,13 @@
 
 //! Bounded, ZIP-bomb-hardened spreadsheet preview (.xlsx / .xlsm / .xls / .xlsb / .ods).
 
-use super::preview::{same_file, same_version, time};
+use super::capture::{CapturedFile, capture_external_file, read_exact_bounded};
 use super::*;
 use calamine::{Data, DataRef, ExcelDateTime, Range, Reader, Xls, XlsOptions, Xlsb, Xlsx};
-use cap_fs_ext::MetadataExt;
-use cap_std::fs::Metadata;
 use chrono::{Datelike, Timelike};
-use maka_agent_facts::artifact::content_digest;
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
 #[path = "spreadsheet_ods.rs"]
@@ -38,18 +35,21 @@ mod ods;
 pub const MAX_SPREADSHEET_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Hard cap on ZIP archive entry count for OOXML/ODS containers.
 pub const MAX_ZIP_ENTRIES: usize = 2_048;
-/// Hard cap on any single decompressed ZIP entry (64 MiB).
-pub const MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
-/// Tighter decompression cap on shared string tables (16 MiB) to bound eager Xlsx::new heap use.
-pub const MAX_SHARED_STRINGS_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
-/// Hard cap on OOXML structural metadata XML entries such as workbook.xml and styles.xml (16 MiB).
+/// Decompression cap on shared string tables (32 MiB) to bound eager Xlsx::new/Xlsb::new heap use.
+pub const MAX_SHARED_STRINGS_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
+/// Hard cap on OOXML structural metadata entries such as workbook, styles, theme, and externalLinks (16 MiB).
 pub const MAX_OOXML_METADATA_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 /// Hard cap on OOXML relationship files (4 MiB).
 pub const MAX_OOXML_RELS_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
-/// Hard cap on total decompressed bytes inspected per preview request (128 MiB).
-pub const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard cap on total decompressed bytes across all eager-loaded OOXML metadata entries (64 MiB).
+pub const MAX_OOXML_EAGER_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard cap on streaming ODS content.xml decompression (512 MiB) so large multi-sheet workbooks
+/// truncate gracefully at 20,000 rows while multi-GiB deflate bombs remain bounded.
+pub const MAX_STREAMING_CONTENT_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 /// Hard cap on dense cells materialized across all sheets in legacy .xls workbooks.
 pub const MAX_XLS_CELLS: usize = 2_000_000;
+/// Maximum cells scanned past MAX_SPREADSHEET_ROWS when a sheet omits its <dimension> header.
+const MAX_POST_TRUNCATION_CELLS: u32 = 65_536;
 /// Maximum number of sheets listed in a preview response.
 pub const MAX_SPREADSHEET_SHEETS: usize = 64;
 /// Maximum previewable rows per sheet.
@@ -70,6 +70,7 @@ pub const MAX_SPREADSHEET_SINGLE_ROW_JSON_BYTES: usize = 512 * 1024;
 const MAX_SPREADSHEET_ACCUMULATED_BYTES: usize = MAX_SPREADSHEET_PAGE_BYTES * 2;
 /// Chunk quantum for CancellableCursor reads so blocking parsers observe cancellation promptly.
 const CANCELLABLE_READ_QUANTUM: usize = 16 * 1024;
+const SPREADSHEET_VERSION_TAG: &str = "spreadsheet-v1";
 
 const ZIP_LOCAL_HEADER_MAGIC: &[u8; 4] = b"PK\x03\x04";
 const ZIP_EMPTY_ARCHIVE_MAGIC: &[u8; 4] = b"PK\x05\x06";
@@ -113,7 +114,6 @@ pub struct SpreadsheetPreview {
     pub omitted_rows: u32,
     pub omitted_cols: u32,
     pub cells_truncated: bool,
-    pub has_more_rows: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,12 +143,6 @@ enum WorkbookFormat {
     Xlsb,
     Xls,
     Ods,
-}
-
-enum ExternalTarget {
-    Absent,
-    Unsupported { file_kind: FileKind },
-    Regular { canonical_path: PathBuf },
 }
 
 pub(super) enum ParseOutcome {
@@ -240,166 +234,23 @@ impl Directory {
         options: &SpreadsheetReadOptions,
         cancel: &AtomicBool,
     ) -> io::Result<SpreadsheetCapture> {
-        interrupted(cancel)?;
-        let (directory, name) = match self.file_parent(path, cancel) {
-            Ok(parent) => parent,
-            Err(reason) if reason.kind() == io::ErrorKind::NotFound => {
-                return Ok(SpreadsheetCapture::Absent);
-            }
-            Err(reason) => return Err(reason),
-        };
-        let name = name.as_os_str();
-        directory.validate_inner()?;
-        let target = directory.anchors.last().expect("file parent anchor");
-
-        let visible = match target.directory.symlink_metadata(name) {
-            Ok(value) => value,
-            Err(reason) if reason.kind() == io::ErrorKind::NotFound => {
-                directory.validate_inner()?;
-                return Ok(SpreadsheetCapture::Absent);
-            }
-            Err(reason) => return Err(reason),
-        };
-        let kind = cap_file_kind(&visible);
-        if kind != FileKind::File {
-            return Ok(SpreadsheetCapture::Unsupported { file_kind: kind });
-        }
-
-        let mut file = match target
-            .directory
-            .open_with(name, crate::workspace::options().read(true))
-        {
-            Ok(file) => file,
-            Err(reason) if reason.kind() == io::ErrorKind::NotFound => {
-                directory.validate_inner()?;
-                return Ok(SpreadsheetCapture::Absent);
-            }
-            Err(reason) => return Err(reason),
-        };
-        let before = file.metadata()?;
-        if !same_file(&before, &visible) {
-            return self.workspace_spreadsheet_changed(&directory, path, target, name, None);
-        }
-
-        let total_bytes = before.len();
-        let version = self.spreadsheet_version(&directory, path, &before)?;
-        if options
-            .expected_version
-            .as_deref()
-            .is_some_and(|expected| expected != version)
-        {
-            return Ok(SpreadsheetCapture::VersionMismatch {
-                current_version: version,
-                total_bytes,
-            });
-        }
-        if total_bytes > MAX_SPREADSHEET_FILE_BYTES {
-            return Ok(SpreadsheetCapture::TooLarge {
-                bytes: total_bytes,
-                max_bytes: MAX_SPREADSHEET_FILE_BYTES,
-            });
-        }
-
-        let Some(bytes) = read_exact_bounded(&mut file, total_bytes as usize, cancel)? else {
-            return self.workspace_spreadsheet_changed(
-                &directory,
-                path,
-                target,
-                name,
-                Some(&version),
-            );
-        };
-
-        interrupted(cancel)?;
-        let after = file.metadata()?;
-        let visible_after = match target.directory.symlink_metadata(name) {
-            Ok(value) => Some(value),
-            Err(reason) if reason.kind() == io::ErrorKind::NotFound => None,
-            Err(reason) => return Err(reason),
-        };
-        directory.validate_inner()?;
-        self.validate_inner()?;
-
-        let unchanged = visible_after.as_ref().is_some_and(|current| {
-            same_version(&before, &after).unwrap_or(false)
-                && same_version(&before, current).unwrap_or(false)
+        let captured = self.capture_workspace_file(
+            path,
+            SPREADSHEET_VERSION_TAG,
+            options.expected_version.as_deref(),
+            Some(MAX_SPREADSHEET_FILE_BYTES),
+            cancel,
+            |file, total_bytes| read_exact_bounded(file, total_bytes as usize, cancel),
+            || {},
+        )?;
+        let extension = path.bytes().ok().and_then(|raw| {
+            gix::path::from_bstring(raw)
+                .ok()?
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
         });
-        if !unchanged {
-            return self.workspace_spreadsheet_changed(
-                &directory,
-                path,
-                target,
-                name,
-                Some(&version),
-            );
-        }
-
-        let extension = Path::new(name)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(str::to_ascii_lowercase);
-        match parse_spreadsheet_bytes(&bytes, extension.as_deref(), &version, options, cancel)? {
-            ParseOutcome::Ready(preview) => Ok(SpreadsheetCapture::Ready(preview)),
-            ParseOutcome::Invalid(reason) => Ok(SpreadsheetCapture::Invalid {
-                reason,
-                bytes: total_bytes,
-            }),
-        }
-    }
-
-    fn workspace_spreadsheet_changed(
-        &self,
-        directory: &Self,
-        path: &WorkspacePath,
-        target: &Anchor,
-        name: &std::ffi::OsStr,
-        previous_version: Option<&str>,
-    ) -> io::Result<SpreadsheetCapture> {
-        let current = match target.directory.symlink_metadata(name) {
-            Ok(value) => value,
-            Err(reason) if reason.kind() == io::ErrorKind::NotFound => {
-                directory.validate_inner()?;
-                return Ok(SpreadsheetCapture::Absent);
-            }
-            Err(reason) => return Err(reason),
-        };
-        directory.validate_inner()?;
-        self.validate_inner()?;
-        let kind = cap_file_kind(&current);
-        if kind != FileKind::File {
-            return Ok(SpreadsheetCapture::Unsupported { file_kind: kind });
-        }
-        let total_bytes = current.len();
-        let current_version = self.spreadsheet_version(directory, path, &current)?;
-        if previous_version.is_some_and(|prev| prev == current_version) {
-            return Err(error("files_changed"));
-        }
-        Ok(SpreadsheetCapture::VersionMismatch {
-            current_version,
-            total_bytes,
-        })
-    }
-
-    fn spreadsheet_version(
-        &self,
-        directory: &Self,
-        path: &WorkspacePath,
-        metadata: &Metadata,
-    ) -> io::Result<String> {
-        Ok(content_digest(
-            &serde_json::to_vec(&(
-                "spreadsheet-v1",
-                self.directory_identity(),
-                directory.directory_identity(),
-                path,
-                metadata.dev(),
-                metadata.ino(),
-                metadata.len(),
-                time(metadata.created().ok()),
-                time(metadata.modified().ok()),
-            ))
-            .map_err(io::Error::other)?,
-        ))
+        finish_captured_spreadsheet(captured, extension.as_deref(), options, cancel)
     }
 }
 
@@ -408,92 +259,92 @@ fn capture_external_spreadsheet(
     options: &SpreadsheetReadOptions,
     cancel: &AtomicBool,
 ) -> io::Result<SpreadsheetCapture> {
-    interrupted(cancel)?;
-    if !path.is_absolute() {
-        return Err(error("files_invalid_path"));
-    }
-    let target_path = match inspect_external_target(path)? {
-        ExternalTarget::Absent => return Ok(SpreadsheetCapture::Absent),
-        ExternalTarget::Unsupported { file_kind } => {
-            return Ok(SpreadsheetCapture::Unsupported { file_kind });
-        }
-        ExternalTarget::Regular { canonical_path } => canonical_path,
-    };
-
-    let mut open_options = std::fs::OpenOptions::new();
-    open_options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        open_options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    let mut file = match open_options.open(&target_path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(SpreadsheetCapture::Absent),
-        #[cfg(unix)]
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return external_spreadsheet_changed(path, None);
-        }
-        Err(err) => return Err(err),
-    };
-    let before = file.metadata()?;
-    if !before.is_file() {
-        return Ok(SpreadsheetCapture::Unsupported {
-            file_kind: if before.is_dir() {
-                FileKind::Directory
-            } else {
-                FileKind::Other
-            },
-        });
-    }
-
-    let total_bytes = before.len();
-    let version = external_spreadsheet_version(&target_path, &before)?;
-    if options
-        .expected_version
-        .as_deref()
-        .is_some_and(|expected| expected != version)
-    {
-        return Ok(SpreadsheetCapture::VersionMismatch {
-            current_version: version,
+    let captured = capture_external_file(
+        path,
+        SPREADSHEET_VERSION_TAG,
+        options.expected_version.as_deref(),
+        Some(MAX_SPREADSHEET_FILE_BYTES),
+        cancel,
+        |file, total_bytes, target_path| {
+            let Some(bytes) = read_exact_bounded(file, total_bytes as usize, cancel)? else {
+                return Ok(None);
+            };
+            let ext = target_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            Ok(Some((bytes, ext)))
+        },
+        || {},
+    )?;
+    match captured {
+        CapturedFile::Ready {
+            value: (bytes, ext),
+            version,
             total_bytes,
-        });
-    }
-    if total_bytes > MAX_SPREADSHEET_FILE_BYTES {
-        return Ok(SpreadsheetCapture::TooLarge {
-            bytes: total_bytes,
-            max_bytes: MAX_SPREADSHEET_FILE_BYTES,
-        });
-    }
-
-    let Some(bytes) = read_exact_bounded(&mut file, total_bytes as usize, cancel)? else {
-        return external_spreadsheet_changed(path, Some(&version));
-    };
-
-    interrupted(cancel)?;
-    let after = file.metadata()?;
-    let current_target = inspect_external_target(path)?;
-    let path_unchanged = match &current_target {
-        ExternalTarget::Regular { canonical_path } if canonical_path == &target_path => {
-            match std::fs::symlink_metadata(canonical_path) {
-                Ok(current_meta) => {
-                    same_std_version(&before, &after) && same_std_version(&before, &current_meta)
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-                Err(err) => return Err(err),
-            }
+        } => parse_captured_bytes(
+            &bytes,
+            ext.as_deref(),
+            &version,
+            total_bytes,
+            options,
+            cancel,
+        ),
+        CapturedFile::VersionMismatch {
+            current_version,
+            total_bytes,
+        } => Ok(SpreadsheetCapture::VersionMismatch {
+            current_version,
+            total_bytes,
+        }),
+        CapturedFile::TooLarge { bytes, max_bytes } => {
+            Ok(SpreadsheetCapture::TooLarge { bytes, max_bytes })
         }
-        _ => false,
-    };
-    if !path_unchanged {
-        return external_spreadsheet_changed(path, Some(&version));
+        CapturedFile::Absent => Ok(SpreadsheetCapture::Absent),
+        CapturedFile::Unsupported { file_kind } => {
+            Ok(SpreadsheetCapture::Unsupported { file_kind })
+        }
     }
+}
 
-    let extension = target_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase);
-    match parse_spreadsheet_bytes(&bytes, extension.as_deref(), &version, options, cancel)? {
+fn finish_captured_spreadsheet(
+    captured: CapturedFile<Vec<u8>>,
+    extension: Option<&str>,
+    options: &SpreadsheetReadOptions,
+    cancel: &AtomicBool,
+) -> io::Result<SpreadsheetCapture> {
+    match captured {
+        CapturedFile::Ready {
+            value: bytes,
+            version,
+            total_bytes,
+        } => parse_captured_bytes(&bytes, extension, &version, total_bytes, options, cancel),
+        CapturedFile::VersionMismatch {
+            current_version,
+            total_bytes,
+        } => Ok(SpreadsheetCapture::VersionMismatch {
+            current_version,
+            total_bytes,
+        }),
+        CapturedFile::TooLarge { bytes, max_bytes } => {
+            Ok(SpreadsheetCapture::TooLarge { bytes, max_bytes })
+        }
+        CapturedFile::Absent => Ok(SpreadsheetCapture::Absent),
+        CapturedFile::Unsupported { file_kind } => {
+            Ok(SpreadsheetCapture::Unsupported { file_kind })
+        }
+    }
+}
+
+fn parse_captured_bytes(
+    bytes: &[u8],
+    extension: Option<&str>,
+    version: &str,
+    total_bytes: u64,
+    options: &SpreadsheetReadOptions,
+    cancel: &AtomicBool,
+) -> io::Result<SpreadsheetCapture> {
+    match parse_spreadsheet_bytes(bytes, extension, version, options, cancel)? {
         ParseOutcome::Ready(preview) => Ok(SpreadsheetCapture::Ready(preview)),
         ParseOutcome::Invalid(reason) => Ok(SpreadsheetCapture::Invalid {
             reason,
@@ -600,16 +451,32 @@ fn is_zip_container(bytes: &[u8]) -> bool {
             || bytes.starts_with(ZIP_SPANNED_ARCHIVE_MAGIC))
 }
 
-/// Unconditionally validate OOXML (.xlsx/.xlsb) ZIP containers before invoking calamine.
+/// Normalize a ZIP entry path identically to calamine's ZipPathCache
+/// (ASCII lowercase with backslash mapped to forward slash) so validation and calamine
+/// always resolve to the exact same entry.
+pub(super) fn normalize_zip_path(raw: &[u8]) -> Vec<u8> {
+    raw.iter()
+        .map(|&byte| match byte {
+            b'\\' => b'/',
+            _ => byte.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn zip_basename(norm_path: &[u8]) -> &[u8] {
+    norm_path.rsplit(|&b| b == b'/').next().unwrap_or(norm_path)
+}
+
+/// Validate OOXML (.xlsx/.xlsb) ZIP containers before invoking calamine.
 ///
-/// - Rejects SFX / non-zero-offset ZIP preambles so attackers cannot bypass ZIP checks.
-/// - Bounds total ZIP entry count and header-declared sizes across the entire central directory.
-/// - Streams and enforces strict real-decompression limits on every entry calamine will read
-///   (rels, workbook, styles, sharedStrings <= 16 MiB, and the active worksheet <= 64 MiB),
-///   skipping unreferenced media assets and inactive sheets on pagination.
+/// - Rejects SFX / non-zero-offset ZIP preambles and excessive entry counts.
+/// - Rejects encrypted entries and normalized duplicate entry names (preventing ZipPathCache
+///   last-wins / backslash-separator shadowing).
+/// - Stream-verifies ONLY the eager metadata / sharedStrings entries that Xlsx::new / Xlsb::new
+///   load into RAM, skipping xl/media/* and streaming worksheet entries so legitimate large sheets
+///   (> 64 MiB XML) truncate gracefully without double decompression on every page scroll.
 fn validate_ooxml_zip_bounds(
     bytes: &[u8],
-    requested_sheet: Option<&str>,
     is_xlsb: bool,
     cancel: &AtomicBool,
 ) -> io::Result<Option<SpreadsheetInvalidReason>> {
@@ -624,7 +491,7 @@ fn validate_ooxml_zip_bounds(
         return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
     }
 
-    let mut entry_names = Vec::with_capacity(archive.len());
+    let mut index_by_norm: HashMap<Vec<u8>, usize> = HashMap::with_capacity(archive.len());
     for idx in 0..archive.len() {
         interrupted(cancel)?;
         let entry = match archive.by_index_raw(idx) {
@@ -637,266 +504,162 @@ fn validate_ooxml_zip_bounds(
         if entry.encrypted() {
             return Ok(Some(SpreadsheetInvalidReason::PasswordProtected));
         }
-        let Ok(raw_name) = entry.name() else {
-            return Ok(Some(SpreadsheetInvalidReason::Corrupted));
-        };
-        let name = raw_name.into_owned();
-        let entry_cap = if name.to_ascii_lowercase().contains("sharedstrings") {
-            MAX_SHARED_STRINGS_UNCOMPRESSED_BYTES
-        } else {
-            MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES
-        };
-        if entry.size() > entry_cap {
+        let norm = normalize_zip_path(entry.name_raw());
+        if index_by_norm.insert(norm, idx).is_some() {
             return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
         }
-        entry_names.push(name);
     }
 
-    let mut total_uncompressed: u64 = 0;
-    let mut verified_entries: HashSet<String> = HashSet::new();
+    let mut total_eager: u64 = 0;
+    let mut verified_indices: HashSet<usize> = HashSet::new();
+    let mut eager_targets: Vec<(usize, u64)> = Vec::new();
 
-    // 1. Locate officeDocument via _rels/.rels for XLSX.
-    // calamine::Xlsb hardcodes xl/workbook.bin and ignores _rels/.rels, so skip redirection for XLSB.
-    let mut workbook_path = if is_xlsb {
-        "xl/workbook.bin".to_owned()
-    } else {
-        "xl/workbook.xml".to_owned()
-    };
-    if !is_xlsb
-        && let Some(root_rels_name) = find_zip_entry_case_insensitive(&entry_names, "_rels/.rels")
-    {
-        let root_rels_bytes = match read_and_verify_zip_entry(
-            &mut archive,
-            &root_rels_name,
-            MAX_OOXML_RELS_ENTRY_BYTES,
-            &mut total_uncompressed,
-            &mut verified_entries,
-            cancel,
-        )? {
-            Ok(data) => data,
-            Err(reason) => return Ok(Some(reason)),
-        };
-        if let Some(target) = parse_rels_for_office_document(&root_rels_bytes) {
-            workbook_path = normalize_zip_path("", &target);
-        }
-    }
-
-    // 2. Read & verify workbook entry (workbook.xml or workbook.bin).
-    let workbook_entry = find_zip_entry_case_insensitive(&entry_names, &workbook_path);
-    let mut workbook_xml_bytes: Option<Vec<u8>> = None;
-    if let Some(wb_name) = workbook_entry.as_deref() {
-        if is_xlsb {
-            if let Some(reason) = stream_verify_zip_entry(
-                &mut archive,
-                wb_name,
-                MAX_OOXML_METADATA_ENTRY_BYTES,
-                &mut total_uncompressed,
-                &mut verified_entries,
-                cancel,
-            )? {
-                return Ok(Some(reason));
-            }
-        } else {
-            match read_and_verify_zip_entry(
-                &mut archive,
-                wb_name,
-                MAX_OOXML_METADATA_ENTRY_BYTES,
-                &mut total_uncompressed,
-                &mut verified_entries,
-                cancel,
-            )? {
-                Ok(data) => workbook_xml_bytes = Some(data),
-                Err(reason) => return Ok(Some(reason)),
-            }
-        }
-    }
-
-    // 3. Parse workbook relationships so even renamed/relocated sharedStrings/styles/theme/externalLinks/worksheets are verified.
-    let (wb_dir, wb_file) = split_zip_dir_and_file(&workbook_path);
-    let wb_rels_path = if wb_dir.is_empty() {
-        format!("_rels/{wb_file}.rels")
-    } else {
-        format!("{wb_dir}_rels/{wb_file}.rels")
-    };
-
-    let mut rels_map: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut shared_strings_paths: Vec<String> = Vec::new();
-    let mut metadata_paths: Vec<String> = Vec::new();
-    let mut worksheet_paths: Vec<String> = Vec::new();
-
-    if let Some(rels_name) = find_zip_entry_case_insensitive(&entry_names, &wb_rels_path) {
-        let rels_bytes = match read_and_verify_zip_entry(
-            &mut archive,
-            &rels_name,
-            MAX_OOXML_RELS_ENTRY_BYTES,
-            &mut total_uncompressed,
-            &mut verified_entries,
-            cancel,
-        )? {
-            Ok(data) => data,
-            Err(reason) => return Ok(Some(reason)),
-        };
-        for (id, rel_type, target) in parse_ooxml_relationships(&rels_bytes) {
-            let resolved = normalize_zip_path(wb_dir, &target);
-            let lower_type = rel_type.to_ascii_lowercase();
-            let lower_target = target.trim_start_matches('/').to_ascii_lowercase();
-            if lower_type.contains("sharedstrings") {
-                shared_strings_paths.push(resolved.clone());
-            } else if lower_type.contains("styles")
-                || lower_type.contains("theme")
-                || (is_xlsb
-                    && (lower_target.starts_with("externallinks/")
-                        || lower_type.contains("externallink")))
-            {
-                metadata_paths.push(resolved.clone());
-            } else if lower_type.contains("worksheet") {
-                worksheet_paths.push(resolved.clone());
-            }
-            rels_map.insert(id, (rel_type, resolved));
-        }
-    }
-
-    // Also include default paths calamine probes directly (including XLSX theme/theme1.xml).
-    for default_sst in [
-        format!("{wb_dir}sharedStrings.xml"),
-        format!("{wb_dir}sharedStrings.bin"),
-    ] {
-        if !shared_strings_paths
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&default_sst))
-        {
-            shared_strings_paths.push(default_sst);
-        }
-    }
-    let mut default_metadata = vec![format!("{wb_dir}styles.xml"), format!("{wb_dir}styles.bin")];
-    if !is_xlsb {
-        default_metadata.push(format!("{wb_dir}theme/theme1.xml"));
-    }
-    for default_meta in default_metadata {
-        if !metadata_paths
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&default_meta))
-        {
-            metadata_paths.push(default_meta);
-        }
-    }
-
-    for sst_path in &shared_strings_paths {
-        if let Some(actual) = find_zip_entry_case_insensitive(&entry_names, sst_path)
-            && let Some(reason) = stream_verify_zip_entry(
-                &mut archive,
-                &actual,
+    if is_xlsb {
+        // calamine::Xlsb::new ignores _rels/.rels and opens fixed paths + xl/externalLinks/*.
+        for (path, cap) in [
+            (
+                b"xl/sharedstrings.bin".as_slice(),
                 MAX_SHARED_STRINGS_UNCOMPRESSED_BYTES,
-                &mut total_uncompressed,
-                &mut verified_entries,
-                cancel,
-            )?
-        {
-            return Ok(Some(reason));
-        }
-    }
-    for meta_path in &metadata_paths {
-        if let Some(actual) = find_zip_entry_case_insensitive(&entry_names, meta_path)
-            && let Some(reason) = stream_verify_zip_entry(
-                &mut archive,
-                &actual,
+            ),
+            (b"xl/styles.bin".as_slice(), MAX_OOXML_METADATA_ENTRY_BYTES),
+            (
+                b"xl/_rels/workbook.bin.rels".as_slice(),
+                MAX_OOXML_RELS_ENTRY_BYTES,
+            ),
+            (
+                b"xl/workbook.bin".as_slice(),
                 MAX_OOXML_METADATA_ENTRY_BYTES,
-                &mut total_uncompressed,
-                &mut verified_entries,
+            ),
+        ] {
+            if let Some(&idx) = index_by_norm.get(path) {
+                eager_targets.push((idx, cap));
+            }
+        }
+        for (norm, &idx) in &index_by_norm {
+            if norm.starts_with(b"xl/externallinks/") {
+                eager_targets.push((idx, MAX_OOXML_METADATA_ENTRY_BYTES));
+            }
+        }
+    } else {
+        // For XLSX, inspect _rels/.rels first only to catch any custom officeDocument filename.
+        let mut custom_office_doc: Option<Vec<u8>> = None;
+        if let Some(&rels_idx) = index_by_norm.get(b"_rels/.rels".as_slice()) {
+            verified_indices.insert(rels_idx);
+            match read_and_verify_zip_entry_by_index(
+                &mut archive,
+                rels_idx,
+                MAX_OOXML_RELS_ENTRY_BYTES,
+                &mut total_eager,
                 cancel,
-            )?
+            )? {
+                ZipEntryRead::Bytes(rels_bytes) => {
+                    custom_office_doc = parse_rels_for_office_document(&rels_bytes);
+                }
+                ZipEntryRead::Invalid(reason) => return Ok(Some(reason)),
+            }
+        }
+
+        for (norm, &idx) in &index_by_norm {
+            if verified_indices.contains(&idx) {
+                continue;
+            }
+            let base = zip_basename(norm);
+            let cap = if norm.ends_with(b".rels") {
+                Some(MAX_OOXML_RELS_ENTRY_BYTES)
+            } else if base == b"sharedstrings.xml" {
+                Some(MAX_SHARED_STRINGS_UNCOMPRESSED_BYTES)
+            } else if matches!(base, b"styles.xml" | b"theme1.xml" | b"workbook.xml")
+                || custom_office_doc.as_deref() == Some(norm.as_slice())
+            {
+                Some(MAX_OOXML_METADATA_ENTRY_BYTES)
+            } else {
+                None
+            };
+            if let Some(limit) = cap {
+                eager_targets.push((idx, limit));
+            }
+        }
+    }
+
+    eager_targets.sort_unstable_by_key(|&(idx, _)| idx);
+    for (idx, cap) in eager_targets {
+        if !verified_indices.insert(idx) {
+            continue;
+        }
+        if let Some(reason) =
+            stream_verify_zip_entry_by_index(&mut archive, idx, cap, &mut total_eager, cancel)?
         {
             return Ok(Some(reason));
-        }
-    }
-
-    // 4. Verify the target worksheet entry (for XLSX, only the selected sheet; for XLSB, worksheet entries).
-    let mut verified_target_sheet = false;
-    if !is_xlsb && let Some(wb_bytes) = workbook_xml_bytes.as_deref() {
-        let wb_sheets = parse_workbook_xml_sheets(wb_bytes);
-        if !wb_sheets.is_empty() {
-            let names: Vec<String> = wb_sheets.iter().map(|(name, _)| name.clone()).collect();
-            if let Some((_, _, _, _, active_idx)) = select_sheet(names, requested_sheet)
-                && let Some((_, rid)) = wb_sheets.get(active_idx as usize)
-                && let Some((_, target_path)) = rels_map.get(rid)
-                && let Some(actual) = find_zip_entry_case_insensitive(&entry_names, target_path)
-            {
-                if let Some(reason) = stream_verify_zip_entry(
-                    &mut archive,
-                    &actual,
-                    MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES,
-                    &mut total_uncompressed,
-                    &mut verified_entries,
-                    cancel,
-                )? {
-                    return Ok(Some(reason));
-                }
-                verified_target_sheet = true;
-            }
-        }
-    }
-
-    if !verified_target_sheet {
-        if !worksheet_paths.is_empty() {
-            for ws_path in &worksheet_paths {
-                if let Some(actual) = find_zip_entry_case_insensitive(&entry_names, ws_path)
-                    && let Some(reason) = stream_verify_zip_entry(
-                        &mut archive,
-                        &actual,
-                        MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES,
-                        &mut total_uncompressed,
-                        &mut verified_entries,
-                        cancel,
-                    )?
-                {
-                    return Ok(Some(reason));
-                }
-            }
-        } else {
-            // Fallback when relationships are missing or non-standard: verify all non-media entries.
-            for name in &entry_names {
-                let lower = name.to_ascii_lowercase();
-                if lower.starts_with("xl/media/") || lower.contains("/media/") {
-                    continue;
-                }
-                let cap = if lower.contains("sharedstrings") {
-                    MAX_SHARED_STRINGS_UNCOMPRESSED_BYTES
-                } else {
-                    MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES
-                };
-                if let Some(reason) = stream_verify_zip_entry(
-                    &mut archive,
-                    name,
-                    cap,
-                    &mut total_uncompressed,
-                    &mut verified_entries,
-                    cancel,
-                )? {
-                    return Ok(Some(reason));
-                }
-            }
         }
     }
 
     Ok(None)
 }
 
-fn stream_verify_zip_entry(
+enum ZipEntryRead {
+    Bytes(Vec<u8>),
+    Invalid(SpreadsheetInvalidReason),
+}
+
+fn read_and_verify_zip_entry_by_index(
     archive: &mut zip::ZipArchive<CancellableCursor<'_>>,
-    name: &str,
-    max_entry_bytes: u64,
-    total_uncompressed: &mut u64,
-    verified_entries: &mut HashSet<String>,
+    idx: usize,
+    entry_cap: u64,
+    total_eager: &mut u64,
+    cancel: &AtomicBool,
+) -> io::Result<ZipEntryRead> {
+    let mut entry = match archive.by_index(idx) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::UnsupportedArchive(_)) => {
+            return Ok(ZipEntryRead::Invalid(
+                SpreadsheetInvalidReason::PasswordProtected,
+            ));
+        }
+        Err(_) => {
+            interrupted(cancel)?;
+            return Ok(ZipEntryRead::Invalid(SpreadsheetInvalidReason::Corrupted));
+        }
+    };
+    if entry.size() > entry_cap {
+        return Ok(ZipEntryRead::Invalid(
+            SpreadsheetInvalidReason::UnsafeArchive,
+        ));
+    }
+    let mut out = Vec::with_capacity((entry.size() as usize).min(64 * 1024));
+    let mut buf = [0_u8; 16 * 1024];
+    let mut entry_bytes: u64 = 0;
+    loop {
+        interrupted(cancel)?;
+        let n = match entry.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                interrupted(cancel)?;
+                return Ok(ZipEntryRead::Invalid(SpreadsheetInvalidReason::Corrupted));
+            }
+        };
+        entry_bytes = entry_bytes.saturating_add(n as u64);
+        *total_eager = total_eager.saturating_add(n as u64);
+        if entry_bytes > entry_cap || *total_eager > MAX_OOXML_EAGER_TOTAL_BYTES {
+            return Ok(ZipEntryRead::Invalid(
+                SpreadsheetInvalidReason::UnsafeArchive,
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(ZipEntryRead::Bytes(out))
+}
+
+fn stream_verify_zip_entry_by_index(
+    archive: &mut zip::ZipArchive<CancellableCursor<'_>>,
+    idx: usize,
+    entry_cap: u64,
+    total_eager: &mut u64,
     cancel: &AtomicBool,
 ) -> io::Result<Option<SpreadsheetInvalidReason>> {
-    if !verified_entries.insert(name.to_owned()) {
-        return Ok(None);
-    }
-    let mut entry = match archive.by_name(name) {
+    let mut entry = match archive.by_index(idx) {
         Ok(entry) => entry,
-        Err(zip::result::ZipError::UnsupportedArchive(msg))
-            if msg.to_ascii_lowercase().contains("password") =>
-        {
+        Err(zip::result::ZipError::UnsupportedArchive(_)) => {
             return Ok(Some(SpreadsheetInvalidReason::PasswordProtected));
         }
         Err(_) => {
@@ -904,197 +667,66 @@ fn stream_verify_zip_entry(
             return Ok(Some(SpreadsheetInvalidReason::Corrupted));
         }
     };
-    if entry.encrypted() {
-        return Ok(Some(SpreadsheetInvalidReason::PasswordProtected));
-    }
-    if entry.size() > max_entry_bytes {
+    if entry.size() > entry_cap {
         return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
     }
-    let mut scratch = [0_u8; 8192];
+    let mut buf = [0_u8; 16 * 1024];
     let mut entry_bytes: u64 = 0;
     loop {
         interrupted(cancel)?;
-        let count = match entry.read(&mut scratch) {
+        let n = match entry.read(&mut buf) {
+            Ok(0) => break,
             Ok(n) => n,
             Err(_) => {
                 interrupted(cancel)?;
                 return Ok(Some(SpreadsheetInvalidReason::Corrupted));
             }
         };
-        if count == 0 {
-            break;
-        }
-        entry_bytes = entry_bytes.saturating_add(count as u64);
-        *total_uncompressed = total_uncompressed.saturating_add(count as u64);
-        if entry_bytes > max_entry_bytes || *total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
+        entry_bytes = entry_bytes.saturating_add(n as u64);
+        *total_eager = total_eager.saturating_add(n as u64);
+        if entry_bytes > entry_cap || *total_eager > MAX_OOXML_EAGER_TOTAL_BYTES {
             return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
         }
     }
     Ok(None)
 }
 
-fn read_and_verify_zip_entry(
-    archive: &mut zip::ZipArchive<CancellableCursor<'_>>,
-    name: &str,
-    max_entry_bytes: u64,
-    total_uncompressed: &mut u64,
-    verified_entries: &mut HashSet<String>,
-    cancel: &AtomicBool,
-) -> io::Result<Result<Vec<u8>, SpreadsheetInvalidReason>> {
-    verified_entries.insert(name.to_owned());
-    let mut entry = match archive.by_name(name) {
-        Ok(entry) => entry,
-        Err(zip::result::ZipError::UnsupportedArchive(msg))
-            if msg.to_ascii_lowercase().contains("password") =>
-        {
-            return Ok(Err(SpreadsheetInvalidReason::PasswordProtected));
-        }
-        Err(_) => {
-            interrupted(cancel)?;
-            return Ok(Err(SpreadsheetInvalidReason::Corrupted));
-        }
-    };
-    if entry.encrypted() {
-        return Ok(Err(SpreadsheetInvalidReason::PasswordProtected));
-    }
-    if entry.size() > max_entry_bytes {
-        return Ok(Err(SpreadsheetInvalidReason::UnsafeArchive));
-    }
-    let mut out = Vec::with_capacity((entry.size() as usize).min(64 * 1024));
-    let mut scratch = [0_u8; 8192];
-    loop {
-        interrupted(cancel)?;
-        let count = match entry.read(&mut scratch) {
-            Ok(n) => n,
-            Err(_) => {
-                interrupted(cancel)?;
-                return Ok(Err(SpreadsheetInvalidReason::Corrupted));
-            }
-        };
-        if count == 0 {
-            break;
-        }
-        let next_len = (out.len() as u64).saturating_add(count as u64);
-        *total_uncompressed = total_uncompressed.saturating_add(count as u64);
-        if next_len > max_entry_bytes || *total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
-            return Ok(Err(SpreadsheetInvalidReason::UnsafeArchive));
-        }
-        out.extend_from_slice(&scratch[..count]);
-    }
-    Ok(Ok(out))
-}
-
-fn find_zip_entry_case_insensitive(entries: &[String], wanted: &str) -> Option<String> {
-    let normalized = wanted.trim_start_matches('/');
-    entries
-        .iter()
-        .find(|name| name.eq_ignore_ascii_case(normalized))
-        .cloned()
-}
-
-fn split_zip_dir_and_file(path: &str) -> (&str, &str) {
-    match path.rfind('/') {
-        Some(idx) => (&path[..=idx], &path[idx + 1..]),
-        None => ("", path),
-    }
-}
-
-fn normalize_zip_path(base_dir: &str, target: &str) -> String {
-    let raw = target.replace('\\', "/");
-    let combined = if let Some(abs) = raw.strip_prefix('/') {
-        abs.to_owned()
-    } else {
-        format!("{base_dir}{raw}")
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in combined.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    parts.join("/")
-}
-
-fn parse_rels_for_office_document(xml: &[u8]) -> Option<String> {
-    // Match calamine::Xlsx::read_package_relationships by taking the last matching officeDocument target.
-    let mut last_target = None;
-    for (_, rel_type, target) in parse_ooxml_relationships(xml) {
-        if rel_type
-            .to_ascii_lowercase()
-            .ends_with("/relationships/officedocument")
-        {
-            last_target = Some(target);
-        }
-    }
-    last_target
-}
-
-fn parse_ooxml_relationships(xml: &[u8]) -> Vec<(String, String, String)> {
+/// Match calamine::Xlsx::read_package_relationships semantics: scan all <Relationship>
+/// entries and keep the LAST target whose Type ends with /relationships/officeDocument.
+fn parse_rels_for_office_document(xml: &[u8]) -> Option<Vec<u8>> {
     let mut reader = XmlReader::from_reader(BufReader::new(xml));
     let mut buf = Vec::with_capacity(512);
-    let mut rels = Vec::new();
+    let mut office_doc = None;
     loop {
         buf.clear();
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+            Ok(Event::Empty(e)) | Ok(Event::Start(e))
                 if e.local_name().as_ref() == "Relationship" =>
             {
-                let mut id = None;
                 let mut rel_type = None;
                 let mut target = None;
                 for attr in e.attributes().flatten() {
-                    if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::default()) {
-                        match attr.key.local_name().as_ref() {
-                            "Id" => id = Some(val.into_owned()),
-                            "Type" => rel_type = Some(val.into_owned()),
-                            "Target" => target = Some(val.into_owned()),
-                            _ => {}
-                        }
+                    let key = attr.key.as_ref();
+                    if key == "Type" {
+                        rel_type = Some(attr.value.into_owned());
+                    } else if key == "Target" {
+                        target = Some(attr.value.into_owned());
                     }
                 }
-                if let (Some(id), Some(rel_type), Some(target)) = (id, rel_type, target) {
-                    rels.push((id, rel_type, target));
+                if let (Some(ty), Some(tgt)) = (rel_type, target)
+                    && ty
+                        .to_ascii_lowercase()
+                        .ends_with("/relationships/officedocument")
+                {
+                    let trimmed = tgt.trim_start_matches(['/', '\\']);
+                    office_doc = Some(normalize_zip_path(trimmed.as_bytes()));
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
-            Ok(_) => {}
+            _ => {}
         }
     }
-    rels
-}
-
-fn parse_workbook_xml_sheets(xml: &[u8]) -> Vec<(String, String)> {
-    let mut reader = XmlReader::from_reader(BufReader::new(xml));
-    let mut buf = Vec::with_capacity(512);
-    let mut sheets = Vec::new();
-    loop {
-        buf.clear();
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == "sheet" => {
-                let mut name = None;
-                let mut rid = None;
-                for attr in e.attributes().flatten() {
-                    if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::default()) {
-                        match attr.key.local_name().as_ref() {
-                            "name" => name = Some(val.into_owned()),
-                            "id" => rid = Some(val.into_owned()),
-                            _ => {}
-                        }
-                    }
-                }
-                if let (Some(name), Some(rid)) = (name, rid) {
-                    sheets.push((name, rid));
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(_) => {}
-        }
-    }
-    sheets
+    office_doc
 }
 
 fn parse_with_format(
@@ -1108,8 +740,7 @@ fn parse_with_format(
     match format {
         WorkbookFormat::Xlsx => {
             if !bytes.starts_with(OLE2_MAGIC)
-                && let Some(reason) =
-                    validate_ooxml_zip_bounds(bytes, options.sheet.as_deref(), false, cancel)?
+                && let Some(reason) = validate_ooxml_zip_bounds(bytes, false, cancel)?
             {
                 return Ok(ParseOutcome::Invalid(reason));
             }
@@ -1160,8 +791,10 @@ fn parse_with_format(
                 }
             };
 
+            let declared_dims = reader.dimensions();
             let mut acc = StreamingSheetAccumulator::new(options.row_offset, options.row_limit);
             let mut scanned = 0_u32;
+            let mut post_truncation_cells = 0_u32;
             loop {
                 if scanned & 0x03FF == 0 {
                     interrupted(cancel)?;
@@ -1170,7 +803,18 @@ fn parse_with_format(
                 match reader.next_cell() {
                     Ok(Some(cell)) => {
                         let (row, col) = cell.get_position();
-                        acc.push_data_ref(row, col, cell.get_value());
+                        let value = cell.get_value();
+                        acc.push_data_ref(row, col, value);
+                        if !matches!(value, DataRef::Empty) && row >= MAX_SPREADSHEET_ROWS {
+                            if declared_dims.end.0 >= row {
+                                acc.note_declared_max_row(declared_dims.end.0);
+                                break;
+                            }
+                            post_truncation_cells = post_truncation_cells.saturating_add(1);
+                            if post_truncation_cells >= MAX_POST_TRUNCATION_CELLS {
+                                break;
+                            }
+                        }
                     }
                     Ok(None) => break,
                     Err(_) => {
@@ -1191,8 +835,7 @@ fn parse_with_format(
         }
         WorkbookFormat::Xlsb => {
             if !bytes.starts_with(OLE2_MAGIC)
-                && let Some(reason) =
-                    validate_ooxml_zip_bounds(bytes, options.sheet.as_deref(), true, cancel)?
+                && let Some(reason) = validate_ooxml_zip_bounds(bytes, true, cancel)?
             {
                 return Ok(ParseOutcome::Invalid(reason));
             }
@@ -1230,8 +873,10 @@ fn parse_with_format(
                     return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
                 }
             };
+            let declared_dims = reader.dimensions();
             let mut acc = StreamingSheetAccumulator::new(options.row_offset, options.row_limit);
             let mut scanned = 0_u32;
+            let mut post_truncation_cells = 0_u32;
             loop {
                 if scanned & 0x03FF == 0 {
                     interrupted(cancel)?;
@@ -1240,7 +885,18 @@ fn parse_with_format(
                 match reader.next_cell() {
                     Ok(Some(cell)) => {
                         let (row, col) = cell.get_position();
-                        acc.push_data_ref(row, col, cell.get_value());
+                        let value = cell.get_value();
+                        acc.push_data_ref(row, col, value);
+                        if !matches!(value, DataRef::Empty) && row >= MAX_SPREADSHEET_ROWS {
+                            if declared_dims.end.0 >= row {
+                                acc.note_declared_max_row(declared_dims.end.0);
+                                break;
+                            }
+                            post_truncation_cells = post_truncation_cells.saturating_add(1);
+                            if post_truncation_cells >= MAX_POST_TRUNCATION_CELLS {
+                                break;
+                            }
+                        }
                     }
                     Ok(None) => break,
                     Err(_) => {
@@ -1373,7 +1029,6 @@ pub(super) fn empty_workbook_preview(
         omitted_rows: 0,
         omitted_cols: 0,
         cells_truncated: false,
-        has_more_rows: false,
     }
 }
 
@@ -1406,7 +1061,6 @@ fn empty_sheet_preview(
         omitted_rows: 0,
         omitted_cols: 0,
         cells_truncated: false,
-        has_more_rows: false,
     }
 }
 
@@ -1440,6 +1094,15 @@ impl StreamingSheetAccumulator {
             max_col_overall: None,
             cells_truncated: false,
         }
+    }
+
+    /// Record a declared sheet max row (from <dimension> / BrtWsDim) only after streaming
+    /// confirms real cells exist at or past MAX_SPREADSHEET_ROWS.
+    pub(super) fn note_declared_max_row(&mut self, max_row: u32) {
+        self.max_row_overall = Some(
+            self.max_row_overall
+                .map_or(max_row, |prev| prev.max(max_row)),
+        );
     }
 
     pub(super) fn push_data_ref(&mut self, row: u32, col: u32, value: &DataRef<'_>) {
@@ -1683,9 +1346,6 @@ impl StreamingSheetAccumulator {
             }
         }
 
-        let delivered_end = self.row_offset.saturating_add(rows.len() as u32);
-        let has_more_rows = delivered_end < total_rows;
-
         SpreadsheetPreview {
             version: version.to_owned(),
             file_bytes,
@@ -1704,7 +1364,6 @@ impl StreamingSheetAccumulator {
             omitted_rows,
             omitted_cols,
             cells_truncated: self.cells_truncated,
-            has_more_rows,
         }
     }
 }
@@ -2001,184 +1660,6 @@ pub(super) fn format_iso_datetime(raw: &str) -> String {
         return format!("{} {}", &trimmed[..10], &trimmed[11..]);
     }
     trimmed.to_owned()
-}
-
-fn cap_file_kind(meta: &Metadata) -> FileKind {
-    if meta.file_type().is_symlink() {
-        FileKind::Symlink
-    } else if meta.is_dir() {
-        FileKind::Directory
-    } else if meta.is_file() {
-        FileKind::File
-    } else {
-        FileKind::Other
-    }
-}
-
-fn read_exact_bounded<R: Read>(
-    reader: &mut R,
-    len: usize,
-    cancel: &AtomicBool,
-) -> io::Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::with_capacity(len.min(1024 * 1024));
-    let mut buffer = [0_u8; 8192];
-    let mut limited = reader.take(len as u64);
-    while limited.limit() != 0 {
-        interrupted(cancel)?;
-        let count = match limited.read(&mut buffer) {
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        if count == 0 {
-            return Ok(None);
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-    }
-    Ok(Some(bytes))
-}
-
-fn inspect_external_target(path: &Path) -> io::Result<ExternalTarget> {
-    let link_meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ExternalTarget::Absent),
-        Err(err) => return Err(err),
-    };
-    if link_meta.file_type().is_symlink() {
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.is_dir() => Ok(ExternalTarget::Unsupported {
-                file_kind: FileKind::Directory,
-            }),
-            Ok(meta) if meta.is_file() => match dunce::canonicalize(path) {
-                Ok(canonical_path) => Ok(ExternalTarget::Regular { canonical_path }),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    Ok(ExternalTarget::Unsupported {
-                        file_kind: FileKind::Symlink,
-                    })
-                }
-                Err(err) => Err(err),
-            },
-            Ok(_) => Ok(ExternalTarget::Unsupported {
-                file_kind: FileKind::Other,
-            }),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ExternalTarget::Unsupported {
-                file_kind: FileKind::Symlink,
-            }),
-            Err(err) => Err(err),
-        }
-    } else if link_meta.is_dir() {
-        Ok(ExternalTarget::Unsupported {
-            file_kind: FileKind::Directory,
-        })
-    } else if link_meta.is_file() {
-        Ok(ExternalTarget::Regular {
-            canonical_path: dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-        })
-    } else {
-        Ok(ExternalTarget::Unsupported {
-            file_kind: FileKind::Other,
-        })
-    }
-}
-
-fn external_spreadsheet_changed(
-    path: &Path,
-    previous_version: Option<&str>,
-) -> io::Result<SpreadsheetCapture> {
-    let canonical_path = match inspect_external_target(path)? {
-        ExternalTarget::Absent => return Ok(SpreadsheetCapture::Absent),
-        ExternalTarget::Unsupported { file_kind } => {
-            return Ok(SpreadsheetCapture::Unsupported { file_kind });
-        }
-        ExternalTarget::Regular { canonical_path } => canonical_path,
-    };
-    let meta = match std::fs::symlink_metadata(&canonical_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(SpreadsheetCapture::Absent),
-        Err(err) => return Err(err),
-    };
-    if meta.file_type().is_symlink() {
-        return Ok(SpreadsheetCapture::Unsupported {
-            file_kind: FileKind::Symlink,
-        });
-    }
-    if !meta.is_file() {
-        return Ok(SpreadsheetCapture::Unsupported {
-            file_kind: if meta.is_dir() {
-                FileKind::Directory
-            } else {
-                FileKind::Other
-            },
-        });
-    }
-    let total_bytes = meta.len();
-    let current_version = external_spreadsheet_version(&canonical_path, &meta)?;
-    if previous_version.is_some_and(|prev| prev == current_version) {
-        return Err(error("files_changed"));
-    }
-    Ok(SpreadsheetCapture::VersionMismatch {
-        current_version,
-        total_bytes,
-    })
-}
-
-fn external_spreadsheet_version(
-    canonical_path: &Path,
-    meta: &std::fs::Metadata,
-) -> io::Result<String> {
-    #[cfg(unix)]
-    let file_id = Some((
-        std::os::unix::fs::MetadataExt::dev(meta),
-        std::os::unix::fs::MetadataExt::ino(meta),
-    ));
-    #[cfg(not(unix))]
-    let file_id: Option<(u64, u64)> = None;
-
-    Ok(content_digest(
-        &serde_json::to_vec(&(
-            "spreadsheet-v1",
-            canonical_path.to_string_lossy(),
-            file_id,
-            meta.len(),
-            std_time(meta.created().ok()),
-            std_time(meta.modified().ok()),
-        ))
-        .map_err(io::Error::other)?,
-    ))
-}
-
-fn same_std_version(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
-    if !left.is_file() || !right.is_file() || left.len() != right.len() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        if std::os::unix::fs::MetadataExt::dev(left) != std::os::unix::fs::MetadataExt::dev(right)
-            || std::os::unix::fs::MetadataExt::ino(left)
-                != std::os::unix::fs::MetadataExt::ino(right)
-        {
-            return false;
-        }
-    }
-    same_std_time(left.modified(), right.modified())
-        && same_std_time(left.created(), right.created())
-}
-
-fn same_std_time(
-    left: io::Result<std::time::SystemTime>,
-    right: io::Result<std::time::SystemTime>,
-) -> bool {
-    match (left, right) {
-        (Ok(a), Ok(b)) => a == b,
-        (Err(_), Err(_)) => true,
-        _ => false,
-    }
-}
-
-fn std_time(value: Option<std::time::SystemTime>) -> Option<(u64, u32)> {
-    value
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs(), d.subsec_nanos()))
 }
 
 #[cfg(test)]

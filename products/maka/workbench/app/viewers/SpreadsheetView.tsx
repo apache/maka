@@ -53,9 +53,11 @@ import {
 } from '../ui';
 import { dataTableStyles } from './CsvTableView';
 import {
+  computeShortPageFollowUpOffset,
   computeSpreadsheetFetchOffset,
   isSpreadsheetNumericColumn,
   needsSpreadsheetPageFetch,
+  observeEffectiveSpreadsheetPageSize,
   SPREADSHEET_PAGE_ROWS,
 } from './spreadsheet';
 
@@ -133,10 +135,29 @@ export function SpreadsheetView(props: {
   let inFlightKey: string | null = null;
   const pageCache = new Map<string, SpreadsheetPreviewReady>();
   const columnCache = new Map<string, DataTableColumn[]>();
+  const effectivePageSizeBySheet = new Map<string, number>();
+  let lastVisibleRange: DataTableRange | null = null;
 
   const cacheKey = (sheet: string, offset: number) => `${sheet}\0${offset}`;
-  const columnCacheKey = (version: string, sheet: string) => `${version}\0${sheet}`;
+  const sheetKey = (version: string, sheet: string) => `${version}\0${sheet}`;
+  const columnCacheKey = sheetKey;
+  const getEffectivePageSize = (version: string, sheet: string) =>
+    effectivePageSizeBySheet.get(sheetKey(version, sheet)) ?? SPREADSHEET_PAGE_ROWS;
+  const observePageSize = (preview: SpreadsheetPreviewReady) => {
+    const key = sheetKey(preview.version, preview.activeSheet);
+    const prev = effectivePageSizeBySheet.get(key) ?? SPREADSHEET_PAGE_ROWS;
+    const next = observeEffectiveSpreadsheetPageSize(
+      prev,
+      preview.rowOffset,
+      preview.rows.length,
+      preview.totalRows,
+      SPREADSHEET_PAGE_ROWS,
+    );
+    effectivePageSizeBySheet.set(key, next);
+    return next;
+  };
   const rememberPage = (preview: SpreadsheetPreviewReady) => {
+    observePageSize(preview);
     const key = cacheKey(preview.activeSheet, preview.rowOffset);
     if (pageCache.has(key)) pageCache.delete(key);
     pageCache.set(key, preview);
@@ -157,10 +178,18 @@ export function SpreadsheetView(props: {
     rowOffset: number,
     kind: 'sheet' | 'rows',
     expectedVersion: string,
+    remainingShortPageRetries = 2,
   ) => {
     const key = cacheKey(sheet, rowOffset);
     const cached = pageCache.get(key);
-    if (cached && cached.version === expectedVersion) {
+    const cachedCoversViewport =
+      kind !== 'rows' ||
+      lastVisibleRange === null ||
+      (cached !== undefined &&
+        lastVisibleRange.start >= cached.rowOffset &&
+        (lastVisibleRange.start < cached.rowOffset + cached.rows.length ||
+          cached.rowOffset + cached.rows.length >= cached.totalRows));
+    if (cached && cached.version === expectedVersion && cachedCoversViewport) {
       // Invalidate any slower in-flight RPC so it cannot overwrite this cached sheet/page.
       requestSeq += 1;
       inFlightKey = null;
@@ -175,7 +204,10 @@ export function SpreadsheetView(props: {
     const seq = ++requestSeq;
     inFlightKey = key;
     loadingKind.set(kind);
-    if (kind === 'sheet') pendingSheet.set(sheet);
+    if (kind === 'sheet') {
+      lastVisibleRange = null;
+      pendingSheet.set(sheet);
+    }
     pageError.set('');
 
     void props
@@ -193,9 +225,36 @@ export function SpreadsheetView(props: {
         if (result.kind === 'ready') {
           rememberPage(result);
           active.set(result);
+          // If the backend shortened this page due to its 512 KiB JSON budget before reaching the
+          // current viewport (e.g. scrolling into wider rows), issue a bounded follow-up fetch.
+          if (kind === 'rows' && lastVisibleRange !== null && remainingShortPageRetries > 0) {
+            const effectiveSize = getEffectivePageSize(result.version, result.activeSheet);
+            const followUp = computeShortPageFollowUpOffset(
+              result.totalRows,
+              result.rowOffset,
+              result.rowOffset + result.rows.length,
+              lastVisibleRange.start,
+              lastVisibleRange.end,
+              effectiveSize,
+              remainingShortPageRetries === 1,
+            );
+            if (followUp !== null && followUp !== result.rowOffset) {
+              fetchPage(
+                result.activeSheet,
+                followUp,
+                'rows',
+                result.version,
+                remainingShortPageRetries - 1,
+              );
+            }
+          }
           return;
         }
-        if (result.kind === 'version_mismatch') {
+        if (
+          result.kind === 'version_mismatch' ||
+          result.kind === 'absent' ||
+          result.kind === 'unsupported'
+        ) {
           props.onRefresh();
           return;
         }
@@ -215,10 +274,12 @@ export function SpreadsheetView(props: {
     if (next.version === lastVersion) return;
     const previousSheet = untracked(active).activeSheet;
     lastVersion = next.version;
+    lastVisibleRange = null;
     requestSeq += 1;
     inFlightKey = null;
     pageCache.clear();
     columnCache.clear();
+    effectivePageSizeBySheet.clear();
     rememberPage(next);
     pageError.set('');
     pendingSheet.set(null);
@@ -243,6 +304,7 @@ export function SpreadsheetView(props: {
   const handleVisibleRowsChange = (range: DataTableRange) => {
     // Ignore scroll pagination from the outgoing sheet while a sheet switch is in flight.
     if (pendingSheet() !== null) return;
+    lastVisibleRange = range;
     const current = active();
     if (current.totalRows <= 0) return;
     const loadedStart = current.rowOffset;
@@ -253,19 +315,18 @@ export function SpreadsheetView(props: {
       return;
     }
 
+    const effectivePageSize = getEffectivePageSize(current.version, current.activeSheet);
     let nextOffset = computeSpreadsheetFetchOffset(
       current.totalRows,
       range.start,
       range.end,
-      SPREADSHEET_PAGE_ROWS,
+      effectivePageSize,
     );
-    // If the previous page was shortened by the backend byte budget and the user scrolled past it,
-    // advance directly near the visible start so pagination always makes forward progress.
     if (nextOffset === current.rowOffset) {
-      if (range.end > loadedEnd && loadedEnd < current.totalRows) {
+      if (range.start >= loadedEnd && loadedEnd < current.totalRows) {
         nextOffset = Math.max(0, Math.min(current.totalRows - 1, range.start));
       } else if (range.start < loadedStart) {
-        nextOffset = Math.max(0, range.start - Math.floor(SPREADSHEET_PAGE_ROWS / 2));
+        nextOffset = Math.max(0, range.start - Math.floor(effectivePageSize / 2));
       } else {
         return;
       }

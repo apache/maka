@@ -502,7 +502,6 @@ impl Owner {
                         omitted_rows: preview.omitted_rows,
                         omitted_cols: preview.omitted_cols,
                         cells_truncated: preview.cells_truncated,
-                        has_more_rows: preview.has_more_rows,
                     },
                     SpreadsheetCapture::VersionMismatch {
                         current_version,

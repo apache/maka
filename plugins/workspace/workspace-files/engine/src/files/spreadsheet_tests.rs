@@ -312,7 +312,7 @@ fn parses_multisheet_xlsx_with_types_dates_utf8_errors_and_switching() {
     assert!(!first.rows_truncated);
     assert!(!first.cols_truncated);
     assert!(!first.cells_truncated);
-    assert!(!first.has_more_rows);
+    assert_eq!(first.row_offset + first.rows.len() as u32, first.total_rows);
     assert_eq!(
         first.rows[0],
         vec!["区域", "金额", "日期", "时间戳", "时刻", "已核对", "状态"]
@@ -484,7 +484,7 @@ fn enforces_row_col_sheet_cell_truncation_and_pagination() {
     assert!(p0.rows_truncated);
     assert_eq!(p0.omitted_rows, 25);
     assert_eq!(p0.rows.len(), 10);
-    assert!(p0.has_more_rows);
+    assert!(p0.row_offset + (p0.rows.len() as u32) < p0.total_rows);
     assert_eq!(p0.rows[0], vec!["1"]);
 
     // Last page of ManyRows.
@@ -502,7 +502,10 @@ fn enforces_row_col_sheet_cell_truncation_and_pagination() {
     };
     assert_eq!(ptail.row_offset, 19_995);
     assert_eq!(ptail.rows.len(), 5);
-    assert!(!ptail.has_more_rows);
+    assert_eq!(
+        ptail.row_offset + (ptail.rows.len() as u32),
+        ptail.total_rows
+    );
     assert_eq!(ptail.rows[2], vec!["19998"]);
     assert_eq!(ptail.rows[4], vec!["20000"]);
 
@@ -580,14 +583,14 @@ fn rejects_zip_bomb_corrupted_oversized_and_denied_files() {
     let (root, dir) = open_test_dir(&temp);
     let cancel = AtomicBool::new(false);
 
-    // 1. ZIP bomb: highly compressible zero payload exceeding MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES.
+    // 1. ZIP bomb: highly compressible zero payload in eager workbook.xml exceeding MAX_OOXML_METADATA_ENTRY_BYTES.
     let mut bomb_cursor = Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut bomb_cursor);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        zip.start_file("xl/workbook.xml", opts).unwrap();
         let zeros = vec![0_u8; 1024 * 1024];
-        for _ in 0..65 {
+        for _ in 0..17 {
             zip.write_all(&zeros).unwrap();
         }
         zip.finish().unwrap();
@@ -1025,14 +1028,14 @@ fn rejects_oversized_shared_strings_and_skips_unreferenced_media() {
     let (root, dir) = open_test_dir(&temp);
     let cancel = AtomicBool::new(false);
 
-    // 1. Oversized sharedStrings.xml (> 16 MiB) must be rejected as UnsafeArchive.
+    // 1. Oversized sharedStrings.xml (> 32 MiB) must be rejected as UnsafeArchive.
     let mut sst_bomb = Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut sst_bomb);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         zip.start_file("xl/sharedStrings.xml", opts).unwrap();
         let chunk = vec![b'a'; 1024 * 1024];
-        for _ in 0..17 {
+        for _ in 0..33 {
             zip.write_all(&chunk).unwrap();
         }
         zip.finish().unwrap();
@@ -1071,7 +1074,7 @@ fn rejects_oversized_shared_strings_and_skips_unreferenced_media() {
         }
         dst.start_file("xl/media/huge.png", opts).unwrap();
         let chunk = vec![0_u8; 1024 * 1024];
-        for _ in 0..20 {
+        for _ in 0..70 {
             dst.write_all(&chunk).unwrap();
         }
         dst.finish().unwrap();
@@ -1204,7 +1207,7 @@ fn blocks_ooxml_theme_multi_office_doc_and_xlsb_external_link_bombs() {
         }
     );
 
-    // 2. Multi-officeDocument _rels/.rels: first points to decoy, last points to real workbook with oversized sharedStrings.
+    // 2. Multi-officeDocument _rels/.rels: first points to decoy, last points to custom workbook filename (> 16 MiB).
     let mut multi_rels = Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut multi_rels);
@@ -1214,25 +1217,14 @@ fn blocks_ooxml_theme_multi_office_doc_and_xlsb_external_link_bombs() {
             br#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="decoy/workbook.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="real/workbook.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="real/custom_book.xml"/>
 </Relationships>"#,
         )
         .unwrap();
         zip.start_file("decoy/workbook.xml", opts).unwrap();
         zip.write_all(b"<workbook><sheets/></workbook>").unwrap();
-        zip.start_file("real/workbook.xml", opts).unwrap();
-        zip.write_all(b"<workbook><sheets/></workbook>").unwrap();
-        zip.start_file("real/_rels/workbook.xml.rels", opts)
-            .unwrap();
-        zip.write_all(
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rIdSst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sst_custom.xml"/>
-</Relationships>"#,
-        )
-        .unwrap();
-        zip.start_file("real/sst_custom.xml", opts).unwrap();
-        let chunk = vec![b'a'; 1024 * 1024];
+        zip.start_file("real/custom_book.xml", opts).unwrap();
+        let chunk = vec![b' '; 1024 * 1024];
         for _ in 0..17 {
             zip.write_all(&chunk).unwrap();
         }
@@ -1337,4 +1329,119 @@ fn ods_cell_text_ignores_nested_office_annotations() {
         panic!("expected Ready preview");
     };
     assert_eq!(preview.rows, vec![vec!["Visible value"]]);
+}
+
+#[test]
+fn blocks_normalized_duplicate_and_backslash_ooxml_zip_shadowing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, dir) = open_test_dir(&temp);
+    let cancel = AtomicBool::new(false);
+
+    // 1. Case-shadowing duplicate: benign XL/SHAREDSTRINGS.XML followed by xl/sharedStrings.xml
+    // must be rejected as UnsafeArchive rather than letting ZipPathCache pick the second entry.
+    let mut dup_cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut dup_cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("XL/SHAREDSTRINGS.XML", opts).unwrap();
+        zip.write_all(
+            b"<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>",
+        )
+        .unwrap();
+        zip.start_file("xl/sharedStrings.xml", opts).unwrap();
+        zip.write_all(
+            b"<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>",
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    let dup_bytes = dup_cursor.into_inner();
+    std::fs::write(root.join("dup_case.xlsx"), &dup_bytes).unwrap();
+    let dup_wp = WorkspacePath::from_bytes(b"dup_case.xlsx").unwrap();
+    assert_eq!(
+        dir.preview_permitted_spreadsheet(&dup_wp, &default_opts(), None, &cancel)
+            .unwrap(),
+        SpreadsheetCapture::Invalid {
+            reason: SpreadsheetInvalidReason::UnsafeArchive,
+            bytes: dup_bytes.len() as u64,
+        }
+    );
+
+    // 2. Backslash-separated path matching ZipPathCache normalization (xl\styles.xml > 16 MiB).
+    let mut backslash_cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut backslash_cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file(r"xl\styles.xml", opts).unwrap();
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..17 {
+            zip.write_all(&chunk).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let bs_bytes = backslash_cursor.into_inner();
+    std::fs::write(root.join("backslash_styles.xlsx"), &bs_bytes).unwrap();
+    let bs_wp = WorkspacePath::from_bytes(b"backslash_styles.xlsx").unwrap();
+    assert_eq!(
+        dir.preview_permitted_spreadsheet(&bs_wp, &default_opts(), None, &cancel)
+            .unwrap(),
+        SpreadsheetCapture::Invalid {
+            reason: SpreadsheetInvalidReason::UnsafeArchive,
+            bytes: bs_bytes.len() as u64,
+        }
+    );
+}
+
+#[test]
+fn streams_large_worksheet_over_64mib_with_dimension_early_stop() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, dir) = open_test_dir(&temp);
+    let cancel = AtomicBool::new(false);
+
+    // Build a valid workbook whose sheet1.xml exceeds 64 MiB uncompressed (previously rejected as
+    // UnsafeArchive) with a <dimension> header declaring 100,000 rows so streaming stops as soon
+    // as row 20,001 is reached instead of scanning the remaining ~80,000 rows.
+    let mut sheet = String::with_capacity(2 * 1024 * 1024);
+    sheet.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:A100000"/>
+  <sheetData>"#,
+    );
+    // Pad the first row's whitespace inside sheetData? No, use realistic rows up to 20,002 plus a
+    // large trailing block of rows (~66 MiB uncompressed total, compresses to < 400 KiB on disk).
+    let pad = " ".repeat(2048);
+    for r in 1..=20_005_u32 {
+        sheet.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>Row {r}</t></is></c></row>"#
+        ));
+    }
+    // Add ~65 MiB of valid XML comments after row 20,005 so uncompressed sheet1.xml > 66 MiB;
+    // early-stop breaks at row 20,001 without even decompressing this trailing region!
+    for _ in 0..33_000 {
+        sheet.push_str("<!--");
+        sheet.push_str(&pad);
+        sheet.push_str("-->");
+    }
+    sheet.push_str("</sheetData></worksheet>");
+    assert!(
+        sheet.len() > 64 * 1024 * 1024,
+        "test fixture sheet1.xml should exceed 64 MiB uncompressed"
+    );
+
+    let xlsx_bytes = build_xlsx(&[("Large", &sheet)], &[]);
+    assert!(xlsx_bytes.len() < 2 * 1024 * 1024);
+    std::fs::write(root.join("large_sheet.xlsx"), &xlsx_bytes).unwrap();
+    let wp = WorkspacePath::from_bytes(b"large_sheet.xlsx").unwrap();
+
+    let SpreadsheetCapture::Ready(preview) = dir
+        .preview_permitted_spreadsheet(&wp, &default_opts(), None, &cancel)
+        .unwrap()
+    else {
+        panic!("expected Ready preview for legitimate >64 MiB worksheet");
+    };
+    assert_eq!(preview.total_rows, MAX_SPREADSHEET_ROWS);
+    assert!(preview.rows_truncated);
+    assert_eq!(preview.omitted_rows, 80_000);
+    assert_eq!(preview.rows[0], vec!["Row 1"]);
 }

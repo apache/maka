@@ -254,7 +254,6 @@ pub enum SpreadsheetPreviewResult {
         omitted_rows: u32,
         omitted_cols: u32,
         cells_truncated: bool,
-        has_more_rows: bool,
     },
     VersionMismatch {
         #[schemars(length(min = 71, max = 71), regex(pattern = "^sha256:[a-f0-9]{64}$"))]

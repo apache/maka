@@ -23,20 +23,21 @@
 //! `table:number-rows-repeated` / `table:number-columns-repeated` expansion.
 
 use super::{
-    CancellableCursor, MAX_SPREADSHEET_SHEETS, MAX_ZIP_ENTRIES,
-    MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES, ParseOutcome, SpreadsheetInvalidReason,
-    SpreadsheetReadOptions, StreamingSheetAccumulator, empty_workbook_preview, format_excel_float,
-    format_iso_datetime,
+    CancellableCursor, MAX_SPREADSHEET_SHEETS, MAX_STREAMING_CONTENT_UNCOMPRESSED_BYTES,
+    MAX_ZIP_ENTRIES, ParseOutcome, SpreadsheetInvalidReason, SpreadsheetReadOptions,
+    StreamingSheetAccumulator, empty_workbook_preview, format_excel_float, format_iso_datetime,
+    normalize_zip_path,
 };
 use crate::files::interrupted;
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::QName;
+use std::collections::HashMap;
 use std::io::{self, BufReader, Read};
 use std::sync::atomic::AtomicBool;
 
 const MAX_ODS_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_ODS_CONTENT_XML_BYTES: u64 = MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES;
+const MAX_ODS_CONTENT_XML_BYTES: u64 = MAX_STREAMING_CONTENT_UNCOMPRESSED_BYTES;
 const MAX_ODS_CELL_TEXT_ACCUM_BYTES: usize = 32 * 1024;
 
 /// Wrapper enforcing a hard uncompressed byte cap while streaming a ZIP entry.
@@ -97,7 +98,9 @@ pub(super) fn parse_ods_streaming(
         ));
     }
 
-    // Check ZIP-level encryption on manifest and content.xml and verify manifest encryption-data.
+    // Reject encrypted entries and normalized duplicate entry names; skip unrelated media sizes
+    // because only META-INF/manifest.xml and streaming content.xml are ever decompressed.
+    let mut index_by_norm: HashMap<Vec<u8>, usize> = HashMap::with_capacity(archive.len());
     for idx in 0..archive.len() {
         interrupted(cancel)?;
         let entry = match archive.by_index_raw(idx) {
@@ -112,19 +115,32 @@ pub(super) fn parse_ods_streaming(
                 SpreadsheetInvalidReason::PasswordProtected,
             ));
         }
-        if entry.size() > MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES {
+        let norm = normalize_zip_path(entry.name_raw());
+        if index_by_norm.insert(norm, idx).is_some() {
             return Ok(ParseOutcome::Invalid(
                 SpreadsheetInvalidReason::UnsafeArchive,
             ));
         }
     }
 
-    if let Some(reason) = check_ods_manifest_encryption(&mut archive, cancel)? {
+    if let Some(&manifest_idx) = index_by_norm.get(b"meta-inf/manifest.xml".as_slice())
+        && let Some(reason) = check_ods_manifest_encryption(&mut archive, manifest_idx, cancel)?
+    {
         return Ok(ParseOutcome::Invalid(reason));
     }
 
+    let Some(&content_idx) = index_by_norm.get(b"content.xml".as_slice()) else {
+        return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
+    };
+
     // First pass: collect sheet names and stream-parse the requested sheet (or first sheet).
-    let first_pass = stream_ods_content(&mut archive, options.sheet.as_deref(), options, cancel)?;
+    let first_pass = stream_ods_content(
+        &mut archive,
+        content_idx,
+        options.sheet.as_deref(),
+        options,
+        cancel,
+    )?;
     let (sheets, total_sheets, sheets_truncated, matched_target, acc) = match first_pass {
         OdsPassOutcome::Ok(data) => data,
         OdsPassOutcome::Invalid(reason) => return Ok(ParseOutcome::Invalid(reason)),
@@ -152,8 +168,13 @@ pub(super) fn parse_ods_streaming(
 
     // Requested sheet name was not found in the first 64 sheets; fall back to the first sheet.
     let fallback_name = sheets[0].clone();
-    let second_pass =
-        stream_ods_content(&mut archive, Some(fallback_name.as_str()), options, cancel)?;
+    let second_pass = stream_ods_content(
+        &mut archive,
+        content_idx,
+        Some(fallback_name.as_str()),
+        options,
+        cancel,
+    )?;
     let (sheets2, total_sheets2, sheets_truncated2, matched2, acc2) = match second_pass {
         OdsPassOutcome::Ok(data) => data,
         OdsPassOutcome::Invalid(reason) => return Ok(ParseOutcome::Invalid(reason)),
@@ -172,11 +193,11 @@ pub(super) fn parse_ods_streaming(
 
 fn check_ods_manifest_encryption(
     archive: &mut zip::ZipArchive<CancellableCursor<'_>>,
+    manifest_idx: usize,
     cancel: &AtomicBool,
 ) -> io::Result<Option<SpreadsheetInvalidReason>> {
-    let entry = match archive.by_name("META-INF/manifest.xml") {
+    let entry = match archive.by_index(manifest_idx) {
         Ok(entry) => entry,
-        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
         Err(_) => {
             interrupted(cancel)?;
             return Ok(Some(SpreadsheetInvalidReason::Corrupted));
@@ -228,15 +249,13 @@ enum OdsPassOutcome {
 
 fn stream_ods_content(
     archive: &mut zip::ZipArchive<CancellableCursor<'_>>,
+    content_idx: usize,
     requested_sheet: Option<&str>,
     options: &SpreadsheetReadOptions,
     cancel: &AtomicBool,
 ) -> io::Result<OdsPassOutcome> {
-    let entry = match archive.by_name("content.xml") {
+    let entry = match archive.by_index(content_idx) {
         Ok(entry) => entry,
-        Err(zip::result::ZipError::FileNotFound) => {
-            return Ok(OdsPassOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
-        }
         Err(_) => {
             interrupted(cancel)?;
             return Ok(OdsPassOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));

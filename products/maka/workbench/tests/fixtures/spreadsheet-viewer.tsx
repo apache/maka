@@ -55,7 +55,6 @@ function makeReady(
     omittedRows: 0,
     omittedCols: 0,
     cellsTruncated: false,
-    hasMoreRows: false,
     ...partial,
   };
 }
@@ -171,7 +170,6 @@ mount(() => {
         rowsTruncated: true,
         omittedRows: 500,
         cellsTruncated: true,
-        hasMoreRows: true,
       }),
     },
     async (req) => {
@@ -192,10 +190,44 @@ mount(() => {
         rowsTruncated: true,
         omittedRows: 500,
         cellsTruncated: true,
-        hasMoreRows: start + count < 20_000,
       });
     },
   );
+
+  // Simulates a 2,000-row wide sheet where backend 512 KiB JSON budget caps every page to 98 rows.
+  const byteCappedPageLen = 98;
+  const byteCappedTotal = 2_000;
+  const makeByteCappedPage = (start: number) => {
+    const count = Math.min(byteCappedPageLen, Math.max(0, byteCappedTotal - start));
+    return makeReady({
+      version: 'sha256:' + 'c'.repeat(64),
+      sheets: ['WideData', 'DeletedLater'],
+      totalSheets: 2,
+      activeSheet: 'WideData',
+      headers: ['A', 'B'],
+      rows: Array.from({ length: count }, (_, i) => [
+        `wide_${start + i + 1}`,
+        `payload_${start + i + 1}`,
+      ]),
+      rowOffset: start,
+      totalRows: byteCappedTotal,
+      totalCols: 2,
+    });
+  };
+  const refreshCount = signal(0);
+  const byteCapped = makeSpreadsheetModel(
+    'wide_budget.xlsx',
+    { kind: 'spreadsheet', preview: makeByteCappedPage(0) },
+    async (req) => {
+      if (req.sheet === 'DeletedLater') {
+        return { kind: 'absent' };
+      }
+      return makeByteCappedPage(req.rowOffset);
+    },
+  );
+  byteCapped.model.refresh = () => {
+    refreshCount.set(refreshCount() + 1);
+  };
 
   const locked = makeSpreadsheetModel('secret.xlsx', {
     kind: 'spreadsheet_invalid',
@@ -224,6 +256,13 @@ mount(() => {
         </View>
         <View
           role="button"
+          accessibilityLabel="Open Byte Capped"
+          onPress={() => active.set(byteCapped.model)}
+        >
+          <Text>Open Byte Capped</Text>
+        </View>
+        <View
+          role="button"
           accessibilityLabel="Open Locked Sheet"
           onPress={() => active.set(locked.model)}
         >
@@ -240,7 +279,7 @@ mount(() => {
         >
           <Text>Resolve Slow Sheet</Text>
         </View>
-        <Text>{`opened:${openCount()}`}</Text>
+        <Text>{`opened:${openCount()} refreshed:${refreshCount()}`}</Text>
       </View>
       <View style={{ flex: 1, minHeight: 0 }}>
         <Each of={[active()]} key={(m) => m}>

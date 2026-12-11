@@ -133,6 +133,26 @@ fn spreadsheet_multisheet_switching_empty_sheet_truncation_and_error_states() {
         .unwrap();
     app.wait_for(r"text:/row_[5-9]\d\d/").unwrap();
 
+    // Byte-capped 98-row/page sheet (2,000 rows): scrolling to middle (~row 500) and bottom
+    // (~row 1970..2000) must dynamically adapt window size so rows stay visible instead of blanking.
+    app.press("role:button[Open Byte Capped]").unwrap();
+    app.wait_for("text:2,000 rows × 2 columns · 2 sheets")
+        .unwrap();
+    app.wait_for("text:wide_1").unwrap();
+    app.wheel("text:wide_1", Point::new(px(0.0), px(28.0 * 510.0)))
+        .unwrap();
+    app.wait_for(r"text:/wide_5\d\d/").unwrap();
+    app.wheel(
+        r"text:/wide_5\d\d/ >> nth=0",
+        Point::new(px(0.0), px(28.0 * 1550.0)),
+    )
+    .unwrap();
+    app.wait_for("text:wide_2000").unwrap();
+
+    // Switching to a sheet when the underlying file became absent triggers onRefresh() automatically.
+    app.press("role:button[DeletedLater]").unwrap();
+    app.wait_for("text:opened:0 refreshed:1").unwrap();
+
     // Open password-protected spreadsheet and verify friendly notice + Open in default app button.
     app.press("role:button[Open Locked Sheet]").unwrap();
     app.wait_for("text:This spreadsheet is password-protected and cannot be previewed.")

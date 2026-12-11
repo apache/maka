@@ -5658,7 +5658,6 @@ export interface ServiceMethods {
             omittedRows: number;
             omittedCols: number;
             cellsTruncated: boolean;
-            hasMoreRows: boolean;
           }
         | {
             kind: 'version_mismatch';
