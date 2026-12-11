@@ -145,10 +145,19 @@ struct Bar {
     icons: MenuIcons,
 }
 
+/// Where a context menu opens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PopupAnchor {
+    /// Client-area points of the popup's target window.
+    Client(f32, f32),
+    /// Physical screen pixels (e.g. a system tray icon anchor).
+    Screen(POINT),
+}
+
 /// A context menu: its items and where it shows.
 pub(crate) struct Popup {
     items: Arc<[MenuItem]>,
-    at: Option<(f32, f32)>,
+    at: Option<PopupAnchor>,
     /// `at` is the menu's top-end corner rather than its top-start one: it
     /// opens towards the left (a right-to-left layout's, anchored to a
     /// view's bottom-end corner).
@@ -236,7 +245,7 @@ impl Chrome {
     pub(crate) fn app_popup(&self, items: Arc<[MenuItem]>, at: Option<(f32, f32)>) -> Popup {
         Popup {
             items,
-            at,
+            at: at.map(|(x, y)| PopupAnchor::Client(x, y)),
             end: false,
             actions: Vec::new(),
             area: self.context_area.take(),
@@ -714,7 +723,7 @@ fn popup_local(
         surface.hwnd(),
         Popup {
             items: items.into(),
-            at,
+            at: at.map(|(x, y)| PopupAnchor::Client(x, y)),
             end,
             actions,
             area: None,
@@ -725,16 +734,16 @@ fn popup_local(
     );
 }
 
-/// Shows the tray icon's menu at `at` (in the window's points): its items
-/// are reported as the app's context menus' are.
-pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: (f32, f32)) {
+/// Shows the tray icon's menu at `at` (in screen pixels): its items are
+/// reported as the app's context menus' are.
+pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: POINT) {
     surface.chrome.context_area.take();
     popup(
         surface,
         surface.hwnd(),
         Popup {
             items,
-            at: Some(at),
+            at: Some(PopupAnchor::Screen(at)),
             end: false,
             actions: Vec::new(),
             area: None,
@@ -2845,6 +2854,29 @@ fn close_by_menu(hwnd: HWND) {
     let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
 
+/// Resolves a popup anchor into physical screen coordinates for `TrackPopupMenuEx`.
+fn popup_screen_point(surface: &Surface, hwnd: HWND, at: Option<PopupAnchor>) -> POINT {
+    match at {
+        Some(PopupAnchor::Screen(p)) => p,
+        Some(PopupAnchor::Client(x, y)) => {
+            let scale = scale_of(surface, hwnd);
+            let mut p = POINT {
+                x: (x * scale).round() as i32,
+                y: (y * scale).round() as i32,
+            };
+            // SAFETY: a plain call with a local point.
+            let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p) };
+            p
+        }
+        None => {
+            let mut p = POINT::default();
+            // SAFETY: a local out value.
+            let _ = unsafe { GetCursorPos(&mut p) };
+            p
+        }
+    }
+}
+
 /// `WM_NSH_MENU`: shows the context menu asked for.
 pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
     let Some(Popup {
@@ -2878,18 +2910,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         // goes on them while the menu is open.
         let loads = load_icons(surface, hwnd, icons, &bitmaps);
         surface.chrome.popup_icons.borrow_mut().clear();
-        let mut p = POINT::default();
-        match at {
-            Some((x, y)) => {
-                let scale = scale_of(surface, hwnd);
-                p.x = (x * scale).round() as i32;
-                p.y = (y * scale).round() as i32;
-                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);
-            }
-            None => {
-                let _ = GetCursorPos(&mut p);
-            }
-        }
+        let p = popup_screen_point(surface, hwnd, at);
         theme_menus(crate::system::dark(surface));
         // The window must be in front for the menu to close when clicking
         // elsewhere; a background app's stays behind (the test agent closes
@@ -4164,5 +4185,21 @@ mod tests {
         let step = window.send(Mouse::ClientLeave, Some(HTCAPTION));
         assert_eq!(step.heard, Heard::Here);
         assert!(!step.after_hold);
+    }
+
+    #[test]
+    fn tray_popup_keeps_raw_screen_anchor_across_monitors_and_dpi() {
+        let surface = Surface::new(Default::default());
+        let anchor = POINT { x: -320, y: 1040 };
+        popup_tray(&surface, Arc::from([]), anchor);
+
+        let queued = surface.chrome.popup.borrow();
+        let queued = queued.as_ref().expect("tray popup queued");
+        assert!(queued.tray);
+        assert_eq!(queued.at, Some(PopupAnchor::Screen(anchor)));
+        assert_eq!(
+            popup_screen_point(&surface, HWND::default(), queued.at),
+            anchor
+        );
     }
 }
