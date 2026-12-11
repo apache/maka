@@ -130,14 +130,14 @@ enum Status {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn observe_in_origin<T: Eq, B: Eq + ?Sized>(
+fn observe_in_origin<T: Eq>(
     expected: &T,
     mut read: impl FnMut() -> io::Result<T>,
-    boot: impl Fn(&T) -> &B,
+    same_boot: impl Fn(&T, &T) -> bool,
     inspect: impl FnOnce() -> io::Result<Status>,
 ) -> io::Result<Status> {
     let current = read()?;
-    let result = if boot(&current) != boot(expected) {
+    let result = if !same_boot(&current, expected) {
         Ok(Status::Gone)
     } else if current != *expected {
         return Err(unobservable(
@@ -150,6 +150,11 @@ fn observe_in_origin<T: Eq, B: Eq + ?Sized>(
         return Err(unobservable("probe origin changed during observation"));
     }
     result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn valid_boot_uuid(value: &str) -> bool {
+    value.len() == 36 && uuid::Uuid::try_parse(value).is_ok_and(|id| !id.is_nil())
 }
 
 fn validate_pid(pid: u32) -> io::Result<()> {
@@ -236,7 +241,7 @@ mod tests {
             observe_in_origin(
                 &1,
                 || Ok(reads.next().unwrap()),
-                |boot| boot,
+                PartialEq::eq,
                 || { panic!("a PID from a different boot must not be inspected") }
             )
             .is_err()
@@ -246,7 +251,7 @@ mod tests {
             observe_in_origin(
                 &1,
                 || Ok(reads.next().unwrap()),
-                |boot| boot,
+                PartialEq::eq,
                 || Ok(Status::Gone),
             )
             .is_err()
@@ -268,6 +273,24 @@ mod tests {
         assert!(matches!(
             observe(&identity).unwrap(),
             ProcessObservation::Gone(_)
+        ));
+    }
+
+    #[test]
+    fn invalid_recorded_boot_is_unobservable() {
+        let mut identity = ProcessIdentity::current().unwrap();
+        match &mut identity.instance {
+            Instance::Linux { origin, .. } => origin.boot_id.clear(),
+            Instance::MacOs {
+                boot_session_uuid, ..
+            } => boot_session_uuid.clear(),
+            Instance::Windows {
+                boot_identifier, ..
+            } => *boot_identifier = [0; 16],
+        }
+        assert!(matches!(
+            observe(&identity).unwrap(),
+            ProcessObservation::Unobservable { .. }
         ));
     }
 

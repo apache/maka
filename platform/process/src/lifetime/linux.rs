@@ -17,7 +17,10 @@
  * under the License.
  */
 
-use super::{Instance, LinuxOrigin, ProcessIdentity, Status, observe_in_origin, unobservable};
+use super::{
+    Instance, LinuxOrigin, ProcessIdentity, Status, observe_in_origin, unobservable,
+    valid_boot_uuid,
+};
 use std::{
     fs, io,
     os::{
@@ -53,10 +56,13 @@ pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
     else {
         return Err(unobservable("process identity belongs to another platform"));
     };
+    if !valid_boot_uuid(&expected_origin.boot_id) {
+        return Err(unobservable("invalid recorded boot ID"));
+    }
     observe_in_origin(
         expected_origin,
         origin,
-        |origin| origin.boot_id.as_str(),
+        |current, expected| current.boot_id.eq_ignore_ascii_case(&expected.boot_id),
         || inspect(identity.pid, *start_ticks),
     )
 }
@@ -139,15 +145,7 @@ fn origin() -> io::Result<LinuxOrigin> {
     }
     let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     let boot_id = boot_id.trim();
-    if boot_id.len() != 36
-        || !boot_id.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        })
-    {
+    if !valid_boot_uuid(boot_id) {
         return Err(unobservable("invalid kernel boot ID"));
     }
     Ok(LinuxOrigin {

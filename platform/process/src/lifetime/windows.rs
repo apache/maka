@@ -58,12 +58,12 @@ pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
     else {
         return Err(unobservable("process identity belongs to another platform"));
     };
-    observe_in_origin(
-        expected_origin,
-        boot_identifier,
-        |boot| boot,
-        || inspect(identity.pid, *expected_start),
-    )
+    if *expected_origin == [0; 16] {
+        return Err(unobservable("invalid recorded boot identifier"));
+    }
+    observe_in_origin(expected_origin, boot_identifier, PartialEq::eq, || {
+        inspect(identity.pid, *expected_start)
+    })
 }
 
 fn inspect(pid: u32, expected: u64) -> io::Result<Status> {
