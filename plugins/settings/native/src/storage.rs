@@ -49,11 +49,11 @@ const WORKTREE_CLEANUP_BATCH_SIZE: usize = 64;
 const WORKTREE_SCAN_MAX_THREADS: usize = 8;
 const DISK_CACHE_FILE: &str = ".storage-dbstat-cache-v1.json";
 const DISK_CACHE_VERSION: u32 = 1;
-/// Databases <= 128 MiB (32,768 * 4 KiB pages) run filtered `dbstat` synchronously (< 20 ms).
+/// Databases <= 128 MiB run filtered `dbstat` synchronously (< 20 ms).
 /// Multi-GB databases serve cached `table_bytes` immediately and refresh asynchronously.
-const SYNC_DBSTAT_MAX_PAGES: u64 = 32_768;
-/// Trigger background `dbstat` refresh once total/used/freelist pages drift by >= 2% or >= 64 MiB.
-const DBSTAT_REFRESH_MIN_PAGE_DELTA: u64 = 16_384;
+const SYNC_DBSTAT_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// Trigger background `dbstat` refresh once total/used/freelist size drifts by >= 2% or >= 64 MiB.
+const DBSTAT_REFRESH_MIN_BYTES: u64 = 64 * 1024 * 1024;
 /// Bound initial uncached cold-open wait for `dbstat` on multi-GB databases so UI never stalls.
 const COLD_DBSTAT_WAIT_MS: u64 = 150;
 
@@ -364,6 +364,8 @@ fn is_contents_storage_object(name: &str) -> bool {
         || name == "content_packs"
         || name == "contents_pack_id"
         || name == "content_pack_state"
+        || name == "loose_contents"
+        || name == "contents_loose_id"
 }
 
 fn should_measure_dbstat_table(name: &str) -> bool {
@@ -385,8 +387,13 @@ fn dbstat_needs_refresh(
     cached_freelist: u64,
     cur_pages: u64,
     cur_freelist: u64,
+    page_size: u64,
 ) -> bool {
-    let threshold = (cached_pages / 50).max(DBSTAT_REFRESH_MIN_PAGE_DELTA);
+    let min_page_delta = DBSTAT_REFRESH_MIN_BYTES
+        .checked_div(page_size.max(1))
+        .unwrap_or(16_384)
+        .max(1);
+    let threshold = (cached_pages / 50).max(min_page_delta);
     let page_delta = cur_pages.abs_diff(cached_pages);
     let cached_used = cached_pages.saturating_sub(cached_freelist);
     let cur_used = cur_pages.saturating_sub(cur_freelist);
@@ -483,7 +490,7 @@ async fn cached_dbstat_table_bytes(
     ensure_dbstat_disk_loaded(&cache, root_path, &root_id).await;
 
     // Small databases (<= 128 MiB): synchronous filtered dbstat is < 20 ms and exact.
-    if quick.page_count <= SYNC_DBSTAT_MAX_PAGES {
+    if quick.page_count.saturating_mul(quick.page_size) <= SYNC_DBSTAT_MAX_BYTES {
         if let Ok(state) = cache.state.lock()
             && state.dbstat_page_count == quick.page_count
             && state.dbstat_freelist_count == quick.freelist_count
@@ -525,6 +532,7 @@ async fn cached_dbstat_table_bytes(
                 state.dbstat_freelist_count,
                 quick.page_count,
                 quick.freelist_count,
+                quick.page_size,
             );
             (state.dbstat_available, map.clone(), stale)
         })
@@ -626,6 +634,7 @@ pub fn spawn_background_warmup(log: Arc<RootStore>) {
                         s.dbstat_freelist_count,
                         quick.page_count,
                         quick.freelist_count,
+                        quick.page_size,
                     ),
                 })
                 .unwrap_or(false);
