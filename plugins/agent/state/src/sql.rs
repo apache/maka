@@ -3099,6 +3099,15 @@ pub(crate) fn latest(c: &Connection, session: String) -> Result<Option<RunId>, S
         .optional()?;
     run.map(identity).transpose()
 }
+pub(crate) fn latest_is_active(c: &Connection, session: String) -> Result<bool, StoreError> {
+    let active: Option<bool> = c
+        .prepare_cached(
+            "SELECT terminal IS NULL FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+        )?
+        .query_row([session], |r| r.get(0))
+        .optional()?;
+    Ok(active.unwrap_or(false))
+}
 pub(crate) fn ready(
     c: &Connection,
     owner: RunOwner,

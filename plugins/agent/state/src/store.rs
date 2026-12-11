@@ -1078,6 +1078,9 @@ impl Store {
     pub async fn latest_run(&self, session: String) -> Result<Option<RunId>, StoreError> {
         self.data.query(ReadLatest(session)).await
     }
+    pub async fn latest_run_is_active(&self, session: String) -> Result<bool, StoreError> {
+        self.data.query(ReadLatestIsActive(session)).await
+    }
     pub async fn work(
         &self,
         run: RunId,
@@ -1359,7 +1362,7 @@ impl Store {
             .await
     }
     pub async fn frontier(&self, run: RunId) -> Result<RunView, StoreError> {
-        self.data.query(ReadFrontier(run)).await
+        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadFrontier(run)).await
     }
     pub async fn model_items(
         &self,
@@ -1368,14 +1371,18 @@ impl Store {
         after_index: Option<u64>,
         limit: u32,
     ) -> Result<Vec<RecordedFact>, StoreError> {
-        self.data
-            .query(ReadModelItems {
+        crate::cold_archive::query_run_or_thaw(
+            &self.data,
+            run,
+            false,
+            ReadModelItems {
                 run,
                 attempt,
                 after_index,
                 limit,
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn model_reconciliation_runs(
         &self,
@@ -1876,6 +1883,7 @@ impl Query for ReadModelCleanups {
         })
     }
 }
+#[derive(Clone)]
 struct ReadFrontier(RunId);
 struct ReadCleanup(RunId);
 impl Query for ReadCleanup {
@@ -2144,6 +2152,13 @@ impl Query for ReadNextDue {
         sql::next_due(c, self.0, self.1, self.2)
     }
 }
+struct ReadLatestIsActive(String);
+impl Query for ReadLatestIsActive {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::latest_is_active(c, self.0)
+    }
+}
 struct ReadLatest(String);
 impl Query for ReadLatest {
     type Output = Option<RunId>;
@@ -2268,6 +2283,7 @@ impl<T: serde::de::DeserializeOwned + Send + 'static> Query for CheckLiveAuthori
     }
 }
 
+#[derive(Clone)]
 struct ReadModelItems {
     run: RunId,
     attempt: ModelAttemptId,

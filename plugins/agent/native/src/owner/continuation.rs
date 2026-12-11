@@ -150,20 +150,13 @@ impl Owner {
         {
             return Ok(ContinuationReadiness::Rejected(ContinuationRejection::Busy));
         }
-        if let Some(latest) = self
+        if self
             .durable
-            .latest_run(session_id.clone())
+            .latest_run_is_active(session_id.clone())
             .await
             .map_err(|error| error.to_string())?
         {
-            let latest = self
-                .durable
-                .frontier(latest)
-                .await
-                .map_err(|error| error.to_string())?;
-            if latest.terminal.is_none() {
-                return Ok(ContinuationReadiness::Rejected(ContinuationRejection::Busy));
-            }
+            return Ok(ContinuationReadiness::Rejected(ContinuationRejection::Busy));
         }
         Ok(ContinuationReadiness::Ready {
             source: actual,
