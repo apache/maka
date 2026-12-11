@@ -394,7 +394,7 @@ const SIDEBAR_FLOATING_PIN: &str = "id:floating-navigation >> role:button[Expand
 const SIDEBAR_AWAY: &str = "role:button[Away from the sidebar]";
 
 #[test]
-fn sidebar_divider_keeps_its_position_across_workspace_switches() {
+fn sidebar_width_survives_workspace_switches_and_hover_peek() {
     let mut app = sidebar_hover_app(Os::Windows);
     let handle = "role:adjustable[Resize workspace panels]";
     let divider_x = |app: &nsh_testing::Headless| {
@@ -429,6 +429,26 @@ fn sidebar_divider_keeps_its_position_across_workspace_switches() {
     app.press_key("f7").unwrap();
     app.wait_for(SIDEBAR_DOCKED).unwrap();
     assert_eq!(divider_x(&app), narrower);
+
+    let navigation_width = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .expect("visible navigation")
+            .bounds
+            .size
+            .width
+    };
+    let docked = navigation_width(&app, "id:docked-navigation");
+    app.press(SIDEBAR_TOGGLE_COLLAPSE).unwrap();
+    app.hover(SIDEBAR_AWAY).unwrap();
+    app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
+    app.wait_for(SIDEBAR_FLOATING).unwrap();
+    let floating = navigation_width(&app, "id:floating-navigation");
+    assert!(
+        (floating.0 - docked.0).abs() <= 1.0,
+        "hovered navigation width {floating:?} should match docked navigation width {docked:?}",
+    );
 }
 
 #[test]
