@@ -32,18 +32,29 @@ use maka_agent_state::{
 use maka_plugin_core::operation::OperationCleanup;
 use tokio::time::Instant;
 
+const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
 type AdmissionWaits = FuturesUnordered<BoxFuture<'static, ()>>;
 type AdmissionGuards = (runs::Ordered, Option<tokio::sync::OwnedMutexGuard<()>>);
-type AdmissionResult = (
-    String,
-    RequestId,
-    u64,
-    Result<AdmissionOutcome, AdmissionError>,
-);
+
+#[derive(Clone, Copy, Default)]
+struct AdmissionEpochs {
+    observation: u64,
+    queue: u64,
+}
+
+struct AdmissionResult {
+    session: String,
+    request: RequestId,
+    attempt: AdmissionEpochs,
+    result: Result<AdmissionOutcome, AdmissionError>,
+}
+
 type AdmissionJob = BoxFuture<'static, AdmissionResult>;
 
 // A `Deferred` attempt leaves the pending head in place, so its completion must
 // not re-scan the same request; only an external observation may retry it.
+#[derive(Debug, PartialEq, Eq)]
 enum AdmissionOutcome {
     Settled,
     Deferred,
@@ -57,11 +68,52 @@ enum Admitted {
     Rescan,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockScope {
+    /// Cannot succeed for this request within the current activation.
+    Activation,
+    /// Blocked until a Queue topic commit advances `AdmissionEpochs::queue`.
+    Queue,
+}
+
+struct BlockedAdmission {
+    request: RequestId,
+    scope: BlockScope,
+    error: String,
+    queue_epoch: u64,
+}
+
+impl BlockedAdmission {
+    fn is_parked(&self, request: &RequestId, queue_epoch: u64) -> bool {
+        &self.request == request
+            && match self.scope {
+                BlockScope::Activation => true,
+                BlockScope::Queue => self.queue_epoch == queue_epoch,
+            }
+    }
+}
+
+struct RetryAdmission {
+    request: RequestId,
+    retry: Retry,
+    attempts: u32,
+    last_error: String,
+    last_logged_at: Instant,
+    suppressed_logs: u64,
+}
+
+impl RetryAdmission {
+    fn is_waiting(&self, request: &RequestId, now: Instant) -> bool {
+        &self.request == request && self.retry.at() > now
+    }
+}
+
 #[derive(Default)]
 struct Admissions {
     in_flight: BTreeSet<String>,
     deferred: BTreeMap<String, RequestId>,
-    retries: BTreeMap<String, (RequestId, Retry)>,
+    blocked: BTreeMap<String, BlockedAdmission>,
+    retries: BTreeMap<String, RetryAdmission>,
     jobs: FuturesUnordered<AdmissionJob>,
 }
 
@@ -70,49 +122,186 @@ impl Admissions {
         self.retries
             .iter()
             .filter(|(session, _)| !self.in_flight.contains(*session))
-            .map(|(_, (_, retry))| retry.at())
+            .map(|(_, entry)| entry.retry.at())
             // A deadline that already elapsed woke us once. Re-arming it would
             // spin through failed scans instead of the producer-wide backoff.
             .filter(|at| *at > now)
             .min()
     }
+
+    fn wake_retries_now(&mut self, now: Instant) {
+        for (session, entry) in &mut self.retries {
+            if !self.in_flight.contains(session) {
+                entry.retry = entry.retry.wake_now(now);
+            }
+        }
+    }
+
+    fn is_skipped(
+        &self,
+        session: &str,
+        request: &RequestId,
+        queue_epoch: u64,
+        now: Instant,
+    ) -> bool {
+        self.deferred
+            .get(session)
+            .is_some_and(|deferred| deferred == request)
+            || self
+                .blocked
+                .get(session)
+                .is_some_and(|blocked| blocked.is_parked(request, queue_epoch))
+            || self
+                .retries
+                .get(session)
+                .is_some_and(|retried| retried.is_waiting(request, now))
+    }
+
+    fn retain_pending(
+        &mut self,
+        unresolved: &BTreeSet<String>,
+        pending: &BTreeMap<String, RequestId>,
+    ) {
+        self.retries.retain(|session, entry| {
+            unresolved.contains(session) || pending.get(session) == Some(&entry.request)
+        });
+        self.blocked.retain(|session, entry| {
+            unresolved.contains(session) || pending.get(session) == Some(&entry.request)
+        });
+    }
 }
 
-fn settle_admission(admissions: &mut Admissions, epoch: u64, outcome: AdmissionResult) {
-    let (session, request, attempt_epoch, result) = outcome;
+fn settle_admission(
+    admissions: &mut Admissions,
+    current: AdmissionEpochs,
+    outcome: AdmissionResult,
+    now: Instant,
+) {
+    let AdmissionResult {
+        session,
+        request,
+        attempt,
+        result,
+    } = outcome;
     admissions.in_flight.remove(&session);
     match result {
         Ok(AdmissionOutcome::Settled | AdmissionOutcome::Rescan) => {
             admissions.deferred.remove(&session);
+            admissions.blocked.remove(&session);
             admissions.retries.remove(&session);
         }
         Ok(AdmissionOutcome::Deferred) => {
+            admissions.blocked.remove(&session);
             admissions.retries.remove(&session);
             // The attempt may predate an observation that already made this
             // request admissible.
-            if attempt_epoch == epoch {
+            if attempt.observation == current.observation {
                 admissions.deferred.insert(session, request);
             }
         }
         Err(AdmissionError::Retry(error)) => {
             admissions.deferred.remove(&session);
-            tracing::error!(%session, %error, "Original queued admission requires reconciliation");
+            admissions.blocked.remove(&session);
             let previous = admissions
                 .retries
                 .get(&session)
-                .filter(|(retried, _)| retried == &request)
-                .map(|(_, retry)| *retry);
+                .filter(|entry| entry.request == request);
+            let next_retry = Retry::after_failure(previous.map(|entry| entry.retry), now);
+            let attempts = previous.map_or(1, |entry| entry.attempts.saturating_add(1));
+            let (last_logged_at, suppressed_logs) = match previous {
+                Some(entry)
+                    if entry.last_error == error
+                        && now.saturating_duration_since(entry.last_logged_at)
+                            < RETRY_LOG_INTERVAL =>
+                {
+                    let suppressed = entry.suppressed_logs.saturating_add(1);
+                    tracing::debug!(
+                        %session,
+                        %error,
+                        attempt = attempts,
+                        suppressed,
+                        next_retry_ms = next_retry.delay().as_millis() as u64,
+                        "Original queued admission retry deferred"
+                    );
+                    (entry.last_logged_at, suppressed)
+                }
+                Some(entry) => {
+                    tracing::error!(
+                        %session,
+                        %error,
+                        attempt = attempts,
+                        suppressed = entry.suppressed_logs,
+                        next_retry_ms = next_retry.delay().as_millis() as u64,
+                        "Original queued admission requires reconciliation"
+                    );
+                    (now, 0)
+                }
+                None => {
+                    tracing::error!(
+                        %session,
+                        %error,
+                        attempt = attempts,
+                        next_retry_ms = next_retry.delay().as_millis() as u64,
+                        "Original queued admission requires reconciliation"
+                    );
+                    (now, 0)
+                }
+            };
             admissions.retries.insert(
                 session,
-                (request, Retry::after_failure(previous, Instant::now())),
+                RetryAdmission {
+                    request,
+                    retry: next_retry,
+                    attempts,
+                    last_error: error,
+                    last_logged_at,
+                    suppressed_logs,
+                },
+            );
+        }
+        Err(AdmissionError::BlockedUntilQueueChange(error)) => {
+            admissions.deferred.remove(&session);
+            admissions.retries.remove(&session);
+            let already_logged = admissions.blocked.get(&session).is_some_and(|entry| {
+                entry.request == request && entry.scope == BlockScope::Queue && entry.error == error
+            });
+            if !already_logged {
+                tracing::warn!(
+                    %session,
+                    %error,
+                    "Queued admission is blocked until the queue changes"
+                );
+            }
+            admissions.blocked.insert(
+                session,
+                BlockedAdmission {
+                    request,
+                    scope: BlockScope::Queue,
+                    error,
+                    queue_epoch: attempt.queue,
+                },
             );
         }
         Err(AdmissionError::Permanent(error)) => {
+            admissions.deferred.remove(&session);
             admissions.retries.remove(&session);
-            tracing::warn!(%session, %error, "Queued admission is permanently blocked");
-            if attempt_epoch == epoch {
-                admissions.deferred.insert(session, request);
+            let already_logged = admissions.blocked.get(&session).is_some_and(|entry| {
+                entry.request == request
+                    && entry.scope == BlockScope::Activation
+                    && entry.error == error
+            });
+            if !already_logged {
+                tracing::warn!(%session, %error, "Queued admission is permanently blocked");
             }
+            admissions.blocked.insert(
+                session,
+                BlockedAdmission {
+                    request,
+                    scope: BlockScope::Activation,
+                    error,
+                    queue_epoch: current.queue,
+                },
+            );
         }
     }
 }
@@ -185,7 +374,7 @@ impl Owner {
         let mut authority_due: Option<UnixMillis> = None;
         let mut retry: Option<Retry> = None;
         let mut admissions = Admissions::default();
-        let mut epoch: u64 = 0;
+        let mut epochs = AdmissionEpochs::default();
         let mut completed: Option<AdmissionResult> = None;
         loop {
             if self.stop.is_cancelled() {
@@ -196,16 +385,28 @@ impl Owner {
             // attempts against the newest observation rather than the one that
             // dispatched them.
             let mut observed = false;
+            let mut queue_observed = false;
+            let mut sources_observed = false;
             match sources.has_changed() {
                 Ok(true) => {
                     sources.borrow_and_update();
                     cause = ReadyCause::CapabilitySourceChanged;
                     observed = true;
+                    sources_observed = true;
                 }
                 Ok(false) => {}
                 Err(_) => return,
             }
-            for subscription in [&mut queue, &mut runs, &mut completions] {
+            match queue.has_changed() {
+                Ok(true) => {
+                    queue.borrow_and_update();
+                    observed = true;
+                    queue_observed = true;
+                }
+                Ok(false) => {}
+                Err(_) => return,
+            }
+            for subscription in [&mut runs, &mut completions] {
                 match subscription.has_changed() {
                     Ok(true) => {
                         subscription.borrow_and_update();
@@ -216,16 +417,22 @@ impl Owner {
                 }
             }
             if observed {
-                epoch = epoch.wrapping_add(1);
+                epochs.observation = epochs.observation.wrapping_add(1);
                 admissions.deferred.clear();
             }
+            if queue_observed {
+                epochs.queue = epochs.queue.wrapping_add(1);
+            }
+            if sources_observed {
+                admissions.wake_retries_now(Instant::now());
+            }
             if let Some(outcome) = completed.take() {
-                settle_admission(&mut admissions, epoch, outcome);
+                settle_admission(&mut admissions, epochs, outcome, Instant::now());
             }
             // Coalesce the completions already available so one scan serves the
             // whole wave instead of rescanning once per job.
             while let Some(outcome) = admissions.jobs.next().now_or_never().flatten() {
-                settle_admission(&mut admissions, epoch, outcome);
+                settle_admission(&mut admissions, epochs, outcome, Instant::now());
             }
             let first_failure = retry.is_none();
             let at = UnixMillis(now() as i64);
@@ -245,7 +452,7 @@ impl Owner {
             }
             let scan_now = Instant::now();
             let mut admission_waits = match self
-                .schedule_ready_at(at, cause, &mut admissions, epoch, scan_now)
+                .schedule_ready_at(at, cause, &mut admissions, epochs, scan_now)
                 .await
             {
                 Ok((waits, wake_failed)) => {
@@ -305,8 +512,10 @@ impl Owner {
             settle_reads(failed, &mut cause, &mut retry, Instant::now());
             if failed {
                 // The failed pass may have missed the change that made a parked
-                // session admissible, so re-evaluate every parked session.
-                epoch = epoch.wrapping_add(1);
+                // session admissible, so re-evaluate deferred and queue-blocked
+                // sessions (activation-permanent blocks remain parked).
+                epochs.observation = epochs.observation.wrapping_add(1);
+                epochs.queue = epochs.queue.wrapping_add(1);
                 admissions.deferred.clear();
             }
             let due = ordinary_due.into_iter().chain(authority_due).min();
@@ -331,31 +540,33 @@ impl Owner {
                 changed = sources.changed() => {
                     if changed.is_err() { return; }
                     cause = ReadyCause::CapabilitySourceChanged;
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
                     admissions.deferred.clear();
+                    admissions.wake_retries_now(Instant::now());
                 },
                 changed = queue.changed() => {
                     if changed.is_err() { return; }
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
+                    epochs.queue = epochs.queue.wrapping_add(1);
                     admissions.deferred.clear();
                 },
                 changed = runs.changed() => {
                     if changed.is_err() { return; }
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
                     admissions.deferred.clear();
                 },
                 _ = self.wake_notify.notified() => {
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
                     admissions.deferred.clear();
                 },
                 changed = completions.changed() => {
                     if changed.is_err() { return; }
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
                     admissions.deferred.clear();
                 },
                 _ = admission_waits.next(), if !admission_waits.is_empty() => {},
                 _ = deadline => {
-                    epoch = epoch.wrapping_add(1);
+                    epochs.observation = epochs.observation.wrapping_add(1);
                     admissions.deferred.clear();
                     if authority_due.is_some_and(|due| due.0 <= now() as i64) {
                         cause = ReadyCause::CapabilitySourceChanged;
@@ -385,7 +596,7 @@ impl Owner {
         at: UnixMillis,
         cause: ReadyCause,
         admissions: &mut Admissions,
-        attempt_epoch: u64,
+        attempt: AdmissionEpochs,
         now: Instant,
     ) -> Result<(AdmissionWaits, bool), String> {
         if let Some(execution) = self.store.checkpoint_execution() {
@@ -476,8 +687,10 @@ impl Owner {
                 }
                 if self.runs.state().await.busy(&session) {
                     // Busy is not a failed attempt; the Run transition will wake
-                    // the scan again when this request becomes admissible.
+                    // the scan again when this request becomes admissible. Keep
+                    // any blocked entry unresolved until the session is idle.
                     admissions.retries.remove(&session);
+                    unresolved.insert(session);
                     continue;
                 }
                 if admissions.in_flight.contains(&session) {
@@ -506,31 +719,24 @@ impl Owner {
                 // The attempted request may differ from the ready head when a
                 // user message passes a waiting Goal.
                 let request = entry.request.id.clone();
-                // Only retried sessions need the pending snapshot; building it
+                // Only tracked sessions need the pending snapshot; building it
                 // for every entry clones ids and grows the map for nothing.
-                if admissions.retries.contains_key(&session) {
+                if admissions.retries.contains_key(&session)
+                    || admissions.blocked.contains_key(&session)
+                {
                     pending.insert(session.clone(), request.clone());
                 }
-                if admissions
-                    .deferred
-                    .get(&session)
-                    .is_some_and(|deferred| deferred == &request)
-                {
-                    continue;
-                }
-                if let Some((retried, retry)) = admissions.retries.get(&session)
-                    && retried == &request
-                    && retry.at() > now
-                {
+                if admissions.is_skipped(&session, &request, attempt.queue, now) {
                     continue;
                 }
                 let is_goal = matches!(entry.request.spec.trigger, Trigger::Goal { .. });
                 let (ordered, goal) = match self.queue_admission(&session, is_goal) {
                     Ok(guards) => guards,
                     Err(wait) => {
-                        // Lock contention is not a failed attempt; unlock wakes
-                        // the scan again.
-                        admissions.retries.remove(&session);
+                        // Lock contention is not a failed attempt; preserve any
+                        // existing retry backoff or block state while waiting
+                        // for unlock.
+                        unresolved.insert(session);
                         waits.push(wait);
                         continue;
                     }
@@ -551,13 +757,16 @@ impl Owner {
                             "agent_admission_task_failed: {error}"
                         ))),
                     };
-                    (session, request, attempt_epoch, result)
+                    AdmissionResult {
+                        session,
+                        request,
+                        attempt,
+                        result,
+                    }
                 }));
             }
         }
-        admissions.retries.retain(|session, (request, _)| {
-            unresolved.contains(session) || pending.get(session) == Some(request)
-        });
+        admissions.retain_pending(&unresolved, &pending);
         // A queue write can wake us before its admission locks are released.
         // Retry on unlock even if there are no further durable changes.
         Ok((waits, wake_failed))
@@ -600,13 +809,15 @@ impl Owner {
             return Ok(AdmissionOutcome::Settled);
         }
         self.require_execution(session).await?;
-        let original = self
+        let Some(original) = self
             .durable
             .queue()
             .entry(session.into(), request.clone())
             .await
             .map_err(|e| e.to_string())?
-            .ok_or("agent_queue_request_unavailable")?;
+        else {
+            return Ok(AdmissionOutcome::Settled);
+        };
         self.require_execution_spec(&original.request.spec).await?;
         let busy = {
             let runs = ordered.state().await;
@@ -650,7 +861,7 @@ impl Owner {
         let current = self.mutable_session(session).await?;
         if current.archived {
             // Restore commits with the Queue topic, which wakes this producer again.
-            return Err(AdmissionError::Permanent(
+            return Err(AdmissionError::BlockedUntilQueueChange(
                 "agent_session_configuration_changed".into(),
             ));
         }
@@ -687,14 +898,29 @@ impl Owner {
                 && queued.spec.budget_basis.is_none()
                 && matches!(&queued.spec.trigger, Trigger::Message { .. }) =>
             {
-                let accepted = self.executors.select(selection.clone())?.accepted;
-                let current = ContentBlob::json(&accepted).map_err(|error| error.to_string())?;
+                // Executors are captured once per activation; a disabled runtime
+                // or invalid selection cannot heal until a new activation starts.
+                let accepted = self
+                    .executors
+                    .select(selection.clone())
+                    .map_err(AdmissionError::Permanent)?
+                    .accepted;
+                let current = ContentBlob::json(&accepted)
+                    .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
                 if current.reference() == descriptor {
                     None
                 } else {
                     *descriptor = current.reference().clone();
                     Some(current)
                 }
+            }
+            BackendSpec::Executor { selection, .. } => {
+                // Any queued executor request that cannot be selected in this
+                // activation would fail restoration immediately after admission.
+                self.executors
+                    .select(selection.clone())
+                    .map_err(AdmissionError::Permanent)?;
+                None
             }
             _ => None,
         };
@@ -1302,5 +1528,789 @@ fn settle_reads(failed: bool, cause: &mut ReadyCause, retry: &mut Option<Retry>,
     } else {
         *retry = None;
         *cause = ReadyCause::Ordinary;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_api::contract::{
+        BackendPreference, Workspace, WorkspaceAccess, WorkspacePermissions,
+    };
+    use maka_agent_api::executor::{ExternalConfiguration, Selection};
+    use maka_agent_api::session::StoredSessionConfiguration;
+    use maka_agent_facts::durable::{
+        BackendSpec, Budget, FactId, RunOrigin, RunSpec, Trigger, UnixMillis,
+    };
+    use maka_agent_facts::execution::CollaborationMode;
+    use maka_agent_facts::executor::Settings;
+    use maka_agent_facts::language::Language;
+    use maka_agent_facts::memory::MemoryAdmission;
+    use maka_agent_state::queue::{Placement as QueuePlacement, PreparedRequest};
+    use maka_event_log::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner},
+        root_store::{RootStore, SessionCreationRequest},
+    };
+    use maka_host_runtime::application::{
+        NativeActivation, NativeRegistry,
+        host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+    };
+    use maka_packages::Package;
+    use maka_plugin_core::{
+        contract::{Availability, Cardinality, Export, Import},
+        package::{Declaration, EntryDeclaration, Implementation},
+    };
+    use serde_json::json;
+    use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+    fn req(id: &str) -> RequestId {
+        RequestId(id.into())
+    }
+
+    fn outcome(
+        session: &str,
+        request: &str,
+        attempt: AdmissionEpochs,
+        result: Result<AdmissionOutcome, AdmissionError>,
+    ) -> AdmissionResult {
+        AdmissionResult {
+            session: session.into(),
+            request: req(request),
+            attempt,
+            result,
+        }
+    }
+
+    #[test]
+    fn permanent_error_parks_across_observations_and_queue_changes_until_request_changes() {
+        let mut admissions = Admissions::default();
+        let start = Instant::now();
+        let attempt = AdmissionEpochs {
+            observation: 1,
+            queue: 1,
+        };
+        // Simulate an unrelated observation occurring while the attempt was in flight.
+        let current = AdmissionEpochs {
+            observation: 4,
+            queue: 2,
+        };
+        admissions.in_flight.insert("s1".into());
+        settle_admission(
+            &mut admissions,
+            current,
+            outcome(
+                "s1",
+                "req-codex",
+                attempt,
+                Err(AdmissionError::Permanent(
+                    "invalid executor input or output: External agent runtime is not enabled: codex"
+                        .into(),
+                )),
+            ),
+            start,
+        );
+
+        assert!(!admissions.in_flight.contains("s1"));
+        assert!(admissions.retries.is_empty());
+        assert_eq!(admissions.retry_at(start), None);
+        assert!(admissions.is_skipped("s1", &req("req-codex"), current.queue, start));
+
+        // Even after unrelated runs/completions/queue/deferred churn, the
+        // activation-permanent request stays parked without arming a retry.
+        admissions.deferred.clear();
+        assert!(admissions.is_skipped("s1", &req("req-codex"), current.queue + 10, start));
+        assert_eq!(admissions.retry_at(start), None);
+
+        // Replacing or cancelling the head request immediately unblocks the session.
+        assert!(!admissions.is_skipped("s1", &req("req-next"), current.queue + 10, start));
+        let pending = BTreeMap::from([("s1".into(), req("req-next"))]);
+        admissions.retain_pending(&BTreeSet::new(), &pending);
+        assert!(admissions.blocked.is_empty());
+    }
+
+    #[test]
+    fn queue_blocked_error_parks_until_queue_epoch_advances() {
+        let mut admissions = Admissions::default();
+        let start = Instant::now();
+        let epochs = AdmissionEpochs {
+            observation: 2,
+            queue: 3,
+        };
+        admissions.in_flight.insert("s-arch".into());
+        settle_admission(
+            &mut admissions,
+            epochs,
+            outcome(
+                "s-arch",
+                "req-1",
+                epochs,
+                Err(AdmissionError::BlockedUntilQueueChange(
+                    "agent_session_configuration_changed".into(),
+                )),
+            ),
+            start,
+        );
+
+        assert_eq!(admissions.retry_at(start), None);
+        // Unrelated observation churn does not unpark it.
+        admissions.deferred.clear();
+        assert!(admissions.is_skipped("s-arch", &req("req-1"), 3, start));
+
+        // Advancing queue_epoch (e.g. session restore commits CommitTopic::Queue)
+        // permits one re-evaluation.
+        assert!(!admissions.is_skipped("s-arch", &req("req-1"), 4, start));
+
+        // If still archived, re-settling at queue_epoch 4 parks it again.
+        let next_epochs = AdmissionEpochs {
+            observation: 5,
+            queue: 4,
+        };
+        settle_admission(
+            &mut admissions,
+            next_epochs,
+            outcome(
+                "s-arch",
+                "req-1",
+                next_epochs,
+                Err(AdmissionError::BlockedUntilQueueChange(
+                    "agent_session_configuration_changed".into(),
+                )),
+            ),
+            start + Duration::from_secs(1),
+        );
+        assert!(admissions.is_skipped("s-arch", &req("req-1"), 4, start + Duration::from_secs(1),));
+    }
+
+    #[test]
+    fn retry_error_backs_off_exponentially_throttles_logs_and_wakes_on_source_change() {
+        let mut admissions = Admissions::default();
+        let epochs = AdmissionEpochs::default();
+        let t0 = Instant::now();
+
+        let expected_delays = [1u64, 2, 4, 8, 16, 30, 30];
+        let mut now = t0;
+        for (index, &secs) in expected_delays.iter().enumerate() {
+            admissions.in_flight.insert("s-retry".into());
+            settle_admission(
+                &mut admissions,
+                epochs,
+                outcome(
+                    "s-retry",
+                    "req-1",
+                    epochs,
+                    Err(AdmissionError::Retry("database busy".into())),
+                ),
+                now,
+            );
+            let entry = admissions.retries.get("s-retry").expect("retry recorded");
+            assert_eq!(entry.attempts, (index + 1) as u32);
+            assert_eq!(entry.retry.delay(), Duration::from_secs(secs));
+            assert_eq!(
+                admissions.retry_at(now),
+                Some(now + Duration::from_secs(secs))
+            );
+            // Strictly skipped before the backoff deadline (prevents 2ms spin).
+            assert!(admissions.is_skipped(
+                "s-retry",
+                &req("req-1"),
+                epochs.queue,
+                now + Duration::from_millis(5),
+            ));
+            // Admissible once the backoff deadline arrives.
+            assert!(!admissions.is_skipped(
+                "s-retry",
+                &req("req-1"),
+                epochs.queue,
+                now + Duration::from_secs(secs),
+            ));
+            if index == 0 {
+                assert_eq!(entry.suppressed_logs, 0);
+                assert_eq!(entry.last_logged_at, t0);
+            } else if now.saturating_duration_since(t0) < RETRY_LOG_INTERVAL {
+                assert_eq!(entry.suppressed_logs, index as u64);
+                assert_eq!(entry.last_logged_at, t0);
+            } else {
+                // Once RETRY_LOG_INTERVAL has elapsed (attempt 7 at t0 + 61s),
+                // the throttled summary logs and resets the suppression counter.
+                assert_eq!(entry.suppressed_logs, 0);
+                assert_eq!(entry.last_logged_at, now);
+            }
+            now += Duration::from_secs(secs);
+        }
+
+        // Changing the error message logs immediately even within RETRY_LOG_INTERVAL.
+        let last_logged = admissions
+            .retries
+            .get("s-retry")
+            .expect("retry recorded")
+            .last_logged_at;
+        let soon = last_logged + Duration::from_secs(2);
+        settle_admission(
+            &mut admissions,
+            epochs,
+            outcome(
+                "s-retry",
+                "req-1",
+                epochs,
+                Err(AdmissionError::Retry("workspace locked".into())),
+            ),
+            soon,
+        );
+        let entry = admissions.retries.get("s-retry").expect("retry recorded");
+        assert_eq!(entry.suppressed_logs, 0);
+        assert_eq!(entry.last_logged_at, soon);
+
+        // An explicit capability/source change interrupts backoff immediately
+        // while keeping delay/throttle intact so a persisting error still backs off.
+        let wake_time = soon + Duration::from_millis(50);
+        assert!(admissions.is_skipped("s-retry", &req("req-1"), epochs.queue, wake_time));
+        admissions.wake_retries_now(wake_time);
+        assert!(!admissions.is_skipped("s-retry", &req("req-1"), epochs.queue, wake_time));
+
+        // Lock contention (session in unresolved, not in pending) preserves retry state.
+        let unresolved = BTreeSet::from(["s-retry".into()]);
+        admissions.retain_pending(&unresolved, &BTreeMap::new());
+        assert!(admissions.retries.contains_key("s-retry"));
+
+        // Settling clears retry state completely.
+        settle_admission(
+            &mut admissions,
+            epochs,
+            outcome("s-retry", "req-1", epochs, Ok(AdmissionOutcome::Settled)),
+            wake_time,
+        );
+        assert!(admissions.retries.is_empty());
+        assert_eq!(admissions.retry_at(wake_time), None);
+    }
+
+    struct QueueTestFixture {
+        owner: Arc<Owner>,
+        _host: Arc<Host>,
+        ws_path: String,
+        _temp: tempfile::TempDir,
+    }
+
+    async fn open_queue_fixture(external: Option<ExternalConfiguration>) -> QueueTestFixture {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws_dir = temp.path().join("workspace");
+        std::fs::create_dir_all(&ws_dir).expect("workspace dir");
+        let ws_dir = std::fs::canonicalize(&ws_dir).expect("canonical workspace dir");
+        let root = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("ownership"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let store = Arc::new(
+            RootStore::open(root, &migrations)
+                .await
+                .expect("open root store"),
+        );
+        let data = store.data_writer().expect("data writer");
+        let state = maka_agent_state::Store::new(
+            data.clone(),
+            maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("agent state");
+
+        let (tx, rx) = oneshot::channel::<Arc<Owner>>();
+        let tx = Arc::new(AsyncMutex::new(Some(tx)));
+        let catalog = Arc::new(maka_providers::catalog::Catalog::new(
+            maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+        ));
+        let helper = std::env::current_exe().expect("current exe");
+        let mut native = NativeRegistry::default();
+        native
+            .insert(
+                "test.queue.agent".into(),
+                Arc::new(move |ctx, input| {
+                    let tx = tx.clone();
+                    let catalog = catalog.clone();
+                    let state = state.clone();
+                    let helper = helper.clone();
+                    Box::pin(async move {
+                        let owner = Owner::open(
+                            ctx,
+                            input,
+                            catalog,
+                            state,
+                            helper,
+                            crate::Resources::default(),
+                        )
+                        .await
+                        .expect("open owner");
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send(owner.clone());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert queue test agent");
+
+        native
+            .insert(
+                "test.queue.gateway".into(),
+                Arc::new(|_, _| {
+                    Box::pin(async move {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert queue test gateway");
+
+        let agent_manifest = json!({
+            "schemaVersion": 1,
+            "id": "test.queue.agent",
+            "displayName": "test.queue.agent",
+            "description": "queue admission test",
+            "application": Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.queue.agent".into(),
+                    },
+                    configuration: crate::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        crate::EXPORT.into(),
+                        Export {
+                            contract: crate::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        });
+        let agent_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&agent_manifest).expect("manifest json"),
+        )]))
+        .expect("agent package");
+        let gateway_manifest = json!({
+            "schemaVersion": 1,
+            "id": "test.queue.gateway",
+            "displayName": "test.queue.gateway",
+            "description": "queue test gateway",
+            "application": Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.queue.gateway".into(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::from([(
+                        "agent".into(),
+                        Import {
+                            contract: crate::contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        });
+        let gateway_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&gateway_manifest).expect("gateway manifest json"),
+        )]))
+        .expect("gateway package");
+
+        let mut values = json!({
+            "permissions": {
+                "access": "danger_full_access",
+                "requestPermissions": true
+            },
+            "tools": []
+        });
+        if let Some(external) = external {
+            values["external"] = serde_json::to_value(external).expect("external json");
+        }
+        let agent_key = Uuid::from_u128(0xA6E1);
+        let gateway_key = Uuid::from_u128(0x6A72);
+        let deployment = Uuid::new_v4();
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "agent": {
+                            "key": agent_key,
+                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                            "usePackage": "host",
+                            "configuration": { "values": values }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "agent": [{ "kind": "instance", "path": ["agent"], "export": crate::EXPORT }]
+                            }
+                        }
+                    }
+                }))
+                .expect("application spec"),
+                vec![],
+                vec![agent_pkg, gateway_pkg],
+            )
+            .await
+            .expect("commit application");
+
+        let configuration = HostConfiguration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "agent": {
+                    "consumer": [gateway_key],
+                    "import": "agent",
+                    "grant": {
+                        "methods": ["queue"],
+                        "recovery": false
+                    }
+                }
+            }))
+            .expect("endpoints"),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).expect("host config json"),
+            )
+            .await
+            .expect("select launch");
+        let host = Host::open_with_options(
+            store,
+            deployment,
+            native,
+            None,
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open host");
+
+        let owner = rx.await.expect("owner activated");
+        QueueTestFixture {
+            owner,
+            _host: host,
+            ws_path: ws_dir.to_string_lossy().into_owned(),
+            _temp: temp,
+        }
+    }
+
+    async fn enqueue_external_followup(
+        fixture: &QueueTestFixture,
+        session_id: &str,
+        runtime: &str,
+    ) -> RequestId {
+        let now_ms = now();
+        let selection = Selection {
+            executor: "external".into(),
+            settings: Settings {
+                runtime: Some(runtime.into()),
+                ..Settings::default()
+            },
+        };
+        let workspace = Workspace {
+            path: fixture.ws_path.clone(),
+            project_id: None,
+            worktree: None,
+        };
+        let permissions = WorkspacePermissions {
+            access: WorkspaceAccess::DangerFullAccess,
+            request_permissions: true,
+        };
+        let writer = fixture.owner.store.data_writer().expect("data writer");
+        let sel_clone = selection.clone();
+        let perms_clone = permissions.clone();
+        let create_stmt = fixture
+            .owner
+            .store
+            .prepare_session_creation(
+                SessionCreationRequest {
+                    id: session_id,
+                    fingerprint: &format!("fp-{session_id}"),
+                    owner_scope: &fixture.owner.prefix,
+                    workspace: move |_| workspace,
+                    project: None,
+                    now: now_ms,
+                },
+                &writer,
+                move |binding| {
+                    let stored = StoredSessionConfiguration {
+                        incognito: false,
+                        parent_session_id: None,
+                        backend: Some(BackendPreference::Executor {
+                            selection: sel_clone.clone(),
+                        }),
+                        applied_role: None,
+                        collaboration_mode: CollaborationMode::default(),
+                        tools: None,
+                        compaction_prompt: None,
+                        system_prompt: None,
+                        title: "Queue Test".into(),
+                        title_is_manual: false,
+                        pinned: false,
+                        labels: Vec::new(),
+                        workspace: binding,
+                        permissions: perms_clone.clone(),
+                        native_access_before_external: None,
+                        boundary_revision: 0,
+                    };
+                    Ok(serde_json::to_value(stored)?)
+                },
+            )
+            .await
+            .expect("prepare session creation");
+        writer.write(create_stmt).await.expect("create session");
+        let current = fixture
+            .owner
+            .mutable_session(session_id)
+            .await
+            .expect("read created session");
+
+        let descriptor = ContentBlob::json(&json!({
+            "selection": selection,
+            "import": "external",
+            "member": 0,
+            "basis": "prior-activation-basis",
+        }))
+        .expect("descriptor blob");
+        let system_prompt = ContentBlob::json(&json!({ "text": "" })).expect("prompt blob");
+        let tool_selection = ContentBlob::json(&json!([])).expect("tool selection blob");
+        let request_id = RequestId(format!("req_{}", Uuid::new_v4().simple()));
+        let message_id = format!("m_{}", Uuid::new_v4().simple());
+        let raw_message: MessageInput =
+            serde_json::from_value(json!({ "text": "hello" })).expect("message input");
+        let input = ContentBlob::json(&raw_message).expect("input blob");
+        let source_msg = ContentBlob::json(&RootSourceMessage {
+            message: DeliveredMessage {
+                origin: None,
+                message_id: message_id.clone(),
+                submitted_content_digest: raw_message
+                    .content_digest()
+                    .expect("message content digest"),
+                content: raw_message.clone(),
+            },
+            unprepared_content: raw_message,
+            submitted_placement: Placement::NextTurn,
+            disposition: MessageDisposition::Followup,
+            submitted_intent: None,
+            from_channel: false,
+        })
+        .expect("source blob");
+        let resources = ContentBlob::json(&json!({})).expect("resources blob");
+        let resolved_perms = maka_sandbox::Permissions {
+            sandbox: maka_sandbox::Sandbox::Disabled,
+            approval: maka_sandbox::Approval::Never,
+        };
+        let spec = RunSpec {
+            schema_version: 1,
+            owner: fixture.owner.run_owner(),
+            session_id: session_id.into(),
+            turn_id: format!("t_{}", Uuid::new_v4().simple()),
+            origin: RunOrigin::Local,
+            trigger: Trigger::Message {
+                message_id: message_id.clone(),
+            },
+            workspace: fixture.ws_path.clone(),
+            permission_basis: current.configuration.permission_basis(),
+            permission_ceiling: resolved_perms,
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: BackendSpec::Executor {
+                selection,
+                descriptor: descriptor.reference().clone(),
+            },
+            collaboration: CollaborationMode::default(),
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            memory_admission: MemoryAdmission::Disabled,
+            automatic_memory_epoch: None,
+            system_prompt: system_prompt.reference().clone(),
+            tool_selection: tool_selection.reference().clone(),
+            input: input.reference().clone(),
+            budget: Budget {
+                tokens: None,
+                retries: 0,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        let prepared = PreparedRequest {
+            id: request_id.clone(),
+            message_id,
+            spec,
+            enqueue_memory_epoch: None,
+            source: source_msg.reference().clone(),
+            resources: resources.reference().clone(),
+            required_tools: BTreeSet::new(),
+        };
+        let command = QueueCommand {
+            id: FactId::new(),
+            at: UnixMillis(now_ms as i64),
+            expected_revision: 0,
+            edit: QueueEdit::Enqueue {
+                request: Box::new(prepared),
+                placement: QueuePlacement::Followup,
+            },
+        };
+        fixture
+            .owner
+            .durable
+            .queue()
+            .execute(
+                session_id.into(),
+                command,
+                vec![
+                    descriptor,
+                    system_prompt,
+                    tool_selection,
+                    input,
+                    source_msg,
+                    resources,
+                ],
+            )
+            .await
+            .expect("enqueue followup");
+        request_id
+    }
+
+    #[tokio::test]
+    async fn disabled_external_runtime_is_classified_permanent_and_does_not_spin() {
+        let external: ExternalConfiguration = serde_json::from_value(json!({
+            "runtimes": {
+                "claude": true,
+                "codex": false
+            }
+        }))
+        .expect("external config");
+        let fixture = open_queue_fixture(Some(external)).await;
+        let session = format!("{}{}", fixture.owner.prefix, Uuid::new_v4().simple());
+        let request = enqueue_external_followup(&fixture, &session, "codex").await;
+
+        // 1. Direct admission classifies disabled external runtime as Permanent, not Retry.
+        let ordered = fixture.owner.runs.ordered(&session).await;
+        let direct = fixture
+            .owner
+            .admit_queued(&session, request.clone(), ordered, None)
+            .await;
+        match direct {
+            Err(AdmissionError::Permanent(message)) => {
+                assert!(
+                    message.contains("External agent runtime is not enabled: codex"),
+                    "unexpected permanent error: {message}"
+                );
+            }
+            other => panic!("expected Permanent admission error, got {other:?}"),
+        }
+
+        // 2. Driving schedule_ready_at -> settle_admission parks the request
+        //    with zero retry timer and zero re-spawns on subsequent scans.
+        let mut admissions = Admissions::default();
+        let mut epochs = AdmissionEpochs::default();
+        let scan1 = Instant::now();
+        let (_, wake_failed) = fixture
+            .owner
+            .schedule_ready_at(
+                UnixMillis(now() as i64),
+                ReadyCause::Ordinary,
+                &mut admissions,
+                epochs,
+                scan1,
+            )
+            .await
+            .expect("scan 1");
+        assert!(!wake_failed);
+        assert_eq!(admissions.in_flight.len(), 1);
+
+        let completed = admissions
+            .jobs
+            .next()
+            .await
+            .expect("admission job finished");
+        assert!(matches!(
+            completed.result,
+            Err(AdmissionError::Permanent(ref message))
+                if message.contains("External agent runtime is not enabled: codex")
+        ));
+        settle_admission(&mut admissions, epochs, completed, Instant::now());
+        assert!(admissions.retries.is_empty());
+        assert_eq!(admissions.retry_at(Instant::now()), None);
+        assert_eq!(
+            admissions
+                .blocked
+                .get(&session)
+                .map(|entry| (&entry.request, entry.scope)),
+            Some((&request, BlockScope::Activation))
+        );
+
+        // Simulate unrelated observation & queue events clearing deferred.
+        epochs.observation += 5;
+        epochs.queue += 2;
+        admissions.deferred.clear();
+
+        let (_, wake_failed) = fixture
+            .owner
+            .schedule_ready_at(
+                UnixMillis(now() as i64),
+                ReadyCause::Ordinary,
+                &mut admissions,
+                epochs,
+                Instant::now(),
+            )
+            .await
+            .expect("scan 2");
+        assert!(!wake_failed);
+        assert!(
+            admissions.in_flight.is_empty(),
+            "must not re-spawn blocked request"
+        );
+        assert!(admissions.jobs.is_empty());
+        assert_eq!(admissions.retry_at(Instant::now()), None);
+    }
+
+    #[tokio::test]
+    async fn missing_external_executor_is_classified_permanent_and_parks() {
+        let fixture = open_queue_fixture(None).await;
+        let session = format!("{}{}", fixture.owner.prefix, Uuid::new_v4().simple());
+        let request = enqueue_external_followup(&fixture, &session, "codex").await;
+
+        let ordered = fixture.owner.runs.ordered(&session).await;
+        let direct = fixture
+            .owner
+            .admit_queued(&session, request, ordered, None)
+            .await;
+        assert_eq!(
+            direct,
+            Err(AdmissionError::Permanent(
+                "agent_executor_unavailable".into()
+            ))
+        );
     }
 }
