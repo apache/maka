@@ -305,7 +305,6 @@ export function createQuickTools(
         let next = diskPrefs;
         for (const op of queued) next = op(next);
         fallbackHydrated = true;
-        fallbackLoading = null;
         batch(() => {
           fallbackPrefs.set(next);
           fallbackFailure.set(null);
@@ -316,9 +315,11 @@ export function createQuickTools(
       })
       .catch((reason) => {
         if (!alive) return;
-        fallbackLoading = null;
         pendingFallbackOps.length = 0;
         fallbackFailure.set(reason);
+      })
+      .finally(() => {
+        if (fallbackLoading === run) fallbackLoading = null;
       });
     fallbackLoading = run;
     return run;

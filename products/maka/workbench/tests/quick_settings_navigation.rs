@@ -739,7 +739,7 @@ fn quick_tools_settings_fallback_order_and_toggles_update_launcher_immediately()
     app.wait_for("text:triggered:ask-maka:rust").unwrap();
 
     // Promote Google above Ask Maka in Settings while Launcher remains mounted;
-    // Launcher updates live via listeners/emit and Enter now triggers Google.
+    // Launcher updates live via quick.fallbacks and Enter now triggers Google.
     app.press("role:button[Clear triggered]").unwrap();
     app.press("role:button[Move Google up]").unwrap();
     app.type_text("label:Search tools or ask Maka", "").unwrap();
