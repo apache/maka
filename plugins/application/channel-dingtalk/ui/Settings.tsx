@@ -260,9 +260,9 @@ export function DingTalkSettings(props: {
         <SettingsAnchor id="dingtalk-accounts">
           <SettingsSection title={t('section.accounts')}>
             <If when={!store.loading() && store.accounts().length === 0}>
-              <SettingsRow label={t('account.empty')} />
+              <SettingsRow label={t('account.empty')} tone="muted" />
             </If>
-            <Each of={() => store.accounts()} key={(acc) => acc.id}>
+            <Each<DingTalkChannelAccount> of={store.accounts()} key={(acc) => acc.id}>
               {(acc) => {
                 const meta = () => statusMeta(acc(), t);
                 const cfg = () => readAccountConfig(acc());
@@ -362,10 +362,10 @@ export function DingTalkSettings(props: {
             note={t('section.pendingPairingsNote')}
           >
             <If when={store.pendingPairings().length === 0}>
-              <SettingsRow label={t('pairing.emptyPending')} />
+              <SettingsRow label={t('pairing.emptyPending')} tone="muted" />
             </If>
-            <Each of={() => store.pendingPairings()} key={(entry) => entry.key}>
-              {(entry: () => FlattenedPairing) => (
+            <Each<FlattenedPairing> of={store.pendingPairings()} key={(entry) => entry.key}>
+              {(entry) => (
                 <SettingsRow
                   label={t('pairing.senderLabel', { senderId: entry().pairing.senderId })}
                   description={t('pairing.accountMeta', {
@@ -410,10 +410,10 @@ export function DingTalkSettings(props: {
 
           <SettingsSection title={t('section.reviewedPairings')}>
             <If when={store.reviewedPairings().length === 0}>
-              <SettingsRow label={t('pairing.emptyReviewed')} />
+              <SettingsRow label={t('pairing.emptyReviewed')} tone="muted" />
             </If>
-            <Each of={() => store.reviewedPairings()} key={(entry) => entry.key}>
-              {(entry: () => FlattenedPairing) => {
+            <Each<FlattenedPairing> of={store.reviewedPairings()} key={(entry) => entry.key}>
+              {(entry) => {
                 const approved = () => entry().pairing.decision === 'approved';
                 return (
                   <SettingsRow
