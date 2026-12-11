@@ -42,6 +42,10 @@ impl Deref for Source {
 }
 impl Source {
     pub(super) fn original(text: &str) -> Self {
+        Self::at(text, 0)
+    }
+
+    pub(super) fn at(text: &str, offset: usize) -> Self {
         Self {
             text: text.to_owned(),
             pieces: if text.is_empty() {
@@ -49,7 +53,7 @@ impl Source {
             } else {
                 vec![Piece {
                     rendered: 0..text.len(),
-                    original: 0..text.len(),
+                    original: offset..offset + text.len(),
                     literal: true,
                 }]
             },
@@ -84,12 +88,25 @@ impl Source {
     pub(super) fn append(&mut self, source: &Self) {
         let offset = self.text.len();
         self.text.push_str(source);
-        self.pieces
-            .extend(source.pieces.iter().cloned().map(|mut p| {
-                p.rendered.start += offset;
-                p.rendered.end += offset;
-                p
-            }));
+        for mut piece in source.pieces.iter().cloned() {
+            piece.rendered.start += offset;
+            piece.rendered.end += offset;
+            self.push_piece(piece);
+        }
+    }
+
+    fn push_piece(&mut self, piece: Piece) {
+        if piece.literal
+            && let Some(previous) = self.pieces.last_mut()
+            && previous.literal
+            && previous.rendered.end == piece.rendered.start
+            && previous.original.end == piece.original.start
+        {
+            previous.rendered.end = piece.rendered.end;
+            previous.original.end = piece.original.end;
+        } else {
+            self.pieces.push(piece);
+        }
     }
     pub(super) fn normalize(self) -> Self {
         if !self.contains('\r') {
@@ -253,7 +270,7 @@ impl Writer<'_> {
             } else {
                 p.original.clone()
             };
-            self.out.pieces.push(Piece {
+            self.out.push_piece(Piece {
                 rendered: offset + s - a..offset + e - a,
                 original,
                 literal: p.literal,
