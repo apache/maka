@@ -1,0 +1,981 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { loadPluginModule } from './load.mjs';
+
+const workerMod = await loadPluginModule('worker.ts');
+const proto = await loadPluginModule('protocol.ts');
+
+const syntheticBotToken = (tag = '1') => ['synthetic', 'slack', 'bot', tag].join('-');
+const syntheticAppToken = (tag = '1') => ['synthetic', 'slack', 'app', tag].join('-');
+
+function createFakeTimers(initialNow = 10_000) {
+  let nowMs = initialNow;
+  let nextId = 1;
+  const scheduled = new Map();
+  return {
+    timers: {
+      now: () => nowMs,
+      random: () => 0.5,
+      setTimeout(cb, ms) {
+        const id = nextId++;
+        scheduled.set(id, { id, at: nowMs + Math.max(0, ms), ms, cb });
+        return id;
+      },
+      clearTimeout(id) {
+        scheduled.delete(id);
+      },
+    },
+    pendingCount: () => scheduled.size,
+    pendingDelays: () => [...scheduled.values()].map((entry) => entry.ms),
+    async advanceBy(ms) {
+      nowMs += ms;
+      while (true) {
+        const due = [...scheduled.values()]
+          .filter((entry) => entry.at <= nowMs)
+          .sort((a, b) => a.at - b.at || a.id - b.id);
+        if (due.length === 0) break;
+        for (const entry of due) {
+          if (!scheduled.has(entry.id)) continue;
+          scheduled.delete(entry.id);
+          entry.cb();
+        }
+        await flushMicrotasks();
+      }
+    },
+  };
+}
+
+async function flushMicrotasks(turns = 16) {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+async function waitFor(predicate, label = 'condition', maxTurns = 200) {
+  for (let i = 0; i < maxTurns; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  throw new Error(`waitFor timed out: ${label}`);
+}
+
+function createMockWs() {
+  let nextSocketId = 1;
+  const sockets = new Map();
+  const events = {
+    connects: [],
+    sends: [],
+    closes: [],
+  };
+
+  function getSocket(socketId) {
+    const s = sockets.get(socketId);
+    if (!s) throw new Error(`unknown socket ${socketId}`);
+    return s;
+  }
+
+  return {
+    events,
+    client: {
+      async connect(url) {
+        const socketId = nextSocketId++;
+        sockets.set(socketId, {
+          socketId,
+          url,
+          queue: [],
+          waiters: [],
+          closed: false,
+        });
+        events.connects.push({ socketId, url });
+        return { socketId };
+      },
+      async send(socketId, data, binary) {
+        events.sends.push({ socketId, data, binary });
+      },
+      async recv(socketId) {
+        const s = getSocket(socketId);
+        if (s.queue.length > 0) return s.queue.shift();
+        if (s.closed) return { kind: 'closed', code: 1000, reason: 'closed' };
+        return await new Promise((resolve) => {
+          s.waiters.push(resolve);
+        });
+      },
+      async close(socketId, code, reason) {
+        const s = sockets.get(socketId);
+        events.closes.push({ socketId, code: code ?? null, reason: reason ?? null });
+        if (!s || s.closed) return;
+        s.closed = true;
+        while (s.waiters.length > 0) {
+          const resolve = s.waiters.shift();
+          resolve({ kind: 'closed', code: code ?? 1000, reason: reason ?? 'closed' });
+        }
+      },
+    },
+    pushText(socketId, obj) {
+      const s = getSocket(socketId);
+      const msg = { kind: 'text', data: typeof obj === 'string' ? obj : JSON.stringify(obj) };
+      if (s.waiters.length > 0) {
+        s.waiters.shift()(msg);
+      } else {
+        s.queue.push(msg);
+      }
+    },
+    serverClose(socketId, code = 1006, reason = 'server_closed') {
+      const s = getSocket(socketId);
+      s.closed = true;
+      const msg = { kind: 'closed', code, reason };
+      while (s.waiters.length > 0) {
+        s.waiters.shift()(msg);
+      }
+    },
+  };
+}
+
+function makeWorkerAccount(overrides = {}) {
+  return {
+    id: 'acc-1',
+    revision: 1,
+    generation: 1,
+    installationId: ['bot-1'],
+    providerPackage: 'maka.channel.slack',
+    channelKind: 'slack',
+    enabled: true,
+    config: {
+      chatScope: 'dm_and_mentions',
+      apiBaseUrl: 'https://slack.com/api',
+    },
+    credentialConfigured: true,
+    status: 'stopped',
+    statusDetail: null,
+    updatedAt: 1,
+    ...overrides,
+  };
+}
+
+function createMockRuntime(initialAccounts, secretProvider) {
+  let accounts = [...initialAccounts];
+  const statuses = [];
+  const inbounds = [];
+  const outboxAcks = [];
+  const feedbackAcks = [];
+  let outboxItems = [];
+  let submitHandler = async () => ({ outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' });
+
+  return {
+    statuses,
+    inbounds,
+    outboxAcks,
+    feedbackAcks,
+    setAccounts(next) {
+      accounts = [...next];
+    },
+    setOutbox(items) {
+      outboxItems = [...items];
+    },
+    setSubmitHandler(fn) {
+      submitHandler = fn;
+    },
+    client: {
+      async listWorkerAccounts() {
+        return accounts;
+      },
+      async readCredential(id, generation) {
+        return { kind: 'found', secret: secretProvider(id, generation), generation };
+      },
+      async reportStatus(id, generation, status, detail) {
+        statuses.push({ id, generation, status, detail: detail ?? null });
+        return { kind: 'applied' };
+      },
+      async submitInbound(input) {
+        inbounds.push(input);
+        return await submitHandler(input);
+      },
+      async pullOutbox() {
+        const items = outboxItems.splice(0, 10);
+        return { kind: 'ready', items, feedback: [] };
+      },
+      async ackOutbox(input) {
+        outboxAcks.push(input);
+        return {
+          kind: 'updated',
+          status: input.outcome === 'delivered' ? 'delivered' : 'pending',
+          attempts: 1,
+        };
+      },
+      async ackFeedback(id, generation, throughSequence) {
+        feedbackAcks.push({ id, generation, throughSequence });
+        return { kind: 'applied' };
+      },
+    },
+  };
+}
+
+test('Socket Mode sends immediate envelope ACK before slow submitInbound, deduplicates message+app_mention, and skips dedup on backpressure', async () => {
+  const bot = syntheticBotToken('ack');
+  const app = syntheticAppToken('ack');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  let releaseSubmit = null;
+  let submitCalls = 0;
+  runtime.setSubmitHandler(async (input) => {
+    submitCalls += 1;
+    if (submitCalls === 1) {
+      // Hold submitInbound open to prove WS ACK is NOT blocked on downstream work
+      await new Promise((resolve) => {
+        releaseSubmit = resolve;
+      });
+      return { outcome: 'backpressure' };
+    }
+    return { outcome: 'accepted', sequence: submitCalls, feedbackStage: 'accepted' };
+  });
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      if (req.url.endsWith('/apps.connections.open')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+        };
+      }
+      throw new Error(`unexpected url ${req.url}`);
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    {},
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1, 'ws connect');
+
+  ws.pushText(1, { type: 'hello', num_connections: 1 });
+  await waitFor(() => runtime.statuses.some((s) => s.status === 'connected'), 'connected');
+
+  const payload = {
+    type: 'event_callback',
+    event_id: 'Ev_BP_1',
+    event: {
+      type: 'message',
+      channel: 'C10',
+      channel_type: 'channel',
+      user: 'U_HUMAN',
+      text: '<@U_BOT> run tests',
+      ts: '1700000010.000100',
+    },
+  };
+
+  ws.pushText(1, { type: 'events_api', envelope_id: 'env-1', payload });
+  await waitFor(() => ws.events.sends.length === 1, 'immediate envelope ack');
+  assert.deepEqual(JSON.parse(ws.events.sends[0].data), { envelope_id: 'env-1' });
+  await waitFor(() => releaseSubmit !== null, 'submitInbound started');
+  // Release with backpressure -> dedup MUST NOT record it
+  releaseSubmit();
+  await flushMicrotasks();
+
+  // Retry same event -> admitted now because backpressure was not cached
+  ws.pushText(1, { type: 'events_api', envelope_id: 'env-2', payload });
+  await waitFor(() => runtime.inbounds.length === 2, 'retry admitted after backpressure');
+
+  // Matching app_mention with same channel:ts but different event_id -> deduplicated!
+  ws.pushText(1, {
+    type: 'events_api',
+    envelope_id: 'env-3',
+    payload: {
+      ...payload,
+      event_id: 'Ev_APP_MENTION_DUP',
+      event: { ...payload.event, type: 'app_mention' },
+    },
+  });
+  await waitFor(() => ws.events.sends.length === 3, 'ack duplicate app_mention');
+  await flushMicrotasks();
+  assert.equal(runtime.inbounds.length, 2, 'duplicate channel:ts must not re-submit');
+
+  await coord.cleanup();
+  assert.equal(fake.pendingCount(), 0);
+});
+
+test('outboxPollSleeps and outboxBackoffSleeps are isolated: inbound accepted nudge MUST NOT interrupt HTTP 429 Retry-After', async () => {
+  const bot = syntheticBotToken('429');
+  const app = syntheticAppToken('429');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  let postAttempts = 0;
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      if (req.url.endsWith('/apps.connections.open')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+        };
+      }
+      if (req.url.endsWith('/chat.postMessage')) {
+        postAttempts += 1;
+        if (postAttempts === 1) {
+          return {
+            status: 429,
+            ok: false,
+            headers: { 'retry-after': '5' },
+            body: JSON.stringify({ ok: false, error: 'ratelimited' }),
+          };
+        }
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, ts: '1.1' }),
+        };
+      }
+      throw new Error(`unexpected url ${req.url}`);
+    },
+  };
+
+  runtime.setOutbox([
+    {
+      id: 42,
+      accountId: 'acc-1',
+      generation: 1,
+      inboxSequence: 1,
+      botOutboxSequence: 1,
+      chunkIndex: 0,
+      conversationId: 'D1',
+      senderId: 'U1',
+      replyTarget: { kind: 'slack', channel: 'D1', channelType: 'im', messageTs: '100.1' },
+      text: 'hello rate limit',
+      attempts: 0,
+      updatedAt: 1,
+    },
+  ]);
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    { outboxIdlePollMs: 1_500, maxInBandRetryAfterMs: 10_000 },
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1 && postAttempts === 1, 'first 429 hit');
+
+  ws.pushText(1, { type: 'hello' });
+  await waitFor(() => runtime.statuses.some((s) => s.status === 'connected'), 'connected');
+
+  // Inbound accepted event triggers nudgeOutbox() while outbox is sleeping 5000ms for HTTP 429 Retry-After!
+  ws.pushText(1, {
+    type: 'events_api',
+    envelope_id: 'env-nudge',
+    payload: {
+      type: 'event_callback',
+      event_id: 'Ev_Nudge',
+      event: {
+        type: 'message',
+        channel: 'D1',
+        channel_type: 'im',
+        user: 'U1',
+        text: 'ping',
+        ts: '101.1',
+      },
+    },
+  });
+  await waitFor(() => runtime.inbounds.length === 1, 'inbound accepted');
+  await flushMicrotasks();
+
+  // Retry MUST NOT have fired early!
+  assert.equal(postAttempts, 1, 'inbound nudge must not interrupt 429 Retry-After backoff');
+
+  await fake.advanceBy(4_999);
+  assert.equal(postAttempts, 1, '429 backoff must wait the full 5000ms');
+
+  await fake.advanceBy(1);
+  await waitFor(
+    () => postAttempts === 2 && runtime.outboxAcks.length === 1,
+    'retry after full 5000ms',
+  );
+  assert.equal(runtime.outboxAcks[0].outcome, 'delivered');
+
+  await coord.cleanup();
+  assert.equal(fake.pendingCount(), 0);
+});
+
+test('fatal auth error stops reconnect loop until generation bumps, and disconnect refresh_requested reconnects immediately', async () => {
+  const bot = syntheticBotToken('auth');
+  const app = syntheticAppToken('auth');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  let mode = 'refresh_then_fatal';
+  let openCalls = 0;
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      if (req.url.endsWith('/apps.connections.open')) {
+        openCalls += 1;
+        if (openCalls === 1) {
+          return {
+            status: 200,
+            ok: true,
+            headers: {},
+            body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+          };
+        }
+        if (mode === 'refresh_then_fatal') {
+          return {
+            status: 200,
+            ok: true,
+            headers: {},
+            body: JSON.stringify({ ok: false, error: 'token_revoked' }),
+          };
+        }
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t2' }),
+        };
+      }
+      throw new Error(`unexpected url ${req.url}`);
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    {},
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1, 'initial ws');
+  ws.pushText(1, { type: 'hello' });
+  await waitFor(() => runtime.statuses.some((s) => s.status === 'connected'), 'connected');
+
+  // Server requests refresh -> immediate reconnect without backoff
+  ws.pushText(1, { type: 'disconnect', reason: 'refresh_requested' });
+  await waitFor(
+    () => runtime.statuses.some((s) => s.status === 'error' && s.detail?.includes('token_revoked')),
+    'fatal token_revoked reported',
+  );
+  assert.equal(openCalls, 2);
+
+  // Reconciling again on the SAME generation MUST NOT spin up a reconnect loop
+  await coord.reconcileNow();
+  await flushMicrotasks();
+  assert.equal(openCalls, 2, 'fatal auth error must not auto-restart on same generation');
+
+  // Rotating credentials bumps generation -> cleanly starts fresh worker
+  mode = 'healthy';
+  runtime.setAccounts([makeWorkerAccount({ generation: 2 })]);
+  await coord.reconcileNow();
+  await waitFor(() => openCalls === 3 && ws.events.connects.length === 2, 'restarted on gen 2');
+
+  await coord.cleanup();
+  assert.equal(fake.pendingCount(), 0);
+});
+
+test('pairing_required dispatches asynchronously and surfaces non-silent errors (diagnostic + cooldown clear)', async () => {
+  const bot = syntheticBotToken('pair');
+  const app = syntheticAppToken('pair');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+  const diagnostics = [];
+
+  runtime.setSubmitHandler(async () => ({ outcome: 'pairing_required' }));
+
+  let postCalls = 0;
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      if (req.url.endsWith('/apps.connections.open')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+        };
+      }
+      if (req.url.endsWith('/chat.postMessage')) {
+        postCalls += 1;
+        if (postCalls === 1) {
+          return { status: 500, ok: false, headers: {}, body: 'server_oops' };
+        }
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, ts: '2.1' }),
+        };
+      }
+      throw new Error(`unexpected url ${req.url}`);
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    { onDiagnostic: (ev) => diagnostics.push(ev) },
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1, 'ws connect');
+  ws.pushText(1, { type: 'hello' });
+
+  ws.pushText(1, {
+    type: 'events_api',
+    envelope_id: 'env-p1',
+    payload: {
+      type: 'event_callback',
+      event_id: 'Ev_P1',
+      event: {
+        type: 'message',
+        channel: 'D9',
+        channel_type: 'im',
+        user: 'U_NEW',
+        text: 'hi 1',
+        ts: '10.1',
+      },
+    },
+  });
+  await waitFor(() => diagnostics.length === 1, 'pairing error surfaced via diagnostic');
+  assert.equal(diagnostics[0].scope, 'pairing_guidance');
+
+  // Because failure cleared cooldown, a second unpaired message immediately retries guidance
+  ws.pushText(1, {
+    type: 'events_api',
+    envelope_id: 'env-p2',
+    payload: {
+      type: 'event_callback',
+      event_id: 'Ev_P2',
+      event: {
+        type: 'message',
+        channel: 'D9',
+        channel_type: 'im',
+        user: 'U_NEW',
+        text: 'hi 2',
+        ts: '10.2',
+      },
+    },
+  });
+  await waitFor(() => postCalls === 2, 'retried pairing guidance after cooldown cleared');
+
+  await coord.cleanup();
+});
+
+test('P0 shutdown contract: SleepRegistry.close rejects new timers, worker.start after stop is no-op, cleanup never hangs on live WS', async () => {
+  const fake = createFakeTimers();
+  const reg = new workerMod.SleepRegistry(fake.timers);
+  const p1 = reg.sleep(5_000);
+  assert.equal(fake.pendingCount(), 1);
+  reg.close();
+  assert.equal(await p1, false);
+  assert.equal(fake.pendingCount(), 0);
+  // New sleep after close immediately resolves false without creating timer
+  assert.equal(await reg.sleep(5_000), false);
+  assert.equal(fake.pendingCount(), 0);
+
+  const bot = syntheticBotToken('clean');
+  const app = syntheticAppToken('clean');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const ws = createMockWs();
+  // Make recv never resolve even on close to verify cleanup() NEVER awaits worker exit
+  ws.client.recv = () => new Promise(() => {});
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: {},
+        body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+      };
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    {},
+    fake.timers,
+  );
+  coord.start();
+  await waitFor(() => ws.events.connects.length === 1, 'ws connected');
+  assert.equal(coord.accountProfiles().profiles.length, 1);
+
+  await coord.cleanup();
+  await coord.cleanup(); // idempotent
+  assert.equal(coord.activeWorkerCount(), 0);
+  assert.equal(coord.accountProfiles().profiles.length, 0);
+  assert.equal(fake.pendingCount(), 0);
+
+  // Worker started after stop is a clean no-op
+  const standalone = new workerMod.SlackAccountWorker(
+    makeWorkerAccount(),
+    runtime.client,
+    http,
+    ws.client,
+    {
+      allowLoopbackHttp: false,
+      reconcileIntervalMs: 5_000,
+      outboxIdlePollMs: 1_500,
+      outboxBusyPollMs: 120,
+      backoffBaseMs: 1_000,
+      backoffMaxMs: 60_000,
+      maxInBandRetryAfterMs: 30_000,
+      helloTimeoutMs: 30_000,
+      connectionWatchdogMs: 3_600_000,
+      pairingNoticeCooldownMs: 300_000,
+      botIdentityRetryCooldownMs: 60_000,
+      httpTimeoutMs: 15_000,
+      maxOutboundCodePoints: 3_900,
+    },
+    fake.timers,
+  );
+  standalone.stop();
+  await standalone.start();
+  assert.equal(standalone.isStopped(), true);
+});
+
+test('testConnection validates both auth.test and apps.connections.open and blocks cross-origin Vault override', async () => {
+  const bot = syntheticBotToken('tc');
+  const app = syntheticAppToken('tc');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  const calledUrls = [];
+  const http = {
+    async fetch(req) {
+      calledUrls.push(req.url);
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      if (req.url.endsWith('/apps.connections.open')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=ok' }),
+        };
+      }
+      throw new Error(`unexpected ${req.url}`);
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    {},
+    fake.timers,
+  );
+
+  // Cross-origin apiBaseUrl override without re-entering tokens MUST fail before any HTTP call
+  const blocked = await coord.testConnection({
+    accountId: 'acc-1',
+    apiBaseUrl: 'https://attacker.example.com/api',
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.errorCode, 'tokens_required_for_override');
+  assert.equal(calledUrls.length, 0);
+
+  // Valid Vault test invokes BOTH auth.test and apps.connections.open
+  const ok = await coord.testConnection({ accountId: 'acc-1' });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.botName, 'maka');
+  assert.equal(ok.teamName, 'Acme');
+  assert.deepEqual(calledUrls, [
+    'https://slack.com/api/auth.test',
+    'https://slack.com/api/apps.connections.open',
+  ]);
+  assert.equal(coord.accountProfiles().profiles.length, 1);
+
+  await coord.cleanup();
+});
+
+test('hello_timeout closes socket with 1011 and reconnects, and disconnect link_disabled stops fatally', async () => {
+  const bot = syntheticBotToken('hello');
+  const app = syntheticAppToken('hello');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: {},
+        body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+      };
+    },
+  };
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    { helloTimeoutMs: 500, backoffBaseMs: 200, backoffMaxMs: 500 },
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => ws.events.connects.length === 1, 'initial ws');
+
+  await fake.advanceBy(500);
+  await waitFor(
+    () =>
+      ws.events.closes.some(
+        (c) => c.socketId === 1 && c.code === 1011 && c.reason === 'hello_timeout',
+      ),
+    'hello_timeout close',
+  );
+
+  await fake.advanceBy(1_000);
+  await waitFor(() => ws.events.connects.length === 2, 'reconnected socket 2');
+  ws.pushText(2, { type: 'hello' });
+  await waitFor(() => runtime.statuses.some((s) => s.status === 'connected'), 'connected socket 2');
+
+  ws.pushText(2, { type: 'disconnect', reason: 'link_disabled' });
+  await waitFor(
+    () =>
+      runtime.statuses.some(
+        (s) => s.status === 'error' && s.detail === 'slack_socket_mode_disabled',
+      ),
+    'link_disabled fatal error',
+  );
+  await fake.advanceBy(10_000);
+  assert.equal(ws.events.connects.length, 2, 'link_disabled must not reconnect');
+
+  await coord.cleanup();
+});
+
+test('outbox chunks long messages and routes thread_ts for channel replies while omitting stale thread_ts for proactive pushes', async () => {
+  const bot = syntheticBotToken('chunk');
+  const app = syntheticAppToken('chunk');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  const posted = [];
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      if (req.url.endsWith('/apps.connections.open')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+        };
+      }
+      if (req.url.endsWith('/chat.postMessage')) {
+        posted.push(JSON.parse(req.body));
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, ts: '9.1' }),
+        };
+      }
+      throw new Error(`unexpected ${req.url}`);
+    },
+  };
+
+  runtime.setOutbox([
+    {
+      id: 1,
+      accountId: 'acc-1',
+      generation: 1,
+      inboxSequence: 5,
+      botOutboxSequence: 1,
+      chunkIndex: 0,
+      conversationId: 'C100',
+      senderId: 'U1',
+      replyTarget: { kind: 'slack', channel: 'C100', channelType: 'channel', messageTs: '100.1' },
+      text: 'alpha beta gamma delta epsilon',
+      attempts: 0,
+      updatedAt: 1,
+    },
+    {
+      id: 2,
+      accountId: 'acc-1',
+      generation: 1,
+      inboxSequence: null,
+      botOutboxSequence: 2,
+      chunkIndex: 0,
+      conversationId: 'C100',
+      senderId: 'U1',
+      replyTarget: { kind: 'slack', channel: 'C100', channelType: 'channel', messageTs: '100.1' },
+      text: 'proactive update',
+      attempts: 0,
+      updatedAt: 2,
+    },
+  ]);
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    { maxOutboundCodePoints: 16 },
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => runtime.outboxAcks.length === 2, 'both outbox items delivered');
+
+  const channelReplyChunks = posted.filter((p) => p.text !== 'proactive update');
+  assert.ok(channelReplyChunks.length >= 2, 'long message split into multiple chunks');
+  assert.equal(channelReplyChunks.map((p) => p.text).join(''), 'alpha beta gamma delta epsilon');
+  for (const chunk of channelReplyChunks) {
+    assert.equal(chunk.thread_ts, '100.1', 'inbound channel reply threads under messageTs');
+  }
+
+  const proactive = posted.find((p) => p.text === 'proactive update');
+  assert.ok(proactive);
+  assert.equal(proactive.thread_ts, undefined, 'proactive push must not attach to stale messageTs');
+
+  await coord.cleanup();
+});
