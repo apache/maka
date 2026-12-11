@@ -25,7 +25,7 @@ use maka_agent_facts::{
 use maka_agent_state::{DriverDomain, Store};
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::HostError;
-use maka_process::lifetime::ProcessIdentity;
+use maka_process::lifetime::{ProcessIdentity, ProcessObservation, observe};
 use serde_json::Value;
 use std::{sync::Arc, time::SystemTime};
 use uuid::Uuid;
@@ -125,6 +125,11 @@ fn legacy_identity(vm: Option<&CellVmBinding>, descriptor: &Value) -> bool {
     } else {
         descriptor
     };
-    serde_json::from_value::<ProcessIdentity>(identity.clone())
-        .is_ok_and(|process| process.pid() != 0 && !process.has_persistent_host_identity())
+    serde_json::from_value::<ProcessIdentity>(identity.clone()).is_ok_and(|process| {
+        !process.has_persistent_host_identity()
+            && matches!(
+                observe(&process),
+                Ok(ProcessObservation::Gone(_) | ProcessObservation::Unobservable { .. })
+            )
+    })
 }
