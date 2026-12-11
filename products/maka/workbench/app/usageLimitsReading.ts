@@ -238,7 +238,7 @@ async function fetchEntry(entry: SharedEntry, isFollowup = false) {
     }
     return;
   }
-  entry.freshUntil = Date.now() + REFRESH_INTERVAL;
+  entry.freshUntil = refreshing ? 0 : Date.now() + REFRESH_INTERVAL;
   for (const subscriber of [...entry.subscribers]) subscriber(observation);
 
   if (entry.subscribers.size > 0 && result.kind !== 'unsupported') {

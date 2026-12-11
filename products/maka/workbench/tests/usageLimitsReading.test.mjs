@@ -144,3 +144,36 @@ test('warm external ready response without refreshing: true issues no follow-up 
     stop();
   }
 });
+
+test('unmounting before refreshing: true resolves does not pin stale cache for 60s', async () => {
+  const first = deferred();
+  const calls = [];
+  const host = {
+    async query(endpoint, method, input) {
+      calls.push({ endpoint, method, input });
+      if (calls.length === 1) return await first.promise;
+      return { kind: 'ready', limits: [limit(58)] };
+    },
+  };
+
+  const stop1 = watchUsageLimits(host, { kind: 'external', runtime: 'antigravity' }, () => {});
+  assert.equal(calls.length, 1);
+  stop1();
+
+  first.resolve({ kind: 'ready', limits: [limit(12)], refreshing: true });
+  await flushMicrotasks();
+  assert.equal(calls.length, 1);
+
+  const observations = [];
+  const stop2 = watchUsageLimits(host, { kind: 'external', runtime: 'antigravity' }, (obs) => {
+    observations.push(obs);
+  });
+  try {
+    await flushMicrotasks();
+    assert.equal(calls.length, 2);
+    assert.equal(observations.at(-1).reading.result.kind, 'ready');
+    assert.equal(observations.at(-1).reading.result.limits[0].usedPercent, 58);
+  } finally {
+    stop2();
+  }
+});

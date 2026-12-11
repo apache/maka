@@ -656,7 +656,7 @@ impl External {
                 let fp = fingerprints.get(&runtime).cloned().flatten();
                 (runtime, fp)
             }),
-            read != catalog::Read::Snapshot,
+            needs_fingerprint,
         );
         for (runtime, probe_epoch) in work {
             let owner = self.clone();
@@ -1559,6 +1559,7 @@ struct UsageLimitsCache {
 
 struct UsageEntry {
     fingerprint: Option<probe_cache::ProbeFingerprint>,
+    disk_hydrated: bool,
     value: Option<Value>,
     checked: Option<Instant>,
     in_flight: Option<tokio::sync::watch::Receiver<UsageOutcome>>,
@@ -1615,7 +1616,10 @@ impl UsageLimitsCache {
         if entry.fingerprint.as_ref() != fingerprint {
             return true;
         }
-        entry.value.is_none() && entry.checked.is_none() && entry.in_flight.is_none()
+        !entry.disk_hydrated
+            && entry.value.is_none()
+            && entry.checked.is_none()
+            && entry.in_flight.is_none()
     }
 
     fn is_current_probe(
@@ -1655,6 +1659,7 @@ impl UsageLimitsCache {
             };
             if fingerprint_changed {
                 entry.fingerprint = fingerprint.clone();
+                entry.disk_hydrated = false;
                 entry.value = None;
                 entry.checked = None;
                 entry.in_flight = None;
@@ -1666,12 +1671,18 @@ impl UsageLimitsCache {
                 .entry(key.clone())
                 .or_insert_with(|| UsageEntry {
                     fingerprint: fingerprint.clone(),
+                    disk_hydrated: false,
                     value: None,
                     checked: None,
                     in_flight: None,
                 });
-            if entry.value.is_none() && entry.checked.is_none() && entry.in_flight.is_none() {
+            if !entry.disk_hydrated
+                && entry.value.is_none()
+                && entry.checked.is_none()
+                && entry.in_flight.is_none()
+            {
                 entry.fingerprint = fingerprint.clone();
+                entry.disk_hydrated = true;
                 entry.value = Some(stale);
             }
         }
@@ -1686,6 +1697,7 @@ impl UsageLimitsCache {
             let (tx, rx) = tokio::sync::watch::channel(None);
             let entry = self.entries.entry(key).or_insert_with(|| UsageEntry {
                 fingerprint: fingerprint.clone(),
+                disk_hydrated: false,
                 value: None,
                 checked: None,
                 in_flight: None,
@@ -1723,6 +1735,7 @@ impl UsageLimitsCache {
         let (tx, rx) = tokio::sync::watch::channel(None);
         let entry = self.entries.entry(key).or_insert_with(|| UsageEntry {
             fingerprint,
+            disk_hydrated: false,
             value: None,
             checked: None,
             in_flight: None,
@@ -1765,11 +1778,15 @@ impl UsageLimitsCache {
                 if let Some(entry) = self.entries.get_mut(&key) {
                     entry.in_flight = None;
                     entry.fingerprint = fingerprint;
+                    entry.disk_hydrated = true;
                     entry.value = Some(value.clone());
                     entry.checked = Some(now);
                 }
-            } else {
-                self.entries.remove(&key);
+            } else if let Some(entry) = self.entries.get_mut(&key) {
+                entry.in_flight = None;
+                entry.value = None;
+                entry.checked = None;
+                entry.disk_hydrated = true;
             }
         }
         let _ = tx.send(Some(result));
@@ -2270,6 +2287,16 @@ mod probe_swr_tests {
             )
             .await;
         assert!(followup.is_err());
+
+        let after_fast_failure = ext2
+            .usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(after_fast_failure.is_err());
 
         ext2.catalog(
             env.cwd.clone(),
