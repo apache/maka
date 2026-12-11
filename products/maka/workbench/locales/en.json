@@ -4417,5 +4417,18 @@
   "Move down": "Move down",
   "Move {name} up": "Move {name} up",
   "Move {name} down": "Move {name} down",
-  "No fallback commands.": "No fallback commands."
+  "No fallback commands.": "No fallback commands.",
+  "Put {query} in a URL to fill it with the text typed after the name.": "Put {query} in a URL to fill it with the text typed after the name.",
+  "{days} days": "{days} days",
+  "Cold archive & retention": "Cold archive & retention",
+  "Cold archive after": "Cold archive after",
+  "Losslessly compress inactive sessions; auto-restores on open": "Losslessly compress inactive sessions; auto-restores on open",
+  "Prune stale traces after": "Prune stale traces after",
+  "Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory": "Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory",
+  "Archive explicitly archived sessions": "Archive explicitly archived sessions",
+  "Include archived sessions regardless of inactivity age": "Include archived sessions regardless of inactivity age",
+  "Run lifecycle sweep": "Run lifecycle sweep",
+  "Preview or run cold archiving and stale trace pruning now": "Preview or run cold archiving and stale trace pruning now",
+  "No sessions currently eligible": "No sessions currently eligible",
+  "{count} sessions ready (~{size} reclaimable)": "{count} sessions ready (~{size} reclaimable)"
 }

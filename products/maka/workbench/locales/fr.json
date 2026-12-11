@@ -4417,5 +4417,18 @@
   "Move down": "Descendre",
   "Move {name} up": "Monter {name}",
   "Move {name} down": "Descendre {name}",
-  "No fallback commands.": "Aucune commande de secours."
+  "No fallback commands.": "Aucune commande de secours.",
+  "Put {query} in a URL to fill it with the text typed after the name.": "Placez {query} dans une URL pour le remplacer par le texte saisi après le nom.",
+  "{days} days": "{days} jours",
+  "Cold archive & retention": "Archive à froid et rétention",
+  "Cold archive after": "Archiver à froid après",
+  "Losslessly compress inactive sessions; auto-restores on open": "Compresse sans perte les sessions inactives ; restauration automatique à l’ouverture",
+  "Prune stale traces after": "Élaguer les traces anciennes après",
+  "Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory": "Supprime les traces intermédiaires d’outils et de cellules des anciennes archives ; conserve messages, recherche et mémoire",
+  "Archive explicitly archived sessions": "Inclure les sessions déjà archivées",
+  "Include archived sessions regardless of inactivity age": "Compresse les sessions archivées inactives quel que soit leur âge",
+  "Run lifecycle sweep": "Lancer le cycle d’archivage",
+  "Preview or run cold archiving and stale trace pruning now": "Prévisualiser ou exécuter l’archivage à froid et l’élagage maintenant",
+  "No sessions currently eligible": "Aucune session éligible actuellement",
+  "{count} sessions ready (~{size} reclaimable)": "{count} sessions prêtes (~{size} récupérables)"
 }

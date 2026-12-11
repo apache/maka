@@ -35,6 +35,9 @@ import {
   SettingsRow,
   SettingsSearch,
   SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+  type SettingsChoice,
 } from './SettingsPage';
 import {
   categoryTitle,
@@ -272,6 +275,32 @@ export function StorageSettings(props: {
   );
 }
 
+const COLD_ARCHIVE_DAY_PRESETS = [7, 14, 30, 90, 180] as const;
+const PRUNE_TRACE_DAY_PRESETS = [14, 30, 60, 90, 180, 365] as const;
+
+function daysChoices(presets: readonly number[], current: number | null): SettingsChoice[] {
+  const days = new Set<number>(presets);
+  if (current !== null && current > 0) days.add(current);
+  const sorted = [...days].sort((a, b) => a - b);
+  return [
+    { value: 'off', title: tr('Off') },
+    ...sorted.map((d) => ({
+      value: String(d),
+      title: tr('{days} days', { days: d }),
+    })),
+  ];
+}
+
+function encodeDays(value: number | null): string {
+  return value === null ? 'off' : String(value);
+}
+
+function parseDays(raw: string): number | null {
+  if (raw === 'off') return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
 function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
   const owner = props.owner;
   const data = () => owner.overview()!;
@@ -480,6 +509,77 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
             </View>
           )}
         </Each>
+      </SettingsSection>
+
+      {/* Cold session archive & stale execution-trace retention */}
+      <SettingsSection title={tr('Cold archive & retention')}>
+        <SettingsSelect
+          label={tr('Cold archive after')}
+          description={tr('Losslessly compress inactive sessions; auto-restores on open')}
+          value={encodeDays(owner.lifecyclePolicy().coldArchiveAfterDays)}
+          choices={daysChoices(
+            COLD_ARCHIVE_DAY_PRESETS,
+            owner.lifecyclePolicy().coldArchiveAfterDays,
+          )}
+          disabled={owner.busy() || owner.lifecycleLoading()}
+          change={(v) => owner.updateLifecyclePolicy({ coldArchiveAfterDays: parseDays(v) })}
+        />
+        <SettingsSelect
+          label={tr('Prune stale traces after')}
+          description={tr(
+            'Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory',
+          )}
+          value={encodeDays(owner.lifecyclePolicy().pruneStaleTracesAfterDays)}
+          choices={daysChoices(
+            PRUNE_TRACE_DAY_PRESETS,
+            owner.lifecyclePolicy().pruneStaleTracesAfterDays,
+          )}
+          disabled={owner.busy() || owner.lifecycleLoading()}
+          change={(v) => owner.updateLifecyclePolicy({ pruneStaleTracesAfterDays: parseDays(v) })}
+        />
+        <SettingsSwitch
+          label={tr('Archive explicitly archived sessions')}
+          description={tr('Include archived sessions regardless of inactivity age')}
+          checked={owner.lifecyclePolicy().archiveExplicitlyArchived}
+          disabled={owner.busy() || owner.lifecycleLoading()}
+          onPress={() =>
+            owner.updateLifecyclePolicy({
+              archiveExplicitlyArchived: !owner.lifecyclePolicy().archiveExplicitlyArchived,
+            })
+          }
+        />
+        <SettingsRow
+          line
+          label={tr('Run lifecycle sweep')}
+          description={(() => {
+            const p = owner.lifecyclePreview();
+            if (!p) {
+              return tr('Preview or run cold archiving and stale trace pruning now');
+            }
+            if (p.items === 0) {
+              return tr('No sessions currently eligible');
+            }
+            return tr('{count} sessions ready (~{size} reclaimable)', {
+              count: p.items,
+              size: formatStorageBytes(p.bytes),
+            });
+          })()}
+          trailing={
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <SettingsButton
+                label={owner.lifecyclePreviewing() ? tr('Checking…') : tr('Preview')}
+                disabled={owner.busy() || owner.lifecyclePreviewing()}
+                onPress={owner.previewLifecycle}
+              />
+              <SettingsButton
+                label={owner.cleaning() ? tr('Cleaning…') : tr('Run now')}
+                tone="primary"
+                disabled={owner.busy() || owner.lifecyclePreviewing()}
+                onPress={owner.runLifecycleNow}
+              />
+            </View>
+          }
+        />
       </SettingsSection>
     </SettingsBody>
   );

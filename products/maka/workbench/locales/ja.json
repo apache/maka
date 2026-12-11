@@ -4417,5 +4417,18 @@
   "Move down": "下へ移動",
   "Move {name} up": "{name} を上へ移動",
   "Move {name} down": "{name} を下へ移動",
-  "No fallback commands.": "利用可能なフォールバックコマンドはありません。"
+  "No fallback commands.": "利用可能なフォールバックコマンドはありません。",
+  "Put {query} in a URL to fill it with the text typed after the name.": "URL に {query} を入れると、名前の後に入力したテキストが埋め込まれます。",
+  "{days} days": "{days} 日",
+  "Cold archive & retention": "コールドアーカイブと保持",
+  "Cold archive after": "コールドアーカイブまでの日数",
+  "Losslessly compress inactive sessions; auto-restores on open": "非アクティブなセッションを可逆圧縮し、開くと自動復元します",
+  "Prune stale traces after": "古い実行トレースの削除",
+  "Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory": "古いアーカイブから中間のツール/セル実行履歴のみ削除し、会話・検索・記憶は保持します",
+  "Archive explicitly archived sessions": "アーカイブ済みセッションを対象に含める",
+  "Include archived sessions regardless of inactivity age": "非アクティブ期間に関わらずアーカイブ済みセッションを圧縮します",
+  "Run lifecycle sweep": "今すぐアーカイブ・整理を実行",
+  "Preview or run cold archiving and stale trace pruning now": "対象セッションをプレビューするか、今すぐ圧縮と整理を実行します",
+  "No sessions currently eligible": "現在対象のセッションはありません",
+  "{count} sessions ready (~{size} reclaimable)": "{count} 件のセッションが対象（約 {size} 削減見込み）"
 }

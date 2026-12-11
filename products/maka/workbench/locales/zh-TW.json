@@ -4417,5 +4417,18 @@
   "Move down": "下移",
   "Move {name} up": "將 {name} 上移",
   "Move {name} down": "將 {name} 下移",
-  "No fallback commands.": "沒有可用的回退命令。"
+  "No fallback commands.": "沒有可用的回退命令。",
+  "Put {query} in a URL to fill it with the text typed after the name.": "在網址裡寫 {query}，會用名稱後面輸入的文字取代。",
+  "{days} days": "{days} 天",
+  "Cold archive & retention": "冷歸檔與保留原則",
+  "Cold archive after": "冷歸檔門檻",
+  "Losslessly compress inactive sessions; auto-restores on open": "無損壓縮閒置工作階段，開啟時自動還原",
+  "Prune stale traces after": "陳年執行軌跡裁剪",
+  "Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory": "裁剪舊歸檔中的工具與程式執行軌跡，保留對話、搜尋與記憶",
+  "Archive explicitly archived sessions": "包含已手動封存的工作階段",
+  "Include archived sessions regardless of inactivity age": "不論閒置天數，自動封裝已封存的靜止工作階段",
+  "Run lifecycle sweep": "立即執行歸檔與裁剪",
+  "Preview or run cold archiving and stale trace pruning now": "預覽可釋放空間，或立即執行冷歸檔與陳年軌跡裁剪",
+  "No sessions currently eligible": "目前沒有符合條件的工作階段",
+  "{count} sessions ready (~{size} reclaimable)": "{count} 個工作階段待處理（預估可釋放約 {size}）"
 }

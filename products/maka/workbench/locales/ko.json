@@ -4417,5 +4417,18 @@
   "Move down": "아래로 이동",
   "Move {name} up": "{name} 위로 이동",
   "Move {name} down": "{name} 아래로 이동",
-  "No fallback commands.": "사용 가능한 대체 명령이 없습니다."
+  "No fallback commands.": "사용 가능한 대체 명령이 없습니다.",
+  "Put {query} in a URL to fill it with the text typed after the name.": "URL에 {query} 변수를 넣으면 이름 뒤에 입력한 텍스트로 대체됩니다.",
+  "{days} days": "{days}일",
+  "Cold archive & retention": "콜드 아카이브 및 보관",
+  "Cold archive after": "콜드 아카이브 기준",
+  "Losslessly compress inactive sessions; auto-restores on open": "비활성 세션을 무손실 압축하며 열 때 자동으로 복원합니다",
+  "Prune stale traces after": "오래된 실행 추적 정리",
+  "Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory": "오래된 아카이브의 중간 도구·셀 실행 기록만 정리하고 대화·검색·메모리는 유지합니다",
+  "Archive explicitly archived sessions": "수동 보관된 세션 포함",
+  "Include archived sessions regardless of inactivity age": "비활성 기간과 관계없이 보관된 유휴 세션을 압축합니다",
+  "Run lifecycle sweep": "지금 아카이브 및 정리 실행",
+  "Preview or run cold archiving and stale trace pruning now": "예상 확보 용량을 미리 보거나 지금 바로 정리합니다",
+  "No sessions currently eligible": "현재 해당하는 세션이 없습니다",
+  "{count} sessions ready (~{size} reclaimable)": "{count}개 세션 대상 (약 {size} 확보 가능)"
 }
