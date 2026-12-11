@@ -1137,7 +1137,11 @@ pub fn has_encoding_column(connection: &rusqlite::Connection) -> Result<bool, St
         .query_row([], |row| row.get(0))?)
 }
 
-fn is_loose_eligible(payload_len: usize, encoding: i64, logical_bytes: Option<i64>) -> bool {
+pub(crate) fn is_loose_eligible(
+    payload_len: usize,
+    encoding: i64,
+    logical_bytes: Option<i64>,
+) -> bool {
     if !matches!(
         encoding,
         ENCODING_RAW | ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1

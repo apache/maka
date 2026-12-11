@@ -60,7 +60,7 @@
       },
       "platform/event-log/migrations/0094_loose_contents.sql": {
         "version": 94,
-        "sha384": "ab07bb941318ec49f152d9c0bc4a4e79766e20e8fea50c323cfec349dbf3f1ca129cac8856e14d993900df9e40b9789a"
+        "sha384": "5271b664d6a0bdfd4f57ab39f651d7c087289f35b17111c528cbe6bbb3794ec8c6dd68c2dacd9b9bf753137ff41b40a7"
       },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,

@@ -28,7 +28,7 @@ pub const ENCODING_PACKED: i64 = 4;
 pub const PACK_POINTER_BYTES: usize = 20;
 pub const PACK_TARGET_LOGICAL_BYTES: usize = 2 * 1024 * 1024;
 pub const PACK_MAX_ROWS: usize = 4096;
-pub const PACK_MAX_ROW_LOGICAL_BYTES: usize = 256 * 1024;
+pub const PACK_MAX_ROW_LOGICAL_BYTES: usize = super::SEEKABLE_FRAME_BYTES;
 pub const PACK_ZSTD_LEVEL: i32 = 9;
 pub const PACK_MIN_ROWS_BACKGROUND: usize = 256;
 pub const PACK_MIN_LOGICAL_BACKGROUND: usize = 512 * 1024;
@@ -313,7 +313,6 @@ pub(crate) struct PackCandidateRow {
     pub(crate) encoding: i64,
     pub(crate) logical_bytes: Option<i64>,
     pub(crate) payload: Vec<u8>,
-    pub(crate) loose_id: Option<i64>,
 }
 
 pub(crate) struct PackCandidates {
@@ -325,7 +324,6 @@ pub(crate) struct PackCandidates {
 pub(crate) struct PreparedPackEntry {
     pub(crate) id: i64,
     pub(crate) content_sha256: String,
-    pub(crate) loose_id: Option<i64>,
     pub(crate) offset: usize,
     pub(crate) len: usize,
 }
@@ -377,7 +375,7 @@ pub(crate) fn fetch_pack_candidates(
          FROM contents
          WHERE id > ?1
            AND pack_id IS NULL
-           AND encoding IN (0, 1, 2, 3, 5)
+           AND encoding IN (0, 1, 3, 5)
            AND NOT (encoding = 0 AND length(payload) >= ?2)
            AND COALESCE(logical_bytes, length(payload)) <= ?3
            AND NOT EXISTS(SELECT 1 FROM pending_content_releases p WHERE p.content_id = contents.id)
@@ -465,7 +463,7 @@ pub(crate) fn fetch_pack_candidates(
             .optional()?;
         if let Some((cid, sha, enc, lb, payload, loose_id, loose_payload, loose_enc)) = fetched {
             if enc == super::ENCODING_LOOSE {
-                let (Some(lid), Some(l_payload), Some(l_enc)) =
+                let (Some(_lid), Some(l_payload), Some(l_enc)) =
                     (loose_id, loose_payload, loose_enc)
                 else {
                     return Err(StoreError::InvalidTransition(format!(
@@ -482,7 +480,6 @@ pub(crate) fn fetch_pack_candidates(
                         lb
                     },
                     payload: l_payload,
-                    loose_id: Some(lid),
                 });
             } else {
                 rows.push(PackCandidateRow {
@@ -491,7 +488,6 @@ pub(crate) fn fetch_pack_candidates(
                     encoding: enc,
                     logical_bytes: lb,
                     payload,
-                    loose_id: None,
                 });
             }
         }
@@ -521,7 +517,6 @@ pub(crate) fn build_pack(candidates: PackCandidates) -> Result<Option<PreparedPa
         entries.push(PreparedPackEntry {
             id: row.id,
             content_sha256: row.content_sha256,
-            loose_id: row.loose_id,
             offset,
             len,
         });
@@ -565,12 +560,13 @@ pub(crate) fn apply_pack(
             .execute(params![logical_i64, pack.compressed.as_slice()])?;
         let pack_id = tx.last_insert_rowid();
         {
+            // Clearing loose_id fires the contents_pack_delete_loose trigger, deleting the
+            // exact OLD.loose_id of the updated row even across same-digest id reuse.
             let mut update = tx.prepare_cached(
                 "UPDATE contents
                  SET payload = ?1, encoding = ?2, logical_bytes = ?3, pack_id = ?4, loose_id = NULL
-                 WHERE id = ?5 AND content_sha256 = ?6 AND pack_id IS NULL AND encoding IN (0, 1, 2, 3, 5)",
+                 WHERE id = ?5 AND content_sha256 = ?6 AND pack_id IS NULL AND encoding IN (0, 1, 3, 5)",
             )?;
-            let mut delete_loose = tx.prepare_cached("DELETE FROM loose_contents WHERE id = ?1")?;
             for entry in &pack.entries {
                 let ptr = PackPointer {
                     pack_id,
@@ -587,11 +583,6 @@ pub(crate) fn apply_pack(
                     entry.id,
                     entry.content_sha256.as_str(),
                 ])?;
-                if changed > 0
-                    && let Some(loose_id) = entry.loose_id
-                {
-                    delete_loose.execute([loose_id])?;
-                }
                 packed_rows += changed;
             }
         }
@@ -1785,6 +1776,21 @@ mod tests {
                 .unwrap(),
             1
         );
+        // Verify content_payload_sizes records real encoded loose payload length (not 8-byte pointer).
+        let (cps_bytes, loose_bytes): (i64, i64) = conn
+            .query_row(
+                "SELECT s.payload_bytes, length(l.payload)
+                 FROM contents c
+                 JOIN content_payload_sizes s ON s.id = c.id
+                 JOIN loose_contents l ON l.id = c.loose_id
+                 WHERE c.id = ?1",
+                [extra_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cps_bytes, loose_bytes);
+        assert!(cps_bytes > 64);
+
         conn.execute("DELETE FROM contents WHERE id = ?1", [extra_id])
             .unwrap();
         assert_eq!(
@@ -1792,6 +1798,51 @@ mod tests {
                 .get::<_, i64>(0))
                 .unwrap(),
             0
+        );
+
+        // Verify same-digest delete + reinsert ABA before apply_pack leaves zero orphan loose rows.
+        let mut aba_rows = Vec::new();
+        for i in 0..16u32 {
+            let mut body = format!(r#"{{"kind":"aba_same_sha","i":{i},"pad":""#).into_bytes();
+            let mut st = (i as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(7);
+            for _ in 0..220 {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                body.push(b'a' + (st % 26) as u8);
+            }
+            body.extend_from_slice(br#""}"#);
+            body.extend(std::iter::repeat_n(b' ', 600));
+            let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+            let cid = crate::content::put(&conn, &sha, &body).unwrap();
+            aba_rows.push((cid, sha, body));
+        }
+        let candidates = fetch_pack_candidates(&conn, 1, 1).unwrap().unwrap();
+        let advance = candidates.next_cursor;
+        let prepared = build_pack(candidates).unwrap();
+        assert!(prepared.is_some());
+
+        // Delete tail row and reinsert the EXACT same digest -> reuses contents.id with new loose_id.
+        let (tail_id, tail_sha, tail_body) = aba_rows.last().unwrap();
+        conn.execute("DELETE FROM contents WHERE id = ?1", [tail_id])
+            .unwrap();
+        let reinserted_id = crate::content::put(&conn, tail_sha, tail_body).unwrap();
+        assert_eq!(reinserted_id, *tail_id);
+
+        let report = apply_pack(&mut conn, prepared, advance).unwrap();
+        assert_eq!(report.packed_rows, 16);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM loose_contents", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "same-digest ABA reuse must not orphan the newly allocated loose_contents row"
+        );
+        assert_eq!(
+            crate::content::read(&conn, tail_sha).unwrap().unwrap(),
+            *tail_body
         );
     }
 }

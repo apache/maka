@@ -364,6 +364,8 @@ fn is_contents_storage_object(name: &str) -> bool {
         || name == "content_packs"
         || name == "contents_pack_id"
         || name == "content_pack_state"
+        || name == "loose_contents"
+        || name == "contents_loose_id"
 }
 
 fn should_measure_dbstat_table(name: &str) -> bool {

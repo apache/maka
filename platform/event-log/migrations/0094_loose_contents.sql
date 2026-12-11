@@ -117,3 +117,24 @@ WHEN OLD.loose_id IS NOT NULL
 BEGIN
     DELETE FROM loose_contents WHERE id = OLD.loose_id;
 END;
+
+CREATE TRIGGER contents_pack_delete_loose AFTER UPDATE OF loose_id ON contents
+WHEN OLD.loose_id IS NOT NULL AND NEW.loose_id IS NULL
+BEGIN
+    DELETE FROM loose_contents WHERE id = OLD.loose_id;
+END;
+
+DROP TRIGGER IF EXISTS content_payload_sizes_insert;
+CREATE TRIGGER content_payload_sizes_insert
+AFTER INSERT ON contents
+BEGIN
+    INSERT OR REPLACE INTO content_payload_sizes(id, payload_bytes)
+    VALUES (
+        NEW.id,
+        CASE
+            WHEN NEW.encoding = 5 AND NEW.loose_id IS NOT NULL
+            THEN COALESCE((SELECT length(l.payload) FROM loose_contents l WHERE l.id = NEW.loose_id), length(NEW.payload))
+            ELSE length(NEW.payload)
+        END
+    );
+END;
