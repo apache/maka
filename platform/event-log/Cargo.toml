@@ -77,7 +77,3 @@ path = "tests/checkpoint_execution.rs"
 [[test]]
 name = "content_invariants"
 path = "tests/content_invariants.rs"
-
-[[test]]
-name = "completion_rows"
-path = "tests/completion_rows.rs"

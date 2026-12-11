@@ -93,23 +93,18 @@ pub fn any_message_completion(
     let prefix = worker_prefix(owner, worker);
     let upper = format!("{prefix}g");
     let mut statement = db.prepare_cached(
-        "SELECT CASE WHEN json_valid(value_json)
-                     THEN CASE WHEN json_type(value_json, '$.recipient')='text'
-                               THEN value_json->>'$.recipient' END END,
-                CASE WHEN json_valid(value_json)
-                     THEN CASE WHEN json_type(value_json, '$.message_id')='text'
-                               THEN value_json->>'$.message_id' END END
+        "SELECT CASE WHEN typeof(value_json)='text' THEN value_json END
          FROM plugin_data WHERE package_id=? AND scope_id='profile' AND key>=? AND key<?",
     )?;
     let mut rows = statement.query(rusqlite::params![PACKAGE, prefix, upper])?;
     while let Some(row) = rows.next()? {
-        let (Some(recipient), Some(message)) = (
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-        ) else {
+        let Some(value) = row.get::<_, Option<String>>(0)? else {
             continue;
         };
-        if matches(&recipient, &message)? {
+        let Ok(entry) = serde_json::from_str::<Completion>(&value) else {
+            continue;
+        };
+        if matches(&entry.recipient, &entry.message_id)? {
             return Ok(true);
         }
     }
@@ -213,7 +208,7 @@ impl RootStore {
                 let rows = db
                     .prepare_cached(
                         "WITH candidates AS (
-                SELECT key, length(CAST(value_json AS BLOB))+length(CAST(key AS BLOB))+128 AS bytes
+                SELECT key, COALESCE(length(CAST(value_json AS BLOB)),0)+length(CAST(key AS BLOB))+128 AS bytes
                 FROM plugin_data WHERE package_id=?1 AND scope_id='profile' AND key>?2 AND key<?3
                 ORDER BY key LIMIT 64
             ), bounded AS (
@@ -247,7 +242,7 @@ impl RootStore {
                             page.entries.push(entry);
                         }
                         Some(Err(error)) => page.invalid.push((key, error.to_string())),
-                        None => page.invalid.push((key, "null completion payload".into())),
+                        None => page.invalid.push((key, "null or non-text completion payload".into())),
                     }
                 }
                 Ok(page)
@@ -345,5 +340,223 @@ impl crate::writeback::Statement for RegisterCompletion {
     fn committed(_: ()) {}
     fn isolated_rejection(_: &StoreError) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ROOT_MIGRATIONS;
+    use crate::root::{RootNamespaces, RootOwner};
+    use serde_json::json;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    async fn open_store(base: &Path) -> RootStore {
+        let ns = RootNamespaces {
+            ownership: base.join("owners"),
+            control: base.join("control"),
+        };
+        let owner = Arc::new(RootOwner::create(&base.join("root"), &ns).unwrap());
+        RootStore::open(owner, ROOT_MIGRATIONS).await.unwrap()
+    }
+
+    fn open_db(base: &Path) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open(base.join("root/runtime-rust.sqlite")).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn undecodable_completion_rows_do_not_hide_later_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = open_store(temp.path()).await;
+        for message in ["aaa", "bbb", "ccc"] {
+            store
+                .register_message_completion("s_", "s_worker", message, "s_child", json!({}))
+                .await
+                .unwrap();
+        }
+        let keys: Vec<String> = store
+            .message_completions("s_", None)
+            .await
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect();
+        assert_eq!(keys.len(), 3);
+
+        let bad = keys[1].clone();
+        let pair = keys[0].rsplit_once('/').unwrap().0;
+        let numeric = format!("{pair}/000numeric");
+        let blob = format!("{pair}/001blob");
+        let null_fields = format!("{pair}/002null");
+        let partial = format!("{pair}/003partial");
+        let sql_null_a = format!("{pair}/004sqlnull_a");
+        let sql_null_b = format!("{pair}/004sqlnull_b");
+
+        let db = open_db(temp.path());
+        db.execute(
+            "UPDATE plugin_data SET value_json=?1 WHERE package_id='maka.agent.completions' AND scope_id='profile' AND key=?2",
+            rusqlite::params![r#"{"bad":true}"#, bad],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json) VALUES ('maka.agent.completions','profile',?,1,?)",
+            rusqlite::params![numeric, r#"{"recipient":123,"message_id":456}"#],
+        )
+        .unwrap();
+        // A BLOB whose bytes are valid JSON passes SQLite's json_valid CHECK but cannot be read
+        // as TEXT, so both scan and quiescence must treat it as invalid.
+        db.execute(
+            "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json) VALUES ('maka.agent.completions','profile',?,1,?)",
+            rusqlite::params![
+                blob,
+                &br#"{"session_id":"s_worker","message_id":"ddd","recipient":"s_child","request":{},"notification":null}"#[..],
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json) VALUES ('maka.agent.completions','profile',?,1,?)",
+            rusqlite::params![null_fields, r#"{"recipient":null,"message_id":null}"#],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json) VALUES ('maka.agent.completions','profile',?,1,?)",
+            rusqlite::params![partial, r#"{"recipient":"s_child","message_id":"eee"}"#],
+        )
+        .unwrap();
+        for key in [&sql_null_a, &sql_null_b] {
+            db.execute(
+                "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json) VALUES ('maka.agent.completions','profile',?,1,NULL)",
+                rusqlite::params![key],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let page = store.message_completions("s_", None).await.unwrap();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.key.as_str())
+                .collect::<Vec<_>>(),
+            vec![keys[0].as_str(), keys[2].as_str()]
+        );
+        let invalid_keys = [
+            &bad,
+            &numeric,
+            &blob,
+            &null_fields,
+            &partial,
+            &sql_null_a,
+            &sql_null_b,
+        ];
+        assert_eq!(page.invalid.len(), invalid_keys.len());
+        for key in invalid_keys {
+            assert!(
+                page.invalid.iter().any(|(invalid, _)| invalid == key),
+                "{key} must be reported invalid in the same page"
+            );
+        }
+        assert_eq!(page.last.as_deref(), Some(keys[2].as_str()));
+
+        let next = store
+            .message_completions("s_", Some(&keys[0]))
+            .await
+            .unwrap();
+        assert_eq!(
+            next.entries
+                .iter()
+                .map(|entry| entry.key.as_str())
+                .collect::<Vec<_>>(),
+            vec![keys[2].as_str()]
+        );
+        assert_eq!(next.invalid.len(), 1);
+        assert_eq!(next.invalid[0].0, bad);
+        assert_eq!(next.last.as_deref(), Some(keys[2].as_str()));
+
+        assert!(
+            store
+                .has_message_completions("s_", "s_worker", "s_child")
+                .await
+                .unwrap()
+        );
+
+        let db = open_db(temp.path());
+        assert!(
+            any_message_completion(&db, "s_", "s_worker", |recipient, message| {
+                Ok(recipient == "s_child" && message == "ccc")
+            })
+            .unwrap()
+        );
+        for ignored in ["bbb", "ddd", "eee"] {
+            assert!(
+                !any_message_completion(&db, "s_", "s_worker", |recipient, message| {
+                    Ok(recipient == "s_child" && message == ignored)
+                })
+                .unwrap(),
+                "invalid row with message_id={ignored} must not satisfy any_message_completion"
+            );
+        }
+        drop(db);
+
+        for key in invalid_keys.into_iter().chain([&keys[0], &keys[2]]) {
+            store
+                .settle_message_completion("s_", key, None)
+                .await
+                .unwrap();
+        }
+        assert!(
+            !store
+                .has_message_completions("s_", "s_worker", "s_child")
+                .await
+                .unwrap()
+        );
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completion_cursor_advances_across_a_page_of_undecodable_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = open_store(temp.path()).await;
+        for message in ["aaa", "bbb", "ccc"] {
+            store
+                .register_message_completion("s_", "s_worker", message, "s_child", json!({}))
+                .await
+                .unwrap();
+        }
+        let pair = store.message_completions("s_", None).await.unwrap().entries[0]
+            .key
+            .rsplit_once('/')
+            .unwrap()
+            .0
+            .to_owned();
+        let db = open_db(temp.path());
+        let tx = db.unchecked_transaction().unwrap();
+        for index in 0..64u32 {
+            tx.execute(
+                "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json) VALUES ('maka.agent.completions','profile',?,1,?)",
+                rusqlite::params![format!("{pair}/{index:08x}"), r#"{"bad":true}"#],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(db);
+
+        let first = store.message_completions("s_", None).await.unwrap();
+        assert!(first.entries.is_empty());
+        assert_eq!(first.invalid.len(), 64);
+        let last = first.last.unwrap();
+
+        let second = store.message_completions("s_", Some(&last)).await.unwrap();
+        assert_eq!(second.invalid.len(), 0);
+        assert_eq!(
+            second.entries.len(),
+            3,
+            "entries after a full page of undecodable rows must still be reachable"
+        );
+        store.close().await.unwrap();
     }
 }
