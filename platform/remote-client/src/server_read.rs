@@ -22,7 +22,7 @@ use crate::{
     ServerDirectorySnapshot, ServerHostEntry, link::Link,
 };
 use maka_remote_pairing::{DevicePublicKey, RelayEndpoint, parse_peer_id, valid_relay_bearer};
-use maka_remote_transport::{PeerEndpoint, Relay, TlsTrust};
+use maka_remote_transport::{PeerEndpoint, Relay, RelayAuthRejected, TlsTrust};
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -915,9 +915,12 @@ impl ServerDirectory {
             let key = parse_peer_id(host.peer_id.as_str())?;
             let endpoint = self.endpoint(identity, &host.relay_urls).await?;
             let peer = endpoint
-                .dial(&key)
+                .connect_shared(&key)
                 .await
-                .map_err(RemoteClientError::Transport)?;
+                .map_err(|cause| match cause.downcast::<RelayAuthRejected>() {
+                    Ok(rejected) => RemoteClientError::RelayAuth(*rejected),
+                    Err(cause) => RemoteClientError::Transport(cause),
+                })?;
             RemoteHostConnection::connect(
                 Link::peer(endpoint, peer),
                 host.root_id.as_str(),

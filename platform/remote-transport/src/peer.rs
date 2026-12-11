@@ -214,14 +214,36 @@ impl PeerEndpoint {
         self.endpoint.network_change().await;
     }
 
-    /// Dial without changing relay registration or probing with a second registration.
-    pub async fn dial(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+    async fn dial(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
         self.connect_via(
             host_key,
             self.routes.keys().cloned().map(TransportAddr::Relay),
             ConnectOptions::default(),
         )
         .await
+    }
+
+    pub async fn connect_shared(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        let mut home = self.endpoint.home_relay_status();
+        let mut statuses = home.get();
+        let dial = self.dial(host_key);
+        tokio::pin!(dial);
+        loop {
+            // iroh only exposes home relay failures. Keep the configured routes and
+            // credentials intact: other links can already be using those routes.
+            if self.routes.keys().all(|url| {
+                statuses
+                    .iter()
+                    .any(|status| status.url() == url && relay_auth_denied(status))
+            }) {
+                return Err(Box::new(RelayAuthRejected));
+            }
+            tokio::select! {
+                biased;
+                result = &mut dial => return result,
+                update = home.updated() => statuses = update?,
+            }
+        }
     }
 
     pub async fn connect(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
