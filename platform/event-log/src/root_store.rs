@@ -70,7 +70,7 @@ mod session_store;
 pub use creation::{CreationRejection, SessionCreationRequest};
 
 mod routes;
-mod storage;
+pub(crate) mod storage;
 pub use crate::connection::{StorageChangesSince, StorageRefTable};
 pub use storage::{
     CheckpointCleanupReport, CheckpointStorageOverview, DatabaseStorageStats,

@@ -1861,6 +1861,40 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     );
                 }
             }
+            if versions.contains(&94) {
+                let has_loose_table: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='loose_contents')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    has_loose_table,
+                    "v94 must create loose_contents table on {rel}"
+                );
+                let has_loose_idx: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='contents_loose_id')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    has_loose_idx,
+                    "v94 must create contents_loose_id index on {rel}"
+                );
+                let fk_violations: i64 = conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .query_map([], |_| Ok(()))
+                    .unwrap()
+                    .count() as i64;
+                assert_eq!(
+                    fk_violations, 0,
+                    "v94 foreign key integrity violated on {rel}"
+                );
+            }
             if has_runs > 0 && versions.contains(&92) {
                 let has_archives_table: bool = conn
                     .query_row(

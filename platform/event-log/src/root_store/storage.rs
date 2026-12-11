@@ -51,7 +51,7 @@ const DEFAULT_COMPACT_PACK_STEPS: usize = 256;
 /// 64 MiB and >= 25% of live B-tree bytes avoids churning healthy B-trees while
 /// reclaiming multi-gigabyte page slack left by in-place content_packs updates.
 pub const VACUUM_MIN_SLACK_BYTES: u64 = 64 * 1024 * 1024;
-const VACUUM_DISK_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const VACUUM_DISK_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
 
 pub fn full_vacuum_reclaimable_bytes(total_pgsize: u64, mergeable_slack_bytes: u64) -> u64 {
     full_vacuum_reclaimable_bytes_with_min(
@@ -821,7 +821,7 @@ fn is_missing_dbstat_vtab(error: &rusqlite::Error) -> bool {
 /// Walks `dbstat` in B-tree DFS (rowid) order and counts only adjacent leaf pages that can
 /// actually pack into a single page with 10% headroom, guaranteeing zero false triggers on
 /// freshly VACUUMed tables regardless of row-size mix.
-fn read_contents_mergeable_slack(
+pub(crate) fn read_contents_mergeable_slack(
     connection: &Connection,
 ) -> Result<Option<(u64, u64, u64)>, StoreError> {
     let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;

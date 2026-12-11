@@ -466,7 +466,7 @@ fn open_database(path: &Path) -> Result<Connection> {
     }
     if version != VERSION {
         db.pragma_update(None, "page_size", 16384)?;
-        db.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        db.pragma_update(None, "auto_vacuum", "FULL")?;
         let tx = db.transaction()?;
         tx.execute_batch(include_str!("mirror/schema.sql"))?;
         tx.commit()?;
@@ -489,6 +489,8 @@ fn open_database(path: &Path) -> Result<Connection> {
 
 /// Minimum un-reclaimed freelist size before open_database compacts mirror.sqlite on startup.
 const MIRROR_VACUUM_MIN_FREELIST_BYTES: u64 = 32 * 1024 * 1024;
+/// Small legacy mirror DBs with auto_vacuum != FULL upgrade immediately while rewrite is cheap.
+const MIRROR_AUTO_UPGRADE_SMALL_DB_BYTES: u64 = 64 * 1024 * 1024;
 const MIRROR_VACUUM_DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const MIRROR_TARGET_PAGE_SIZE: u64 = 16384;
 
@@ -519,31 +521,22 @@ fn reclaim_excess_freelist(db: &mut Connection, path: &Path, migrated_from_v1: b
     let Ok((page_size, page_count, freelist_count, auto_vacuum)) = stats else {
         return;
     };
+    if !migrated_from_v1 && auto_vacuum == 1 && page_size == MIRROR_TARGET_PAGE_SIZE {
+        return;
+    }
+
     let freelist_bytes = freelist_count.saturating_mul(page_size);
-    let has_excess_freelist = freelist_bytes >= MIRROR_VACUUM_MIN_FREELIST_BYTES
-        && page_count > 0
-        && freelist_count.saturating_mul(4) >= page_count;
-    if !migrated_from_v1 && !has_excess_freelist {
-        return;
-    }
-
-    if !migrated_from_v1 && auto_vacuum == 2 && page_size == MIRROR_TARGET_PAGE_SIZE {
-        // SQLite yields one SQLITE_ROW per reclaimed page; drain all rows.
-        let result = (|| -> rusqlite::Result<()> {
-            let mut stmt = db.prepare("PRAGMA incremental_vacuum")?;
-            let mut rows = stmt.query([])?;
-            while rows.next()?.is_some() {}
-            Ok(())
-        })();
-        if let Err(error) = result {
-            tracing::warn!(%error, "mirror incremental_vacuum failed on open");
-        }
-        return;
-    }
-
     let live_bytes = page_count
         .saturating_sub(freelist_count)
         .saturating_mul(page_size);
+    let has_excess_freelist = freelist_bytes >= MIRROR_VACUUM_MIN_FREELIST_BYTES
+        && page_count > 0
+        && freelist_count.saturating_mul(4) >= page_count;
+    let small_legacy_upgrade = auto_vacuum != 1 && live_bytes <= MIRROR_AUTO_UPGRADE_SMALL_DB_BYTES;
+    if !migrated_from_v1 && !has_excess_freelist && !small_legacy_upgrade {
+        return;
+    }
+
     if !mirror_has_enough_vacuum_disk_space(path, live_bytes) {
         tracing::warn!(
             freelist_bytes,
@@ -559,7 +552,7 @@ fn reclaim_excess_freelist(db: &mut Connection, path: &Path, migrated_from_v1: b
             "INSERT INTO mirror_messages_fts(mirror_messages_fts) VALUES('optimize')",
             [],
         );
-        db.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        db.pragma_update(None, "auto_vacuum", "FULL")?;
         db.pragma_update(None, "page_size", MIRROR_TARGET_PAGE_SIZE as i64)?;
         db.execute_batch("VACUUM;")?;
         Ok(())
@@ -1452,7 +1445,7 @@ mod tests {
         let free: i64 = db
             .pragma_query_value(None, "freelist_count", |r| r.get(0))
             .unwrap();
-        assert_eq!(av, 2, "v1->v2 upgrade must enable INCREMENTAL auto_vacuum");
+        assert_eq!(av, 1, "v1->v2 upgrade must enable FULL auto_vacuum");
         assert_eq!(ps, 16384, "v1->v2 upgrade must rewrite to 16 KiB pages");
         assert_eq!(free, 0, "v1->v2 upgrade must VACUUM freelist pages");
     }
@@ -1514,8 +1507,35 @@ mod tests {
             size_after < 2 * 1024 * 1024,
             "reopening v2 mirror with >32 MiB freelist must shrink file on disk: before={size_before}, after={size_after}"
         );
-        assert_eq!(av, 2, "must enable INCREMENTAL auto_vacuum");
+        assert_eq!(av, 1, "must enable FULL auto_vacuum");
         assert_eq!(ps, 16384, "must migrate page_size to 16 KiB");
         assert_eq!(free, 0, "freelist must be fully reclaimed");
+
+        // Verify runtime deletions shrink the file automatically under auto_vacuum=FULL without VACUUM.
+        db.execute_batch(
+            "CREATE TABLE mirror_runtime_bloat (id INTEGER PRIMARY KEY, pad BLOB NOT NULL);",
+        )
+        .unwrap();
+        let pad = vec![0x5Au8; 64 * 1024];
+        {
+            let tx = db.unchecked_transaction().unwrap();
+            for i in 0..64i64 {
+                tx.execute(
+                    "INSERT INTO mirror_runtime_bloat(id, pad) VALUES (?1, ?2)",
+                    params![i, &pad],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let grown = std::fs::metadata(&path).unwrap().len();
+        assert!(grown >= 4 * 1024 * 1024);
+        db.execute_batch("DROP TABLE mirror_runtime_bloat;")
+            .unwrap();
+        let shrunk = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            shrunk + 3 * 1024 * 1024 <= grown,
+            "auto_vacuum=FULL must shrink mirror.sqlite automatically on runtime delete: grown={grown}, shrunk={shrunk}"
+        );
     }
 }

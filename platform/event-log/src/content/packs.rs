@@ -18,13 +18,10 @@
  */
 
 use crate::StoreError;
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const ENCODING_PACKED: i64 = 4;
@@ -216,57 +213,39 @@ fn load_pack_from_conn(conn: &Connection, ptr: PackPointer) -> io::Result<Arc<[u
     Ok(pack)
 }
 
-/// Separate read-only SQLite connection bound lazily on cache miss so SQL scalar UDFs
-/// never run reentrant queries on the caller's active statement connection.
-pub(crate) struct PackReader {
-    db_path: Option<PathBuf>,
-    conn: Mutex<Option<Connection>>,
+pub(crate) fn decode_packed_from_cache(pointer_bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let ptr = PackPointer::decode(pointer_bytes)?;
+    if let Ok(mut guard) = pack_cache().lock()
+        && let Some(hit) = guard.get((ptr.pack_id, ptr.tag))
+    {
+        return slice_pack(&hit, ptr).map(Some);
+    }
+    Ok(None)
 }
 
-impl PackReader {
-    pub(crate) fn for_connection(connection: &Connection) -> Self {
-        let db_path = connection
-            .path()
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from);
-        Self {
-            db_path,
-            conn: Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn decode_slice(&self, pointer_bytes: &[u8]) -> io::Result<Vec<u8>> {
-        let ptr = PackPointer::decode(pointer_bytes)?;
-        if let Ok(mut guard) = pack_cache().lock()
-            && let Some(hit) = guard.get((ptr.pack_id, ptr.tag))
-        {
-            return slice_pack(&hit, ptr);
-        }
-        let path = self.db_path.as_ref().ok_or_else(|| {
+pub(crate) fn decode_packed_from_ctx_conn(
+    conn: &Connection,
+    pointer_bytes: &[u8],
+) -> io::Result<Vec<u8>> {
+    let ptr = PackPointer::decode(pointer_bytes)?;
+    let mut stmt = conn
+        .prepare("SELECT logical_bytes, payload FROM content_packs WHERE id = ?1")
+        .map_err(io::Error::other)?;
+    let (logical_bytes, compressed): (i64, Vec<u8>) = stmt
+        .query_row([ptr.pack_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(io::Error::other)?
+        .ok_or_else(|| {
             io::Error::new(
-                io::ErrorKind::Unsupported,
-                "cannot resolve packed content via SQL UDF on an in-memory database",
+                io::ErrorKind::NotFound,
+                format!("content pack {} missing", ptr.pack_id),
             )
         })?;
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| io::Error::other("pack reader lock poisoned"))?;
-        if guard.is_none() {
-            let ro = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(io::Error::other)?;
-            let _ = ro.pragma_update(None, "query_only", "ON");
-            let _ = ro.pragma_update(None, "cache_size", -1024i64);
-            let _ = ro.busy_timeout(std::time::Duration::from_secs(5));
-            *guard = Some(ro);
-        }
-        let ro = guard.as_ref().expect("initialized pack reader connection");
-        let pack = load_pack_from_conn(ro, ptr)?;
-        slice_pack(&pack, ptr)
+    let pack = decompress_pack(&compressed, logical_bytes, ptr.tag)?;
+    if let Ok(mut guard) = pack_cache().lock() {
+        guard.insert((ptr.pack_id, ptr.tag), Arc::clone(&pack));
     }
+    slice_pack(&pack, ptr)
 }
 
 pub(crate) fn decode_packed_with_conn(
@@ -334,6 +313,7 @@ pub(crate) struct PackCandidateRow {
     pub(crate) encoding: i64,
     pub(crate) logical_bytes: Option<i64>,
     pub(crate) payload: Vec<u8>,
+    pub(crate) loose_id: Option<i64>,
 }
 
 pub(crate) struct PackCandidates {
@@ -345,6 +325,7 @@ pub(crate) struct PackCandidates {
 pub(crate) struct PreparedPackEntry {
     pub(crate) id: i64,
     pub(crate) content_sha256: String,
+    pub(crate) loose_id: Option<i64>,
     pub(crate) offset: usize,
     pub(crate) len: usize,
 }
@@ -396,7 +377,7 @@ pub(crate) fn fetch_pack_candidates(
          FROM contents
          WHERE id > ?1
            AND pack_id IS NULL
-           AND encoding IN (0, 1, 2, 3)
+           AND encoding IN (0, 1, 2, 3, 5)
            AND NOT (encoding = 0 AND length(payload) >= ?2)
            AND COALESCE(logical_bytes, length(payload)) <= ?3
            AND NOT EXISTS(SELECT 1 FROM pending_content_releases p WHERE p.content_id = contents.id)
@@ -451,23 +432,68 @@ pub(crate) fn fetch_pack_candidates(
     }
 
     let mut fetch_row = conn.prepare_cached(
-        "SELECT id, content_sha256, encoding, logical_bytes, payload FROM contents WHERE id = ?1 AND pack_id IS NULL",
+        "SELECT c.id, c.content_sha256, c.encoding, c.logical_bytes, c.payload,
+                c.loose_id, l.payload, l.inner_encoding
+         FROM contents c
+         LEFT JOIN loose_contents l ON l.id = c.loose_id
+         WHERE c.id = ?1 AND c.pack_id IS NULL",
     )?;
     let mut rows = Vec::with_capacity(selected_ids.len());
     for id in selected_ids {
-        if let Some(row) = fetch_row
+        let fetched: Option<(
+            i64,
+            String,
+            i64,
+            Option<i64>,
+            Vec<u8>,
+            Option<i64>,
+            Option<Vec<u8>>,
+            Option<i64>,
+        )> = fetch_row
             .query_row([id], |r| {
-                Ok(PackCandidateRow {
-                    id: r.get(0)?,
-                    content_sha256: r.get(1)?,
-                    encoding: r.get(2)?,
-                    logical_bytes: r.get(3)?,
-                    payload: r.get(4)?,
-                })
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
             })
-            .optional()?
-        {
-            rows.push(row);
+            .optional()?;
+        if let Some((cid, sha, enc, lb, payload, loose_id, loose_payload, loose_enc)) = fetched {
+            if enc == super::ENCODING_LOOSE {
+                let (Some(lid), Some(l_payload), Some(l_enc)) =
+                    (loose_id, loose_payload, loose_enc)
+                else {
+                    return Err(StoreError::InvalidTransition(format!(
+                        "loose content row missing payload for content {cid}"
+                    )));
+                };
+                rows.push(PackCandidateRow {
+                    id: cid,
+                    content_sha256: sha,
+                    encoding: l_enc,
+                    logical_bytes: if l_enc == super::ENCODING_RAW {
+                        None
+                    } else {
+                        lb
+                    },
+                    payload: l_payload,
+                    loose_id: Some(lid),
+                });
+            } else {
+                rows.push(PackCandidateRow {
+                    id: cid,
+                    content_sha256: sha,
+                    encoding: enc,
+                    logical_bytes: lb,
+                    payload,
+                    loose_id: None,
+                });
+            }
         }
     }
     if rows.len() < min_rows && total_logical < min_logical_bytes {
@@ -495,6 +521,7 @@ pub(crate) fn build_pack(candidates: PackCandidates) -> Result<Option<PreparedPa
         entries.push(PreparedPackEntry {
             id: row.id,
             content_sha256: row.content_sha256,
+            loose_id: row.loose_id,
             offset,
             len,
         });
@@ -540,9 +567,10 @@ pub(crate) fn apply_pack(
         {
             let mut update = tx.prepare_cached(
                 "UPDATE contents
-                 SET payload = ?1, encoding = ?2, logical_bytes = ?3, pack_id = ?4
-                 WHERE id = ?5 AND content_sha256 = ?6 AND pack_id IS NULL AND encoding IN (0, 1, 2, 3)",
+                 SET payload = ?1, encoding = ?2, logical_bytes = ?3, pack_id = ?4, loose_id = NULL
+                 WHERE id = ?5 AND content_sha256 = ?6 AND pack_id IS NULL AND encoding IN (0, 1, 2, 3, 5)",
             )?;
+            let mut delete_loose = tx.prepare_cached("DELETE FROM loose_contents WHERE id = ?1")?;
             for entry in &pack.entries {
                 let ptr = PackPointer {
                     pack_id,
@@ -559,6 +587,11 @@ pub(crate) fn apply_pack(
                     entry.id,
                     entry.content_sha256.as_str(),
                 ])?;
+                if changed > 0
+                    && let Some(loose_id) = entry.loose_id
+                {
+                    delete_loose.execute([loose_id])?;
+                }
                 packed_rows += changed;
             }
         }
@@ -1452,9 +1485,7 @@ pub(crate) fn apply_repack(
     conn: &mut Connection,
     prepared: PreparedRepack,
 ) -> Result<(), StoreError> {
-    // Leave emptied old packs unreferenced rather than deleting them in this transaction;
-    // callers delete orphan packs only after a QSBR reader barrier so concurrent WAL readers
-    // holding older snapshots never observe a missing pack via PackReader.
+    // Leave emptied old packs unreferenced for bounded orphan sweeping after a reader barrier.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if let Some(comp) = prepared.compressed {
         let tag = pack_tag(&comp);
@@ -1512,14 +1543,21 @@ mod tests {
         let mut conn = Connection::open(&db_path).unwrap();
         crate::content::register_sql_functions(&conn).unwrap();
         conn.execute_batch(
-            "CREATE TABLE contents (
+            "CREATE TABLE loose_contents (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 payload BLOB NOT NULL,
+                 inner_encoding INTEGER NOT NULL
+             );
+             CREATE TABLE contents (
                  id INTEGER PRIMARY KEY,
                  content_sha256 TEXT NOT NULL UNIQUE,
                  payload BLOB NOT NULL,
                  encoding INTEGER NOT NULL DEFAULT 0,
                  logical_bytes INTEGER,
-                 pack_id INTEGER
+                 pack_id INTEGER,
+                 loose_id INTEGER REFERENCES loose_contents(id)
              );
+             CREATE INDEX contents_loose_id ON contents(loose_id) WHERE loose_id IS NOT NULL;
              CREATE TABLE content_packs (
                  id INTEGER PRIMARY KEY,
                  logical_bytes INTEGER NOT NULL,
@@ -1582,5 +1620,178 @@ mod tests {
         assert_eq!(report.packed_rows, 15);
         let read_back = crate::content::read(&conn, &new_sha).unwrap().unwrap();
         assert_eq!(read_back, new_payload);
+    }
+
+    #[test]
+    fn loose_contents_reclaims_space_via_incremental_vacuum_without_full_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("loose.sqlite");
+        let mut conn = Connection::open(&db_path).unwrap();
+        crate::schema::initialize_connection(&conn, crate::ROOT_MIGRATIONS, Some(&db_path))
+            .unwrap();
+        crate::content::register_sql_functions(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+
+        // Verify uncommitted same-transaction SELECT maka_content_bytes works on ENCODING_LOOSE.
+        {
+            let tx = conn.transaction().unwrap();
+            let mut sample = br#"{"kind":"uncommitted","body":""#.to_vec();
+            let mut s = 0xCAFE_BABEu64;
+            for _ in 0..220 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                sample.push(b'a' + (s % 26) as u8);
+            }
+            sample.extend_from_slice(br#""}"#);
+            sample.extend(std::iter::repeat_n(b' ', 400));
+            let sha = format!("sha256:{}", hex::encode(Sha256::digest(&sample)));
+            let cid = crate::content::put(&tx, &sha, &sample).unwrap();
+            let (enc, decoded_bytes, decoded_text): (i64, Vec<u8>, String) = tx
+                .query_row(
+                    "SELECT encoding, maka_content_bytes(payload, encoding), maka_content_text(payload, encoding)
+                     FROM contents WHERE id = ?1",
+                    [cid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(enc, crate::content::ENCODING_LOOSE);
+            assert_eq!(decoded_bytes, sample);
+            assert_eq!(decoded_text.as_bytes(), sample.as_slice());
+            tx.rollback().unwrap();
+        }
+
+        // Insert 2,000 pack-eligible rows (~4 KiB each) so loose_contents grows to several MiB.
+        let mut expected = Vec::new();
+        {
+            let tx = conn.transaction().unwrap();
+            let mut state = 0x1234_5678_9ABC_DEF0u64;
+            for i in 0..2000u32 {
+                let mut body = format!(r#"{{"kind":"tool_output","seq":{i},"data":""#).into_bytes();
+                for _ in 0..320 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    body.push(b'a' + (state % 26) as u8);
+                }
+                body.extend_from_slice(br#""}"#);
+                // Mix incompressible ASCII noise with compressible repetition so compressed payload > 64 B.
+                body.extend(std::iter::repeat_n(b' ', 1200));
+                let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+                let cid = crate::content::put(&tx, &sha, &body).unwrap();
+                expected.push((cid, sha, body));
+            }
+            tx.commit().unwrap();
+        }
+
+        let loose_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM loose_contents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(loose_before, 2000);
+
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        let size_before = std::fs::metadata(&db_path).unwrap().len();
+
+        // Pack all loose rows and reclaim freed loose_contents pages via incremental_vacuum ONLY (NO VACUUM!).
+        while let Some(candidates) = fetch_pack_candidates(&conn, 1, 1).unwrap() {
+            let advance = candidates.next_cursor;
+            let prepared = build_pack(candidates).unwrap();
+            let report = apply_pack(&mut conn, prepared, advance).unwrap();
+            if report.done {
+                break;
+            }
+        }
+        let loose_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM loose_contents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            loose_after, 0,
+            "apply_pack must delete packed loose_contents rows"
+        );
+
+        let mut stmt = conn.prepare("PRAGMA incremental_vacuum").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while rows.next().unwrap().is_some() {}
+        drop(rows);
+        drop(stmt);
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        let size_after = std::fs::metadata(&db_path).unwrap().len();
+
+        assert!(
+            size_after + 256 * 1024 <= size_before,
+            "incremental_vacuum alone must shrink DB after packing loose_contents: before={size_before}, after={size_after}"
+        );
+
+        // Contents B-tree itself must have zero mergeable leaf slack after packing loose_contents.
+        let (_pg, mergeable_slack, _live) =
+            crate::root_store::storage::read_contents_mergeable_slack(&conn)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            mergeable_slack, 0,
+            "packing loose_contents must leave zero mergeable leaf slack on contents"
+        );
+
+        // Verify all packed rows read back identically via read(), open_by_id(), and SQL UDF.
+        for (cid, sha, raw) in expected.iter().step_by(100) {
+            assert_eq!(crate::content::read(&conn, sha).unwrap().unwrap(), *raw);
+            let mut reader = crate::content::open_by_id(&conn, *cid).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
+            assert_eq!(buf, *raw);
+            let udf: Vec<u8> = conn
+                .query_row(
+                    "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id = ?1",
+                    [cid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(udf, *raw);
+        }
+
+        // Verify DELETE FROM loose_contents uses contents_loose_id index (no full scan on contents).
+        let plan_ops: Vec<String> = conn
+            .prepare("EXPLAIN DELETE FROM loose_contents WHERE id = 1")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan_ops.iter().any(|op| op == "SeekGE"),
+            "FK check on loose_contents delete must use contents_loose_id index: {plan_ops:?}"
+        );
+        assert!(
+            !plan_ops.iter().any(|op| op == "Rewind"),
+            "FK check on loose_contents delete must not full-scan contents: {plan_ops:?}"
+        );
+
+        // Verify deleting an unpacked loose contents row cascades cleanly to loose_contents via trigger.
+        let mut extra = br#"{"kind":"delete_me","pad":""#.to_vec();
+        let mut es = 0xDEAD_BEEFu64;
+        for _ in 0..220 {
+            es ^= es << 13;
+            es ^= es >> 7;
+            es ^= es << 17;
+            extra.push(b'a' + (es % 26) as u8);
+        }
+        extra.extend_from_slice(br#""}"#);
+        extra.extend(std::iter::repeat_n(b' ', 400));
+        let extra_sha = format!("sha256:{}", hex::encode(Sha256::digest(&extra)));
+        let extra_id = crate::content::put(&conn, &extra_sha, &extra).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM loose_contents", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        conn.execute("DELETE FROM contents WHERE id = ?1", [extra_id])
+            .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM loose_contents", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 }
