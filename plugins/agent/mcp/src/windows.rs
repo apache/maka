@@ -296,10 +296,10 @@ fn parse_set_statement(line: &str) -> SetStatement<'_> {
 fn contains_inline_set(line: &str) -> bool {
     let bytes = line.as_bytes();
     for index in 0..bytes.len() {
-        let Some(slice) = line.get(index..index + 3) else {
+        let Some(slice) = bytes.get(index..index + 3) else {
             break;
         };
-        if !slice.eq_ignore_ascii_case("SET") {
+        if !slice.eq_ignore_ascii_case(b"SET") {
             continue;
         }
         let boundary_before = index == 0
@@ -617,6 +617,12 @@ mod tests {
                 "@ECHO off\r\n\
                  SET \"_prog=node\"\r\n\
                  \"%_prog%\" \"%~dp0C:\\Windows\\cli.js\" %*\r\n",
+            ),
+            (
+                "utf8-inline-set.cmd",
+                "@ECHO off\r\n\
+                 IF EXIST \"%~dp0\\中文目录\" SET \"NODE_PATH=%~dp0\\deps\"\r\n\
+                 \"%~dp0\\node.exe\" \"%~dp0\\node_modules\\pkg\\cli.js\" %*\r\n",
             ),
         ];
 
