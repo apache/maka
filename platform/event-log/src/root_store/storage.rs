@@ -543,7 +543,8 @@ impl RootStore {
 
         // In-place content_packs pointer updates leave sparsely populated contents leaf pages
         // that PRAGMA incremental_vacuum cannot reclaim. Run a best-effort physical VACUUM when
-        // mergeable contents leaf slack exceeds threshold and conservative disk headroom permits.
+        // adjacent mergeable contents leaf slack exceeds threshold and conservative disk headroom
+        // permits.
         if let Some((contents_pgsize, mergeable_slack, live_db_bytes)) = self
             .log
             .connection
@@ -817,9 +818,9 @@ fn is_missing_dbstat_vtab(error: &rusqlite::Error) -> bool {
 }
 
 /// Measure VACUUM-mergeable leaf-page slack in `contents` plus conservative live DB bytes.
-/// Restricting to small-cell leaf pages (<= 50% full and avg cell <= 512 B) excludes
-/// structural tail waste on large single-cell raw blobs and overflow pages that VACUUM
-/// cannot compact.
+/// Walks `dbstat` in B-tree DFS (rowid) order and counts only adjacent leaf pages that can
+/// actually pack into a single page with 10% headroom, guaranteeing zero false triggers on
+/// freshly VACUUMed tables regardless of row-size mix.
 fn read_contents_mergeable_slack(
     connection: &Connection,
 ) -> Result<Option<(u64, u64, u64)>, StoreError> {
@@ -831,33 +832,38 @@ fn read_contents_mergeable_slack(
         .saturating_sub(freelist_count.max(0) as u64)
         .saturating_mul(page_size.max(0) as u64);
 
-    let mut stmt = match connection.prepare(
-        "SELECT
-             COALESCE(CAST(SUM(pgsize) AS INTEGER), 0),
-             COALESCE(CAST(SUM(
-                 CASE
-                     WHEN pagetype = 'leaf'
-                      AND ncell > 0
-                      AND (pgsize - unused) * 2 <= pgsize
-                      AND (pgsize - unused) <= ncell * 512
-                     THEN MAX(0, unused - (pgsize / 10))
-                     ELSE 0
-                 END
-             ) AS INTEGER), 0)
-         FROM dbstat
-         WHERE name = 'contents'",
-    ) {
+    let mut stmt = match connection
+        .prepare("SELECT pagetype, pgsize, unused FROM dbstat WHERE name = 'contents'")
+    {
         Ok(stmt) => stmt,
         Err(err) if is_missing_dbstat_vtab(&err) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let (contents_pgsize, mergeable_slack): (i64, i64) =
-        stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(Some((
-        contents_pgsize.max(0) as u64,
-        mergeable_slack.max(0) as u64,
-        live_db_bytes,
-    )))
+    let mut contents_pgsize = 0u64;
+    let mut mergeable_slack = 0u64;
+    let mut acc_used: Option<u64> = None;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let is_leaf = matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Text(b"leaf"));
+        let pgsize = row.get::<_, i64>(1)?.max(0) as u64;
+        let unused = row.get::<_, i64>(2)?.max(0) as u64;
+        contents_pgsize = contents_pgsize.saturating_add(pgsize);
+        if !is_leaf || pgsize == 0 {
+            continue;
+        }
+        let used = pgsize.saturating_sub(unused);
+        let max_fill = pgsize.saturating_sub(pgsize / 10);
+        match acc_used {
+            Some(prev) if prev.saturating_add(used) <= max_fill => {
+                acc_used = Some(prev.saturating_add(used));
+                mergeable_slack = mergeable_slack.saturating_add(pgsize);
+            }
+            _ => {
+                acc_used = Some(used);
+            }
+        }
+    }
+    Ok(Some((contents_pgsize, mergeable_slack, live_db_bytes)))
 }
 
 fn read_filtered_dbstat_table_bytes(
@@ -2048,24 +2054,35 @@ mod tests {
         );
         let store = RootStore::open(owner, ROOT_MIGRATIONS).await.unwrap();
 
-        // Populate contents with 9 KiB raw blobs on 16 KiB pages: only one row fits per leaf
-        // page (~7 KiB tail unused per page), which VACUUM can never merge.
+        // Populate contents with both single-cell 9 KiB raw blobs and mixed ~16 KiB / ~320 B
+        // raw blobs on 16 KiB pages: small pages sandwiched between near-full pages still have
+        // large per-page unused bytes, yet VACUUM cannot merge adjacent leaf pages in rowid order.
         store
             .log
             .connection
             .run(|conn| {
                 let tx = conn.transaction()?;
-                for i in 0..300u32 {
-                    let mut payload = vec![0u8; 9 * 1024];
-                    let mut state = (i as u64)
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        .wrapping_add(1);
-                    for chunk in payload.chunks_exact_mut(8) {
+                let mut state = 0x7876_9E37_79B9_7F4Au64;
+                let mut next_blob = |len: usize| -> Vec<u8> {
+                    let mut payload = vec![0u8; len];
+                    for chunk in payload.chunks_mut(8) {
                         state ^= state << 13;
                         state ^= state >> 7;
                         state ^= state << 17;
-                        chunk.copy_from_slice(&state.to_le_bytes());
+                        let bytes = state.to_le_bytes();
+                        chunk.copy_from_slice(&bytes[..chunk.len()]);
                     }
+                    payload
+                };
+                for i in 0..1200u32 {
+                    let len = if i < 150 {
+                        9 * 1024
+                    } else if i % 5 == 0 {
+                        15_600 + ((i as usize * 37) % 600)
+                    } else {
+                        260 + ((i as usize * 29) % 150)
+                    };
+                    let payload = next_blob(len);
                     let digest = hex::encode(Sha256::digest(&payload));
                     tx.execute(
                         "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes)
@@ -2109,6 +2126,7 @@ mod tests {
             ),
             "unmergeable raw-blob tail waste must not trigger VACUUM"
         );
+
         let ops_cursor: i64 = store
             .log
             .connection
@@ -2122,5 +2140,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ops_cursor, 777777);
+
+        // Even after an explicit physical VACUUM, a subsequent compact_storage must stay a no-op.
+        store
+            .log
+            .connection
+            .vacuum_and_reset_storage_feed()
+            .await
+            .unwrap();
+        let gen_after_vacuum = store.write_generation();
+        let _report2 = store
+            .compact_storage_with_vacuum_min_slack(64 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            !matches!(
+                store.storage_changes_since(gen_after_vacuum),
+                crate::connection::StorageChangesSince::RequiresFullRescan { .. }
+            ),
+            "compacted mixed-size raw table must not trigger repeat VACUUM"
+        );
     }
 }
