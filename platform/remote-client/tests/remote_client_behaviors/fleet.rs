@@ -751,9 +751,10 @@ async fn directory_keeps_two_relay_hosts_live() {
         let identity = DeviceIdentity::generate().unwrap();
         let cancel = CancellationToken::new();
         let _cancel = cancel.clone().drop_guard();
+        let stop_a = cancel.child_token();
         let mut tasks = JoinSet::new();
         let mut hosts = Vec::new();
-        for host in [&host_a, &host_b] {
+        for (host, stop) in [(&host_a, &stop_a), (&host_b, &cancel)] {
             let peer = host.device_identity().public_key().to_string();
             host.grant_peer_access(PeerId::new(identity.public_key().to_string()).unwrap())
                 .await
@@ -765,14 +766,14 @@ async fn directory_keeps_two_relay_hosts_live() {
                 .require_existing_grant();
             transport.wait_for_relay().await.unwrap();
             let (sender, ingress) = HostPeerTransport::ingress();
-            let stopped = cancel.clone();
+            let stopped = stop.clone();
             tasks.spawn(async move {
                 transport
                     .serve(sender, stopped, |_, _| {})
                     .await
                     .map_err(|err| err.to_string())
             });
-            let (host, stopped) = (host.clone(), cancel.clone());
+            let (host, stopped) = (host.clone(), stop.clone());
             hosts.push(json!({
                 "rootId": host.root_id(), "peerId": peer, "displayName": "Relay fixture",
                 "relayUrls": [&route], "capabilities": [], "lastHeartbeatAtMs": null,
@@ -847,7 +848,14 @@ async fn directory_keeps_two_relay_hosts_live() {
         for _ in 0..3 {
             tokio::join!(read_logs(&a), read_logs(&b));
         }
-        a.close().await.unwrap();
+        stop_a.cancel();
+        host_a.shutdown().await.unwrap();
+        assert!(
+            a.query("hostLogs", "read", json!({"position":{"kind":"tail"}}))
+                .await
+                .is_err(),
+            "stopped Host A still answered"
+        );
         read_logs(&b).await;
         b.close().await.unwrap();
         api.await.unwrap();
@@ -855,7 +863,6 @@ async fn directory_keeps_two_relay_hosts_live() {
         for result in tasks.join_all().await {
             result.unwrap();
         }
-        host_a.shutdown().await.unwrap();
         host_b.shutdown().await.unwrap();
         relay.shutdown().await.unwrap();
     })
