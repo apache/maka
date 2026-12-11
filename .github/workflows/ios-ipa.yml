@@ -36,7 +36,7 @@ on:
       - "plugins/agent/conversations/navigationTriggers.ts"
       - "plugins/agent/composer/ui/composerCompletionSyntax.ts"
       - "products/maka/workbench/app/composerCommands.ts"
-      - "products/maka/workbench/app/userMessagePreview.ts"
+      - "plugins/shared/userMessagePreview.ts"
       - "platform/remote-*/**"
       - "third-party/nsh/**"
       - "third-party/nsh-system-controls/**"

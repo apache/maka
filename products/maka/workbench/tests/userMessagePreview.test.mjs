@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { userMessagePreview } from '../app/userMessagePreview.ts';
+import { userMessagePreview } from '../../../../plugins/shared/userMessagePreview.ts';
 
 test('short messages do not need a preview', () => {
   for (const text of ['', '看下这个问题 🙂', 'one\ntwo\nthree\nfour\nfive', 'x'.repeat(320)]) {

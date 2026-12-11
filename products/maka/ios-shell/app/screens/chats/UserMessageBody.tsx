@@ -21,7 +21,7 @@ import { computed, signal, Text, token, type JSX } from 'nsh';
 import {
   userMessagePreview,
   userMessagePreviewLines,
-} from '../../../../workbench/app/userMessagePreview';
+} from '../../../../../../plugins/shared/userMessagePreview';
 import { tr } from '../../locale';
 import { hapticSelection } from '../../state/preferences';
 import { type } from '../../theme/tokens';
@@ -66,17 +66,17 @@ export function UserMessageBody(props: { text(): string; children?: JSX.Element 
             flexDirection: 'row',
             alignItems: 'center',
             minHeight: 44,
-            gap: 4,
+            gap: 6,
             paddingHorizontal: 8,
             borderRadius: 8,
           }}
         >
           <Icon
-            name={expanded() ? 'chevronUp' : 'chevronDown'}
-            size={14}
-            color={token('primary')}
+            name={expanded() ? 'chevronDown' : 'chevronRight'}
+            size={13}
+            color={token('tertiary-foreground')}
           />
-          <Text style={{ ...type.footnote, color: token('primary') }}>{label()}</Text>
+          <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{label()}</Text>
         </Button>
       </If>
     </>

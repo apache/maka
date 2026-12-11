@@ -18,10 +18,20 @@
  */
 
 import { computed, signal, Text, type JSX } from 'nsh';
-import { Icon } from './Icon';
 import { tr } from './locale';
-import { Button, C, captionTextStyle, isTouchIdiom, radius, readingTextStyle } from './ui';
-import { userMessagePreview, userMessagePreviewLines } from './userMessagePreview';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  DisclosureChevron,
+  isTouchIdiom,
+  radius,
+  readingTextStyle,
+} from './ui';
+import {
+  userMessagePreview,
+  userMessagePreviewLines,
+} from '../../../../plugins/shared/userMessagePreview';
 
 export function UserMessageBody(props: {
   text(): string;
@@ -62,14 +72,14 @@ export function UserMessageBody(props: {
             alignSelf: 'flex-start',
             flexDirection: 'row',
             alignItems: 'center',
-            gap: 4,
+            gap: 6,
             minHeight: isTouchIdiom() ? 44 : 28,
             paddingHorizontal: 8,
             borderRadius: radius(8),
           }}
         >
-          <Icon name={expanded() ? 'up' : 'down'} size={16} color={C.accentText} />
-          <Text style={{ ...captionTextStyle, color: C.accentText }}>{label()}</Text>
+          <DisclosureChevron open={expanded()} size={14} />
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{label()}</Text>
         </Button>
       </If>
     </>
