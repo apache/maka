@@ -5462,6 +5462,7 @@ export function Conversation(props: ConversationProps) {
   });
   const predictedMessage = signal<ReturnType<ComposerPrediction['current']>>(null);
   const messagePrediction = createMessagePrediction({
+    rootId: host.rootId,
     sessionId,
     preferences: () => host.query('settings', 'assistantPreferences', {}),
     begin: (input) => host.beginControl('predictNextMessage', input),

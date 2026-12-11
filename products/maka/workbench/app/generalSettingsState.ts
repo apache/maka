@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { host as nativeHost } from 'maka/host';
 import { batch, cleanup, signal } from 'nsh';
 import type { Host } from './host';
 import { applyLanguagePreference, currentLocale, tr } from './locale';
@@ -117,6 +118,14 @@ const WATCH_MAX_DELAY_MS = 10_000;
 const WATCH_STABLE_MS = 5_000;
 const WATCH_MAX_RECONNECTS = 5;
 
+function ownsWindowLocale(host: Host): boolean {
+  const localRootId = (nativeHost as { rootId?: unknown }).rootId;
+  if (typeof localRootId === 'string' && localRootId.length > 0 && localRootId !== '__web__') {
+    return host.rootId === localRootId;
+  }
+  return true;
+}
+
 export function createGeneralSettings(
   host: Host,
   operations: SettingsOperations,
@@ -213,10 +222,17 @@ export function createGeneralSettings(
         'assistantPreferences',
         {},
       );
-      observePredictionPreferences(result);
-      promptTemplates.observe(result);
-      applyLanguagePreference(result.language ?? 'auto', result.revision, result.resolvedLanguage);
-      languageChanged?.(currentLocale());
+      observePredictionPreferences(result, host.rootId);
+      promptTemplates.observe(result, host.rootId);
+      if (ownsWindowLocale(host)) {
+        applyLanguagePreference(
+          result.language ?? 'auto',
+          result.revision,
+          result.resolvedLanguage,
+          host.rootId,
+        );
+        languageChanged?.(currentLocale());
+      }
       const currentFacts = facts();
       if (owns() && (currentFacts === null || result.revision >= currentFacts.revision)) {
         facts.set(result);
@@ -247,9 +263,9 @@ export function createGeneralSettings(
       if (!alive) return;
       switch (result.kind) {
         case 'committed':
-          invalidatePredictionPreferences(result.revision);
-          if (mutation.kind === 'language') {
-            applyLanguagePreference(mutation.preference, result.revision);
+          invalidatePredictionPreferences(result.revision, host.rootId);
+          if (mutation.kind === 'language' && ownsWindowLocale(host)) {
+            applyLanguagePreference(mutation.preference, result.revision, undefined, host.rootId);
             languageChanged?.(currentLocale());
           }
           // Retire the submitted editor before reading new facts. A failed read
@@ -498,10 +514,17 @@ export function createGeneralSettings(
   };
   const applyObservedPreferences = (result: SettingsAssistantPreferences) => {
     if (!alive) return;
-    observePredictionPreferences(result);
-    promptTemplates.observe(result);
-    applyLanguagePreference(result.language ?? 'auto', result.revision, result.resolvedLanguage);
-    languageChanged?.(currentLocale());
+    observePredictionPreferences(result, host.rootId);
+    promptTemplates.observe(result, host.rootId);
+    if (ownsWindowLocale(host)) {
+      applyLanguagePreference(
+        result.language ?? 'auto',
+        result.revision,
+        result.resolvedLanguage,
+        host.rootId,
+      );
+      languageChanged?.(currentLocale());
+    }
     preferencesObserved?.(result);
     const previous = facts();
     if (
@@ -526,6 +549,7 @@ export function createGeneralSettings(
     cancelRead();
   });
   return {
+    rootId: host.rootId,
     async initializeLanguage() {
       if (!alive || watchStarted) return;
       if (typeof host.subscribe !== 'function') {
@@ -723,13 +747,13 @@ export function createGeneralSettings(
           if (!alive) return;
           switch (result.kind) {
             case 'committed': {
-              invalidatePredictionPreferences(result.revision);
+              invalidatePredictionPreferences(result.revision, host.rootId);
               const updated: SettingsAssistantPreferences = {
                 ...currentFacts,
                 revision: result.revision,
                 promptTemplates: nextTemplates,
               };
-              promptTemplates.observe(updated);
+              promptTemplates.observe(updated, host.rootId);
               facts.set(updated);
               operations.notice.set(message('Preferences saved.'));
               outcome = { ok: true };

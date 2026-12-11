@@ -568,7 +568,7 @@ export function createConversationUi(
       'assistantPreferences',
       {},
     )) as SettingsAssistantPreferences;
-    if (alive) promptTemplates.observe(value);
+    if (alive) promptTemplates.observe(value, host.rootId);
     return value;
   };
   const refreshDefaultAccess = () => {
@@ -1150,6 +1150,7 @@ export function createConversationUi(
     owner: ConversationHandle,
     instance: number,
     backend: ModelBackend,
+    label?: string | null,
   ) => {
     if (
       !alive ||
@@ -1158,6 +1159,7 @@ export function createConversationUi(
       overlay()?.instance !== instance
     )
       throw new UiError('This model selection is no longer open.');
+    const wasEmpty = owner.empty();
     const result = await control('selectBackend', {
       sessionId: owner.sessionId,
       backend,
@@ -1166,6 +1168,7 @@ export function createConversationUi(
       throw new UiError('Model selection rejected: {reason}', {
         reason: result.reason ?? result.kind,
       });
+    if (wasEmpty && !isBotSession() && !side) rememberModel(backend, label ?? null);
     await owner.refresh();
   };
   const automationsView = signal<{ sessionId: string | null } | null>(null);
@@ -1666,7 +1669,7 @@ export function createConversationUi(
                 throw new UiError('Conversation creation rejected: {reason}', {
                   reason: result.reason ?? result.kind,
                 });
-              if (role) rememberUsedRole(role.slug);
+              if (role) rememberUsedRole(role.slug, host.rootId);
               id = result.session.id as string;
             }
             requireUnchangedDraft();
@@ -1883,7 +1886,7 @@ export function createConversationUi(
     );
   });
   const pinnedBotTemplates = computed(() =>
-    isBotSession() ? pinnedPromptTemplates(promptTemplates.templates()) : [],
+    isBotSession() ? pinnedPromptTemplates(promptTemplates.templates(host.rootId)) : [],
   );
   const pinnedPromptSendTarget = () => {
     const owner = handle();
@@ -2390,7 +2393,7 @@ export function createConversationUi(
           });
           if (result.kind !== 'created')
             throw new Error(`Goal conversation creation rejected: ${result.reason ?? result.kind}`);
-          if (role) rememberUsedRole(role.slug);
+          if (role) rememberUsedRole(role.slug, host.rootId);
           id = result.session.id as string;
         }
         requireOwner();
@@ -4493,20 +4496,23 @@ export function createConversationUi(
                           const currentAccess = isExternalBackend(pendingBackend())
                             ? null
                             : draftAccess();
-                          stageRoleNavigation({
-                            kind: 'create',
-                            prefill: {
-                              backend: pendingBackend(),
-                              permissions:
-                                rolePerm && rolePerm !== 'inherit'
-                                  ? rolePerm
-                                  : currentAccess === 'read_only'
-                                    ? 'read_only'
-                                    : currentAccess === 'workspace_write'
-                                      ? 'workspace_write'
-                                      : 'inherit',
+                          stageRoleNavigation(
+                            {
+                              kind: 'create',
+                              prefill: {
+                                backend: pendingBackend(),
+                                permissions:
+                                  rolePerm && rolePerm !== 'inherit'
+                                    ? rolePerm
+                                    : currentAccess === 'read_only'
+                                      ? 'read_only'
+                                      : currentAccess === 'workspace_write'
+                                        ? 'workspace_write'
+                                        : 'inherit',
+                              },
                             },
-                          });
+                            host.rootId,
+                          );
                           shell()?.openSettings(undefined, 'roles');
                         }}
                       />
@@ -4577,7 +4583,9 @@ export function createConversationUi(
                               toggle={toggleModels}
                               close={(instance) => closeModels(owner, instance)}
                               manage={manageModels}
-                              select={(instance, backend) => chooseModel(owner, instance, backend)}
+                              select={(instance, backend, label) =>
+                                chooseModel(owner, instance, backend, label)
+                              }
                             />
                           );
                         }}
@@ -4676,12 +4684,15 @@ export function createConversationUi(
                         const activeWs = browsing
                           .sessions()
                           .find((session) => session.id === current.sessionId)?.workspace;
-                        stageRoleNavigation({
-                          kind: 'edit',
-                          slug,
-                          location: location ?? undefined,
-                          workspace: location?.startsWith('project:') ? activeWs : undefined,
-                        });
+                        stageRoleNavigation(
+                          {
+                            kind: 'edit',
+                            slug,
+                            location: location ?? undefined,
+                            workspace: location?.startsWith('project:') ? activeWs : undefined,
+                          },
+                          host.rootId,
+                        );
                         shell()?.openSettings(undefined, 'roles');
                       }}
                       close={() => closeOverlay(current.instance)}

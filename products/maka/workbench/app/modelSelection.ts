@@ -163,3 +163,32 @@ export const effectiveThinkingLevel = (
   choice: ModelChoice,
 ): string | null =>
   thinkingLevel(selectionForChoice(backend, choice)) ?? choice.defaultThinkingLevel ?? null;
+
+export async function resolveScopedCreateBackend(options: {
+  hasSettings: boolean;
+  recentModel(): Promise<{ backend: ModelBackend; label?: string } | null>;
+  checkModel(
+    backend: ModelBackend,
+  ): Promise<{ kind: 'ready'; choice: ModelChoice } | { kind: string }>;
+  defaultTarget(): Promise<{ connectionId: string; modelId: string } | null>;
+}): Promise<ModelBackend | undefined> {
+  try {
+    const saved = await options.recentModel();
+    if (saved?.backend) {
+      const checked = await options.checkModel(saved.backend);
+      if (checked.kind === 'ready' && 'choice' in checked) {
+        return selectionForChoice(saved.backend, checked.choice) ?? saved.backend;
+      }
+    }
+  } catch {
+    // Let the session open even if recent model lookup is unavailable.
+  }
+  if (!options.hasSettings) return undefined;
+  try {
+    const target = await options.defaultTarget();
+    if (target) return { kind: 'model', ...target, thinkingLevel: null };
+  } catch {
+    // Let the session open even if default model discovery is unavailable.
+  }
+  return undefined;
+}

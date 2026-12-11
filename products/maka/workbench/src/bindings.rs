@@ -1043,6 +1043,25 @@ impl ApplicationHost {
         .await
     }
 
+    pub async fn root_recent_model(
+        this: Instance<Self>,
+        root_id: String,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        let root_id = root_id
+            .parse::<RootId>()
+            .map_err(|error| error.to_string())?;
+        if root_id.as_str() == owner.client().source().state_domain {
+            return Self::recent_model(this).await;
+        }
+        drop(this);
+        execute(owner.clone(), async move {
+            let client = owner.fleet.root(&root_id)?.application().await?;
+            serde_json::to_value(client.recent_model().await?).map_err(|error| error.to_string())
+        })
+        .await
+    }
+
     pub async fn root_pending_writes(
         this: Instance<Self>,
         root_id: String,

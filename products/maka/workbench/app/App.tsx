@@ -130,6 +130,8 @@ import {
   fontWeights,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
+import { resolveScopedCreateBackend } from './modelSelection';
+import { promptTemplates } from './promptTemplates';
 import { InteractionAction } from './InteractionComposer';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
@@ -154,6 +156,7 @@ import {
   refreshDirectory,
   refreshWslEnvironments,
   rootClient,
+  rootRecentModel,
   scopeRoot,
   supportsSsh,
 } from './rootClient';
@@ -600,6 +603,14 @@ function App(
     alive = false;
     navigationGeneration++;
   });
+  if (platform.os !== 'web') {
+    void appHost
+      .query('settings', 'assistantPreferences', {})
+      .then((preferences) => {
+        if (alive) promptTemplates.observe(preferences, localRootId);
+      })
+      .catch(() => {});
+  }
   const rootsLoaded = signal(false);
   let rootsRead = 0;
   const refreshRoots = async () => {
@@ -1537,21 +1548,16 @@ function App(
       const result = await (async () => {
         if (creates.get(rootId, 'create')) return creates.retry(rootId, 'create');
         if (!workspace) throw new UiError('Could not open the conversation.');
-        let backend:
-          | { kind: 'model'; connectionId: string; modelId: string; thinkingLevel: null }
-          | undefined;
-        if (root.endpoints.includes('settings')) {
-          try {
-            const page = await rootClient(rootId).query('settings', 'connections', {
-              kind: 'start',
-            });
-            if (page.kind === 'ready' && page.defaultTarget) {
-              backend = { kind: 'model', ...page.defaultTarget, thinkingLevel: null };
-            }
-          } catch {
-            // Let the session open even if default model discovery is unavailable.
-          }
-        }
+        const client = rootClient(rootId);
+        const backend = await resolveScopedCreateBackend({
+          hasSettings: root.endpoints.includes('settings'),
+          recentModel: () => rootRecentModel(rootId),
+          checkModel: (candidate) => client.query('agent', 'model', { backend: candidate }),
+          defaultTarget: async () => {
+            const page = await client.query('settings', 'connections', { kind: 'start' });
+            return page.kind === 'ready' ? (page.defaultTarget ?? null) : null;
+          },
+        });
         const input = {
           kind: 'agent' as const,
           automaticTitle: true,
