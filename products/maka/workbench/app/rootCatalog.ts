@@ -33,6 +33,7 @@ import {
   type MirrorReply,
   type MirrorSessions,
 } from '../../../../plugins/shared/makaServer';
+import { updateMountedCatalogStatus } from './catalogStatus';
 import type { Output } from './host';
 import { readMirror, rootClient, type RootSubscription } from './rootClient';
 import {
@@ -253,20 +254,6 @@ export function createRootCatalog(
     if (owns(read)) publish();
   };
 
-  const publishActivity = (read: RootRead, page: AgentSessionPage) => {
-    const mounted = read.window?.sessions;
-    if (!mounted) return;
-    let changed = false;
-    for (const { id, activity, hasActiveChildren } of page.sessions) {
-      const row = mounted.get(id);
-      if (row && (row.activity !== activity || row.hasActiveChildren !== hasActiveChildren)) {
-        mounted.set(id, { ...row, activity, hasActiveChildren });
-        changed = true;
-      }
-    }
-    if (changed) publish();
-  };
-
   const watch = async (read: RootRead) => {
     try {
       for (let reconnects = 0; owns(read); ) {
@@ -296,15 +283,16 @@ export function createRootCatalog(
             // the mounted window, re-checking the live window count after every await so an
             // in-flight extension on the previous revision cannot cause a shrink on swap.
             const targetCount = () =>
-              read.window ? Math.min(extent(), read.window.sessions.size) : PAGE_SIZE;
+              read.window ? Math.min(extent(), read.window.sessions.size) : page.sessions.length;
             let tail = page;
             const rows = new Map(page.sessions.map((session) => [session.id, session]));
             const seenCursors = new Set<string>();
             let conflicted = false;
             while (rows.size < targetCount() && tail.after) {
               // A racing Host commit can reject the continuation without invalidating the
-              // activity already received for mounted rows.
-              publishActivity(read, tail);
+              // status already received for mounted rows.
+              if (read.window && updateMountedCatalogStatus(read.window.sessions, tail.sessions))
+                publish();
               const cursor = tail.after;
               try {
                 const next = await rootClient(read.root.rootId).query(
