@@ -600,7 +600,7 @@ export type MultiComputerBotWorker = {
 };
 
 const botWorkerActivityRank = (activity: CatalogSession['activity']): number =>
-  activity === 'waiting' ? 0 : activity === 'running' ? 1 : 2;
+  activity === 'waiting' ? 0 : activity === 'working' ? 1 : 2;
 
 /**
  * Collect active or currently selected Bot worker sessions across local and connected peer Roots.
@@ -712,14 +712,27 @@ export function hasAnyBotUnread(input: {
   roots: readonly RootInfo[];
   botStates: ReadonlyMap<string, RootBotSummary>;
   computerFilter: string | null;
+  excludeRootId?: string | null;
 }): boolean {
-  const { localRootId, localBotUnread, roots, botStates, computerFilter } = input;
-  if (localRootId !== null && (computerFilter === null || computerFilter === localRootId)) {
+  const {
+    localRootId,
+    localBotUnread,
+    roots,
+    botStates,
+    computerFilter,
+    excludeRootId = null,
+  } = input;
+  if (
+    localRootId !== null &&
+    localRootId !== excludeRootId &&
+    (computerFilter === null || computerFilter === localRootId)
+  ) {
     if (localBotUnread) return true;
   }
   for (const root of roots) {
     if (!root.connected) continue;
     if (localRootId !== null && root.rootId === localRootId) continue;
+    if (excludeRootId !== null && root.rootId === excludeRootId) continue;
     if (computerFilter !== null && root.rootId !== computerFilter) continue;
     if (botStates.get(root.rootId)?.unread) return true;
   }

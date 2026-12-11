@@ -226,9 +226,13 @@ export function sessionInvocation(
 export function matchesBotMentionQuery(rawQuery: string, computerName?: string): boolean {
   const query = rawQuery.trim().toLowerCase();
   if (!query) return true;
-  if ('maka bot'.includes(query)) return true;
-  if (computerName && computerName.toLowerCase().includes(query)) return true;
-  return Boolean(computerName && `maka bot ${computerName}`.toLowerCase().includes(query));
+  const compactQuery = query.replace(/\s+/g, '');
+  const targets = computerName
+    ? ['maka bot', computerName.toLowerCase(), `maka bot ${computerName}`.toLowerCase()]
+    : ['maka bot'];
+  return targets.some(
+    (target) => target.includes(query) || target.replace(/\s+/g, '').includes(compactQuery),
+  );
 }
 
 export function interleavePeerGroups<T>(groups: readonly (readonly T[])[], limit: number): T[] {

@@ -332,6 +332,7 @@ function App(
   const writesChanged = signal(0);
   const onWritesChanged = () => writesChanged.update((version) => version + 1);
   const creates = createRootWrites('create', mutateRoot, onWritesChanged);
+  const botOpens = createRootWrites('openBot', mutateRoot, onWritesChanged);
   const writeLoads = signal(new Map<string, symbol | true>());
   const canWrite = (root: RootInfo) =>
     root.kind === 'local' || root.kind === 'wsl' || writeLoads().get(root.rootId) === true;
@@ -1405,7 +1406,7 @@ function App(
       return false;
     }
   };
-  const automationsTarget = signal<{ rootId: string; sessionId: string | null } | null>(null);
+  const pendingAutomations = signal<{ rootId: string; sessionId: string | null } | null>(null);
   const activatingBotWsl = signal<string | null>(null);
   const activatingAutomationsWsl = signal<string | null>(null);
   let botWslGen = 0;
@@ -1413,25 +1414,30 @@ function App(
   const pendingOpenBot = new Map<string, Promise<string | null>>();
 
   const ensureBotSession = (targetRootId: string): Promise<string | null> => {
-    const known = rootCatalog.botStates().get(targetRootId)?.sessionId ?? null;
-    if (known) return Promise.resolve(known);
     const inFlight = pendingOpenBot.get(targetRootId);
     if (inFlight) return inFlight;
     const task = (async (): Promise<string | null> => {
-      try {
-        const head = await rootClient(targetRootId).query('agent', 'botOutbox', { limit: 0 });
-        if (head.isBot && head.sessionId) return head.sessionId;
-      } catch {
-        // Fall through to openBot when botOutbox is unavailable or empty.
+      const mountedSession = activeViewOwner()?.rootId === targetRootId ? session() : null;
+      if (mountedSession?.openBot) {
+        return await mountedSession.openBot();
       }
-      const reply = await mutateRoot(rootWrite(targetRootId, 'openBot', {}));
-      if (reply.kind === 'rejected') throw new Error(reply.error);
-      if (reply.value.kind !== 'opened') {
+      const targetRoot = roots().find((root) => root.rootId === targetRootId);
+      const value =
+        targetRoot?.kind === 'remote'
+          ? botOpens.get(targetRootId, 'openBot')
+            ? await botOpens.retry(targetRootId, 'openBot')
+            : await botOpens.start(targetRootId, 'openBot', {})
+          : await (async () => {
+              const reply = await mutateRoot(rootWrite(targetRootId, 'openBot', {}));
+              if (reply.kind === 'rejected') throw new Error(reply.error);
+              return reply.value;
+            })();
+      if (value.kind !== 'opened') {
         throw new UiError('Bot could not be opened: {reason}', {
-          reason: reply.value.reason ?? reply.value.kind,
+          reason: value.reason ?? value.kind,
         });
       }
-      return reply.value.sessionId;
+      return value.sessionId;
     })().finally(() => {
       if (pendingOpenBot.get(targetRootId) === task) pendingOpenBot.delete(targetRootId);
     });
@@ -1440,18 +1446,24 @@ function App(
   };
 
   effect(() => {
-    const targetAutomations = automationsTarget();
+    const targetAutomations = pendingAutomations();
     const owner = activeViewOwner();
     const currentSession = session();
     if (!targetAutomations || !owner || !currentSession) return;
     if (owner.rootId !== targetAutomations.rootId) return;
-    untracked(() => currentSession.openAutomations?.(targetAutomations.sessionId));
+    untracked(() => {
+      currentSession.openAutomations?.(targetAutomations.sessionId);
+      pendingAutomations.set(null);
+    });
   });
 
   const switchSelection = async (
     next: Selection,
     current: () => boolean,
-    options?: { preserveStageOpen?: boolean; keepAutomations?: boolean },
+    options?: {
+      preserveStageOpen?: boolean;
+      automations?: { rootId: string; sessionId: string | null } | null;
+    },
   ) => {
     cancelRoomOpen();
     if (!options?.preserveStageOpen) cancelStageOpen();
@@ -1485,8 +1497,8 @@ function App(
           return false;
         if (!current()) return false;
         const leavingAutomations =
-          !options?.keepAutomations &&
-          (automationsTarget() !== null || Boolean(session()?.automationsOpen?.()));
+          !options?.automations &&
+          (pendingAutomations() !== null || Boolean(session()?.automationsOpen?.()));
         if (
           (id !== original.sessionId || leavingAutomations) &&
           session() &&
@@ -1525,8 +1537,8 @@ function App(
         resetSettingsClosedState();
         activatingWsl.set(null);
         wslError.set(null);
-        if (!options?.keepAutomations) {
-          automationsTarget.set(null);
+        pendingAutomations.set(options?.automations ?? null);
+        if (!options?.automations) {
           activatingAutomationsWsl.set(null);
         }
         activatingBotWsl.set(null);
@@ -1613,7 +1625,7 @@ function App(
         if (alive) {
           toast.show({
             tone: 'danger',
-            message: renderText(errorText(reason, 'Could not open Maka Bot.')),
+            message: renderText(errorText(reason, 'Could not open the conversation.')),
           });
         }
       }
@@ -1622,6 +1634,7 @@ function App(
   const activateWslForBot = (distro: string) => {
     if (!alive || blocked()) return;
     const gen = ++botWslGen;
+    const navGen = ++navigationGeneration;
     activatingBotWsl.set(distro);
     const syncWsl = () =>
       void listWslEnvironments()
@@ -1635,14 +1648,14 @@ function App(
         replaceDistroRoot(distro, confirmed);
         void refreshRoots().catch(reportRoots);
         syncWsl();
-        if (botWslGen !== gen) return;
+        if (botWslGen !== gen || navigationGeneration !== navGen) return;
         activatingBotWsl.set(null);
         openBotOn(confirmed.rootId);
       })
       .catch((reason) => {
         if (!alive) return;
         syncWsl();
-        if (botWslGen !== gen) return;
+        if (botWslGen !== gen || navigationGeneration !== navGen) return;
         activatingBotWsl.set(null);
         toast.show({
           tone: 'danger',
@@ -1658,32 +1671,39 @@ function App(
     const targetRootId = resolveFeatureTargetRoot(explicitRootId);
     if (!targetRootId) return;
     if (isCompactViewport()) sidebarExpanded.set(false);
+    const mountedSession = session();
     if (
       workspaceMode() === 'conversations' &&
       !settingsOpened() &&
       rootId() === targetRootId &&
-      activeViewOwner()?.rootId === targetRootId
+      activeViewOwner()?.rootId === targetRootId &&
+      mountedSession
     ) {
-      automationsTarget.set({ rootId: targetRootId, sessionId: sessionFilter });
-      session()?.openAutomations?.(sessionFilter);
+      ++navigationGeneration;
+      pendingAutomations.set(null);
+      activatingBotWsl.set(null);
+      activatingAutomationsWsl.set(null);
+      mountedSession.openAutomations?.(sessionFilter);
       return;
     }
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
+    const nextSessionId =
+      rootId() === targetRootId && selection().kind === 'agent' ? selection().sessionId : null;
     void (async () => {
       const opened = await switchSelection(
-        { rootId: targetRootId, sessionId: null, kind: 'agent' },
+        { rootId: targetRootId, sessionId: nextSessionId, kind: 'agent' },
         current,
-        { keepAutomations: true },
+        { automations: { rootId: targetRootId, sessionId: sessionFilter } },
       );
       if (!opened || !current()) return;
       if (target()?.rootId !== targetRootId) chooseTarget(targetRootId);
-      automationsTarget.set({ rootId: targetRootId, sessionId: sessionFilter });
     })();
   };
   const activateWslForAutomations = (distro: string) => {
     if (!alive || blocked()) return;
     const gen = ++automationsWslGen;
+    const navGen = ++navigationGeneration;
     activatingAutomationsWsl.set(distro);
     const syncWsl = () =>
       void listWslEnvironments()
@@ -1697,14 +1717,14 @@ function App(
         replaceDistroRoot(distro, confirmed);
         void refreshRoots().catch(reportRoots);
         syncWsl();
-        if (automationsWslGen !== gen) return;
+        if (automationsWslGen !== gen || navigationGeneration !== navGen) return;
         activatingAutomationsWsl.set(null);
         openAutomationsOn(confirmed.rootId, null);
       })
       .catch((reason) => {
         if (!alive) return;
         syncWsl();
-        if (automationsWslGen !== gen) return;
+        if (automationsWslGen !== gen || navigationGeneration !== navGen) return;
         activatingAutomationsWsl.set(null);
         toast.show({
           tone: 'danger',
@@ -1797,6 +1817,9 @@ function App(
         .retry(rootId, 'create')
         .then((result) => showCreated(rootId, result, navigation))
         .catch(report('Could not open the conversation.'));
+    const botOpen = botOpens.get(rootId, 'openBot');
+    if (botOpen && !botOpens.running(botOpen))
+      void botOpens.retry(rootId, 'openBot').catch(() => {});
   };
   async function loadRootWrites(root: RootInfo, navigation: number, reconnect = false) {
     const { rootId } = root;
@@ -1811,6 +1834,11 @@ function App(
         creates.restore(
           writes.flatMap((write) =>
             write.method === 'create' ? [{ scope: 'create', write }] : [],
+          ),
+        );
+        botOpens.restore(
+          writes.flatMap((write) =>
+            write.method === 'openBot' ? [{ scope: 'openBot', write }] : [],
           ),
         );
         writeLoads.update((previous) => new Map(previous).set(rootId, true));
@@ -2074,7 +2102,7 @@ function App(
         if (alive) {
           toast.show({
             tone: 'danger',
-            message: renderText(errorText(reason, 'Could not open Maka Bot.')),
+            message: renderText(errorText(reason, 'Could not open the conversation.')),
           });
         }
         return null;
@@ -2105,6 +2133,8 @@ function App(
       settingsWslGen++;
       batch(() => {
         settingsActivatingWsl.set(null);
+        activatingBotWsl.set(null);
+        activatingAutomationsWsl.set(null);
         settingsRootId.set(resolvedTarget);
         settingsModel.set(model);
         settingsPage.set(page);
@@ -2251,9 +2281,6 @@ function App(
     flushSessionDraft,
     sessionRemoved,
     sessionChanged,
-    get fleet() {
-      return fleet;
-    },
   };
   cleanup(
     registerDesktopLeaseSystemPermissionsOpener(() => {
@@ -2445,7 +2472,10 @@ function App(
     const root = target();
     return creating() || (root !== undefined && !canWrite(root));
   };
-  const showEmptyRoot = () => selected() === null && !isLocal();
+  const automationsForCurrentRoot = () =>
+    pendingAutomations()?.rootId === rootId() ||
+    (activeViewOwner()?.rootId === rootId() && Boolean(session()?.automationsOpen?.()));
+  const showEmptyRoot = () => selected() === null && !isLocal() && !automationsForCurrentRoot();
   const fallbackSidebarVisible = () =>
     conversationSidebarDocked() || (isCompactViewport() && sidebarExpanded());
   const toggleFallbackSidebar = () => {
@@ -2547,10 +2577,9 @@ function App(
     activateWslForAutomations,
     activatingAutomationsWsl,
     automationsActive: () =>
-      automationsTarget() !== null && workspaceMode() === 'conversations' && !settingsOpened(),
-    closeAutomations: () => {
-      if (automationsTarget() !== null) automationsTarget.set(null);
-    },
+      workspaceMode() === 'conversations' &&
+      !settingsOpened() &&
+      (pendingAutomations() !== null || Boolean(session()?.automationsOpen?.())),
     openOfflineMirror: (root) => {
       chooseTarget(root.rootId);
       const generation = ++navigationGeneration;
@@ -2845,7 +2874,7 @@ function App(
                       <If
                         when={activeViewOwner() !== null}
                         else={
-                          selected() !== null || isLocal()
+                          selected() !== null || isLocal() || automationsForCurrentRoot()
                             ? withFallbackHeader(<ConversationSkeleton />)
                             : emptyRootView()
                         }

@@ -438,13 +438,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const botUnread = computed(() => {
     const fleet = props.fleet;
     const localBotUnread = unreadSummary().bot !== null;
-    if (!fleet) return localBotUnread;
+    if (!fleet) return !botSelected() && localBotUnread;
     return hasAnyBotUnread({
       localRootId: fleet.localRootId,
       localBotUnread,
       roots: fleet.roots(),
       botStates: fleet.catalog.botStates(),
       computerFilter: fleet.computerFilter(),
+      excludeRootId: botSelected() ? fleet.activeRootId() : null,
     });
   });
   // Running and waiting first-hand work of the Bot across connected computers, waiting first;
@@ -1172,7 +1173,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       botUnread() ||
       activeBotWorkers().length > 0);
   const showAutomationsNav = () =>
-    props.openAutomations !== undefined &&
+    (props.openAutomations !== undefined || props.fleet?.openAutomationsOn !== undefined) &&
     (platform.idiom === 'terminal' ||
       sidebarPreferences.isPinned('automations') ||
       automationsSelected());
@@ -1438,7 +1439,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <Icon name="bot" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
             <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Maka Bot')}</Text>
-            <If when={botUnread() && !botSelected()}>
+            <If when={botUnread()}>
               <View
                 style={{
                   width: 6,

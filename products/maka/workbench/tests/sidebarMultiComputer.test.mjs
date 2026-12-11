@@ -407,10 +407,10 @@ test('Web Groups sort mode preserves active Host custom groups', () => {
 
 test('collectMultiComputerBotWorkers aggregates local and remote active workers, prioritizes waiting, and respects computerFilter', () => {
   const remoteOnline = { ...remoteRoot, connected: true, mirrored: false, state: 'direct' };
-  const localRunning = makeSession('w-local', { activity: 'running', updatedAt: 200 });
+  const localRunning = makeSession('w-local', { activity: 'working', updatedAt: 200 });
   const localIdle = makeSession('w-local-idle', { activity: 'idle', updatedAt: 500 });
   const wslWaiting = makeSession('w-wsl', { activity: 'waiting', updatedAt: 100 });
-  const remoteRunning = makeSession('w-rem', { activity: 'running', updatedAt: 300 });
+  const remoteRunning = makeSession('w-rem', { activity: 'working', updatedAt: 300 });
   const remoteSelectedIdle = makeSession('w-rem-sel', { activity: 'idle', updatedAt: 50 });
 
   const botStates = new Map([
@@ -437,8 +437,8 @@ test('collectMultiComputerBotWorkers aggregates local and remote active workers,
     all.visible.map((w) => [w.sessionId, w.computerLabel, w.activity]),
     [
       ['w-wsl', 'Ubuntu', 'waiting'],
-      ['w-rem', 'Mac Studio', 'running'],
-      ['w-local', null, 'running'],
+      ['w-rem', 'Mac Studio', 'working'],
+      ['w-local', null, 'working'],
     ],
   );
 
@@ -498,6 +498,28 @@ test('isAnyBotSelected, hasAnyBotUnread, and resolveMultiComputerTargetRoot cove
       computerFilter: null,
     }),
     true,
+  );
+  assert.equal(
+    hasAnyBotUnread({
+      localRootId: 'root-local',
+      localBotUnread: false,
+      roots: [localRoot, wslRoot, remoteOnline],
+      botStates,
+      computerFilter: null,
+      excludeRootId: 'root-local',
+    }),
+    true,
+  );
+  assert.equal(
+    hasAnyBotUnread({
+      localRootId: 'root-local',
+      localBotUnread: false,
+      roots: [localRoot, wslRoot, remoteOnline],
+      botStates,
+      computerFilter: null,
+      excludeRootId: 'root-remote',
+    }),
+    false,
   );
   assert.equal(
     hasAnyBotUnread({
@@ -566,7 +588,10 @@ test('cross-computer Bot @ mentions qualify computer name, match computer names,
 
   assert.equal(matchesBotMentionQuery('', 'Windows PC'), true);
   assert.equal(matchesBotMentionQuery('bot', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('makabot', 'Windows PC'), true);
   assert.equal(matchesBotMentionQuery('windows', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('windowspc', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('maka bot windows', 'Windows PC'), true);
   assert.equal(matchesBotMentionQuery('ubuntu', 'Windows PC'), false);
 
   const interleaved = interleavePeerGroups([['l1', 'l2', 'l3', 'l4'], ['w1', 'w2'], ['r1']], 5);

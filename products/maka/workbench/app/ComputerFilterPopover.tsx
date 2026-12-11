@@ -72,7 +72,6 @@ export type WorkspaceBrowserFleet = {
   activateWslForAutomations?(distro: string): void;
   activatingAutomationsWsl?(): string | null;
   automationsActive?(): boolean;
-  closeAutomations?(): void;
   openOfflineMirror(root: RootInfo): void;
   searchAcrossComputers?(): void;
   onRemoteSessionRemoved?(ref: ScopedSessionRef): void;

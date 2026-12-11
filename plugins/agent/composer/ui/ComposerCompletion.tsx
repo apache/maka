@@ -460,7 +460,7 @@ export function createComposerCompletion(options: Options) {
     const sessions = (await read.owner.completion.sessions(read.inputQuery)).filter(
       (session) => session.rootId !== undefined || session.id === '' || session.id !== activeId,
     );
-    const bots = sessions.filter((session) => session.isBot).slice(0, 8);
+    const bots = sessions.filter((session) => session.isBot);
     const rooms = sessions
       .filter((session) => !session.isBot && session.kind === 'room')
       .slice(0, 8);

@@ -141,6 +141,7 @@ import {
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  fontWeights,
   Header,
   radius,
   textTooltip,
@@ -1186,10 +1187,7 @@ export function createConversationUi(
   const automationsOpen = () => !side && automationsView() !== null;
   let automationsLeaveGuard: ((after: () => void, onCancel?: () => void) => boolean) | null = null;
   const closeAutomations = () => {
-    if (automationsView() !== null) {
-      automationsView.set(null);
-      effectiveFleet()?.closeAutomations?.();
-    }
+    if (automationsView() !== null) automationsView.set(null);
   };
   const withAutomationsLeave = (after: () => void): boolean => {
     if (automationsOpen() && automationsLeaveGuard) {
@@ -2630,6 +2628,10 @@ export function createConversationUi(
   const computerViewport = signal({ width: 0, height: 0 });
   if (!side) {
     bindKeys();
+    effect(() => {
+      const fleetBotId = effectiveFleet()?.catalog.botStates().get(host.rootId)?.sessionId;
+      if (alive && fleetBotId && botSession() !== fleetBotId) botSession.set(fleetBotId);
+    });
     if (ownTitleBar) {
       // Browser paging and project selection do not narrow app-wide alerts.
       const sessions = createScopedCatalog(host, () => ({ kind: 'all' }), {
@@ -4822,7 +4824,6 @@ export function createConversationUi(
                   automationsLeaveGuard = guard;
                 }}
                 openConversation={(id) => {
-                  closeAutomations();
                   void commitSelectBrowsed(id, selected());
                 }}
               />

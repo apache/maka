@@ -21,10 +21,12 @@ import { cleanup, computed, effect, signal } from 'nsh';
 import type {
   AgentProjectCursor,
   AgentProjectsPage,
+  AgentSession,
   AgentSessionFilter,
   AgentSessionPage,
   AgentSessionPosition,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { assembleChildren } from './botTranscriptCore';
 import {
   mirrorPage,
   type MirrorProjects,
@@ -355,14 +357,20 @@ export function createRootCatalog(
     read.botWorkers = [];
     let delay = 250;
     const stillWatching = () => owns(read) && read.botWorkerSessionId === sessionId;
+    const client = rootClient(read.root.rootId);
+    const workerQuery = {
+      kind: 'agent' as const,
+      filter: 'all' as const,
+      includeArchived: false,
+      scope: { kind: 'children' as const, sessionId },
+    };
     const connect = async () => {
       if (!stillWatching()) return;
       let stream: RootSubscription<AgentSessionPage> | undefined;
+      let lastRevision: string | null = null;
       try {
-        stream = await rootClient(read.root.rootId).subscribe('watchList', {
-          kind: 'agent',
-          filter: 'all',
-          scope: { kind: 'children', sessionId },
+        stream = await client.subscribe('catalog', {
+          ...workerQuery,
           position: { kind: 'start' },
         });
         if (!stillWatching()) {
@@ -374,8 +382,25 @@ export function createRootCatalog(
           const page = await stream.next();
           if (!stillWatching() || page === null) break;
           delay = 250;
-          read.botWorkers = page.sessions;
-          publish();
+          if (page.revision === lastRevision) continue;
+          try {
+            const rows = await assembleChildren<AgentSession, AgentSessionPage>(page, (previous) =>
+              client.query('agent', 'list', {
+                ...workerQuery,
+                position: {
+                  kind: 'after',
+                  revision: previous.revision,
+                  cursor: previous.after!,
+                },
+              }),
+            );
+            if (!stillWatching()) break;
+            lastRevision = page.revision;
+            read.botWorkers = rows;
+            publish();
+          } catch {
+            // The catalog moved or a page read failed; keep the previous worker list until the next push.
+          }
         }
       } catch {
         // Reconnect with bounded backoff while this Root remains active.

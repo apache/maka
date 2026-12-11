@@ -93,7 +93,7 @@ import {
   untracked,
   View,
 } from 'nsh';
-import type { ListRef, ReadonlyListSource, ViewRef } from 'nsh';
+import type { JSX, ListRef, ReadonlyListSource, ViewRef } from 'nsh';
 import { MenuItem, TextView } from 'nsh/base';
 import {
   documentTargets,
