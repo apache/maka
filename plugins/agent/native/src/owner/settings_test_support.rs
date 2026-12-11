@@ -580,7 +580,7 @@ impl Boundary {
                             "create", "sessionCreate", "openBot", "send", "work", "observe",
                             "queue", "editQueue", "pendingInteractions",
                             "interaction", "respond", "execution", "continueRun",
-                            "predictNextMessage", "changeMemory",
+                            "predictNextMessage", "changeMemory", "compact",
                             "quickToolsConnect", "quickToolsSync", "quickToolsApplyResult"
                         ],
                         "recovery": false

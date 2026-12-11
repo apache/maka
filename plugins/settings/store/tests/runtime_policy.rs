@@ -203,7 +203,7 @@ async fn prediction_settings_survive_reopening_the_store() {
         catch_up_sample_percent: 0.5,
         prompt: Some("Suggest one concrete next step.".into()),
         fallback_model: Some(maka_agent_facts::configuration::ModelSelection {
-            connection_id: "conn-fallback".into(),
+            connection_id: "0194f3a8-7c1d-7a00-8b2e-111111111111".into(),
             model_id: "gpt-4.1-mini".into(),
             service_tier: None,
         }),
@@ -223,7 +223,6 @@ async fn prediction_settings_survive_reopening_the_store() {
         settings
     );
 
-    // Clearing fallback_model persists cleanly and round-trips back to None across reopen.
     let cleared = MessagePredictionSettings {
         fallback_model: None,
         ..settings

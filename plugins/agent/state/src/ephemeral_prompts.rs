@@ -257,7 +257,7 @@ pub(crate) fn reclaim_on_termination(
              FROM agent_runs r
              LEFT JOIN agent_attempt_ids aid ON aid.run = r.run AND aid.attempt = r.proactive_summary
              WHERE r.owner=?1 AND r.session=?2 AND r.run<>?3 AND r.terminal IS NOT NULL
-             ORDER BY r.rowid DESC
+             ORDER BY r.admission_sequence DESC
              LIMIT 1",
         )?
         .query_row(params![owner_json, session, &run_str], |r| {

@@ -66,17 +66,10 @@ impl MessagePredictionSettings {
             return Err("prediction sampling must be between 0 and 100 percent".into());
         }
         if let Some(model) = &self.fallback_model {
-            crate::configuration::validation::text(&model.connection_id)?;
+            crate::configuration::validation::entity_id(&model.connection_id)?;
             crate::configuration::validation::text(&model.model_id)?;
-            if has_controls(&model.connection_id)
-                || has_controls(&model.model_id)
-                || model.connection_id.trim() != model.connection_id
-                || model.model_id.trim() != model.model_id
-            {
-                return Err(
-                    "prediction fallbackModel requires non-empty trimmed connectionId and modelId"
-                        .into(),
-                );
+            if has_controls(&model.model_id) || model.model_id.trim() != model.model_id {
+                return Err("prediction fallbackModel requires non-empty trimmed modelId".into());
             }
             if let Some(tier) = &model.service_tier {
                 crate::configuration::validation::text(tier)?;
@@ -132,10 +125,11 @@ mod tests {
     }
 
     #[test]
-    fn fallback_model_validation_rejects_empty_or_untrimmed_ids() {
+    fn fallback_model_validation_rejects_invalid_ids() {
+        const VALID_CONNECTION_ID: &str = "0194f3a8-7c1d-7a00-8b2e-111111111111";
         let mut settings = MessagePredictionSettings {
             fallback_model: Some(ModelSelection {
-                connection_id: "conn-1".into(),
+                connection_id: VALID_CONNECTION_ID.into(),
                 model_id: "gpt-4.1-mini".into(),
                 service_tier: Some("default".into()),
             }),
@@ -144,21 +138,28 @@ mod tests {
         assert!(settings.validate().is_ok());
 
         settings.fallback_model = Some(ModelSelection {
-            connection_id: " conn-1 ".into(),
+            connection_id: "conn-1".into(),
             model_id: "gpt-4.1-mini".into(),
             service_tier: None,
         });
         assert!(settings.validate().is_err());
 
         settings.fallback_model = Some(ModelSelection {
-            connection_id: "conn-1".into(),
+            connection_id: VALID_CONNECTION_ID.into(),
             model_id: String::new(),
             service_tier: None,
         });
         assert!(settings.validate().is_err());
 
         settings.fallback_model = Some(ModelSelection {
-            connection_id: "conn-1".into(),
+            connection_id: VALID_CONNECTION_ID.into(),
+            model_id: " gpt-4.1-mini ".into(),
+            service_tier: None,
+        });
+        assert!(settings.validate().is_err());
+
+        settings.fallback_model = Some(ModelSelection {
+            connection_id: VALID_CONNECTION_ID.into(),
             model_id: "gpt-4.1-mini".into(),
             service_tier: Some(" ".into()),
         });

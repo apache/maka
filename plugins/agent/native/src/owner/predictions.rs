@@ -23,7 +23,10 @@ use maka_agent_engine::{ModelSource, RunError, preparation::PreparationIo};
 use maka_agent_facts::{
     accounting::Outcome,
     configuration::policy::{MessagePredictionSettings, default_prediction_prompt},
-    durable::{BackendSpec, Fact, ModelAttemptId, RunId, Terminal, Trigger},
+    context::ModelPurpose,
+    durable::{
+        BackendSpec, ExternalTaskId, Fact, ModelAttemptId, RunId, StepId, Terminal, Trigger,
+    },
     executor,
     input::{MessageInput, RunInput},
     language::Language,
@@ -189,8 +192,14 @@ fn format_visible_dialogue(turns_newest_first: &[VisibleTurn], max_bytes: usize)
     Some(selected.join("\n\n"))
 }
 
-fn extract_ordinary_model_reply(items: &[HistoryItem]) -> Option<String> {
+async fn extract_ordinary_model_reply(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    run: RunId,
+    items: &[HistoryItem],
+) -> Result<Option<String>, String> {
     let mut proactive_attempts = HashSet::<ModelAttemptId>::new();
+    let mut attempt_steps = HashMap::<ModelAttemptId, StepId>::new();
     let mut succeeded_attempts = HashSet::<ModelAttemptId>::new();
     let mut failed_attempts = HashSet::<ModelAttemptId>::new();
     let mut observed_text: Vec<(ModelAttemptId, String)> = Vec::new();
@@ -199,6 +208,9 @@ fn extract_ordinary_model_reply(items: &[HistoryItem]) -> Option<String> {
         match &item.recorded.fact {
             Fact::ProactiveSummaryPrepared { attempt, .. } => {
                 proactive_attempts.insert(*attempt);
+            }
+            Fact::ModelAttemptPrepared { attempt, step } => {
+                attempt_steps.insert(*attempt, *step);
             }
             Fact::ModelClosed {
                 attempt, outcome, ..
@@ -232,59 +244,99 @@ fn extract_ordinary_model_reply(items: &[HistoryItem]) -> Option<String> {
         }
     }
 
-    let parts: Vec<String> = observed_text
-        .into_iter()
-        .filter(|(attempt, _)| {
-            !proactive_attempts.contains(attempt)
-                && (succeeded_attempts.contains(attempt) || !failed_attempts.contains(attempt))
-        })
-        .map(|(_, text)| text)
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
+    // Internal compaction summaries share ModelObserved(TextKind::Text); require Main purpose.
+    let mut step_purposes = HashMap::<StepId, ModelPurpose>::new();
+    let mut parts = Vec::new();
+    for (attempt, text) in observed_text {
+        if proactive_attempts.contains(&attempt)
+            || (!succeeded_attempts.contains(&attempt) && failed_attempts.contains(&attempt))
+        {
+            continue;
+        }
+        let Some(&step) = attempt_steps.get(&attempt) else {
+            continue;
+        };
+        let purpose = match step_purposes.get(&step).copied() {
+            Some(purpose) => purpose,
+            None => {
+                let request = history
+                    .request(cut, run, step)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                step_purposes.insert(step, request.accounting.purpose);
+                request.accounting.purpose
+            }
+        };
+        if purpose == ModelPurpose::Main {
+            parts.push(text);
+        }
+    }
+    Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
 }
 
 fn extract_ordinary_executor_reply(items: &[HistoryItem]) -> Option<String> {
-    let mut messages: Vec<(String, String)> = Vec::new();
-    let mut index_by_id: HashMap<String, usize> = HashMap::new();
-    let mut final_message_id: Option<String> = None;
+    let mut messages: Vec<(ExternalTaskId, String, String)> = Vec::new();
+    let mut index_by_key: HashMap<(ExternalTaskId, String), usize> = HashMap::new();
+    let mut completed_tasks = HashSet::<ExternalTaskId>::new();
+    let mut failed_tasks = HashSet::<ExternalTaskId>::new();
+    let mut final_message: Option<(ExternalTaskId, String)> = None;
 
     for item in items {
         match &item.recorded.fact {
             Fact::ExternalTaskObserved {
+                task,
                 output: executor::Output::OutputDelta { message_id, text },
                 ..
             } => {
-                if let Some(&idx) = index_by_id.get(message_id) {
-                    messages[idx].1.push_str(text);
+                let key = (*task, message_id.clone());
+                if let Some(&idx) = index_by_key.get(&key) {
+                    messages[idx].2.push_str(text);
                 } else {
                     let idx = messages.len();
-                    index_by_id.insert(message_id.clone(), idx);
-                    messages.push((message_id.clone(), text.clone()));
+                    index_by_key.insert(key, idx);
+                    messages.push((*task, message_id.clone(), text.clone()));
                 }
             }
             Fact::ExternalTaskClosed {
-                outcome: Terminal::Completed,
-                final_message: Some(final_msg),
+                task,
+                outcome,
+                final_message: closed_final,
                 ..
             } => {
-                final_message_id = Some(final_msg.message_id.clone());
+                if *outcome == Terminal::Completed {
+                    completed_tasks.insert(*task);
+                    if let Some(final_msg) = closed_final {
+                        final_message = Some((*task, final_msg.message_id.clone()));
+                    }
+                } else {
+                    failed_tasks.insert(*task);
+                }
             }
             _ => {}
         }
     }
 
-    if let Some(final_id) = final_message_id
-        && let Some(&idx) = index_by_id.get(&final_id)
+    if let Some((task, final_id)) = final_message
+        && !failed_tasks.contains(&task)
+        && let Some(&idx) = index_by_key.get(&(task, final_id))
     {
-        let trimmed = messages[idx].1.trim();
+        let trimmed = messages[idx].2.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_owned());
         }
     }
 
+    let has_completed = !completed_tasks.is_empty();
     let parts: Vec<String> = messages
         .into_iter()
-        .filter_map(|(_, body)| {
+        .filter(|(task, _, _)| {
+            if has_completed {
+                completed_tasks.contains(task)
+            } else {
+                !failed_tasks.contains(task)
+            }
+        })
+        .filter_map(|(_, _, body)| {
             let trimmed = body.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         })
@@ -461,10 +513,8 @@ impl Owner {
             return Ok(result);
         }
 
-        // Fast path: ordinary native model runs without memory projection reuse the
-        // exact original wire prefix to preserve upstream prompt cache hits.
-        // MakaBot sessions always use the visible-dialogue path so internal thinking,
-        // tool traces, and silent background patrols are strictly excluded.
+        // MakaBot and memory-projected runs bypass wire-prefix reuse so internal
+        // monologue, tool traces, and run-scoped memory projections never leak.
         if !is_bot
             && matches!(boundary.spec.backend, BackendSpec::Model { .. })
             && boundary.spec.memory_projection.is_none()
@@ -494,9 +544,6 @@ impl Owner {
             }
         }
 
-        // Lightweight visible-dialogue fallback path:
-        // (a) native Model runs with memory projection (including native MakaBot),
-        // (b) external Executor runs when an explicit fallback model is configured.
         result.suggestion = self
             .predict_with_visible_dialogue_fallback(
                 &input,
@@ -1005,7 +1052,7 @@ impl Owner {
         let min_admission_seq = recent_runs.first().map_or(0, |(seq, _)| *seq);
         let run_set: HashSet<RunId> = recent_runs.iter().map(|(_, run)| *run).collect();
 
-        let bot_replies: HashMap<String, Vec<String>> = if is_bot {
+        let mut bot_replies: HashMap<String, Vec<String>> = if is_bot {
             let messages = self
                 .bot
                 .recent_messages(&boundary.spec.session_id, FALLBACK_BOT_OUTBOX_TAIL)
@@ -1065,7 +1112,15 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 &owned_source
             };
-            if matches!(source.spec.backend, BackendSpec::Historical {}) {
+            if matches!(source.spec.backend, BackendSpec::Historical {})
+                || matches!(
+                    source.spec.trigger,
+                    Trigger::ContextCompact | Trigger::HistorySource
+                )
+            {
+                if run == boundary.run {
+                    return Ok(None);
+                }
                 continue;
             }
             let run_items = facts_by_run.get(&run).map(Vec::as_slice).unwrap_or(&[]);
@@ -1073,13 +1128,16 @@ impl Owner {
                 .extract_visible_user_text(history, cut, source, run_items)
                 .await?;
             let assistant = if is_bot {
+                // Consume each turn's SendUser replies once so continuations sharing turn_id do not duplicate them.
                 bot_replies
-                    .get(&source.spec.turn_id)
+                    .remove(&source.spec.turn_id)
                     .filter(|parts| !parts.is_empty())
                     .map(|parts| parts.join("\n\n"))
             } else {
                 match &source.spec.backend {
-                    BackendSpec::Model { .. } => extract_ordinary_model_reply(run_items),
+                    BackendSpec::Model { .. } => {
+                        extract_ordinary_model_reply(history, cut, run, run_items).await?
+                    }
                     BackendSpec::Executor { .. } => extract_ordinary_executor_reply(run_items),
                     BackendSpec::Historical {} => None,
                 }

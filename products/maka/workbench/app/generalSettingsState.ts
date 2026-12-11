@@ -221,8 +221,10 @@ export function createGeneralSettings(
     (editor()?.kind === 'globalInstructions' ? globalDocument() === null : facts() === null);
   const cancelRead = () => {
     read += 1;
+    modelsRead += 1;
     view.set(view() + 1);
     loading.set(false);
+    predictionModelsLoading.set(false);
   };
   const load = async () => {
     const form = editor();
