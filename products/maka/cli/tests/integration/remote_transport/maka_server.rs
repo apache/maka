@@ -347,15 +347,12 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         };
 
         let peer_id = identity.public_key().to_string();
-        use maka_host_runtime::application::host::{
-            protocol::{Request, Response},
-            remote_access::ServerDeviceAccessState,
-        };
+        use maka_host_runtime::application::host::protocol::{Request, Response};
         let roster = Client::remote_access_status(&socket_a, local_a.epoch(), None)
             .await.unwrap().server_devices.unwrap();
         let device = roster.devices.iter().find(|device| device.peer_id == peer_id).unwrap();
         assert_eq!(device.name, "Traveler");
-        assert_eq!(device.access, ServerDeviceAccessState::Allowed);
+        assert!(device.policy.allowed_on_host && device.policy.grant_applied);
         assert!(matches!(local_a.local_owner_control(Request::SetServerDeviceAccess {
             roster_id: roster.roster_id, peer_id: peer_id.clone(), allowed: false,
         }).await.unwrap(), Response::ServerDeviceAccessSet(Ok(()))));
@@ -458,10 +455,8 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         assert!(matches!(member_directory.connect(&identity, alpha_entry).await,
             Err(maka_remote_client::RemoteClientError::LocalAccessBlocked)));
         let blocked = Client::remote_access_status(socket, epoch, None).await.unwrap().server_devices.unwrap();
-        assert_eq!(
-            blocked.devices.iter().find(|device| device.peer_id == peer_id).unwrap().access,
-            ServerDeviceAccessState::Blocked,
-        );
+        let device = blocked.devices.iter().find(|device| device.peer_id == peer_id).unwrap();
+        assert!(!device.policy.allowed_on_host && !device.policy.grant_applied);
         let cleared = local_a.local_owner_control(Request::SetServerDeviceAccess {
             roster_id: blocked.roster_id, peer_id: peer_id.clone(), allowed: true,
         }).await.unwrap();

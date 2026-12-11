@@ -3796,7 +3796,7 @@
   "View this turn's model usage": "查看本輪模型用量",
   "Viewed": "已審閱",
   "Visible terminal copied.": "已複製可見終端內容。",
-  "Waiting for Server authorization…": "正在等待 Server 授權…",
+  "Waiting for Server sync…": "等待 Server 同步…",
   "WAL {wal} · free pages {free}": "WAL 日誌 {wal} · 空閒頁 {free}",
   "Wait for a new event": "等待新事件",
   "Wait for script": "等待腳本",

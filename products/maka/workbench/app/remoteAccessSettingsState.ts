@@ -45,7 +45,7 @@ type Status = {
   serverDevices: {
     rosterId: string;
     error: string | null;
-    devices: { peerId: string; name: string; access: 'allowed' | 'blocked' | 'pending' }[];
+    devices: { peerId: string; name: string; allowedOnHost: boolean; grantApplied: boolean }[];
   } | null;
   sas: { peerId: string; sas: string; at: number } | null;
   inviteState: 'pending' | 'expired' | 'consumed' | null;

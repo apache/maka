@@ -3796,7 +3796,7 @@
   "View this turn's model usage": "이 턴의 모델 사용량 보기",
   "Viewed": "확인함",
   "Visible terminal copied.": "표시된 터미널 내용이 복사되었습니다.",
-  "Waiting for Server authorization…": "서버 승인을 기다리는 중…",
+  "Waiting for Server sync…": "서버 동기화를 기다리는 중…",
   "WAL {wal} · free pages {free}": "WAL {wal} · 빈 페이지 {free}",
   "Wait for a new event": "새 이벤트 대기",
   "Wait for script": "스크립트 대기",

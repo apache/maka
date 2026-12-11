@@ -3796,7 +3796,7 @@
   "View this turn's model usage": "Показать расход модели за этот ход",
   "Viewed": "Просмотрено",
   "Visible terminal copied.": "Видимая область терминала скопирована.",
-  "Waiting for Server authorization…": "Ожидание разрешения сервера…",
+  "Waiting for Server sync…": "Ожидание синхронизации с сервером…",
   "WAL {wal} · free pages {free}": "WAL {wal} · свободные страницы {free}",
   "Wait for a new event": "Ждать новое событие",
   "Wait for script": "Ждать скрипт",

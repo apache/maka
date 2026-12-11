@@ -19,7 +19,8 @@
 
 //! Trusted local control of the product-owned peer transport.
 use super::{Host, PeerId, Result, access::now};
-pub use maka_config::access::{HostDevicePolicy as ServerDeviceAccessState, PairingInviteState};
+use maka_config::access::HostDevicePolicy;
+pub use maka_config::access::PairingInviteState;
 pub use maka_config::remote_access::{
     RelayAuthUpdate, RemoteAccessConfig, RemoteAccessUpdate, RemoteRelayUpdate, RemoteTransport,
 };
@@ -463,7 +464,8 @@ pub struct ServerDevices {
 pub struct ServerDeviceAccess {
     pub peer_id: String,
     pub name: String,
-    pub access: ServerDeviceAccessState,
+    #[serde(flatten)]
+    pub policy: HostDevicePolicy,
 }
 
 impl Host {
@@ -507,6 +509,23 @@ impl Host {
         *self.remote_access.server_roster.lock().unwrap() = None;
     }
 
+    pub(super) fn server_roster_contains(&self, peer: &PeerId) -> bool {
+        self.remote_access
+            .server_roster
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|roster| roster.devices.contains_key(peer))
+    }
+
+    pub(super) fn remove_revoked_server_devices(&self, revoked: &[PeerId]) {
+        if let Some(roster) = self.remote_access.server_roster.lock().unwrap().as_mut() {
+            for peer in revoked {
+                roster.devices.remove(peer);
+            }
+        }
+    }
+
     pub fn set_server_directory_error(&self, error: Option<String>) {
         if let Some(roster) = self.remote_access.server_roster.lock().unwrap().as_mut() {
             roster.error = error;
@@ -545,13 +564,7 @@ impl Host {
                     host.remote_access.directory_refresh.notify_one();
                 }
             } else {
-                if !matches!(
-                    host.peer_grant(&peer).await?,
-                    Some(maka_config::access::PeerGrant::Device)
-                ) {
-                    return Err("This device does not have an active grant on this Host".into());
-                }
-                host.revoke_peer_access_locked(&peer).await?;
+                host.block_server_device_locked(&peer).await?;
             }
             Ok(())
         })
@@ -583,11 +596,10 @@ impl Host {
                 .iter()
                 .map(|(peer, name)| {
                     let id = peer.as_str();
-                    let access = policies[id];
                     ServerDeviceAccess {
                         peer_id: id.into(),
                         name: name.clone(),
-                        access,
+                        policy: policies[id],
                     }
                 })
                 .collect(),

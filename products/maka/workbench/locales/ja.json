@@ -3796,7 +3796,7 @@
   "View this turn's model usage": "このターンのモデル利用量を表示",
   "Viewed": "閲覧済み",
   "Visible terminal copied.": "表示中のターミナル内容をコピーしました。",
-  "Waiting for Server authorization…": "サーバーの許可を待っています…",
+  "Waiting for Server sync…": "サーバーとの同期を待っています…",
   "WAL {wal} · free pages {free}": "WAL {wal} · 空きページ {free}",
   "Wait for a new event": "新しいイベントを待機",
   "Wait for script": "スクリプトを待機",

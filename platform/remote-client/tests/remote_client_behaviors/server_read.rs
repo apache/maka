@@ -205,6 +205,18 @@ async fn server_dial_reports_local_block_only_for_a_current_member() {
                 allowed,
             })
         };
+        let policy = async || {
+            let roster = Client::remote_access_status(socket, host.epoch(), None)
+                .await
+                .unwrap()
+                .server_devices
+                .unwrap();
+            assert_eq!(roster.devices.len(), 1);
+            assert_eq!(roster.devices[0].name, "Traveler");
+            roster.devices[0].policy
+        };
+        let initial = policy().await;
+        assert!(initial.allowed_on_host && initial.grant_applied);
         let mut target = CheckHostDeviceRequest {
             root_id: alpha.root_id.clone(),
             host_peer_id: alpha.peer_id.clone(),
@@ -228,12 +240,26 @@ async fn server_dial_reports_local_block_only_for_a_current_member() {
             set(false).await.unwrap(),
             Response::ServerDeviceAccessSet(Ok(()))
         ));
+        let blocked = policy().await;
+        assert!(!blocked.allowed_on_host && !blocked.grant_applied);
         assert!(matches!(
             directory.connect(&member, alpha).await,
             Err(RemoteClientError::LocalAccessBlocked)
         ));
         drop(directory.connect(&member, beta).await.unwrap());
         let old_generation = host.server_directory_generation();
+        assert!(matches!(
+            set(true).await.unwrap(),
+            Response::ServerDeviceAccessSet(Ok(()))
+        ));
+        let pending = policy().await;
+        assert!(pending.allowed_on_host && !pending.grant_applied);
+        assert!(matches!(
+            set(false).await.unwrap(),
+            Response::ServerDeviceAccessSet(Ok(()))
+        ));
+        let blocked_without_grant = policy().await;
+        assert!(!blocked_without_grant.allowed_on_host && !blocked_without_grant.grant_applied);
         assert!(matches!(
             set(true).await.unwrap(),
             Response::ServerDeviceAccessSet(Ok(()))
@@ -284,13 +310,23 @@ async fn server_dial_reports_local_block_only_for_a_current_member() {
         let current = server_client.directory(host_token).await.unwrap();
         assert!(current.devices.is_empty());
         host.sync_peer_access(
-            PeerAccessSync::Snapshot,
+            PeerAccessSync::Delta,
             Vec::new(),
             BTreeMap::new(),
             vec![peer.clone()],
         )
         .await
         .unwrap();
+        let roster = Client::remote_access_status(socket, host.epoch(), None)
+            .await
+            .unwrap()
+            .server_devices
+            .unwrap();
+        assert!(roster.devices.is_empty());
+        assert!(matches!(
+            set(true).await.unwrap(),
+            Response::ServerDeviceAccessSet(Err(_))
+        ));
         assert!(matches!(
             directory.connect(&member, alpha).await,
             Err(RemoteClientError::PeerAccessRevoked)

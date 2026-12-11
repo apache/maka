@@ -274,23 +274,22 @@ function RemoteAccessForm({ owner }: Props) {
                 {(device) => (
                   <SettingsSwitch
                     label={device().name}
-                    description={
-                      device().access === 'pending'
-                        ? tr('Waiting for Server authorization…')
-                        : tr('Allow access to this computer')
+                    description={tr('Allow access to this computer')}
+                    status={
+                      device().allowedOnHost && !device().grantApplied
+                        ? tr('Waiting for Server sync…')
+                        : undefined
                     }
                     accessibilityLabel={tr('Allow access to this computer for {device}', {
                       device: device().name,
                     })}
-                    checked={device().access === 'allowed'}
-                    disabled={
-                      owner.anyBusy() || !!owner.loadError() || device().access === 'pending'
-                    }
+                    checked={device().allowedOnHost}
+                    disabled={owner.anyBusy() || !!owner.loadError()}
                     onPress={() =>
                       void owner.setServerDeviceAccess(
                         roster().rosterId,
                         device().peerId,
-                        device().access === 'blocked',
+                        !device().allowedOnHost,
                       )
                     }
                   />

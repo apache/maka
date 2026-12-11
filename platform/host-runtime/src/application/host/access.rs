@@ -93,6 +93,9 @@ impl Host {
         if self.peer_grant(peer).await?.is_some() {
             return Ok(DirectoryPeerAccess::Granted);
         }
+        if !self.server_roster_contains(peer) {
+            return Ok(DirectoryPeerAccess::NoGrant);
+        }
         let blocked = self
             .access
             .host_peer_locally_revoked(peer.clone())
@@ -269,6 +272,19 @@ impl Host {
         Ok(changed)
     }
 
+    pub(super) async fn block_server_device_locked(&self, peer: &PeerId) -> Result<()> {
+        let removed = self
+            .access
+            .block_host_device(peer.clone(), self.device_grant.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        if removed {
+            self.fence_revoked_peer(peer);
+        }
+        self.clear_peer_sas(peer);
+        Ok(())
+    }
+
     /// Trusted embedding only. Keep the durable delta and live revocations together.
     pub async fn sync_peer_access(
         self: &Arc<Self>,
@@ -306,6 +322,9 @@ impl Host {
         }
         if !hosts.is_empty() && self.root_ingress_grant.is_none() {
             return Err("Root ingress grant is required to enroll Host peers".into());
+        }
+        if mode == super::PeerAccessSync::Delta && !revoked.is_empty() {
+            self.remove_revoked_server_devices(&revoked);
         }
         let removed = self
             .access

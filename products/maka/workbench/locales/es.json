@@ -3796,7 +3796,7 @@
   "View this turn's model usage": "Ver el uso del modelo en este turno",
   "Viewed": "Revisado",
   "Visible terminal copied.": "Terminal visible copiado.",
-  "Waiting for Server authorization…": "Esperando autorización del servidor…",
+  "Waiting for Server sync…": "Esperando la sincronización del servidor…",
   "WAL {wal} · free pages {free}": "WAL {wal} · páginas libres {free}",
   "Wait for a new event": "Esperar un nuevo evento",
   "Wait for script": "Esperar al script",
