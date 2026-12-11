@@ -17,10 +17,13 @@
  * under the License.
  */
 
-import { inputAction } from 'nsh';
+import { computed, inputAction } from 'nsh';
+import { BrandIcon } from './BrandIcon';
 import type { GeneralAction, GeneralSettingsOwner, PredictionEdit } from './generalSettingsState';
 import { tr } from './locale';
+import { settingsModelKey } from './settingsModels';
 import {
+  type SettingsChoice,
   SettingsBody,
   SettingsButton,
   SettingsFormFooter,
@@ -32,11 +35,52 @@ import {
   SettingsTextArea,
 } from './SettingsPage';
 
+const FALLBACK_MODEL_NONE = '__none__';
+
 export function PredictionSettings(props: { owner: GeneralSettingsOwner; request: GeneralAction }) {
   const owner = props.owner;
   const request = props.request;
   const form = owner.predictionEditor;
   const edit = (change: PredictionEdit) => owner.editPrediction(request, change);
+  const modelsByKey = computed(
+    () =>
+      new Map(
+        owner.predictionModels().map((choice) => [settingsModelKey(choice.selection), choice]),
+      ),
+  );
+  const selectedFallback = () => form()?.fallbackModel ?? null;
+  const fallbackKey = () => {
+    const model = selectedFallback();
+    return model ? settingsModelKey(model) : FALLBACK_MODEL_NONE;
+  };
+  const selectedFallbackChoice = () => {
+    const key = fallbackKey();
+    return key === FALLBACK_MODEL_NONE ? undefined : modelsByKey().get(key);
+  };
+  const fallbackChoices = (): SettingsChoice[] => {
+    const items: SettingsChoice[] = [
+      { value: FALLBACK_MODEL_NONE, title: tr('Off') },
+      ...owner.predictionModels().map((choice) => ({
+        value: settingsModelKey(choice.selection),
+        title: choice.label,
+        detail: choice.connectionName,
+        group: choice.connectionName,
+      })),
+    ];
+    const current = selectedFallback();
+    if (current) {
+      const key = settingsModelKey(current);
+      if (!modelsByKey().has(key)) {
+        items.push({
+          value: key,
+          title: owner.predictionModelsLoading()
+            ? current.modelId
+            : tr('{model} · Unavailable', { model: current.modelId }),
+        });
+      }
+    }
+    return items;
+  };
   return (
     <SettingsBody
       footer={
@@ -75,6 +119,39 @@ export function PredictionSettings(props: { owner: GeneralSettingsOwner; request
           disabled={owner.disabled()}
           onPress={() =>
             edit({ field: 'ordinarySessionsOnly', value: !form()?.ordinarySessionsOnly })
+          }
+        />
+      </SettingsSection>
+      <SettingsSection
+        title={tr('External executor fallback model')}
+        note={tr(
+          'Used only for external executor conversations such as Antigravity, Claude Code, or Codex. Leave off to skip predictions for those conversations.',
+        )}
+      >
+        <SettingsSelect
+          label={tr('Fallback model')}
+          value={fallbackKey()}
+          choices={fallbackChoices()}
+          preview={
+            <If when={selectedFallbackChoice()}>
+              {(item) => <BrandIcon id={item().providerId ?? ''} size={16} />}
+            </If>
+          }
+          choicePreview={(value) => (
+            <If when={modelsByKey().get(value)}>
+              {(item) => <BrandIcon id={item().providerId ?? ''} size={16} />}
+            </If>
+          )}
+          disabled={owner.disabled()}
+          onOpen={() => void owner.loadPredictionModels()}
+          change={(value) =>
+            edit({
+              field: 'fallbackModel',
+              value:
+                value === FALLBACK_MODEL_NONE
+                  ? null
+                  : (modelsByKey().get(value)?.selection ?? selectedFallback()),
+            })
           }
         />
       </SettingsSection>

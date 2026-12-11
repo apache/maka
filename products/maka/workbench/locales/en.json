@@ -4442,5 +4442,8 @@
   "No sessions currently eligible": "No sessions currently eligible",
   "{count} sessions ready (~{size} reclaimable)": "{count} sessions ready (~{size} reclaimable)",
   "Run lifecycle sweep?": "Run lifecycle sweep?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.",
+  "External executor fallback model": "External executor fallback model",
+  "Fallback model": "Fallback model",
+  "Used only for external executor conversations such as Antigravity, Claude Code, or Codex. Leave off to skip predictions for those conversations.": "Used only for external executor conversations such as Antigravity, Claude Code, or Codex. Leave off to skip predictions for those conversations."
 }

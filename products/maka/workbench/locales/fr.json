@@ -4442,5 +4442,8 @@
   "No sessions currently eligible": "Aucune session éligible actuellement",
   "{count} sessions ready (~{size} reclaimable)": "{count} sessions prêtes (~{size} récupérables)",
   "Run lifecycle sweep?": "Exécuter le nettoyage du cycle de vie ?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archiver les sessions inactives et purger définitivement les anciennes traces d'outils sur {count} session(s) éligible(s) (~{size} récupérables). Les messages restent recherchables."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archiver les sessions inactives et purger définitivement les anciennes traces d'outils sur {count} session(s) éligible(s) (~{size} récupérables). Les messages restent recherchables.",
+  "External executor fallback model": "Modèle de secours pour exécuteurs externes",
+  "Fallback model": "Modèle de secours",
+  "Used only for external executor conversations such as Antigravity, Claude Code, or Codex. Leave off to skip predictions for those conversations.": "Utilisé uniquement pour les conversations avec un exécuteur externe tel qu’Antigravity, Claude Code ou Codex. Laissez désactivé pour ignorer les prédictions dans ces conversations."
 }

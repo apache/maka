@@ -202,21 +202,52 @@ async fn prediction_settings_survive_reopening_the_store() {
         live_sample_percent: 75.5,
         catch_up_sample_percent: 0.5,
         prompt: Some("Suggest one concrete next step.".into()),
+        fallback_model: Some(maka_agent_facts::configuration::ModelSelection {
+            connection_id: "conn-fallback".into(),
+            model_id: "gpt-4.1-mini".into(),
+            service_tier: None,
+        }),
     };
     assert!(matches!(
         store
             .set_message_predictions(0, settings.clone())
             .await
             .unwrap(),
-        RuntimePolicyMutationResult::Committed { .. }
+        RuntimePolicyMutationResult::Committed { revision: 1 }
     ));
     store.close().await.unwrap();
-    let reopened = ConfigurationStore::for_root(owner).await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
     assert_eq!(
         reopened.runtime_policy().await.unwrap().policy.predictions,
         settings
     );
+
+    // Clearing fallback_model persists cleanly and round-trips back to None across reopen.
+    let cleared = MessagePredictionSettings {
+        fallback_model: None,
+        ..settings
+    };
+    assert!(matches!(
+        reopened
+            .set_message_predictions(1, cleared.clone())
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 2 }
+    ));
     reopened.close().await.unwrap();
+
+    let reopened_again = ConfigurationStore::for_root(owner).await.unwrap();
+    assert_eq!(
+        reopened_again
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .predictions,
+        cleared
+    );
+    reopened_again.close().await.unwrap();
 }
 
 #[tokio::test]

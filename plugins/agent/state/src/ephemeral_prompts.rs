@@ -51,7 +51,9 @@ fn collect_content_refs(value: &Value, out: &mut Vec<(String, i64)>) {
     }
 }
 
-fn split_request_spec_refs(raw: &[u8]) -> Option<(Vec<(String, i64)>, Vec<(String, i64)>)> {
+type ContentRefKey = (String, i64);
+
+fn split_request_spec_refs(raw: &[u8]) -> Option<(Vec<ContentRefKey>, Vec<ContentRefKey>)> {
     let Value::Object(map) = serde_json::from_slice::<Value>(raw).ok()? else {
         return None;
     };
@@ -84,7 +86,7 @@ fn resolve_content_id(
 pub(crate) fn reclaim_for_run(
     c: &Connection,
     run: &str,
-    keep_step: Option<&str>,
+    keep_steps: &[&str],
 ) -> Result<usize, StoreError> {
     let specs: Vec<(String, i64, Vec<u8>)> = {
         let mut stmt = c.prepare_cached(
@@ -109,7 +111,7 @@ pub(crate) fn reclaim_for_run(
             continue;
         };
         protected_refs.extend(durable);
-        if keep_step == Some(step.as_str()) {
+        if keep_steps.contains(&step.as_str()) {
             protected_refs.extend(ephemeral);
         } else {
             candidate_refs.extend(ephemeral);
@@ -216,7 +218,61 @@ pub(crate) fn reclaim_on_termination(
         _ => None,
     };
 
-    let mut total = reclaim_for_run(c, &run_str, keep_step.as_deref())?;
+    // Retain the single latest completed Main step on the newest completed Run so
+    // immediate composer message predictions can reuse the exact frozen wire prefix.
+    let keep_prediction_step: Option<String> = if matches!(terminal, Terminal::Completed) {
+        c.prepare_cached(
+            "SELECT r.step
+             FROM agent_request_specs r
+             JOIN contents c ON c.id = r.content_id
+             WHERE r.run = ?1
+               AND json_extract(maka_content_text(c.payload, c.encoding), '$.accounting.purpose') = 'main'
+             ORDER BY r.rowid DESC
+             LIMIT 1",
+        )?
+        .query_row([&run_str], |r| r.get::<_, String>(0))
+        .optional()?
+    } else {
+        None
+    };
+
+    let mut keep_steps: Vec<&str> = Vec::with_capacity(2);
+    if let Some(step) = keep_step.as_deref() {
+        keep_steps.push(step);
+    }
+    if let Some(step) = keep_prediction_step.as_deref()
+        && !keep_steps.contains(&step)
+    {
+        keep_steps.push(step);
+    }
+    let mut total = reclaim_for_run(c, &run_str, &keep_steps)?;
+
+    // Reclaim the immediately preceding terminated Run's retained prediction step now
+    // that a newer Run has become the session boundary, keeping its proactive summary
+    // step intact unless this Run superseded it or compacted.
+    let mut reclaimed_runs = HashSet::new();
+    if let Some((prev_run, prev_proactive)) = c
+        .prepare_cached(
+            "SELECT r.run, aid.step
+             FROM agent_runs r
+             LEFT JOIN agent_attempt_ids aid ON aid.run = r.run AND aid.attempt = r.proactive_summary
+             WHERE r.owner=?1 AND r.session=?2 AND r.run<>?3 AND r.terminal IS NOT NULL
+             ORDER BY r.rowid DESC
+             LIMIT 1",
+        )?
+        .query_row(params![owner_json, session, &run_str], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .optional()?
+    {
+        let prev_keep: Vec<&str> = if keep_step.is_some() || compacted_in_run {
+            Vec::new()
+        } else {
+            prev_proactive.as_deref().into_iter().collect()
+        };
+        total += reclaim_for_run(c, &prev_run, &prev_keep)?;
+        reclaimed_runs.insert(prev_run);
+    }
 
     // Only reclaim older Runs' proactive summaries when this Run actually produced a
     // consumable replacement proactive summary or compacted the session.
@@ -231,7 +287,9 @@ pub(crate) fn reclaim_on_termination(
                 .collect::<rusqlite::Result<_>>()?
         };
         for older in older_runs {
-            total += reclaim_for_run(c, &older, None)?;
+            if reclaimed_runs.insert(older.clone()) {
+                total += reclaim_for_run(c, &older, &[])?;
+            }
         }
     }
 
@@ -284,8 +342,12 @@ pub(crate) fn migrate_reclaim_all_terminated(c: &Connection) -> Result<(), Store
     };
 
     for run in terminated_runs {
-        let keep_step = keep_by_run.get(&run).map(String::as_str);
-        reclaim_for_run(c, &run, keep_step)?;
+        let keep_steps: Vec<&str> = keep_by_run
+            .get(&run)
+            .map(String::as_str)
+            .into_iter()
+            .collect();
+        reclaim_for_run(c, &run, &keep_steps)?;
     }
     Ok(())
 }
