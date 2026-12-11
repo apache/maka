@@ -259,10 +259,71 @@ async fn transport_peer_grants_are_durable_and_scoped_to_one_host_publication() 
         .unwrap();
     assert!(
         store
-            .host_peer_grant(peer, grant.into())
+            .host_peer_grant(peer.clone(), grant.into())
             .await
             .unwrap()
             .is_none()
+    );
+    assert_eq!(
+        store
+            .host_device_policies(vec![peer.as_str().into()], grant.into())
+            .await
+            .unwrap()[peer.as_str()],
+        maka_config::access::HostDevicePolicy {
+            allowed_on_host: false,
+            grant_applied: false
+        }
+    );
+    let other = PeerId::new("other-device-key".into()).unwrap();
+    store
+        .grant_host_peer_access(other.clone(), grant.into())
+        .await
+        .unwrap();
+    assert!(store.revoke_host_peer_access(other.clone()).await.unwrap());
+    assert!(
+        store
+            .clear_host_peer_local_revocation(peer.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .host_device_policies(vec![other.as_str().into()], grant.into())
+            .await
+            .unwrap()[other.as_str()],
+        maka_config::access::HostDevicePolicy {
+            allowed_on_host: false,
+            grant_applied: false
+        }
+    );
+    assert!(
+        store
+            .host_peer_grant(peer.clone(), grant.into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .sync_host_peer_access(
+            grant.into(),
+            PeerAccessSync::Snapshot,
+            vec![peer.clone(), other.clone()],
+            Default::default(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .has_host_peer_access(peer, grant.into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .has_host_peer_access(other, grant.into())
+            .await
+            .unwrap()
     );
     store.close().await.unwrap();
 }

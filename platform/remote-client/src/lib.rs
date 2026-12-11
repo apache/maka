@@ -30,15 +30,15 @@ mod store;
 
 pub use client::{
     Attachments, PreparedMutation, ReadResource, RemoteCallHandle, RemoteClientError,
-    RemoteDeploymentRef, RemoteHostConnection, RemoteSubscription,
+    RemoteDeploymentRef, RemoteHostConnection, RemoteSubscription, ServerConnectFailure,
 };
 pub use fleet::{FleetRouter, PreparedRootMutation, RootTransport};
 pub use journal::{OperationState, PendingOperation, PendingOperationJournal};
 pub use pairing::{PendingPairing, RedeemedPairing, RelayAuthorization};
 pub use root::{InvalidRootId, RootId};
 pub use server_read::{
-    MakaServerReadClient, MirrorReadFilter, MirrorRequest, ServerConnection, ServerDirectory,
-    ServerEnrollment, ServerReadError, sign_device_enrollment_proof,
+    MakaServerReadClient, MirrorReadFilter, MirrorRequest, ServerConnection, ServerDeviceDenial,
+    ServerDirectory, ServerEnrollment, ServerReadError, sign_device_enrollment_proof,
 };
 pub use store::{HostProfile, SavedHosts};
 

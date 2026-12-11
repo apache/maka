@@ -739,6 +739,7 @@ async fn reconcile_settles_a_definitive_not_executed_receipt() {
 #[tokio::test]
 async fn directory_keeps_two_relay_hosts_live() {
     use maka_remote_client::ServerConnection;
+    use maka_remote_transport::{TlsTrust, maka_server::MakaServerClient};
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -746,6 +747,9 @@ async fn directory_keeps_two_relay_hosts_live() {
 
     timeout(DEADLINE * 2, async {
         let (relay, route) = https_relay().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let api_client = MakaServerClient::new(&server_url, TlsTrust::System).unwrap();
         let (_dir_a, host_a) = logs_host().await;
         let (_dir_b, host_b) = logs_host().await;
         let identity = DeviceIdentity::generate().unwrap();
@@ -763,7 +767,8 @@ async fn directory_keeps_two_relay_hosts_live() {
             let transport = HostPeerTransport::bind(host, &[relay_config], true)
                 .await
                 .unwrap()
-                .require_existing_grant();
+                .require_directory_grant(api_client.clone(), TOKEN.into())
+                .unwrap();
             transport.wait_for_relay().await.unwrap();
             let (sender, ingress) = HostPeerTransport::ingress();
             let stopped = stop.clone();
@@ -782,8 +787,6 @@ async fn directory_keeps_two_relay_hosts_live() {
             tasks.spawn(async move { host.serve_peer_streams(ingress, stopped).await });
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server_url = format!("http://{}", listener.local_addr().unwrap());
         let api = tokio::spawn(async move {
             for _ in 0..4 {
                 let (stream, _) = listener.accept().await.unwrap();

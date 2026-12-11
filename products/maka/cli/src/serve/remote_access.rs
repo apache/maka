@@ -1178,6 +1178,7 @@ async fn sync_directory(
     const HEARTBEAT: Duration = Duration::from_secs(5);
     const BACKOFF_LIMIT: Duration = Duration::from_secs(30);
 
+    let roster_id = uuid::Uuid::new_v4();
     let mut request = HeartbeatRequest {
         relay_urls: membership.relay_urls.clone(),
         capabilities: vec!["native-peer".into()],
@@ -1215,6 +1216,7 @@ async fn sync_directory(
                 || request.since_revision != Some(update.directory_revision)
                 || matches!(update.update_kind, DirectoryUpdateKind::Snapshot)
             {
+                let generation = host.server_directory_generation();
                 let directory = tokio::select! {
                     biased;
                     () = stop.cancelled() => return Err("directory sync stopped".into()),
@@ -1239,30 +1241,44 @@ async fn sync_directory(
                     )
                     .map(|peer| PeerId::new(peer.into()))
                     .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-                let mut devices = directory
+                let names = directory
                     .devices
                     .into_iter()
-                    .filter(|device| device.revoked_at_ms.is_none())
-                    .map(|device| PeerId::new(device.peer_id.into()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if web {
-                    devices.push(PeerId::new(
+                    .filter(|device| {
+                        device.revoked_at_ms.is_none()
+                            && device.host_root_id.as_ref().map(|root| root.as_str())
+                                != Some(host.root_id())
+                    })
+                    .map(|device| {
+                        PeerId::new(device.peer_id.into()).map(|id| (id, device.display_name))
+                    })
+                    .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
+                let web_peer = if web {
+                    Some(PeerId::new(
                         maka_remote_transport::maka_server::WEB_ADMIN_PEER.into(),
-                    )?);
-                }
+                    )?)
+                } else {
+                    None
+                };
                 let hosts = router.replace_hosts(
                     host.root_id(),
                     directory.hosts,
                     &directory.revoked_hosts,
                     &revoked,
                 )?;
-                host.sync_peer_access(
-                    PeerAccessSync::Snapshot,
-                    devices,
-                    hosts,
-                    revoked.into_iter().collect(),
-                )
-                .await?;
+                if !host
+                    .apply_server_directory(
+                        roster_id,
+                        generation,
+                        names,
+                        web_peer,
+                        hosts,
+                        revoked.into_iter().collect(),
+                    )
+                    .await?
+                {
+                    return Ok(None);
+                }
                 revision
             } else {
                 update.directory_revision
@@ -1299,13 +1315,20 @@ async fn sync_directory(
                     ingress.clone(),
                     stop,
                     router.clone(),
+                    client.clone(),
+                    membership.host_token.clone(),
                 ));
             }
-            Ok::<_, HostError>(revision)
+            Ok::<_, HostError>(Some(revision))
         }
         .await;
         match result {
-            Ok(revision) => {
+            Ok(None) => {
+                request.since_revision = None;
+                continue;
+            }
+            Ok(Some(revision)) => {
+                host.set_server_directory_error(None);
                 request.since_revision = Some(revision);
                 delay = HEARTBEAT;
             }
@@ -1333,6 +1356,7 @@ async fn sync_directory(
             }
             Err(error) => {
                 // A running transport continues to admit the last synchronized grants.
+                host.set_server_directory_error(Some(error.to_string()));
                 request.since_revision = None;
                 let is_api_error = error.downcast_ref::<ApiError>().is_some();
                 if !is_api_error
@@ -1362,7 +1386,12 @@ async fn sync_directory(
             let before_wall = std::time::SystemTime::now();
             let before_mono = std::time::Instant::now();
             tokio::select! {
+                biased;
                 () = stop.cancelled() => break,
+                () = host.directory_refresh_requested() => {
+                    request.since_revision = None;
+                    break;
+                }
                 () = tokio::time::sleep(step) => {}
             }
             if stop.is_cancelled() {
@@ -1402,6 +1431,7 @@ async fn sync_directory(
             delay = HEARTBEAT;
         }
     }
+    host.clear_server_devices().await;
     router.clear_hosts();
     tokio::join!(
         async {
@@ -1425,6 +1455,8 @@ fn start_joined(
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
     router: Arc<DirectoryRouter>,
+    client: maka_remote_transport::maka_server::MakaServerClient,
+    host_token: String,
 ) -> Running {
     let cancel = stop.child_token();
     let task = tokio::spawn({
@@ -1434,15 +1466,14 @@ fn start_joined(
             let transport = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(()),
-                result = HostPeerTransport::bind(&host, &relays, false) => result,
+                result = HostPeerTransport::bind(&host, &relays, false) => {
+                    result.and_then(|transport| transport.require_directory_grant(client, host_token))
+                },
             };
             let result = match transport {
                 Ok(transport) => {
                     router.set_dialer(Some(transport.dialer()));
-                    let result = transport
-                        .require_existing_grant()
-                        .serve(ingress, cancel, |_, _| {})
-                        .await;
+                    let result = transport.serve(ingress, cancel, |_, _| {}).await;
                     router.set_dialer(None);
                     result
                 }
