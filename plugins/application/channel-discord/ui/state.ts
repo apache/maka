@@ -454,7 +454,7 @@ export function createDiscordSettingsStore(
   };
 
   const testConnection = async (account?: DiscordChannelAccount): Promise<void> => {
-    if (testing() || disposed) return;
+    if (busy() || testing() || disposed) return;
     if (!discord) {
       errorKey.set('error.serviceUnavailable');
       return;

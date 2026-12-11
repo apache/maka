@@ -938,3 +938,107 @@ test('Inbound dedup skips replayed message IDs without caching backpressure, and
     await hanging.coordinator.cleanup();
   }
 });
+
+test('Accepted inbound wakes idle outbox poll immediately without truncating active 429 Retry-After backoff', async () => {
+  const postTimes = [];
+  const h = createHarness({
+    coordinatorOptions: {
+      outboxIdlePollMs: 5_000,
+      minRetryAfterMs: 100,
+    },
+    onHttp: async (req) => {
+      if (req.url.endsWith('/gateway/bot')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ url: 'wss://gateway.discord.gg' }),
+        };
+      }
+      if (req.url.endsWith('/messages')) {
+        postTimes.push(Date.now());
+        if (postTimes.length === 1) {
+          return {
+            status: 429,
+            ok: false,
+            headers: {},
+            body: JSON.stringify({ retry_after: 0.12 }),
+          };
+        }
+        return { status: 200, ok: true, headers: {}, body: JSON.stringify({ id: 'sent-429-ok' }) };
+      }
+      return { status: 200, ok: true, headers: {}, body: '{}' };
+    },
+  });
+
+  h.coordinator.start();
+  try {
+    await waitFor(() => h.wsServer.connections.length === 1);
+    const sock = h.wsServer.connections[0];
+    h.wsServer.pushJson(sock.socketId, {
+      op: 10,
+      d: { heartbeat_interval: 60_000 },
+      s: null,
+      t: null,
+    });
+    await waitFor(() => sock.sent.some((p) => p.op === 2));
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 1,
+      t: 'READY',
+      d: { user: { id: 'bot-999', username: 'MakaBot' }, session_id: 'sess-wake' },
+    });
+    await waitFor(() => h.statuses.some((s) => s.status === 'connected'));
+
+    // Let the initial empty pullOutbox park in the 5s outboxPollSleeps wait.
+    await new Promise((r) => setTimeout(r, 25));
+
+    h.outboxQueue.push({
+      id: 91,
+      accountId: ACCOUNT_ID,
+      generation: 1,
+      inboxSequence: 1,
+      botOutboxSequence: 1,
+      chunkIndex: 0,
+      conversationId: 'dm-1',
+      senderId: 'u-1',
+      replyTarget: { channelId: 'dm-1', guildId: null, messageId: 'm-1' },
+      text: 'rate limited reply',
+      attempts: 0,
+      updatedAt: 1000,
+    });
+
+    const wakeStartedAt = Date.now();
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 2,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-wake-1', channel_id: 'dm-1', content: 'wake idle poll', author: { id: 'u-1' } },
+    });
+
+    await waitFor(() => postTimes.length === 1);
+    assert.ok(
+      postTimes[0] - wakeStartedAt < 1_000,
+      `expected immediate outbox poll wakeup, got ${postTimes[0] - wakeStartedAt}ms`,
+    );
+
+    // Send another accepted inbound while parked in 429 retry_after (120ms); backoff must not be truncated.
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 3,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-wake-2', channel_id: 'dm-1', content: 'do not break 429', author: { id: 'u-1' } },
+    });
+    await waitFor(() => h.inbounds.length === 2);
+    await waitFor(() => h.outboxAcks.length === 1);
+
+    assert.equal(postTimes.length, 2);
+    assert.equal(h.outboxAcks[0].outcome, 'delivered');
+    assert.ok(
+      postTimes[1] - postTimes[0] >= 90,
+      `expected 429 retry_after backoff >= 90ms, got ${postTimes[1] - postTimes[0]}ms`,
+    );
+  } finally {
+    await h.coordinator.cleanup();
+  }
+});

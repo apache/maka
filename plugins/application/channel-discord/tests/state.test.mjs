@@ -493,6 +493,19 @@ test('canTestForm guards blank token, disabled/unconfigured accounts, and endpoi
     store.botTokenDraft.set(draftToken);
     assert.equal(store.canTestForm(), true);
 
+    store.apiBaseUrlDraft.set('http://insecure.example.com/api/v10');
+    assert.equal(store.canTestForm(), false);
+
+    accounts[0] = {
+      ...DISCORD_ACC,
+      config: { ...DISCORD_ACC.config, apiBaseUrl: 'https://custom-discord.example.com/api/v10' },
+    };
+    await store.load(true);
+    store.startEdit(accounts[0]);
+    assert.equal(store.canTestForm(), true);
+    store.apiBaseUrlDraft.set('');
+    assert.equal(store.canTestForm(), false);
+
     accounts[0] = { ...DISCORD_ACC, enabled: false };
     await store.load(true);
     store.startEdit(accounts[0]);
