@@ -214,12 +214,18 @@ impl PeerEndpoint {
         self.endpoint.network_change().await;
     }
 
-    pub async fn connect(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
-        let dial = self.connect_via(
+    /// Dial without changing relay registration or probing with a second registration.
+    pub async fn dial(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        self.connect_via(
             host_key,
             self.routes.keys().cloned().map(TransportAddr::Relay),
             ConnectOptions::default(),
-        );
+        )
+        .await
+    }
+
+    pub async fn connect(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        let dial = self.dial(host_key);
         let mut home = self.endpoint.home_relay_status();
         let mut rejected = BTreeMap::new();
         let no_home = self.check_relays_without_home();

@@ -735,3 +735,130 @@ async fn reconcile_settles_a_definitive_not_executed_receipt() {
     .await
     .expect("not_executed journal test timed out");
 }
+
+#[tokio::test]
+async fn directory_keeps_two_relay_hosts_live() {
+    use maka_remote_client::ServerConnection;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    timeout(DEADLINE * 2, async {
+        let (relay, route) = https_relay().await;
+        let (_dir_a, host_a) = logs_host().await;
+        let (_dir_b, host_b) = logs_host().await;
+        let identity = DeviceIdentity::generate().unwrap();
+        let cancel = CancellationToken::new();
+        let _cancel = cancel.clone().drop_guard();
+        let mut tasks = JoinSet::new();
+        let mut hosts = Vec::new();
+        for host in [&host_a, &host_b] {
+            let peer = host.device_identity().public_key().to_string();
+            host.grant_peer_access(PeerId::new(identity.public_key().to_string()).unwrap())
+                .await
+                .unwrap();
+            let relay_config = Relay::new(&route, None, Some(TOKEN.into())).unwrap();
+            let transport = HostPeerTransport::bind(host, &[relay_config], true)
+                .await
+                .unwrap()
+                .require_existing_grant();
+            transport.wait_for_relay().await.unwrap();
+            let (sender, ingress) = HostPeerTransport::ingress();
+            let stopped = cancel.clone();
+            tasks.spawn(async move {
+                transport
+                    .serve(sender, stopped, |_, _| {})
+                    .await
+                    .map_err(|err| err.to_string())
+            });
+            let (host, stopped) = (host.clone(), cancel.clone());
+            hosts.push(json!({
+                "rootId": host.root_id(), "peerId": peer, "displayName": "Relay fixture",
+                "relayUrls": [&route], "capabilities": [], "lastHeartbeatAtMs": null,
+                "joinedAtMs": 1, "revokedAtMs": null, "revision": 1, "online": true,
+            }));
+            tasks.spawn(async move { host.serve_peer_streams(ingress, stopped).await });
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let api = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let body = match line.split_whitespace().nth(1).unwrap() {
+                    "/api/v1/health" => json!({"ok": true, "relayUrls": [&route]}),
+                    "/api/v1/directory" => json!({
+                        "directoryRevision": 1, "hosts": hosts, "devices": [],
+                        "revokedPeers": [], "revokedHosts": [], "relayAuthToken": TOKEN,
+                    }),
+                    path => panic!("unexpected request: {path}"),
+                }
+                .to_string();
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let membership = tempfile::tempdir().unwrap();
+        let server = ServerConnection::save_membership(
+            &membership.path().join("server.json"),
+            &server_url,
+            vec![],
+            None,
+            "fixture-device-token".into(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let directory = server.directory().await.unwrap();
+        let (a, b) = tokio::join!(
+            directory.connect(&identity, &directory.hosts[0]),
+            directory.connect(&identity, &directory.hosts[1]),
+        );
+        let a = a.expect("first concurrent relay dial");
+        let b = b.expect("second concurrent relay dial");
+        for link in [&a, &b] {
+            assert!(!link.path_summary().unwrap().direct);
+        }
+        tokio::join!(read_logs(&a), read_logs(&b));
+        b.close().await.unwrap();
+        drop(directory);
+
+        let refreshed = server.directory().await.unwrap();
+        let b = refreshed
+            .connect(&identity, &refreshed.hosts[1])
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            tokio::join!(read_logs(&a), read_logs(&b));
+        }
+        a.close().await.unwrap();
+        read_logs(&b).await;
+        b.close().await.unwrap();
+        api.await.unwrap();
+        cancel.cancel();
+        for result in tasks.join_all().await {
+            result.unwrap();
+        }
+        host_a.shutdown().await.unwrap();
+        host_b.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("two relay-only Hosts did not stay connected");
+}
