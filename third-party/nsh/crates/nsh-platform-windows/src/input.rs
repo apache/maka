@@ -363,6 +363,8 @@ pub(crate) struct Input {
     last: Cell<Option<(f32, f32)>>,
     /// A view's `cursor` changed in the batch being applied.
     cursor_changed: Cell<bool>,
+    /// Hover must be re-evaluated once the current batch finishes applying.
+    hover_dirty: Cell<bool>,
     /// A key with Alt was taken: Alt's release must not open the window
     /// menu.
     alt_combo: Cell<bool>,
@@ -546,6 +548,9 @@ struct Pointer {
     /// Its touches are reported to JS.
     reporting: bool,
     press: Option<Press>,
+    /// Local coordinates and size captured at pointer-down so passive layout
+    /// shifts do not drop clicks.
+    press_origin: Option<((f32, f32), nsh_core::Size<Points>)>,
     /// The item that took it, which gets its moves and its release.
     item: Option<Item>,
     /// Modifiers when it went down (for its item's events).
@@ -626,6 +631,7 @@ pub(crate) fn cancel_active(surface: &Surface) {
     input.latch.borrow_mut().take();
     input.raw.borrow_mut().clear();
     input.js_block.set(false);
+    input.hover_dirty.set(false);
 }
 
 /// Forgets every gesture and the keyboard focus (the app stopped).
@@ -649,6 +655,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.raw.borrow_mut().clear();
     input.gestures.borrow_mut().clear();
     input.js_block.set(false);
+    input.hover_dirty.set(false);
 }
 
 /// `TrackStates`.
@@ -1091,6 +1098,12 @@ pub(crate) fn cursor_changed(surface: &Surface) {
 
 /// A batch was applied.
 pub(crate) fn batch_applied(surface: &Rc<Surface>) {
+    if surface.input.hover_dirty.take()
+        && let Some((x, y)) = surface.input.last.get()
+    {
+        let button = pressed_button(surface.input.mouse_buttons.get());
+        hover(surface, x, y, Modifiers::default(), button);
+    }
     if surface.input.cursor_changed.take() {
         crate::window::refresh_cursor(surface);
     }
@@ -1104,6 +1117,25 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         Command::SetJsResponder { block } => {
             surface.input.js_block.set(*block);
             let mut pointers = std::mem::take(&mut *surface.input.pointers.borrow_mut());
+            if *block {
+                surface.input.hover_dirty.set(false);
+                let at = pointers
+                    .iter()
+                    .find(|p| p.key == Key::Mouse)
+                    .or_else(|| pointers.first())
+                    .map(|p| (p.x, p.y))
+                    .or_else(|| surface.input.last.get())
+                    .unwrap_or((0.0, 0.0));
+                if !surface.input.hovered.borrow().is_empty() {
+                    set_hovered(surface, Vec::new(), at, Modifiers::default(), None);
+                }
+                if surface.input.link_hovered.borrow().is_some() {
+                    hover_link(surface, None, at, Modifiers::default(), None);
+                }
+                if surface.input.hover_item.borrow().is_some() {
+                    set_hover_item(surface, None, at, Modifiers::default());
+                }
+            }
             for p in &mut pointers {
                 // Granted on a move: the JS gesture takes over from the native
                 // press (a grant when the finger lands leaves inner presses be,
@@ -1122,7 +1154,12 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             pointers.append(&mut current);
             *current = pointers;
         }
-        Command::ClearJsResponder => surface.input.js_block.set(false),
+        Command::ClearJsResponder => {
+            if surface.input.js_block.replace(false) {
+                surface.input.cursor_changed.set(true);
+                surface.input.hover_dirty.set(true);
+            }
+        }
         _ => {}
     }
 }
@@ -1511,6 +1548,10 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 }
             }
             up(surface, key, Some((x, y)), time, false);
+            if mouse {
+                hover(surface, x, y, event.modifiers, button);
+                crate::window::refresh_cursor(surface);
+            }
         }
         // Where a cancel happens means nothing: the pointer stays where it
         // last was.
@@ -2167,6 +2208,7 @@ fn down(
             path: Vec::new(),
             reporting: false,
             press: None,
+            press_origin: None,
             item: None,
             modifiers,
             candidates: Vec::new(),
@@ -2254,6 +2296,11 @@ fn down(
         };
         find_press(surface, &hit.view, pressable, x, y).map(|p| p.clicked(modifiers.core(), clicks))
     };
+    let press_origin = press.as_ref().map(|press| {
+        let pos = local(&press.view, x, y);
+        let size = press.view.state().frame.size;
+        (pos, size)
+    });
     let id = input.next_id.get();
     input.next_id.set(id.wrapping_add(1));
     let mut p = Pointer {
@@ -2269,6 +2316,7 @@ fn down(
         reporting: !path.is_empty(),
         path,
         press,
+        press_origin,
         item,
         modifiers,
         candidates,
@@ -2533,7 +2581,9 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
                 } else {
                     // A quick tap inside a scroll view: the press in now.
                     press_in(surface, &mut press, at);
-                    let inside = released_inside(&press.view, p.x, p.y);
+                    let inside = !press.view.state().props.accessibility.state.disabled
+                        && (released_inside(&press.view, p.x, p.y)
+                            || released_inside_after_shift(&press.view, &p));
                     press_out(surface, &mut press, inside, at);
                 }
             }
@@ -2754,6 +2804,50 @@ fn released_inside(view: &NshView, x: f32, y: f32) -> bool {
         point(Points(lx), Points(ly)),
         s.frame.size,
         s.props.hit_slop,
+    )
+}
+
+/// Whether `view` is mounted and still reachable by pointer hit testing.
+fn can_target(view: &NshView) -> bool {
+    if !view.attached() {
+        return false;
+    }
+    let mut current = Some(view.clone());
+    while let Some(v) = current {
+        {
+            let s = v.state();
+            if s.style.hidden
+                || s.concealed
+                || s.props.pointer_events == PointerEvents::None
+                || s.live.as_ref().is_some_and(|l| l.dying())
+            {
+                return false;
+            }
+        }
+        current = v.parent_view();
+    }
+    true
+}
+
+/// Recovers a press when the target view moved passively between pointer-down
+/// and pointer-up while the pointer stayed inside its original hit box.
+fn released_inside_after_shift(view: &NshView, p: &Pointer) -> bool {
+    let Some(((down_lx, down_ly), down_size)) = p.press_origin else {
+        return false;
+    };
+    if !can_target(view) {
+        return false;
+    }
+    let (start_lx, start_ly) = local(view, p.start.0, p.start.1);
+    if (start_lx - down_lx).hypot(start_ly - down_ly) < 0.5 {
+        return false;
+    }
+    let dx = p.x - p.start.0;
+    let dy = p.y - p.start.1;
+    input::released_inside(
+        point(Points(down_lx + dx), Points(down_ly + dy)),
+        down_size,
+        view.state().props.hit_slop,
     )
 }
 
@@ -3080,6 +3174,9 @@ fn zoom_factor(dy: f32) -> f32 {
 /// the views under it and the hosted item under it.
 fn hover(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers, button: Option<MouseButton>) {
     let input = &surface.input;
+    if input.js_block.get() {
+        return;
+    }
     let tracking = !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty();
     let pressed = input.pointers.borrow().iter().any(|p| p.key == Key::Mouse);
     let hit = pick(&surface.input_root(), x, y, true);
@@ -5011,6 +5108,7 @@ mod tests {
                 path: Vec::new(),
                 reporting: false,
                 press: Some(press),
+                press_origin: None,
                 item: None,
                 modifiers: Modifiers::default(),
                 candidates: Vec::new(),
@@ -5192,6 +5290,7 @@ mod tests {
                 target,
                 reporting: true,
                 press: None,
+                press_origin: None,
                 item: None,
                 modifiers: Modifiers::default(),
                 candidates: Vec::new(),
@@ -5318,5 +5417,134 @@ mod tests {
         );
         surface.tick();
         assert_eq!(scroll.state().scroll.as_ref().unwrap().zoom, 2.0);
+    }
+
+    #[test]
+    fn js_responder_block_clears_and_suppresses_hover_until_cleared() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let button = view(
+            &surface.root,
+            40,
+            ViewKind::View,
+            rect(10.0, 10.0, 80.0, 40.0),
+        );
+        button.state_mut().events.set(EventKind::MouseEnter, true);
+        button.state_mut().events.set(EventKind::MouseLeave, true);
+        events_changed(&surface, &button);
+
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 20.0,
+                y: 20.0,
+                button: 0,
+                buttons: 0,
+                pointer: 1,
+                touch: false,
+                pen: false,
+                time: 0.01,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+        assert_eq!(surface.input.hovered.borrow().as_slice(), &[button.clone()]);
+        let _ = surface.take_events();
+
+        command(&surface, 40, &Command::SetJsResponder { block: true });
+        assert!(surface.input.hovered.borrow().is_empty());
+        let leave_events = surface.take_events();
+        assert!(
+            leave_events
+                .iter()
+                .any(|(id, kind, _)| *id == 40 && *kind == EventKind::MouseLeave),
+            "blocking JS responder must emit MouseLeave: {leave_events:?}"
+        );
+
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 25.0,
+                y: 25.0,
+                button: 0,
+                buttons: 1,
+                pointer: 1,
+                touch: false,
+                pen: false,
+                time: 0.02,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+        assert!(
+            surface.input.hovered.borrow().is_empty(),
+            "hover must stay suppressed while js_block is active"
+        );
+
+        command(&surface, 40, &Command::ClearJsResponder);
+        batch_applied(&surface);
+        assert_eq!(surface.input.hovered.borrow().as_slice(), &[button]);
+    }
+
+    #[test]
+    fn press_recovers_after_passive_layout_shift_and_ignores_disabled_on_release() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        let button = view(
+            &surface.root,
+            50,
+            ViewKind::View,
+            rect(10.0, 10.0, 80.0, 40.0),
+        );
+        button.state_mut().events.set(EventKind::Press, true);
+        button.state_mut().events.set(EventKind::PressDown, true);
+        button.state_mut().events.set(EventKind::PressUp, true);
+
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        // Simulate a streaming layout shift moving the button out from under the pointer.
+        button.state_mut().frame = rect(10.0, 120.0, 80.0, 40.0);
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 10.0, false);
+
+        let events = surface.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 50 && *kind == EventKind::Press),
+            "passive layout shift must still fire Press: {events:?}"
+        );
+
+        // If the button becomes disabled before pointer-up, Press must not fire.
+        button.state_mut().frame = rect(10.0, 10.0, 80.0, 40.0);
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            20.0,
+            1,
+            Modifiers::default(),
+        );
+        button.state_mut().props.accessibility.state.disabled = true;
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 30.0, false);
+
+        let events = surface.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|(id, kind, _)| *id == 50 && *kind == EventKind::Press),
+            "button disabled before release must not fire Press: {events:?}"
+        );
     }
 }
