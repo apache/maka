@@ -32,7 +32,7 @@ export type BootCatalog = {
   readonly instances: readonly BootCatalogInstance[];
 };
 
-const STARTUP_TARGET_SLOTS = ['navigation', 'session', 'composer'] as const;
+const STARTUP_TARGET_SLOTS = ['navigation', 'session', 'preview', 'composer'] as const;
 
 type TargetRef = { readonly path: readonly string[]; readonly id: string };
 

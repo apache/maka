@@ -96,7 +96,8 @@ import { MessageQuote } from './MessageQuote';
 import { SelectionToolbar } from './SelectionToolbar';
 import type { ImagePreview } from './ImageThumbnail';
 import type { InlineEdit } from './MessageEdit';
-import { LoadingIndicator, ThinkingPeek } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator, ThinkingPeek } from './Loading';
 import { useHost } from './host';
 import { roomRootLabel } from './roomMessage';
 import { createText, errorText } from './text';
@@ -160,10 +161,15 @@ function FullAgentMessage(props: {
       if (alive) failure.set(errorText(reason, 'Message is unavailable'));
     },
   );
+  const showLoading = delayed(() => body() === null && !failure(), LOADING_DELAY_MS);
   return (
     <If
       when={body() !== null || !!failure()}
-      else={<LoadingIndicator label={tr('Reading details…')} color={C.muted} />}
+      else={
+        <If when={showLoading()}>
+          <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+        </If>
+      }
     >
       <If
         when={!failure() && props.render}

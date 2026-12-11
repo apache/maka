@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { LoadingIndicator, SidebarListSkeleton } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
 import {
   Button,
   radius,
@@ -1002,6 +1003,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     if (!next.delete(key)) next.add(key);
     expanded.set(next);
   };
+  const showLoadingMore = delayed(() => browser.loading() && rowIds().length > 0, LOADING_DELAY_MS);
   let selectSequence = 0;
   const select = async ({ id }: { id: string; origin: string | null }) => {
     if (!alive) return;
@@ -3522,7 +3524,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           </Each>
         )}
       </List>
-      <If when={browser.loading() && rowIds().length > 0}>
+      <If when={showLoadingMore()}>
         <LoadingIndicator />
       </If>
 

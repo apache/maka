@@ -2993,32 +2993,37 @@ function App(
                       const route = selection();
                       return route.kind === 'room' && route.rootId === root ? route : null;
                     };
-                    return owner.renderView(configuration.rooms, roomWorkspaceView, {
-                      directory: roomDirectory,
-                      sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
-                      selectRoom: (id) => {
-                        const route = current();
-                        if (!alive || !route || viewRuntime() !== owner) return false;
-                        setSelection({ ...route, sessionId: id });
-                        return true;
+                    return owner.renderView(
+                      configuration.rooms,
+                      roomWorkspaceView,
+                      {
+                        directory: roomDirectory,
+                        sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
+                        selectRoom: (id) => {
+                          const route = current();
+                          if (!alive || !route || viewRuntime() !== owner) return false;
+                          setSelection({ ...route, sessionId: id });
+                          return true;
+                        },
+                        agentSessionId: () => lastAgent()?.sessionId ?? null,
+                        active: () => workspaceMode() === 'rooms',
+                        visible: () => !settingsOpened() && workspaceMode() === 'rooms',
+                        blocked,
+                        sidebarExpanded,
+                        setSidebarExpanded: sidebarExpanded.set,
+                        openSession: (id) => void openSession(id),
+                        openSettings: () => shell.openSettings(),
+                        modeSwitch,
+                        flushSessionDraft,
+                        sessionRemoved,
+                        sessionChanged,
+                        attach(handle) {
+                          attached = handle;
+                          roomWorkspace.set(handle);
+                        },
                       },
-                      agentSessionId: () => lastAgent()?.sessionId ?? null,
-                      active: () => workspaceMode() === 'rooms',
-                      visible: () => !settingsOpened() && workspaceMode() === 'rooms',
-                      blocked,
-                      sidebarExpanded,
-                      setSidebarExpanded: sidebarExpanded.set,
-                      openSession: (id) => void openSession(id),
-                      openSettings: () => shell.openSettings(),
-                      modeSwitch,
-                      flushSessionDraft,
-                      sessionRemoved,
-                      sessionChanged,
-                      attach(handle) {
-                        attached = handle;
-                        roomWorkspace.set(handle);
-                      },
-                    });
+                      { loading: () => <ConversationSkeleton /> },
+                    );
                   }}
                 </Each>
               </If>

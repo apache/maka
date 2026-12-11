@@ -1871,48 +1871,53 @@ export function QuickLauncher(
       remaining.delete(tool.key);
       handles.set(remaining);
     });
-    return quick.runtime.renderView({ path: tool.instance.path, id: tool.id }, quickToolView, {
-      query: () => {
-        const entered = scope();
-        if (!entered) return query();
-        return toolIdentity(entered.tool) === toolIdentity(tool)
-          ? `${entered.entry.keywords[0]} ${query()}`
-          : '';
+    return quick.runtime.renderView(
+      { path: tool.instance.path, id: tool.id },
+      quickToolView,
+      {
+        query: () => {
+          const entered = scope();
+          if (!entered) return query();
+          return toolIdentity(entered.tool) === toolIdentity(tool)
+            ? `${entered.entry.keywords[0]} ${query()}`
+            : '';
+        },
+        startDictation: async () => {
+          if (!supportsDictation()) return;
+          await dictationPreferences.initialize();
+          if (!quick.enabled() || !hasActiveTool(tool)) return;
+          if (dictationPreferences.enabled()) show(null, 'manual');
+          else
+            await openQuickToolSurface(
+              surfaceHost,
+              () => hasActiveTool(tool) && quick.page(tool) !== undefined,
+              () => page.set(tool),
+            );
+        },
+        open: () => openTool(tool),
+        openSettings: () => openToolSettings(tool),
+        openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
+        openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
+        openStageUri: (uri) => openToolStageUri(tool, uri),
+        currentSession: props.currentSession,
+        visible: props.opened,
+        activeEntry: () => {
+          const entered = scope();
+          return entered && toolIdentity(entered.tool) === toolIdentity(tool)
+            ? entered.entry.id
+            : null;
+        },
+        openSystemPermissions: props.openSystemPermissions,
+        enter: (id, text) => enterToolEntry(tool, id, text),
+        close: () => {
+          void props.close();
+        },
+        report: (reason) =>
+          failure.set(errorText(reason, 'Could not run {tool}.', { tool: quick.title(tool) })),
+        attach: (handle) => handles.set(new Map(handles()).set(tool.key, handle)),
       },
-      startDictation: async () => {
-        if (!supportsDictation()) return;
-        await dictationPreferences.initialize();
-        if (!quick.enabled() || !hasActiveTool(tool)) return;
-        if (dictationPreferences.enabled()) show(null, 'manual');
-        else
-          await openQuickToolSurface(
-            surfaceHost,
-            () => hasActiveTool(tool) && quick.page(tool) !== undefined,
-            () => page.set(tool),
-          );
-      },
-      open: () => openTool(tool),
-      openSettings: () => openToolSettings(tool),
-      openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
-      openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
-      openStageUri: (uri) => openToolStageUri(tool, uri),
-      currentSession: props.currentSession,
-      visible: props.opened,
-      activeEntry: () => {
-        const entered = scope();
-        return entered && toolIdentity(entered.tool) === toolIdentity(tool)
-          ? entered.entry.id
-          : null;
-      },
-      openSystemPermissions: props.openSystemPermissions,
-      enter: (id, text) => enterToolEntry(tool, id, text),
-      close: () => {
-        void props.close();
-      },
-      report: (reason) =>
-        failure.set(errorText(reason, 'Could not run {tool}.', { tool: quick.title(tool) })),
-      attach: (handle) => handles.set(new Map(handles()).set(tool.key, handle)),
-    });
+      { loading: false },
+    );
   };
   const show = (entered: ToolEntry | null, listen: VoiceRequest = null) => {
     if (!untracked(props.opened)) void frontmost.refresh();

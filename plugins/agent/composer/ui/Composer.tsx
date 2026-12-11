@@ -86,7 +86,11 @@ import {
   composerToolbarIconSize,
   stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
-import { LoadingIndicator } from '../../../../products/maka/workbench/app/Loading';
+import { delayed } from '../../../../products/maka/workbench/app/delayed';
+import {
+  LOADING_DELAY_MS,
+  LoadingIndicator,
+} from '../../../../products/maka/workbench/app/Loading';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { ContextGauge } from '../../../../products/maka/workbench/app/ContextGauge';
 import {
@@ -339,6 +343,14 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     !!props.session()?.recovering() ||
     !!props.session()?.continuing() ||
     !!pending()?.sending();
+  const showSessionLoading = delayed(
+    () => !!props.session()?.loading() || !!props.session()?.recovering(),
+    LOADING_DELAY_MS,
+  );
+  const showPrimaryLoading = () =>
+    stopPrimary()
+      ? props.session()!.stopping()
+      : !!props.session()?.continuing() || !!pending()?.sending() || showSessionLoading();
   // Only draft blocks belong to the composer's own status row; workspace, transcript,
   // and attachment-tray blocks are rendered by their owning surfaces.
   const draftNotice = sendBlockNotice(sendBlock, ['draft']);
@@ -579,7 +591,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
     >
       <If
-        when={stopPrimary() ? props.session()!.stopping() : confirming()}
+        when={showPrimaryLoading()}
         else={
           <Icon
             name={stopPrimary() ? 'stop' : continuationSource() !== null ? 'play' : 'send'}
