@@ -61,6 +61,8 @@ export type CatalogSession = Pick<
       | 'hasUnread'
       | 'appliedRole'
       | 'backend'
+      | 'parentSessionId'
+      | 'ancestorIds'
     >
   >;
 export type CatalogProject = Pick<AgentProject, 'name' | 'path' | 'available' | 'archived'> & {

@@ -126,6 +126,7 @@ export type AutomationsProps = {
   sessionFilter(): string | null;
   clearSessionFilter(): void;
   browserHeader(): BrowserHeader;
+  titleSlot?(): JSX.Element | undefined;
   commands(): void;
   openConversation(id: string): void;
   registerLeaveGuard?(guard: ((after: () => void, onCancel?: () => void) => boolean) | null): void;
@@ -3202,6 +3203,7 @@ export function Automations(props: AutomationsProps) {
     >
       <Header
         title={tr('Automations')}
+        titleSlot={props.titleSlot?.()}
         commands={props.commands}
         browser={props.browserHeader()}
         actions={

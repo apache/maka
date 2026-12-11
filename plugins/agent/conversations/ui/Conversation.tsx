@@ -93,7 +93,7 @@ import {
   untracked,
   View,
 } from 'nsh';
-import type { ListRef, ReadonlyListSource, ViewRef } from 'nsh';
+import type { JSX, ListRef, ReadonlyListSource, ViewRef } from 'nsh';
 import { MenuItem, TextView } from 'nsh/base';
 import {
   documentTargets,
@@ -544,6 +544,8 @@ type ConversationProps = {
   stopAction(): () => void;
   /** Starts the Bot over; offered only on the Bot's own conversation. */
   restartBot?(): Promise<void>;
+  /** Replaces the plain title on Bot conversations when multiple computers are available. */
+  botHeaderSlot?(): JSX.Element | undefined;
   chooseModel?(): void;
   /** Opens the Automations workspace scoped to this conversation. */
   openAutomations?(sessionId: string): void;
@@ -7299,7 +7301,9 @@ export function Conversation(props: ConversationProps) {
               disabled={familyActionsDisabled}
               visible={props.visible}
             />
-          ) : undefined
+          ) : (
+            props.botHeaderSlot?.()
+          )
         }
         workspace={workspace()}
         commands={props.commands}

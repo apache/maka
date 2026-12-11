@@ -1075,7 +1075,10 @@ impl ApplicationHost {
             let mut writes = owner.fleet.pending_mutations(&root_id).await?;
             writes.retain(|write| {
                 write.endpoint == "agent"
-                    && matches!(write.method.as_str(), "create" | "send" | "respond")
+                    && matches!(
+                        write.method.as_str(),
+                        "create" | "send" | "respond" | "openBot"
+                    )
             });
             serde_json::to_value(writes).map_err(|error| error.to_string())
         })
