@@ -4104,7 +4104,6 @@
   "permissionSettings.notificationsPurpose": "显示 Maka 会话提醒。",
   "permissionSettings.unsupported": "当前 Host 不支持查询系统权限。",
   "permissionSetup.accessibilityPurpose": "读取界面元素，并在你允许的应用中点击和输入。",
-  "permissionSetup.application": "获得权限的应用",
   "permissionSetup.cancel": "取消设置",
   "permissionSetup.cancelling": "正在取消设置…",
   "permissionSetup.close": "关闭窗口",
@@ -4123,7 +4122,6 @@
   "permissionSetup.next": "下一项",
   "permissionSetup.notEnabled": "尚未启用",
   "permissionSetup.openSettings": "打开{permission}设置…",
-  "permissionSetup.progress": "{total} 项中已有 {ready} 项就绪",
   "permissionSetup.ready": "已就绪",
   "permissionSetup.reopen": "重新打开设置…",
   "permissionSetup.restartHint": "如果 macOS 提示退出并重新打开应用，请按提示操作。",
@@ -4445,5 +4443,8 @@
   "No sessions currently eligible": "当前没有符合条件的会话",
   "{count} sessions ready (~{size} reclaimable)": "{count} 个会话待处理（预计可释放约 {size}）",
   "Run lifecycle sweep?": "立即执行生命周期清理？",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "将归档冷会话并永久裁剪 {count} 个符合条件会话的陈年工具轨迹（预计可释放约 {size}）。对话内容仍可直接搜索。"
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "将归档冷会话并永久裁剪 {count} 个符合条件会话的陈年工具轨迹（预计可释放约 {size}）。对话内容仍可直接搜索。",
+  "startup.failed": "启动 Maka 失败",
+  "startup.stepProgress": "第 {current} / {total} 步",
+  "startup.upgradingDatabase": "正在升级数据库"
 }

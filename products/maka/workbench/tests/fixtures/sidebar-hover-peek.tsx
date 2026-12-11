@@ -27,7 +27,13 @@ import {
 } from '../../app/chrome';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { Button, SidebarTitleRow, SidebarToggle } from '../../app/ui';
-import { createSidebarHover, Input, Menu, Workbench } from '../../app/Workbench';
+import {
+  createSidebarHover,
+  DEFAULT_SIDEBAR_WIDTH,
+  Input,
+  Menu,
+  Workbench,
+} from '../../app/Workbench';
 
 installWorkbenchLocaleCatalog();
 
@@ -37,6 +43,7 @@ function SidebarHoverPeek() {
   const mode = signal<'conversations' | 'rooms'>('conversations');
   const convExpanded = signal(false);
   const roomsExpanded = signal(false);
+  const sidebarWidth = signal(DEFAULT_SIDEBAR_WIDTH);
   const query = signal('');
   const scrollPos = signal(0);
   let savedScrollY = 0;
@@ -102,6 +109,8 @@ function SidebarHoverPeek() {
         <Workbench
           sidebarHover={convHover}
           expanded={convExpanded}
+          sidebarWidth={sidebarWidth}
+          setSidebarWidth={sidebarWidth.set}
           previewShown={() => false}
           previewDialog={() => false}
           closePreview={() => {}}
@@ -191,6 +200,8 @@ function SidebarHoverPeek() {
         <Workbench
           sidebarHover={roomsHover}
           expanded={roomsExpanded}
+          sidebarWidth={sidebarWidth}
+          setSidebarWidth={sidebarWidth.set}
           previewShown={() => false}
           previewDialog={() => false}
           closePreview={() => {}}

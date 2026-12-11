@@ -96,6 +96,7 @@ fn main() {
             "computer-permission-setup",
             true,
         ),
+        ("app/StartupProgressEntry.tsx", "startup-progress", true),
         ("app/mermaid.ts", "mermaid", false),
     ] {
         println!("cargo:rerun-if-changed={entry}");

@@ -97,6 +97,7 @@ import {
 import {
   createPreviewDialog,
   createSidebarHover,
+  DEFAULT_SIDEBAR_WIDTH,
   Workbench,
   canDockBrowser,
   canDockPreview,
@@ -186,6 +187,7 @@ type SavedRoot = {
   targetRootId?: string;
   sideSessionIds?: string[];
   sidebarExpanded: boolean;
+  sidebarWidth?: number;
   settings: { model?: ModelSelection; page?: string; rootId?: string | null } | null;
 };
 
@@ -346,6 +348,7 @@ function App(
       ? selection().kind === 'agent' && selected() === null
       : (saved?.sidebarExpanded ?? true),
   );
+  const sidebarWidth = signal(saved?.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH);
   let wasCompact = isCompactViewport();
   effect(() => {
     const compactNow = isCompactViewport();
@@ -2675,6 +2678,7 @@ function App(
         targetRootId: targetRootId(),
         sideSessionIds: besides(),
         sidebarExpanded: sidebarExpanded(),
+        sidebarWidth: sidebarWidth(),
         settings: settingsOpened()
           ? { model: settingsModel(), page: settingsPage(), rootId: settingsRootId() }
           : null,
@@ -2769,6 +2773,8 @@ function App(
         <Workbench
           sidebarHover={sidebarHover}
           expanded={sidebarExpanded}
+          sidebarWidth={sidebarWidth}
+          setSidebarWidth={sidebarWidth.set}
           closeDrawer={() => sidebarExpanded.set(false)}
           previewShown={previewShown}
           previewFullscreen={previewFullscreen}
@@ -3011,6 +3017,8 @@ function App(
                         blocked,
                         sidebarExpanded,
                         setSidebarExpanded: sidebarExpanded.set,
+                        sidebarWidth,
+                        setSidebarWidth: sidebarWidth.set,
                         openSession: (id) => void openSession(id),
                         openSettings: () => shell.openSettings(),
                         modeSwitch,

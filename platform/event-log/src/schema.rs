@@ -163,6 +163,7 @@ fn migrate_bot_watch_notified(connection: &SqliteConnection) -> Result<(), Store
 pub(crate) fn initialize_connection(
     connection: &SqliteConnection,
     catalog: &[crate::migration::Migration],
+    db_path: Option<&std::path::Path>,
 ) -> Result<(), StoreError> {
     let application_id: i64 =
         connection.query_row("PRAGMA application_id", rusqlite::params![], |row| {
@@ -218,7 +219,16 @@ pub(crate) fn initialize_connection(
     if application_id == 0 {
         connection.execute_batch("PRAGMA application_id = 1296124754")?;
     }
-    crate::migration::run(connection, catalog)?;
+    // Spill large migration sort/temp tables to disk before data migrations run.
+    connection.execute_batch("PRAGMA temp_store = FILE;")?;
+    let mut progress_guard =
+        db_path.map(crate::migration_status::StartupMigrationGuard::for_database);
+    crate::migration::run_with_progress(connection, catalog, |progress| {
+        if let Some(guard) = progress_guard.as_mut() {
+            guard.update(progress);
+        }
+    })?;
+    drop(progress_guard);
     connection.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 4000;",
     )?;

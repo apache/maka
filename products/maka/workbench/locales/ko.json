@@ -4104,7 +4104,6 @@
   "permissionSettings.notificationsPurpose": "Maka 대화 알림을 표시합니다.",
   "permissionSettings.unsupported": "이 호스트에서는 권한 상태를 확인할 수 없습니다.",
   "permissionSetup.accessibilityPurpose": "허용한 응용 프로그램에서 인터페이스 요소를 읽고 클릭하며 입력합니다.",
-  "permissionSetup.application": "권한 부여 대상 앱",
   "permissionSetup.cancel": "설정 취소",
   "permissionSetup.cancelling": "설정 취소 중…",
   "permissionSetup.close": "창 닫기",
@@ -4123,7 +4122,6 @@
   "permissionSetup.next": "다음 단계",
   "permissionSetup.notEnabled": "아직 활성화되지 않음",
   "permissionSetup.openSettings": "{permission} 설정 열기…",
-  "permissionSetup.progress": "{total}개 중 {ready}개 준비됨",
   "permissionSetup.ready": "준비됨",
   "permissionSetup.reopen": "설정 다시 열기…",
   "permissionSetup.restartHint": "macOS에서 앱을 종료하고 다시 열라는 메시지가 표시되면 안내를 따르세요.",
@@ -4445,5 +4443,8 @@
   "No sessions currently eligible": "현재 해당하는 세션이 없습니다",
   "{count} sessions ready (~{size} reclaimable)": "{count}개 세션 대상 (약 {size} 확보 가능)",
   "Run lifecycle sweep?": "수명 주기 정리를 실행할까요?",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "대상 세션 {count}개의 콜드 아카이브 및 오래된 도구 기록 영구 정리를 실행합니다(약 {size} 확보 예상). 대화 메시지는 계속 검색할 수 있습니다."
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "대상 세션 {count}개의 콜드 아카이브 및 오래된 도구 기록 영구 정리를 실행합니다(약 {size} 확보 예상). 대화 메시지는 계속 검색할 수 있습니다.",
+  "startup.failed": "Maka를 시작하지 못했습니다",
+  "startup.stepProgress": "{current} / {total}단계",
+  "startup.upgradingDatabase": "데이터베이스 업그레이드 중"
 }
