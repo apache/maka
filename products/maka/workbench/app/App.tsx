@@ -109,7 +109,7 @@ import { Toaster } from './Feedback';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
 import { Icon } from './Icon';
-import { currentLocale, tr, type MessageKey } from './locale';
+import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
 import {
   Button,
@@ -603,7 +603,11 @@ function App(
     alive = false;
     navigationGeneration++;
   });
-  if (platform.os !== 'web') {
+  if (platform.os === 'web') {
+    effect(() => {
+      setLocaleAuthorityRoot(rootId());
+    });
+  } else {
     void appHost
       .query('settings', 'assistantPreferences', {})
       .then((preferences) => {

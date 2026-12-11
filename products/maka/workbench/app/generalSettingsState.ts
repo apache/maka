@@ -20,7 +20,7 @@
 import { host as nativeHost } from 'maka/host';
 import { batch, cleanup, signal } from 'nsh';
 import type { Host } from './host';
-import { applyLanguagePreference, currentLocale, tr } from './locale';
+import { applyLanguagePreference, currentLocale, localeAuthorityRoot, tr } from './locale';
 import { errorText, isObservationCancelled, message, UiError } from './text';
 import { SUPPORTED_LOCALES } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
@@ -121,8 +121,11 @@ const WATCH_MAX_RECONNECTS = 5;
 function ownsWindowLocale(host: Host): boolean {
   const localRootId = (nativeHost as { rootId?: unknown }).rootId;
   if (localRootId === '__web__') {
-    const preferred = (nativeHost as { preferredRootId?: () => string | null }).preferredRootId?.();
-    return !preferred || host.rootId === preferred;
+    const authority =
+      localeAuthorityRoot() ??
+      (nativeHost as { preferredRootId?: () => string | null }).preferredRootId?.() ??
+      null;
+    return !authority || host.rootId === authority;
   }
   if (typeof localRootId === 'string' && localRootId.length > 0) {
     return host.rootId === localRootId;

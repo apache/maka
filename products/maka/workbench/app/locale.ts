@@ -45,6 +45,7 @@ interface WorkbenchLocaleState {
   readonly nativeLocale: unknown;
   readonly currentLocale: Signal<string>;
   readonly observedRevisions: Map<string, number>;
+  authorityRootId: string | null;
   translate: WorkbenchTranslator | null;
   nshSynced: boolean;
 }
@@ -79,11 +80,20 @@ const state: WorkbenchLocaleState =
     nativeLocale: nativeHost.systemLocale,
     currentLocale: signal(resolveUiLocale(resolveLocale('auto', nativeHost.systemLocale))),
     observedRevisions: new Map<string, number>(),
+    authorityRootId: null,
     translate: null,
     nshSynced: false,
   });
 
 export const currentLocale = state.currentLocale;
+
+export function setLocaleAuthorityRoot(rootId: string | null): void {
+  state.authorityRootId = typeof rootId === 'string' && rootId.length > 0 ? rootId : null;
+}
+
+export function localeAuthorityRoot(): string | null {
+  return state.authorityRootId;
+}
 
 /** Register the single window-owned catalog and NSH locale sync (idempotent). */
 export function registerWorkbenchLocaleRuntime(

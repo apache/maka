@@ -99,7 +99,7 @@ registerHooks({
 });
 
 const { promptTemplates } = await import('../app/promptTemplates.ts');
-const { currentLocale } = await import('../app/locale.ts');
+const { currentLocale, setLocaleAuthorityRoot } = await import('../app/locale.ts');
 const { createGeneralSettings } = await import('../app/generalSettingsState.ts');
 const { createMessagePrediction, invalidatePredictionPreferences, observePredictionPreferences } =
   await import('../app/messagePrediction.ts');
@@ -284,10 +284,12 @@ test('remote GeneralSettings never mutates Desktop window locale or blocks local
   assert.equal(currentLocale(), 'fr');
   assert.equal(localLocaleCallbacks.at(-1), 'fr');
 
-  // On Web (rootId === '__web__'), only the active preferredRootId may mutate the window locale.
+  // On Web (rootId === '__web__'), only the active main conversation root may mutate window locale,
+  // even when preferredRootId still points at an earlier Fleet root.
   const prevRootId = globalThis.__makaTestHost.rootId;
   globalThis.__makaTestHost.rootId = '__web__';
   globalThis.__makaTestHost.preferredRootId = () => 'web-root-a';
+  setLocaleAuthorityRoot('web-root-a');
   try {
     const webLocaleCallbacksA = [];
     const webLocaleCallbacksB = [];
@@ -323,7 +325,28 @@ test('remote GeneralSettings never mutates Desktop window locale or blocks local
     await webGeneralB.initializeLanguage();
     assert.equal(currentLocale(), 'zh-CN');
     assert.deepEqual(webLocaleCallbacksB, []);
+
+    // Navigating the main sidebar to root B transfers locale authority to B even if preferredRootId is still A.
+    setLocaleAuthorityRoot('web-root-b');
+    webGeneralB.activate();
+    await flush();
+    await webGeneralB.language({
+      request: webGeneralB.action(),
+      preference: 'ja',
+    });
+    assert.equal(currentLocale(), 'ja');
+    assert.equal(webLocaleCallbacksB.at(-1), 'ja');
+
+    // Viewing/mutating root A in Settings while main view is on B must not hijack the window locale.
+    webGeneralA.activate();
+    await flush();
+    await webGeneralA.language({
+      request: webGeneralA.action(),
+      preference: 'es',
+    });
+    assert.equal(currentLocale(), 'ja');
   } finally {
+    setLocaleAuthorityRoot(null);
     globalThis.__makaTestHost.rootId = prevRootId;
     delete globalThis.__makaTestHost.preferredRootId;
   }
