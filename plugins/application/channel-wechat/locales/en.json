@@ -61,6 +61,7 @@
   "status.awaiting_login": "Awaiting QR sign-in",
   "status.connected": "Connected",
   "status.connecting": "Connecting…",
+  "status.context_expired": "Connected — WeChat paused delivery; send a message in WeChat to resume",
   "status.disabled": "Disabled",
   "status.error": "Connection error",
   "status.reconnecting": "Reconnecting…",
