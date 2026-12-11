@@ -452,7 +452,9 @@ export function readThemeBlock(value: unknown): ThemeBlock | null {
   for (const [key, field] of Object.entries(fields ?? {})) {
     const limits = Object.hasOwn(shapeLimits, key) ? shapeLimits[key as ShapeKey] : undefined;
     const choice = Object.hasOwn(choiceKeys, key) ? (key as ChoiceKey) : undefined;
-    if (field === null && (key === 'font-sans' || choice || limits)) delete theme[key];
+    // A choice reset to the app's default keeps it, since a look without the key takes its preset's.
+    if (field === null && choice) theme[key] = choiceKeys[choice][1];
+    else if (field === null && (key === 'font-sans' || limits)) delete theme[key];
     else if (key === 'font-sans' && typeof field === 'string' && field.trim()) theme[key] = field;
     else if (choice && validChoice(choice, field)) theme[key] = field;
     else if (limits && typeof field === 'number' && field >= limits[0] && field <= limits[1])
@@ -512,7 +514,8 @@ export const PILL = 999;
  * radius where it draws controls as rectangles. */
 export const lookRadius = (look: Look, n: number) => {
   const r = shapeValue(look, 'radius');
-  return n >= PILL && lookChoice(look, 'control-shape') === 'rounded' ? r : scaledRadius(n, r);
+  if (n >= PILL) return lookChoice(look, 'control-shape') === 'rounded' ? r : PILL;
+  return scaledRadius(n, r);
 };
 
 /** The look's shadow in one appearance as CSS, its offsets and blur times `scale`; null for none. */
@@ -647,11 +650,18 @@ export function lookTokens(colors: LookColors, look?: Look): LookTokens {
 function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): LookTokens {
   const { background: content, foreground: text, primary: accent } = colors;
   const dark = darkBackground(content);
-  // High contrast holds secondary and accent text to 7:1.
+  // High contrast holds secondary and accent text to 7:1, picked or derived, and a picked border to
+  // at least the strength of the line it derives (the ink at 55%).
   const minimum = high ? 7 : 4.5;
+  const pickedMuted = colors['muted-foreground'];
   const muted =
-    colors['muted-foreground'] ??
-    readable(mix(text, content, dark ? 0.38 : 0.42), content, minimum);
+    pickedMuted && !high
+      ? pickedMuted
+      : readable(pickedMuted ?? mix(text, content, dark ? 0.38 : 0.42), content, minimum);
+  const border =
+    colors.border && high
+      ? readable(colors.border, content, contrast(mix(content, text, 0.55), content))
+      : colors.border;
   // A picked border may be as strong as the text; the fills a step up keep to the derived tone.
   const pressed = mix(content, text, dark ? 0.13 : 0.14);
   const below = dark ? mix(content, '#000000', 0.16) : mix(content, text, 0.04);
@@ -662,9 +672,9 @@ function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): Look
     ...tones,
     sidebar: colors.card ?? below,
     // The ink at an opacity, as the default's lines are, unless a border was picked.
-    line: colors.border ?? `${text}${high ? '8c' : dark ? '1c' : '17'}`,
-    lineSoft: colors.border
-      ? mix(content, colors.border, high ? 0.85 : 0.6)
+    line: border ?? `${text}${high ? '8c' : dark ? '1c' : '17'}`,
+    lineSoft: border
+      ? mix(content, border, high ? 0.85 : 0.6)
       : `${text}${high ? '4d' : dark ? '12' : '0f'}`,
     pressed,
     text,
