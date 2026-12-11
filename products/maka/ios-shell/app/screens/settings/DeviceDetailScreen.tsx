@@ -82,7 +82,7 @@ export function DeviceDetailScreen(props: {
   const connectionError = () => {
     const state = connState();
     return state.status === 'error' && !reconnecting()
-      ? hostConnectionErrorDetail(props.rootId, state.error)
+      ? hostConnectionErrorDetail(state.error, host()?.mirrored === true)
       : undefined;
   };
 
