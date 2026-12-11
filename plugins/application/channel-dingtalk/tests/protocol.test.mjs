@@ -29,18 +29,26 @@ const syntheticTokenA = ['tok', 'alpha', '1111'].join('_');
 const syntheticTokenB = ['tok', 'beta', '2222'].join('_');
 const syntheticTicket = ['tkt', 'stream', '5555'].join('_');
 
-test('normalizeApiBaseUrl and buildStreamWsUrl enforce HTTPS/WSS and SSRF protections', () => {
+test('normalizeApiBaseUrl and buildStreamWsUrl enforce HTTPS/WSS, domain binding, and IPv4/IPv6 SSRF protections', () => {
   assert.equal(protocol.normalizeApiBaseUrl(''), 'https://api.dingtalk.com');
   assert.equal(
     protocol.normalizeApiBaseUrl('https://proxy.corp.example/dingtalk///'),
     'https://proxy.corp.example/dingtalk',
   );
-  assert.throws(() => protocol.normalizeApiBaseUrl('http://api.dingtalk.com'));
-  assert.throws(() => protocol.normalizeApiBaseUrl('https://169.254.169.254/latest'));
-  assert.throws(() => protocol.normalizeApiBaseUrl('https://10.0.0.5/api'));
-  assert.throws(() => protocol.normalizeApiBaseUrl('https://api.dingtalk.com?foo=bar'));
-  assert.throws(() => protocol.normalizeApiBaseUrl('https://user:pass@api.dingtalk.com'));
-  assert.throws(() => protocol.normalizeApiBaseUrl('http://127.0.0.1:9000'));
+  for (const badBase of [
+    'http://api.dingtalk.com',
+    'https://169.254.169.254/latest',
+    'https://10.0.0.5/api',
+    'https://api.dingtalk.com?foo=bar',
+    'https://user:pass@api.dingtalk.com',
+    'http://127.0.0.1:9000',
+    'https://[::ffff:127.0.0.1]/api',
+    'https://[::127.0.0.1]/api',
+    'https://[64:ff9b::127.0.0.1]/api',
+    'https://[100::1]/api',
+  ]) {
+    assert.throws(() => protocol.normalizeApiBaseUrl(badBase), badBase);
+  }
   assert.equal(
     protocol.normalizeApiBaseUrl('http://127.0.0.1:9000/', { allowLoopbackHttp: true }),
     'http://127.0.0.1:9000',
@@ -49,25 +57,74 @@ test('normalizeApiBaseUrl and buildStreamWsUrl enforce HTTPS/WSS and SSRF protec
   const wsUrl = protocol.buildStreamWsUrl(
     'wss://wss-open-connection.dingtalk.com:443/connect',
     syntheticTicket,
+    'https://api.dingtalk.com',
   );
   assert.equal(
     wsUrl,
     `wss://wss-open-connection.dingtalk.com/connect?ticket=${encodeURIComponent(syntheticTicket)}`,
   );
-  assert.throws(() => protocol.buildStreamWsUrl('ws://127.0.0.1:9000/ws', syntheticTicket));
-  assert.throws(() => protocol.buildStreamWsUrl('wss://192.168.1.2/ws', syntheticTicket));
+
+  for (const badWs of [
+    'ws://127.0.0.1:9000/ws',
+    'wss://192.168.1.2/ws',
+    'wss://evil.example.com/steal',
+    'wss://evil-dingtalk.com/connect',
+    'wss://dingtalk.com.evil.com/connect',
+    'wss://.dingtalk.com/connect',
+    'wss://wss-open-connection.dingtalk.com:8443/connect',
+    'wss://wss-open-connection.dingtalk.com/connect#frag',
+    'wss://[::ffff:127.0.0.1]/connect',
+    'wss://[::127.0.0.1]/connect',
+    'wss://[64:ff9b::127.0.0.1]/connect',
+  ]) {
+    assert.throws(
+      () => protocol.buildStreamWsUrl(badWs, syntheticTicket, 'https://api.dingtalk.com'),
+      badWs,
+    );
+  }
+
   assert.equal(
-    protocol.buildStreamWsUrl('ws://127.0.0.1:9000/ws', syntheticTicket, {
+    protocol.buildStreamWsUrl(
+      'wss://proxy.corp.example/stream',
+      syntheticTicket,
+      'https://proxy.corp.example/api',
+    ),
+    `wss://proxy.corp.example/stream?ticket=${encodeURIComponent(syntheticTicket)}`,
+  );
+  assert.equal(
+    protocol.buildStreamWsUrl(
+      'wss://wss-open-connection.dingtalk.com/connect',
+      syntheticTicket,
+      'https://proxy.corp.example/api',
+    ),
+    `wss://wss-open-connection.dingtalk.com/connect?ticket=${encodeURIComponent(syntheticTicket)}`,
+  );
+  assert.throws(() =>
+    protocol.buildStreamWsUrl(
+      'wss://evil.example.com/stream',
+      syntheticTicket,
+      'https://proxy.corp.example/api',
+    ),
+  );
+  assert.equal(
+    protocol.buildStreamWsUrl('ws://127.0.0.1:9000/ws', syntheticTicket, 'http://127.0.0.1:9000', {
       allowLoopbackHttp: true,
     }),
     `ws://127.0.0.1:9000/ws?ticket=${encodeURIComponent(syntheticTicket)}`,
   );
 });
 
-test('isTrustedSessionWebhookUrl accepts DingTalk HTTPS domains and same-origin API base, rejects SSRF targets', () => {
+test('isTrustedSessionWebhookUrl accepts DingTalk HTTPS default port and same-origin API base, rejects SSRF and port/label bypasses', () => {
   assert.equal(
     protocol.isTrustedSessionWebhookUrl(
       'https://oapi.dingtalk.com/robot/sendBySession?session=abc',
+      'https://api.dingtalk.com',
+    ),
+    true,
+  );
+  assert.equal(
+    protocol.isTrustedSessionWebhookUrl(
+      'https://oapi.dingtalk.com:443/robot/sendBySession?session=abc',
       'https://api.dingtalk.com',
     ),
     true,
@@ -88,31 +145,31 @@ test('isTrustedSessionWebhookUrl accepts DingTalk HTTPS domains and same-origin 
     true,
   );
 
-  assert.equal(
-    protocol.isTrustedSessionWebhookUrl(
-      'http://oapi.dingtalk.com/robot/sendBySession?session=abc',
-      'https://api.dingtalk.com',
-    ),
-    false,
-  );
-  assert.equal(
-    protocol.isTrustedSessionWebhookUrl(
-      'https://evil.example.com/steal',
-      'https://api.dingtalk.com',
-    ),
-    false,
-  );
-  assert.equal(
-    protocol.isTrustedSessionWebhookUrl(
-      'http://169.254.169.254/latest/meta-data/',
-      'https://api.dingtalk.com',
-      { allowLoopbackHttp: true },
-    ),
-    false,
-  );
+  for (const untrusted of [
+    'http://oapi.dingtalk.com/robot/sendBySession?session=abc',
+    'https://oapi.dingtalk.com:8443/robot/sendBySession?session=abc',
+    'https://.dingtalk.com/robot/send',
+    'https://evil-dingtalk.com/robot/send',
+    'https://dingtalk.com.evil.com/robot/send',
+    'https://user@oapi.dingtalk.com/robot/send',
+    'https://oapi.dingtalk.com@evil.com/robot/send',
+    'https://evil.example.com/steal',
+    'http://169.254.169.254/latest/meta-data/',
+    'https://[::ffff:127.0.0.1]/robot/send',
+    'https://[::127.0.0.1]/robot/send',
+    'https://[64:ff9b::127.0.0.1]/robot/send',
+  ]) {
+    assert.equal(
+      protocol.isTrustedSessionWebhookUrl(untrusted, 'https://api.dingtalk.com', {
+        allowLoopbackHttp: true,
+      }),
+      false,
+      untrusted,
+    );
+  }
 });
 
-test('AccessTokenManager caches, refreshes 5 minutes early, and surfaces fatal auth errors', async () => {
+test('AccessTokenManager and openStreamConnection classify HTTP 200 numeric errcode and fatal auth errors', async () => {
   let now = 1_000_000;
   let calls = 0;
   const http = {
@@ -154,17 +211,14 @@ test('AccessTokenManager caches, refreshes 5 minutes early, and surfaces fatal a
   assert.equal(await mgr.getToken(), syntheticTokenB);
   assert.equal(calls, 2);
 
-  const authFailMgr = new protocol.AccessTokenManager(
+  const auth200Mgr = new protocol.AccessTokenManager(
     {
       async fetch() {
         return {
-          status: 401,
-          ok: false,
+          status: 200,
+          ok: true,
           headers: {},
-          body: JSON.stringify({
-            code: 'invalidParameter.appSecret.invalid',
-            message: 'invalid appSecret',
-          }),
+          body: JSON.stringify({ errcode: 40001, errmsg: 'invalid secret' }),
         };
       },
     },
@@ -173,7 +227,28 @@ test('AccessTokenManager caches, refreshes 5 minutes early, and surfaces fatal a
     syntheticSecret,
   );
   await assert.rejects(
-    () => authFailMgr.getToken(),
+    () => auth200Mgr.getToken(),
+    (err) =>
+      err instanceof protocol.DingTalkProtocolError && err.kind === 'auth_error' && !err.retryable,
+  );
+
+  await assert.rejects(
+    () =>
+      protocol.openStreamConnection(
+        {
+          async fetch() {
+            return {
+              status: 200,
+              ok: true,
+              headers: {},
+              body: JSON.stringify({ errcode: 40089, errmsg: 'invalid appKey' }),
+            };
+          },
+        },
+        'https://api.dingtalk.com',
+        syntheticClientId,
+        syntheticSecret,
+      ),
     (err) =>
       err instanceof protocol.DingTalkProtocolError && err.kind === 'auth_error' && !err.retryable,
   );
@@ -230,17 +305,19 @@ test('Stream frame parsing, ping opaque ACK, and group @Bot stripping work clean
   assert.equal(droppedGroup, null);
 });
 
-test('sendDingTalkTextChunk uses trusted sessionWebhook, falls back to OpenAPI on expiry/SSRF/proactive, and handles 429 + 401 refresh', async () => {
-  let now = 2_000_000;
+test('sendDingTalkTextChunk uses trusted sessionWebhook, falls back to OpenAPI, handles HTTP 200 errcode 40014/88, and uses fresh timestamps for HTTP-date Retry-After', async () => {
+  let now = Date.UTC(2026, 11, 11, 12, 0, 0);
   const requests = [];
   let tokenFetches = 0;
-  let openApiCalls = 0;
+  let openApiP2pCalls = 0;
+  let openApiGroupCalls = 0;
 
   const http = {
     async fetch(req) {
       requests.push(req);
       if (req.url.endsWith('/v1.0/oauth2/accessToken')) {
         tokenFetches += 1;
+        now += 2_000;
         return {
           status: 200,
           ok: true,
@@ -251,17 +328,25 @@ test('sendDingTalkTextChunk uses trusted sessionWebhook, falls back to OpenAPI o
           }),
         };
       }
-      if (req.url.startsWith('https://oapi.dingtalk.com/robot/sendBySession')) {
+      if (req.url.includes('session=valid')) {
         return { status: 200, ok: true, headers: {}, body: JSON.stringify({ errcode: 0 }) };
       }
+      if (req.url.includes('session=throttled')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ errcode: 88, errmsg: 'webhook throttled' }),
+        };
+      }
       if (req.url.endsWith('/v1.0/robot/oToMessages/batchSend')) {
-        openApiCalls += 1;
-        if (openApiCalls === 1) {
+        openApiP2pCalls += 1;
+        if (openApiP2pCalls === 1) {
           return {
-            status: 401,
-            ok: false,
+            status: 200,
+            ok: true,
             headers: {},
-            body: JSON.stringify({ code: 'InvalidAuthentication', message: 'expired' }),
+            body: JSON.stringify({ errcode: 40014, errmsg: 'invalid access token' }),
           };
         }
         return {
@@ -272,10 +357,20 @@ test('sendDingTalkTextChunk uses trusted sessionWebhook, falls back to OpenAPI o
         };
       }
       if (req.url.endsWith('/v1.0/robot/groupMessages/send')) {
+        openApiGroupCalls += 1;
+        if (openApiGroupCalls === 1) {
+          return {
+            status: 200,
+            ok: true,
+            headers: {},
+            body: JSON.stringify({ errcode: 88, errmsg: 'rate limited' }),
+          };
+        }
+        const retryAt = new Date(now + 5_000).toUTCString();
         return {
           status: 429,
           ok: false,
-          headers: { 'Retry-After': '7' },
+          headers: { 'Retry-After': retryAt },
           body: JSON.stringify({ code: 'TooManyRequests', message: 'slow down' }),
         };
       }
@@ -291,7 +386,6 @@ test('sendDingTalkTextChunk uses trusted sessionWebhook, falls back to OpenAPI o
     { now: () => now },
   );
 
-  // 1. Valid unexpired sessionWebhook
   const viaWebhook = await protocol.sendDingTalkTextChunk(
     http,
     'https://api.dingtalk.com',
@@ -309,7 +403,29 @@ test('sendDingTalkTextChunk uses trusted sessionWebhook, falls back to OpenAPI o
   );
   assert.equal(viaWebhook, 'webhook');
 
-  // 2. Untrusted SSRF webhook -> falls back to OpenAPI p2p batchSend + refreshes expired token once
+  await assert.rejects(
+    () =>
+      protocol.sendDingTalkTextChunk(
+        http,
+        'https://api.dingtalk.com',
+        syntheticClientId,
+        tokenMgr,
+        {
+          conversationId: 'cid-1',
+          chatType: 'p2p',
+          senderId: 'staff-1',
+          sessionWebhook: 'https://oapi.dingtalk.com/robot/sendBySession?session=throttled',
+          sessionWebhookExpiredTime: now + 60_000,
+        },
+        'webhook rate limited',
+        { now: () => now },
+      ),
+    (err) =>
+      err instanceof protocol.DingTalkProtocolError &&
+      err.kind === 'rate_limited' &&
+      err.code === '88',
+  );
+
   const viaOpenApi = await protocol.sendDingTalkTextChunk(
     http,
     'https://api.dingtalk.com',
@@ -329,7 +445,6 @@ test('sendDingTalkTextChunk uses trusted sessionWebhook, falls back to OpenAPI o
   assert.equal(tokenFetches, 2);
   assert.ok(!requests.some((r) => r.url.includes('evil.example.com')));
 
-  // 3. Proactive group send with HTTP 429 -> surfaces bounded Retry-After
   await assert.rejects(
     () =>
       protocol.sendDingTalkTextChunk(
@@ -341,8 +456,27 @@ test('sendDingTalkTextChunk uses trusted sessionWebhook, falls back to OpenAPI o
           conversationId: 'cid-group-1',
           chatType: 'group',
           senderId: 'staff-1',
-          sessionWebhook: 'https://oapi.dingtalk.com/robot/sendBySession?session=valid',
-          sessionWebhookExpiredTime: now + 60_000,
+        },
+        'openapi 200 errcode 88',
+        { preferOpenApi: true, now: () => now },
+      ),
+    (err) =>
+      err instanceof protocol.DingTalkProtocolError &&
+      err.kind === 'rate_limited' &&
+      err.code === '88',
+  );
+
+  await assert.rejects(
+    () =>
+      protocol.sendDingTalkTextChunk(
+        http,
+        'https://api.dingtalk.com',
+        syntheticClientId,
+        tokenMgr,
+        {
+          conversationId: 'cid-group-1',
+          chatType: 'group',
+          senderId: 'staff-1',
         },
         'proactive group update',
         { preferOpenApi: true, now: () => now },
@@ -351,7 +485,7 @@ test('sendDingTalkTextChunk uses trusted sessionWebhook, falls back to OpenAPI o
       err instanceof protocol.DingTalkProtocolError &&
       err.kind === 'rate_limited' &&
       err.retryable === true &&
-      err.retryAfterMs === 7_000,
+      err.retryAfterMs === 5_000,
   );
 });
 

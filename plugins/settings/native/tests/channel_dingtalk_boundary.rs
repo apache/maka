@@ -515,7 +515,6 @@ async fn handle_stub_connection(
         stream.flush().await?;
         state.ws_connected.store(true, Ordering::SeqCst);
 
-        // 1. Send SYSTEM ping with opaque payload and assert echoed ACK
         let ping_frame = json!({
             "specVersion": "1.0",
             "type": "SYSTEM",
@@ -540,7 +539,6 @@ async fn handle_stub_connection(
             }
         }
 
-        // 2. Push Callback #1 (unpaired p2p sender -> triggers pairing_required + sessionWebhook guidance)
         let webhook_url = format!("http://127.0.0.1:{}/session-webhook/valid", state.port);
         let msg1_data = json!({
             "msgId": "dt_msg_1",
@@ -583,7 +581,6 @@ async fn handle_stub_connection(
             }
         }
 
-        // Wait until pairing is approved, then push Callback #2 (with expired webhook so OpenAPI fallback is exercised!)
         while !state.release_second_msg.load(Ordering::SeqCst) {
             tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
@@ -615,7 +612,6 @@ async fn handle_stub_connection(
         });
         write_ws_text(&mut stream, &cb2.to_string()).await?;
 
-        // Keep mock Stream WS alive until stub_stop is cancelled (so we test Host shutdown while WS is alive!)
         loop {
             tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
@@ -1023,7 +1019,6 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
 
         let client = Client::connect(&address, None).await.unwrap();
 
-        // 1. Atomic channelSave with Vault secret attachment
         let account_id = Uuid::new_v4();
         let vault_secret_json =
             serde_json::to_string(&json!({ "clientSecret": secret_plaintext })).unwrap();
@@ -1056,7 +1051,6 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
             json!({ "kind": "applied", "revision": 1, "generation": 1 })
         );
 
-        // 2. testConnection verifies OAuth + Stream registration as a read-only query
         let probe = call_query(
             &client,
             "dingtalk",
@@ -1068,7 +1062,6 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
         assert_eq!(probe["ok"], json!(true), "probe failed: {probe:?}");
         assert_eq!(probe["streamReady"], json!(true));
 
-        // 3. Reconcile and verify Stream Mode ping opaque ACK, callback ACK, pending pairing, and webhook guidance
         call_mutation(&client, "dingtalk", "reconcileNow", json!({}), Default::default())
             .await
             .unwrap();
@@ -1114,7 +1107,6 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
             );
         }
 
-        // 4. Approve pairing and push group Callback #2 with @Bot prefix -> verify inbox admission
         assert_eq!(
             call_mutation(
                 &client,
@@ -1155,7 +1147,6 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
         assert_eq!(inbox.text, "approved dingtalk group inbound");
         assert_eq!(inbox.reply_target["chatType"], json!("group"));
 
-        // 5. Enqueue outbox item -> expired sessionWebhook falls back cleanly to DingTalk OpenAPI groupMessages/send
         assert!(
             config_store
                 .channel_outbox_enqueue(
@@ -1198,7 +1189,6 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
         }
         assert!(stub.auth_errors.lock().unwrap().is_empty());
 
-        // 6. Security assertion: zero plaintext clientSecret in SQLite/WAL files
         let mut checked_ops_db = false;
         for entry in std::fs::read_dir(root.canonical_path()).unwrap() {
             let path = entry.unwrap().path();
@@ -1259,7 +1249,6 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
         }
         assert!(checked_ops_db, "must locate application_operations sqlite database");
 
-        // 7. P0 shutdown invariant: cancel Host FIRST while mock Stream WS is STILL ALIVE, assert clean exit within 3s!
         assert!(stub.ws_connected.load(Ordering::SeqCst));
         drop(config_store);
         drop(client);

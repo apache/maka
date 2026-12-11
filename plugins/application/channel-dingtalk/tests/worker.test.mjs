@@ -244,7 +244,6 @@ test('Stream Mode lifecycle: open, ping opaque ACK, callback ACK, inbound, webho
     assert.equal(wsHub.connects.length, 1);
     assert.ok(wsHub.connects[0].url.includes(`ticket=${encodeURIComponent(syntheticTicket)}`));
 
-    // Ping ACK with opaque passthrough
     wsHub.pushText(1, {
       type: 'SYSTEM',
       headers: { topic: 'ping', messageId: 'ping-1' },
@@ -258,7 +257,6 @@ test('Stream Mode lifecycle: open, ping opaque ACK, callback ACK, inbound, webho
       data: '{"opaque":"abc-123"}',
     });
 
-    // Inbound callback ACK + submitInbound
     const webhookUrl = 'https://oapi.dingtalk.com/robot/sendBySession?session=valid';
     wsHub.pushText(1, {
       type: 'CALLBACK',
@@ -287,7 +285,6 @@ test('Stream Mode lifecycle: open, ping opaque ACK, callback ACK, inbound, webho
       data: '{}',
     });
 
-    // 1) Normal reply uses sessionWebhook; 2) Proactive push (no inboxSequence) uses OpenAPI
     outboxQueue.push(
       {
         id: 10,
@@ -401,7 +398,6 @@ test('SYSTEM disconnect reconnects cleanly and fatal auth error stops reconnecti
     await coord.reconcileNow();
     await waitFor(() => wsHub.connects.length === 1);
 
-    // Server requests graceful disconnect -> triggers second connections/open which fails 401 fatal
     wsHub.pushText(1, {
       type: 'SYSTEM',
       headers: { topic: 'disconnect', messageId: 'disc-1' },
@@ -413,7 +409,6 @@ test('SYSTEM disconnect reconnects cleanly and fatal auth error stops reconnecti
     const errStatus = statuses.find((s) => s.status === 'error');
     assert.ok(!errStatus.detail.includes(syntheticSecret));
 
-    // Subsequent reconcileNow must NOT respawn fatal-stopped worker until config/generation changes
     await coord.reconcileNow();
     assert.equal(openCalls, 2);
   } finally {
@@ -554,7 +549,6 @@ test('dedup skips backpressure, pairing_required surfaces errors without blockin
     await waitFor(() => sendCount === 1 && fake.pendingDelays().includes(10_000));
     const pullsBeforeNudge = outboxPulls.length;
 
-    // 1. Inbound backpressure is NOT added to dedup; redelivery succeeds and triggers nudgeOutbox()
     const makeCb = (msgId, text) => ({
       type: 'CALLBACK',
       headers: { topic: '/v1.0/im/bot/messages/get', messageId: `h-${msgId}` },
@@ -571,25 +565,20 @@ test('dedup skips backpressure, pairing_required surfaces errors without blockin
     await waitFor(() => submitCalls.length === 1);
     wsHub.pushText(1, makeCb('msg-bp', 'retry me'));
     await waitFor(() => submitCalls.length === 2);
-    // Third duplicate after accepted IS deduplicated
     wsHub.pushText(1, makeCb('msg-bp', 'retry me'));
 
-    // 2. Inbound accepted MUST NOT wake the 10_000ms outboxBackoffSleeps timer!
     assert.equal(outboxPulls.length, pullsBeforeNudge);
     assert.ok(fake.pendingDelays().includes(10_000));
 
-    // 3. Advancing 10_000ms releases outboxBackoffSleeps and triggers next outbox pull
     fake.advance(10_000);
     await waitFor(() => outboxPulls.length > pullsBeforeNudge);
 
-    // 4. pairing_required failure surfaces diagnostic via onPairingNoticeError (not silently swallowed)
     wsHub.pushText(1, makeCb('msg-pair', 'who am i'));
     await waitFor(() => pairingErrors.length === 1);
     assert.equal(pairingErrors[0].accountId, 'acc-1');
     assert.ok(pairingErrors[0].detail.includes('pairing_notice_failed'));
     assert.equal(submitCalls.filter((x) => x === 'msg-bp').length, 2);
 
-    // 5. Watchdog closes half-open WS after pingWatchdogMs with 1011 ping_timeout
     fake.advance(90_000);
     await waitFor(() => wsHub.closes.some((c) => c.code === 1011 && c.reason === 'ping_timeout'));
   } finally {
@@ -612,7 +601,6 @@ test('P0 shutdown contract: SleepRegistry.close rejects new timers, cleanup is i
   await reg.sleep(5_000);
   assert.equal(fake.pendingCount(), 0);
 
-  // Coordinator cleanup while WS recv is pending + cross-origin testConnection check
   const wsHub = createMockWsHub();
   const runtime = {
     async listWorkerAccounts() {
@@ -679,7 +667,6 @@ test('P0 shutdown contract: SleepRegistry.close rejects new timers, cleanup is i
   await coord.reconcileNow();
   await waitFor(() => wsHub.connects.length === 1);
 
-  // Cross-origin protection: changing apiBaseUrl without explicit secret MUST fail without contacting new host
   const blocked = await coord.testConnection({
     accountId: 'acc-1',
     generation: 1,
@@ -690,7 +677,6 @@ test('P0 shutdown contract: SleepRegistry.close rejects new timers, cleanup is i
   assert.equal(blocked.errorCode, 'secret_required_for_override');
   assert.ok(!fetchedHosts.includes('attacker.example.com'));
 
-  // Explicit draft credential test succeeds and probes stream readiness
   const okRes = await coord.testConnection({
     clientId: syntheticClientId,
     clientSecret: syntheticSecretAlt,
@@ -701,11 +687,94 @@ test('P0 shutdown contract: SleepRegistry.close rejects new timers, cleanup is i
   const worker = coord.getWorker('acc-1');
   assert.ok(worker);
 
-  // Cleanup returns immediately without hanging on pending ws.recv(), and is idempotent
   await coord.cleanup();
   await coord.cleanup();
   assert.equal(coord.activeWorkerCount(), 0);
   assert.equal(worker.isStopped(), true);
   await worker.start();
   assert.equal(worker.isStopped(), true);
+});
+
+test('testConnection fails when openStreamConnection returns api_error or untrusted endpoint', async () => {
+  const wsHub = createMockWsHub();
+  const runtime = {
+    async listWorkerAccounts() {
+      return [];
+    },
+    async readCredential() {
+      return { kind: 'revoked' };
+    },
+    async reportStatus() {
+      return { kind: 'applied' };
+    },
+    async submitInbound() {
+      return { outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox() {
+      return { kind: 'updated', status: 'delivered', attempts: 1 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  let streamMode = 'disabled';
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/v1.0/oauth2/accessToken')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ accessToken: syntheticToken, expireIn: 7200 }),
+        };
+      }
+      if (req.url.endsWith('/v1.0/gateway/connections/open')) {
+        if (streamMode === 'disabled') {
+          return {
+            status: 400,
+            ok: false,
+            headers: {},
+            body: JSON.stringify({
+              code: 'StreamNotEnabled',
+              message: 'Stream mode is not enabled for this app',
+            }),
+          };
+        }
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            endpoint: 'wss://evil.example.com/steal',
+            ticket: syntheticTicket,
+          }),
+        };
+      }
+      return { status: 404, ok: false, headers: {}, body: '{}' };
+    },
+  };
+
+  const coord = new workerMod.DingTalkRuntimeCoordinator(runtime, http, wsHub.client);
+  try {
+    const disabledRes = await coord.testConnection({
+      clientId: syntheticClientId,
+      clientSecret: syntheticSecretAlt,
+    });
+    assert.equal(disabledRes.ok, false);
+    assert.equal(disabledRes.errorCode, 'StreamNotEnabled');
+
+    streamMode = 'hijacked';
+    const ssrfRes = await coord.testConnection({
+      clientId: syntheticClientId,
+      clientSecret: syntheticSecretAlt,
+    });
+    assert.equal(ssrfRes.ok, false);
+    assert.equal(ssrfRes.errorCode, 'protocol');
+  } finally {
+    await coord.cleanup();
+  }
 });

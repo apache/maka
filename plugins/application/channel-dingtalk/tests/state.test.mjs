@@ -158,14 +158,12 @@ test('single-source form validation drives canTestForm and testFormConnection an
   try {
     await store.load(false);
 
-    // New draft without secret cannot test
     store.clientIdDraft.set(syntheticClientId);
     assert.equal(store.canTestForm(), false);
     await store.testFormConnection();
     assert.equal(store.errorKey(), 'error.clientSecretRequired');
     assert.equal(testCalls.length, 0);
 
-    // Invalid custom apiBaseUrl fails both canTestForm and testFormConnection
     store.clientSecretDraft.set(syntheticSecret);
     store.apiBaseUrlDraft.set('http://api.dingtalk.com');
     assert.equal(store.canTestForm(), false);
@@ -173,13 +171,11 @@ test('single-source form validation drives canTestForm and testFormConnection an
     assert.equal(store.errorKey(), 'error.invalidApiBaseUrl');
     assert.equal(testCalls.length, 0);
 
-    // Editing disabled account with blank secret cannot test
     store.startEdit(disabledAcc);
     assert.equal(store.canTestForm(), false);
     await store.testFormConnection();
     assert.equal(store.errorKey(), 'error.clientSecretRequired');
 
-    // Editing enabled account with changed apiBaseUrl and blank secret blocks cross-origin test
     store.startEdit(existing);
     assert.equal(store.canTestForm(), true);
     store.apiBaseUrlDraft.set('https://proxy.other.example');
@@ -188,7 +184,6 @@ test('single-source form validation drives canTestForm and testFormConnection an
     assert.equal(store.errorKey(), 'error.clientSecretRequired');
     assert.equal(testCalls.length, 0);
 
-    // Valid test locks out concurrent invocations via busy() || testing()
     store.apiBaseUrlDraft.set('');
     assert.equal(store.canTestForm(), true);
     const first = store.testFormConnection();

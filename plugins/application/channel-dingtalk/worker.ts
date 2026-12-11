@@ -57,7 +57,7 @@ export interface WorkerAccountRecord {
   installationId: string[];
   providerPackage: string;
   channelKind: string;
-  enabled: boolean;
+  enabled?: boolean;
   config: unknown;
   credentialConfigured: boolean;
   status: string;
@@ -663,9 +663,7 @@ export class DingTalkAccountWorker {
           const dataJson = this.inboundQueue.shift()!;
           try {
             await this.processInboundCallback(dataJson);
-          } catch {
-            // Isolate per-callback errors so one malformed message never breaks Stream drain.
-          }
+          } catch {}
         }
       } finally {
         this.drainingInbound = false;
@@ -1081,29 +1079,16 @@ export class DingTalkRuntimeCoordinator {
         timeoutMs: this.options.httpTimeoutMs,
       });
       await tokenManager.getToken(true);
-
-      let streamReady = false;
-      try {
-        await openStreamConnection(http, apiBaseUrl, clientId, clientSecret, {
-          allowLoopbackHttp: this.options.allowLoopbackHttp,
-          timeoutMs: this.options.httpTimeoutMs,
-          now: () => this.timers.now(),
-        });
-        streamReady = true;
-      } catch (streamError) {
-        if (
-          streamError instanceof DingTalkProtocolError &&
-          streamError.kind === 'auth_error' &&
-          !streamError.retryable
-        ) {
-          throw streamError;
-        }
-      }
+      await openStreamConnection(http, apiBaseUrl, clientId, clientSecret, {
+        allowLoopbackHttp: this.options.allowLoopbackHttp,
+        timeoutMs: this.options.httpTimeoutMs,
+        now: () => this.timers.now(),
+      });
 
       return {
         ok: true,
         apiBaseUrl,
-        streamReady,
+        streamReady: true,
       };
     } catch (error) {
       return {
@@ -1187,9 +1172,7 @@ export class DingTalkRuntimeCoordinator {
     while (!this.closed) {
       try {
         await this.reconcileNow();
-      } catch {
-        // Retry on next reconcile interval.
-      }
+      } catch {}
       if (this.closed) return;
       await this.loopSleeps.sleep(this.options.reconcileIntervalMs);
     }

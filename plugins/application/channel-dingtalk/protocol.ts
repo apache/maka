@@ -60,14 +60,9 @@ const FATAL_AUTH_CODES = new Set([
   '43004',
 ]);
 
-const RETRYABLE_API_CODES = new Set([
-  'ServiceUnavailable',
-  'Throttling',
-  'TooManyRequests',
-  'InternalError',
-  '88',
-  '90018',
-]);
+const RATE_LIMIT_CODES = new Set(['Throttling', 'TooManyRequests', '88', '90018']);
+
+const RETRYABLE_API_CODES = new Set(['ServiceUnavailable', 'InternalError']);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
@@ -225,10 +220,20 @@ function isBlockedIpv4(ip: string): boolean {
   );
 }
 
+function isOfficialDingTalkHost(host: string): boolean {
+  const h = stripHost(host);
+  if (!h || h.startsWith('.') || h.includes('..')) return false;
+  return h.endsWith('.dingtalk.com') && h.length > '.dingtalk.com'.length;
+}
+
 function isBlockedIpv6(host: string): boolean {
   const h = stripHost(host);
   if (!h.includes(':')) return false;
   if (h === '::' || h === '::1') return true;
+  // WHATWG URL canonicalizes IPv4-compatible ([::127.0.0.1] -> ::7f00:1) and NAT64 ([64:ff9b::127.0.0.1]).
+  if (/^::(?:\d+\.\d+\.\d+\.\d+|[0-9a-f]{1,4}:[0-9a-f]{1,4})$/.test(h)) return true;
+  if (/^64:ff9b(?::1)?:/.test(h)) return true;
+  if (/^100::/.test(h)) return true;
   if (h.startsWith('::ffff:')) {
     const mapped = h.slice('::ffff:'.length);
     if (mapped.includes('.')) return isBlockedIpv4(mapped);
@@ -249,14 +254,19 @@ function isBlockedIpv6(host: string): boolean {
 
 function assertSafeHost(host: string, allowLoopback: boolean, label: string): void {
   const normalized = stripHost(host);
-  if (!normalized) {
-    throw new DingTalkProtocolError('invalid_config', `${label} must include a hostname`);
+  if (!normalized || normalized.startsWith('.') || normalized.includes('..')) {
+    throw new DingTalkProtocolError('invalid_config', `${label} must include a valid hostname`);
   }
   if (allowLoopback && isLoopbackHost(normalized)) return;
-  if (isLoopbackHost(normalized) || isBlockedIpv4(normalized) || isBlockedIpv6(normalized)) {
+  if (
+    isLoopbackHost(normalized) ||
+    isBlockedIpv4(normalized) ||
+    isBlockedIpv6(normalized) ||
+    normalized.includes(':')
+  ) {
     throw new DingTalkProtocolError(
       'invalid_config',
-      `${label} cannot target private, link-local, or loopback addresses`,
+      `${label} cannot target private, link-local, loopback, or bare IPv6 addresses`,
     );
   }
 }
@@ -298,6 +308,7 @@ export function normalizeApiBaseUrl(raw?: string | null, options?: UrlValidation
 export function buildStreamWsUrl(
   endpoint: string,
   ticket: string,
+  apiBaseUrl: string = DINGTALK_DEFAULT_API_BASE_URL,
   options?: UrlValidationOptions,
 ): string {
   const cleanEndpoint = endpoint.trim();
@@ -307,24 +318,50 @@ export function buildStreamWsUrl(
   }
 
   let parsed: URL;
+  let baseParsed: URL;
   try {
     parsed = new URL(cleanEndpoint);
+    baseParsed = new URL(apiBaseUrl);
   } catch {
     throw new DingTalkProtocolError('protocol', 'Stream endpoint is not a valid WebSocket URL');
   }
-  if (parsed.username || parsed.password) {
-    throw new DingTalkProtocolError('protocol', 'Stream endpoint cannot contain credentials');
+  if (parsed.username || parsed.password || parsed.hash) {
+    throw new DingTalkProtocolError(
+      'protocol',
+      'Stream endpoint cannot contain credentials or fragments',
+    );
   }
   const allowLoopback = options?.allowLoopbackHttp === true;
+  const wsHost = stripHost(parsed.hostname);
+  const baseHost = stripHost(baseParsed.hostname);
+
   if (parsed.protocol === 'ws:') {
-    if (!allowLoopback || !isLoopbackHost(parsed.hostname)) {
+    if (!allowLoopback || !isLoopbackHost(wsHost)) {
       throw new DingTalkProtocolError('protocol', 'Stream endpoint must use wss://');
     }
   } else if (parsed.protocol !== 'wss:') {
     throw new DingTalkProtocolError('protocol', 'Stream endpoint must use wss://');
   }
 
-  assertSafeHost(parsed.hostname, allowLoopback, 'Stream endpoint');
+  assertSafeHost(wsHost, allowLoopback, 'Stream endpoint');
+
+  // Bind returned Stream endpoint to official DingTalk host (default 443) or configured proxy host.
+  const isOfficialStreamTarget =
+    parsed.protocol === 'wss:' && parsed.port === '' && isOfficialDingTalkHost(wsHost);
+  if (isOfficialDingTalkHost(baseHost)) {
+    if (!isOfficialStreamTarget) {
+      throw new DingTalkProtocolError(
+        'protocol',
+        'Stream endpoint must target an official DingTalk wss:// host on default port',
+      );
+    }
+  } else if (wsHost !== baseHost && !isOfficialStreamTarget) {
+    throw new DingTalkProtocolError(
+      'protocol',
+      'Stream endpoint host does not match configured API base URL or official DingTalk domain',
+    );
+  }
+
   parsed.searchParams.set('ticket', cleanTicket);
   return parsed.toString();
 }
@@ -364,10 +401,7 @@ export function isTrustedSessionWebhookUrl(
   }
 
   if (parsed.origin === baseParsed.origin) return true;
-  if (
-    parsed.protocol === 'https:' &&
-    (host === 'oapi.dingtalk.com' || host === 'api.dingtalk.com' || host.endsWith('.dingtalk.com'))
-  ) {
+  if (parsed.protocol === 'https:' && parsed.port === '' && isOfficialDingTalkHost(host)) {
     return true;
   }
   return false;
@@ -495,6 +529,25 @@ function parseJsonBody(body: string): Record<string, unknown> | null {
   }
 }
 
+function hasApiErrorBody(parsed: Record<string, unknown> | null): boolean {
+  if (!parsed) return false;
+  if (typeof parsed.code === 'string') {
+    const trimmed = parsed.code.trim();
+    if (trimmed !== '' && trimmed !== '0') return true;
+  }
+  if (typeof parsed.code === 'number' && Number.isFinite(parsed.code) && parsed.code !== 0) {
+    return true;
+  }
+  if (
+    typeof parsed.errcode === 'number' &&
+    Number.isFinite(parsed.errcode) &&
+    parsed.errcode !== 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function extractApiError(
   parsed: Record<string, unknown> | null,
   status: number,
@@ -542,7 +595,7 @@ function classifyHttpError(
 ): DingTalkProtocolError {
   const parsed = parseJsonBody(res.body);
   const { code, message } = extractApiError(parsed, res.status);
-  if (res.status === 429) {
+  if (res.status === 429 || (code && RATE_LIMIT_CODES.has(code))) {
     const retryAfterMs = parseRetryAfterMs(res.headers, now) ?? DEFAULT_RATE_LIMIT_DELAY_MS;
     return new DingTalkProtocolError('rate_limited', `DingTalk rate limited: ${message}`, {
       code,
@@ -671,7 +724,7 @@ export class AccessTokenManager {
         retryable: true,
       });
     }
-    if (typeof parsed.code === 'string' && parsed.code.trim()) {
+    if (hasApiErrorBody(parsed)) {
       throw classifyHttpError({ ...res, status: 400, ok: false }, 'credential', this.now());
     }
 
@@ -737,7 +790,7 @@ export async function openStreamConnection(
       { retryable: true },
     );
   }
-  if (typeof parsed.code === 'string' && parsed.code.trim()) {
+  if (hasApiErrorBody(parsed)) {
     throw classifyHttpError({ ...res, status: 400, ok: false }, 'credential', now);
   }
 
@@ -750,7 +803,7 @@ export async function openStreamConnection(
       { retryable: true },
     );
   }
-  const wsUrl = buildStreamWsUrl(endpoint, ticket, options);
+  const wsUrl = buildStreamWsUrl(endpoint, ticket, apiBaseUrl, options);
   return { endpoint, ticket, wsUrl };
 }
 
@@ -1036,13 +1089,13 @@ export async function sendDingTalkTextChunk(
     now?: () => number;
   },
 ): Promise<DeliveryTransport> {
-  const now = options?.now ? options.now() : Date.now();
+  const getNow = () => (options?.now ? options.now() : Date.now());
   const canTryWebhook =
     !options?.preferOpenApi &&
     Boolean(replyTarget.sessionWebhook) &&
     isTrustedSessionWebhookUrl(replyTarget.sessionWebhook!, apiBaseUrl, options) &&
     (replyTarget.sessionWebhookExpiredTime === undefined ||
-      now < replyTarget.sessionWebhookExpiredTime - SESSION_WEBHOOK_EXPIRY_MARGIN_MS);
+      getNow() < replyTarget.sessionWebhookExpiredTime - SESSION_WEBHOOK_EXPIRY_MARGIN_MS);
 
   if (canTryWebhook) {
     let res: HttpFetchResponse;
@@ -1069,7 +1122,7 @@ export async function sendDingTalkTextChunk(
     }
 
     if (res.status === 429) {
-      const retryAfterMs = parseRetryAfterMs(res.headers, now) ?? DEFAULT_RATE_LIMIT_DELAY_MS;
+      const retryAfterMs = parseRetryAfterMs(res.headers, getNow()) ?? DEFAULT_RATE_LIMIT_DELAY_MS;
       throw new DingTalkProtocolError('rate_limited', 'DingTalk sessionWebhook rate limited', {
         status: 429,
         retryable: true,
@@ -1080,11 +1133,19 @@ export async function sendDingTalkTextChunk(
       const parsed = parseJsonBody(res.body);
       const errcode = typeof parsed?.errcode === 'number' ? parsed.errcode : 0;
       if (errcode === 0) return 'webhook';
-      // Webhook expired or rejected at application layer: fall back to OpenAPI.
+      if (RATE_LIMIT_CODES.has(String(errcode))) {
+        const retryAfterMs =
+          parseRetryAfterMs(res.headers, getNow()) ?? DEFAULT_RATE_LIMIT_DELAY_MS;
+        throw new DingTalkProtocolError('rate_limited', 'DingTalk sessionWebhook rate limited', {
+          code: String(errcode),
+          status: res.status,
+          retryable: true,
+          retryAfterMs,
+        });
+      }
     } else if (res.status >= 500 || res.status === 408) {
-      throw classifyHttpError(res, 'token_api', now);
+      throw classifyHttpError(res, 'token_api', getNow());
     }
-    // HTTP 400/401/403/404/410 on sessionWebhook: fall back to OpenAPI.
   }
 
   const robotCode = replyTarget.robotCode || clientId;
@@ -1132,7 +1193,7 @@ export async function sendDingTalkTextChunk(
 
     const parsed = parseJsonBody(res.body);
     if (!res.ok) {
-      const err = classifyHttpError(res, 'token_api', now);
+      const err = classifyHttpError(res, 'token_api', getNow());
       if (err.kind === 'token_expired' && attempt === 0) {
         tokenManager.invalidate();
         continue;
@@ -1140,8 +1201,8 @@ export async function sendDingTalkTextChunk(
       throw err;
     }
 
-    if (typeof parsed?.code === 'string' && parsed.code.trim()) {
-      const err = classifyHttpError({ ...res, status: 400, ok: false }, 'token_api', now);
+    if (hasApiErrorBody(parsed)) {
+      const err = classifyHttpError({ ...res, status: 400, ok: false }, 'token_api', getNow());
       if (err.kind === 'token_expired' && attempt === 0) {
         tokenManager.invalidate();
         continue;
