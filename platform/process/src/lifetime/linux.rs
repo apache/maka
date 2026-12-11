@@ -63,6 +63,10 @@ pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
         expected_origin,
         origin,
         |current, expected| current.boot_id.eq_ignore_ascii_case(&expected.boot_id),
+        |current, expected| {
+            current.pid_namespace_device == expected.pid_namespace_device
+                && current.pid_namespace_inode == expected.pid_namespace_inode
+        },
         || inspect(identity.pid, *start_ticks),
     )
 }

@@ -55,6 +55,7 @@ pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
         boot_session_uuid,
         boot_session,
         |current, expected| current.eq_ignore_ascii_case(expected),
+        |_, _| true,
         || inspect(identity.pid, (*start_seconds, *start_microseconds)),
     )
 }

@@ -134,12 +134,13 @@ fn observe_in_origin<T: Eq>(
     expected: &T,
     mut read: impl FnMut() -> io::Result<T>,
     same_boot: impl Fn(&T, &T) -> bool,
+    same_namespace: impl Fn(&T, &T) -> bool,
     inspect: impl FnOnce() -> io::Result<Status>,
 ) -> io::Result<Status> {
     let current = read()?;
     let result = if !same_boot(&current, expected) {
         Ok(Status::Gone)
-    } else if current != *expected {
+    } else if !same_namespace(&current, expected) {
         return Err(unobservable(
             "process identity belongs to another PID namespace",
         ));
@@ -242,6 +243,7 @@ mod tests {
                 &1,
                 || Ok(reads.next().unwrap()),
                 PartialEq::eq,
+                |_, _| true,
                 || { panic!("a PID from a different boot must not be inspected") }
             )
             .is_err()
@@ -252,6 +254,7 @@ mod tests {
                 &1,
                 || Ok(reads.next().unwrap()),
                 PartialEq::eq,
+                |_, _| true,
                 || Ok(Status::Gone),
             )
             .is_err()
@@ -265,6 +268,25 @@ mod tests {
             observe(&identity).unwrap(),
             ProcessObservation::Alive
         ));
+        match &mut identity.instance {
+            Instance::Linux { origin, .. } => {
+                origin.boot_id = origin.boot_id.to_ascii_uppercase();
+                assert!(matches!(
+                    observe(&identity).unwrap(),
+                    ProcessObservation::Alive
+                ));
+            }
+            Instance::MacOs {
+                boot_session_uuid, ..
+            } => {
+                *boot_session_uuid = boot_session_uuid.to_ascii_lowercase();
+                assert!(matches!(
+                    observe(&identity).unwrap(),
+                    ProcessObservation::Alive
+                ));
+            }
+            Instance::Windows { .. } => {}
+        }
         match &mut identity.instance {
             Instance::Linux { start_ticks, .. } => *start_ticks ^= 1,
             Instance::MacOs { start_seconds, .. } => *start_seconds ^= 1,
