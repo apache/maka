@@ -20,6 +20,7 @@
 use std::{
     ffi::c_void,
     io,
+    marker::PhantomData,
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::ExitStatusExt,
@@ -46,22 +47,29 @@ struct WaitContext {
     tx: Mutex<Option<oneshot::Sender<()>>>,
 }
 
-struct WaitGuard {
+struct WaitGuard<'a> {
     wait_handle: HANDLE,
     ctx: *mut WaitContext,
+    _process: PhantomData<&'a OwnedHandle>,
 }
 
 // SAFETY: `wait_handle` is a thread-agnostic Win32 wait registration handle
-// unregistered via `UnregisterWaitEx`, and `ctx` owns a `Send + Sync`
-// `WaitContext` freed only after `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)`.
-unsafe impl Send for WaitGuard {}
+// unregistered via `UnregisterWaitEx`, `ctx` owns a `Send + Sync`
+// `WaitContext` freed only after `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)`,
+// and `_process` borrows `&'a OwnedHandle` which is `Sync`.
+unsafe impl Send for WaitGuard<'_> {}
 
-impl Drop for WaitGuard {
+impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: `wait_handle` was registered by `RegisterWaitForSingleObject`
         // and is unregistered once here. Passing `INVALID_HANDLE_VALUE` blocks
         // until any in-flight callback returns, so freeing `ctx` is race-free.
         let ok = unsafe { UnregisterWaitEx(self.wait_handle, INVALID_HANDLE_VALUE) };
+        debug_assert!(
+            ok != 0,
+            "UnregisterWaitEx failed: {}",
+            io::Error::last_os_error()
+        );
         if ok != 0 {
             // SAFETY: `ctx` came from `Box::into_raw` and no callback can run again.
             unsafe {
@@ -80,15 +88,17 @@ unsafe extern "system" fn wait_callback(context: *mut c_void, _timed_out: bool) 
     }
 }
 
-fn register_wait(process: &OwnedHandle) -> io::Result<(WaitGuard, oneshot::Receiver<()>)> {
+fn register_wait<'a>(
+    process: &'a OwnedHandle,
+) -> io::Result<(WaitGuard<'a>, oneshot::Receiver<()>)> {
     let (tx, rx) = oneshot::channel();
     let ctx = Box::into_raw(Box::new(WaitContext {
         tx: Mutex::new(Some(tx)),
     }));
     let mut wait_handle: HANDLE = ptr::null_mut();
-    // SAFETY: `process` outlives the returned `WaitGuard` (caller borrows `&OwnedHandle`
-    // across `.await`), `wait_callback` matches `WAITORTIMERCALLBACK`, and `ctx` is freed
-    // either immediately on registration failure or after `UnregisterWaitEx` in `Drop`.
+    // SAFETY: `WaitGuard<'a>` ties the registration lifetime to `process`,
+    // `wait_callback` matches `WAITORTIMERCALLBACK`, and `ctx` is freed either
+    // immediately on registration failure or after `UnregisterWaitEx` in `Drop`.
     let registered = unsafe {
         RegisterWaitForSingleObject(
             &mut wait_handle,
@@ -107,18 +117,26 @@ fn register_wait(process: &OwnedHandle) -> io::Result<(WaitGuard, oneshot::Recei
         }
         return Err(err);
     }
-    Ok((WaitGuard { wait_handle, ctx }, rx))
+    Ok((
+        WaitGuard {
+            wait_handle,
+            ctx,
+            _process: PhantomData,
+        },
+        rx,
+    ))
 }
 
 pub(crate) async fn wait_process(process: &OwnedHandle) -> io::Result<ExitStatus> {
-    loop {
-        if let Some(status) = try_wait_process(process)? {
-            return Ok(status);
-        }
-        let (guard, rx) = register_wait(process)?;
-        let _ = rx.await;
-        drop(guard);
+    if let Some(status) = try_wait_process(process)? {
+        return Ok(status);
     }
+    let (guard, rx) = register_wait(process)?;
+    let waited = rx.await;
+    drop(guard);
+    waited.map_err(|_| io::Error::other("process wait notification dropped"))?;
+    try_wait_process(process)?
+        .ok_or_else(|| io::Error::other("process handle signaled without exit status"))
 }
 
 pub(crate) fn try_wait_process(process: &OwnedHandle) -> io::Result<Option<ExitStatus>> {
@@ -171,7 +189,7 @@ mod tests {
 
     fn spawn_blocking_child() -> std::process::Child {
         Command::new("cmd.exe")
-            .args(["/C", "more"])
+            .args(["/d", "/c", "more"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -182,7 +200,7 @@ mod tests {
     #[tokio::test]
     async fn wait_process_returns_exit_code_and_is_send() {
         let mut child = Command::new("cmd.exe")
-            .args(["/C", "exit", "42"])
+            .args(["/d", "/c", "exit", "42"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
