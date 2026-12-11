@@ -540,7 +540,7 @@ async fn verify_v5_default_host_name_repair() {
     tokio::task::spawn_blocking(move || {
         let conn = rusqlite::Connection::open(db_path).unwrap();
         let deleted = conn
-            .execute("DELETE FROM _sqlx_migrations WHERE version >= 6", [])
+            .execute("DELETE FROM _sqlx_migrations WHERE version = 6", [])
             .unwrap();
         assert_eq!(
             deleted, 1,
