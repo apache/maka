@@ -107,12 +107,7 @@ import {
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
-import {
-  ConversationSkeleton,
-  PaneSkeleton,
-  SettingsSkeleton,
-  SidebarListSkeleton,
-} from './Loading';
+import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
 import { Icon } from './Icon';
 import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
@@ -2596,19 +2591,14 @@ function App(
             <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
               {(owner) => {
                 const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
-                return owner().runtime.renderView(
-                  configuration.preview,
-                  conversationPreviewView,
-                  {
-                    shell: isLocalOwner ? localNavShell : shell,
-                    surface: 'pane' as const,
-                    docked,
-                    attach(handle) {
-                      if (preview() !== handle) preview.set(handle);
-                    },
+                return owner().runtime.renderView(configuration.preview, conversationPreviewView, {
+                  shell: isLocalOwner ? localNavShell : shell,
+                  surface: 'pane' as const,
+                  docked,
+                  attach(handle) {
+                    if (preview() !== handle) preview.set(handle);
                   },
-                  { loading: () => <PaneSkeleton /> },
-                );
+                });
               }}
             </Each>
           )}

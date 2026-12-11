@@ -687,7 +687,6 @@ export interface UiRuntime<Element = unknown> {
   renderStage(
     contribution: UiContributionRef,
     props: Omit<StageViewProps<unknown, Element>, 'context' | 'runtime'>,
-    options?: UiViewRenderOptions<Element>,
   ): Element;
   searchStage(
     contribution: UiContributionRef,

@@ -65,7 +65,6 @@ import type {
   UiSystemMetrics,
   UiSystemMetricsSnapshot,
   UiViewContract,
-  UiViewRenderOptions,
 } from '../../../../../packages/plugin-sdk/src/workbench.js';
 import type {
   StageOpenOptions,
@@ -1007,9 +1006,8 @@ export function createPlugins(
     renderStage(
       reference: UiContributionRef,
       stage: Omit<StageViewProps<unknown, JSX.Element>, 'context' | 'runtime'>,
-      options?: UiViewRenderOptions<JSX.Element>,
     ) {
-      return renderContribution(manager, reference, { sessionId: stage.sessionId, stage }, options);
+      return renderContribution(manager, reference, { sessionId: stage.sessionId, stage });
     },
     async searchStage(
       reference: UiContributionRef,

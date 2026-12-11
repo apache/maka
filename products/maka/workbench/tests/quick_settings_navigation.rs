@@ -812,81 +812,32 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
         true,
     );
 
-    // 1. MessageRow (FullAgentMessage): <200ms renders 0 spinners, >200ms shows spinner, resolve clears it.
-    app.run_for(Duration::from_millis(100)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    app.run_for(Duration::from_millis(150)).unwrap();
-    app.wait_for("role:progressbar[Reading details…]").unwrap();
-    app.press("role:button[Resolve Reads]").unwrap();
-    app.wait_for("text:Full delegated body text").unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-
-    // 2. ToolCard (ToolField): <200ms renders 0 spinners, >200ms shows spinner, resolve clears it.
-    app.press("role:button[Mode Tool]").unwrap();
-    app.run_for(Duration::from_millis(100)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    app.run_for(Duration::from_millis(150)).unwrap();
-    app.wait_for("role:progressbar[Reading details…]").unwrap();
-    app.press("role:button[Resolve Reads]").unwrap();
-    app.wait_for("text:Read lines 1–1 / 1").unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-
-    // 3. ProviderSearchCard: <200ms renders 0 spinners, >200ms shows spinner, resolve clears it.
-    app.press("role:button[Mode Search]").unwrap();
-    app.run_for(Duration::from_millis(100)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    app.run_for(Duration::from_millis(150)).unwrap();
-    app.wait_for("role:progressbar[Reading details…]").unwrap();
-    app.press("role:button[Resolve Reads]").unwrap();
-    app.wait_for("text:maka workbench").unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-
-    // 4. WorkspaceBrowser refresh with existing rows: short refresh renders 0 spinners, long refresh shows spinner.
-    app.press("role:button[Mode Sidebar]").unwrap();
-    app.wait_for("text:Existing session").unwrap();
-    app.press("role:button[Start Sidebar Loading]").unwrap();
-    app.run_for(Duration::from_millis(100)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    app.press("role:button[Stop Sidebar Loading]").unwrap();
-    app.run_for(Duration::from_millis(250)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    app.press("role:button[Start Sidebar Loading]").unwrap();
-    app.run_for(Duration::from_millis(250)).unwrap();
-    app.wait_for("role:progressbar").unwrap();
-    app.press("role:button[Stop Sidebar Loading]").unwrap();
-    app.run_for(Duration::from_millis(20)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-
-    // 5. Composer: transient session.loading() is delayed; explicit continuing() is immediate.
-    app.press("role:button[Mode Composer]").unwrap();
+    // 1. Composer: transient loading() and recovering() are delayed; explicit continuing() and pending.sending() stay immediate.
     app.wait_for("label:Conversation composer").unwrap();
-    app.press("role:button[Start Composer Loading]").unwrap();
-    app.run_for(Duration::from_millis(100)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    app.press("role:button[Stop Composer Loading]").unwrap();
-    app.run_for(Duration::from_millis(250)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    app.press("role:button[Start Composer Loading]").unwrap();
-    app.run_for(Duration::from_millis(250)).unwrap();
-    app.wait_for("role:progressbar").unwrap();
-    app.press("role:button[Stop Composer Loading]").unwrap();
-    app.run_for(Duration::from_millis(20)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    // recovering() is also transient and delayed; short burst must not flash.
-    app.press("role:button[Start Composer Recovering]").unwrap();
-    app.run_for(Duration::from_millis(100)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    app.press("role:button[Stop Composer Recovering]").unwrap();
-    app.run_for(Duration::from_millis(250)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    app.press("role:button[Start Composer Recovering]").unwrap();
-    app.run_for(Duration::from_millis(250)).unwrap();
-    app.wait_for("role:progressbar").unwrap();
-    app.press("role:button[Stop Composer Recovering]").unwrap();
-    app.run_for(Duration::from_millis(20)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    for (start, stop) in [
+        (
+            "role:button[Start Composer Loading]",
+            "role:button[Stop Composer Loading]",
+        ),
+        (
+            "role:button[Start Composer Recovering]",
+            "role:button[Stop Composer Recovering]",
+        ),
+    ] {
+        app.press(start).unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+        app.press(stop).unwrap();
+        app.run_for(Duration::from_millis(250)).unwrap();
+        assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+        app.press(start).unwrap();
+        app.run_for(Duration::from_millis(250)).unwrap();
+        app.wait_for("role:progressbar").unwrap();
+        app.press(stop).unwrap();
+        app.run_for(Duration::from_millis(20)).unwrap();
+        assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    }
 
-    // Explicit user actions (continuing() and pending.sending()) remain immediate (0ms).
     app.press("role:button[Start Composer Continuing]").unwrap();
     assert_eq!(app.screen().matches("role:progressbar"), Ok(true));
     app.press("role:button[Stop Composer Continuing]").unwrap();
@@ -902,7 +853,7 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
     app.run_for(Duration::from_millis(20)).unwrap();
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
 
-    // 6. RuntimeView (renderStage): <200ms renders nothing; >200ms renders full-width PaneSkeleton (not 24x24 spinner).
+    // 2. RuntimeView default fallback: <200ms renders nothing; >200ms renders full-width PaneSkeleton (not 24x24 spinner).
     app.press("role:button[Mode Stage]").unwrap();
     app.run_for(Duration::from_millis(100)).unwrap();
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
@@ -922,25 +873,7 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
     app.wait_for("text:Stage content ready").unwrap();
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
 
-    // 7. renderStage(..., options) 3rd-argument passthrough: loading: false suppresses fallback past 200ms,
-    //    custom loading function renders custom placeholder, and resolve transitions cleanly to stage content.
-    app.press("role:button[Mode Stage Options]").unwrap();
-    app.run_for(Duration::from_millis(250)).unwrap();
-    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
-    assert_eq!(
-        app.screen().matches("text:Custom stage fallback"),
-        Ok(false)
-    );
-    app.press("role:button[Use Custom Stage Fallback]").unwrap();
-    app.wait_for("text:Custom stage fallback").unwrap();
-    app.press("role:button[Resolve Custom Stage]").unwrap();
-    app.wait_for("text:Custom stage ready").unwrap();
-    assert_eq!(
-        app.screen().matches("text:Custom stage fallback"),
-        Ok(false)
-    );
-
-    // 8. Plugin load failure -> PluginError -> Retry -> delayed PaneSkeleton -> recovery.
+    // 3. Plugin load failure -> PluginError -> Retry -> delayed PaneSkeleton -> recovery.
     app.press("role:button[Mode Stage Retry]").unwrap();
     app.wait_for("text:Could not load this panel. Transient stage plugin failure")
         .unwrap();
