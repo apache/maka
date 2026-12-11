@@ -1017,7 +1017,7 @@ export function RoomMembersModal(props: {
         ).reply,
       );
       pendingRoleSessions.delete(role.slug);
-      rememberUsedRole(role.slug);
+      rememberUsedRole(role.slug, props.host.rootId);
       await props.onChanged();
     } catch (reason) {
       error.set(reason instanceof Error ? reason.message : String(reason));

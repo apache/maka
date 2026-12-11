@@ -123,8 +123,9 @@ import logo from '../../../../products/maka/workbench/app/assets/maka.png';
 
 let nextComposerToastOwner = 1;
 
-export function Composer(props: ComposerViewInput<JSX.Element>) {
+export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: string }) {
   const completion = createComposerCompletion({
+    rootId: props.rootId,
     session: props.session,
     pending: () => props.pending?.() ?? null,
     commands: props.commands,

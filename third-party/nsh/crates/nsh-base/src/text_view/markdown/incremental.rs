@@ -92,13 +92,16 @@
 //! so no block is kept for the next text: a text read with plugins is read
 //! from its start every time, in parts when it is long.
 
-use std::{borrow::Cow, ops::Deref, rc::Rc};
+use std::{
+    ops::{Deref, Range},
+    sync::Arc,
+};
 
 use markdown::mdast::Node;
 use nsh_core::element::SharedString;
 
 use super::{
-    Converter, Tree,
+    Converter, Projection, Tree,
     container::{fence_closes, is_blank_line},
     is_element, latex, matching_close, parse_whole_in,
     streaming::{blank_lines, repair_tail},
@@ -115,11 +118,11 @@ use crate::text_view::{
 /// allocation are equal without their content being compared, which is what
 /// keeps the comparisons of a growing document from growing with it.
 #[derive(Debug, Clone)]
-pub(crate) struct SharedBlock(Rc<Block>);
+pub(crate) struct SharedBlock(Arc<Block>);
 
 impl SharedBlock {
     fn new(block: Block) -> Self {
-        Self(Rc::new(block))
+        Self(Arc::new(block))
     }
 }
 
@@ -133,7 +136,7 @@ impl Deref for SharedBlock {
 
 impl PartialEq for SharedBlock {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
     }
 }
 
@@ -145,6 +148,7 @@ pub(crate) struct Parsed {
     pub(crate) blocks: Vec<SharedBlock>,
     /// The footnotes the blocks refer to.
     pub(crate) footnotes: Vec<Footnote>,
+    rows: Vec<Vec<Range<u64>>>,
 }
 
 impl Parsed {
@@ -162,7 +166,7 @@ impl Parsed {
             blocks: self
                 .blocks
                 .into_iter()
-                .map(|b| Rc::try_unwrap(b.0).unwrap_or_else(|b| Block::clone(&b)))
+                .map(|b| Arc::try_unwrap(b.0).unwrap_or_else(|b| Block::clone(&b)))
                 .collect(),
             footnotes: self.footnotes,
         }
@@ -174,6 +178,7 @@ impl From<Document> for Parsed {
         Self {
             blocks: document.blocks.into_iter().map(SharedBlock::new).collect(),
             footnotes: document.footnotes,
+            rows: Vec::new(),
         }
     }
 }
@@ -383,6 +388,7 @@ impl Coupling {
 /// The part of a text that is final.
 #[derive(Default)]
 struct Prefix {
+    mapped: bool,
     /// Where it ends in the text.
     end: usize,
     /// Where it ends in the text as parsed (`super::prepare`), and how
@@ -392,6 +398,7 @@ struct Prefix {
     lines: usize,
     /// Its blocks.
     blocks: Vec<SharedBlock>,
+    rows: Vec<Vec<Range<u64>>>,
     /// The anchors of its headings.
     slugger: Slugger,
     /// The text holds what needs all of it read on every change (a
@@ -417,14 +424,53 @@ impl Incremental {
     /// [`Self::parse`], a long text read `step` bytes of lines at a time.
     /// It is one conversion for plugins, whatever parts it is read in.
     fn parse_in_steps(&mut self, parser: &Parser, source: &SharedString, step: usize) -> Parsed {
+        self.read(parser, source, step, false)
+    }
+
+    pub(in crate::text_view) fn project(
+        &mut self,
+        parser: &Parser,
+        source: &SharedString,
+    ) -> Projection {
+        if !incremental(parser) || !parser.plugins.is_empty() || source.contains('\r') {
+            self.clear();
+            return parser.markdown_projection(source);
+        }
+        let mut parsed = self.read(parser, source, STEP, true);
+        let rows = std::mem::take(&mut parsed.rows).into();
+        Projection {
+            document: parsed.into_document(),
+            raw_len: source.len() as u64,
+            rows,
+            ..Projection::default()
+        }
+    }
+
+    fn read(
+        &mut self,
+        parser: &Parser,
+        source: &SharedString,
+        step: usize,
+        mapped: bool,
+    ) -> Parsed {
         let conversion = ConversionId::next();
+        let whole_read = |source: &str| {
+            if !mapped {
+                return parse_whole_in(parser, source, conversion).into();
+            }
+            let projection = super::project_in(parser, source, true, conversion);
+            Parsed {
+                rows: projection.rows.to_vec(),
+                ..projection.document.into()
+            }
+        };
         // What it keeps is of the last text only.
         let edit = self.edit.take();
-        if !incremental(parser) {
+        if !mapped && !incremental(parser) {
             self.clear();
-            return parse_whole_in(parser, source, conversion).into();
+            return whole_read(source);
         }
-        let text = if source.contains('\r') {
+        let text = if !mapped && source.contains('\r') {
             source.replace("\r\n", "\n").replace('\r', "\n").into()
         } else {
             source.clone()
@@ -434,6 +480,7 @@ impl Incremental {
         // plugins is read from its start every time, a long one in parts.
         let grew = parser.plugins.is_empty()
             && self.parser.as_ref().is_some_and(|p| same(p, parser))
+            && self.prefix.mapped == mapped
             && text.starts_with(self.text.as_str());
         // Private characters are stripped from values only when a parse inserted
         // CJK or autolink markers. Whether that flag is on must not depend on
@@ -446,16 +493,17 @@ impl Incremental {
             // monotone in append-only growth, so the text chain and the
             // scan state stay: the next append scans only what was added.
             // The parse state itself may not be reused either way.
-            self.prefix = Prefix::default();
+            self.prefix = Prefix::new(mapped);
             self.edit = None;
             self.parser = Some(parser.clone());
             self.text = text.clone();
-            return parse_whole_in(parser, &text, conversion).into();
+            return whole_read(&text);
         }
         // A text read whole last time (it defines a link or a footnote):
         // only the blocks around what changed are read (`Edit`), more text
         // at its end as a change there.
-        if parser.plugins.is_empty()
+        if !mapped
+            && parser.plugins.is_empty()
             && self.parser.as_ref().is_some_and(|p| same(p, parser))
             && let Some(edit) = &edit
             && let Some((parsed, next)) = edit.apply(parser, conversion, text.as_str())
@@ -472,7 +520,7 @@ impl Incremental {
             self.text.len()
         } else {
             self.parser = Some(parser.clone());
-            self.prefix = Prefix::default();
+            self.prefix = Prefix::new(mapped);
             0
         };
         self.text = text;
@@ -485,7 +533,7 @@ impl Incremental {
         // again, which keeps what the next change needs (`Edit`): a text
         // read whole without it would have every append after it read whole.
         if self.prefix.whole {
-            self.prefix = Prefix::default();
+            self.prefix = Prefix::new(mapped);
         }
         self.prefix
             .advance(parser, conversion, &self.text, whole, read, step);
@@ -493,7 +541,7 @@ impl Incremental {
             self.edit = self.prefix.edit.take();
             return parsed;
         }
-        parse_whole_in(parser, &self.text, conversion).into()
+        whole_read(&self.text)
     }
 
     /// Forgets the text: the next one is read whole.
@@ -849,6 +897,7 @@ struct CodePrefix {
     source: String,
     /// The block with an empty body, converted from the opening line.
     block: Block,
+    body_start: usize,
     marker: u8,
     fence: usize,
     indent: usize,
@@ -866,7 +915,7 @@ enum CodeRead {
     NoFence,
     /// A strict fenced block, with its checkpoint unless its opening line
     /// can still change.
-    Block(Box<Block>, Option<Box<CodePrefix>>),
+    Block(Box<Block>, usize, Option<Box<CodePrefix>>),
     /// An opening fence whose tail is outside the strict one-block shape,
     /// which append-only growth cannot undo: the tail is not scanned again
     /// until the boundary leaves the fence behind.
@@ -877,7 +926,7 @@ impl CodePrefix {
     /// `source` read as one strict fenced code block: an opening fence at its
     /// start, then content, optionally a closing fence and blank lines only.
     /// Anything after the closing fence is for the general parser.
-    fn parse(parser: &Parser, conversion: ConversionId, source: &str) -> CodeRead {
+    fn parse(parser: &Parser, conversion: ConversionId, source: &str, mapped: bool) -> CodeRead {
         let Some(open) = FenceOpen::read(source) else {
             return CodeRead::NoFence;
         };
@@ -887,6 +936,9 @@ impl CodePrefix {
             return CodeRead::Mixed;
         }
         let ended = open.ended(source);
+        if mapped && (!ended || open.indent != 0) {
+            return CodeRead::NoFence;
+        }
         let block = match Self::read_open(parser, conversion, &source[..open.end], &open) {
             Some(block) => block,
             // The opening line decides this once it ends; while it is still
@@ -894,25 +946,29 @@ impl CodePrefix {
             None if ended => return CodeRead::Mixed,
             None => return CodeRead::NoFence,
         };
+        if mapped && !matches!(block, Block::CodeBlock(_)) {
+            return CodeRead::Mixed;
+        }
         if !ended {
             // A fence opening at the end of the input is an empty block, but
             // its line is still mutable in a stream.
             return match Self::with_content(&block, String::new()) {
-                Some(block) => CodeRead::Block(Box::new(block), None),
+                Some(block) => CodeRead::Block(Box::new(block), open.next, None),
                 None => CodeRead::NoFence,
             };
         }
         let mut cache = Self {
             source: source[..open.next].to_owned(),
             block,
+            body_start: open.next,
             marker: open.marker,
             fence: open.len,
             indent: open.indent,
             closed: false,
             content: String::new(),
         };
-        match cache.append(source) {
-            Some(block) => CodeRead::Block(Box::new(block), Some(Box::new(cache))),
+        match cache.append(source, mapped) {
+            Some(block) => CodeRead::Block(Box::new(block), open.next, Some(Box::new(cache))),
             None => CodeRead::Mixed,
         }
     }
@@ -961,7 +1017,7 @@ impl CodePrefix {
     /// Only lines ending in a newline enter the checkpoint: the last line can
     /// still turn from content into a closing fence (or the other way) as
     /// bytes arrive.
-    fn append(&mut self, source: &str) -> Option<Block> {
+    fn append(&mut self, source: &str, mapped: bool) -> Option<Block> {
         let suffix = source.strip_prefix(&self.source)?;
         if !Self::local(suffix) {
             return None;
@@ -976,6 +1032,9 @@ impl CodePrefix {
                     return None;
                 }
             } else if fence_closes(line, self.marker, self.fence) {
+                if mapped {
+                    return None;
+                }
                 scan_closed = true;
             }
         }
@@ -1117,12 +1176,23 @@ fn insertion_trigger(text: &str) -> bool {
 enum Read {
     /// The whole document: the text, read from its start, defines a link
     /// or a footnote.
-    Whole(Document),
+    Whole(Parsed),
     /// The blocks after the boundary.
-    Open(Vec<Block>),
+    Open(Vec<Block>, Vec<Vec<Range<u64>>>),
 }
 
 impl Prefix {
+    fn new(mapped: bool) -> Self {
+        Self {
+            mapped,
+            ..Self::default()
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new(self.mapped);
+    }
+
     /// `text` read from the boundary on, which moves as far as the text
     /// allows. `None` when the whole text is to be parsed. `whole` is the
     /// text as parsed, for plugins (`settle`).
@@ -1133,16 +1203,22 @@ impl Prefix {
         text: &str,
         whole: Option<&super::Source>,
     ) -> Option<Parsed> {
-        let open = match self.settle(parser, conversion, text, whole, true)? {
-            Read::Whole(document) => return Some(document.into()),
-            Read::Open(open) => open,
+        let (open, mut rows) = match self.settle(parser, conversion, text, whole, true)? {
+            Read::Whole(document) => return Some(document),
+            Read::Open(open, rows) => (open, rows),
         };
         let mut blocks = Vec::with_capacity(self.blocks.len() + open.len());
         blocks.extend(self.blocks.iter().cloned());
         blocks.extend(open.into_iter().map(SharedBlock::new));
+        if !self.rows.is_empty() {
+            let mut all = self.rows.clone();
+            all.append(&mut rows);
+            rows = all;
+        }
         Some(Parsed {
             blocks,
             footnotes: Vec::new(),
+            rows,
         })
     }
 
@@ -1191,7 +1267,7 @@ impl Prefix {
             cut = next;
             let end = self.end;
             match self.settle(parser, conversion, &text[..cut], whole, false) {
-                Some(Read::Open(_)) => {}
+                Some(Read::Open(..)) => {}
                 // What is read whole is the last read's.
                 Some(Read::Whole(_)) | None => return,
             }
@@ -1219,22 +1295,24 @@ impl Prefix {
         whole: Option<&super::Source>,
         open: bool,
     ) -> Option<Read> {
+        let mapped = self.mapped;
         let tail = &text[self.end..];
         let first = self.end == 0;
         // A definition in the tail has the whole text read: when a line of
         // the tail looks like one, the tail's tree would be made only to be
         // dropped, so the text is read from its start at once.
         if !first && may_define(tail) {
-            *self = Self::default();
+            self.reset();
             return self.settle(parser, conversion, text, whole, open);
         }
         // Where the lines after a blank line start, for the repair's scan.
         let mut blanks = Vec::new();
+        let source = super::Source::at(tail, if mapped { self.end } else { 0 });
         let repaired = if parser.options.streaming {
-            repair_tail(tail, &mut |at| blanks.push(at))?
+            repair_tail(source, &mut |at| blanks.push(at))?
         } else {
             blank_lines(tail, &mut |at| blanks.push(at));
-            Cow::Borrowed(tail)
+            source
         };
         // The repair changes the last block alone: the text before its
         // first change is as written.
@@ -1245,21 +1323,19 @@ impl Prefix {
             .count();
         // Nothing rewritten anywhere: what a strict-shape failure means
         // here cannot be undone by a later repair, so it may be latched.
-        let repair_clean = matches!(repaired, Cow::Borrowed(_));
+        let repair_clean = unchanged == tail.len() && repaired.len() == tail.len();
         // The same for the rewrite's scan, with where each is in what it
         // wrote.
         let mut written = Vec::new();
         let source = if parser.options.math {
-            Cow::Owned(latex::rewrite_blanks(&repaired, &mut |at, to| {
-                written.push((at, to))
-            }))
+            latex::rewrite_blanks(repaired, &mut |at, to| written.push((at, to)))
         } else {
             repaired
         };
 
         // The repair can make one (`[docs][: /guide`, its open `[` removed).
-        if !first && matches!(source, Cow::Owned(_)) && may_define(&source) {
-            *self = Self::default();
+        if !first && may_define(&source) {
+            self.reset();
             return self.settle(parser, conversion, text, whole, open);
         }
         // Strict pipe tables and fenced code are the large blocks whose
@@ -1268,13 +1344,32 @@ impl Prefix {
         // fence, and no other block follows either shape. Anything outside
         // them falls through to the tree of the whole tail. A checkpoint is
         // append-only state, so it is reused while moving the boundary too.
-        if parser.plugins.is_empty() {
+        if parser.plugins.is_empty()
+            && (!mapped
+                || (tail == &*source && parser.extensions.iter().all(|e| e.after_byte.is_none())))
+        {
+            let code = |mut block, body_start| {
+                if !open {
+                    return Read::Open(Vec::new(), Vec::new());
+                }
+                let rows = if mapped {
+                    // Open, unindented fences have no synthetic bytes or stripped indentation.
+                    if let Block::CodeBlock(code) = &mut block {
+                        code.source = super::source::literal(self.end + body_start, &code.code);
+                    }
+                    vec![std::iter::once(self.end as u64..text.len() as u64).collect()]
+                } else {
+                    Vec::new()
+                };
+                Read::Open(vec![block], rows)
+            };
             let mut cached_code = self.code.take();
             if let Some(cache) = &mut cached_code
-                && let Some(block) = cache.append(&source)
+                && let Some(block) = cache.append(&source, mapped)
             {
+                let read = code(block, cache.body_start);
                 self.code = cached_code;
-                return Some(Read::Open(if open { vec![block] } else { Vec::new() }));
+                return Some(read);
             }
             // A cache that failed while the tail still starts with its
             // canonical lines proved the tail mixed for good (a repair or
@@ -1287,10 +1382,11 @@ impl Prefix {
                 self.code_failed = true;
             }
             if !self.code_failed {
-                match CodePrefix::parse(parser, conversion, &source) {
-                    CodeRead::Block(block, cache) => {
+                match CodePrefix::parse(parser, conversion, &source, mapped) {
+                    CodeRead::Block(block, body_start, cache) => {
+                        let read = code(*block, body_start);
                         self.code = cache.map(|cache| *cache);
-                        return Some(Read::Open(if open { vec![*block] } else { Vec::new() }));
+                        return Some(read);
                     }
                     // A tail the repair rewrote is transient: what it
                     // fails for now may be valid once the constructs the
@@ -1300,23 +1396,28 @@ impl Prefix {
                     CodeRead::NoFence => {}
                 }
             }
+        }
+        if !mapped && parser.plugins.is_empty() {
             let mut cached_table = self.table.take();
             if let Some(cache) = &mut cached_table
                 && let Some(table) = cache.append(parser, conversion, &source)
             {
                 self.table = cached_table;
-                return Some(Read::Open(if open {
-                    vec![Block::Table(table)]
-                } else {
-                    Vec::new()
-                }));
+                return Some(Read::Open(
+                    if open {
+                        vec![Block::Table(table)]
+                    } else {
+                        Vec::new()
+                    },
+                    Vec::new(),
+                ));
             }
             if open && let Some((table, cache)) = TablePrefix::parse(parser, conversion, &source) {
                 self.table = Some(cache);
-                return Some(Read::Open(vec![Block::Table(table)]));
+                return Some(Read::Open(vec![Block::Table(table)], Vec::new()));
             }
         }
-        let mut tree = tree(parser, super::Source::original(&source), first);
+        let mut tree = tree(parser, source, first);
         let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
         if let Some((last, before)) = nodes.split_last() {
             // A definition in a block that is closed stays: so does the
@@ -1327,12 +1428,12 @@ impl Prefix {
                 // (references to it resolve, footnotes are numbered): the
                 // whole text is read, now and, from its start, next time.
                 if !first {
-                    *self = Self::default();
+                    self.reset();
                     return None;
                 }
                 // A read before the last one moves the boundary only.
                 if !open {
-                    return Some(Read::Whole(Document::default()));
+                    return Some(Read::Whole(Parsed::default()));
                 }
                 // The tree is the whole text's, definitions included: it
                 // is the document, with no second parse.
@@ -1340,18 +1441,27 @@ impl Prefix {
                     parser,
                     &tree.source,
                     std::slice::from_ref(&tree),
-                    false,
+                    mapped,
                     conversion,
                 );
-                if let Some(read) = Edit::read(&mut converter, parser, &tree.source, nodes) {
+                if !mapped
+                    && let Some(read) = Edit::read(&mut converter, parser, &tree.source, nodes)
+                {
                     let (document, edit) = read;
                     self.edit = Some(edit);
-                    return Some(Read::Whole(document));
+                    return Some(Read::Whole(document.into()));
                 }
                 let mut blocks = Vec::new();
-                converter.blocks_into(nodes, &mut blocks);
-                let (footnotes, _) = converter.footnotes();
-                return Some(Read::Whole(Document { blocks, footnotes }));
+                let mut rows = Vec::new();
+                converter.blocks_with_rows(nodes, &mut blocks, mapped.then_some(&mut rows));
+                let (footnotes, ranges) = converter.footnotes();
+                if mapped && !footnotes.is_empty() {
+                    rows.push(ranges);
+                }
+                return Some(Read::Whole(Parsed {
+                    rows,
+                    ..Document { blocks, footnotes }.into()
+                }));
             }
         }
         // Front matter is the first lines up to its closing line: until
@@ -1400,34 +1510,37 @@ impl Prefix {
             parser,
             converted,
             std::slice::from_ref(&tree),
-            false,
+            mapped,
             conversion,
         );
         converter.slugger = std::mem::take(&mut self.slugger);
         let mut done = Vec::new();
-        converter.blocks_into(&nodes[..count], &mut done);
+        converter.blocks_with_rows(&nodes[..count], &mut done, mapped.then_some(&mut self.rows));
         let mut after = Vec::new();
+        let mut rows = Vec::new();
         if open {
             converter.slugger.mark();
-            converter.blocks_into(&nodes[count..], &mut after);
+            converter.blocks_with_rows(&nodes[count..], &mut after, mapped.then_some(&mut rows));
             converter.slugger.rewind();
         }
         if open
+            && !mapped
             && parser.plugins.is_empty()
             && let [Block::Table(table)] = after.as_slice()
         {
-            self.table = TablePrefix::from_read(&source[to..], table);
+            self.table = TablePrefix::from_read(&tree.source[to..], table);
         }
         self.slugger = std::mem::take(&mut converter.slugger);
 
         if at != 0 {
+            self.code = None;
             self.code_failed = false;
         }
         self.end += at;
         self.parsed += to;
         self.lines += lines;
         self.blocks.extend(done.into_iter().map(SharedBlock::new));
-        Some(Read::Open(after))
+        Some(Read::Open(after, rows))
     }
 }
 
@@ -1731,6 +1844,7 @@ impl Edit {
         let parsed = Parsed {
             blocks: next_blocks.clone(),
             footnotes: self.footnotes.clone(),
+            rows: Vec::new(),
         };
         let next_headings = if new_headings {
             let mut kept = self.headings[..headings.start].to_vec();
@@ -2162,6 +2276,72 @@ mod tests {
     }
 
     #[test]
+    fn mapped_stream_matches_fresh_source_coordinates() {
+        let parser = Parser::new().options(MarkdownOptions {
+            streaming: true,
+            preserve_line_breaks: true,
+            ..Default::default()
+        });
+        for source in [
+            "Start with **bold** &amp; 😀.\n\nRepeated text.\n\nRepeated text.\n\nA [link](https://example.org) and **the tail**.",
+            "Intro with **bold**.\n\n```rust title=main.rs\n  let 你好 = \"👩🏽‍💻\";\n\tprintln!(\"done\");\n\n```\n\nText after the fence.",
+            "Intro with **bold**.\n\n    indented\n\n   ```rust\n   code\n   ```",
+            "First [link][target].\n\nSecond paragraph.\n\nThird paragraph.\n\n[target]: https://example.org\n",
+            "First[^note].\n\nSecond paragraph.\n\nThird paragraph.\n\n[^note]: Note &amp; text.\n",
+            "Intro.\r\n\r\n**中🙂**\r\n\r\n```txt\r\nx\r\n```",
+        ] {
+            let parser = if let Some(offset) = source.find("Second paragraph.") {
+                parser.clone().extension(MarkdownExtension {
+                    name: "citation".into(),
+                    after_byte: Some((offset + "Second".len()) as u32),
+                    ..Default::default()
+                })
+            } else {
+                parser.clone()
+            };
+            let mut stream = Incremental::default();
+            for end in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
+                let prefix = &source[..end];
+                assert_eq!(
+                    stream.project(&parser, &shared(prefix)),
+                    parser.markdown_projection(prefix),
+                    "while reading {prefix:?}"
+                );
+            }
+        }
+
+        let mut stream = Incremental::default();
+        let opening = "Intro paragraph.\n\n```rust\nlet x = 1;\n";
+        let growing = format!("{opening}let y = 2;\n");
+        let closed = format!(
+            "{growing}```\n\nFormula {} here.\n\nMore prose.\n\n{}\n\nUnclosed **bold\nnext",
+            r"\(x\)", r"\[y\]"
+        );
+        for source in [opening, &growing, &closed] {
+            assert_eq!(
+                stream.project(&parser, &shared(source)),
+                parser.markdown_projection(source),
+            );
+        }
+
+        let mut source = "A paragraph with **mapped** text.\n\n".repeat(2 * STEP / 32 + 1);
+        let cut = source.len();
+        source.push_str("Last paragraph with a citation.");
+        let parser = parser.extension(MarkdownExtension {
+            name: "citation".into(),
+            after_byte: Some((cut + "Last paragraph".len()) as u32),
+            ..Default::default()
+        });
+        let mut stream = Incremental::default();
+        for source in [&source[..cut], &source] {
+            assert_eq!(
+                stream.project(&parser, &shared(source)),
+                parser.markdown_projection(source),
+            );
+        }
+    }
+
+    #[test]
     fn a_stream_reuses_settled_blocks_and_returns_an_owned_document() {
         let parser = parser(true);
         let mut stream = MarkdownStream::new(parser.clone());
@@ -2180,7 +2360,7 @@ mod tests {
 
         let next = format!("{first}!");
         assert_eq!(stream.update(next.clone()), parser.markdown(&next));
-        assert!(Rc::ptr_eq(&stream.state.prefix.blocks[0].0, &stable.0));
+        assert!(Arc::ptr_eq(&stream.state.prefix.blocks[0].0, &stable.0));
 
         let edited = next.replace("settled", "edited");
         assert_eq!(stream.update(edited.clone()), parser.markdown(&edited));
@@ -3437,21 +3617,21 @@ mod tests {
         );
         assert_eq!(first.blocks.len(), 3);
         assert_eq!(second.blocks.len(), 4);
-        assert!(Rc::ptr_eq(&first.blocks[0].0, &second.blocks[0].0));
+        assert!(Arc::ptr_eq(&first.blocks[0].0, &second.blocks[0].0));
         for (a, b) in second.blocks.iter().zip(&third.blocks).take(2) {
-            assert!(Rc::ptr_eq(&a.0, &b.0));
+            assert!(Arc::ptr_eq(&a.0, &b.0));
         }
         // A block after the boundary is a new one each time, equal by value
         // when its text is the same.
-        assert!(!Rc::ptr_eq(&second.blocks[2].0, &third.blocks[2].0));
+        assert!(!Arc::ptr_eq(&second.blocks[2].0, &third.blocks[2].0));
         assert_eq!(second.blocks[2], third.blocks[2]);
         assert_ne!(second.blocks[3], third.blocks[3]);
         let again = incremental.parse(
             &parser,
             &"One.\n\nFirst.\n\nSecond, more.\n\nThird.\n".into(),
         );
-        assert!(Rc::ptr_eq(&third.blocks[2].0, &again.blocks[2].0));
-        assert!(!Rc::ptr_eq(&third.blocks[3].0, &again.blocks[3].0));
+        assert!(Arc::ptr_eq(&third.blocks[2].0, &again.blocks[2].0));
+        assert!(!Arc::ptr_eq(&third.blocks[3].0, &again.blocks[3].0));
         assert_eq!(third, again);
     }
 

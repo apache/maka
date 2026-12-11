@@ -100,13 +100,12 @@ function drainCleanups() {
 function resetGlobals() {
   const localeState = globalThis[Symbol.for('maka.workbench.i18n')];
   if (localeState) {
-    localeState.observedRevision = -1;
+    localeState.observedRevisions.clear();
     localeState.currentLocale.set('en');
   }
   const templatesState = globalThis[Symbol.for('maka.prompt-templates')];
   if (templatesState) {
-    templatesState.revision = null;
-    templatesState.templates.set([]);
+    templatesState.clear();
   }
 }
 
