@@ -2749,6 +2749,9 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
             Ok(s) => *swap = Some(s),
             Err(err) => {
                 log::error!("cannot create an overlay window's swap chain: {err}");
+                if is_device_lost(&err) {
+                    device_lost(surface, None);
+                }
                 return PopupDrawn::Failed;
             }
         }
@@ -2762,6 +2765,9 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
     if let Err(err) = chain.resize(&gfx, size) {
         log::error!("cannot resize an overlay window's swap chain: {err}");
         *swap = None;
+        if is_device_lost(&err) {
+            device_lost(surface, None);
+        }
         return PopupDrawn::Failed;
     }
     if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
@@ -2771,6 +2777,10 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
         Ok(t) => t,
         Err(err) => {
             log::error!("cannot get an overlay window's back buffer: {err}");
+            *swap = None;
+            if is_device_lost(&err) {
+                device_lost(surface, None);
+            }
             return PopupDrawn::Failed;
         }
     };
@@ -2784,7 +2794,7 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
                 PopupDrawn::Failed
             }
         },
-        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+        Err(err) if is_device_lost(&err) => {
             *swap = None;
             device_lost(surface, None);
             PopupDrawn::Failed

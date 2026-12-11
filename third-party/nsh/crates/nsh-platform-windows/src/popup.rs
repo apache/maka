@@ -259,6 +259,8 @@ struct PopupData {
     owner: HWND,
     /// A mouse button went down in it and has not come up.
     pressed: Cell<bool>,
+    /// Last mouse button down for double/triple-click counting.
+    last_press: Cell<Option<crate::window::MousePress>>,
 }
 
 /// Whether window `hwnd` shows now: its overlays have somewhere to be.
@@ -536,11 +538,17 @@ fn still_beyond(popup: &Popup) -> bool {
         && showing(popup.host.hwnd)
 }
 
-/// The device was lost: every popup draws again with the next frame (its
-/// swap chain is stale, made anew).
+/// The device was lost: drop every popup's stale swap chain so its next frame
+/// recreates it cleanly.
 pub(crate) fn device_lost(surface: &Surface) {
     for popup in surface.popups.list.borrow().iter() {
         popup.drawn.set(None);
+        popup.target_scale.set(0.0);
+        // `popup_frame` holds the currently painting popup's `swap` mutably
+        // after clearing it; `try_borrow_mut` avoids re-borrowing that slot.
+        if let Ok(mut swap) = popup.swap.try_borrow_mut() {
+            swap.take();
+        }
     }
 }
 
@@ -827,6 +835,7 @@ fn open(
         root: host.root,
         owner: host.hwnd,
         pressed: Cell::new(false),
+        last_press: Cell::new(None),
     });
     // SAFETY: the window made above, of this thread; `WM_NCDESTROY` frees
     // the box.
@@ -881,6 +890,7 @@ fn register() {
     unsafe {
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(popup_proc),
             hInstance: crate::window::instance(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -971,6 +981,7 @@ unsafe extern "system" fn popup_proc(
                 owner: data.owner,
                 root: data.root,
                 pressed: &data.pressed,
+                last_press: &data.last_press,
             },
             msg,
             wparam,
@@ -981,4 +992,65 @@ unsafe extern "system" fn popup_proc(
     }
     // SAFETY: default handling.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_class_registers_cs_dblclks() {
+        register();
+        let mut info = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: queries the class registered by `register()` on this thread.
+        let ok =
+            unsafe { GetClassInfoExW(Some(crate::window::instance()), CLASS, &mut info) }.is_ok();
+        assert!(ok, "NshPopup class must be registered");
+        assert_ne!(
+            info.style.0 & CS_DBLCLKS.0,
+            0,
+            "NshPopup class must enable CS_DBLCLKS"
+        );
+    }
+
+    #[test]
+    fn device_lost_clears_popup_state_even_while_swap_is_borrowed() {
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the test host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let overlay = NshView::new(42, nsh_core::ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.insert_before(&surface.root, None);
+
+        sync(&surface);
+        let popup = surface
+            .popups
+            .list
+            .borrow()
+            .first()
+            .cloned()
+            .expect("popup opened");
+        popup.drawn.set(Some((7, 3)));
+        popup.target_scale.set(2.0);
+
+        // Hold a mutable borrow on `popup.swap` (as `popup_frame` does during TDR)
+        // and confirm `device_lost` resets state without panicking.
+        {
+            let _borrowed = popup.swap.borrow_mut();
+            device_lost(&surface);
+        }
+        assert_eq!(popup.drawn.get(), None);
+        assert_eq!(popup.target_scale.get(), 0.0);
+
+        clear(&surface, view.hwnd());
+        // SAFETY: destroys the test window owned by this thread.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
+    }
 }

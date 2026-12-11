@@ -1593,10 +1593,13 @@ fn handle(
                 crate::popup::size_move(surface, false);
                 crate::popup::window_moved(surface);
             }
-            // A press on its frame, or another app took the foreground (a
-            // press on it, Alt+Tab): beyond its root view and the popups,
-            // as the system's menus close.
+            // A press on its frame, switching to another window, or another app
+            // taking the foreground: beyond its root view and the popups, as
+            // the system's menus close.
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+                crate::popup::press_beyond(surface, hwnd)
+            }
+            WM_ACTIVATE if should_dismiss_popups_on_activate(surface, wparam, lparam) => {
                 crate::popup::press_beyond(surface, hwnd)
             }
             WM_ACTIVATEAPP if wparam.0 == 0 => crate::popup::press_beyond(surface, hwnd),
@@ -2409,7 +2412,7 @@ fn button_of(msg: u32, wparam: WPARAM) -> u8 {
 }
 
 #[derive(Clone, Copy)]
-struct MousePress {
+pub(crate) struct MousePress {
     button: u8,
     time: u32,
     point: (i32, i32),
@@ -2441,6 +2444,10 @@ fn next_press(
 }
 
 fn count_clicks(data: &WindowData, button: u8, lparam: LPARAM) -> u32 {
+    count_clicks_in(&data.last_press, button, lparam)
+}
+
+fn count_clicks_in(last_press: &Cell<Option<MousePress>>, button: u8, lparam: LPARAM) -> u32 {
     // SAFETY: plain system queries.
     let (time, max_ms, max_x, max_y) = unsafe {
         (
@@ -2452,14 +2459,14 @@ fn count_clicks(data: &WindowData, button: u8, lparam: LPARAM) -> u32 {
     };
     let p = (lo(lparam.0), hi(lparam.0));
     let press = next_press(
-        data.last_press.get(),
+        last_press.get(),
         button,
         time,
         p,
         max_ms,
         (max_x / 2, max_y / 2),
     );
-    data.last_press.set(Some(press));
+    last_press.set(Some(press));
     press.count
 }
 
@@ -2650,6 +2657,8 @@ pub(crate) struct PopupInput<'a> {
     /// A mouse button went down in the popup and has not come up: losing
     /// the capture cancels the press.
     pub(crate) pressed: &'a Cell<bool>,
+    /// Last mouse press in this popup for double/triple-click counting.
+    pub(crate) last_press: &'a Cell<Option<MousePress>>,
 }
 
 /// Mouse, touch and pen input of the popup window of an overlay shown beyond its window
@@ -2676,6 +2685,7 @@ pub(crate) fn popup_message(
         owner: main,
         root,
         pressed,
+        last_press,
     } = float;
     // A window of the app's own: its input is picked in its root view.
     let _root = (root != ROOT_ID)
@@ -2742,7 +2752,8 @@ pub(crate) fn popup_message(
             }
             Some(LRESULT(0))
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
+        | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
                 return Some(LRESULT(0));
             }
@@ -2751,6 +2762,8 @@ pub(crate) fn popup_message(
                 unsafe { SetCapture(hwnd) };
             }
             pressed.set(true);
+            let button = button_of(msg, wparam);
+            let clicks = count_clicks_in(last_press, button, lparam);
             let (x, y) = at(lparam);
             crate::input::pointer(
                 surface,
@@ -2758,9 +2771,9 @@ pub(crate) fn popup_message(
                     PointerKind::Down,
                     x,
                     y,
-                    button_of(msg, wparam),
+                    button,
                     held_buttons(wparam),
-                    1,
+                    clicks,
                     surface,
                 ),
             );
@@ -3081,6 +3094,10 @@ pub(crate) fn keep<T: 'static>(value: T) {
 
 fn activation_active(wparam: WPARAM) -> bool {
     (wparam.0 & 0xffff) != WA_INACTIVE as usize && ((wparam.0 >> 16) & 0xffff) == 0
+}
+
+fn should_dismiss_popups_on_activate(surface: &Surface, wparam: WPARAM, lparam: LPARAM) -> bool {
+    !activation_active(wparam) && !crate::popup::is_popup_of(surface, HWND(lparam.0 as _))
 }
 
 #[cfg(test)]
@@ -3844,5 +3861,103 @@ mod tests {
         // Both ref-counted guards keep `WindowData` alive safely after destroy.
         let _ = shell_ref.attrs();
         let _ = tracking_ref.get();
+    }
+
+    #[test]
+    fn popup_message_counts_double_clicks() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let hwnd = create(&surface, "NSH popup dblclk", (160, 120), None, false).unwrap();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 160.0, 120.0);
+        let button = crate::view::NshView::new(77, nsh_core::ViewKind::View);
+        button.state_mut().frame = crate::geom::rect(0.0, 0.0, 160.0, 120.0);
+        button
+            .state_mut()
+            .events
+            .set(nsh_core::EventKind::Press, true);
+        button.insert_before(&surface.root, None);
+
+        let pressed = Cell::new(false);
+        let last_press = Cell::new(None);
+        let lparam = LPARAM((20 << 16) | 20);
+        let send = |msg, wparam| {
+            popup_message(
+                &surface,
+                PopupInput {
+                    hwnd,
+                    owner: hwnd,
+                    root: ROOT_ID,
+                    pressed: &pressed,
+                    last_press: &last_press,
+                },
+                msg,
+                wparam,
+                lparam,
+            )
+        };
+        assert!(send(WM_LBUTTONDOWN, WPARAM(1)).is_some());
+        assert!(send(WM_LBUTTONUP, WPARAM(0)).is_some());
+        assert!(send(WM_LBUTTONDBLCLK, WPARAM(1)).is_some());
+        assert!(send(WM_LBUTTONUP, WPARAM(0)).is_some());
+
+        let clicks: Vec<u32> = surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(id, kind, payload)| match (id, kind, payload) {
+                (77, nsh_core::EventKind::Press, nsh_core::EventPayload::Press(p)) => {
+                    Some(p.clicks)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clicks, vec![1, 2]);
+        // SAFETY: destroys the test's own window synchronously.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn wm_activate_dismisses_popups_on_deactivation_except_own_popup() {
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the test host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let overlay = crate::view::NshView::new(78, nsh_core::ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.insert_before(&surface.root, None);
+        crate::popup::sync(&surface);
+        let popup_hwnd = crate::popup::exposed(&surface, 78)
+            .expect("popup opened")
+            .hwnd;
+
+        assert!(!should_dismiss_popups_on_activate(
+            &surface,
+            WPARAM(WA_ACTIVE as usize),
+            LPARAM(0)
+        ));
+        assert!(should_dismiss_popups_on_activate(
+            &surface,
+            WPARAM(WA_INACTIVE as usize),
+            LPARAM(0x1234)
+        ));
+        assert!(
+            !should_dismiss_popups_on_activate(
+                &surface,
+                WPARAM(WA_INACTIVE as usize),
+                LPARAM(popup_hwnd.0 as isize)
+            ),
+            "deactivation targeting an own popup must not dismiss it"
+        );
+        assert!(should_dismiss_popups_on_activate(
+            &surface,
+            WPARAM((WA_ACTIVE as usize) | (1 << 16)),
+            LPARAM(0)
+        ));
+
+        crate::popup::clear(&surface, view.hwnd());
+        // SAFETY: destroys the test's own window synchronously.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
     }
 }
