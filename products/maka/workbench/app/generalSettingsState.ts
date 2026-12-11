@@ -149,7 +149,7 @@ export function createGeneralSettings(
   const facts = signal<SettingsAssistantPreferences | null>(restored?.facts ?? null);
   const editor = signal<Editor | null>(restored?.editor ?? null);
   const predictionModels = signal<SettingsModelChoice[]>([]);
-  const predictionModelsLoading = signal(false);
+  const predictionModelsLoading = signal(restored?.editor?.kind === 'predictions');
   const loading = signal(false);
   const loadError = signal<unknown>(null);
   const view = signal(restored?.view ?? 0);
@@ -464,7 +464,7 @@ export function createGeneralSettings(
       liveSamplePercent: samplePercent(form.liveSamplePercent),
       catchUpSamplePercent: samplePercent(form.catchUpSamplePercent),
       prompt: form.useDefault || !form.prompt.trim() ? null : form.prompt,
-      fallbackModel: form.fallbackModel,
+      fallbackModel: form.fallbackModel ?? null,
     };
   };
   const open = (request: GeneralAction, kind: PreferencesEditor['kind']) => {

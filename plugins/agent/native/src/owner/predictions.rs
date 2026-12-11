@@ -21,20 +21,15 @@
 use super::*;
 use maka_agent_engine::{ModelSource, RunError, preparation::PreparationIo};
 use maka_agent_facts::{
-    accounting::Outcome,
     configuration::policy::{MessagePredictionSettings, default_prediction_prompt},
-    context::ModelPurpose,
-    durable::{
-        BackendSpec, ExternalTaskId, Fact, ModelAttemptId, RunId, StepId, Terminal, Trigger,
-    },
+    durable::{BackendSpec, Terminal, Trigger},
     executor,
     input::{MessageInput, RunInput},
     language::Language,
     message::RootSourceMessage,
-    model::{ModelPart, TextKind},
     tools::ToolError,
 };
-use maka_agent_state::session_history::{HistoryCut, HistoryItem, RunSource, SessionHistory};
+use maka_agent_state::session_history::{HistoryCut, RunSource, SessionHistory};
 use maka_capabilities::call::Scope;
 use maka_event_log::applications::operations::OperationDispatchScope;
 use maka_model::{ModelRequest, prompt::Message};
@@ -42,11 +37,11 @@ use maka_plugin_core::operation::RecoveryRef;
 use std::collections::{HashMap, HashSet};
 
 const MAX_FALLBACK_TURNS: usize = 6;
-const MAX_FALLBACK_SCAN_RUNS: usize = 24;
+const MAX_FALLBACK_SCAN_RUNS_ORDINARY: usize = 32;
+const MAX_FALLBACK_SCAN_RUNS_BOT: usize = 128;
+const FALLBACK_RUN_PAGE_LIMIT: u32 = 16;
 const MAX_FALLBACK_DIALOGUE_BYTES: usize = 6 * 1024;
 const MAX_FALLBACK_MESSAGE_BYTES: usize = 2 * 1024;
-const FALLBACK_HISTORY_PAGE_LIMIT: u32 = 256;
-const MAX_FALLBACK_HISTORY_PAGES: usize = 16;
 const FALLBACK_BOT_OUTBOX_TAIL: usize = 64;
 const FALLBACK_OUTPUT_TOKENS: u64 = 512;
 
@@ -153,6 +148,29 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
     out
 }
 
+fn truncate_utf8_bytes_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    if max_bytes <= ELLIPSIS.len() {
+        let mut start = text.len() - max_bytes;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        return text[start..].to_owned();
+    }
+    let budget = max_bytes - ELLIPSIS.len();
+    let mut start = text.len() - budget;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut out = String::with_capacity(ELLIPSIS.len() + (text.len() - start));
+    out.push_str(ELLIPSIS);
+    out.push_str(&text[start..]);
+    out
+}
+
 fn format_visible_dialogue(turns_newest_first: &[VisibleTurn], max_bytes: usize) -> Option<String> {
     if turns_newest_first.is_empty() || max_bytes == 0 {
         return None;
@@ -170,7 +188,10 @@ fn format_visible_dialogue(turns_newest_first: &[VisibleTurn], max_bytes: usize)
                 block.push('\n');
             }
             block.push_str("Assistant: ");
-            block.push_str(&truncate_utf8_bytes(assistant, MAX_FALLBACK_MESSAGE_BYTES));
+            block.push_str(&truncate_utf8_bytes_tail(
+                assistant,
+                MAX_FALLBACK_MESSAGE_BYTES,
+            ));
         }
         if block.is_empty() {
             continue;
@@ -178,7 +199,7 @@ fn format_visible_dialogue(turns_newest_first: &[VisibleTurn], max_bytes: usize)
         let separator = if selected.is_empty() { 0 } else { 2 };
         if used_bytes + separator + block.len() > max_bytes {
             if selected.is_empty() {
-                selected.push(truncate_utf8_bytes(&block, max_bytes));
+                selected.push(truncate_utf8_bytes_tail(&block, max_bytes));
             }
             break;
         }
@@ -190,158 +211,6 @@ fn format_visible_dialogue(turns_newest_first: &[VisibleTurn], max_bytes: usize)
     }
     selected.reverse();
     Some(selected.join("\n\n"))
-}
-
-async fn extract_ordinary_model_reply(
-    history: &SessionHistory,
-    cut: &HistoryCut,
-    run: RunId,
-    items: &[HistoryItem],
-) -> Result<Option<String>, String> {
-    let mut proactive_attempts = HashSet::<ModelAttemptId>::new();
-    let mut attempt_steps = HashMap::<ModelAttemptId, StepId>::new();
-    let mut succeeded_attempts = HashSet::<ModelAttemptId>::new();
-    let mut failed_attempts = HashSet::<ModelAttemptId>::new();
-    let mut observed_text: Vec<(ModelAttemptId, String)> = Vec::new();
-
-    for item in items {
-        match &item.recorded.fact {
-            Fact::ProactiveSummaryPrepared { attempt, .. } => {
-                proactive_attempts.insert(*attempt);
-            }
-            Fact::ModelAttemptPrepared { attempt, step } => {
-                attempt_steps.insert(*attempt, *step);
-            }
-            Fact::ModelClosed {
-                attempt, outcome, ..
-            } => {
-                if *outcome == Outcome::Success {
-                    succeeded_attempts.insert(*attempt);
-                } else {
-                    failed_attempts.insert(*attempt);
-                }
-            }
-            Fact::ModelInterrupted { attempt, .. } => {
-                failed_attempts.insert(*attempt);
-            }
-            Fact::ModelObserved {
-                attempt,
-                part:
-                    ModelPart::Text {
-                        text_kind: TextKind::Text,
-                        text,
-                        ..
-                    },
-                ..
-            } => {
-                let rendered = text.chunks().collect::<String>();
-                let rendered = rendered.trim();
-                if !rendered.is_empty() {
-                    observed_text.push((*attempt, rendered.to_owned()));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Internal compaction summaries share ModelObserved(TextKind::Text); require Main purpose.
-    let mut step_purposes = HashMap::<StepId, ModelPurpose>::new();
-    let mut parts = Vec::new();
-    for (attempt, text) in observed_text {
-        if proactive_attempts.contains(&attempt)
-            || (!succeeded_attempts.contains(&attempt) && failed_attempts.contains(&attempt))
-        {
-            continue;
-        }
-        let Some(&step) = attempt_steps.get(&attempt) else {
-            continue;
-        };
-        let purpose = match step_purposes.get(&step).copied() {
-            Some(purpose) => purpose,
-            None => {
-                let request = history
-                    .request(cut, run, step)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                step_purposes.insert(step, request.accounting.purpose);
-                request.accounting.purpose
-            }
-        };
-        if purpose == ModelPurpose::Main {
-            parts.push(text);
-        }
-    }
-    Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
-}
-
-fn extract_ordinary_executor_reply(items: &[HistoryItem]) -> Option<String> {
-    let mut messages: Vec<(ExternalTaskId, String, String)> = Vec::new();
-    let mut index_by_key: HashMap<(ExternalTaskId, String), usize> = HashMap::new();
-    let mut completed_tasks = HashSet::<ExternalTaskId>::new();
-    let mut failed_tasks = HashSet::<ExternalTaskId>::new();
-    let mut final_message: Option<(ExternalTaskId, String)> = None;
-
-    for item in items {
-        match &item.recorded.fact {
-            Fact::ExternalTaskObserved {
-                task,
-                output: executor::Output::OutputDelta { message_id, text },
-                ..
-            } => {
-                let key = (*task, message_id.clone());
-                if let Some(&idx) = index_by_key.get(&key) {
-                    messages[idx].2.push_str(text);
-                } else {
-                    let idx = messages.len();
-                    index_by_key.insert(key, idx);
-                    messages.push((*task, message_id.clone(), text.clone()));
-                }
-            }
-            Fact::ExternalTaskClosed {
-                task,
-                outcome,
-                final_message: closed_final,
-                ..
-            } => {
-                if *outcome == Terminal::Completed {
-                    completed_tasks.insert(*task);
-                    if let Some(final_msg) = closed_final {
-                        final_message = Some((*task, final_msg.message_id.clone()));
-                    }
-                } else {
-                    failed_tasks.insert(*task);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if let Some((task, final_id)) = final_message
-        && !failed_tasks.contains(&task)
-        && let Some(&idx) = index_by_key.get(&(task, final_id))
-    {
-        let trimmed = messages[idx].2.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-
-    let has_completed = !completed_tasks.is_empty();
-    let parts: Vec<String> = messages
-        .into_iter()
-        .filter(|(task, _, _)| {
-            if has_completed {
-                completed_tasks.contains(task)
-            } else {
-                !failed_tasks.contains(task)
-            }
-        })
-        .filter_map(|(_, _, body)| {
-            let trimmed = body.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 impl Owner {
@@ -1032,25 +901,14 @@ impl Owner {
         boundary: &RunSource,
         is_bot: bool,
     ) -> Result<Option<String>, String> {
-        let order = history
-            .run_order_after(cut, 0)
-            .await
-            .map_err(|error| error.to_string())?;
-        if order.is_empty() {
+        if matches!(boundary.spec.backend, BackendSpec::Historical {})
+            || matches!(
+                boundary.spec.trigger,
+                Trigger::ContextCompact | Trigger::HistorySource
+            )
+        {
             return Ok(None);
         }
-        let mut recent_runs: Vec<(u64, RunId)> = order
-            .into_iter()
-            .rev()
-            .take(MAX_FALLBACK_SCAN_RUNS)
-            .map(|(admission, (run, _))| (admission, run))
-            .collect();
-        recent_runs.reverse();
-        if !recent_runs.iter().any(|(_, run)| *run == boundary.run) {
-            return Ok(None);
-        }
-        let min_admission_seq = recent_runs.first().map_or(0, |(seq, _)| *seq);
-        let run_set: HashSet<RunId> = recent_runs.iter().map(|(_, run)| *run).collect();
 
         let mut bot_replies: HashMap<String, Vec<String>> = if is_bot {
             let messages = self
@@ -1072,86 +930,108 @@ impl Owner {
             HashMap::new()
         };
 
-        let mut facts_by_run: HashMap<RunId, Vec<HistoryItem>> = HashMap::new();
-        let mut before: Option<u64> = None;
-        for _ in 0..MAX_FALLBACK_HISTORY_PAGES {
+        let max_scan_runs = if is_bot {
+            MAX_FALLBACK_SCAN_RUNS_BOT
+        } else {
+            MAX_FALLBACK_SCAN_RUNS_ORDINARY
+        };
+        let mut turns_newest_first = Vec::new();
+        let mut before_sequence: Option<u64> = None;
+        let mut seen_boundary = false;
+        let mut scanned_runs = 0usize;
+
+        'scan: loop {
             let page = history
-                .previous_page(cut, before, FALLBACK_HISTORY_PAGE_LIMIT)
+                .recent_runs_before(cut, before_sequence, FALLBACK_RUN_PAGE_LIMIT)
                 .await
                 .map_err(|error| error.to_string())?;
-            let reached_floor = page
-                .items
-                .first()
-                .is_some_and(|first| first.sequence < min_admission_seq);
-            for item in page.items {
-                if run_set.contains(&item.recorded.run) {
-                    facts_by_run
-                        .entry(item.recorded.run)
-                        .or_default()
-                        .push(item);
-                }
-            }
-            if reached_floor || page.next.is_none() {
+            if page.is_empty() {
                 break;
             }
-            before = page.next;
-        }
-        for items in facts_by_run.values_mut() {
-            items.sort_by_key(|item| item.sequence);
-        }
+            let last_sequence = page.last().map(|(seq, _, _)| *seq);
+            let page_full = page.len() as u32 >= FALLBACK_RUN_PAGE_LIMIT;
 
-        let mut turns_newest_first = Vec::new();
-        for (_, run) in recent_runs.into_iter().rev() {
-            let owned_source;
-            let source = if run == boundary.run {
-                boundary
-            } else {
-                owned_source = history
-                    .run_source(run)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                &owned_source
-            };
-            if matches!(source.spec.backend, BackendSpec::Historical {})
-                || matches!(
-                    source.spec.trigger,
-                    Trigger::ContextCompact | Trigger::HistorySource
-                )
-            {
-                if run == boundary.run {
+            for (_, run, terminal) in page {
+                if !seen_boundary {
+                    if run != boundary.run {
+                        continue;
+                    }
+                    seen_boundary = true;
+                }
+                scanned_runs += 1;
+                if run != boundary.run && terminal != Some(Terminal::Completed) {
+                    if scanned_runs >= max_scan_runs {
+                        break 'scan;
+                    }
+                    continue;
+                }
+
+                let owned_source;
+                let source = if run == boundary.run {
+                    boundary
+                } else {
+                    owned_source = history
+                        .run_source(run)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    &owned_source
+                };
+                // ContextCompact marks a hard conversation boundary; do not scan pre-compaction turns.
+                if matches!(source.spec.trigger, Trigger::ContextCompact) {
+                    break 'scan;
+                }
+                if matches!(source.spec.backend, BackendSpec::Historical {})
+                    || matches!(source.spec.trigger, Trigger::HistorySource)
+                {
+                    if scanned_runs >= max_scan_runs {
+                        break 'scan;
+                    }
+                    continue;
+                }
+
+                let user = self.extract_visible_user_text(history, cut, source).await?;
+                let assistant = if is_bot {
+                    // Consume each turn's SendUser replies once so continuations sharing turn_id do not duplicate them.
+                    bot_replies
+                        .remove(&source.spec.turn_id)
+                        .filter(|parts| !parts.is_empty())
+                        .map(|parts| parts.join("\n\n"))
+                } else {
+                    match &source.spec.backend {
+                        BackendSpec::Model { .. } => history
+                            .run_last_main_model_reply(cut, run)
+                            .await
+                            .map_err(|error| error.to_string())?,
+                        BackendSpec::Executor { .. } => history
+                            .run_last_external_reply(cut, run, MAX_FALLBACK_MESSAGE_BYTES)
+                            .await
+                            .map_err(|error| error.to_string())?,
+                        BackendSpec::Historical {} => None,
+                    }
+                };
+
+                if run == boundary.run && user.is_none() && assistant.is_none() {
                     return Ok(None);
                 }
-                continue;
-            }
-            let run_items = facts_by_run.get(&run).map(Vec::as_slice).unwrap_or(&[]);
-            let user = self
-                .extract_visible_user_text(history, cut, source, run_items)
-                .await?;
-            let assistant = if is_bot {
-                // Consume each turn's SendUser replies once so continuations sharing turn_id do not duplicate them.
-                bot_replies
-                    .remove(&source.spec.turn_id)
-                    .filter(|parts| !parts.is_empty())
-                    .map(|parts| parts.join("\n\n"))
-            } else {
-                match &source.spec.backend {
-                    BackendSpec::Model { .. } => {
-                        extract_ordinary_model_reply(history, cut, run, run_items).await?
+                if user.is_some() || assistant.is_some() {
+                    turns_newest_first.push(VisibleTurn { user, assistant });
+                    if turns_newest_first.len() >= MAX_FALLBACK_TURNS {
+                        break 'scan;
                     }
-                    BackendSpec::Executor { .. } => extract_ordinary_executor_reply(run_items),
-                    BackendSpec::Historical {} => None,
                 }
-            };
+                if scanned_runs >= max_scan_runs {
+                    break 'scan;
+                }
+            }
 
-            if run == boundary.run && user.is_none() && assistant.is_none() {
-                return Ok(None);
+            if !page_full {
+                break;
             }
-            if user.is_some() || assistant.is_some() {
-                turns_newest_first.push(VisibleTurn { user, assistant });
-                if turns_newest_first.len() >= MAX_FALLBACK_TURNS {
-                    break;
-                }
-            }
+            before_sequence = last_sequence;
+        }
+
+        if !seen_boundary {
+            return Ok(None);
         }
 
         Ok(format_visible_dialogue(
@@ -1165,7 +1045,6 @@ impl Owner {
         history: &SessionHistory,
         cut: &HistoryCut,
         source: &RunSource,
-        run_items: &[HistoryItem],
     ) -> Result<Option<String>, String> {
         let mut parts = Vec::new();
         let mut seen_ids = HashSet::new();
@@ -1197,20 +1076,18 @@ impl Owner {
             }
         }
 
-        for item in run_items {
-            if !matches!(
-                item.recorded.fact,
-                Fact::StepPrepared { .. } | Fact::ExternalTaskPrepared { .. }
-            ) {
-                continue;
-            }
+        let prepared_sequences = history
+            .run_prepared_sequences(cut, source.run)
+            .await
+            .map_err(|error| error.to_string())?;
+        for sequence in prepared_sequences {
             let queue_page = history
-                .sources(cut, item.sequence, None, 16)
+                .sources(cut, sequence, None, 16)
                 .await
                 .map_err(|error| error.to_string())?;
             for entry in queue_page.sources {
                 let raw = history
-                    .source_content(cut, item.sequence, entry.position, &entry.request.source)
+                    .source_content(cut, sequence, entry.position, &entry.request.source)
                     .await
                     .map_err(|error| error.to_string())?;
                 if let Ok(message) = serde_json::from_slice::<RootSourceMessage>(&raw)

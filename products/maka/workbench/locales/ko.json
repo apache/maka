@@ -3776,7 +3776,7 @@
   "User action required": "사용자 조치 필요",
   "User input": "사용자 입력",
   "User message copied": "사용자 메시지 복사됨",
-  "Uses the current conversation’s model and reasoning effort.": "현재 대화의 모델과 추론 강도를 사용합니다.",
+  "Uses the conversation’s model when available, or the fallback model below.": "가능한 경우 대화의 모델을 사용하고, 그렇지 않으면 아래 대체 모델을 사용합니다.",
   "Value": "값",
   "Verification code": "확인 코드",
   "Version {version} is available for manual download.": "버전 {version} 수동 다운로드가 가능합니다.",
@@ -4447,7 +4447,6 @@
   "startup.failed": "Maka를 시작하지 못했습니다",
   "startup.stepProgress": "{current} / {total}단계",
   "startup.upgradingDatabase": "데이터베이스 업그레이드 중",
-  "External executor fallback model": "외부 실행기 대체 모델",
   "Fallback model": "대체 모델",
-  "Used only for external executor conversations such as Antigravity, Claude Code, or Codex. Leave off to skip predictions for those conversations.": "Antigravity, Claude Code, Codex와 같은 외부 실행기 대화에만 사용됩니다. 꺼 두면 해당 대화에서는 입력 예측을 건너뜁니다."
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "외부 에이전트를 사용하는 대화에 적용됩니다. 꺼 두면 해당 대화에서는 입력 예측을 건너뜁니다."
 }

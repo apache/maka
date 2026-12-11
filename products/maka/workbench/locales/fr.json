@@ -3776,7 +3776,7 @@
   "User action required": "Action utilisateur requise",
   "User input": "Saisie utilisateur",
   "User message copied": "Message utilisateur copié",
-  "Uses the current conversation’s model and reasoning effort.": "Utilise le modèle et l’effort de raisonnement de la conversation actuelle.",
+  "Uses the conversation’s model when available, or the fallback model below.": "Utilise le modèle de la conversation lorsqu’il est disponible, ou le modèle de secours ci-dessous.",
   "Value": "Valeur",
   "Verification code": "Code de vérification",
   "Version {version} is available for manual download.": "La version {version} est disponible en téléchargement manuel.",
@@ -4447,7 +4447,6 @@
   "startup.failed": "Impossible de démarrer Maka",
   "startup.stepProgress": "Étape {current} sur {total}",
   "startup.upgradingDatabase": "Mise à niveau de la base de données",
-  "External executor fallback model": "Modèle de secours pour exécuteurs externes",
   "Fallback model": "Modèle de secours",
-  "Used only for external executor conversations such as Antigravity, Claude Code, or Codex. Leave off to skip predictions for those conversations.": "Utilisé uniquement pour les conversations avec un exécuteur externe tel qu’Antigravity, Claude Code ou Codex. Laissez désactivé pour ignorer les prédictions dans ces conversations."
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "Utilisé pour les conversations gérées par des agents externes. Laissez désactivé pour y ignorer les prédictions."
 }

@@ -53,10 +53,21 @@ fn collect_content_refs(value: &Value, out: &mut Vec<(String, i64)>) {
 
 type ContentRefKey = (String, i64);
 
-fn split_request_spec_refs(raw: &[u8]) -> Option<(Vec<ContentRefKey>, Vec<ContentRefKey>)> {
+struct ParsedRequestSpec {
+    is_main: bool,
+    ephemeral: Vec<ContentRefKey>,
+    durable: Vec<ContentRefKey>,
+}
+
+fn parse_request_spec_refs(raw: &[u8]) -> Option<ParsedRequestSpec> {
     let Value::Object(map) = serde_json::from_slice::<Value>(raw).ok()? else {
         return None;
     };
+    let is_main = map
+        .get("accounting")
+        .and_then(|accounting| accounting.get("purpose"))
+        .and_then(Value::as_str)
+        == Some("main");
     let has_adjudications = map
         .get("adjudications")
         .and_then(Value::as_array)
@@ -70,7 +81,11 @@ fn split_request_spec_refs(raw: &[u8]) -> Option<(Vec<ContentRefKey>, Vec<Conten
             collect_content_refs(value, &mut durable);
         }
     }
-    Some((ephemeral, durable))
+    Some(ParsedRequestSpec {
+        is_main,
+        ephemeral,
+        durable,
+    })
 }
 
 fn resolve_content_id(
@@ -86,14 +101,16 @@ fn resolve_content_id(
 pub(crate) fn reclaim_for_run(
     c: &Connection,
     run: &str,
-    keep_steps: &[&str],
+    keep_step: Option<&str>,
+    retain_last_main_step: bool,
 ) -> Result<usize, StoreError> {
     let specs: Vec<(String, i64, Vec<u8>)> = {
         let mut stmt = c.prepare_cached(
             "SELECT r.step, r.content_id, maka_content_bytes(c.payload, c.encoding)
              FROM agent_request_specs r
              JOIN contents c ON c.id = r.content_id
-             WHERE r.run = ?1",
+             WHERE r.run = ?1
+             ORDER BY r.rowid ASC",
         )?;
         stmt.query_map([run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?
@@ -102,19 +119,28 @@ pub(crate) fn reclaim_for_run(
         return Ok(0);
     }
 
-    let mut candidate_refs = Vec::new();
-    let mut protected_refs = Vec::new();
     let mut protected_cids = HashSet::new();
+    let mut parsed_specs = Vec::with_capacity(specs.len());
+    let mut last_main_idx = None;
     for (step, spec_cid, raw) in &specs {
         protected_cids.insert(*spec_cid);
-        let Some((ephemeral, durable)) = split_request_spec_refs(raw) else {
+        let Some(parsed) = parse_request_spec_refs(raw) else {
             continue;
         };
-        protected_refs.extend(durable);
-        if keep_steps.contains(&step.as_str()) {
-            protected_refs.extend(ephemeral);
+        if retain_last_main_step && parsed.is_main {
+            last_main_idx = Some(parsed_specs.len());
+        }
+        parsed_specs.push((step.as_str(), parsed));
+    }
+
+    let mut candidate_refs = Vec::new();
+    let mut protected_refs = Vec::new();
+    for (idx, (step, parsed)) in parsed_specs.into_iter().enumerate() {
+        protected_refs.extend(parsed.durable);
+        if keep_step == Some(step) || last_main_idx == Some(idx) {
+            protected_refs.extend(parsed.ephemeral);
         } else {
-            candidate_refs.extend(ephemeral);
+            candidate_refs.extend(parsed.ephemeral);
         }
     }
     if candidate_refs.is_empty() {
@@ -186,6 +212,10 @@ pub(crate) fn reclaim_for_run(
     Ok(reclaimed)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Termination reclamation inspects the already-decoded RunSpec eligibility alongside termination facts"
+)]
 pub(crate) fn reclaim_on_termination(
     c: &Connection,
     run: RunId,
@@ -194,6 +224,7 @@ pub(crate) fn reclaim_on_termination(
     terminal: &Terminal,
     proactive_summary: Option<ModelAttemptId>,
     compacted_in_run: bool,
+    retain_prediction_step: bool,
 ) -> Result<bool, StoreError> {
     let run_str = run.to_string();
     // Match sql_compaction::previous_proactive_summary exactly: only a local,
@@ -218,34 +249,7 @@ pub(crate) fn reclaim_on_termination(
         _ => None,
     };
 
-    // Retain the single latest completed Main step on the newest completed Run so
-    // immediate composer message predictions can reuse the exact frozen wire prefix.
-    let keep_prediction_step: Option<String> = if matches!(terminal, Terminal::Completed) {
-        c.prepare_cached(
-            "SELECT r.step
-             FROM agent_request_specs r
-             JOIN contents c ON c.id = r.content_id
-             WHERE r.run = ?1
-               AND json_extract(maka_content_text(c.payload, c.encoding), '$.accounting.purpose') = 'main'
-             ORDER BY r.rowid DESC
-             LIMIT 1",
-        )?
-        .query_row([&run_str], |r| r.get::<_, String>(0))
-        .optional()?
-    } else {
-        None
-    };
-
-    let mut keep_steps: Vec<&str> = Vec::with_capacity(2);
-    if let Some(step) = keep_step.as_deref() {
-        keep_steps.push(step);
-    }
-    if let Some(step) = keep_prediction_step.as_deref()
-        && !keep_steps.contains(&step)
-    {
-        keep_steps.push(step);
-    }
-    let mut total = reclaim_for_run(c, &run_str, &keep_steps)?;
+    let mut total = reclaim_for_run(c, &run_str, keep_step.as_deref(), retain_prediction_step)?;
 
     // Reclaim the immediately preceding terminated Run's retained prediction step now
     // that a newer Run has become the session boundary, keeping its proactive summary
@@ -265,12 +269,12 @@ pub(crate) fn reclaim_on_termination(
         })
         .optional()?
     {
-        let prev_keep: Vec<&str> = if keep_step.is_some() || compacted_in_run {
-            Vec::new()
+        let prev_keep = if keep_step.is_some() || compacted_in_run {
+            None
         } else {
-            prev_proactive.as_deref().into_iter().collect()
+            prev_proactive.as_deref()
         };
-        total += reclaim_for_run(c, &prev_run, &prev_keep)?;
+        total += reclaim_for_run(c, &prev_run, prev_keep, false)?;
         reclaimed_runs.insert(prev_run);
     }
 
@@ -288,7 +292,7 @@ pub(crate) fn reclaim_on_termination(
         };
         for older in older_runs {
             if reclaimed_runs.insert(older.clone()) {
-                total += reclaim_for_run(c, &older, &[])?;
+                total += reclaim_for_run(c, &older, None, false)?;
             }
         }
     }
@@ -342,12 +346,106 @@ pub(crate) fn migrate_reclaim_all_terminated(c: &Connection) -> Result<(), Store
     };
 
     for run in terminated_runs {
-        let keep_steps: Vec<&str> = keep_by_run
-            .get(&run)
-            .map(String::as_str)
-            .into_iter()
-            .collect();
-        reclaim_for_run(c, &run, &keep_steps)?;
+        reclaim_for_run(c, &run, keep_by_run.get(&run).map(String::as_str), false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reclaim_for_run_selectively_retains_last_main_step_only_when_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("agent.sqlite")).unwrap();
+        maka_event_log::content::register_sql_functions(&db).unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&db, &migrations).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+
+        let insert_content = |digest: &str, payload: &[u8]| -> i64 {
+            db.query_row(
+                "INSERT INTO contents(content_sha256, payload) VALUES(?1, ?2) RETURNING id",
+                params![digest, payload],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let insert_step = |run: &str, step: &str, purpose: &str, eph_digest: &str| -> i64 {
+            let eph_cid = insert_content(eph_digest, b"ephemeral-blob");
+            db.execute(
+                "INSERT INTO agent_content_pins(run, content_id) VALUES(?1, ?2)",
+                params![run, eph_cid],
+            )
+            .unwrap();
+            let spec_json = serde_json::json!({
+                "accounting": { "purpose": purpose },
+                "requestContents": [{ "digest": eph_digest, "bytes": 14 }]
+            })
+            .to_string();
+            let spec_cid = insert_content(&format!("spec-{run}-{step}"), spec_json.as_bytes());
+            db.execute(
+                "INSERT INTO agent_request_specs(run, step, content_id) VALUES(?1, ?2, ?3)",
+                params![run, step, spec_cid],
+            )
+            .unwrap();
+            eph_cid
+        };
+        let is_pinned = |run: &str, cid: i64| -> bool {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_content_pins WHERE run=?1 AND content_id=?2)",
+                params![run, cid],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        // Run A: retain_last_main_step = true keeps only step-2 (last Main), reclaiming step-1 (earlier Main) and step-3 (Summary).
+        let run_a = "run-retain";
+        let a1 = insert_step(
+            run_a,
+            "step-1",
+            "main",
+            &format!("sha256:{}", "a".repeat(64)),
+        );
+        let a2 = insert_step(
+            run_a,
+            "step-2",
+            "main",
+            &format!("sha256:{}", "b".repeat(64)),
+        );
+        let a3 = insert_step(
+            run_a,
+            "step-3",
+            "summary",
+            &format!("sha256:{}", "c".repeat(64)),
+        );
+        assert_eq!(reclaim_for_run(&db, run_a, None, true).unwrap(), 2);
+        assert!(!is_pinned(run_a, a1));
+        assert!(is_pinned(run_a, a2));
+        assert!(!is_pinned(run_a, a3));
+
+        // Run B: retain_last_main_step = false (e.g. memory_projection or Executor) reclaims all steps immediately.
+        let run_b = "run-reclaim-all";
+        let b1 = insert_step(
+            run_b,
+            "b-step-1",
+            "main",
+            &format!("sha256:{}", "d".repeat(64)),
+        );
+        let b2 = insert_step(
+            run_b,
+            "b-step-2",
+            "main",
+            &format!("sha256:{}", "e".repeat(64)),
+        );
+        assert_eq!(reclaim_for_run(&db, run_b, None, false).unwrap(), 2);
+        assert!(!is_pinned(run_b, b1));
+        assert!(!is_pinned(run_b, b2));
+    }
 }

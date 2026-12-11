@@ -3776,7 +3776,7 @@
   "User action required": "需要用户操作",
   "User input": "用户输入",
   "User message copied": "用户消息已复制",
-  "Uses the current conversation’s model and reasoning effort.": "使用当前对话的模型和推理强度。",
+  "Uses the conversation’s model when available, or the fallback model below.": "可用时使用当前对话的模型，否则使用下方的回退模型。",
   "Value": "值",
   "Verification code": "校验码",
   "Version {version} is available for manual download.": "发现新版本 {version}（当前目录不可写，请手动下载）。",
@@ -4447,7 +4447,6 @@
   "startup.failed": "启动 Maka 失败",
   "startup.stepProgress": "第 {current} / {total} 步",
   "startup.upgradingDatabase": "正在升级数据库",
-  "External executor fallback model": "外部执行器回退模型",
   "Fallback model": "回退模型",
-  "Used only for external executor conversations such as Antigravity, Claude Code, or Codex. Leave off to skip predictions for those conversations.": "仅用于外部执行器会话（如 Antigravity、Claude Code 或 Codex）。保持关闭则会跳过这些会话的输入预测。"
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "用于由外部 Agent 驱动的对话。保持关闭则会跳过这些对话的输入预测。"
 }

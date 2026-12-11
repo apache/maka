@@ -106,7 +106,9 @@ export function PredictionSettings(props: { owner: GeneralSettingsOwner; request
           'Predictions appear in an empty message box. Accepting one fills in a draft; it never sends a message.',
         )}
       </SettingsLede>
-      <SettingsSection note={tr('Uses the current conversation’s model and reasoning effort.')}>
+      <SettingsSection
+        note={tr('Uses the conversation’s model when available, or the fallback model below.')}
+      >
         <SettingsSwitch
           label={tr('Show predictions')}
           checked={form()?.enabled ?? false}
@@ -123,9 +125,8 @@ export function PredictionSettings(props: { owner: GeneralSettingsOwner; request
         />
       </SettingsSection>
       <SettingsSection
-        title={tr('External executor fallback model')}
         note={tr(
-          'Used only for external executor conversations such as Antigravity, Claude Code, or Codex. Leave off to skip predictions for those conversations.',
+          'Used for conversations powered by external agents. Leave off to skip predictions there.',
         )}
       >
         <SettingsSelect

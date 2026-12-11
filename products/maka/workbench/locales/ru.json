@@ -3776,7 +3776,7 @@
   "User action required": "Требуется действие пользователя",
   "User input": "Ввод пользователя",
   "User message copied": "Сообщение пользователя скопировано",
-  "Uses the current conversation’s model and reasoning effort.": "Использует модель и уровень размышлений текущего диалога.",
+  "Uses the conversation’s model when available, or the fallback model below.": "Использует модель диалога, когда она доступна, или резервную модель ниже.",
   "Value": "Значение",
   "Verification code": "Код подтверждения",
   "Version {version} is available for manual download.": "Версия {version} доступна для ручной загрузки.",
@@ -4447,7 +4447,6 @@
   "startup.failed": "Не удалось запустить Maka",
   "startup.stepProgress": "Шаг {current} из {total}",
   "startup.upgradingDatabase": "Обновление базы данных",
-  "External executor fallback model": "Резервная модель для внешних исполнителей",
   "Fallback model": "Резервная модель",
-  "Used only for external executor conversations such as Antigravity, Claude Code, or Codex. Leave off to skip predictions for those conversations.": "Используется только для диалогов с внешними исполнителями, такими как Antigravity, Claude Code или Codex. Оставьте выключенным, чтобы пропускать подсказки в таких диалогах."
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "Используется для диалогов с внешними агентами. Оставьте выключенным, чтобы пропускать подсказки в них."
 }

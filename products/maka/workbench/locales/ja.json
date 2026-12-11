@@ -3776,7 +3776,7 @@
   "User action required": "ユーザーの操作が必要です",
   "User input": "ユーザー入力",
   "User message copied": "ユーザーメッセージをコピーしました",
-  "Uses the current conversation’s model and reasoning effort.": "現在の会話のモデルと推論強度を使用します。",
+  "Uses the conversation’s model when available, or the fallback model below.": "利用可能な場合は会話のモデルを使用し、そうでない場合は下のフォールバックモデルを使用します。",
   "Value": "値",
   "Verification code": "確認コード",
   "Version {version} is available for manual download.": "バージョン {version} を手動ダウンロードできます。",
@@ -4447,7 +4447,6 @@
   "startup.failed": "Maka の起動に失敗しました",
   "startup.stepProgress": "ステップ {current} / {total}",
   "startup.upgradingDatabase": "データベースを更新中",
-  "External executor fallback model": "外部エグゼキューターのフォールバックモデル",
   "Fallback model": "フォールバックモデル",
-  "Used only for external executor conversations such as Antigravity, Claude Code, or Codex. Leave off to skip predictions for those conversations.": "Antigravity、Claude Code、Codex などの外部エグゼキューターの会話にのみ使用されます。オフのままにすると、これらの会話では入力予測をスキップします。"
+  "Used for conversations powered by external agents. Leave off to skip predictions there.": "外部エージェントを使う会話で使用されます。オフのままにすると、それらの会話では入力予測をスキップします。"
 }

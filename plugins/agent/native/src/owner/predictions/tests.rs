@@ -25,8 +25,8 @@ use maka_agent_facts::{
         policy::{MemoryPolicy, MessagePredictionSettings, RuntimePolicyMutationResult},
     },
     durable::{
-        BackendSpec, Budget, ExternalFinalMessage, ExternalTaskId, Fact, FactId, RecordedFact,
-        RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, Terminal, Trigger, UnixMillis,
+        BackendSpec, Budget, ExternalFinalMessage, ExternalTaskId, Fact, FactId, RunId, RunOrigin,
+        RunOwner, RunSpec, SCHEMA_VERSION, Terminal, Trigger, UnixMillis,
     },
     execution::CollaborationMode,
     executor::{
@@ -208,12 +208,42 @@ fn codex_backend() -> Value {
     json!({ "kind": "executor", "selection": codex_selection() })
 }
 
+struct ExecutorTaskPlan {
+    reasoning_deltas: Vec<String>,
+    intermediate_message: Option<(String, String)>,
+    output_chunks: Vec<String>,
+    message_id: String,
+    outcome: Terminal,
+    include_final_message: bool,
+    include_tool_result: bool,
+}
+
 async fn commit_executor_run(
     fx: &Boundary,
     session: &str,
     user_text: &str,
     origin: Option<MessageOrigin>,
     reply: Option<(&str, &str)>,
+) -> String {
+    let task = reply.map(|(reasoning, text)| ExecutorTaskPlan {
+        reasoning_deltas: vec![reasoning.to_owned()],
+        intermediate_message: None,
+        output_chunks: vec![text.to_owned()],
+        message_id: format!("answer-{}", Uuid::new_v4()),
+        outcome: Terminal::Completed,
+        include_final_message: true,
+        include_tool_result: true,
+    });
+    commit_executor_run_with_task(fx, session, user_text, origin, Terminal::Completed, task).await
+}
+
+async fn commit_executor_run_with_task(
+    fx: &Boundary,
+    session: &str,
+    user_text: &str,
+    origin: Option<MessageOrigin>,
+    run_terminal: Terminal,
+    task_plan: Option<ExecutorTaskPlan>,
 ) -> String {
     let data = fx.root_store().data_writer().expect("data writer");
     let store =
@@ -308,12 +338,8 @@ async fn commit_executor_run(
         .expect("admit")
         .head;
     let claim = store.claim(run).await.expect("claim");
-    let mut facts = Vec::new();
-    if let Some((reasoning_text, reply_text)) = reply {
+    if let Some(plan) = task_plan {
         let task = ExternalTaskId::new();
-        let answer_id = format!("answer-{run}");
-        let end_fact = FactId::new();
-        // Prepare live_workspace in a separate batch so ExternalTaskClosed does not require staged publication.
         head = store
             .append(
                 &claim,
@@ -331,24 +357,43 @@ async fn commit_executor_run(
             .await
             .expect("prepare")
             .head;
-        facts.extend([
-            Change::new(Fact::ExternalTaskAdmitted { task }, now),
-            Change::new(
+        let mut facts = vec![Change::new(Fact::ExternalTaskAdmitted { task }, now)];
+        let mut index = 0u64;
+        for reasoning in plan.reasoning_deltas {
+            facts.push(Change::new(
                 Fact::ExternalTaskObserved {
                     task,
-                    index: 0,
+                    index,
                     output: ExecutorOutput::ThinkingDelta {
-                        message_id: format!("reason-{run}"),
-                        text: reasoning_text.to_owned(),
+                        message_id: format!("reason-{task}"),
+                        text: reasoning,
                     },
                     model_time_ms: None,
                 },
                 now,
-            ),
-            Change::new(
+            ));
+            index += 1;
+        }
+        if let Some((mid_id, mid_text)) = plan.intermediate_message {
+            facts.push(Change::new(
                 Fact::ExternalTaskObserved {
                     task,
-                    index: 1,
+                    index,
+                    output: ExecutorOutput::OutputDelta {
+                        message_id: mid_id,
+                        text: mid_text,
+                    },
+                    model_time_ms: None,
+                },
+                now,
+            ));
+            index += 1;
+        }
+        if plan.include_tool_result {
+            facts.push(Change::new(
+                Fact::ExternalTaskObserved {
+                    task,
+                    index,
                     output: ExecutorOutput::ToolResult {
                         tool_call_id: "tool-1".into(),
                         text: "SECRET_EXTERNAL_TOOL_OUTPUT".into(),
@@ -358,100 +403,103 @@ async fn commit_executor_run(
                     model_time_ms: None,
                 },
                 now,
-            ),
-            Change::new(
+            ));
+            index += 1;
+        }
+        for chunk in plan.output_chunks {
+            facts.push(Change::new(
                 Fact::ExternalTaskObserved {
                     task,
-                    index: 2,
+                    index,
                     output: ExecutorOutput::OutputDelta {
-                        message_id: answer_id.clone(),
-                        text: reply_text.to_owned(),
+                        message_id: plan.message_id.clone(),
+                        text: chunk,
                     },
                     model_time_ms: None,
                 },
                 now,
-            ),
-            Change {
-                id: end_fact,
-                at: now,
-                fact: Fact::ExternalTaskObserved {
-                    task,
-                    index: 3,
-                    output: ExecutorOutput::MessageEnd {
-                        message_id: answer_id.clone(),
-                    },
-                    model_time_ms: None,
+            ));
+            index += 1;
+        }
+        let end_fact = FactId::new();
+        facts.push(Change {
+            id: end_fact,
+            at: now,
+            fact: Fact::ExternalTaskObserved {
+                task,
+                index,
+                output: ExecutorOutput::MessageEnd {
+                    message_id: plan.message_id.clone(),
                 },
+                model_time_ms: None,
             },
-            Change::new(
-                Fact::ExternalTaskClosed {
-                    task,
-                    outcome: Terminal::Completed,
-                    diagnostic: None,
-                    final_message: Some(ExternalFinalMessage {
-                        message_id: answer_id,
-                        end: end_fact,
-                    }),
-                },
-                now,
-            ),
-            Change::new(
-                Fact::ExternalTaskCleanupObserved {
-                    task,
-                    cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
-                },
-                now,
-            ),
-        ]);
+        });
+        facts.push(Change::new(
+            Fact::ExternalTaskClosed {
+                task,
+                outcome: plan.outcome,
+                diagnostic: None,
+                final_message: plan.include_final_message.then_some(ExternalFinalMessage {
+                    message_id: plan.message_id,
+                    end: end_fact,
+                }),
+            },
+            now,
+        ));
+        facts.push(Change::new(
+            Fact::ExternalTaskCleanupObserved {
+                task,
+                cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+            },
+            now,
+        ));
+        for chunk in facts.chunks(512) {
+            head = store
+                .append(&claim, head, chunk.to_vec(), vec![])
+                .await
+                .expect("append task")
+                .head;
+        }
     }
-    facts.push(Change::new(
-        Fact::RunTerminated {
-            terminal: Terminal::Completed,
-            diagnostic: None,
-        },
-        now,
-    ));
     store
-        .append(&claim, head, facts, vec![])
+        .append(
+            &claim,
+            head,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: run_terminal,
+                    diagnostic: None,
+                },
+                now,
+            )],
+            vec![],
+        )
         .await
-        .expect("append");
+        .expect("terminate");
     drop(claim);
     fx.wait_idle(session).await;
     turn_id
 }
 
-fn history_item(sequence: u64, run: RunId, fact: Fact) -> HistoryItem {
-    HistoryItem {
-        sequence,
-        admission_sequence: 1,
-        scope: maka_agent_state::session_history::HistoryScope {
-            step: None,
-            attempt: None,
-        },
-        recorded: RecordedFact {
-            schema_version: SCHEMA_VERSION,
-            run,
-            revision: sequence,
-            id: FactId::new(),
-            at: UnixMillis(1_700_000_000_000 + sequence as i64),
-            fact,
-        },
-    }
-}
-
 #[test]
-fn truncate_utf8_bytes_respects_multibyte_char_boundaries() {
+fn truncate_utf8_bytes_head_and_tail_respect_multibyte_boundaries() {
     let sample = "你好世界🚀🔥abc";
     for limit in 0..=sample.len() + 4 {
-        let truncated = truncate_utf8_bytes(sample, limit);
-        assert!(truncated.len() <= limit, "limit {limit}: {truncated:?}");
-        assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+        let head = truncate_utf8_bytes(sample, limit);
+        assert!(head.len() <= limit, "head limit {limit}: {head:?}");
+        assert!(std::str::from_utf8(head.as_bytes()).is_ok());
+        let tail = truncate_utf8_bytes_tail(sample, limit);
+        assert!(tail.len() <= limit, "tail limit {limit}: {tail:?}");
+        assert!(std::str::from_utf8(tail.as_bytes()).is_ok());
     }
     assert_eq!(truncate_utf8_bytes(sample, sample.len()), sample);
+    assert_eq!(truncate_utf8_bytes_tail(sample, sample.len()), sample);
+    let kept_tail = truncate_utf8_bytes_tail(sample, 10);
+    assert!(kept_tail.starts_with('…') && kept_tail.ends_with("🔥abc"));
 }
 
 #[test]
-fn format_visible_dialogue_keeps_most_recent_turns_within_budget() {
+fn format_visible_dialogue_keeps_recent_turns_and_assistant_tail() {
     let turns: Vec<VisibleTurn> = (1..=8)
         .rev()
         .map(|i| VisibleTurn {
@@ -465,89 +513,18 @@ fn format_visible_dialogue_keeps_most_recent_turns_within_budget() {
     assert!(full.find("user-3").unwrap() < full.find("user-8").unwrap());
 
     let tight = format_visible_dialogue(&turns, 40).unwrap();
-    assert!(tight.len() <= 40 && tight.contains("user-8"));
-}
+    assert!(tight.len() <= 40 && tight.contains("assistant-8"));
 
-#[test]
-fn extract_ordinary_executor_reply_isolates_tasks_and_drops_failed_retries() {
-    let run = RunId::new();
-    let failed_task = ExternalTaskId::new();
-    let ok_task = ExternalTaskId::new();
-    let msg_id = "msg-1".to_owned();
-    let base = vec![
-        history_item(
-            1,
-            run,
-            Fact::ExternalTaskObserved {
-                task: failed_task,
-                index: 0,
-                output: ExecutorOutput::OutputDelta {
-                    message_id: msg_id.clone(),
-                    text: "FAILED_PARTIAL_FRAGMENT ".into(),
-                },
-                model_time_ms: None,
-            },
-        ),
-        history_item(
-            2,
-            run,
-            Fact::ExternalTaskClosed {
-                task: failed_task,
-                outcome: Terminal::Failed,
-                diagnostic: Some("transient error".into()),
-                final_message: None,
-            },
-        ),
-        history_item(
-            3,
-            run,
-            Fact::ExternalTaskObserved {
-                task: ok_task,
-                index: 0,
-                output: ExecutorOutput::OutputDelta {
-                    message_id: msg_id.clone(),
-                    text: "Completed retry reply.".into(),
-                },
-                model_time_ms: None,
-            },
-        ),
-    ];
-
-    let mut with_final = base.clone();
-    with_final.push(history_item(
-        4,
-        run,
-        Fact::ExternalTaskClosed {
-            task: ok_task,
-            outcome: Terminal::Completed,
-            diagnostic: None,
-            final_message: Some(ExternalFinalMessage {
-                message_id: msg_id,
-                end: FactId::new(),
-            }),
-        },
-    ));
-    assert_eq!(
-        extract_ordinary_executor_reply(&with_final).as_deref(),
-        Some("Completed retry reply.")
-    );
-
-    let mut without_final = base.clone();
-    without_final.push(history_item(
-        4,
-        run,
-        Fact::ExternalTaskClosed {
-            task: ok_task,
-            outcome: Terminal::Completed,
-            diagnostic: None,
-            final_message: None,
-        },
-    ));
-    assert_eq!(
-        extract_ordinary_executor_reply(&without_final).as_deref(),
-        Some("Completed retry reply.")
-    );
-    assert_eq!(extract_ordinary_executor_reply(&base[..2]), None);
+    let long_assistant = format!("{}CLOSING_FOLLOWUP_QUESTION?", "A".repeat(3_000));
+    let dialogue = format_visible_dialogue(
+        &[VisibleTurn {
+            user: Some("Short user request".into()),
+            assistant: Some(long_assistant),
+        }],
+        MAX_FALLBACK_DIALOGUE_BYTES,
+    )
+    .unwrap();
+    assert!(dialogue.contains("Assistant: …") && dialogue.contains("CLOSING_FOLLOWUP_QUESTION?"));
 }
 
 #[tokio::test]
@@ -599,11 +576,14 @@ async fn native_with_memory_projection_and_makabot_uses_visible_dialogue_fallbac
     const ORDINARY_THINKING: &str = "SECRET_ORDINARY_THINKING_NOISE";
 
     let ordinary_saw_memory = Arc::new(AtomicBool::new(false));
+    let ordinary_tool_step = Arc::new(AtomicBool::new(false));
     let seen_predictions = Arc::new(AsyncMutex::new(Vec::<NormalizedRequest>::new()));
     let ord_mem = ordinary_saw_memory.clone();
+    let ord_tool = ordinary_tool_step.clone();
     let seen = seen_predictions.clone();
     let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
         let ord_mem = ord_mem.clone();
+        let ord_tool = ord_tool.clone();
         let seen = seen.clone();
         async move {
             let full = all_request_text(&request);
@@ -641,6 +621,27 @@ async fn native_with_memory_projection_and_makabot_uses_visible_dialogue_fallbac
             if full.contains(MEMORY_SENTINEL) {
                 ord_mem.store(true, Ordering::SeqCst);
             }
+            if last_tool(&request).is_none()
+                && let Some(tool) = request
+                    .tools
+                    .iter()
+                    .find(|t| t.name == "SettingsGet" || t.name == "NoteSearch")
+            {
+                ord_tool.store(true, Ordering::SeqCst);
+                let args = if tool.name == "NoteSearch" {
+                    json!({ "query": "test" })
+                } else {
+                    json!({})
+                };
+                return Some(
+                    TurnPlan::new()
+                        .push_reasoning(ORDINARY_THINKING)
+                        .push_text("STALE_INTERMEDIATE_NARRATION")
+                        .push_tool_call("step-1-tool", &tool.name, args)
+                        .with_usage(Usage::new(25, 10))
+                        .finish(FinishReason::ToolCalls),
+                );
+            }
             Some(
                 TurnPlan::new()
                     .push_reasoning(ORDINARY_THINKING)
@@ -659,6 +660,7 @@ async fn native_with_memory_projection_and_makabot_uses_visible_dialogue_fallbac
     let ordinary = create_session(&fx, "ordinary-mem", fx.backend(), None).await;
     let ord_turn = send_and_wait(&fx, &ordinary, json!("Did the test suite pass?")).await;
     assert!(ordinary_saw_memory.load(Ordering::SeqCst));
+    assert!(ordinary_tool_step.load(Ordering::SeqCst));
     assert_eq!(
         predict(&fx, &ordinary, &ord_turn).await["suggestion"],
         "Check production metrics too"
@@ -672,7 +674,11 @@ async fn native_with_memory_projection_and_makabot_uses_visible_dialogue_fallbac
             text.contains("Did the test suite pass?")
                 && text.contains("Tests are passing locally.")
         );
-        assert!(!text.contains(MEMORY_SENTINEL) && !text.contains(ORDINARY_THINKING));
+        assert!(
+            !text.contains("STALE_INTERMEDIATE_NARRATION")
+                && !text.contains(MEMORY_SENTINEL)
+                && !text.contains(ORDINARY_THINKING)
+        );
     }
 
     set_memory_read(&fx, false).await;
@@ -811,13 +817,11 @@ async fn compaction_summary_and_context_compact_runs_never_leak_into_predictions
     let captured = seen_predictions.lock().await;
     assert_eq!(captured.len(), 2);
     let text = all_request_text(&captured[1]);
+    assert!(text.contains("Third normal turn") && text.contains("Third visible reply."));
     assert!(
-        text.contains("First normal turn")
-            && text.contains("Third normal turn")
-            && text.contains("Third visible reply.")
-    );
-    assert!(
-        !text.contains(EXPLICIT_COMPACT_SUMMARY)
+        !text.contains("First normal turn")
+            && !text.contains("MIDRUN_OVERFLOW_USER_PROMPT")
+            && !text.contains(EXPLICIT_COMPACT_SUMMARY)
             && !text.contains(MIDRUN_COMPACT_SUMMARY)
             && !text.contains(MEMORY_SENTINEL)
     );
@@ -912,6 +916,135 @@ async fn external_executor_predictions_respect_fallback_model_and_ordinary_sessi
     enable_predictions(&fx, true, Some(fallback)).await;
     assert!(predict(&fx, &bot_session, &bot_visible_turn).await["suggestion"].is_null());
     assert_eq!(seen_predictions.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn external_executor_handles_high_fact_stream_failed_retries_failed_history_and_bot_patrols()
+{
+    let seen_predictions = Arc::new(AsyncMutex::new(Vec::<NormalizedRequest>::new()));
+    let seen = seen_predictions.clone();
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
+        let seen = seen.clone();
+        async move {
+            if is_prediction_request(&request) {
+                seen.lock().await.push(request);
+                return reply(r#"{"suggestion":"Ship the release"}"#);
+            }
+            reply("unexpected non-prediction call")
+        }
+    })
+    .await;
+
+    let fx = Boundary::open_bot_with_external(
+        mock,
+        Some(json!({ "runtimes": { "claude": false, "codex": true } })),
+    )
+    .await;
+    enable_predictions(
+        &fx,
+        false,
+        Some(ModelSelection {
+            connection_id: fx.connection_id.clone(),
+            model_id: MODEL.into(),
+            service_tier: None,
+        }),
+    )
+    .await;
+
+    // 1. Failed historical run must be excluded; >4,500 facts + intermediate message must retain only the final closing tail.
+    let session = create_session(&fx, "codex-scale", codex_backend(), Some(json!([]))).await;
+    let shared_msg_id = "shared-retry-msg".to_owned();
+    let _ = commit_executor_run_with_task(
+        &fx,
+        &session,
+        "FAILED_HISTORY_USER",
+        None,
+        Terminal::Failed,
+        Some(ExecutorTaskPlan {
+            reasoning_deltas: vec![],
+            intermediate_message: None,
+            output_chunks: vec!["FAILED_HISTORY_REPLY".into()],
+            message_id: shared_msg_id.clone(),
+            outcome: Terminal::Failed,
+            include_final_message: false,
+            include_tool_result: false,
+        }),
+    )
+    .await;
+
+    let mut output_chunks: Vec<String> = (0..120)
+        .map(|i| format!("chunk-{i:03}: {} ", "x".repeat(20)))
+        .collect();
+    output_chunks.push("FINAL_TAIL_QUESTION: Should we ship?".into());
+    let boundary_turn = commit_executor_run_with_task(
+        &fx,
+        &session,
+        "Run the large refactor",
+        None,
+        Terminal::Completed,
+        Some(ExecutorTaskPlan {
+            reasoning_deltas: (0..4_500).map(|_| "r".to_owned()).collect(),
+            intermediate_message: Some((
+                "mid-step-msg".into(),
+                "STALE_EXTERNAL_INTERMEDIATE_STEP".into(),
+            )),
+            output_chunks,
+            message_id: shared_msg_id,
+            outcome: Terminal::Completed,
+            include_final_message: true,
+            include_tool_result: false,
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        predict(&fx, &session, &boundary_turn).await["suggestion"],
+        "Ship the release"
+    );
+    {
+        let captured = seen_predictions.lock().await;
+        assert_eq!(captured.len(), 1);
+        let text = all_request_text(&captured[0]);
+        assert!(
+            text.contains("Run the large refactor")
+                && text.contains("FINAL_TAIL_QUESTION: Should we ship?")
+        );
+        assert!(
+            !text.contains("FAILED_HISTORY_USER")
+                && !text.contains("FAILED_HISTORY_REPLY")
+                && !text.contains("STALE_EXTERNAL_INTERMEDIATE_STEP")
+        );
+    }
+
+    // 2. MakaBot with 30 silent patrols (> old 24-run cap) still recovers the prior visible user turn.
+    let bot_session = open_bot(&fx).await;
+    let _ = commit_executor_run(&fx, &bot_session, "PRIOR_VISIBLE_BOT_TOPIC", None, None).await;
+    for i in 0..30 {
+        let _ = commit_executor_run(
+            &fx,
+            &bot_session,
+            &format!("SILENT_PATROL_{i}"),
+            Some(MessageOrigin::Automation {
+                automation_id: format!("auto-{i}"),
+                title: "Patrol".into(),
+            }),
+            None,
+        )
+        .await;
+    }
+    let followup_turn =
+        commit_executor_run(&fx, &bot_session, "Any update on that?", None, None).await;
+    assert_eq!(
+        predict(&fx, &bot_session, &followup_turn).await["suggestion"],
+        "Ship the release"
+    );
+    let captured = seen_predictions.lock().await;
+    assert_eq!(captured.len(), 2);
+    let bot_text = all_request_text(&captured[1]);
+    assert!(
+        bot_text.contains("PRIOR_VISIBLE_BOT_TOPIC") && bot_text.contains("Any update on that?")
+    );
+    assert!(!bot_text.contains("SILENT_PATROL_"));
 }
 
 #[tokio::test]
