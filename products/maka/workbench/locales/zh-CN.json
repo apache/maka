@@ -4403,6 +4403,8 @@
   "Tab": "制表符",
   "Column {index}": "第 {index} 列",
   "CSV table": "CSV 表格",
+  "Collapse message": "收起消息",
+  "Expand message": "展开消息",
   "No data rows": "无数据行",
   "This table file is empty.": "此表格文件为空。",
   "View source": "查看源码",

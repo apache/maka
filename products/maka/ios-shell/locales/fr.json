@@ -757,6 +757,8 @@
   "Search skills": "Rechercher des compétences",
   "{count} selected": "{count} sélectionné(s)",
   "Add \"{name}\"": "Ajouter « {name} »",
+  "Collapse message": "Réduire le message",
+  "Expand message": "Développer le message",
   "Could not load skills.": "Impossible de charger les compétences.",
   "No skills match this search.": "Aucune compétence ne correspond à cette recherche.",
   "Selected": "Sélectionnées"

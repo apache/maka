@@ -4403,6 +4403,8 @@
   "Tab": "Tabulação",
   "Column {index}": "Coluna {index}",
   "CSV table": "Tabela CSV",
+  "Collapse message": "Recolher mensagem",
+  "Expand message": "Expandir mensagem",
   "No data rows": "Sem linhas de dados",
   "This table file is empty.": "Este arquivo de tabela está vazio.",
   "View source": "Ver código-fonte",

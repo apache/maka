@@ -4403,6 +4403,8 @@
   "Tab": "Tabulator",
   "Column {index}": "Spalte {index}",
   "CSV table": "CSV-Tabelle",
+  "Collapse message": "Nachricht einklappen",
+  "Expand message": "Nachricht ausklappen",
   "No data rows": "Keine Datenzeilen",
   "This table file is empty.": "Diese Tabellendatei ist leer.",
   "View source": "Quelltext anzeigen",

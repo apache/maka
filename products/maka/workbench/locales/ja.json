@@ -4403,6 +4403,8 @@
   "Tab": "タブ",
   "Column {index}": "列 {index}",
   "CSV table": "CSV テーブル",
+  "Collapse message": "メッセージを折りたたむ",
+  "Expand message": "メッセージを展開",
   "No data rows": "データ行なし",
   "This table file is empty.": "このテーブルファイルは空です。",
   "View source": "ソースを表示",

@@ -46,6 +46,7 @@ import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
+import { UserMessageBody } from './UserMessageBody';
 import {
   durations,
   easeOut,
@@ -1066,17 +1067,23 @@ export function MessageRow({
                       }}
                     >
                       <MessageQuotes quotes={() => row().quotes ?? []} />
-                      <SkillMessage
-                        row={row}
-                        presentation={userPresentation}
-                        sourceId={sourceId()}
-                        sessionId={sessionId}
-                        openSession={openSession}
-                        openLink={openLink}
-                        userScroll={userScroll}
+                      <UserMessageBody
+                        text={() => row().text}
                         menu={menu ? withMenu : undefined}
-                        selection={selection}
-                      />
+                        onCollapse={selection.clear}
+                      >
+                        <SkillMessage
+                          row={row}
+                          presentation={userPresentation}
+                          sourceId={sourceId()}
+                          sessionId={sessionId}
+                          openSession={openSession}
+                          openLink={openLink}
+                          userScroll={userScroll}
+                          menu={menu ? withMenu : undefined}
+                          selection={selection}
+                        />
+                      </UserMessageBody>
                       <If when={(row().attachments?.length ?? 0) > 0}>
                         <HistoryAttachments
                           userScroll={userScroll}

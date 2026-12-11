@@ -70,6 +70,7 @@ const glyphs = {
   chevronRight: [{ tag: 'path', d: 'm9.5 6.5 5.5 5.5-5.5 5.5' }],
   chevronLeft: [{ tag: 'path', d: 'm14.5 6.5-5.5 5.5 5.5 5.5' }],
   chevronDown: [{ tag: 'path', d: 'm6.5 9.5 5.5 5.5 5.5-5.5' }],
+  chevronUp: [{ tag: 'path', d: 'm6.5 14.5 5.5-5.5 5.5 5.5' }],
   plus: [
     { tag: 'line', x1: 12, y1: 5, x2: 12, y2: 19 },
     { tag: 'line', x1: 5, y1: 12, x2: 19, y2: 12 },

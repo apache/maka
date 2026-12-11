@@ -4403,6 +4403,8 @@
   "Tab": "Табуляция",
   "Column {index}": "Столбец {index}",
   "CSV table": "Таблица CSV",
+  "Collapse message": "Свернуть сообщение",
+  "Expand message": "Развернуть сообщение",
   "No data rows": "Нет строк данных",
   "This table file is empty.": "Этот файл таблицы пуст.",
   "View source": "Открыть исходник",

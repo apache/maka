@@ -4403,6 +4403,8 @@
   "Tab": "탭",
   "Column {index}": "열 {index}",
   "CSV table": "CSV 표",
+  "Collapse message": "메시지 접기",
+  "Expand message": "메시지 펼치기",
   "No data rows": "데이터 행 없음",
   "This table file is empty.": "이 표 파일은 비어 있습니다.",
   "View source": "소스 보기",

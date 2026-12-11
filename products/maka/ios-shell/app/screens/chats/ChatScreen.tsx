@@ -142,6 +142,7 @@ import {
   attachmentStripReserve,
 } from './AttachmentStrip';
 import { ChatDetails } from './ChatDetails';
+import { UserMessageBody } from './UserMessageBody';
 import { PredictionRow } from './PredictionRow';
 import { ThinkingSlider } from './ThinkingSlider';
 import { navigationTriggers } from '../../../../../../plugins/agent/conversations/navigationTriggers';
@@ -593,9 +594,7 @@ function RoomTranscriptItem(props: { message: AgentRoomMessage; onPreview: OnAtt
               />
             }
           >
-            <Text style={{ ...type.body, color: token('foreground') }}>
-              {props.message.content.text}
-            </Text>
+            <UserMessageBody text={() => props.message.content.text} />
           </If>
         </If>
         <If when={props.message.deletedAt == null}>
@@ -1579,7 +1578,13 @@ export function ChatScreen(
           <HistoryQuotes quotes={props.turn.quotes ?? []} />
           <Each of={props.turn.bodies} key={(row) => row.key}>
             {(row) => (
-              <MessageBody row={row()} limitReached={quoteLimitReached()} onQuote={quoteMessage} />
+              <UserMessageBody text={() => row().text}>
+                <MessageBody
+                  row={row()}
+                  limitReached={quoteLimitReached()}
+                  onQuote={quoteMessage}
+                />
+              </UserMessageBody>
             )}
           </Each>
           <If when={props.turn.attachments}>
@@ -2239,9 +2244,7 @@ export function ChatScreen(
                       }))}
                     />
                     <If when={send().draft.input.text}>
-                      <Text style={{ ...type.body, color: token('foreground') }}>
-                        {send().draft.input.text}
-                      </Text>
+                      <UserMessageBody text={() => send().draft.input.text} />
                     </If>
                     <Each of={send().draft.links} key={(link) => link.id}>
                       {(link) => (
