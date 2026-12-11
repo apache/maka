@@ -4446,5 +4446,16 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archivia le sessioni inattive ed elimina definitivamente le tracce obsolete degli strumenti su {count} sessioni idonee (~{size} recuperabili). I messaggi della conversazione restano ricercabili.",
   "startup.failed": "Impossibile avviare Maka",
   "startup.stepProgress": "Passaggio {current} di {total}",
-  "startup.upgradingDatabase": "Aggiornamento del database"
+  "startup.upgradingDatabase": "Aggiornamento del database",
+  "Got it": "Ho capito",
+  "What's New": "Novità",
+  "What's New in {version}": "Novità in {version}",
+  "Updated to {version}": "Aggiornato a {version}",
+  "Updated from {version}": "Aggiornato da {version}",
+  "See what changed in this release.": "Scopri le novità di questa versione.",
+  "See what changed in {version}.": "Scopri cosa è cambiato in {version}.",
+  "Loading release notes…": "Caricamento delle note di rilascio…",
+  "Full release notes": "Note di rilascio complete",
+  "Jump to settings": "Vai alle impostazioni",
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Aggiornato a {version}. Apri le note di rilascio complete su GitHub per vedere ogni modifica."
 }

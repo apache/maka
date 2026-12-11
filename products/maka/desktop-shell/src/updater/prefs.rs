@@ -21,12 +21,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
 };
 
 pub(crate) const PREFERENCES_FILE: &str = "desktop-updater.json";
 pub(crate) const DEFAULT_SCHEDULED_RESTART_TIME: &str = "04:00";
+pub(crate) const MAX_CACHED_RELEASE_NOTES: usize = 5;
 
 fn default_auto_check_and_download() -> bool {
     true
@@ -104,6 +106,15 @@ pub(crate) struct VersionDateRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct CachedReleaseNotes {
+    pub version: String,
+    pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PersistedUpdaterState {
     #[serde(default = "default_auto_check_and_download")]
     pub auto_check_and_download: bool,
@@ -115,6 +126,10 @@ pub(crate) struct PersistedUpdaterState {
     pub last_auto_restart_attempt: Option<VersionDateRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_auto_restart: Option<VersionDateRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cached_release_notes: BTreeMap<String, CachedReleaseNotes>,
 }
 
 impl Default for PersistedUpdaterState {
@@ -125,6 +140,45 @@ impl Default for PersistedUpdaterState {
             scheduled_restart_time: default_scheduled_restart_time(),
             last_auto_restart_attempt: None,
             skipped_auto_restart: None,
+            last_seen_version: None,
+            cached_release_notes: BTreeMap::new(),
+        }
+    }
+}
+
+fn sanitize_cached_release_notes(
+    cache: &mut BTreeMap<String, CachedReleaseNotes>,
+    keep_versions: &[&str],
+) {
+    cache.retain(|key, entry| {
+        let key_trimmed = key.trim();
+        if key_trimmed.is_empty() || key_trimmed != key {
+            return false;
+        }
+        let Some(notes) = maka_updater::truncate_release_notes(&entry.notes) else {
+            return false;
+        };
+        entry.version = key.clone();
+        entry.notes = notes;
+        entry.url = entry
+            .url
+            .as_deref()
+            .filter(|url| maka_updater::is_safe_https_url(url))
+            .map(str::to_owned);
+        true
+    });
+
+    while cache.len() > MAX_CACHED_RELEASE_NOTES {
+        let victim = cache
+            .keys()
+            .filter(|k| !keep_versions.iter().any(|keep| keep == &k.as_str()))
+            .min_by(|a, b| maka_updater::compare_versions(a, b))
+            .cloned();
+        match victim {
+            Some(key) => {
+                cache.remove(&key);
+            }
+            None => break,
         }
     }
 }
@@ -162,6 +216,18 @@ impl PreferencesStore {
                     let mut prefs = parsed.preferences();
                     prefs.sanitize();
                     parsed.scheduled_restart_time = prefs.scheduled_restart_time;
+                    parsed.last_seen_version = parsed
+                        .last_seen_version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned);
+                    let keep = parsed
+                        .last_seen_version
+                        .as_deref()
+                        .map(|v| vec![v])
+                        .unwrap_or_default();
+                    sanitize_cached_release_notes(&mut parsed.cached_release_notes, &keep);
                     parsed
                 }
                 Err(error) => {
@@ -190,6 +256,57 @@ impl PreferencesStore {
 
     pub(crate) fn is_blocked_for(&self, version: &str, window_date: &str) -> bool {
         self.state.is_blocked_for(version, window_date)
+    }
+
+    pub(crate) fn last_seen_version(&self) -> Option<&str> {
+        self.state.last_seen_version.as_deref()
+    }
+
+    pub(crate) fn cached_release_notes(&self, version: &str) -> Option<&CachedReleaseNotes> {
+        self.state.cached_release_notes.get(version)
+    }
+
+    pub(crate) fn plan_mark_version_seen(&self, version: &str) -> Option<PersistedUpdaterState> {
+        let trimmed = version.trim();
+        if trimmed.is_empty() || self.state.last_seen_version.as_deref() == Some(trimmed) {
+            return None;
+        }
+        let mut next = self.state.clone();
+        next.last_seen_version = Some(trimmed.to_owned());
+        Some(next)
+    }
+
+    pub(crate) fn plan_cache_release_notes(
+        &self,
+        version: &str,
+        notes: &str,
+        url: Option<&str>,
+        keep_version: &str,
+    ) -> Option<PersistedUpdaterState> {
+        let trimmed_version = version.trim();
+        if trimmed_version.is_empty() {
+            return None;
+        }
+        let cleaned_notes = maka_updater::truncate_release_notes(notes)?;
+        let safe_url = url
+            .filter(|candidate| maka_updater::is_safe_https_url(candidate))
+            .map(str::to_owned);
+        let entry = CachedReleaseNotes {
+            version: trimmed_version.to_owned(),
+            notes: cleaned_notes,
+            url: safe_url,
+        };
+        if self.state.cached_release_notes.get(trimmed_version) == Some(&entry) {
+            return None;
+        }
+        let mut next = self.state.clone();
+        next.cached_release_notes
+            .insert(trimmed_version.to_owned(), entry);
+        sanitize_cached_release_notes(
+            &mut next.cached_release_notes,
+            &[keep_version, trimmed_version],
+        );
+        Some(next)
     }
 
     pub(crate) fn plan_patch(

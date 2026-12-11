@@ -4446,5 +4446,16 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска.",
   "startup.failed": "Не удалось запустить Maka",
   "startup.stepProgress": "Шаг {current} из {total}",
-  "startup.upgradingDatabase": "Обновление базы данных"
+  "startup.upgradingDatabase": "Обновление базы данных",
+  "Got it": "Понятно",
+  "What's New": "Что нового",
+  "What's New in {version}": "Что нового в {version}",
+  "Updated to {version}": "Обновлено до {version}",
+  "Updated from {version}": "Обновлено с {version}",
+  "See what changed in this release.": "Посмотрите основные изменения в этом выпуске.",
+  "See what changed in {version}.": "Посмотрите изменения в {version}.",
+  "Loading release notes…": "Загрузка описания обновления…",
+  "Full release notes": "Полное описание выпуска",
+  "Jump to settings": "Перейти к настройкам",
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Обновлено до {version}. Откройте полное описание выпуска на GitHub, чтобы увидеть все изменения."
 }

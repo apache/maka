@@ -159,6 +159,10 @@ impl BuildInfo {
     }
 }
 
+/// Upper bound on persisted/displayed release notes payload size.
+pub const MAX_RELEASE_NOTES_BYTES: usize = 32 * 1024;
+const MAX_RELEASE_API_BYTES: usize = 256 * 1024;
+
 /// Update offered for this machine and channel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +172,15 @@ pub struct AvailableUpdate {
     pub url: String,
     pub sha256: Option<String>,
     pub size: Option<u64>,
+}
+
+/// Release notes fetched for a specific version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchedReleaseNotes {
+    pub version: String,
+    pub notes: String,
+    pub url: Option<String>,
 }
 
 /// Byte-level download progress.
@@ -218,6 +231,96 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
         return false;
     };
     candidate > current
+}
+
+/// Orders version strings by SemVer when valid, ranking valid SemVer above non-SemVer strings.
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    match (semver::Version::parse(a), semver::Version::parse(b)) {
+        (Ok(va), Ok(vb)) => va.cmp(&vb),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+/// Returns `true` when `raw` is a strict `https://` URL with a host and no control/whitespace chars.
+pub fn is_safe_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() != raw.len() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.contains('@')
+}
+
+/// Normalizes and bounds release notes text to `MAX_RELEASE_NOTES_BYTES` on a UTF-8 boundary.
+pub fn truncate_release_notes(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_RELEASE_NOTES_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = MAX_RELEASE_NOTES_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let sliced = trimmed[..end].trim_end();
+    (!sliced.is_empty()).then(|| sliced.to_owned())
+}
+
+fn is_valid_github_repo(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let valid_segment = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    valid_segment(owner) && valid_segment(name)
+}
+
+fn sanitize_release_tag_version(version: &str) -> Option<&str> {
+    let stripped = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    if stripped.is_empty() || stripped == "." || stripped == ".." {
+        return None;
+    }
+    stripped
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+        .then_some(stripped)
+}
+
+/// Returns the canonical HTTPS GitHub Releases page URL for `info` and optional `version`.
+pub fn release_page_url(info: &BuildInfo, version: Option<&str>) -> String {
+    let repo = if is_valid_github_repo(&info.repo) {
+        info.repo.as_str()
+    } else {
+        DEFAULT_REPO
+    };
+    match info.channel {
+        Channel::Nightly => format!("https://github.com/{repo}/releases/tag/nightly"),
+        Channel::Release => match version.and_then(sanitize_release_tag_version) {
+            Some(clean) => format!("https://github.com/{repo}/releases/tag/v{clean}"),
+            None => format!("https://github.com/{repo}/releases"),
+        },
+        Channel::Dev => format!("https://github.com/{repo}/releases"),
+    }
 }
 
 /// Resolves the self-updatable installation directory for `exe`.
@@ -447,6 +550,142 @@ pub async fn check_with_config(
         sha256: available.sha256,
         size: available.size,
     }))
+}
+
+#[derive(Deserialize)]
+struct GitHubReleasePayload {
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ManifestNotesPayload {
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+fn parse_github_release_notes(bytes: &[u8], version: &str) -> Option<FetchedReleaseNotes> {
+    let payload: GitHubReleasePayload = serde_json::from_slice(bytes).ok()?;
+    let notes = payload.body.as_deref().and_then(truncate_release_notes)?;
+    let url = payload
+        .html_url
+        .filter(|candidate| is_safe_https_url(candidate));
+    Some(FetchedReleaseNotes {
+        version: version.to_owned(),
+        notes,
+        url,
+    })
+}
+
+fn parse_manifest_release_notes(bytes: &[u8], expected_version: &str) -> Option<String> {
+    let payload: ManifestNotesPayload = serde_json::from_slice(bytes).ok()?;
+    if payload.version.as_deref()? != expected_version {
+        return None;
+    }
+    payload.notes.as_deref().and_then(truncate_release_notes)
+}
+
+async fn fetch_bounded_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    accept: Option<&str>,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, Error> {
+    let mut request = client.get(url);
+    if let Some(header) = accept {
+        request = request.header(reqwest::header::ACCEPT, header);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| Error::Http(format!("{url}: {e}")))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(Error::Http(format!("{url}: HTTP {}", response.status())));
+    }
+    let mut stream = response.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| Error::Http(format!("{url}: {e}")))?;
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(Some(buf))
+}
+
+/// Fetches release notes for `version` on `info`'s channel when not already cached locally.
+pub async fn fetch_release_notes(
+    info: &BuildInfo,
+    version: &str,
+) -> Result<Option<FetchedReleaseNotes>, Error> {
+    if info.channel == Channel::Dev {
+        return Ok(None);
+    }
+    let repo = if is_valid_github_repo(&info.repo) {
+        info.repo.as_str()
+    } else {
+        DEFAULT_REPO
+    };
+    let client = http_client(REQUEST_TIMEOUT)?;
+    let fallback_url = release_page_url(info, Some(version));
+
+    if info.channel == Channel::Nightly {
+        let manifest_url = format!(
+            "https://github.com/{repo}/releases/download/nightly/{}",
+            nsh_updater::MANIFEST
+        );
+        if let Ok(Some(bytes)) =
+            fetch_bounded_bytes(&client, &manifest_url, None, MAX_RELEASE_API_BYTES).await
+            && let Some(notes) = parse_manifest_release_notes(&bytes, version)
+        {
+            return Ok(Some(FetchedReleaseNotes {
+                version: version.to_owned(),
+                notes,
+                url: Some(fallback_url),
+            }));
+        }
+        let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/nightly");
+        let Some(bytes) = fetch_bounded_bytes(
+            &client,
+            &api_url,
+            Some("application/vnd.github+json"),
+            MAX_RELEASE_API_BYTES,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        return Ok(parse_github_release_notes(&bytes, version));
+    }
+
+    let Some(clean_version) = sanitize_release_tag_version(version) else {
+        return Ok(None);
+    };
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/v{clean_version}");
+    let Some(bytes) = fetch_bounded_bytes(
+        &client,
+        &api_url,
+        Some("application/vnd.github+json"),
+        MAX_RELEASE_API_BYTES,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(parse_github_release_notes(&bytes, version))
 }
 
 struct PartFileGuard {
@@ -1403,5 +1642,70 @@ mod tests {
                 "/Applications/Maka.app",
             ]
         );
+    }
+
+    #[test]
+    fn release_page_url_respects_channel_and_rejects_invalid_inputs() {
+        let release = BuildInfo {
+            channel: Channel::Release,
+            version: "0.4.0".into(),
+            repo: "apache/maka".into(),
+            public_key: None,
+        };
+        assert_eq!(
+            release_page_url(&release, Some("0.4.0")),
+            "https://github.com/apache/maka/releases/tag/v0.4.0"
+        );
+        assert_eq!(
+            release_page_url(&release, Some("v0.4.0")),
+            "https://github.com/apache/maka/releases/tag/v0.4.0"
+        );
+        assert_eq!(
+            release_page_url(&release, Some("../evil")),
+            "https://github.com/apache/maka/releases"
+        );
+
+        let nightly = BuildInfo {
+            channel: Channel::Nightly,
+            version: "0.4.0-nightly.1".into(),
+            repo: "bad/repo/extra".into(),
+            public_key: None,
+        };
+        assert_eq!(
+            release_page_url(&nightly, Some("0.4.0-nightly.1")),
+            "https://github.com/apache/maka/releases/tag/nightly"
+        );
+
+        let dev = BuildInfo {
+            channel: Channel::Dev,
+            version: "0.4.0".into(),
+            repo: "apache/maka".into(),
+            public_key: None,
+        };
+        assert_eq!(
+            release_page_url(&dev, Some("0.4.0")),
+            "https://github.com/apache/maka/releases"
+        );
+    }
+
+    #[test]
+    fn parse_github_release_notes_filters_unsafe_urls_and_bounds_size() {
+        let valid = br###"{"body":"## Highlights\n- Faster startup","html_url":"https://github.com/apache/maka/releases/tag/v0.4.0"}"###;
+        let parsed = parse_github_release_notes(valid, "0.4.0").unwrap();
+        assert_eq!(parsed.version, "0.4.0");
+        assert_eq!(parsed.notes, "## Highlights\n- Faster startup");
+        assert_eq!(
+            parsed.url.as_deref(),
+            Some("https://github.com/apache/maka/releases/tag/v0.4.0")
+        );
+
+        let unsafe_url = br#"{"body":"Hello","html_url":"javascript:alert(1)"}"#;
+        let parsed_unsafe = parse_github_release_notes(unsafe_url, "0.4.0").unwrap();
+        assert_eq!(parsed_unsafe.url, None);
+
+        let oversized = "你".repeat(MAX_RELEASE_NOTES_BYTES);
+        let truncated = truncate_release_notes(&oversized).unwrap();
+        assert!(truncated.len() <= MAX_RELEASE_NOTES_BYTES);
+        assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
     }
 }

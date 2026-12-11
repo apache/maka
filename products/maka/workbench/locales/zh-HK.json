@@ -564,5 +564,6 @@
   "{rows} rows × {cols} columns · {delimiter}": "{rows} 行 × {cols} 欄 · {delimiter}",
   "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分儲存格超出預覽長度上限並已縮短。切換到原始碼可查看完整檔案。",
   "Reset default order": "重設預設次序",
-  "No fallback commands.": "暫無可用的回退命令。"
+  "No fallback commands.": "暫無可用的回退命令。",
+  "Updated from {version}": "由 {version} 升級而來"
 }

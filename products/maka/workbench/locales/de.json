@@ -4446,5 +4446,16 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Kalte Sitzungen archivieren und veraltete Tool-Traces in {count} berechtigten Sitzungen dauerhaft entfernen (~{size} freigebbar). Gesprächsnachrichten bleiben durchsuchbar.",
   "startup.failed": "Maka konnte nicht gestartet werden",
   "startup.stepProgress": "Schritt {current} von {total}",
-  "startup.upgradingDatabase": "Datenbank wird aktualisiert"
+  "startup.upgradingDatabase": "Datenbank wird aktualisiert",
+  "Got it": "Verstanden",
+  "What's New": "Neuigkeiten",
+  "What's New in {version}": "Neu in {version}",
+  "Updated to {version}": "Auf {version} aktualisiert",
+  "Updated from {version}": "Aktualisiert von {version}",
+  "See what changed in this release.": "Änderungen in dieser Version ansehen.",
+  "See what changed in {version}.": "Änderungen in {version} ansehen.",
+  "Loading release notes…": "Versionshinweise werden geladen…",
+  "Full release notes": "Vollständige Versionshinweise",
+  "Jump to settings": "Zu Einstellungen springen",
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "Auf {version} aktualisiert. Öffne die vollständigen Versionshinweise auf GitHub, um alle Änderungen zu sehen."
 }

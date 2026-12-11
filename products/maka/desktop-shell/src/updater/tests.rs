@@ -1069,3 +1069,128 @@ async fn installing_rejects_skip_and_persist_failure_preserves_countdown() {
     assert!(h.controller.cancel_scheduled_restart().await.is_err());
     assert_eq!(h.controller.snapshot().status, Status::Installing);
 }
+
+fn build_controller_in(
+    root: &std::path::Path,
+    data_dir: &std::path::Path,
+    version: &str,
+    channel: Channel,
+) -> Arc<Controller> {
+    let clock = FakeClock::new(LocalWallTime::from_ymd_hms(2026, 4, 15, 10, 0, 0));
+    let is_host_idle: IdleProbeFn = Arc::new(|_endpoint, _epoch| Box::pin(async { Ok(true) }));
+    let (_host_tx, host_rx) = watch::channel((root.join("host.sock"), Uuid::new_v4()));
+    let (updating_tx, _updating_rx) = watch::channel(false);
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let hooks = RuntimeHooks {
+        clock,
+        is_host_idle,
+        countdown_duration: COUNTDOWN_DURATION,
+    };
+    Controller::build(
+        BuildInfo {
+            channel,
+            version: version.to_owned(),
+            repo: "apache/maka".into(),
+            public_key: None,
+        },
+        true,
+        root.to_path_buf(),
+        data_dir.to_path_buf(),
+        host_rx,
+        updating_tx,
+        exit_tx,
+        Arc::new(Mutex::new(None)),
+        tokio::runtime::Handle::current(),
+        hooks,
+    )
+}
+
+#[tokio::test]
+async fn whats_new_lifecycle_covers_first_install_upgrade_precached_notes_dismiss_and_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("client");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Fresh install stays silent and seeds last_seen_version on disk.
+    let v1 = build_controller_in(dir.path(), &data_dir, "0.3.0", Channel::Release);
+    let snap1 = v1.snapshot();
+    assert!(!snap1.whats_new.should_present);
+    assert_eq!(snap1.whats_new.previous_version, None);
+    assert_eq!(snap1.whats_new.current_version, "0.3.0");
+    assert_eq!(
+        snap1.whats_new.release_url,
+        "https://github.com/apache/maka/releases/tag/v0.3.0"
+    );
+    v1.seed_first_run_version().await.unwrap();
+
+    // Cache release notes for upcoming 0.4.0 before upgrade restart.
+    v1.cache_release_notes(
+        "0.4.0",
+        "## Highlights\n- Channels integration\n- Faster startup",
+        Some("https://github.com/apache/maka/releases/tag/v0.4.0"),
+    )
+    .await
+    .unwrap();
+
+    // Same-version restart remains silent.
+    let v1_again = build_controller_in(dir.path(), &data_dir, "0.3.0", Channel::Release);
+    assert!(!v1_again.snapshot().whats_new.should_present);
+
+    // Upgrade to 0.4.0 presents once with pre-cached notes available offline at 0ms.
+    let v2 = build_controller_in(dir.path(), &data_dir, "0.4.0", Channel::Release);
+    let snap2 = v2.snapshot();
+    assert!(snap2.whats_new.should_present);
+    assert_eq!(snap2.whats_new.previous_version.as_deref(), Some("0.3.0"));
+    assert_eq!(
+        snap2.whats_new.notes.as_deref(),
+        Some("## Highlights\n- Channels integration\n- Faster startup")
+    );
+
+    // Dismissing persists last_seen_version = 0.4.0 so subsequent restarts stay silent.
+    let dismissed = v2.dismiss_whats_new().await.unwrap();
+    assert!(!dismissed.whats_new.should_present);
+    let v2_again = build_controller_in(dir.path(), &data_dir, "0.4.0", Channel::Release);
+    assert!(!v2_again.snapshot().whats_new.should_present);
+    assert_eq!(
+        v2_again.snapshot().whats_new.notes.as_deref(),
+        Some("## Highlights\n- Channels integration\n- Faster startup")
+    );
+
+    // Downgrade to 0.3.5 stays silent and preserves the 0.4.0 high-water mark.
+    let downgrade = build_controller_in(dir.path(), &data_dir, "0.3.5", Channel::Release);
+    assert!(!downgrade.snapshot().whats_new.should_present);
+    assert_eq!(downgrade.snapshot().whats_new.previous_version, None);
+    let store = PreferencesStore::load(&data_dir);
+    assert_eq!(store.last_seen_version(), Some("0.4.0"));
+}
+
+#[tokio::test]
+async fn cached_release_notes_are_bounded_and_reject_unsafe_urls() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("client");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let controller = build_controller_in(dir.path(), &data_dir, "0.5.0", Channel::Release);
+
+    for minor in 1..=8 {
+        controller
+            .cache_release_notes(
+                &format!("0.{minor}.0"),
+                &format!("Release 0.{minor}.0"),
+                Some(if minor == 8 {
+                    "javascript:alert(1)"
+                } else {
+                    "https://github.com/apache/maka/releases/tag/v0.5.0"
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data_dir.join(PREFERENCES_FILE)).unwrap()).unwrap();
+    let entries = raw["cachedReleaseNotes"].as_object().unwrap();
+    assert!(entries.len() <= super::prefs::MAX_CACHED_RELEASE_NOTES);
+    assert!(entries.contains_key("0.5.0"));
+    assert!(entries.contains_key("0.8.0"));
+    assert!(entries["0.8.0"].get("url").is_none());
+}

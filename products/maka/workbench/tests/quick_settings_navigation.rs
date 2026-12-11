@@ -955,3 +955,56 @@ fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_s
     app.wait_for("text:Retry stage recovered").unwrap();
     assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
 }
+
+#[test]
+fn whats_new_upgrade_card_opens_details_jumps_to_settings_and_persists_dismiss() {
+    let mut app = fixture_app("tests/fixtures/whats-new.tsx");
+    app.wait_for("text:Updated to 0.4.0").unwrap();
+    app.wait_for("text:Improved Channels routing").unwrap();
+    app.wait_for("text:dismissed:0").unwrap();
+
+    // Open full details panel from the non-blocking corner card.
+    app.press("role:button[What's New]").unwrap();
+    app.wait_for("text:What's New in 0.4.0").unwrap();
+    app.wait_for("text:Updated from 0.3.0").unwrap();
+
+    // Jump to whitelisted settings page closes panel and persists dismissal.
+    app.press("role:button[Channels]").unwrap();
+    app.wait_for("text:jumped:channels").unwrap();
+    app.wait_for("text:dismissed:1").unwrap();
+    assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
+
+    // Manual reopen from Settings always works even after dismissal.
+    app.press("role:button[Manual What's New]").unwrap();
+    app.wait_for("text:What's New in 0.4.0").unwrap();
+    app.press("role:button[Done]").unwrap();
+    assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
+}
+
+#[test]
+fn whats_new_dismiss_and_terminal_stay_quiet() {
+    // Direct dismissal on desktop persists immediately.
+    let mut desktop = fixture_app("tests/fixtures/whats-new.tsx");
+    desktop.wait_for("text:Updated to 0.4.0").unwrap();
+    desktop.press("role:button[Got it]").unwrap();
+    desktop.wait_for("text:dismissed:1").unwrap();
+    assert_eq!(desktop.screen().matches("text:Updated to 0.4.0"), Ok(false));
+
+    // Terminal TUI never shows the floating corner card even when upgraded.
+    let mut terminal = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(120.0), px(40.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Terminal,
+            ..Environment::default()
+        },
+        true,
+    );
+    terminal.wait_for("text:dismissed:0").unwrap();
+    terminal.run_for(Duration::from_millis(50)).unwrap();
+    assert_eq!(
+        terminal.screen().matches("text:Updated to 0.4.0"),
+        Ok(false)
+    );
+}

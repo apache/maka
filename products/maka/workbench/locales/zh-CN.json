@@ -4446,5 +4446,16 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "将归档冷会话并永久裁剪 {count} 个符合条件会话的陈年工具轨迹（预计可释放约 {size}）。对话内容仍可直接搜索。",
   "startup.failed": "启动 Maka 失败",
   "startup.stepProgress": "第 {current} / {total} 步",
-  "startup.upgradingDatabase": "正在升级数据库"
+  "startup.upgradingDatabase": "正在升级数据库",
+  "Got it": "知道了",
+  "What's New": "更新内容",
+  "What's New in {version}": "{version} 更新内容",
+  "Updated to {version}": "已更新至 {version}",
+  "Updated from {version}": "从 {version} 升级而来",
+  "See what changed in this release.": "查看此版本的主要更新。",
+  "See what changed in {version}.": "查看 {version} 的更新内容。",
+  "Loading release notes…": "正在加载更新说明…",
+  "Full release notes": "完整更新日志",
+  "Jump to settings": "前往相关设置",
+  "Updated to {version}. Open the full release notes on GitHub to view every change.": "已更新至 {version}。可前往 GitHub 查看完整更新日志。"
 }

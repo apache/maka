@@ -108,6 +108,7 @@ import {
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
+import { WhatsNewOverlay } from './WhatsNew';
 import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
 import { Icon } from './Icon';
 import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
@@ -3422,6 +3423,7 @@ function App(
       </HostProvider>
       <Toaster />
       <UpdateCountdownBanner />
+      <WhatsNewOverlay openSettings={(page) => shell.openSettings(undefined, page)} />
     </View>
   );
 }
