@@ -28,7 +28,7 @@ import {
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { UiError } from '../../../products/maka/workbench/app/text';
 import { createScopes, ScopeSettings, statusLabel } from './settings';
-import { fileTrashDescriptor, pathLabel, supportsFileSearch } from './paths';
+import { fileTrashDescriptor, isSameOrChildPath, pathLabel, supportsFileSearch } from './paths';
 import { afterKeyword } from '../../shared/quick-search';
 
 const keywords = () => localizedKeywords(['f', 'file'], 'launcher.keywords.file_search');
@@ -55,18 +55,20 @@ function FileSearch(props: {
       return;
     }
     let current = true;
+    let searchTicket = 0;
     let timer = setTimeout(refresh, SETTLE_MS);
     async function refresh() {
+      const ticket = ++searchTicket;
       try {
         const result = await host.scopedFileSearch(text!, roots!);
-        if (!current) return;
+        if (!current || ticket !== searchTicket) return;
         found.set(result.paths);
         const pending = result.scopes.some((scope) => scope.state === 'indexing');
         const problem = result.scopes.find((scope) => scope.state !== 'ready');
         hint.set(problem ? statusLabel(problem.state) + ' · ' + problem.root : '');
         if (pending) timer = setTimeout(refresh, 700);
       } catch (reason) {
-        if (current) input.report(reason);
+        if (current && ticket === searchTicket) input.report(reason);
       }
     }
     refreshCurrent = () => {
@@ -119,7 +121,9 @@ function FileSearch(props: {
                 confirm: trash.confirm,
                 run: () =>
                   void host.trashLocalPath(path).then(() => {
-                    found.set(found().filter((entry) => entry !== path));
+                    found.set(
+                      found().filter((entry) => !isSameOrChildPath(entry, path, platform.os)),
+                    );
                     refreshCurrent?.();
                   }, input.report),
               },

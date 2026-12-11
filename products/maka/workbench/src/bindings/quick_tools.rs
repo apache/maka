@@ -1226,11 +1226,12 @@ pub async fn application_instance(path: String) -> Result<Option<i32>, String> {
 
 fn enclosing_app_bundle(path: &Path) -> Option<PathBuf> {
     path.ancestors()
-        .find(|ancestor| {
+        .filter(|ancestor| {
             ancestor
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
         })
+        .last()
         .map(Path::to_path_buf)
 }
 
@@ -1265,32 +1266,70 @@ fn has_traversal_components(raw: &str, path: &Path) -> bool {
         })
 }
 
-fn is_unc_path(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-    match path.components().next() {
-        Some(Component::Prefix(prefix)) => {
-            matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+fn has_trailing_separator(raw: &str) -> bool {
+    raw.ends_with('/') || raw.ends_with('\\')
+}
+
+fn has_disallowed_windows_prefix(raw: &str, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let allowed = matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        );
+        if !allowed {
+            return true;
         }
-        _ => path
-            .to_str()
-            .is_some_and(|raw| raw.starts_with(r"\\") && !raw.starts_with(r"\\?\")),
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        !(bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\')
+    } else {
+        raw.starts_with(r"\\") || raw.starts_with("//")
     }
 }
 
-#[cfg(any(windows, test))]
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     match path.to_str() {
         Some(raw) => {
-            if let Some(rest) = raw.strip_prefix(r"\\?\")
-                && !rest.to_ascii_uppercase().starts_with("UNC\\")
-            {
-                PathBuf::from(rest)
-            } else {
-                path.to_path_buf()
+            if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes[2] == b'\\'
+                {
+                    return PathBuf::from(rest);
+                }
             }
+            path.to_path_buf()
         }
         None => path.to_path_buf(),
     }
+}
+
+fn is_windows_drive_metadata_path(path: &Path) -> bool {
+    let normalized = strip_windows_verbatim_prefix(path);
+    let Some(raw) = normalized.to_str() else {
+        return false;
+    };
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return false;
+    }
+    let after_drive = raw[2..].trim_start_matches(['\\', '/']);
+    let Some(first_segment) = after_drive.split(['\\', '/']).next() else {
+        return false;
+    };
+    first_segment.eq_ignore_ascii_case("$Recycle.Bin")
+        || first_segment.eq_ignore_ascii_case("System Volume Information")
 }
 
 fn path_starts_with(candidate: &Path, prefix: &Path) -> bool {
@@ -1320,13 +1359,19 @@ fn path_starts_with(candidate: &Path, prefix: &Path) -> bool {
     }
 }
 
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    path_starts_with(a, b) && path_starts_with(b, a)
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn validate_removable_application_path(
     raw: &str,
     allowed_roots: &[PathBuf],
     self_app: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    if raw.is_empty() || raw.contains('\0') {
+    // Reject trailing separators before symlink_metadata because POSIX lstat follows a
+    // symlink when a trailing '/' is present.
+    if raw.is_empty() || raw.contains('\0') || has_trailing_separator(raw) {
         return Err("Invalid application path.".into());
     }
     let path = Path::new(raw);
@@ -1357,20 +1402,32 @@ fn validate_removable_application_path(
         .ok_or_else(|| {
             "Only applications in /Applications or ~/Applications can be moved to Trash.".to_owned()
         })?;
-    if let Ok(rel_parent) = canonical_parent.strip_prefix(&matched_root) {
-        for component in rel_parent.components() {
-            if Path::new(component.as_os_str())
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-            {
-                return Err(
-                    "Embedded helper applications cannot be moved to Trash directly.".into(),
-                );
-            }
+    let root_component_count = matched_root.components().count();
+    for component in canonical_parent.components().skip(root_component_count) {
+        if Path::new(component.as_os_str())
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            return Err("Embedded helper applications cannot be moved to Trash directly.".into());
         }
     }
     let joined = canonical_parent.join(file_name);
-    let canonical_target = std::fs::canonicalize(&joined).unwrap_or(joined);
+    let joined_meta =
+        std::fs::symlink_metadata(&joined).map_err(|_| "Application not found.".to_owned())?;
+    if joined_meta.file_type().is_symlink() {
+        return Err("Symbolic links cannot be moved to Trash from Applications.".into());
+    }
+    if !joined_meta.is_dir() {
+        return Err("Target is not an application bundle.".into());
+    }
+    let canonical_target =
+        std::fs::canonicalize(&joined).map_err(|_| "Application not found.".to_owned())?;
+    if !path_starts_with(&canonical_target, &matched_root) {
+        return Err(
+            "Only applications in /Applications or ~/Applications can be moved to Trash."
+                .to_owned(),
+        );
+    }
     if let Some(self_bundle) = self_app {
         let canonical_self =
             std::fs::canonicalize(self_bundle).unwrap_or_else(|_| self_bundle.to_path_buf());
@@ -1387,6 +1444,7 @@ fn validate_removable_application_path(
 struct TrashPolicyContext {
     protected_subtrees: Vec<PathBuf>,
     protected_exact_and_ancestors: Vec<PathBuf>,
+    protected_direct_children_of: Vec<PathBuf>,
     self_app: Option<PathBuf>,
     self_exe: Option<PathBuf>,
 }
@@ -1404,6 +1462,7 @@ impl TrashPolicyContext {
     fn system() -> Self {
         let mut protected_subtrees = Vec::new();
         let mut protected_exact_and_ancestors = Vec::new();
+        let mut protected_direct_children_of = Vec::new();
 
         #[cfg(not(windows))]
         {
@@ -1416,7 +1475,11 @@ impl TrashPolicyContext {
             for dir in ["/", "/Users", "/Volumes", "/Applications"] {
                 Self::push_with_canonical(&mut protected_exact_and_ancestors, PathBuf::from(dir));
             }
+            #[cfg(target_os = "macos")]
+            Self::push_with_canonical(&mut protected_direct_children_of, PathBuf::from("/Volumes"));
             if let Some(home) = std::env::home_dir() {
+                #[cfg(target_os = "macos")]
+                Self::push_with_canonical(&mut protected_subtrees, home.join("Library"));
                 Self::push_with_canonical(
                     &mut protected_exact_and_ancestors,
                     home.join("Applications"),
@@ -1451,6 +1514,8 @@ impl TrashPolicyContext {
                 "ProgramFiles",
                 "ProgramFiles(x86)",
                 "ProgramData",
+                "APPDATA",
+                "LOCALAPPDATA",
             ] {
                 if let Some(val) = std::env::var_os(env_key)
                     && !val.is_empty()
@@ -1463,6 +1528,7 @@ impl TrashPolicyContext {
                 PathBuf::from(&drive_root).join("Users"),
             );
             if let Some(home) = std::env::home_dir() {
+                Self::push_with_canonical(&mut protected_subtrees, home.join("AppData"));
                 Self::push_with_canonical(&mut protected_exact_and_ancestors, home);
             }
         }
@@ -1470,6 +1536,7 @@ impl TrashPolicyContext {
         Self {
             protected_subtrees,
             protected_exact_and_ancestors,
+            protected_direct_children_of,
             self_app: current_app_bundle(),
             self_exe: current_executable_path(),
         }
@@ -1481,8 +1548,12 @@ fn validate_trash_file_path(raw: &str, policy: &TrashPolicyContext) -> Result<Pa
         return Err("Invalid file path.".into());
     }
     let path = Path::new(raw);
-    if is_unc_path(path) {
-        return Err("Network paths cannot be moved to Trash.".into());
+    if has_disallowed_windows_prefix(raw, path) {
+        return Err("Network or device paths cannot be moved to Trash.".into());
+    }
+    // Reject trailing separators so root paths and symlink-trailing-slash forms cannot bypass lstat.
+    if has_trailing_separator(raw) {
+        return Err("Invalid file path.".into());
     }
     if !path.is_absolute() || has_traversal_components(raw, path) {
         return Err("Invalid file path.".into());
@@ -1499,8 +1570,13 @@ fn validate_trash_file_path(raw: &str, policy: &TrashPolicyContext) -> Result<Pa
     let canonical_parent =
         std::fs::canonicalize(parent).map_err(|_| "Parent folder not found.".to_owned())?;
     let resolved_target = canonical_parent.join(file_name);
+    std::fs::symlink_metadata(&resolved_target)
+        .map_err(|_| "File or folder not found.".to_owned())?;
 
     for candidate in [path, resolved_target.as_path()] {
+        if is_windows_drive_metadata_path(candidate) {
+            return Err("System directories and files cannot be moved to Trash.".into());
+        }
         for protected in &policy.protected_subtrees {
             if path_starts_with(candidate, protected) {
                 return Err("System directories and files cannot be moved to Trash.".into());
@@ -1509,6 +1585,14 @@ fn validate_trash_file_path(raw: &str, policy: &TrashPolicyContext) -> Result<Pa
         for protected in &policy.protected_exact_and_ancestors {
             if path_starts_with(protected, candidate) {
                 return Err("This protected folder cannot be moved to Trash.".into());
+            }
+        }
+        for container in &policy.protected_direct_children_of {
+            if candidate
+                .parent()
+                .is_some_and(|candidate_parent| paths_equal(candidate_parent, container))
+            {
+                return Err("Mounted volumes cannot be moved to Trash.".into());
             }
         }
         if let Some(self_bundle) = policy.self_app.as_deref()
@@ -1527,11 +1611,17 @@ fn validate_trash_file_path(raw: &str, policy: &TrashPolicyContext) -> Result<Pa
 }
 
 #[cfg(target_os = "macos")]
-fn invalidate_localized_name_cache(target: &Path) {
-    let mut guard = LOCALIZED_NAME_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.entries.remove(target);
+fn canonical_macos_app_bundle(path: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        return None;
+    }
+    Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 #[cfg(target_os = "macos")]
@@ -1571,16 +1661,151 @@ fn move_path_to_system_trash(path: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn move_path_to_system_trash(path: &Path) -> Result<(), String> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
     };
     use windows::Win32::UI::Shell::{
-        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+        COPYENGINE_E_USER_CANCELLED, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
         FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
-        IShellItem, SHCreateItemFromParsingName,
+        IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+        SHCreateItemFromParsingName, TSF_DELETE_RECYCLE_IF_POSSIBLE,
     };
-    use windows::core::HSTRING;
+    use windows::core::{HRESULT, HSTRING, PCWSTR, Ref};
+
+    // Abort in PreDeleteItem whenever Windows drops TSF_DELETE_RECYCLE_IF_POSSIBLE (e.g.
+    // removable media or disabled Recycle Bin) so IFileOperation never silently nukes an item.
+    #[windows_core::implement(IFileOperationProgressSink)]
+    struct RecycleOnlySink {
+        permanent_blocked: Arc<AtomicBool>,
+        recycled: Arc<AtomicBool>,
+    }
+
+    impl IFileOperationProgressSink_Impl for RecycleOnlySink_Impl {
+        fn StartOperations(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn FinishOperations(&self, _hrresult: HRESULT) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PreRenameItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PostRenameItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+            _hrrename: HRESULT,
+            _psinewlycreated: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PreMoveItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PostMoveItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+            _hrmove: HRESULT,
+            _psinewlycreated: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PreCopyItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PostCopyItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+            _hrcopy: HRESULT,
+            _psinewlycreated: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PreDeleteItem(
+            &self,
+            dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            if (dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) == 0 {
+                self.permanent_blocked.store(true, Ordering::Relaxed);
+                return Err(COPYENGINE_E_USER_CANCELLED.into());
+            }
+            Ok(())
+        }
+        fn PostDeleteItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            hrdelete: HRESULT,
+            psinewlycreated: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            if hrdelete.is_ok() && !psinewlycreated.is_null() {
+                self.recycled.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        fn PreNewItem(
+            &self,
+            _dwflags: u32,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PostNewItem(
+            &self,
+            _dwflags: u32,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+            _psztemplatename: &PCWSTR,
+            _dwfileattributes: u32,
+            _hrnew: HRESULT,
+            _psinewitem: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn ResetTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PauseTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn ResumeTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+    }
 
     struct ComApartment;
     impl Drop for ComApartment {
@@ -1598,17 +1823,22 @@ fn move_path_to_system_trash(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Could not initialize Windows Shell: {error}"))?;
     let _apartment = ComApartment;
 
-    // SAFETY: IFileOperation with FOFX_RECYCLEONDELETE + FOF_WANTNUKEWARNING recycles reversibly
-    // and never silently destroys items when the Recycle Bin is unavailable.
-    unsafe {
+    let permanent_blocked = Arc::new(AtomicBool::new(false));
+    let recycled = Arc::new(AtomicBool::new(false));
+    let sink: IFileOperationProgressSink = RecycleOnlySink {
+        permanent_blocked: Arc::clone(&permanent_blocked),
+        recycled: Arc::clone(&recycled),
+    }
+    .into();
+
+    // SAFETY: All COM interfaces are created and invoked on this initialized STA thread.
+    let perform_result = unsafe {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)
             .map_err(|error| format!("Could not create Windows file operation: {error}"))?;
         op.SetOperationFlags(
             FOFX_RECYCLEONDELETE
-                | FOF_ALLOWUNDO
                 | FOFX_ADDUNDORECORD
                 | FOF_NOCONFIRMATION
-                | FOF_WANTNUKEWARNING
                 | FOF_NOERRORUI
                 | FOF_SILENT
                 | FOFX_EARLYFAILURE,
@@ -1616,17 +1846,30 @@ fn move_path_to_system_trash(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Could not configure Recycle Bin operation: {error}"))?;
         let item: IShellItem = SHCreateItemFromParsingName(&path_hstring, None)
             .map_err(|error| format!("Could not locate item for Recycle Bin: {error}"))?;
-        op.DeleteItem(&item, None)
+        op.DeleteItem(&item, &sink)
             .map_err(|error| format!("Could not queue item for Recycle Bin: {error}"))?;
-        op.PerformOperations()
-            .map_err(|error| format!("Could not move item to Recycle Bin: {error}"))?;
-        if op
-            .GetAnyOperationsAborted()
-            .map_err(|error| format!("Could not confirm Recycle Bin result: {error}"))?
-            .as_bool()
-        {
-            return Err("Moving item to Recycle Bin was cancelled.".into());
-        }
+        let result = op.PerformOperations();
+        let aborted = op.GetAnyOperationsAborted();
+        (result, aborted)
+    };
+
+    if permanent_blocked.load(Ordering::Relaxed) {
+        return Err(
+            "This item cannot be moved to the Recycle Bin. Permanent deletion is blocked.".into(),
+        );
+    }
+    perform_result
+        .0
+        .map_err(|error| format!("Could not move item to Recycle Bin: {error}"))?;
+    if perform_result
+        .1
+        .map_err(|error| format!("Could not confirm Recycle Bin result: {error}"))?
+        .as_bool()
+    {
+        return Err("Moving item to Recycle Bin was cancelled.".into());
+    }
+    if !recycled.load(Ordering::Relaxed) {
+        return Err("Could not confirm that the item was moved to the Recycle Bin.".into());
     }
     Ok(())
 }
@@ -1699,20 +1942,28 @@ fn trash_application_with(
 fn trash_local_path_with(
     raw: &str,
     policy: &TrashPolicyContext,
+    #[cfg(target_os = "macos")] cache: &std::sync::Mutex<LocalizedNameCache>,
     before_trash: impl FnOnce(&Path) -> Result<(), String>,
     trash_fn: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let target = validate_trash_file_path(raw, policy)?;
+    #[cfg(target_os = "macos")]
+    let canonical_app = canonical_macos_app_bundle(&target);
+    #[cfg(target_os = "macos")]
+    before_trash(canonical_app.as_deref().unwrap_or(&target))?;
+    #[cfg(not(target_os = "macos"))]
     before_trash(&target)?;
     trash_fn(&target)?;
     super::file_search::forget_path(Path::new(raw));
     super::file_search::forget_path(&target);
     #[cfg(target_os = "macos")]
-    if target
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-    {
-        invalidate_localized_name_cache(&target);
+    if let Some(app_path) = canonical_app {
+        super::file_search::forget_path(&app_path);
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .remove(&app_path);
     }
     Ok(target)
 }
@@ -1723,16 +1974,12 @@ pub async fn trash_local_path(path: String) -> Result<(), String> {
         trash_local_path_with(
             &path,
             &policy,
+            #[cfg(target_os = "macos")]
+            &LOCALIZED_NAME_CACHE,
             |target| {
                 #[cfg(target_os = "macos")]
                 {
-                    if let Ok(meta) = std::fs::symlink_metadata(target)
-                        && !meta.file_type().is_symlink()
-                        && meta.is_dir()
-                        && target
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-                    {
+                    if canonical_macos_app_bundle(target).is_some() {
                         terminate_running_instances_before_trash(target)?;
                     }
                 }
@@ -2308,10 +2555,12 @@ mod tests {
         let dir_escape = apps.join("EscapeDir");
         symlink(&outside, &dir_escape).unwrap();
 
+        let outside_symlink = apps.join("LinkToOutside.app");
+        symlink(&outside_app, &outside_symlink).unwrap();
+
         let allowed_roots = vec![apps.clone(), user_apps.clone()];
         let self_app = Some(maka_app.as_path());
 
-        // Allowed user-installed .app bundles.
         assert_eq!(
             validate_removable_application_path(
                 foo_app.to_str().unwrap(),
@@ -2340,15 +2589,24 @@ mod tests {
             fs::canonicalize(&suite_app).unwrap()
         );
 
-        // Self-app bundle detection helper.
         assert_eq!(
             enclosing_app_bundle(&maka_app.join("Contents/MacOS/maka")),
+            Some(maka_app.clone())
+        );
+        assert_eq!(
+            enclosing_app_bundle(
+                &maka_app.join("Contents/Helpers/Helper.app/Contents/MacOS/helper")
+            ),
             Some(maka_app.clone())
         );
 
         let traversal = format!("{}/../System/Applications/Calculator.app", apps.display());
         let dot_path = format!("{}/./Foo.app", apps.display());
         let escape_via_dir_link = dir_escape.join("Escape.app");
+        let trailing_slash_app = format!("{}/", foo_app.display());
+        let trailing_slash_top_symlink = format!("{}/", top_symlink.display());
+        let trailing_slash_system_symlink = format!("{}/", system_symlink.display());
+        let trailing_slash_outside_symlink = format!("{}/", outside_symlink.display());
 
         for rejected in [
             "",
@@ -2356,6 +2614,10 @@ mod tests {
             "/Applications/Foo\0.app",
             traversal.as_str(),
             dot_path.as_str(),
+            trailing_slash_app.as_str(),
+            trailing_slash_top_symlink.as_str(),
+            trailing_slash_system_symlink.as_str(),
+            trailing_slash_outside_symlink.as_str(),
             apps.to_str().unwrap(),
             user_apps.to_str().unwrap(),
             system_app.to_str().unwrap(),
@@ -2364,6 +2626,7 @@ mod tests {
             fake_file_app.to_str().unwrap(),
             top_symlink.to_str().unwrap(),
             system_symlink.to_str().unwrap(),
+            outside_symlink.to_str().unwrap(),
             escape_via_dir_link.to_str().unwrap(),
             nested_helper.to_str().unwrap(),
             maka_app.to_str().unwrap(),
@@ -2386,10 +2649,17 @@ mod tests {
         let system_apps = temp.path().join("System/Applications");
         let fake_trash = temp.path().join("Trash");
         let removable_app = apps.join("Demo.app");
+        let mixed_case_app = apps.join("MixedCase.app");
         let maka_app = apps.join("Maka.app");
         let system_app = system_apps.join("FinderLike.app");
 
-        for dir in [&removable_app, &maka_app, &system_app, &fake_trash] {
+        for dir in [
+            &removable_app,
+            &mixed_case_app,
+            &maka_app,
+            &system_app,
+            &fake_trash,
+        ] {
             fs::create_dir_all(dir).unwrap();
         }
 
@@ -2414,6 +2684,7 @@ mod tests {
                 .removable
         };
         assert!(flag(&removable_app));
+        assert!(flag(&mixed_case_app));
         assert!(!flag(&maka_app));
         assert!(!flag(&system_app));
 
@@ -2426,7 +2697,6 @@ mod tests {
                 .contains_key(&canonical_removable)
         );
 
-        // If graceful termination fails, trash_fn must not run and cache must stay intact.
         let mut called = false;
         let blocked = trash_application_with(
             removable_app.to_str().unwrap(),
@@ -2450,7 +2720,6 @@ mod tests {
                 .contains_key(&canonical_removable)
         );
 
-        // Successful trash moves the bundle via seam and immediately evicts the cache entry.
         trash_application_with(
             removable_app.to_str().unwrap(),
             &removable_roots,
@@ -2469,6 +2738,36 @@ mod tests {
                 .entries
                 .contains_key(&canonical_removable)
         );
+
+        let canonical_mixed = fs::canonicalize(&mixed_case_app).unwrap();
+        assert!(cache.lock().unwrap().entries.contains_key(&canonical_mixed));
+        let lower_mixed = apps.join("mixedcase.app");
+        let file_policy = TrashPolicyContext {
+            protected_subtrees: vec![system_apps.clone()],
+            protected_exact_and_ancestors: vec![apps.clone()],
+            protected_direct_children_of: vec![],
+            self_app: Some(maka_app.clone()),
+            self_exe: None,
+        };
+        let mut observed_before_trash = None;
+        trash_local_path_with(
+            lower_mixed.to_str().unwrap(),
+            &file_policy,
+            &cache,
+            |target| {
+                observed_before_trash = Some(target.to_path_buf());
+                Ok(())
+            },
+            |target| {
+                fs::rename(target, fake_trash.join("MixedCase.app")).map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            observed_before_trash.as_deref(),
+            Some(canonical_mixed.as_path())
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&canonical_mixed));
 
         let after = installed_applications_in_roots_cached(
             &roots,
@@ -2495,6 +2794,8 @@ mod tests {
         let fake_system = root.join("System");
         let system_file = fake_system.join("Core.plist");
         let fake_home = root.join("Users/alice");
+        let fake_home_library = fake_home.join("Library");
+        let home_library_file = fake_home_library.join("Preferences/com.example.plist");
         let docs = fake_home.join("Documents");
         let user_file = docs.join("draft.txt");
         let user_dir = docs.join("OldNotes");
@@ -2502,40 +2803,46 @@ mod tests {
         let maka_app = apps.join("Maka.app");
         let maka_inner = maka_app.join("Contents/MacOS/maka");
         let home_apps = fake_home.join("Applications");
+        let fake_volumes = root.join("Volumes");
+        let external_mount = fake_volumes.join("ExternalDrive");
+        let external_file = external_mount.join("archive.zip");
 
         for dir in [
             &fake_system,
+            home_library_file.parent().unwrap(),
             &docs,
             &user_dir,
             &home_apps,
+            &external_mount,
             maka_inner.parent().unwrap(),
         ] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(&system_file, b"protected").unwrap();
+        fs::write(&home_library_file, b"prefs").unwrap();
         fs::write(&user_file, b"hello").unwrap();
         fs::write(&maka_inner, b"bin").unwrap();
+        fs::write(&external_file, b"zip").unwrap();
 
-        // Direct symlink inside Documents pointing to protected system dir.
         let link_to_system = docs.join("system-link");
         symlink(&fake_system, &link_to_system).unwrap();
-        // Directory symlink escaping into protected system dir.
         let escape_dir = docs.join("escape-dir");
         symlink(&fake_system, &escape_dir).unwrap();
 
         let policy = TrashPolicyContext {
-            protected_subtrees: vec![fake_system.clone()],
+            protected_subtrees: vec![fake_system.clone(), fake_home_library.clone()],
             protected_exact_and_ancestors: vec![
                 root.clone(),
                 apps.clone(),
                 fake_home.clone(),
                 home_apps.clone(),
+                fake_volumes.clone(),
             ],
+            protected_direct_children_of: vec![fake_volumes.clone()],
             self_app: Some(maka_app.clone()),
             self_exe: Some(maka_inner.clone()),
         };
 
-        // Allowed normal file and directory.
         assert_eq!(
             validate_trash_file_path(user_file.to_str().unwrap(), &policy).unwrap(),
             user_file
@@ -2544,12 +2851,24 @@ mod tests {
             validate_trash_file_path(user_dir.to_str().unwrap(), &policy).unwrap(),
             user_dir
         );
+        assert_eq!(
+            validate_trash_file_path(external_file.to_str().unwrap(), &policy).unwrap(),
+            external_file
+        );
 
-        // Direct symlink resolves to the link itself, never its target; trashing removes only the link.
+        let trailing_slash_link = format!("{}/", link_to_system.display());
+        let trailing_slash_dir = format!("{}/", user_dir.display());
+        assert!(validate_trash_file_path(&trailing_slash_link, &policy).is_err());
+        assert!(validate_trash_file_path(&trailing_slash_dir, &policy).is_err());
+
+        #[cfg(target_os = "macos")]
+        let cache = std::sync::Mutex::new(LocalizedNameCache::default());
         let mut trashed_paths = Vec::new();
         trash_local_path_with(
             link_to_system.to_str().unwrap(),
             &policy,
+            #[cfg(target_os = "macos")]
+            &cache,
             |_| Ok(()),
             |target| {
                 trashed_paths.push(target.to_path_buf());
@@ -2562,7 +2881,6 @@ mod tests {
         assert!(fake_system.exists());
         assert!(system_file.exists());
 
-        // Rejected dangerous paths under custom policy.
         let traversal = format!("{}/../../System/Core.plist", docs.display());
         let escape_target = escape_dir.join("Core.plist");
         for rejected in [
@@ -2571,9 +2889,17 @@ mod tests {
             "/tmp/bad\0path",
             "/",
             r"\\server\share\file.txt",
+            r"\\?\UNC\server\share\file.txt",
+            r"\\.\C:\Windows\System32",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Windows\System32",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows",
             traversal.as_str(),
             fake_system.to_str().unwrap(),
             system_file.to_str().unwrap(),
+            fake_home_library.to_str().unwrap(),
+            home_library_file.to_str().unwrap(),
+            fake_volumes.to_str().unwrap(),
+            external_mount.to_str().unwrap(),
             escape_target.to_str().unwrap(),
             fake_home.to_str().unwrap(),
             fake_home.parent().unwrap().to_str().unwrap(),
@@ -2589,7 +2915,6 @@ mod tests {
             );
         }
 
-        // Verify production system policy rejects real OS roots and protected directories.
         let system_policy = TrashPolicyContext::system();
         for sys_path in [
             "/",
@@ -2602,6 +2927,7 @@ mod tests {
             "/var",
             "/private",
             "/Applications",
+            "/Volumes",
         ] {
             if Path::new(sys_path).exists() {
                 assert!(
@@ -2620,19 +2946,56 @@ mod tests {
                     );
                 }
             }
+            if let Ok(entries) = fs::read_dir("/Volumes") {
+                for entry in entries.flatten() {
+                    let mount = entry.path();
+                    assert!(
+                        validate_trash_file_path(mount.to_str().unwrap(), &system_policy).is_err(),
+                        "production policy must reject mount point {}",
+                        mount.display()
+                    );
+                }
+            }
         }
         if let Some(home) = std::env::home_dir() {
             assert!(validate_trash_file_path(home.to_str().unwrap(), &system_policy).is_err());
-            let home_apps_real = home.join("Applications");
-            if home_apps_real.exists() {
-                assert!(
-                    validate_trash_file_path(home_apps_real.to_str().unwrap(), &system_policy)
-                        .is_err()
-                );
+            for protected_home_child in ["Applications", "Library"] {
+                let child = home.join(protected_home_child);
+                if child.exists() {
+                    assert!(
+                        validate_trash_file_path(child.to_str().unwrap(), &system_policy).is_err(),
+                        "production policy must reject {}",
+                        child.display()
+                    );
+                }
             }
         }
 
-        // Verify Windows verbatim prefix helper preserves UNC verbatim paths while stripping disk prefix.
+        assert!(has_disallowed_windows_prefix(
+            r"\\.\C:\Windows\win.ini",
+            Path::new(r"\\.\C:\Windows\win.ini")
+        ));
+        assert!(has_disallowed_windows_prefix(
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Windows",
+            Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Windows")
+        ));
+        assert!(has_disallowed_windows_prefix(
+            r"\\?\UNC\server\share\file.txt",
+            Path::new(r"\\?\UNC\server\share\file.txt")
+        ));
+        assert!(!has_disallowed_windows_prefix(
+            r"\\?\C:\Users\alice\note.txt",
+            Path::new(r"\\?\C:\Users\alice\note.txt")
+        ));
+        assert!(is_windows_drive_metadata_path(Path::new(
+            r"D:\$Recycle.Bin\S-1-5-21\item"
+        )));
+        assert!(is_windows_drive_metadata_path(Path::new(
+            r"\\?\E:\System Volume Information\tracking.log"
+        )));
+        assert!(!is_windows_drive_metadata_path(Path::new(
+            r"D:\Projects\note.txt"
+        )));
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\alice\note.txt")),
             PathBuf::from(r"C:\Users\alice\note.txt")
@@ -2640,6 +3003,12 @@ mod tests {
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\file.txt")),
             PathBuf::from(r"\\?\UNC\server\share\file.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Windows"
+            )),
+            PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Windows")
         );
     }
 }

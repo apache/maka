@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fileTrashDescriptor, pathLabel } from './paths.ts';
+import { fileTrashDescriptor, isSameOrChildPath, pathLabel } from './paths.ts';
 
 test('fileTrashDescriptor builds platform-appropriate reversible trash confirmation copy', () => {
   const tr = (key, params = {}) =>
@@ -44,4 +44,25 @@ test('fileTrashDescriptor builds platform-appropriate reversible trash confirmat
     confirm:
       'Move draft.txt (C:\\) to the Recycle Bin? You can restore it from the Recycle Bin later.',
   });
+});
+
+test('isSameOrChildPath matches exact path and nested descendants without prefix collisions', () => {
+  assert.equal(isSameOrChildPath('/Users/alice/Docs/Sub', '/Users/alice/Docs/Sub', 'macos'), true);
+  assert.equal(
+    isSameOrChildPath('/Users/alice/Docs/Sub/a.txt', '/Users/alice/Docs/Sub', 'macos'),
+    true,
+  );
+  assert.equal(
+    isSameOrChildPath('/Users/alice/Docs/Sub2/a.txt', '/Users/alice/Docs/Sub', 'macos'),
+    false,
+  );
+
+  assert.equal(
+    isSameOrChildPath('C:\\Users\\Alice\\Sub\\a.txt', 'c:\\users\\alice\\sub', 'windows'),
+    true,
+  );
+  assert.equal(
+    isSameOrChildPath('C:\\Users\\Alice\\Sub2\\a.txt', 'C:\\Users\\Alice\\Sub', 'windows'),
+    false,
+  );
 });

@@ -42,6 +42,19 @@ export function pathLabel(path: string, os: string) {
   };
 }
 
+export function isSameOrChildPath(candidate: string, target: string, os: string): boolean {
+  if (os === 'windows') {
+    const normalizedCandidate = candidate.replace(/\//g, '\\').toLowerCase();
+    const normalizedTarget = target.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+    return (
+      normalizedCandidate === normalizedTarget ||
+      normalizedCandidate.startsWith(`${normalizedTarget}\\`)
+    );
+  }
+  const normalizedTarget = target.replace(/\/+$/, '');
+  return candidate === normalizedTarget || candidate.startsWith(`${normalizedTarget}/`);
+}
+
 export function fileTrashDescriptor(
   path: string,
   os: string,

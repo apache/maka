@@ -49,6 +49,7 @@ function useApplicationList<T>(
   let alive = true;
   let inFlight = false;
   let forcePending = false;
+  let mutationVersion = 0;
   let lastLoadedAt: number | null = null;
 
   const refresh = (force = false) => {
@@ -65,10 +66,16 @@ function useApplicationList<T>(
       return;
     }
     inFlight = true;
+    const startVersion = mutationVersion;
     void load().then(
       (next) => {
         inFlight = false;
         if (!alive) return;
+        if (startVersion !== mutationVersion) {
+          forcePending = false;
+          refresh(true);
+          return;
+        }
         lastLoadedAt = performance.now();
         if (!applicationListsEqual(installed(), next, sameItem)) {
           installed.set(next);
@@ -80,13 +87,20 @@ function useApplicationList<T>(
       },
       (error) => {
         inFlight = false;
+        if (!alive) return;
+        if (startVersion !== mutationVersion) {
+          forcePending = false;
+          refresh(true);
+          return;
+        }
         forcePending = false;
-        if (alive) input.report(error);
+        input.report(error);
       },
     );
   };
 
   const remove = (predicate: (item: T) => boolean) => {
+    mutationVersion += 1;
     lastLoadedAt = null;
     installed.set(installed().filter((item) => !predicate(item)));
   };
