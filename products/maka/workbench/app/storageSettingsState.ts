@@ -144,7 +144,6 @@ const DEFAULT_LIFECYCLE_POLICY: Required<StorageLifecyclePolicy> = {
   coldArchiveAfterDays: 14,
   archiveExplicitlyArchived: true,
   pruneStaleTracesAfterDays: 90,
-  pruneMinBlobBytes: 4096,
 };
 
 function normalizeLifecyclePolicy(
@@ -161,7 +160,6 @@ function normalizeLifecyclePolicy(
       policy && 'pruneStaleTracesAfterDays' in policy
         ? (policy.pruneStaleTracesAfterDays ?? null)
         : DEFAULT_LIFECYCLE_POLICY.pruneStaleTracesAfterDays,
-    pruneMinBlobBytes: policy?.pruneMinBlobBytes ?? DEFAULT_LIFECYCLE_POLICY.pruneMinBlobBytes,
   };
 }
 

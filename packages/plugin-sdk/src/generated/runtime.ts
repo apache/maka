@@ -7254,7 +7254,6 @@ export interface StorageLifecyclePolicy {
   coldArchiveAfterDays?: number | null;
   archiveExplicitlyArchived?: boolean;
   pruneStaleTracesAfterDays?: number | null;
-  pruneMinBlobBytes?: number;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;

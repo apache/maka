@@ -367,16 +367,16 @@ pub(crate) fn pack_terminated_run(
 pub(crate) fn slim_namespace_for_stale_archive(
     c: &Connection,
     namespace_id: i64,
-) -> Result<u64, StoreError> {
-    let prunable_count: i64 = c
+) -> Result<(u64, u64), StoreError> {
+    let (prunable_count, prunable_bytes): (i64, i64) = c
         .prepare_cached(
-            r#"SELECT COUNT(*) FROM agent_recall_messages
+            r#"SELECT COUNT(*), COALESCE(SUM(body_bytes), 0) FROM agent_recall_messages
                WHERE namespace_id = ?1
                  AND (role IN ('"tool_result"', '"tool_call"') OR internal = 1)"#,
         )?
-        .query_row([namespace_id], |r| r.get(0))?;
+        .query_row([namespace_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if prunable_count == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
 
     // Snapshot existing block IDs so we can stream surviving rows into fresh blocks
@@ -601,5 +601,8 @@ pub(crate) fn slim_namespace_for_stale_archive(
         }
     }
 
-    Ok(deleted as u64)
+    Ok((
+        deleted as u64,
+        u64::try_from(prunable_bytes.max(0)).unwrap_or(0),
+    ))
 }

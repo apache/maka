@@ -42,7 +42,6 @@ pub fn normalize_mutation(mut input: Value) -> Result<RuntimePolicyMutationInput
                 if let Some(value) = operation.get_mut("value") {
                     integer_field(value, "coldArchiveAfterDays");
                     integer_field(value, "pruneStaleTracesAfterDays");
-                    integer_field(value, "pruneMinBlobBytes");
                 }
             }
             _ => {}
@@ -72,7 +71,6 @@ pub fn decode_canonical_snapshot(mut input: Value) -> Result<RuntimePolicySnapsh
         if let Some(value) = policy.get_mut("storageLifecycle") {
             integer_field(value, "coldArchiveAfterDays");
             integer_field(value, "pruneStaleTracesAfterDays");
-            integer_field(value, "pruneMinBlobBytes");
         }
     }
     let mut snapshot: RuntimePolicySnapshot =

@@ -1446,7 +1446,7 @@ pub async fn cleanup(
                 let mut reclaimed_bytes = sweep
                     .archived_uncompressed_bytes
                     .saturating_sub(sweep.archived_compressed_bytes)
-                    .saturating_add(sweep.pruned_blob_bytes);
+                    .saturating_add(sweep.pruned_recall_bytes);
                 if sweep.frozen_sessions > 0 || sweep.pruned_sessions > 0 {
                     let compact = log
                         .compact_storage()

@@ -18,18 +18,13 @@
  */
 
 //! Cold session archiving (Tier 1 lossless solid zstd-9 freeze / transparent on-demand thaw)
-//! and configurable stale execution-trace pruning (Tier 2).
+//! and derived stale Recall index slimming (Tier 2).
 
 use crate::{
-    session_history::{decode_prefix_digest, encode_prefix_digest, prefix_chain, prefix_seed},
+    session_history::{decode_prefix_digest, encode_prefix_digest},
     store::invalid,
 };
 use maka_agent_facts::{configuration::policy::StorageLifecyclePolicy, durable::RunOwner};
-use sha2::{Digest, Sha256};
-
-fn content_digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
-}
 use maka_event_log::{
     StoreError,
     connection::Query,
@@ -39,8 +34,7 @@ use maka_event_log::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 
 const ARCHIVE_MAGIC: &[u8; 4] = b"MKSA";
 const ARCHIVE_FORMAT_VERSION: u32 = 1;
@@ -48,8 +42,6 @@ const SOLID_ZSTD_LEVEL: i32 = 9;
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 const MS_PER_DAY: u64 = 86_400_000;
 const DEFAULT_SWEEP_MAX_SESSIONS: usize = 64;
-
-const TOOL_OUTPUT_KINDS: &[&str] = &["local_tool_returned", "host_tool_result_recorded"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -59,7 +51,7 @@ pub struct LifecycleSweepReport {
     pub eligible_to_prune: u64,
     pub frozen_sessions: u64,
     pub pruned_sessions: u64,
-    pub pruned_blob_bytes: u64,
+    pub pruned_recall_bytes: u64,
     pub archived_uncompressed_bytes: u64,
     pub archived_compressed_bytes: u64,
     pub estimated_reclaimable_bytes: u64,
@@ -81,9 +73,8 @@ pub enum FreezeOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PruneOutcome {
     Pruned {
-        pruned_blob_bytes: u64,
-        before_compressed_bytes: u64,
-        after_compressed_bytes: u64,
+        slimmed_recall_messages: u64,
+        pruned_recall_bytes: u64,
     },
     AlreadyPruned,
     NotArchived,
@@ -1287,7 +1278,7 @@ fn commit_freeze_in_tx(
     c.prepare_cached(
         "INSERT INTO agent_session_archives(
              namespace_id, owner, session, format_version, archived_at_ms, last_activity_ms,
-             fact_count, pruned_blob_bytes, uncompressed_bytes,
+             fact_count, recall_slimmed, uncompressed_bytes,
              compressed_bytes, tail_sequence, tail_prefix_digest, payload
          ) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9,?10,?11,?12)",
     )?
@@ -1733,8 +1724,6 @@ pub(crate) fn ensure_thawed_in_tx(
 struct ArchiveVersion {
     tail_sequence: i64,
     tail_prefix_digest: Vec<u8>,
-    pruned_blob_bytes: i64,
-    pruned_checked_min_blob_bytes: Option<i64>,
 }
 
 struct ReadArchivePayload {
@@ -1746,8 +1735,7 @@ impl Query for ReadArchivePayload {
     type Output = Option<(i64, ArchiveVersion, Vec<u8>)>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         Ok(c.prepare_cached(
-            "SELECT namespace_id, tail_sequence, tail_prefix_digest,
-                    pruned_blob_bytes, pruned_checked_min_blob_bytes, payload
+            "SELECT namespace_id, tail_sequence, tail_prefix_digest, payload
              FROM agent_session_archives WHERE owner=?1 AND session=?2",
         )?
         .query_row(params![self.owner_json, self.session], |r| {
@@ -1756,10 +1744,8 @@ impl Query for ReadArchivePayload {
                 ArchiveVersion {
                     tail_sequence: r.get(1)?,
                     tail_prefix_digest: r.get(2)?,
-                    pruned_blob_bytes: r.get(3)?,
-                    pruned_checked_min_blob_bytes: r.get(4)?,
                 },
-                r.get(5)?,
+                r.get(3)?,
             ))
         })
         .optional()?)
@@ -1787,16 +1773,13 @@ impl Statement for CommitThaw {
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let cur: Option<ArchiveVersion> = c
             .prepare_cached(
-                "SELECT tail_sequence, tail_prefix_digest,
-                        pruned_blob_bytes, pruned_checked_min_blob_bytes
+                "SELECT tail_sequence, tail_prefix_digest
                  FROM agent_session_archives WHERE namespace_id=?1 AND owner=?2 AND session=?3",
             )?
             .query_row(params![self.ns_id, &self.owner_json, &self.session], |r| {
                 Ok(ArchiveVersion {
                     tail_sequence: r.get(0)?,
                     tail_prefix_digest: r.get(1)?,
-                    pruned_blob_bytes: r.get(2)?,
-                    pruned_checked_min_blob_bytes: r.get(3)?,
                 })
             })
             .optional()?;
@@ -1869,571 +1852,41 @@ pub async fn ensure_thawed(
     ))
 }
 
-fn replace_content_ref_in_value(
-    value: &mut Value,
-    old_digest: &str,
-    old_bytes: i64,
-    new_digest: &str,
-    new_bytes: i64,
-) -> bool {
-    match value {
-        Value::Object(map) => {
-            if map.get("digest").and_then(Value::as_str) == Some(old_digest)
-                && map.get("bytes").and_then(Value::as_i64) == Some(old_bytes)
-            {
-                map.insert("digest".into(), Value::String(new_digest.to_owned()));
-                map.insert("bytes".into(), Value::from(new_bytes));
-                return true;
-            }
-            let mut changed = false;
-            for child in map.values_mut() {
-                changed |= replace_content_ref_in_value(
-                    child, old_digest, old_bytes, new_digest, new_bytes,
-                );
-            }
-            changed
-        }
-        Value::Array(items) => {
-            let mut changed = false;
-            for child in items {
-                changed |= replace_content_ref_in_value(
-                    child, old_digest, old_bytes, new_digest, new_bytes,
-                );
-            }
-            changed
-        }
-        _ => false,
-    }
-}
-
-fn prune_large_strings_in_value(value: &mut Value, min_bytes: u64) -> bool {
-    const PRESERVE_KEYS: &[&str] = &[
-        "digest",
-        "sha256",
-        "data",
-        "base64",
-        "url",
-        "uri",
-        "image_url",
-        "path",
-        "cursor",
-        "next",
-    ];
-    match value {
-        Value::String(s) => {
-            if (s.len() as u64) >= min_bytes {
-                let orig_len = s.len();
-                *s = format!("[pruned stale tool output: {orig_len} bytes]");
-                true
-            } else {
-                false
-            }
-        }
-        Value::Array(items) => {
-            let mut changed = false;
-            for item in items {
-                changed |= prune_large_strings_in_value(item, min_bytes);
-            }
-            changed
-        }
-        Value::Object(map) => {
-            let mut changed = false;
-            for (k, v) in map.iter_mut() {
-                if PRESERVE_KEYS.contains(&k.as_str()) {
-                    continue;
-                }
-                changed |= prune_large_strings_in_value(v, min_bytes);
-            }
-            changed
-        }
-        _ => false,
-    }
-}
-
-/// Preserve the canonical ToolReturn JSON envelope (schemaVersion, artifacts, body structure)
-/// and prune only oversized leaf string fields inside `body`.
-fn prune_tool_return_json(bytes: &[u8], min_blob_bytes: u64) -> Option<Vec<u8>> {
-    let mut doc: Value = serde_json::from_slice(bytes).ok()?;
-    let obj = doc.as_object_mut()?;
-    let version = obj.get("schemaVersion")?.as_u64()?;
-    if version != u64::from(maka_agent_facts::durable::SCHEMA_VERSION) {
-        return None;
-    }
-    // Never rewrite a ToolReturn that carries published artifacts; durable artifact
-    // provenance verifies source_digest against the original ToolReturn blob.
-    if obj
-        .get("artifacts")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return None;
-    }
-    let body = obj.get_mut("body")?;
-    if !prune_large_strings_in_value(body, min_blob_bytes) {
-        return None;
-    }
-    let new_bytes = serde_json::to_vec(&doc).ok()?;
-    if new_bytes.len() < bytes.len() {
-        Some(new_bytes)
-    } else {
-        None
-    }
-}
-
-struct PrunedArchiveResult {
-    archive: DecodedArchive,
-    pruned_blob_bytes: u64,
-    tail_prefix_digest: [u8; 32],
-    history_digests: Vec<(i64, String)>,
-}
-
-/// Tier 2: shortens oversized leaf text inside stale non-artifact `ToolReturn` blobs,
-/// propagates updated `ContentRef` digests across `ToolResultAccepted` envelopes, tool facts,
-/// and `agent_tools` projections, and re-chains `prefix_digest` without deleting any
-/// canonical facts or renumbering revisions.
-fn prune_decoded_archive(
-    mut archive: DecodedArchive,
-    min_blob_bytes: u64,
-) -> Result<Option<PrunedArchiveResult>, StoreError> {
-    if archive.meta.facts.is_empty() {
-        return Ok(None);
-    }
-
-    let protected_source_digests: HashSet<String> = archive
-        .meta
-        .artifact_run_bindings
-        .iter()
-        .map(|b| b.source_digest.clone())
-        .collect();
-
-    let mut tool_output_sequences = HashSet::new();
-    let mut tool_accepted_sequences = HashSet::new();
-    for h in &archive.meta.history {
-        if TOOL_OUTPUT_KINDS.contains(&h.kind.as_str()) {
-            tool_output_sequences.insert(h.sequence);
-        } else if h.kind == "tool_result_accepted" {
-            tool_accepted_sequences.insert(h.sequence);
-        }
-    }
-
-    let fact_body_blobs: HashSet<u32> = archive.meta.facts.iter().map(|f| f.body_blob).collect();
-    let mut tool_blob_replacements: HashMap<u32, (String, i64, Vec<u8>, String)> = HashMap::new();
-    let mut pruned_blob_bytes = 0u64;
-
-    for r in &archive.meta.history_content_refs {
-        if !tool_output_sequences.contains(&r.first_sequence)
-            || fact_body_blobs.contains(&r.blob)
-            || tool_blob_replacements.contains_key(&r.blob)
-        {
-            continue;
-        }
-        let Some(blob) = archive.blobs.get(r.blob as usize) else {
-            continue;
-        };
-        if protected_source_digests.contains(&blob.sha256) {
-            continue;
-        }
-        let orig_len = blob.bytes.len() as u64;
-        if orig_len < min_blob_bytes {
-            continue;
-        }
-        let Some(new_bytes) = prune_tool_return_json(&blob.bytes, min_blob_bytes) else {
-            continue;
-        };
-        let new_digest = content_digest(&new_bytes);
-        pruned_blob_bytes =
-            pruned_blob_bytes.saturating_add(orig_len.saturating_sub(new_bytes.len() as u64));
-        tool_blob_replacements.insert(
-            r.blob,
-            (blob.sha256.clone(), orig_len as i64, new_bytes, new_digest),
-        );
-    }
-
-    if tool_blob_replacements.is_empty() {
-        return Ok(None);
-    }
-
-    // Two-hop propagation: update non-fact JSON envelopes (e.g. ToolResultAccepted),
-    // affected tool facts, and agent_tools projections to reference the shortened ToolReturn.
-    let mut all_ref_rewrites: Vec<(String, i64, String, i64)> = tool_blob_replacements
-        .values()
-        .map(|(old_d, old_b, new_bytes, new_d)| {
-            (old_d.clone(), *old_b, new_d.clone(), new_bytes.len() as i64)
-        })
-        .collect();
-
-    let mut envelope_rewrites: Vec<(usize, String, Vec<u8>, String, i64)> = Vec::new();
-    for (idx, blob) in archive.blobs.iter().enumerate() {
-        let local_id = idx as u32;
-        if fact_body_blobs.contains(&local_id)
-            || tool_blob_replacements.contains_key(&local_id)
-            || !blob.bytes.starts_with(b"{")
-        {
-            continue;
-        }
-        let Ok(mut doc) = serde_json::from_slice::<Value>(&blob.bytes) else {
-            continue;
-        };
-        let mut mutated = false;
-        for (old_digest, old_bytes, new_digest, new_bytes) in &all_ref_rewrites {
-            mutated |= replace_content_ref_in_value(
-                &mut doc, old_digest, *old_bytes, new_digest, *new_bytes,
-            );
-        }
-        if mutated {
-            let new_env = serde_json::to_vec(&doc)?;
-            let new_sha = content_digest(&new_env);
-            envelope_rewrites.push((
-                idx,
-                new_sha,
-                new_env,
-                blob.sha256.clone(),
-                blob.bytes.len() as i64,
-            ));
-        }
-    }
-    for (idx, new_sha, new_env, old_sha, old_len) in envelope_rewrites {
-        let new_len = new_env.len() as i64;
-        archive.blobs[idx].sha256 = new_sha.clone();
-        archive.blobs[idx].bytes = new_env;
-        all_ref_rewrites.push((old_sha, old_len, new_sha, new_len));
-    }
-
-    for f in &mut archive.meta.facts {
-        if !tool_output_sequences.contains(&f.sequence)
-            && !tool_accepted_sequences.contains(&f.sequence)
-        {
-            continue;
-        }
-        let blob = archive
-            .blobs
-            .get(f.body_blob as usize)
-            .ok_or_else(|| invalid("missing fact body blob during tool output prune"))?;
-        let mut doc: Value = serde_json::from_slice(&blob.bytes)?;
-        let mut mutated = false;
-        for (old_digest, old_bytes, new_digest, new_bytes) in &all_ref_rewrites {
-            mutated |= replace_content_ref_in_value(
-                &mut doc, old_digest, *old_bytes, new_digest, *new_bytes,
-            );
-        }
-        if mutated {
-            let new_body = serde_json::to_vec(&doc)?;
-            let new_sha = content_digest(&new_body);
-            let new_local =
-                u32::try_from(archive.blobs.len()).map_err(|_| invalid("blob table overflow"))?;
-            archive.blobs.push(ArchiveBlob {
-                sha256: new_sha,
-                bytes: new_body,
-            });
-            f.body_blob = new_local;
-        }
-    }
-
-    for (&local_id, (_, _, new_bytes, new_digest)) in &tool_blob_replacements {
-        if let Some(slot) = archive.blobs.get_mut(local_id as usize) {
-            slot.sha256 = new_digest.clone();
-            slot.bytes = new_bytes.clone();
-        }
-    }
-
-    for tool in &mut archive.meta.tools {
-        let mut doc: Value = serde_json::from_str(&tool.body)?;
-        let mut mutated = false;
-        for (old_digest, old_bytes, new_digest, new_bytes) in &all_ref_rewrites {
-            mutated |= replace_content_ref_in_value(
-                &mut doc, old_digest, *old_bytes, new_digest, *new_bytes,
-            );
-        }
-        if mutated {
-            tool.body = serde_json::to_string(&doc)?;
-        }
-    }
-
-    // Recompute deterministic prefix_digest chain over unchanged history sequences.
-    let owner_val: RunOwner = serde_json::from_str(&archive.meta.owner)?;
-    let fact_sha_by_seq: HashMap<i64, String> = archive
-        .meta
-        .facts
-        .iter()
-        .map(|f| {
-            (
-                f.sequence,
-                archive.blobs[f.body_blob as usize].sha256.clone(),
-            )
-        })
-        .collect();
-    let mut prefix = prefix_seed(&owner_val, &archive.meta.session)?;
-    for h in &mut archive.meta.history {
-        let sha = fact_sha_by_seq
-            .get(&h.sequence)
-            .ok_or_else(|| invalid("history row missing fact body"))?;
-        prefix = prefix_chain(&prefix, u64::try_from(h.sequence).unwrap_or(0), sha)?;
-        h.prefix_digest = prefix.clone();
-    }
-
-    let Some(last_hist) = archive.meta.history.last() else {
-        return Ok(None);
-    };
-    let tail_prefix_digest = encode_prefix_digest(&last_hist.prefix_digest)?;
-
-    // Compact blob table so superseded fact body blobs are dropped from the archive.
-    let mut live_blobs: BTreeSet<u32> = BTreeSet::new();
-    for f in &archive.meta.facts {
-        live_blobs.insert(f.body_blob);
-    }
-    for r in &archive.meta.history_content_refs {
-        live_blobs.insert(r.blob);
-    }
-    for rs in &archive.meta.request_specs {
-        live_blobs.insert(rs.blob);
-    }
-    for ap in &archive.meta.answer_parts {
-        live_blobs.insert(ap.blob);
-    }
-    for es in &archive.meta.external_steering {
-        live_blobs.insert(es.descriptor_blob);
-    }
-    archive
-        .meta
-        .content_pins
-        .retain(|p| live_blobs.contains(&p.blob));
-
-    let mut old_to_new: HashMap<u32, u32> = HashMap::with_capacity(live_blobs.len());
-    let mut new_blobs = Vec::with_capacity(live_blobs.len());
-    let old_blobs = std::mem::take(&mut archive.blobs);
-    for (idx, blob) in old_blobs.into_iter().enumerate() {
-        let old_id = idx as u32;
-        if live_blobs.contains(&old_id) {
-            let new_id = new_blobs.len() as u32;
-            old_to_new.insert(old_id, new_id);
-            new_blobs.push(blob);
-        }
-    }
-    archive.blobs = new_blobs;
-
-    for f in &mut archive.meta.facts {
-        f.body_blob = old_to_new[&f.body_blob];
-    }
-    for r in &mut archive.meta.history_content_refs {
-        r.blob = old_to_new[&r.blob];
-    }
-    for p in &mut archive.meta.content_pins {
-        p.blob = old_to_new[&p.blob];
-    }
-    for rs in &mut archive.meta.request_specs {
-        rs.blob = old_to_new[&rs.blob];
-    }
-    for ap in &mut archive.meta.answer_parts {
-        ap.blob = old_to_new[&ap.blob];
-    }
-    for es in &mut archive.meta.external_steering {
-        es.descriptor_blob = old_to_new[&es.descriptor_blob];
-    }
-
-    let history_digests: Vec<(i64, String)> = archive
-        .meta
-        .history
-        .iter()
-        .map(|h| (h.sequence, h.prefix_digest.clone()))
-        .collect();
-
-    Ok(Some(PrunedArchiveResult {
-        archive,
-        pruned_blob_bytes,
-        tail_prefix_digest,
-        history_digests,
-    }))
-}
-
+/// Tier 2: slims derived Recall index entries (tool calls/results and internal thoughts)
+/// for an already-frozen stale cold archive while leaving the canonical archive payload
+/// 100% lossless and immutable.
 pub fn prune_archive_traces_sync(
     c: &Connection,
     owner_json: &str,
     session: &str,
-    min_blob_bytes: u64,
 ) -> Result<PruneOutcome, StoreError> {
-    let row: Option<(i64, ArchiveVersion, i64, Vec<u8>)> = c
+    let row: Option<(i64, i64)> = c
         .prepare_cached(
-            "SELECT namespace_id, tail_sequence, tail_prefix_digest,
-                    pruned_blob_bytes, pruned_checked_min_blob_bytes, compressed_bytes, payload
+            "SELECT namespace_id, recall_slimmed
              FROM agent_session_archives WHERE owner=?1 AND session=?2",
         )?
-        .query_row(params![owner_json, session], |r| {
-            Ok((
-                r.get(0)?,
-                ArchiveVersion {
-                    tail_sequence: r.get(1)?,
-                    tail_prefix_digest: r.get(2)?,
-                    pruned_blob_bytes: r.get(3)?,
-                    pruned_checked_min_blob_bytes: r.get(4)?,
-                },
-                r.get(5)?,
-                r.get(6)?,
-            ))
-        })
+        .query_row(params![owner_json, session], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let Some((ns_id, expected, before_compressed, payload)) = row else {
+    let Some((ns_id, recall_slimmed)) = row else {
         return Ok(PruneOutcome::NotArchived);
     };
-    let min_blob_i64 = i64::try_from(min_blob_bytes).unwrap_or(i64::MAX);
-    if expected
-        .pruned_checked_min_blob_bytes
-        .is_some_and(|checked| checked <= min_blob_i64)
-    {
+    if recall_slimmed != 0 {
         return Ok(PruneOutcome::AlreadyPruned);
     }
-    let decoded = decode_archive(&payload)?;
-    let Some(pruned) = prune_decoded_archive(decoded, min_blob_bytes)? else {
-        let (_, slimmed_recall) = mark_prune_checked_in_tx(c, ns_id, &expected, min_blob_i64)?;
-        return Ok(recall_only_prune_outcome(slimmed_recall, before_compressed));
-    };
-    let Some(encoded) = encode_archive(&pruned.archive)? else {
-        let (_, slimmed_recall) = mark_prune_checked_in_tx(c, ns_id, &expected, min_blob_i64)?;
-        return Ok(recall_only_prune_outcome(slimmed_recall, before_compressed));
-    };
-    commit_prune_in_tx(
-        c,
-        ns_id,
-        owner_json,
-        session,
-        &expected,
-        min_blob_i64,
-        before_compressed,
-        &pruned,
-        &encoded,
-    )
-}
-
-fn recall_only_prune_outcome(slimmed_recall: u64, before_compressed: i64) -> PruneOutcome {
-    if slimmed_recall > 0 {
-        let bytes = u64::try_from(before_compressed).unwrap_or(0);
-        PruneOutcome::Pruned {
-            pruned_blob_bytes: 0,
-            before_compressed_bytes: bytes,
-            after_compressed_bytes: bytes,
-        }
-    } else {
-        PruneOutcome::NoOp
-    }
-}
-
-fn mark_prune_checked_in_tx(
-    c: &Connection,
-    ns_id: i64,
-    expected: &ArchiveVersion,
-    min_blob_i64: i64,
-) -> Result<(bool, u64), StoreError> {
-    let changed = c
-        .prepare_cached(
-            "UPDATE agent_session_archives
-             SET pruned_checked_min_blob_bytes = MIN(
-                 COALESCE(pruned_checked_min_blob_bytes, ?2),
-                 ?2
-             )
-             WHERE namespace_id = ?1
-               AND tail_sequence = ?3
-               AND tail_prefix_digest = ?4
-               AND pruned_blob_bytes = ?5",
-        )?
-        .execute(params![
-            ns_id,
-            min_blob_i64,
-            expected.tail_sequence,
-            expected.tail_prefix_digest.as_slice(),
-            expected.pruned_blob_bytes,
-        ])?;
-    let slimmed = if changed > 0 {
-        crate::recall::blocks::slim_namespace_for_stale_archive(c, ns_id)?
-    } else {
-        0
-    };
-    Ok((changed > 0, slimmed))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn commit_prune_in_tx(
-    c: &Connection,
-    ns_id: i64,
-    owner_json: &str,
-    session: &str,
-    expected: &ArchiveVersion,
-    min_blob_i64: i64,
-    before_compressed: i64,
-    pruned: &PrunedArchiveResult,
-    encoded: &EncodedArchive,
-) -> Result<PruneOutcome, StoreError> {
-    let cur: Option<ArchiveVersion> = c
-        .prepare_cached(
-            "SELECT tail_sequence, tail_prefix_digest,
-                    pruned_blob_bytes, pruned_checked_min_blob_bytes
-             FROM agent_session_archives WHERE namespace_id=?1",
-        )?
-        .query_row([ns_id], |r| {
-            Ok(ArchiveVersion {
-                tail_sequence: r.get(0)?,
-                tail_prefix_digest: r.get(1)?,
-                pruned_blob_bytes: r.get(2)?,
-                pruned_checked_min_blob_bytes: r.get(3)?,
-            })
-        })
-        .optional()?;
-    let Some(cur) = cur else {
-        return Ok(PruneOutcome::NotArchived);
-    };
-    if cur
-        .pruned_checked_min_blob_bytes
-        .is_some_and(|checked| checked <= min_blob_i64)
-    {
-        return Ok(PruneOutcome::AlreadyPruned);
-    }
-    if cur != *expected {
-        return Ok(PruneOutcome::NoOp);
-    }
-
+    let (slimmed_rows, slimmed_bytes) =
+        crate::recall::blocks::slim_namespace_for_stale_archive(c, ns_id)?;
     c.prepare_cached(
-        "UPDATE agent_session_archives
-         SET pruned_blob_bytes=pruned_blob_bytes + ?2,
-             pruned_checked_min_blob_bytes=MIN(COALESCE(pruned_checked_min_blob_bytes, ?3), ?3),
-             uncompressed_bytes=?4,
-             compressed_bytes=?5,
-             tail_prefix_digest=?6,
-             payload=?7
-         WHERE namespace_id=?1",
+        "UPDATE agent_session_archives SET recall_slimmed = 1 WHERE namespace_id = ?1",
     )?
-    .execute(params![
-        ns_id,
-        i64::try_from(pruned.pruned_blob_bytes).unwrap_or(i64::MAX),
-        min_blob_i64,
-        encoded.uncompressed_bytes,
-        encoded.compressed_bytes,
-        &pruned.tail_prefix_digest[..],
-        &encoded.payload[..],
-    ])?;
-
-    // Refresh agent_recall_heads.digest at its existing sequence (no sequences are ever deleted).
-    let existing_head: Option<i64> = c
-        .prepare_cached("SELECT sequence FROM agent_recall_heads WHERE owner=?1 AND session=?2")?
-        .query_row(params![owner_json, session], |r| r.get(0))
-        .optional()?;
-    if let Some(head_seq) = existing_head
-        && let Ok(idx) = pruned
-            .history_digests
-            .binary_search_by_key(&head_seq, |(seq, _)| *seq)
-    {
-        c.prepare_cached("UPDATE agent_recall_heads SET digest=?3 WHERE owner=?1 AND session=?2")?
-            .execute(params![
-                owner_json,
-                session,
-                pruned.history_digests[idx].1.as_str()
-            ])?;
+    .execute([ns_id])?;
+    if slimmed_rows > 0 {
+        Ok(PruneOutcome::Pruned {
+            slimmed_recall_messages: slimmed_rows,
+            pruned_recall_bytes: slimmed_bytes,
+        })
+    } else {
+        Ok(PruneOutcome::NoOp)
     }
-
-    let _ = crate::recall::blocks::slim_namespace_for_stale_archive(c, ns_id)?;
-
-    Ok(PruneOutcome::Pruned {
-        pruned_blob_bytes: pruned.pruned_blob_bytes,
-        before_compressed_bytes: u64::try_from(before_compressed).unwrap_or(0),
-        after_compressed_bytes: u64::try_from(encoded.compressed_bytes).unwrap_or(0),
-    })
 }
 
 struct ReadFreezeSnapshot {
@@ -2532,89 +1985,20 @@ pub async fn freeze_session(
     .await
 }
 
-struct ReadPruneTarget {
+struct SlimArchivedRecall {
     owner_json: String,
     session: String,
 }
 
-impl Query for ReadPruneTarget {
-    type Output = Option<(i64, ArchiveVersion, i64, Vec<u8>)>;
-    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        Ok(c.prepare_cached(
-            "SELECT namespace_id, tail_sequence, tail_prefix_digest,
-                    pruned_blob_bytes, pruned_checked_min_blob_bytes, compressed_bytes, payload
-             FROM agent_session_archives WHERE owner=?1 AND session=?2",
-        )?
-        .query_row(params![self.owner_json, self.session], |r| {
-            Ok((
-                r.get(0)?,
-                ArchiveVersion {
-                    tail_sequence: r.get(1)?,
-                    tail_prefix_digest: r.get(2)?,
-                    pruned_blob_bytes: r.get(3)?,
-                    pruned_checked_min_blob_bytes: r.get(4)?,
-                },
-                r.get(5)?,
-                r.get(6)?,
-            ))
-        })
-        .optional()?)
-    }
-}
-
-struct MarkPruneChecked {
-    ns_id: i64,
-    expected: ArchiveVersion,
-    min_blob_i64: i64,
-}
-
-impl Statement for MarkPruneChecked {
-    type Value = u64;
-    type Output = u64;
-    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let (changed, slimmed) =
-            mark_prune_checked_in_tx(c, self.ns_id, &self.expected, self.min_blob_i64)?;
-        Ok(Prepared {
-            value: slimmed,
-            notification: Default::default(),
-            changed,
-        })
-    }
-    fn committed(value: Self::Value) -> Self::Output {
-        value
-    }
-    fn isolated_rejection(_: &StoreError) -> bool {
-        false
-    }
-}
-
-struct CommitPrune {
-    ns_id: i64,
-    owner_json: String,
-    session: String,
-    expected: ArchiveVersion,
-    min_blob_i64: i64,
-    before_compressed: i64,
-    pruned: PrunedArchiveResult,
-    encoded: EncodedArchive,
-}
-
-impl Statement for CommitPrune {
+impl Statement for SlimArchivedRecall {
     type Value = PruneOutcome;
     type Output = PruneOutcome;
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let outcome = commit_prune_in_tx(
-            c,
-            self.ns_id,
-            &self.owner_json,
-            &self.session,
-            &self.expected,
-            self.min_blob_i64,
-            self.before_compressed,
-            &self.pruned,
-            &self.encoded,
-        )?;
-        let changed = matches!(outcome, PruneOutcome::Pruned { .. });
+        let outcome = prune_archive_traces_sync(c, &self.owner_json, &self.session)?;
+        let changed = !matches!(
+            outcome,
+            PruneOutcome::AlreadyPruned | PruneOutcome::NotArchived
+        );
         Ok(Prepared {
             value: outcome,
             notification: Default::default(),
@@ -2629,62 +2013,15 @@ impl Statement for CommitPrune {
     }
 }
 
-/// Async off-lock Tier 2 trace prune for an already-frozen cold archive.
+/// Async Tier 2 stale Recall slimming for an already-frozen cold archive.
 pub async fn prune_archive_traces(
     data: &DataWriter,
     owner_json: String,
     session: String,
-    min_blob_bytes: u64,
 ) -> Result<PruneOutcome, StoreError> {
-    let Some((ns_id, expected, before_compressed, payload)) = data
-        .query(ReadPruneTarget {
-            owner_json: owner_json.clone(),
-            session: session.clone(),
-        })
-        .await?
-    else {
-        return Ok(PruneOutcome::NotArchived);
-    };
-    let min_blob_i64 = i64::try_from(min_blob_bytes).unwrap_or(i64::MAX);
-    if expected
-        .pruned_checked_min_blob_bytes
-        .is_some_and(|checked| checked <= min_blob_i64)
-    {
-        return Ok(PruneOutcome::AlreadyPruned);
-    }
-    let work = tokio::task::spawn_blocking(
-        move || -> Result<Option<(PrunedArchiveResult, EncodedArchive)>, StoreError> {
-            let decoded = decode_archive(&payload)?;
-            let Some(pruned) = prune_decoded_archive(decoded, min_blob_bytes)? else {
-                return Ok(None);
-            };
-            let Some(encoded) = encode_archive(&pruned.archive)? else {
-                return Ok(None);
-            };
-            Ok(Some((pruned, encoded)))
-        },
-    )
-    .await
-    .map_err(|e| invalid(format!("cold archive prune task failed: {e}")))??;
-    let Some((pruned, encoded)) = work else {
-        let slimmed = data
-            .write(MarkPruneChecked {
-                ns_id,
-                expected,
-                min_blob_i64,
-            })
-            .await?;
-        return Ok(recall_only_prune_outcome(slimmed, before_compressed));
-    };
-    data.write(CommitPrune {
-        ns_id,
+    data.write(SlimArchivedRecall {
         owner_json,
         session,
-        expected,
-        min_blob_i64,
-        before_compressed,
-        pruned,
-        encoded,
     })
     .await
 }
@@ -2762,18 +2099,21 @@ impl Query for FindLifecycleCandidates {
         let mut to_prune = Vec::new();
         if let Some(prune_cutoff) = prune_cutoff_ms {
             let cutoff_i64 = i64::try_from(prune_cutoff).unwrap_or(i64::MAX);
-            let min_blob_i64 = i64::try_from(self.policy.prune_min_blob_bytes).unwrap_or(i64::MAX);
             let mut stmt = c.prepare_cached(
-                "SELECT owner, session, compressed_bytes
-                 FROM agent_session_archives
-                 WHERE (pruned_checked_min_blob_bytes IS NULL OR pruned_checked_min_blob_bytes > ?2)
-                   AND last_activity_ms <= ?1
-                 ORDER BY last_activity_ms ASC
-                 LIMIT ?3",
+                r#"SELECT a.owner, a.session,
+                          COALESCE((
+                              SELECT SUM(m.body_bytes) FROM agent_recall_messages m
+                              WHERE m.namespace_id = a.namespace_id
+                                AND (m.role IN ('"tool_result"', '"tool_call"') OR m.internal = 1)
+                          ), 0)
+                   FROM agent_session_archives a
+                   WHERE a.recall_slimmed = 0
+                     AND a.last_activity_ms <= ?1
+                   ORDER BY a.last_activity_ms ASC
+                   LIMIT ?2"#,
             )?;
             let mut rows = stmt.query(params![
                 cutoff_i64,
-                min_blob_i64,
                 i64::try_from(self.limit).unwrap_or(i64::MAX),
             ])?;
             while let Some(r) = rows.next()? {
@@ -2822,13 +2162,7 @@ pub async fn apply_storage_lifecycle(
             .iter()
             .map(|(_, _, b)| b.saturating_mul(3) / 4)
             .sum::<u64>()
-            .saturating_add(
-                candidates
-                    .to_prune
-                    .iter()
-                    .map(|(_, _, b)| b / 2)
-                    .sum::<u64>(),
-            ),
+            .saturating_add(candidates.to_prune.iter().map(|(_, _, b)| *b).sum::<u64>()),
         ..Default::default()
     };
 
@@ -2892,11 +2226,14 @@ pub async fn apply_storage_lifecycle(
 
     for (owner, session) in prune_targets {
         if let PruneOutcome::Pruned {
-            pruned_blob_bytes, ..
-        } = prune_archive_traces(data, owner, session, policy.prune_min_blob_bytes).await?
+            pruned_recall_bytes,
+            ..
+        } = prune_archive_traces(data, owner, session).await?
         {
             report.pruned_sessions += 1;
-            report.pruned_blob_bytes = report.pruned_blob_bytes.saturating_add(pruned_blob_bytes);
+            report.pruned_recall_bytes = report
+                .pruned_recall_bytes
+                .saturating_add(pruned_recall_bytes);
         }
     }
 

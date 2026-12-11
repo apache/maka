@@ -37,6 +37,7 @@ impl SessionHistory {
             .await
     }
     pub async fn ancestry_root(&self, run: RunId) -> Result<RunId, StoreError> {
+        self.ensure_thawed().await?;
         self.data
             .query(AncestryRoot(self.namespace.clone(), run))
             .await
@@ -46,6 +47,7 @@ impl SessionHistory {
         source: RunId,
         through: u64,
     ) -> Result<ContinuationSource, StoreError> {
+        self.ensure_thawed().await?;
         self.data
             .query(ReadContinuationSource(
                 self.namespace.clone(),

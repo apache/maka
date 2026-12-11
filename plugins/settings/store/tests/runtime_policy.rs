@@ -583,7 +583,7 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
             .set_storage_lifecycle(
                 0,
                 StorageLifecyclePolicy {
-                    prune_min_blob_bytes: 64,
+                    prune_stale_traces_after_days: Some(0),
                     ..StorageLifecyclePolicy::default()
                 }
             )
@@ -595,7 +595,6 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
         cold_archive_after_days: Some(7),
         archive_explicitly_archived: true,
         prune_stale_traces_after_days: Some(30),
-        prune_min_blob_bytes: 2048,
     };
     assert_eq!(
         store.set_storage_lifecycle(0, custom).await.unwrap(),

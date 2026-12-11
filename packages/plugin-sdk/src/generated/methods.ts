@@ -10760,7 +10760,6 @@ export interface SettingsAssistantPreferencesOutput_StorageLifecyclePolicy {
   coldArchiveAfterDays: number | null;
   archiveExplicitlyArchived: boolean;
   pruneStaleTracesAfterDays: number | null;
-  pruneMinBlobBytes: number;
 }
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;
@@ -10831,7 +10830,6 @@ export interface SettingsStorageCleanupInput_StorageLifecyclePolicy {
   coldArchiveAfterDays?: number | null;
   archiveExplicitlyArchived?: boolean;
   pruneStaleTracesAfterDays?: number | null;
-  pruneMinBlobBytes?: number;
 }
 export interface SettingsStorageOverviewOutput_SettingsStorageCategory {
   id: SettingsStorageOverviewOutput_SettingsStorageCategoryId;
@@ -11245,7 +11243,6 @@ export interface SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy 
   coldArchiveAfterDays: number | null;
   archiveExplicitlyArchived: boolean;
   pruneStaleTracesAfterDays: number | null;
-  pruneMinBlobBytes: number;
 }
 export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   id: number;

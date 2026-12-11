@@ -42,8 +42,8 @@ pub use continuation::ContinuationSource;
 pub(crate) use continuation::admit_continuation;
 pub use sql::decode_prefix_digest;
 pub(crate) use sql::{
-    HistoryBatchCursor, chain as prefix_chain, encode_prefix_digest, index_new_fact, index_queue,
-    index_retained_known, read_prefix_digest, seed as prefix_seed,
+    HistoryBatchCursor, encode_prefix_digest, index_new_fact, index_queue, index_retained_known,
+    read_prefix_digest,
 };
 pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,

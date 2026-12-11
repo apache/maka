@@ -364,7 +364,7 @@
       },
       "plugins/agent/state/migrations/0092_cold_session_archives.sql": {
         "version": 92,
-        "sha384": "d1b709848cabdddc8037b3c8c7fa3378eb6401cdd507b80fb2251d66f4a645f54410dc643aa6ecd2596def3362e48455"
+        "sha384": "af068acef7ebde19a3f6ac15d9b1fc7630d64ed123adc91cca7ae67b6eb51837e206ce0376c7e9bae8783e17be893445"
       }
     },
     "checkpoint-repository": {

@@ -241,7 +241,7 @@ impl Query for SessionTableCounts {
         )?;
         let archived = is_archived_sync(c, &self.0, &self.1)?;
         let pruned: i64 = c.query_row(
-            "SELECT COALESCE(MAX(pruned_blob_bytes), 0) FROM agent_session_archives WHERE owner=?1 AND session=?2",
+            "SELECT COALESCE(MAX(recall_slimmed), 0) FROM agent_session_archives WHERE owner=?1 AND session=?2",
             rusqlite::params![self.0, self.1],
             |r| r.get(0),
         )?;
@@ -313,7 +313,6 @@ async fn tier1_lossless_freeze_auto_thaw_and_live_continuation() {
         cold_archive_after_days: Some(14),
         archive_explicitly_archived: true,
         prune_stale_traces_after_days: Some(90),
-        prune_min_blob_bytes: 4096,
     };
 
     // Dry-run reports eligibility without mutating.
@@ -492,10 +491,9 @@ async fn tier2_preserves_canonical_facts_and_diagnostics_bootstrap_across_freeze
         cold_archive_after_days: Some(14),
         archive_explicitly_archived: true,
         prune_stale_traces_after_days: Some(90),
-        prune_min_blob_bytes: 4096,
     };
 
-    // Session has no oversized tool outputs: freezes cleanly, marks checked at 4096, and does not
+    // Session has no prunable Recall rows: freezes cleanly, marks recall_slimmed=1, and does not
     // delete canonical facts or re-queue itself on subsequent sweeps.
     let sweep = apply_storage_lifecycle(&data, policy, now_ms, false, None)
         .await
@@ -512,14 +510,14 @@ async fn tier2_preserves_canonical_facts_and_diagnostics_bootstrap_across_freeze
     fx.store.ensure_diagnostics(fx.owner.clone()).await.unwrap();
 
     let owner_json = serde_json::to_string(&fx.owner).unwrap();
-    let (facts, hist, archived, pruned_bytes) = data
+    let (facts, hist, archived, recall_slimmed) = data
         .query(SessionTableCounts(owner_json.clone(), session.into()))
         .await
         .unwrap();
     assert_eq!(facts, 0);
     assert_eq!(hist, 0);
     assert!(archived);
-    assert_eq!(pruned_bytes, 0);
+    assert_eq!(recall_slimmed, 1);
 
     // Thaw restores all 9 canonical facts/revisions, diagnostic_coverage, tokens, and attempts.
     let cut = history.capture().await.unwrap();
@@ -930,7 +928,101 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
         .await
         .unwrap();
 
+    // Also attach a pin-only blob (e.g. Computer capture stored in agent_content_pins without
+    // a history content ref) to verify Tier 1+2 preserves every content pin losslessly.
     let data = fx.root.data_writer().unwrap();
+    let capture_bytes = b"computer-capture-payload-lossless".to_vec();
+    let capture_blob = ContentBlob::new(capture_bytes.clone());
+    let capture_ref = capture_blob.reference().clone();
+    struct InsertPinOnlyBlob(String, String, Vec<u8>);
+    impl maka_event_log::writeback::Statement for InsertPinOnlyBlob {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            c: &Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError> {
+            let cid = maka_event_log::content::put(c, &self.1, &self.2)?;
+            c.execute(
+                "INSERT OR IGNORE INTO agent_content_pins(run, content_id) VALUES(?1, ?2)",
+                rusqlite::params![self.0, cid],
+            )?;
+            Ok(maka_event_log::writeback::Prepared {
+                value: (),
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+    data.write(InsertPinOnlyBlob(
+        run.to_string(),
+        capture_ref.digest.clone(),
+        capture_bytes.clone(),
+    ))
+    .await
+    .unwrap();
+
+    // Turn B: issues a model request that persists Turn A's exact HistoryCut inside RequestSource.
+    let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
+    let cut_a = history.capture().await.unwrap();
+    let (run_b, head_b, claim_b) = fx.admit_at(session, t0 + 100).await;
+    let step_b = StepId::new();
+    let surface_b = ContentBlob::json(&CompositionSurface {
+        system_prompt: None,
+        tools: Vec::new(),
+        sources: Vec::new(),
+    })
+    .unwrap();
+    let source_capture_b = ContentBlob::json(&maka_agent_facts::history_snapshot::RequestSource {
+        cut: cut_a.clone(),
+        current: cut_a.clone(),
+        current_revision: head_b.revision,
+    })
+    .unwrap();
+    let mut req_spec_b = step_spec(
+        step_b,
+        surface_b.reference().clone(),
+        fx.empty.reference().clone(),
+    );
+    req_spec_b.source_capture = source_capture_b.reference().clone();
+    req_spec_b
+        .request_contents
+        .push(source_capture_b.reference().clone());
+    let req_blob_b = ContentBlob::json(&req_spec_b).unwrap();
+    let tail_b = fx
+        .store
+        .append(
+            &claim_b,
+            head_b,
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step: step_b,
+                        request: req_blob_b.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    UnixMillis((t0 + 102) as i64),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis((t0 + 110) as i64),
+                ),
+            ],
+            vec![fx.empty.clone(), surface_b, source_capture_b, req_blob_b],
+        )
+        .await
+        .unwrap()
+        .head;
+    let cut_b = history.capture().await.unwrap();
+
+    // Freeze (Tier 1) + stale Recall check (Tier 2): canonical archive stays 100% lossless.
     let now_ms = t0 + 100 * MS_PER_DAY;
     let sweep = apply_storage_lifecycle(
         &data,
@@ -942,136 +1034,74 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
     .await
     .unwrap();
     assert_eq!(sweep.frozen_sessions, 1);
-    assert_eq!(sweep.pruned_sessions, 1);
-    assert!(sweep.pruned_blob_bytes > 4096);
 
-    // Thaw via SessionHistory::capture and verify:
-    // 1) ExternalTaskObserved assistant answer survived intact.
-    // 2) LocalToolReturned points to valid ToolReturn JSON (schemaVersion=1, body.kind="completed", shortened stdout).
-    // 3) ToolResultAccepted envelope was rewritten to point to the SAME new ToolReturn digest.
-    let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
+    // Calling continuation_source directly on the frozen session auto-thaws and validates
+    // Turn B's persisted RequestSource.cut without EventConflict.
+    let cont = history
+        .continuation_source(run_b, tail_b.revision)
+        .await
+        .unwrap();
+    assert_eq!(cont.base, cut_a);
+
+    // Verify canonical ToolReturn, ToolResultAccepted, agent_tools projection, and pin-only
+    // computer capture blob survived byte-for-byte intact.
     let cut = history.capture().await.unwrap();
-    assert!(cut.through_sequence >= 5);
-
-    struct VerifyThawedContract(String);
-    impl Query for VerifyThawedContract {
+    assert_eq!(cut, cut_b);
+    struct VerifyLosslessArchive {
+        run: String,
+        tool_digest: String,
+        env_digest: String,
+        capture_digest: String,
+        expected_stdout: String,
+        expected_capture: Vec<u8>,
+    }
+    impl Query for VerifyLosslessArchive {
         type Output = maka_agent_state::fold::Tool;
         fn execute(
             self,
             c: &Connection,
         ) -> Result<maka_agent_state::fold::Tool, maka_event_log::StoreError> {
-            let facts: Vec<serde_json::Value> = c
-                .prepare(
-                    "SELECT maka_content_text(b.payload, b.encoding)
-                     FROM agent_facts f
-                     JOIN contents b ON b.id = f.body_content_id
-                     WHERE f.run = ?1
-                     ORDER BY f.sequence ASC",
-                )?
-                .query_map([&self.0], |r| {
-                    let s: String = r.get(0)?;
-                    Ok(serde_json::from_str(&s).unwrap())
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-
-            let mut local_ref: Option<(String, i64)> = None;
-            let mut accepted_env_ref: Option<(String, i64)> = None;
-            for doc in &facts {
-                let fact = &doc["fact"];
-                match fact["kind"].as_str() {
-                    Some("local_tool_returned") => {
-                        local_ref = Some((
-                            fact["result"]["digest"].as_str().unwrap().to_owned(),
-                            fact["result"]["bytes"].as_i64().unwrap(),
-                        ));
-                    }
-                    Some("tool_result_accepted") => {
-                        accepted_env_ref = Some((
-                            fact["result"]["digest"].as_str().unwrap().to_owned(),
-                            fact["result"]["bytes"].as_i64().unwrap(),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            let (local_digest, local_bytes) = local_ref.expect("local_tool_returned survived");
-            let (env_digest, _env_bytes) = accepted_env_ref.expect("tool_result_accepted survived");
-
-            let tr_bytes = maka_event_log::content::read(c, &local_digest)?
-                .expect("pruned ToolReturn blob present in contents");
-            assert_eq!(tr_bytes.len() as i64, local_bytes);
+            let tr_bytes = maka_event_log::content::read(c, &self.tool_digest)?
+                .expect("original ToolReturn blob preserved losslessly");
             let tr_doc: serde_json::Value = serde_json::from_slice(&tr_bytes).unwrap();
             assert_eq!(
-                tr_doc["schemaVersion"].as_u64(),
-                Some(u64::from(SCHEMA_VERSION))
+                tr_doc["body"]["value"]["output"]["stdout"].as_str(),
+                Some(self.expected_stdout.as_str())
             );
-            assert_eq!(tr_doc["body"]["kind"].as_str(), Some("completed"));
-            let pruned_stdout = tr_doc["body"]["value"]["output"]["stdout"]
-                .as_str()
-                .unwrap();
-            assert!(pruned_stdout.starts_with("[pruned stale tool output:"));
-
-            let env_bytes = maka_event_log::content::read(c, &env_digest)?
-                .expect("rewritten ToolResultAccepted envelope present in contents");
+            let env_bytes = maka_event_log::content::read(c, &self.env_digest)?
+                .expect("original ToolResultAccepted envelope preserved losslessly");
             let env_doc: serde_json::Value = serde_json::from_slice(&env_bytes).unwrap();
-            assert_eq!(env_doc["kind"].as_str(), Some("local"));
             assert_eq!(
                 env_doc["result"]["digest"].as_str(),
-                Some(local_digest.as_str())
+                Some(self.tool_digest.as_str())
             );
-            assert_eq!(env_doc["result"]["bytes"].as_i64(), Some(local_bytes));
-
+            let cap = maka_event_log::content::read(c, &self.capture_digest)?
+                .expect("pin-only capture blob preserved losslessly");
+            assert_eq!(cap, self.expected_capture);
             let tool_body: String = c.query_row(
                 "SELECT maka_content_text(body, body_encoding) FROM agent_tools WHERE run = ?1 LIMIT 1",
-                [&self.0],
+                [&self.run],
                 |r| r.get(0),
             )?;
-            let tool_view: maka_agent_state::fold::Tool = serde_json::from_str(&tool_body).unwrap();
-            assert_eq!(
-                tool_view.local_returned.as_ref().unwrap().result.digest,
-                local_digest
-            );
-            assert_eq!(
-                tool_view.local_returned.as_ref().unwrap().result.bytes,
-                local_bytes as u64
-            );
-            assert_eq!(
-                tool_view.accepted.as_ref().unwrap().result.digest,
-                env_digest
-            );
-            Ok(tool_view)
+            Ok(serde_json::from_str(&tool_body).unwrap())
         }
     }
     let projected_tool = data
-        .query(VerifyThawedContract(run.to_string()))
+        .query(VerifyLosslessArchive {
+            run: run.to_string(),
+            tool_digest: tool_return_ref.digest.clone(),
+            env_digest: accepted_env_ref.digest.clone(),
+            capture_digest: capture_ref.digest.clone(),
+            expected_stdout: huge_stdout,
+            expected_capture: capture_bytes,
+        })
         .await
         .unwrap();
-
-    // Verify the Tier-2 pruned completed model run replays cleanly via Store::load & view_at,
-    // projected agent_tools matches the replayed tool exactly, and live continuation succeeds.
     let loaded = fx.store.find_run(run).await.unwrap().expect("replayed run");
     assert_eq!(loaded.terminal, Some(Terminal::Completed));
     let view_after = history.view_at(&cut, run).await.unwrap();
     assert_eq!(view_after.tools.len(), 1);
     assert_eq!(&projected_tool, view_after.tools.values().next().unwrap());
-    let (_run2, head2, claim2) = fx.admit_at(session, now_ms + 1000).await;
-    fx.store
-        .append(
-            &claim2,
-            head2,
-            vec![Change::new(
-                Fact::RunTerminated {
-                    terminal: Terminal::Completed,
-                    diagnostic: None,
-                },
-                UnixMillis((now_ms + 2000) as i64),
-            )],
-            vec![],
-        )
-        .await
-        .unwrap();
-    let continued = history.capture().await.unwrap();
-    assert!(continued.through_sequence > cut.through_sequence);
 }
 
 #[tokio::test]
