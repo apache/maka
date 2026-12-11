@@ -24,6 +24,7 @@ import {
   keyboardFrame,
   safeAreaInsets,
   Scroll,
+  type ScrollRef,
   signal,
   Text,
   token,
@@ -190,12 +191,14 @@ export function ReviewDetailScreen(props: {
 
   function ReviewContent() {
     const insets = safeAreaInsets();
+    const detailsRef = signal<ScrollRef | undefined>(undefined);
     const actionsHeight = signal(0);
     const keyboardHeight = () => keyboardFrame().height;
     const bottom = () => (keyboardHeight() || insets().bottom) + 8;
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          ref={(ref) => detailsRef.set(ref)}
           testID="review-details"
           style={{ flex: 1 }}
           keyboardShouldPersistTaps="handled"
@@ -331,6 +334,11 @@ export function ReviewDetailScreen(props: {
         <If when={showActions()}>
           <View
             testID="review-actions"
+            ios={{
+              scrollEdgeElement: detailsRef()
+                ? { scrollView: detailsRef()!, edge: 'bottom' }
+                : null,
+            }}
             onLayout={({ bounds }) => actionsHeight.set(Math.ceil(bounds.size.height))}
             style={{
               ...glassSurfaceStyle(20),

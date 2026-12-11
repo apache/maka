@@ -404,6 +404,15 @@ export function ChatListScreen(props: {
     inCategory(pinnedSessions()).length > 0 ||
     inCategory(recentSessions()).length > 0;
 
+  const pullRefreshing = signal(false);
+  const handleRefresh = () => {
+    if (pullRefreshing()) return;
+    pullRefreshing.set(true);
+    void refreshAllSessions('retry', selectedScopeRootId()).finally(() =>
+      pullRefreshing.set(false),
+    );
+  };
+
   const initialLoading = () => {
     const load = scopedSessionLoad();
     return (
@@ -516,6 +525,8 @@ export function ChatListScreen(props: {
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
           testID="chat-catalog"
+          refreshing={pullRefreshing()}
+          onRefresh={handleRefresh}
           style={{ flex: 1 }}
           onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
           onScrollDragStart={() => {
@@ -732,7 +743,9 @@ export function ChatListScreen(props: {
             sync={hostSessionSync}
             syncErrorTitle={tr('Could not sync chats')}
             onRetry={retryHostSessions}
-            showSyncProgress={scopedSessionLoad().hasItems || scopedHosts().length > 1}
+            showSyncProgress={
+              !pullRefreshing() && (scopedSessionLoad().hasItems || scopedHosts().length > 1)
+            }
             showDisconnects
           />
 
@@ -790,10 +803,10 @@ export function ChatListScreen(props: {
             onRequestRename={openRename}
           />
 
-          <If when={initialLoading()}>
+          <If when={initialLoading() && !pullRefreshing()}>
             <ListSkeleton />
           </If>
-          <If when={refreshingEmptyList()}>
+          <If when={refreshingEmptyList() && !pullRefreshing()}>
             <Text
               style={{
                 ...type.footnote,
@@ -842,7 +855,14 @@ export function ChatListScreen(props: {
             </View>
           </If>
           <View onLayout={({ bounds }) => catalogEnd.set(bounds.origin.y)} />
-          <If when={loadingMoreSessions() && !initialLoading() && !refreshingEmptyList()}>
+          <If
+            when={
+              loadingMoreSessions() &&
+              !initialLoading() &&
+              !refreshingEmptyList() &&
+              !pullRefreshing()
+            }
+          >
             <Text
               style={{ ...type.footnote, color: token('muted-foreground'), textAlign: 'center' }}
             >

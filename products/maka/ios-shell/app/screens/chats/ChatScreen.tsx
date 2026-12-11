@@ -758,7 +758,7 @@ export function ChatScreen(
     composerSheet.set('pending');
   };
   const followLatest = signal(true);
-  let transcriptRef: ListRef | undefined;
+  const transcriptRef = signal<ListRef | undefined>(undefined);
   let pagingDrag: number | undefined;
   let transcriptCanScroll = false;
   let inputRef: InputRef | undefined;
@@ -1209,6 +1209,7 @@ export function ChatScreen(
   };
   const canPickThinking = () => thinkingStops().length > 1;
   const thinkingAvailable = () => canPickThinking() && !compact();
+  const thinkingDisabled = () => !thinkingAvailable() || (modelLocked() && !thinkingOpen());
   const closeThinking = () => {
     thinkingOpen.set(false);
     if (!preview()?.saving) preview.set(null);
@@ -1278,7 +1279,7 @@ export function ChatScreen(
 
   const scrollToBottom = (animated = true) => {
     followLatest.set(true);
-    transcriptRef?.scrollToEnd({ animated });
+    transcriptRef()?.scrollToEnd({ animated });
     atBottom.set(true);
   };
 
@@ -1297,7 +1298,7 @@ export function ChatScreen(
     followLatest.set(false);
     void ctrl.loadEarlier(retry).then(async () => {
       if (!restoreShortTail || !props.active() || generation() !== connection) return;
-      const position = await transcriptRef?.measureScrollPosition();
+      const position = await transcriptRef()?.measureScrollPosition();
       if (
         props.active() &&
         generation() === connection &&
@@ -2160,7 +2161,7 @@ export function ChatScreen(
         style={{ flex: 1, backgroundColor: token('canvas') }}
       >
         <List
-          ref={(ref) => (transcriptRef = ref)}
+          ref={(ref) => transcriptRef.set(ref)}
           testID="chat-transcript"
           each={transcript()}
           keyExtractor={(item) => item.key}
@@ -2391,6 +2392,11 @@ export function ChatScreen(
 
         <View
           testID="chat-composer"
+          ios={{
+            scrollEdgeElement: transcriptRef()
+              ? { scrollView: transcriptRef()!, edge: 'bottom' }
+              : null,
+          }}
           onLayout={({ bounds }) =>
             composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
           }
@@ -2428,7 +2434,7 @@ export function ChatScreen(
               onPress={jumpToLatest}
               activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
               style={{
-                ...glassSurfaceStyle(20),
+                ...glassSurfaceStyle(20, { interactive: true }),
                 alignSelf: 'center',
                 marginBottom: 8,
                 width: 40,
@@ -2697,12 +2703,12 @@ export function ChatScreen(
                   testID="chat-thinking-accessory"
                   accessibilityLabel={tr('Thinking level')}
                   accessibilityState={{ expanded: thinkingOpen() }}
-                  disabled={!thinkingAvailable() || (modelLocked() && !thinkingOpen())}
+                  disabled={thinkingDisabled()}
                   onPress={() => (thinkingOpen() ? closeThinking() : openThinking())}
                   hitSlop={{ top: 4, bottom: 4 }}
                   activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
                   style={{
-                    ...glassSurfaceStyle(18),
+                    ...glassSurfaceStyle(18, { interactive: !thinkingDisabled() }),
                     minWidth: 44,
                     maxWidth: 120,
                     minHeight: 36,
@@ -2743,7 +2749,7 @@ export function ChatScreen(
                   }}
                   activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
                   style={{
-                    ...glassSurfaceStyle(18),
+                    ...glassSurfaceStyle(18, { interactive: true }),
                     minWidth: 44,
                     minHeight: 36,
                     paddingHorizontal: 10,
@@ -2777,7 +2783,7 @@ export function ChatScreen(
                   }}
                   activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
                   style={{
-                    ...glassSurfaceStyle(18),
+                    ...glassSurfaceStyle(18, { interactive: true }),
                     width: 36,
                     height: 36,
                     alignItems: 'center',

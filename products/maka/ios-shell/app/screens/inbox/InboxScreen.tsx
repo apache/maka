@@ -34,6 +34,7 @@ import {
   allInboxItems,
   hostInboxSync,
   isInboxItemBusy,
+  refreshAllInboxes,
   refreshHostInbox,
   respondInboxItem,
   type InboxItem,
@@ -66,7 +67,24 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
     savedHosts().every(
       ({ rootId }) => isHostConnected(rootId) && hostInboxSync(rootId).kind === 'idle',
     );
-  const initialLoading = () => allInboxItems().length === 0 && syncing();
+  const anyHostUnhealthy = () =>
+    savedHosts().some(
+      ({ rootId }) => !isHostConnected(rootId) || hostInboxSync(rootId).kind === 'failed',
+    );
+  const pullRefreshing = signal(false);
+  const pullKeepCaughtUp = signal(false);
+  const handleRefresh = () => {
+    if (pullRefreshing()) return;
+    pullKeepCaughtUp.set(allCaughtUp());
+    pullRefreshing.set(true);
+    void refreshAllInboxes().finally(() => {
+      pullRefreshing.set(false);
+      pullKeepCaughtUp.set(false);
+    });
+  };
+  const initialLoading = () => allInboxItems().length === 0 && syncing() && !pullRefreshing();
+  const showCaughtUp = () =>
+    allCaughtUp() || (pullRefreshing() && pullKeepCaughtUp() && !anyHostUnhealthy());
 
   const feedback = approvalFeedback<{ item: InboxItem; index: number; accepted: boolean }>();
   const respond = async (
@@ -117,6 +135,8 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          refreshing={pullRefreshing()}
+          onRefresh={handleRefresh}
           style={{ flex: 1 }}
           contentStyle={{
             flexGrow: 1,
@@ -153,7 +173,9 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
             sync={hostInboxSync}
             syncErrorTitle={tr('Could not sync Pending')}
             onRetry={refreshHostInbox}
-            showSyncProgress={allInboxItems().length > 0 || savedHosts().length > 1}
+            showSyncProgress={
+              !pullRefreshing() && (allInboxItems().length > 0 || savedHosts().length > 1)
+            }
           />
           <If
             when={visibleItems().length > 0}
@@ -161,7 +183,7 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
               <If
                 when={initialLoading()}
                 else={
-                  <If when={allCaughtUp()}>
+                  <If when={showCaughtUp()}>
                     <View style={{ flex: 1, justifyContent: 'center' }}>
                       <EmptyState
                         icon="checkCircle"

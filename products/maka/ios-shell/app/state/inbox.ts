@@ -96,6 +96,7 @@ interface InboxHost {
   stopWatch?: () => void;
   queued?: string | null;
   flight?: { hint: string | null; revision?: string; dismissed: Set<string> };
+  drain?: Promise<void>;
   syncedRevision?: string;
 }
 const inboxHosts = new Map<string, InboxHost>();
@@ -130,30 +131,46 @@ function startWatch(host: InboxHost) {
   );
 }
 
-function enqueueInbox(host: InboxHost, hint: string | null) {
-  if (!current(host)) return;
+function enqueueInbox(host: InboxHost, hint: string | null): Promise<void> | undefined {
+  if (!current(host)) return undefined;
   if (hint !== null) {
     if (hint === host.flight?.revision) {
       // The ordered stream has caught up to the revision we're reading.
       if (host.queued !== null) host.queued = undefined;
-      return;
+      return host.drain;
     }
     if (
       host.queued === null ||
       hint === host.flight?.hint ||
       (!host.flight && hint === host.syncedRevision)
     )
-      return;
+      return host.drain;
   }
   host.queued = hint;
-  if (!host.flight) void drainInbox(host);
+  if (!host.flight) {
+    const run = drainInbox(host).finally(() => {
+      if (host.drain === run) host.drain = undefined;
+    });
+    host.drain = run;
+  }
+  return host.drain;
 }
 
 export function refreshHostInbox(rootId: string) {
   const host = inboxHosts.get(rootId);
   if (!host) return;
   startWatch(host);
-  enqueueInbox(host, null);
+  void enqueueInbox(host, null);
+}
+
+export async function refreshAllInboxes() {
+  const tasks: Promise<void>[] = [];
+  for (const host of inboxHosts.values()) {
+    startWatch(host);
+    const task = enqueueInbox(host, null);
+    if (task) tasks.push(task);
+  }
+  await Promise.all(tasks);
 }
 
 async function drainInbox(host: InboxHost) {
