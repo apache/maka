@@ -1268,7 +1268,7 @@ pub(super) fn exclusion(
     let row: Option<(String, Vec<u8>)> = match crate::namespace::find_id(c, &store.key()?, &spec.session_id)? {
         Some(ns_id) => c
             .query_row(
-                "SELECT f.run,maka_content_bytes(x.payload,x.encoding) FROM agent_session_history h JOIN agent_facts f ON f.sequence=h.sequence JOIN contents x ON x.id=f.body_content_id WHERE h.namespace_id=? AND h.kind='context_compacted' ORDER BY h.sequence DESC LIMIT 1",
+                "SELECT f.run,maka_content_bytes(x.payload,x.encoding) FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_facts f ON f.sequence=h.sequence JOIN contents x ON x.id=f.body_content_id WHERE h.namespace_id=? AND h.kind='context_compacted' AND h.kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY h.sequence DESC LIMIT 1",
                 params![ns_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

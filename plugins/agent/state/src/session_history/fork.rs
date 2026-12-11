@@ -95,7 +95,7 @@ pub(in crate::session_history) fn ranges(
         return Ok(vec![]);
     };
     let mut statement = c.prepare_cached(
-        "SELECT run FROM agent_session_history WHERE namespace_id=? AND kind='run_admitted' ORDER BY sequence",
+        "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY sequence",
     )?;
     let mut rows = statement.query(params![namespace_id])?;
     let mut last = c.prepare_cached(
@@ -295,7 +295,7 @@ pub(in crate::session_history) fn validate_baseline(
     else {
         return Err(rusqlite::Error::QueryReturnedNoRows.into());
     };
-    let through=c.query_row("SELECT sequence FROM agent_session_history WHERE namespace_id=? AND run=? AND kind='run_terminated'",params![namespace_id,marker.to_string()],|row|sql::read_u64(row,0))?;
+    let through=c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step IS NULL AND kind='run_terminated' AND kind NOT IN ('cell','external_task_observed','external_effect')",params![namespace_id,marker.to_string()],|row|sql::read_u64(row,0))?;
     if through != cut.through_sequence {
         return Err(invalid(
             "fork baseline guard is not its actual complete marker fence",

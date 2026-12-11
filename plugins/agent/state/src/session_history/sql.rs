@@ -2091,7 +2091,7 @@ pub(super) fn latest(
     let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
         return Ok(None);
     };
-    let run:Option<String>=c.query_row("SELECT run FROM agent_session_history WHERE namespace_id=? AND kind='run_admitted' AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![ns_id,bind_u64(cut.through_sequence)?],|r|r.get(0)).optional()?;
+    let run:Option<String>=c.query_row("SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? ORDER BY sequence DESC LIMIT 1",params![ns_id,bind_u64(cut.through_sequence)?],|r|r.get(0)).optional()?;
     run.map(|run| run_source(c, history, identity(run)?))
         .transpose()
 }

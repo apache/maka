@@ -3640,4 +3640,84 @@ mod external_steering_index {
             "prepared facts must be joined by id, not scanned: {plan:?}"
         );
     }
+
+    #[test]
+    fn session_history_hot_queries_use_indexes_without_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("agent.sqlite")).unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&db, &migrations).unwrap();
+
+        let explain = |sql: &str| -> Vec<String> {
+            db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+
+        let cases = [
+            (
+                "needs_catch_up_session",
+                "SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=1",
+                "agent_session_history_session",
+            ),
+            (
+                "history_head",
+                "SELECT sequence,prefix_digest FROM agent_session_history WHERE namespace_id=1 AND sequence<=100 ORDER BY sequence DESC LIMIT 1",
+                "agent_session_history_session",
+            ),
+            (
+                "history_items_prev_prefix",
+                "SELECT p.prefix_digest FROM agent_session_history p WHERE p.namespace_id=1 AND p.sequence<100 ORDER BY p.sequence DESC LIMIT 1",
+                "agent_session_history_session",
+            ),
+            (
+                "terminated_at",
+                "SELECT f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256 FROM agent_session_history h INDEXED BY agent_session_history_run JOIN agent_facts f ON f.sequence=h.sequence JOIN contents b ON b.id=f.body_content_id WHERE h.namespace_id=1 AND h.run='r1' AND h.step IS NULL AND h.kind='run_terminated' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.sequence<=100",
+                "agent_session_history_run",
+            ),
+            (
+                "history_latest_run",
+                "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=1 AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=100 ORDER BY sequence DESC LIMIT 1",
+                "agent_session_history_kind",
+            ),
+            (
+                "recall_excluded_tail",
+                "SELECT f.run,maka_content_bytes(x.payload,x.encoding) FROM agent_session_history h INDEXED BY agent_session_history_kind JOIN agent_facts f ON f.sequence=h.sequence JOIN contents x ON x.id=f.body_content_id WHERE h.namespace_id=1 AND h.kind='context_compacted' AND h.kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY h.sequence DESC LIMIT 1",
+                "agent_session_history_kind",
+            ),
+            (
+                "fork_ranges",
+                "SELECT run FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=1 AND kind='run_admitted' AND kind NOT IN ('cell','external_task_observed','external_effect') ORDER BY sequence",
+                "agent_session_history_kind",
+            ),
+            (
+                "fork_check_baseline",
+                "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=1 AND run='r1' AND step IS NULL AND kind='run_terminated' AND kind NOT IN ('cell','external_task_observed','external_effect')",
+                "agent_session_history_run",
+            ),
+        ];
+
+        for (label, sql, expected_index) in cases {
+            let plan = explain(sql);
+            assert!(
+                !plan
+                    .iter()
+                    .any(|d| d.starts_with("SCAN agent_session_history")
+                        || d.starts_with("SCAN h")
+                        || d.starts_with("SCAN p")),
+                "{label} must not full-scan agent_session_history: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|d| d.contains(expected_index)),
+                "{label} must use {expected_index}: {plan:?}"
+            );
+        }
+    }
 }
