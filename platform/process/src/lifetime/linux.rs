@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{Instance, LinuxOrigin, ProcessIdentity, Status, unobservable};
+use super::{Instance, LinuxOrigin, ProcessIdentity, Status, observe_in_origin, unobservable};
 use std::{
     fs, io,
     os::{
@@ -53,16 +53,12 @@ pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
     else {
         return Err(unobservable("process identity belongs to another platform"));
     };
-    if origin()? != *expected_origin {
-        return Err(unobservable(
-            "process identity belongs to another boot or PID namespace",
-        ));
-    }
-    let result = inspect(identity.pid, *start_ticks);
-    if origin()? != *expected_origin {
-        return Err(unobservable("probe origin changed during observation"));
-    }
-    result
+    observe_in_origin(
+        expected_origin,
+        origin,
+        |origin| origin.boot_id.as_str(),
+        || inspect(identity.pid, *start_ticks),
+    )
 }
 
 fn inspect(pid: u32, expected: u64) -> io::Result<Status> {

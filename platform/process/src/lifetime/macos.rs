@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{Instance, ProcessIdentity, Status, unobservable};
+use super::{Instance, ProcessIdentity, Status, observe_in_origin, unobservable};
 use std::{ffi::CStr, io, mem::size_of};
 
 pub(super) fn capture(pid: u32) -> io::Result<ProcessIdentity> {
@@ -48,16 +48,12 @@ pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
     else {
         return Err(unobservable("process identity belongs to another platform"));
     };
-    if boot_session()? != *boot_session_uuid {
-        return Err(unobservable(
-            "process identity belongs to another boot origin",
-        ));
-    }
-    let result = inspect(identity.pid, (*start_seconds, *start_microseconds));
-    if boot_session()? != *boot_session_uuid {
-        return Err(unobservable("boot origin changed during observation"));
-    }
-    result
+    observe_in_origin(
+        boot_session_uuid,
+        boot_session,
+        |boot| boot,
+        || inspect(identity.pid, (*start_seconds, *start_microseconds)),
+    )
 }
 
 fn inspect(pid: u32, expected: (u64, u64)) -> io::Result<Status> {
