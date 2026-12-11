@@ -300,6 +300,29 @@ pub(crate) enum Cursor {
     Native(isize),
 }
 
+/// Last mouse position along with the root view (`ROOT_ID` or an `app_window`)
+/// whose coordinate space `(x, y)` belongs to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PointerPosition {
+    root: NodeId,
+    x: f32,
+    y: f32,
+}
+
+impl PointerPosition {
+    fn at(surface: &Surface, x: f32, y: f32) -> Self {
+        Self {
+            root: surface.input_root().id(),
+            x,
+            y,
+        }
+    }
+
+    fn coords(self) -> (f32, f32) {
+        (self.x, self.y)
+    }
+}
+
 /// Which device a pointer is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
@@ -358,9 +381,9 @@ pub(crate) struct Input {
     gestures: RefCell<FxHashMap<NodeId, (NshView, GestureValues)>>,
     /// The JS responder blocks native scrolling and pans.
     js_block: Cell<bool>,
-    /// Where the mouse last was (root coordinates): keyboard scrolling
-    /// goes to the scroll view under it.
-    last: Cell<Option<(f32, f32)>>,
+    /// Where the mouse last was (its window's root coordinates): keyboard
+    /// scrolling and deferred hover recovery use it.
+    last: Cell<Option<PointerPosition>>,
     /// A view's `cursor` changed in the batch being applied.
     cursor_changed: Cell<bool>,
     /// Hover must be re-evaluated once the current batch finishes applying.
@@ -959,7 +982,11 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
             .filter(|(_, item, _)| item_inside(item))
             .map(|(key, _, _)| *key)
             .collect();
-        let at = input.last.get().unwrap_or((0.0, 0.0));
+        let at = input
+            .last
+            .get()
+            .map(PointerPosition::coords)
+            .unwrap_or((0.0, 0.0));
         for key in raw_keys {
             raw_pointer(
                 surface,
@@ -1017,7 +1044,11 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
         input.wheel_listener.borrow_mut().clear();
     }
     if input.hover_item.borrow().as_ref().is_some_and(item_inside) {
-        let at = input.last.get().unwrap_or((0.0, 0.0));
+        let at = input
+            .last
+            .get()
+            .map(PointerPosition::coords)
+            .unwrap_or((0.0, 0.0));
         set_hover_item(surface, None, at, Modifiers::default());
     }
 }
@@ -1099,10 +1130,14 @@ pub(crate) fn cursor_changed(surface: &Surface) {
 /// A batch was applied.
 pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     if surface.input.hover_dirty.take()
-        && let Some((x, y)) = surface.input.last.get()
+        && let Some(pos) = surface.input.last.get()
     {
         let button = pressed_button(surface.input.mouse_buttons.get());
-        hover(surface, x, y, Modifiers::default(), button);
+        if pos.root == ROOT_ID {
+            hover(surface, pos.x, pos.y, Modifiers::default(), button);
+        } else if let Some(_root) = crate::app_window::enter(surface, pos.root) {
+            hover(surface, pos.x, pos.y, Modifiers::default(), button);
+        }
     }
     if surface.input.cursor_changed.take() {
         crate::window::refresh_cursor(surface);
@@ -1124,7 +1159,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
                     .find(|p| p.key == Key::Mouse)
                     .or_else(|| pointers.first())
                     .map(|p| (p.x, p.y))
-                    .or_else(|| surface.input.last.get())
+                    .or_else(|| surface.input.last.get().map(PointerPosition::coords))
                     .unwrap_or((0.0, 0.0));
                 if !surface.input.hovered.borrow().is_empty() {
                     set_hovered(surface, Vec::new(), at, Modifiers::default(), None);
@@ -1514,7 +1549,10 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
             crate::text::window_pressed(surface, x, y);
             crate::selectable_view::window_pressed(surface, x, y);
             if mouse {
-                surface.input.last.set(Some((x, y)));
+                surface
+                    .input
+                    .last
+                    .set(Some(PointerPosition::at(surface, x, y)));
                 match event.button {
                     0 => {}
                     // The mouse's back button goes back, as in browsers.
@@ -1529,7 +1567,10 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
         PointerKind::Move => {
             if mouse {
-                surface.input.last.set(Some((x, y)));
+                surface
+                    .input
+                    .last
+                    .set(Some(PointerPosition::at(surface, x, y)));
                 // The move that brings the mouse over a view enters it
                 // first, as in the DOM.
                 hover(surface, x, y, event.modifiers, button);
@@ -1539,7 +1580,10 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
         PointerKind::Up => {
             if mouse {
-                surface.input.last.set(Some((x, y)));
+                surface
+                    .input
+                    .last
+                    .set(Some(PointerPosition::at(surface, x, y)));
                 if let Some(released) = released_button(event.button) {
                     mouse_up(surface, x, y, event.modifiers, released);
                 }
@@ -1559,7 +1603,12 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         PointerKind::Leave => {
             // Leaving the window has no position of its own: the views
             // hear where the mouse last was.
-            let at = surface.input.last.take().unwrap_or((x, y));
+            let at = surface
+                .input
+                .last
+                .take()
+                .map(PointerPosition::coords)
+                .unwrap_or((x, y));
             set_hovered(surface, Vec::new(), at, event.modifiers, None);
             hover_link(surface, None, at, event.modifiers, None);
             set_hover_item(surface, None, (x, y), event.modifiers);
@@ -1769,7 +1818,10 @@ pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
     if raw_wheel(surface, &event) {
         return;
     }
-    surface.input.last.set(Some((x, y)));
+    surface
+        .input
+        .last
+        .set(Some(PointerPosition::at(surface, x, y)));
     if wheel_event(surface, &event) {
         return;
     }
@@ -1893,7 +1945,12 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         || crate::app_window::escape(surface, &event)
         || crate::navigation::key_pressed(surface, &event)
         || {
-            let (x, y) = input.last.get().unwrap_or((-1.0, -1.0));
+            let (x, y) = input
+                .last
+                .get()
+                .filter(|pos| pos.root == surface.input_root().id())
+                .map(PointerPosition::coords)
+                .unwrap_or((-1.0, -1.0));
             crate::scroll::key(surface, &event, x, y)
         }
         || tab(surface, &event);
@@ -2582,6 +2639,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
                     // A quick tap inside a scroll view: the press in now.
                     press_in(surface, &mut press, at);
                     let inside = !press.view.state().props.accessibility.state.disabled
+                        && can_target(&press.view)
                         && (released_inside(&press.view, p.x, p.y)
                             || released_inside_after_shift(&press.view, &p));
                     press_out(surface, &mut press, inside, at);
@@ -3425,8 +3483,10 @@ fn modifiers_changed(surface: &Surface, modifiers: Modifiers) {
     {
         return;
     }
-    if let Some((x, y)) = input.last.get() {
-        mouse_moved(surface, x, y, modifiers, None);
+    if let Some(pos) = input.last.get()
+        && pos.root == surface.input_root().id()
+    {
+        mouse_moved(surface, pos.x, pos.y, modifiers, None);
     }
 }
 
@@ -5490,6 +5550,108 @@ mod tests {
     }
 
     #[test]
+    fn js_responder_clear_restores_hover_in_app_window_root() {
+        use nsh_core::desktop::DesktopCommand;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        // Decoy button at the same coordinates in the hidden host root.
+        let host_decoy = view(
+            &surface.root,
+            41,
+            ViewKind::View,
+            rect(10.0, 10.0, 80.0, 40.0),
+        );
+        host_decoy
+            .state_mut()
+            .events
+            .set(EventKind::MouseEnter, true);
+        events_changed(&surface, &host_decoy);
+
+        let window_root = NshView::new(42, ViewKind::Modal);
+        window_root.insert_before(&surface.root, None);
+        crate::app_window::command(
+            &surface,
+            window_root.id(),
+            Some(&window_root),
+            &DesktopCommand::OpenWindow(Default::default()),
+        );
+        window_root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let button = view(
+            &window_root,
+            43,
+            ViewKind::View,
+            rect(10.0, 10.0, 80.0, 40.0),
+        );
+        button.state_mut().events.set(EventKind::MouseEnter, true);
+        button.state_mut().events.set(EventKind::MouseLeave, true);
+        events_changed(&surface, &button);
+
+        {
+            let _root = crate::app_window::enter(&surface, window_root.id()).unwrap();
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind: PointerKind::Move,
+                    x: 20.0,
+                    y: 20.0,
+                    button: 0,
+                    buttons: 0,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 0.01,
+                    modifiers: Modifiers::default(),
+                    clicks: 0,
+                },
+            );
+        }
+        assert_eq!(surface.input.hovered.borrow().as_slice(), &[button.clone()]);
+
+        // Blocking JS responder clears hover; ClearJsResponder + batch_applied run
+        // outside `app_window::enter`, as during real batch application.
+        command(&surface, 43, &Command::SetJsResponder { block: true });
+        assert!(surface.input.hovered.borrow().is_empty());
+
+        {
+            let _root = crate::app_window::enter(&surface, window_root.id()).unwrap();
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind: PointerKind::Move,
+                    x: 25.0,
+                    y: 25.0,
+                    button: 0,
+                    buttons: 1,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 0.02,
+                    modifiers: Modifiers::default(),
+                    clicks: 0,
+                },
+            );
+        }
+        assert!(surface.input.hovered.borrow().is_empty());
+
+        command(&surface, 43, &Command::ClearJsResponder);
+        batch_applied(&surface);
+        assert_eq!(
+            surface.input.hovered.borrow().as_slice(),
+            &[button],
+            "batch_applied must restore hover against the pointer's app_window root, not surface.root"
+        );
+
+        app.stop();
+        // SAFETY: the host HWND belongs to this test.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
     fn press_recovers_after_passive_layout_shift_and_ignores_disabled_on_release() {
         let surface = Surface::new(Default::default());
         surface.record_events();
@@ -5504,6 +5666,13 @@ mod tests {
         button.state_mut().events.set(EventKind::PressDown, true);
         button.state_mut().events.set(EventKind::PressUp, true);
 
+        let fired_press = |surface: &Surface| {
+            surface
+                .take_events()
+                .iter()
+                .any(|(id, kind, _)| *id == 50 && *kind == EventKind::Press)
+        };
+
         down(
             &surface,
             Key::Mouse,
@@ -5516,16 +5685,12 @@ mod tests {
         // Simulate a streaming layout shift moving the button out from under the pointer.
         button.state_mut().frame = rect(10.0, 120.0, 80.0, 40.0);
         up(&surface, Key::Mouse, Some((25.0, 25.0)), 10.0, false);
-
-        let events = surface.take_events();
         assert!(
-            events
-                .iter()
-                .any(|(id, kind, _)| *id == 50 && *kind == EventKind::Press),
-            "passive layout shift must still fire Press: {events:?}"
+            fired_press(&surface),
+            "passive layout shift must still fire Press"
         );
 
-        // If the button becomes disabled before pointer-up, Press must not fire.
+        // Releasing outside a stationary button must not trigger shift recovery.
         button.state_mut().frame = rect(10.0, 10.0, 80.0, 40.0);
         down(
             &surface,
@@ -5536,15 +5701,86 @@ mod tests {
             1,
             Modifiers::default(),
         );
-        button.state_mut().props.accessibility.state.disabled = true;
-        up(&surface, Key::Mouse, Some((25.0, 25.0)), 30.0, false);
-
-        let events = surface.take_events();
+        up(&surface, Key::Mouse, Some((200.0, 200.0)), 30.0, false);
         assert!(
-            !events
-                .iter()
-                .any(|(id, kind, _)| *id == 50 && *kind == EventKind::Press),
-            "button disabled before release must not fire Press: {events:?}"
+            !fired_press(&surface),
+            "releasing outside a stationary button must not fire Press"
+        );
+
+        // If the button becomes disabled before pointer-up, Press must not fire.
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            40.0,
+            1,
+            Modifiers::default(),
+        );
+        button.state_mut().props.accessibility.state.disabled = true;
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 50.0, false);
+        assert!(
+            !fired_press(&surface),
+            "button disabled before release must not fire Press"
+        );
+        button.state_mut().props.accessibility.state.disabled = false;
+
+        // Shifted button that became hidden before release must not recover Press.
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            60.0,
+            1,
+            Modifiers::default(),
+        );
+        button.state_mut().frame = rect(10.0, 120.0, 80.0, 40.0);
+        button.state_mut().style.hidden = true;
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 70.0, false);
+        assert!(
+            !fired_press(&surface),
+            "hidden shifted button must not fire Press"
+        );
+        button.state_mut().style.hidden = false;
+
+        // Shifted button with pointerEvents="none" must not recover Press.
+        button.state_mut().frame = rect(10.0, 10.0, 80.0, 40.0);
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            80.0,
+            1,
+            Modifiers::default(),
+        );
+        button.state_mut().frame = rect(10.0, 120.0, 80.0, 40.0);
+        button.state_mut().props.pointer_events = PointerEvents::None;
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 90.0, false);
+        assert!(
+            !fired_press(&surface),
+            "pointerEvents=none shifted button must not fire Press"
+        );
+        button.state_mut().props.pointer_events = PointerEvents::Auto;
+
+        // Shifted button that detached before release must not recover Press.
+        button.state_mut().frame = rect(10.0, 10.0, 80.0, 40.0);
+        down(
+            &surface,
+            Key::Mouse,
+            25.0,
+            25.0,
+            100.0,
+            1,
+            Modifiers::default(),
+        );
+        button.state_mut().frame = rect(10.0, 120.0, 80.0, 40.0);
+        button.unparent();
+        up(&surface, Key::Mouse, Some((25.0, 25.0)), 110.0, false);
+        assert!(
+            !fired_press(&surface),
+            "detached shifted button must not fire Press"
         );
     }
 }
