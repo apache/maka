@@ -1425,6 +1425,19 @@ pub async fn cleanup(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0);
+            let before_disk_bytes = if dry_run {
+                0
+            } else {
+                let path = root_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let db = maka_event_log::root::ROOT_DATABASE;
+                    regular_file_bytes(&path.join(db))
+                        .saturating_add(regular_file_bytes(&path.join(format!("{db}-wal"))))
+                        .saturating_add(regular_file_bytes(&path.join(format!("{db}-shm"))))
+                })
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?
+            };
             let sweep = maka_agent_state::cold_archive::apply_storage_lifecycle(
                 &writer,
                 effective,
@@ -1443,17 +1456,15 @@ pub async fn cleanup(
                     skipped_items: sweep.skipped_busy,
                 }
             } else {
-                let mut reclaimed_bytes = sweep
-                    .archived_uncompressed_bytes
-                    .saturating_sub(sweep.archived_compressed_bytes)
-                    .saturating_add(sweep.pruned_recall_bytes);
-                if sweep.frozen_sessions > 0 || sweep.pruned_sessions > 0 {
+                let reclaimed_bytes = if sweep.frozen_sessions > 0 || sweep.pruned_sessions > 0 {
                     let compact = log
                         .compact_storage()
                         .await
                         .map_err(|_| "settings_storage_cleanup_failed")?;
-                    reclaimed_bytes = reclaimed_bytes.max(compact.reclaimed_bytes);
-                }
+                    before_disk_bytes.saturating_sub(compact.bytes_after)
+                } else {
+                    0
+                };
                 CleanupResult {
                     reclaimed_bytes,
                     removed_items: sweep.frozen_sessions.saturating_add(sweep.pruned_sessions),

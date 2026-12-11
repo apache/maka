@@ -32,6 +32,7 @@ pub struct ContinuationSource {
 
 impl SessionHistory {
     pub async fn successor(&self, source: RunId) -> Result<Option<RunId>, StoreError> {
+        self.ensure_thawed().await?;
         self.data
             .query(Successor(self.namespace.clone(), source))
             .await

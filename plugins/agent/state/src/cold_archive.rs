@@ -1812,6 +1812,38 @@ impl Statement for CommitThaw {
     }
 }
 
+struct FindArchivedSessionByRun(String);
+
+impl Query for FindArchivedSessionByRun {
+    type Output = Option<(String, String)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        Ok(c.prepare_cached(
+            "SELECT a.owner, a.session
+             FROM agent_run_specs s
+             JOIN agent_session_archives a
+               ON a.owner = s.owner AND a.session = s.session
+             WHERE s.run = ?1",
+        )?
+        .query_row([&self.0], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
+    }
+}
+
+/// Transparent on-demand async thaw keyed by a single `RunId`.
+/// Hot runs pay only a single indexed reader lookup and never touch the writer lane.
+pub async fn ensure_thawed_by_run(
+    data: &DataWriter,
+    run: maka_agent_facts::durable::RunId,
+) -> Result<bool, StoreError> {
+    let Some((owner_json, session)) = data
+        .query(FindArchivedSessionByRun(run.to_string()))
+        .await?
+    else {
+        return Ok(false);
+    };
+    ensure_thawed_owner_json(data, &owner_json, &session).await
+}
+
 /// Fast O(1) reader-lane check; decompresses off-lock and thaws atomically only when cold.
 pub async fn ensure_thawed(
     data: &DataWriter,
@@ -1819,6 +1851,15 @@ pub async fn ensure_thawed(
     session: &str,
 ) -> Result<bool, StoreError> {
     let owner_json = serde_json::to_string(owner)?;
+    ensure_thawed_owner_json(data, &owner_json, session).await
+}
+
+async fn ensure_thawed_owner_json(
+    data: &DataWriter,
+    owner_json: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let owner_json = owner_json.to_owned();
     for _ in 0..4 {
         let Some((ns_id, expected, payload)) = data
             .query(ReadArchivePayload {

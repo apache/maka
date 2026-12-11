@@ -136,7 +136,7 @@ impl Fixture {
             input,
             budget: Budget {
                 tokens: None,
-                retries: 0,
+                retries: 2,
                 deadline: None,
             },
             budget_basis: None,
@@ -792,6 +792,7 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
     let accepted_env_ref = accepted_env_blob.reference().clone();
 
     let step = StepId::new();
+    let attempt_0 = maka_agent_facts::durable::ModelAttemptId::new();
     let attempt = maka_agent_facts::durable::ModelAttemptId::new();
     let surface_blob = ContentBlob::json(&CompositionSurface {
         system_prompt: None,
@@ -821,6 +822,57 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
                         step,
                         request: req_ref,
                         adjudications: vec![],
+                    },
+                    UnixMillis((t0 + 2) as i64),
+                ),
+                // First attempt fails and charges a retry so find_run exercises retry projection loading.
+                Change::new(
+                    Fact::ModelAttemptPrepared {
+                        attempt: attempt_0,
+                        step,
+                    },
+                    UnixMillis((t0 + 2) as i64),
+                ),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt: attempt_0,
+                        upstream: json!({}),
+                    },
+                    UnixMillis((t0 + 2) as i64),
+                ),
+                Change::new(
+                    Fact::ModelClosed {
+                        attempt: attempt_0,
+                        outcome: maka_agent_facts::accounting::Outcome::Error,
+                        diagnostic: Some("transient_429".into()),
+                        usage: maka_agent_facts::model::ModelUsage::default(),
+                        protocol: json!({}),
+                    },
+                    UnixMillis((t0 + 2) as i64),
+                ),
+                Change::new(
+                    Fact::AttemptRecoveryRecorded {
+                        attempt: attempt_0,
+                        recovery: maka_agent_facts::durable::AttemptRecovery::FrozenRetrySafe {
+                            not_before: None,
+                        },
+                    },
+                    UnixMillis((t0 + 2) as i64),
+                ),
+                Change::new(
+                    Fact::ModelCleanupObserved {
+                        attempt: attempt_0,
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                    UnixMillis((t0 + 2) as i64),
+                ),
+                Change::new(
+                    Fact::RetryCharged {
+                        attempt: attempt_0,
+                        phase:
+                            maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary,
+                        due_at: UnixMillis((t0 + 3) as i64),
+                        diagnostic: "transient_429".into(),
                     },
                     UnixMillis((t0 + 2) as i64),
                 ),
@@ -1035,8 +1087,77 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
     .unwrap();
     assert_eq!(sweep.frozen_sessions, 1);
 
-    // Calling continuation_source directly on the frozen session auto-thaws and validates
-    // Turn B's persisted RequestSource.cut without EventConflict.
+    // Re-verify direct-from-frozen Store::find_run (used by Native continuation availability
+    // before continuation_source) AND SessionHistory::successor without opening history first.
+    let loaded_from_cold = fx
+        .store
+        .find_run(run)
+        .await
+        .unwrap()
+        .expect("find_run auto-thaws cold run");
+    assert_eq!(loaded_from_cold.terminal, Some(Terminal::Completed));
+    assert_eq!(loaded_from_cold.retries, 1);
+
+    // Re-freeze and verify SessionHistory::successor auto-thaws directly from frozen state.
+    struct InsertSuccessor(String, String, String);
+    impl maka_event_log::writeback::Statement for InsertSuccessor {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            c: &Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError> {
+            c.execute(
+                "INSERT INTO agent_continuation_successors(source_run, run, admission) VALUES(?1, ?2, ?3)",
+                rusqlite::params![self.0, self.1, self.2],
+            )?;
+            Ok(maka_event_log::writeback::Prepared {
+                value: (),
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+    let run_b_admit_fact: String = data
+        .query(ReadFirstFactId(run_b.to_string()))
+        .await
+        .unwrap();
+    data.write(InsertSuccessor(
+        run.to_string(),
+        run_b.to_string(),
+        run_b_admit_fact,
+    ))
+    .await
+    .unwrap();
+    let refreeze = apply_storage_lifecycle(
+        &data,
+        StorageLifecyclePolicy::default(),
+        now_ms + MS_PER_DAY,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(refreeze.frozen_sessions, 1);
+
+    // Calling successor directly on a frozen session must auto-thaw and return Some(run_b).
+    assert_eq!(history.successor(run).await.unwrap(), Some(run_b));
+
+    // Re-freeze once more and call continuation_source directly from frozen state.
+    let refreeze2 = apply_storage_lifecycle(
+        &data,
+        StorageLifecyclePolicy::default(),
+        now_ms + 2 * MS_PER_DAY,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(refreeze2.frozen_sessions, 1);
     let cont = history
         .continuation_source(run_b, tail_b.revision)
         .await
@@ -1047,6 +1168,17 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
     // computer capture blob survived byte-for-byte intact.
     let cut = history.capture().await.unwrap();
     assert_eq!(cut, cut_b);
+    struct ReadFirstFactId(String);
+    impl Query for ReadFirstFactId {
+        type Output = String;
+        fn execute(self, c: &Connection) -> Result<String, maka_event_log::StoreError> {
+            Ok(c.query_row(
+                "SELECT id FROM agent_facts WHERE run=?1 ORDER BY revision ASC LIMIT 1",
+                [&self.0],
+                |r| r.get(0),
+            )?)
+        }
+    }
     struct VerifyLosslessArchive {
         run: String,
         tool_digest: String,

@@ -955,6 +955,7 @@ impl Store {
             .await
     }
     pub async fn find_run(&self, run: RunId) -> Result<Option<RunView>, StoreError> {
+        let _ = crate::cold_archive::ensure_thawed_by_run(&self.data, run).await?;
         self.data.query(FindRun(run)).await
     }
     /// Read all recorded step request refs and external steering descriptor refs for a Run
@@ -963,6 +964,7 @@ impl Store {
         &self,
         run: RunId,
     ) -> Result<crate::sql::RunSteeringRefs, StoreError> {
+        let _ = crate::cold_archive::ensure_thawed_by_run(&self.data, run).await?;
         self.data.query(ReadRunSteeringRefs(run)).await
     }
     /// Whether a tool outside `except` returned a result or an error in this Run,
@@ -974,6 +976,7 @@ impl Store {
         current: Option<ModelAttemptId>,
         except: &[&str],
     ) -> Result<bool, StoreError> {
+        let _ = crate::cold_archive::ensure_thawed_by_run(&self.data, run).await?;
         self.data
             .query(RunToolReturned {
                 run,
@@ -983,6 +986,7 @@ impl Store {
             .await
     }
     pub async fn fact(&self, run: RunId, id: FactId) -> Result<Option<RecordedFact>, StoreError> {
+        let _ = crate::cold_archive::ensure_thawed_by_run(&self.data, run).await?;
         self.data.query(ReadFact { run, id }).await
     }
     pub async fn fact_barrier(
@@ -990,6 +994,7 @@ impl Store {
         run: RunId,
         id: FactId,
     ) -> Result<Option<RecordedFact>, StoreError> {
+        let _ = crate::cold_archive::ensure_thawed_by_run(&self.data, run).await?;
         self.data.query_barrier(ReadFact { run, id }).await
     }
     pub async fn ready_runs(
