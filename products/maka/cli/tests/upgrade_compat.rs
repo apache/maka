@@ -5155,7 +5155,6 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
 
         // Post-upgrade SQLite integrity and monotonic migration check.
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
-        verify_retained_local_process_identities(&dirs.root);
         assert!(
             upgraded_migrations["configuration-rust.sqlite"].contains(&7),
             "cold startup must apply the unified Settings migration",
@@ -5384,62 +5383,6 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             std::panic::resume_unwind(panic);
         }
     }
-}
-
-fn verify_retained_local_process_identities(root: &Path) {
-    let mut dbs = Vec::new();
-    collect_sqlite_files(root, &mut dbs);
-    let mut model_readers = 0;
-    for db in dbs {
-        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        maka_event_log::content::register_sql_functions(&conn).unwrap();
-        let has_facts: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_facts')",
-            [],
-            |row| row.get(0),
-        ).unwrap();
-        if !has_facts {
-            continue;
-        }
-        let mut statement = conn.prepare(
-            "WITH originals(doc) AS MATERIALIZED (
-               SELECT jsonb(maka_content_text(c.payload,c.encoding))
-               FROM agent_facts f JOIN contents c ON c.id=f.body_content_id
-             )
-             SELECT doc->'$.fact.upstream.nativeReader.process', 1 FROM originals
-             WHERE doc->>'$.fact.kind'='model_attempt_admitted' AND doc->'$.fact.upstream.nativeReader' IS NOT NULL
-             UNION ALL
-             SELECT maka_content_text(vm.payload,vm.encoding)->'$.process', 0
-             FROM originals LEFT JOIN contents vm ON vm.content_sha256=doc->>'$.fact.event.binding.descriptor.digest'
-             WHERE doc->>'$.fact.kind'='cell' AND doc->>'$.fact.event.kind'='vm_bound'
-               AND doc->>'$.fact.event.binding.runtime' IN (?1, ?2)"
-        ).unwrap();
-        let rows = statement
-            .query_map(
-                [
-                    maka_code_runtime::JAVASCRIPT_VM,
-                    maka_code_runtime::PYTHON_VM,
-                ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
-            )
-            .unwrap();
-        for row in rows {
-            let (raw, model_reader) = row.unwrap();
-            let original: Value = serde_json::from_str(&raw).unwrap();
-            let identity: maka_process::lifetime::ProcessIdentity =
-                serde_json::from_str(&raw).unwrap();
-            assert_eq!(
-                serde_json::to_value(identity).unwrap(),
-                original,
-                "retained process evidence changed on read"
-            );
-            model_readers += usize::from(model_reader);
-        }
-    }
-    assert!(
-        model_readers > 0,
-        "upgraded capsule did not exercise the native model reader identity"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

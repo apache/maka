@@ -103,24 +103,6 @@ pub fn run(connection: &Connection, migrations: &[Migration]) -> Result<(), Stor
     run_with_progress(connection, migrations, |_| {})
 }
 
-pub(crate) fn require_current(
-    connection: &Connection,
-    migrations: &[Migration],
-) -> Result<(), StoreError> {
-    if !plan_pending(connection, migrations, false)?.is_empty() {
-        return Err(StoreError::Migration(
-            "offline maintenance requires the current schema; start and stop the upgraded Host first".into(),
-        ));
-    }
-    for configure in migrations
-        .iter()
-        .filter_map(|migration| migration.configure)
-    {
-        configure(connection)?;
-    }
-    Ok(())
-}
-
 /// Like [`run`], invoking `on_progress` immediately before each pending migration executes.
 pub fn run_with_progress(
     connection: &Connection,
@@ -313,27 +295,6 @@ mod tests {
     use super::*;
     use rusqlite::{Transaction, TransactionBehavior};
 
-    #[test]
-    fn requiring_current_schema_does_not_apply_pending_migrations() {
-        let connection = Connection::open_in_memory().unwrap();
-        let init = Migration::sql(1, "init", "CREATE TABLE example (id INTEGER)");
-        let next = Migration::sql(2, "update", "INSERT INTO example VALUES (1)");
-        let catalog = [init, next];
-
-        assert!(require_current(&connection, &catalog).is_err());
-        let tables: i64 = connection
-            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(tables, 0);
-
-        run(&connection, &[init]).unwrap();
-        assert!(require_current(&connection, &catalog).is_err());
-        let rows: i64 = connection
-            .query_row("SELECT count(*) FROM example", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(rows, 0);
-        require_current(&connection, &[init]).unwrap();
-    }
     const BASE: Migration = Migration {
         version: 1,
         description: "base",

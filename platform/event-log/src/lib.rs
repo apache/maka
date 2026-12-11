@@ -155,7 +155,6 @@ pub struct EventLog {
 enum OpenPurpose {
     Execution,
     ApplicationInspection,
-    OfflineMaintenance,
 }
 
 impl EventLog {
@@ -245,7 +244,7 @@ impl EventLog {
         let path = match path.canonicalize() {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if purpose != OpenPurpose::Execution {
+                if purpose == OpenPurpose::ApplicationInspection {
                     return Err(error.into());
                 }
                 if path.symlink_metadata().is_ok() {
@@ -283,7 +282,7 @@ impl EventLog {
         lock_path.push(".writer.lock");
         let acquired = match purpose {
             OpenPurpose::Execution => root::FileLease::acquire(Path::new(&lock_path)),
-            OpenPurpose::ApplicationInspection | OpenPurpose::OfflineMaintenance => {
+            OpenPurpose::ApplicationInspection => {
                 root::FileLease::acquire_existing(Path::new(&lock_path))
             }
         };
@@ -297,19 +296,16 @@ impl EventLog {
         let options = match purpose {
             OpenPurpose::Execution => OpenOptions::file(&path).create(true).worker_pool(true),
             OpenPurpose::ApplicationInspection => application_inspection::options(&path)?,
-            OpenPurpose::OfflineMaintenance => OpenOptions::file(&path).create(false),
         };
         let catalog = catalog.to_vec();
         let db_path = path.clone();
         let connection = OwnedConnection::open(
             options,
             match purpose {
-                OpenPurpose::Execution | OpenPurpose::OfflineMaintenance => {
-                    ConnectionAuthority::Writer {
-                        lease,
-                        root: root_owner.clone(),
-                    }
-                }
+                OpenPurpose::Execution => ConnectionAuthority::Writer {
+                    lease,
+                    root: root_owner.clone(),
+                },
                 OpenPurpose::ApplicationInspection => ConnectionAuthority::Inspection {
                     lease,
                     root: root_owner.clone(),
@@ -318,9 +314,6 @@ impl EventLog {
             move |connection| match purpose {
                 OpenPurpose::Execution => {
                     schema::initialize_connection(connection, &catalog, Some(&db_path))
-                }
-                OpenPurpose::OfflineMaintenance => {
-                    schema::initialize_current_connection(connection, &catalog)
                 }
                 OpenPurpose::ApplicationInspection => {
                     application_inspection::initialize(connection)

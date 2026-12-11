@@ -1336,27 +1336,6 @@ impl Store {
             })
             .await
     }
-
-    pub async fn dispose_local_process(
-        &self,
-        root: &maka_event_log::RootStore,
-        session: String,
-        run: RunId,
-        target: LocalProcessTarget,
-        at: UnixMillis,
-        legacy_identity: LocalIdentityCheck,
-    ) -> Result<bool, StoreError> {
-        root.validate_offline_writer(&self.data)?;
-        self.data
-            .write(DisposeLocalProcess {
-                session,
-                run,
-                target,
-                at,
-                legacy_identity,
-            })
-            .await
-    }
     /// Original admitted work can report late facts after Stop/driver replacement.
     /// Fold checks its original attempt/RecoveryRef; this creates no fresh grant.
     pub async fn observe(
@@ -1813,45 +1792,6 @@ pub(crate) enum Mode {
     Control,
     Late,
 }
-
-pub type LocalIdentityCheck =
-    fn(Option<&maka_agent_facts::cells::CellVmBinding>, &serde_json::Value) -> bool;
-
-struct DisposeLocalProcess {
-    session: String,
-    run: RunId,
-    target: LocalProcessTarget,
-    at: UnixMillis,
-    legacy_identity: LocalIdentityCheck,
-}
-
-impl Statement for DisposeLocalProcess {
-    type Value = bool;
-    type Output = bool;
-
-    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
-        sql::dispose_local_process(
-            c,
-            &self.session,
-            self.run,
-            self.target,
-            self.at,
-            self.legacy_identity,
-        )
-    }
-
-    fn committed(value: bool) -> bool {
-        value
-    }
-
-    fn isolated_rejection(error: &StoreError) -> bool {
-        matches!(
-            error,
-            StoreError::InvalidTransition(_) | StoreError::EventConflict
-        )
-    }
-}
-
 struct Append {
     run: RunId,
     expected: Option<Head>,

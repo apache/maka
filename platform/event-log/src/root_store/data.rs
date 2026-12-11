@@ -56,25 +56,6 @@ impl Drop for Work {
 }
 
 impl RootStore {
-    pub fn validate_offline_writer(&self, writer: &DataWriter) -> Result<(), StoreError> {
-        if self.lifecycle.is_some() {
-            return Err(StoreError::InvalidTransition(
-                "offline maintenance cannot use a running Root".into(),
-            ));
-        }
-        if !matches!(
-            &writer.ingress,
-            Ingress::Fresh { closed, gates }
-                if Arc::ptr_eq(closed, &self.closed) && Arc::ptr_eq(gates, &self.gates)
-        ) || !writer.log.ptr_eq(&Arc::downgrade(&self.log))
-        {
-            return Err(StoreError::InvalidTransition(
-                "disposition requires this offline Root's own data writer".into(),
-            ));
-        }
-        self.require_open()
-    }
-
     /// Validate the original live owner without admitting new Root work.
     pub fn validate_data_writer(&self, writer: &DataWriter) -> Result<(), StoreError> {
         let owner = self.log.owned_root()?;

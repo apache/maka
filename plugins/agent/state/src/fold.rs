@@ -131,8 +131,6 @@ impl RetryStreak {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attempt {
     pub cleanup: OperationCleanup,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub disposed_locally: bool,
     pub step: StepId,
     pub admission: Option<ModelAdmission>,
     pub observed: u64,
@@ -150,7 +148,6 @@ impl Attempt {
     fn prepared(step: StepId) -> Self {
         Self {
             cleanup: OperationCleanup::Unconfirmed,
-            disposed_locally: false,
             step,
             admission: None,
             observed: 0,
@@ -461,22 +458,9 @@ impl RunView {
     fn tool_unsettled_except(&self, tool: &Tool, ignore_failed_cell_cleanup: bool) -> bool {
         tool_unsettled(tool)
             && self.original_cell(tool).is_none_or(|cell| {
-                self.cell_blocks_recovery(cell, ignore_failed_cell_cleanup, false)
+                cell.has_unsettled_effects()
+                    && !(ignore_failed_cell_cleanup && cell.settled_for_cancellation())
             })
-    }
-
-    fn cell_blocks_recovery(
-        &self,
-        cell: &maka_agent_facts::cells::CellView,
-        ignore_failed_cell_cleanup: bool,
-        local_admission: bool,
-    ) -> bool {
-        if local_admission && cell.disposed_locally {
-            cell.blocks_local_admission(self.terminal.as_ref())
-        } else {
-            cell.has_unsettled_effects()
-                && !(ignore_failed_cell_cleanup && cell.settled_for_cancellation())
-        }
     }
 
     pub fn waiting_for_authority(&self) -> bool {
@@ -607,24 +591,23 @@ impl RunView {
                 },
                 crate::external_effects::ExternalEffect::ended_unknown,
                 true,
-                true,
             )
             && !self.interrupted_host_calls()
     }
 
     pub fn blocks_continuation(&self) -> bool {
         matches!(self.terminal, Some(Terminal::Failed | Terminal::Cancelled))
-            && self.has_unsettled_recovery_except(|_| false, |_| false, false, false)
+            && self.has_unsettled_recovery_except(|_| false, |_| false, false)
             && !self.interrupted_host_calls()
     }
 
     pub fn has_unsettled_recovery(&self) -> bool {
-        self.has_unsettled_recovery_except(|_| false, |_| false, false, false)
+        self.has_unsettled_recovery_except(|_| false, |_| false, false)
     }
 
     pub fn has_unsettled_recovery_for(&self, terminal: &Terminal) -> bool {
         let ignore_failed_cell_cleanup = matches!(terminal, Terminal::Cancelled | Terminal::Failed);
-        self.has_unsettled_recovery_except(|_| false, |_| false, ignore_failed_cell_cleanup, false)
+        self.has_unsettled_recovery_except(|_| false, |_| false, ignore_failed_cell_cleanup)
     }
 
     pub(crate) fn closed_native_process(&self) -> bool {
@@ -641,7 +624,6 @@ impl RunView {
         ignore_unknown_tool: impl Fn(&Tool) -> bool,
         ignore_unknown_external: impl Fn(&crate::external_effects::ExternalEffect) -> bool,
         ignore_failed_cell_cleanup: bool,
-        local_admission: bool,
     ) -> bool {
         let closed_native_process = self.closed_native_process();
         let sealed_provider_call =
@@ -674,27 +656,14 @@ impl RunView {
             }
             if let BlockerKind::OriginalAdmissionUnknown { tool } = reason {
                 return self.tools.get(&tool_key(tool)).is_none_or(|tool| {
-                    tool_unsettled(tool)
-                        && self.original_cell(tool).is_none_or(|cell| {
-                            self.cell_blocks_recovery(
-                                cell,
-                                ignore_failed_cell_cleanup,
-                                local_admission,
-                            )
-                        })
+                    self.tool_unsettled_except(tool, ignore_failed_cell_cleanup)
                 });
             }
             if let BlockerKind::CodeCellRecoveryUnavailable { cell } = reason {
                 return self.recovery_cell(cell).is_none_or(|cell| {
-                    self.cell_blocks_recovery(cell, ignore_failed_cell_cleanup, local_admission)
+                    cell.has_unsettled_effects()
+                        && !(ignore_failed_cell_cleanup && cell.settled_for_cancellation())
                 });
-            }
-            if local_admission && let BlockerKind::ModelCleanupUnconfirmed { attempt, .. } = reason
-            {
-                return self
-                    .attempts
-                    .get(attempt)
-                    .is_none_or(|attempt| !attempt.disposed_locally);
             }
             if closed_native_process
                 && matches!(reason, BlockerKind::ExternalTaskUnobservable { .. })
@@ -711,23 +680,21 @@ impl RunView {
         }) || self.tools.values().any(|tool| {
             !ignore_unknown_tool(tool)
                 && !sealed_provider_call(tool)
-                && tool_unsettled(tool)
-                && self.original_cell(tool).is_none_or(|cell| {
-                    self.cell_blocks_recovery(cell, ignore_failed_cell_cleanup, local_admission)
-                })
-        }) || self.attempts.values().any(|attempt| {
-            !(local_admission && attempt.disposed_locally) && attempt_unsettled(attempt)
-        }) || self.cells.values().any(|cell| {
-            self.cell_blocks_recovery(cell, ignore_failed_cell_cleanup, local_admission)
-        }) || self.external.as_ref().is_some_and(|task| {
-            task.admitted
-                && (task.closed.is_none() && !closed_native_process
-                    || task.cleanup != OperationCleanup::Confirmed
-                    || task.effects.values().any(|effect| effect.unsettled())
-                    || task.publication.as_ref().is_some_and(|publication| {
-                        !publication.quiescent() || publication.unknown()
-                    }))
-        })
+                && self.tool_unsettled_except(tool, ignore_failed_cell_cleanup)
+        }) || self.attempts.values().any(attempt_unsettled)
+            || self.cells.values().any(|cell| {
+                cell.has_unsettled_effects()
+                    && !(ignore_failed_cell_cleanup && cell.settled_for_cancellation())
+            })
+            || self.external.as_ref().is_some_and(|task| {
+                task.admitted
+                    && (task.closed.is_none() && !closed_native_process
+                        || task.cleanup != OperationCleanup::Confirmed
+                        || task.effects.values().any(|effect| effect.unsettled())
+                        || task.publication.as_ref().is_some_and(|publication| {
+                            !publication.quiescent() || publication.unknown()
+                        }))
+            })
     }
 
     pub fn check_effect_admission(&self) -> Result<(), StoreError> {
@@ -963,10 +930,7 @@ impl RunView {
         require(
             self.terminal.is_none()
                 || fact.is_late()
-                || matches!(
-                    fact,
-                    Fact::ExternalTaskCleanupDeferred { .. } | Fact::LocalProcessDisposed { .. }
-                ),
+                || matches!(fact, Fact::ExternalTaskCleanupDeferred { .. }),
             "terminal run accepts only original late evidence",
         )?;
         require(
@@ -996,7 +960,6 @@ impl RunView {
                 | Fact::ApprovalRefused { .. }
                 | Fact::ApprovalConsumed { .. }
                 | Fact::RiskAdjudicated { .. }
-                | Fact::LocalProcessDisposed { .. }
                 | Fact::BlockerResolved { .. }
         );
         if self.stop_request.is_some()
@@ -2457,35 +2420,6 @@ impl RunView {
                         Some(evidence.clone());
                 }
             }
-            Fact::LocalProcessDisposed { target } => match target {
-                LocalProcessTarget::ModelReader { attempt } => {
-                    let original = self.attempts.get_mut(attempt).ok_or_else(|| {
-                        StoreError::InvalidTransition("unknown original model attempt".into())
-                    })?;
-                    require(
-                        original.admission.is_some()
-                            && original.cleanup != OperationCleanup::Confirmed
-                            && !original.disposed_locally,
-                        "model reader is not pending local disposition",
-                    )?;
-                    original.disposed_locally = true;
-                }
-                LocalProcessTarget::CellVm { cell } => {
-                    let original = self.cells.get_mut(cell).ok_or_else(|| {
-                        StoreError::InvalidTransition("unknown original Cell".into())
-                    })?;
-                    require(
-                        original.vm.is_some()
-                            && matches!(
-                                original.status,
-                                maka_agent_facts::cells::CellStatus::Running
-                            )
-                            && !original.disposed_locally,
-                        "Cell VM is not pending local disposition",
-                    )?;
-                    original.disposed_locally = true;
-                }
-            },
             Fact::RunTerminated { terminal, .. } => {
                 require(
                     !self.cancelled_by_risk || matches!(terminal, Terminal::Cancelled),
@@ -2493,13 +2427,8 @@ impl RunView {
                 )?;
                 // An unsuccessful Run may close logically while original receipts
                 // and cleanup remain outstanding and observable in its history.
-                let recovery_failed = *terminal == Terminal::Failed
-                    && (self.recovery_failure().is_some()
-                        || self
-                            .attempts
-                            .values()
-                            .any(|attempt| attempt.disposed_locally)
-                        || self.cells.values().any(|cell| cell.disposed_locally));
+                let recovery_failed =
+                    *terminal == Terminal::Failed && self.recovery_failure().is_some();
                 let legacy_cancelled = *terminal == Terminal::Cancelled && self.cancelled_by_risk;
                 require(
                     recovery_failed || self.external_terminal_allowed(terminal),

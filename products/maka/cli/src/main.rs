@@ -28,7 +28,6 @@ mod checkpoint;
 mod code;
 mod deployment;
 mod desktop;
-mod dispose_local;
 mod distribution;
 mod endpoint;
 mod host_client;

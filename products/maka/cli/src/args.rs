@@ -111,8 +111,6 @@ enum HostCommand {
     AutoUpdate(crate::deployment::AutoUpdate),
     /// Finish an interrupted deployment update without choosing another target.
     Reconcile(crate::deployment::Expected),
-    /// Acknowledge one legacy local process on an already stopped State Root.
-    DisposeLocal(crate::dispose_local::Args),
     /// Stop a deployment without changing its configuration or pending update.
     Stop(crate::deployment::Control),
     /// Restart the current deployment without applying a pending update.
@@ -288,7 +286,6 @@ impl Cli {
             Command::Host(HostCommand::UpdatePolicy(args)) => command_exit(args.run()),
             Command::Host(HostCommand::AutoUpdate(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Reconcile(args)) => command_exit(args.reconcile()),
-            Command::Host(HostCommand::DisposeLocal(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Stop(args)) => {
                 command_exit(args.run(crate::deployment::ControlAction::Stop))
             }
