@@ -1648,6 +1648,205 @@ async fn desktop_asks_a_side_question_beside_a_reply() {
     fixture.finish().await;
 }
 
+async fn desktop_asks_a_side_question_beside_a_bot_reply() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let bot = mutate(&client, "openBot", json!({})).await;
+    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let backend = json!({
+        "kind": "model",
+        "connectionId": fixture.selection["connectionId"],
+        "modelId": fixture.selection["modelId"],
+    });
+    mutate(
+        &client,
+        "send",
+        json!({
+            "sessionId": fixture.session,
+            "backend": backend,
+            "message": "Explain how the Bot delegates work.",
+        }),
+    )
+    .await;
+    fixture
+        .next_request()
+        .await
+        .tool_call(
+            "SendUser",
+            json!({
+                "messageId": "bot-side-reply",
+                "messages": [{
+                    "text": "The Bot coordinator delegates file edits and shell commands to workers, then reports back with concise summaries. BOT_SIDE_CONTEXT"
+                }]
+            }),
+        )
+        .await;
+    fixture
+        .next_request()
+        .await
+        .tool_call("sleep", json!({}))
+        .await;
+    fixture.idle(&client, &fixture.session).await;
+
+    let (_, appearance, _, _, _) = visual_case();
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1440),
+            nsh_terminal::DevicePixels(820),
+        ),
+        appearance,
+    )
+    .await;
+    let listed = desktop.sessions().await.len();
+
+    // Hover the Bot reply to reveal its bottom action bar, then open a side question.
+    let original = desktop.platform.text_input_target();
+    let ask = desktop.control("Ask beside").await;
+    desktop.hover_at(point(ask.center().x, ask.top() - px(12.)));
+    let ask = desktop
+        .until("Ask beside did not appear on the Bot reply", || {
+            let [ask] = desktop.controls("Ask beside")[..] else {
+                return None;
+            };
+            desktop.draws_in(ask).then_some(ask)
+        })
+        .await;
+    desktop.press_at(ask.center());
+    desktop.control("Close side question").await;
+    desktop.target_after(original).await;
+    desktop.artifact("bot-side-1-ask");
+    assert_eq!(desktop.sessions().await.len(), listed);
+
+    desktop
+        .type_text("How does worker delegation keep context separate?")
+        .await;
+    desktop.submit().await;
+    let mut side = desktop.request(&mut fixture).await;
+    let body = side.body.to_string();
+    assert!(
+        body.contains("BOT_SIDE_CONTEXT"),
+        "Bot side question must inherit the Bot's SendUser history: {body}"
+    );
+    assert!(
+        body.contains("How does worker delegation keep context separate?"),
+        "{body}"
+    );
+    assert!(
+        body.contains("do not call SendUser or sleep"),
+        "Bot side question must carry direct-reply guidance: {body}"
+    );
+    let tool_names: Vec<&str> = side.body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            tool.pointer("/function/name")
+                .or_else(|| tool.get("name"))
+                .and_then(|value| value.as_str())
+        })
+        .collect();
+    assert!(
+        !tool_names.contains(&"SendUser") && !tool_names.contains(&"sleep"),
+        "Bot side question must not declare SendUser or sleep tools: {tool_names:?}"
+    );
+    side.delta(
+        "Each worker runs in its own isolated session and reports its final outcome back to the Bot. BOT_SIDE_ANSWER",
+    )
+    .await;
+    desktop
+        .wait("the Bot side answer did not finish", side.finish())
+        .await;
+    desktop.control("Simpler").await;
+    desktop
+        .control("Side question: How does worker delegation keep context separate?")
+        .await;
+    desktop.artifact("bot-side-2-answered");
+    assert_eq!(desktop.sessions().await.len(), listed);
+
+    // Multi-turn follow-up inside the Bot side question card.
+    desktop.press("Simpler").await;
+    let mut simpler = desktop.request(&mut fixture).await;
+    let simpler_body = simpler.body.to_string();
+    assert!(
+        simpler_body.contains("Explain that more simply."),
+        "{simpler_body}"
+    );
+    simpler
+        .delta("Workers have separate histories so heavy tool output stays out of the Bot chat.")
+        .await;
+    desktop
+        .wait("the Bot side follow-up did not finish", simpler.finish())
+        .await;
+    desktop.control("Simpler").await;
+    desktop.artifact("bot-side-3-followup");
+
+    // Bringing the side question back puts its session reference into MakaBot's main draft.
+    desktop.press("Bring to the main conversation").await;
+    desktop
+        .wait("the reference did not reach MakaBot's main draft", async {
+            loop {
+                let draft = desktop.copy_input().await;
+                if draft.starts_with(
+                    "[@How does worker delegation keep context separate?](maka://session/",
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
+    desktop.artifact("bot-side-4-brought-back");
+
+    // Closing and reopening via SideNotes under the Bot reply.
+    desktop.press("Got it, close").await;
+    desktop
+        .until("the Bot side card did not close", || {
+            desktop
+                .controls("Close side question")
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+    desktop
+        .press("Side question: How does worker delegation keep context separate?")
+        .await;
+    desktop.control("Close side question").await;
+    desktop.control("Simpler").await;
+    desktop.artifact("bot-side-5-reopened");
+
+    // Wait for the reopened card's layout to settle before clicking Discard.
+    let mut previous = None;
+    let discard = desktop
+        .until("Discard this side question did not settle", || {
+            let [current] = desktop.controls("Discard this side question")[..] else {
+                previous = None;
+                return None;
+            };
+            let settled = previous == Some(current) && current.top() > px(300.);
+            previous = Some(current);
+            settled.then_some(current)
+        })
+        .await;
+    desktop.press_at(discard.center());
+    desktop
+        .until(
+            "the discarded Bot side question stayed on the reply",
+            || {
+                (desktop.controls("Close side question").is_empty()
+                    && desktop
+                        .controls(
+                            "Side question: How does worker delegation keep context separate?",
+                        )
+                        .is_empty())
+                .then_some(())
+            },
+        )
+        .await;
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_quotes_a_message_into_the_current_session() {
     let mut fixture = Fixture::open().await;
     let (_, appearance, _, _, _) = visual_case();
@@ -2480,6 +2679,7 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
         |config, directory| {
             config["agent"]["permissions"]["access"] = json!("workspace_write");
             config["agent"]["toolDiscovery"] = json!(false);
+            let linked_wt = directory.join("feature-worktree");
             let wt_parent = directory.join("worktrees");
             std::fs::create_dir_all(&wt_parent).unwrap();
             config["agent"]["skillLibrary"] = Value::Null;
@@ -4297,6 +4497,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom",
     "desktop_edits_a_message_in_place_and_forks_only_when_sent",
     "desktop_asks_a_side_question_beside_a_reply",
+    "desktop_asks_a_side_question_beside_a_bot_reply",
     "desktop_quotes_a_message_into_the_current_session",
     "desktop_steering_freezes_each_message_and_queue_is_one_shot",
     "desktop_file_gestures_preserve_drafts_and_stage_an_image",
@@ -4361,6 +4562,9 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_asks_a_side_question_beside_a_reply" => {
             runtime.block_on(desktop_asks_a_side_question_beside_a_reply())
+        }
+        "desktop_asks_a_side_question_beside_a_bot_reply" => {
+            runtime.block_on(desktop_asks_a_side_question_beside_a_bot_reply())
         }
         "desktop_quotes_a_message_into_the_current_session" => {
             runtime.block_on(desktop_quotes_a_message_into_the_current_session())

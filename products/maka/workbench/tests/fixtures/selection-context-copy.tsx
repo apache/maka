@@ -37,6 +37,14 @@ import { MessageRow } from '../../app/MessageRow';
 import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
+import { SideNotes } from '../../app/SideQuestionCard';
+import {
+  canAskDraftQuotes,
+  isRunningQuote,
+  resolveDraftQuotesAnchor,
+} from '../../app/sideQuestionAnchors';
+import { DraftQuotes } from '../../../../../plugins/agent/composer/ui/DraftQuotes';
+import type { QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
 import { Button } from '../../app/ui';
 import {
@@ -262,6 +270,48 @@ mount(() => {
   ];
 
   const activeSession = signal('s1');
+  const botShowSideNotes = signal(false);
+  const botActiveTurn = signal(false);
+  const assistantSideEnabled = signal(false);
+  const rejectAssistantAsk = signal(false);
+  const botScrollTick = signal(0);
+  const botActionState = signal('idle');
+  const botOpenedSide = signal('none');
+  const botDraftQuotes = signal<QuoteRef[]>([]);
+  const botAnchorRows = [
+    {
+      position: { kind: 'live' as const, sequence: 1, fact: 'bf1', itemIndex: 0 },
+      field: 'body',
+      turnId: 't0',
+      messageId: 'u0',
+    },
+    {
+      position: { kind: 'live' as const, sequence: 2, fact: 'bf2', itemIndex: 0 },
+      field: 'tool_result',
+      turnId: 't1',
+      messageId: 'b1',
+    },
+  ];
+  const botSideQuestions = [
+    {
+      id: 'side-matched',
+      title: 'Matched Bot side',
+      activity: 'idle' as const,
+      hasUnread: false,
+    },
+    {
+      id: 'side-unmatched',
+      title: 'Whole Bot side',
+      activity: 'idle' as const,
+      hasUnread: false,
+    },
+    {
+      id: 'side-unread',
+      title: 'Unread Bot side',
+      activity: 'idle' as const,
+      hasUnread: true,
+    },
+  ];
   const readingMode = signal<'chat' | 'trajectory'>('chat');
   const quickQaEnabled = signal(true);
   const rejectQuickQaOpen = signal(false);
@@ -567,7 +617,34 @@ mount(() => {
 
     return (
       <View style={{ padding: 16, gap: 16, width: 700 }}>
-        <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
+        <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+          <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
+          <Text>{`bot-side:${botActionState()}|opened=${botOpenedSide()}|active=${botActiveTurn()}`}</Text>
+          <Button
+            accessibilityLabel="Toggle bot side notes"
+            onPress={() => botShowSideNotes.set(!botShowSideNotes())}
+          >
+            <Text>Bot notes</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Toggle bot active turn"
+            onPress={() => botActiveTurn.set(!botActiveTurn())}
+          >
+            <Text>Bot active</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Bump bot scroll tick"
+            onPress={() => botScrollTick.set(botScrollTick() + 1)}
+          >
+            <Text>Bot scroll</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Toggle assistant side"
+            onPress={() => assistantSideEnabled.set(!assistantSideEnabled())}
+          >
+            <Text>Row side</Text>
+          </Button>
+        </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
           <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
@@ -675,6 +752,17 @@ mount(() => {
             toolMaxHeight={() => 400}
             quoteMessage={() => true}
             commentMessage={() => true}
+            askSelection={(_row, passage) => {
+              if (rejectAssistantAsk()) return false;
+              botActionState.set(`assistant-ask:${passage.trim()}`);
+              return true;
+            }}
+            canAskSelection={() =>
+              assistantSideEnabled() &&
+              !botDraftQuotes().some((q) =>
+                isRunningQuote(q, 's1', botAnchorRows, botActiveTurn() ? 't1' : null),
+              )
+            }
             multiSelect={batchExport.selection}
             multiSelectId={() => historySelectionId('a1')}
             finalActions={(row, ownerKey, menu, selection, exporter) => (
@@ -688,6 +776,18 @@ mount(() => {
                 exporter={exporter}
                 quote={() => true}
                 comment={() => true}
+                side={{
+                  canAsk: () =>
+                    assistantSideEnabled() &&
+                    !botDraftQuotes().some((q) =>
+                      isRunningQuote(q, 's1', botAnchorRows, botActiveTurn() ? 't1' : null),
+                    ),
+                  ask: (_row, passage) => {
+                    if (rejectAssistantAsk()) return false;
+                    botActionState.set(`assistant-ask:${passage?.trim() || 'whole'}`);
+                    return true;
+                  },
+                }}
               />
             )}
           />
@@ -724,13 +824,102 @@ mount(() => {
             messages={() => botMessages}
             userScroll={() => {}}
             openLink={async () => {}}
-            quote={() => {}}
+            quote={(message, text) => {
+              botActionState.set(`quote:${text.trim()}`);
+              botDraftQuotes.set([
+                {
+                  text,
+                  sourceMessageId: `bot/${message.sequence}`,
+                  sourceTurnId: message.turnId,
+                  source: {
+                    sessionId: 's1',
+                    sessionName: 'Bot',
+                    capturedAt: 1000,
+                    truncated: false,
+                  },
+                },
+              ]);
+              return true;
+            }}
+            comment={(_message, text) => {
+              botActionState.set(`comment:${text.trim()}`);
+              return true;
+            }}
+            askBeside={
+              !botActiveTurn()
+                ? (_message, text) => {
+                    botActionState.set(`ask:${text?.trim() || 'whole'}`);
+                    return true;
+                  }
+                : undefined
+            }
+            sideMarks={() => [
+              {
+                id: 'side-matched',
+                title: 'Matched Bot side',
+                quotes: ['elderberry'],
+                open: botOpenedSide() === 'side-matched',
+              },
+              {
+                id: 'side-unread',
+                title: 'Unread Bot side',
+                quotes: ['elderberry'],
+                open: botOpenedSide() === 'side-unread',
+              },
+            ]}
+            openSide={(id) => botOpenedSide.set(id)}
+            replyNotes={(marked) => (
+              <SideNotes
+                questions={() =>
+                  botShowSideNotes()
+                    ? botSideQuestions.filter((item) => !marked().has(item.id) || item.hasUnread)
+                    : []
+                }
+                shown={() => (botOpenedSide() === 'none' ? null : botOpenedSide())}
+                open={(id) => botOpenedSide.set(id)}
+              />
+            )}
+            scrollTick={botScrollTick}
             multiSelect={batchExport.selection}
+          />
+          <DraftQuotes
+            owner={{
+              quotes: botDraftQuotes,
+              editable: () => true,
+              removeQuote: (index) =>
+                botDraftQuotes.set(botDraftQuotes().filter((_, i) => i !== index)),
+              setQuoteNote: () => true,
+              canAskSideWithQuotes: () =>
+                canAskDraftQuotes(
+                  botDraftQuotes(),
+                  's1',
+                  botAnchorRows,
+                  botActiveTurn() ? 't1' : null,
+                ),
+              askSideWithQuotes: () => {
+                const anchor = resolveDraftQuotesAnchor(
+                  botDraftQuotes(),
+                  's1',
+                  botAnchorRows,
+                  botActiveTurn() ? 't1' : null,
+                  (positions) => positions.at(-1)!,
+                );
+                if (anchor && anchor.kind === 'live')
+                  botActionState.set(`draft-ask:${anchor.fact}`);
+              },
+            }}
+            focusEditor={() => primaryInput?.focus()}
           />
           <MessageSelectionBar controller={batchExport} />
           <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
             <Button accessibilityLabel="Focus primary draft" onPress={() => primaryInput?.focus()}>
               <Text>Focus primary draft</Text>
+            </Button>
+            <Button
+              accessibilityLabel="Toggle reject assistant ask"
+              onPress={() => rejectAssistantAsk.set(!rejectAssistantAsk())}
+            >
+              <Text>Reject ask</Text>
             </Button>
             <Input
               ref={(node) => {
