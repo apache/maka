@@ -29,7 +29,7 @@ import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { toast } from '../../app/toastStore';
 
 const CHAT_MARKDOWN =
-  'Plain chat intro. Visit [Apache Maka](https://github.com/apache/maka) or [**bold** and `code` docs](https://example.com/nested?a=1&b=2) or [bad js](javascript:alert(1)) today.';
+  'Plain chat intro. Visit [Apache Maka](https://github.com/apache/maka) or [**bold** and `code` docs](https://example.com/nested?a=1&b=2) or [blank link](<>) today.';
 const ROOM_MARKDOWN = 'Room notes with [Room Guide](https://example.com/room-guide).';
 const BOT_MARKDOWN = 'Bot reply linking to [Bot Docs](https://example.com/bot-docs).';
 
@@ -103,9 +103,9 @@ mount(() => {
     },
     {
       key: 'src2',
-      title: 'Unsafe Source Link',
-      url: 'javascript:alert(1)',
-      site: 'unsafe',
+      title: 'Blank Source Link',
+      url: '   ',
+      site: 'blank',
     },
   ];
 

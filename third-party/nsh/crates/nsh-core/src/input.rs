@@ -1444,7 +1444,7 @@ mod tests {
     #[test]
     fn context_menu_link_picks_innermost_listening_span() {
         let span = |start, end, node, kind| {
-            let mut events = crate::EventMask::EMPTY;
+            let mut events = crate::EventMask::default();
             events.set(kind, true);
             crate::TextLink {
                 start,

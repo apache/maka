@@ -956,7 +956,7 @@ export function PullRequestTab(props: {
                       <TextView
                         selectable
                         markdown={detail()!.body}
-                        contextMenu={textViewLinkContextMenu({ canOpen: false, nativeCopy: true })}
+                        contextMenu={textViewLinkContextMenu({ canOpen: false })}
                         onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                         styles={{
                           root: { ...bodyTextStyle, color: C.text },
@@ -1022,10 +1022,7 @@ export function PullRequestTab(props: {
                               <TextView
                                 selectable
                                 markdown={entry.body}
-                                contextMenu={textViewLinkContextMenu({
-                                  canOpen: false,
-                                  nativeCopy: true,
-                                })}
+                                contextMenu={textViewLinkContextMenu({ canOpen: false })}
                                 onContextMenuSelect={(event) =>
                                   handleTextViewLinkContextMenuSelect(event)
                                 }

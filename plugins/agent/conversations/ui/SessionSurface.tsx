@@ -3574,10 +3574,7 @@ export function createConversationUi(
                           <TextView
                             selectable
                             markdown={item().text}
-                            contextMenu={textViewLinkContextMenu({
-                              canOpen: false,
-                              nativeCopy: true,
-                            })}
+                            contextMenu={textViewLinkContextMenu({ canOpen: false })}
                             onContextMenuSelect={(event) =>
                               handleTextViewLinkContextMenuSelect(event)
                             }

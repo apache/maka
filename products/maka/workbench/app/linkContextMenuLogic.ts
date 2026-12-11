@@ -17,8 +17,6 @@
  * under the License.
  */
 
-const BLOCKED_LINK_SCHEMES = new Set(['javascript', 'vbscript', 'data']);
-
 export const COPY_LINK_URL_MENU_ID = 'copyLinkUrl';
 
 export type LinkMenuItemSpec = {
@@ -28,36 +26,12 @@ export type LinkMenuItemSpec = {
 };
 
 /**
- * Returns true when `url` is a non-empty, actionable link destination safe to
- * expose in a link context menu. Rejects empty/whitespace strings and
- * executable/inline pseudo-protocols (`javascript:`, `vbscript:`, `data:`),
- * matching HTML URL parsing rules for leading/trailing ASCII control/whitespace
- * and embedded ASCII tab/CR/LF inside the scheme prefix.
+ * Returns true when `url` is a non-empty, non-whitespace link target. Scheme
+ * restrictions belong to link opening (`openUrl` / host routing), whereas
+ * copying a link only writes plain text to the clipboard.
  */
 export function isCopyableLinkUrl(url: string | null | undefined): url is string {
-  if (typeof url !== 'string') return false;
-  const trimmed = url.replace(/^[\x00-\x20\x7f]+|[\x00-\x20\x7f]+$/g, '');
-  if (!trimmed) return false;
-  let scheme = '';
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i]!;
-    if (ch === '\t' || ch === '\r' || ch === '\n') continue;
-    if (ch === ':') {
-      if (scheme && BLOCKED_LINK_SCHEMES.has(scheme.toLowerCase())) return false;
-      break;
-    }
-    const isAlpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-    const isDigit = ch >= '0' && ch <= '9';
-    if (
-      (scheme.length === 0 && isAlpha) ||
-      (scheme.length > 0 && (isAlpha || isDigit || ch === '+' || ch === '-' || ch === '.'))
-    ) {
-      scheme += ch;
-    } else {
-      break;
-    }
-  }
-  return true;
+  return typeof url === 'string' && url.trim().length > 0;
 }
 
 export function buildTextViewLinkMenuItems(options: {
@@ -66,13 +40,10 @@ export function buildTextViewLinkMenuItems(options: {
   copyLabel: string;
   hasSelection?: boolean;
   copySelectionLabel?: string;
-  nativeCopyLabel?: string;
 }): LinkMenuItemSpec[] {
   const items: LinkMenuItemSpec[] = [];
   if (options.hasSelection && options.copySelectionLabel) {
     items.push({ id: 'copySelection', label: options.copySelectionLabel, linkOnly: true });
-  } else if (options.nativeCopyLabel) {
-    items.push({ id: 'copy', label: options.nativeCopyLabel, linkOnly: true });
   }
   if (options.canOpen !== false) {
     items.push({ id: 'openLink', label: options.openLabel });
@@ -98,4 +69,53 @@ export async function performCopyLink(
     deps.onError(reason);
     return false;
   }
+}
+
+/**
+ * Stateful session for a TextView's link context menu. Latches the live text
+ * selection at menu-open time (`items()`) so clearing or updating selection
+ * while the native popup is open never drops "Copy selection".
+ */
+export function createLinkContextMenuSession(deps: {
+  canOpen?: boolean;
+  openLabel: () => string;
+  copyLabel: () => string;
+  copySelectionLabel?: () => string;
+  readSelection?: () => string | null;
+  writeText: (text: string) => Promise<void>;
+  onLinkCopied: () => void;
+  onError: (reason: unknown) => void;
+}) {
+  let latchedSelection: string | null = null;
+  return {
+    items(): LinkMenuItemSpec[] {
+      const passage = deps.readSelection?.() ?? null;
+      latchedSelection = passage;
+      return buildTextViewLinkMenuItems({
+        canOpen: deps.canOpen,
+        openLabel: deps.openLabel(),
+        copyLabel: deps.copyLabel(),
+        hasSelection: passage !== null,
+        copySelectionLabel: deps.copySelectionLabel?.(),
+      });
+    },
+    onSelect(event: { id: string; url?: string }): void {
+      const passage = latchedSelection ?? deps.readSelection?.() ?? null;
+      latchedSelection = null;
+      if (event.id === COPY_LINK_URL_MENU_ID) {
+        void performCopyLink(event.url, {
+          writeText: deps.writeText,
+          onCopied: deps.onLinkCopied,
+          onError: deps.onError,
+        });
+        return;
+      }
+      if (event.id === 'copySelection' && passage) {
+        void deps.writeText(passage).catch(deps.onError);
+      }
+    },
+    clear(): void {
+      latchedSelection = null;
+    },
+  };
 }

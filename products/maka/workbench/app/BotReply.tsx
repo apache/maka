@@ -26,7 +26,7 @@ import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
-import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
+import { createTextViewLinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import type { replyMetrics } from './replyDetails';
@@ -120,6 +120,7 @@ export function BotReply(props: {
                 <Each of={segments()} key={(seg) => seg.key}>
                   {(seg) => {
                     const selection = createMessageSelection();
+                    const linkMenu = createTextViewLinkContextMenu({ selection });
                     const copyText = (text: string) =>
                       void writeClipboardText(text).catch(reportClipboardError);
                     const copySelection = () => {
@@ -193,10 +194,8 @@ export function BotReply(props: {
                                   contentStyle={{ rowGap: 16 }}
                                   options={{ preserveLineBreaks: true }}
                                   labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
-                                  contextMenu={textViewLinkContextMenu({ selection })}
-                                  onContextMenuSelect={(event) =>
-                                    handleTextViewLinkContextMenuSelect(event, { selection })
-                                  }
+                                  contextMenu={linkMenu.items()}
+                                  onContextMenuSelect={linkMenu.onSelect}
                                   onScrollIntent={props.userScroll}
                                   onLinkPress={(event) => {
                                     const target = event.target;

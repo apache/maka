@@ -18,7 +18,7 @@
  */
 
 import { formatCount } from './numberFormat';
-import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
+import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
 import { Popover } from 'nsh/base';
 
 import type {
@@ -26,13 +26,12 @@ import type {
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { type AnswerSource, AnswerSourceList } from './AnswerSources';
-import { toast } from './toastStore';
 import { useHost } from './host';
 import { accessibleLinkNames, inspectorAttachmentKinds, type SessionLink } from './sessionLinks';
 import { Icon } from './Icon';
-import { LinkContextMenu } from './LinkContextMenu';
+import { copyLinkToClipboard, LinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
-import { createText, errorText, renderText } from './text';
+import { createText, errorText } from './text';
 import {
   basenameLabel,
   type GitHubPullSummary,
@@ -285,17 +284,8 @@ export function SessionInspector(props: {
                   const kind = attachmentKind(link);
                   const name = () => link().label || link().target;
                   const accessibleName = () => accessibleNames().get(link().key) || name();
-                  const copy = async () => {
-                    try {
-                      await Clipboard.writeText(link().target);
-                      toast.show({ id: 'session-link.copy', message: tr('Copied') });
-                    } catch (reason) {
-                      toast.show({
-                        id: 'session-link.copy',
-                        tone: 'danger',
-                        message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
-                      });
-                    }
+                  const copy = () => {
+                    void copyLinkToClipboard(link().target);
                   };
                   return (
                     <View
@@ -344,7 +334,7 @@ export function SessionInspector(props: {
                             }
                             style={{
                               ...menuRowStyle(),
-                              flex: 1,
+                              width: '100%',
                               minWidth: 0,
                               minHeight: linkRowHeight,
                               paddingVertical: 0,

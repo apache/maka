@@ -22,11 +22,12 @@ import test from 'node:test';
 import {
   buildTextViewLinkMenuItems,
   COPY_LINK_URL_MENU_ID,
+  createLinkContextMenuSession,
   isCopyableLinkUrl,
   performCopyLink,
 } from '../app/linkContextMenuLogic.ts';
 
-test('isCopyableLinkUrl accepts actionable web, custom-scheme, relative, and anchor links', () => {
+test('isCopyableLinkUrl accepts any non-empty link target and rejects empty or whitespace-only values', () => {
   for (const url of [
     'https://github.com/apache/maka',
     'http://localhost:3000/docs?q=1#top',
@@ -37,36 +38,16 @@ test('isCopyableLinkUrl accepts actionable web, custom-scheme, relative, and anc
     '/workspace/src/main.rs',
     'C:/Users/example/file.md',
     '#section-2',
-    'https://example.com/?next=javascript:void(0)',
   ]) {
     assert.equal(isCopyableLinkUrl(url), true, `expected copyable: ${url}`);
   }
-});
 
-test('isCopyableLinkUrl rejects empty values and dangerous pseudo-protocols including obfuscated variants', () => {
-  for (const url of [
-    null,
-    undefined,
-    '',
-    '   ',
-    '\t\r\n',
-    'javascript:alert(1)',
-    '  JaVaScRiPt:alert(1)  ',
-    'java\tscript:alert(1)',
-    'java\nscript:alert(1)',
-    '\u0001javascript:void(0)',
-    '\x7fjavascript:alert(1)',
-    '\x7f\x7f',
-    'vbscript:msgbox(1)',
-    'VBScript:Execute(1)',
-    'data:text/html,<script>alert(1)</script>',
-    '  DATA:text/plain;base64,SGVsbG8=',
-  ]) {
+  for (const url of [null, undefined, '', '   ', '\t\r\n']) {
     assert.equal(isCopyableLinkUrl(url), false, `expected rejected: ${String(url)}`);
   }
 });
 
-test('buildTextViewLinkMenuItems composes selection copy, open, and copy actions without hijacking non-link text', () => {
+test('buildTextViewLinkMenuItems composes selection copy, open, and link-only copy actions', () => {
   assert.deepEqual(
     buildTextViewLinkMenuItems({
       openLabel: 'Open link',
@@ -97,12 +78,8 @@ test('buildTextViewLinkMenuItems composes selection copy, open, and copy actions
       canOpen: false,
       openLabel: 'Open link',
       copyLabel: 'Copy link',
-      nativeCopyLabel: 'Copy',
     }),
-    [
-      { id: 'copy', label: 'Copy', linkOnly: true },
-      { id: COPY_LINK_URL_MENU_ID, label: 'Copy link', linkOnly: true },
-    ],
+    [{ id: COPY_LINK_URL_MENU_ID, label: 'Copy link', linkOnly: true }],
   );
 });
 
@@ -143,9 +120,9 @@ test('performCopyLink notifies on clipboard success and reports errors without f
   assert.equal(copiedCount, 1, 'clipboard failure must not trigger success notification');
   assert.deepEqual(errors, [boom]);
 
-  const rejected = await performCopyLink('javascript:alert(1)', {
+  const blank = await performCopyLink('   ', {
     writeText: async () => {
-      throw new Error('should never write unsafe link');
+      throw new Error('should never write blank link');
     },
     onCopied: () => {
       copiedCount += 1;
@@ -154,7 +131,53 @@ test('performCopyLink notifies on clipboard success and reports errors without f
       errors.push(reason);
     },
   });
-  assert.equal(rejected, false);
+  assert.equal(blank, false);
   assert.equal(copiedCount, 1);
   assert.deepEqual(errors, [boom]);
+});
+
+test('createLinkContextMenuSession latches selection at menu open so clearing selection mid-menu still copies it', async () => {
+  let liveSelection = 'latched passage';
+  const written = [];
+  let copiedLinks = 0;
+  const errors = [];
+
+  const session = createLinkContextMenuSession({
+    openLabel: () => 'Open link',
+    copyLabel: () => 'Copy link',
+    copySelectionLabel: () => 'Copy selection',
+    readSelection: () => liveSelection,
+    writeText: async (text) => {
+      written.push(text);
+    },
+    onLinkCopied: () => {
+      copiedLinks += 1;
+    },
+    onError: (reason) => {
+      errors.push(reason);
+    },
+  });
+
+  // Menu opens while selection is active: includes Copy selection and latches the passage.
+  assert.deepEqual(
+    session.items().map((item) => item.id),
+    ['copySelection', 'openLink', COPY_LINK_URL_MENU_ID],
+  );
+
+  // Selection clears before user clicks the menu item (e.g. blur or message update).
+  liveSelection = null;
+  session.onSelect({ id: 'copySelection', url: 'https://example.com' });
+  await Promise.resolve();
+  assert.deepEqual(written, ['latched passage']);
+  assert.equal(copiedLinks, 0);
+  assert.deepEqual(errors, []);
+
+  // Subsequent open with no selection omits Copy selection and does not reuse stale latch.
+  assert.deepEqual(
+    session.items().map((item) => item.id),
+    ['openLink', COPY_LINK_URL_MENU_ID],
+  );
+  session.onSelect({ id: 'copySelection', url: 'https://example.com' });
+  await Promise.resolve();
+  assert.deepEqual(written, ['latched passage']);
 });

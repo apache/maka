@@ -17,12 +17,13 @@
  * under the License.
  */
 
-import { Text, type JSX, type Point, type StyleProp, type ViewStyle } from 'nsh';
+import { cleanup, Text, type JSX, type Point, type StyleProp, type ViewStyle } from 'nsh';
 import { MenuItem } from 'nsh/base';
 import { Menu, type MenuItem as NativeMenuItem } from 'nsh/desktop';
 import {
   buildTextViewLinkMenuItems,
   COPY_LINK_URL_MENU_ID,
+  createLinkContextMenuSession,
   isCopyableLinkUrl,
   performCopyLink,
   type LinkMenuItemSpec,
@@ -61,7 +62,6 @@ export function copyLinkToClipboard(
 export function textViewLinkContextMenu(options?: {
   canOpen?: boolean;
   selection?: MessageSelection;
-  nativeCopy?: boolean;
 }): LinkMenuItemSpec[] {
   const hasSelection = options?.selection ? options.selection.current() !== null : false;
   return buildTextViewLinkMenuItems({
@@ -70,7 +70,6 @@ export function textViewLinkContextMenu(options?: {
     copyLabel: tr('Copy link'),
     hasSelection,
     copySelectionLabel: tr('Copy selection'),
-    nativeCopyLabel: options?.nativeCopy ? tr('Copy') : undefined,
   });
 }
 
@@ -92,6 +91,33 @@ export function handleTextViewLinkContextMenuSelect(
       options?.onError ? options.onError(reason) : reportClipboardError(reason),
     );
   }
+}
+
+/**
+ * Selection-latching TextView link context menu helper. Captures the live
+ * selection when the native menu opens so selection clears or message updates
+ * while the menu is open cannot cause "Copy selection" to silently no-op.
+ */
+export function createTextViewLinkContextMenu(options?: {
+  canOpen?: boolean;
+  selection?: MessageSelection;
+  onError?: (reason: unknown) => void;
+}) {
+  const session = createLinkContextMenuSession({
+    canOpen: options?.canOpen,
+    openLabel: () => tr('Open link'),
+    copyLabel: () => tr('Copy link'),
+    copySelectionLabel: () => tr('Copy selection'),
+    readSelection: options?.selection ? () => options.selection!.current() : undefined,
+    writeText: writeClipboardText,
+    onLinkCopied: notifyLinkCopied,
+    onError: (reason) => {
+      if (options?.onError) options.onError(reason);
+      else reportClipboardError(reason);
+    },
+  });
+  cleanup(session.clear);
+  return session;
 }
 
 export function openInlineLinkContextMenu(
@@ -133,8 +159,7 @@ export function openInlineLinkContextMenu(
 
 /**
  * Right-click menu for non-TextView clickable links (citation chips, source
- * lists, spec links, inspector links). Automatically disables itself for
- * empty or unsafe pseudo-protocol URLs.
+ * lists, spec links, inspector links). Disables itself when the URL is empty.
  */
 export function LinkContextMenu(props: {
   url(): string | null | undefined;

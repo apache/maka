@@ -3578,12 +3578,11 @@ fn no_items_leave_a_links_right_click_to_the_platform() {
 }
 
 #[component]
-fn NestedAndUnsafeLinkMenu() -> impl IntoElement {
+fn NestedAndBlankLinkMenu() -> impl IntoElement {
     let heard = signal(Vec::<String>::new());
     let markdown = concat!(
         "Visit [**bold** and `code` link](https://example.com/nested?a=1&b=2), ",
-        "[bad js](javascript:alert(1)), ",
-        "[bad data](data:text/html,hi), and ",
+        "[blank link](<>), and ",
         "[![linked logo](https://example.com/logo.png)](https://example.com/home)."
     );
     let doc = text_view()
@@ -3605,8 +3604,8 @@ fn NestedAndUnsafeLinkMenu() -> impl IntoElement {
 }
 
 #[test]
-fn link_context_menu_handles_nested_formatting_link_only_items_and_blocks_unsafe_schemes() {
-    let mut app = desktop::<NestedAndUnsafeLinkMenu>();
+fn link_context_menu_handles_nested_formatting_link_only_items_and_ignores_blank_hrefs() {
+    let mut app = desktop::<NestedAndBlankLinkMenu>();
     app.wait_for("bold and code link").unwrap();
 
     // Right-clicking a link containing nested strong/code spans offers link-only items and copies the URL.
@@ -3620,16 +3619,11 @@ fn link_context_menu_handles_nested_formatting_link_only_items_and_blocks_unsafe
         Some("https://example.com/nested?a=1&b=2")
     );
 
-    // Dangerous pseudo-protocol links must never expose link context actions.
-    app.right_click("bad js").unwrap();
+    // Empty hrefs must not open a link context menu.
+    app.right_click("blank link").unwrap();
     assert!(
         app.menu().is_none(),
-        "javascript: links must not open a link context menu"
-    );
-    app.right_click("bad data").unwrap();
-    assert!(
-        app.menu().is_none(),
-        "data: links must not open a link context menu"
+        "empty href links must not open a link context menu"
     );
 
     // Plain text outside links must not be hijacked by link_only items.

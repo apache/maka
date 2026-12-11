@@ -482,10 +482,7 @@ function renderMarkdown(ctx: SpecElementRenderContext): JSX.Element {
       markdown={content()}
       selectable
       options={{ preserveLineBreaks: true }}
-      contextMenu={textViewLinkContextMenu({
-        canOpen: Boolean(runtime.openLink),
-        nativeCopy: true,
-      })}
+      contextMenu={textViewLinkContextMenu({ canOpen: Boolean(runtime.openLink) })}
       onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
       onLinkPress={(e) => {
         const target = e.target;

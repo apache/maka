@@ -1431,7 +1431,7 @@ impl Cx {
             return None;
         }
         if let Some(ref href) = url
-            && !is_actionable_link_url(href)
+            && !has_link_url(href)
         {
             return None;
         }
@@ -3944,36 +3944,11 @@ fn press_link(
     }
 }
 
-/// Reject empty hrefs and executable/inline pseudo-protocols so right-clicking
-/// a `javascript:`, `vbscript:`, or `data:` link never exposes link actions.
-fn is_actionable_link_url(url: &str) -> bool {
-    let trimmed = url.trim_matches(|c: char| c.is_ascii_control() || c.is_ascii_whitespace());
-    if trimmed.is_empty() {
-        return false;
-    }
-    let mut scheme = String::new();
-    for ch in trimmed.chars() {
-        if matches!(ch, '\t' | '\r' | '\n') {
-            continue;
-        }
-        if ch == ':' {
-            if !scheme.is_empty() {
-                let lower = scheme.to_ascii_lowercase();
-                if matches!(lower.as_str(), "javascript" | "vbscript" | "data") {
-                    return false;
-                }
-            }
-            break;
-        }
-        if (scheme.is_empty() && ch.is_ascii_alphabetic())
-            || (!scheme.is_empty() && (ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
-        {
-            scheme.push(ch);
-        } else {
-            break;
-        }
-    }
-    true
+/// Only empty or whitespace-only hrefs omit the link context menu; scheme
+/// validation belongs to link opening (`open_url` / host routing), while
+/// copying a link only writes plain text.
+fn has_link_url(url: &str) -> bool {
+    !url.trim().is_empty()
 }
 
 /// What a right click shows of `items_prop`: over the link to `url`, every
@@ -4009,10 +3984,10 @@ fn context_menu(
                 let url = url.clone();
                 let chosen = move || {
                     match (&*id, &url) {
-                        (TextViewMenuItem::OPEN_LINK, Some(url)) if is_actionable_link_url(url) => {
+                        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
                             press_link(scope, links, url, Modifiers::default())
                         }
-                        (TextViewMenuItem::COPY_LINK, Some(url)) if is_actionable_link_url(url) => {
+                        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
                             drop(set_clipboard_text(url.to_string()))
                         }
                         _ => {}

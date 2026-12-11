@@ -1014,11 +1014,11 @@ mod tests {
             Some("https://github.com/apache/maka")
         );
 
-        // 3. Dangerous javascript: link in TextView does not open the link copy menu.
-        app.right_click("bad js").unwrap();
+        // 3. Blank href link in TextView does not open the link copy menu.
+        app.right_click("blank link").unwrap();
         assert!(
             app.menu().is_none(),
-            "javascript: links must not open the link context menu"
+            "blank href links must not open the link context menu"
         );
         // Dismiss any outer message ContextMenu that caught the fallback right click.
         app.press_key("escape").unwrap();
@@ -1050,7 +1050,7 @@ mod tests {
         );
 
         // 6. Non-TextView AnswerSourceList link opens Maka ContextMenu with Copy link & Open link,
-        //    and unsafe javascript: source link disables its context menu.
+        //    and whitespace-only source link disables its context menu.
         app.right_click("role:link[Apache Source Link]").unwrap();
         app.wait_for("role:menuitem[Open link]").unwrap();
         app.wait_for("role:menuitem[Copy link]").unwrap();
@@ -1060,10 +1060,10 @@ mod tests {
             Some("https://apache.org/licenses/LICENSE-2.0")
         );
 
-        app.right_click("role:link[Unsafe Source Link]").unwrap();
+        app.right_click("role:link[Blank Source Link]").unwrap();
         assert!(
             !app.screen().matches("role:menuitem[Copy link]").unwrap(),
-            "unsafe source links must not open Copy link context menu"
+            "whitespace-only source links must not open Copy link context menu"
         );
     }
 }
