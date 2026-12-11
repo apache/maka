@@ -40,9 +40,10 @@ import {
   activeHostInfo,
   connectedHosts,
   dismissRecoveryNotice,
-  hostConnectionProgress,
+  hostListStatus,
   hostRecoveryNotice,
   hostStatusKind,
+  hostStatusText,
   isHostConnected,
   openAddComputerFlow,
   savedHosts,
@@ -405,6 +406,10 @@ export function ChatListScreen(props: {
         (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
     );
   const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
+  const listStatus = computed(() => hostListStatus(scopedHosts()));
+  const offlineMirroredHosts = computed(() =>
+    scopedHosts().filter((host) => host.mirrored && !activeHostInfo(host.rootId)),
+  );
   const openBot = async (rootId: string, hostName: string) => {
     try {
       props.onOpenSession(await openHostBot(rootId, hostName));
@@ -419,6 +424,7 @@ export function ChatListScreen(props: {
       id: host.rootId,
       label: host.hostName,
       status: hostStatusKind(host.rootId),
+      statusLabel: hostStatusText(host.rootId),
     })),
   ];
 
@@ -427,11 +433,7 @@ export function ChatListScreen(props: {
 
   const initialLoading = () => {
     const load = scopedSessionLoad();
-    return (
-      !load.failed &&
-      !load.hasItems &&
-      (load.loading || scopedHosts().some(({ rootId }) => hostConnectionProgress(rootId)))
-    );
+    return !load.failed && !load.hasItems && (load.loading || listStatus() === 'connecting');
   };
   const refreshingEmptyList = () =>
     !scopedSessionLoad().hasItems && scopedSessionLoad().refreshing && !initialLoading();
@@ -648,7 +650,8 @@ export function ChatListScreen(props: {
                   style={{
                     marginHorizontal: spacing.pageX,
                     marginBottom: 12,
-                    borderRadius: 12,
+                    borderRadius: spacing.groupRadius,
+                    borderCurve: 'continuous',
                     backgroundColor: token('surface'),
                     overflow: 'hidden',
                   }}
@@ -769,20 +772,31 @@ export function ChatListScreen(props: {
           </If>
 
           <If when={serverConfigured()}>
-            <View style={{ paddingHorizontal: spacing.pageX }}>
-              <ActionButton
+            <View
+              style={{
+                marginHorizontal: spacing.pageX,
+                marginBottom: 12,
+                borderRadius: spacing.groupRadius,
+                borderCurve: 'continuous',
+                backgroundColor: token('surface'),
+                overflow: 'hidden',
+              }}
+            >
+              <GroupRow
+                leading={<Icon name="search" color={token('primary')} size={17} />}
                 title={tr('Search across computers')}
-                variant="quiet"
+                chevron
+                divider={offlineMirroredHosts().length > 0}
                 onPress={() => props.onOpenMirror()}
               />
-              <Each
-                of={scopedHosts().filter((host) => host.mirrored && !activeHostInfo(host.rootId))}
-                key={(host) => host.rootId}
-              >
-                {(host) => (
-                  <ActionButton
-                    title={`${host().hostName} · ${tr('Offline mirror · Read only')}`}
-                    variant="quiet"
+              <Each of={offlineMirroredHosts()} key={(host) => host.rootId}>
+                {(host, index) => (
+                  <GroupRow
+                    leading={<Icon name="laptop" color={token('muted-foreground')} size={17} />}
+                    title={host().hostName}
+                    subtitle={tr('Offline mirror · Read only')}
+                    chevron
+                    divider={index() < offlineMirroredHosts().length - 1}
                     onPress={() => props.onOpenMirror(host().rootId)}
                   />
                 )}
@@ -798,7 +812,6 @@ export function ChatListScreen(props: {
             showSyncProgress={
               !pullRefreshing() && (scopedSessionLoad().hasItems || scopedHosts().length > 1)
             }
-            showDisconnects
           />
 
           <Each of={scopedHosts()} key={(host) => host.rootId}>
@@ -902,6 +915,28 @@ export function ChatListScreen(props: {
                     : !sessionSearchQuery().trim() && canCompose()
                       ? () => newChatOpen.set(true)
                       : undefined
+                }
+              />
+            </View>
+          </If>
+          <If
+            when={
+              !hasAnySessions() &&
+              !initialLoading() &&
+              !refreshingEmptyList() &&
+              !scopedSessionLoad().failed &&
+              listStatus() === 'offline' &&
+              offlineMirroredHosts().length === 0
+            }
+          >
+            <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+              <EmptyState
+                icon="laptop"
+                tint="muted"
+                title={
+                  scopedHosts().length === 1
+                    ? tr('{name} is offline', { name: scopedHosts()[0].hostName })
+                    : tr('Computer is offline')
                 }
               />
             </View>

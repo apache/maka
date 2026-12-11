@@ -29,7 +29,7 @@ import {
 } from '../../approval';
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { tr } from '../../locale';
-import { hostConnectionProgress, isHostConnected, savedHosts } from '../../state/hostPool';
+import { hostListStatus, savedHosts } from '../../state/hostPool';
 import {
   allInboxItems,
   hostInboxSync,
@@ -58,19 +58,13 @@ type CategoryFilter = 'all' | 'approvals' | 'questions';
 export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
   const insets = safeAreaInsets();
   const category = signal<CategoryFilter>('all');
-  const syncing = computed(() =>
-    savedHosts().some(
-      ({ rootId }) => hostConnectionProgress(rootId) || hostInboxSync(rootId).kind === 'syncing',
-    ),
-  );
+  const listStatus = computed(() => hostListStatus(savedHosts()));
   const allCaughtUp = () =>
-    savedHosts().every(
-      ({ rootId }) => isHostConnected(rootId) && hostInboxSync(rootId).kind === 'idle',
-    );
+    (listStatus() === 'empty' || listStatus() === 'connected') &&
+    savedHosts().every(({ rootId }) => hostInboxSync(rootId).kind === 'idle');
   const anyHostUnhealthy = () =>
-    savedHosts().some(
-      ({ rootId }) => !isHostConnected(rootId) || hostInboxSync(rootId).kind === 'failed',
-    );
+    (savedHosts().length > 0 && listStatus() !== 'connected') ||
+    savedHosts().some(({ rootId }) => hostInboxSync(rootId).kind === 'failed');
   const pullRefreshing = signal(false);
   const pullKeepCaughtUp = signal(false);
   const handleRefresh = () => {
@@ -82,7 +76,11 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
       pullKeepCaughtUp.set(false);
     });
   };
-  const initialLoading = () => allInboxItems().length === 0 && syncing() && !pullRefreshing();
+  const initialLoading = () =>
+    allInboxItems().length === 0 &&
+    !pullRefreshing() &&
+    (listStatus() === 'connecting' ||
+      savedHosts().some(({ rootId }) => hostInboxSync(rootId).kind === 'syncing'));
   const showCaughtUp = () =>
     allCaughtUp() || (pullRefreshing() && pullKeepCaughtUp() && !anyHostUnhealthy());
 
@@ -183,7 +181,24 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
               <If
                 when={initialLoading()}
                 else={
-                  <If when={showCaughtUp()}>
+                  <If
+                    when={showCaughtUp()}
+                    else={
+                      <If when={listStatus() === 'offline'}>
+                        <View style={{ flex: 1, justifyContent: 'center' }}>
+                          <EmptyState
+                            icon="laptop"
+                            tint="muted"
+                            title={
+                              savedHosts().length === 1
+                                ? tr('{name} is offline', { name: savedHosts()[0].hostName })
+                                : tr('Computer is offline')
+                            }
+                          />
+                        </View>
+                      </If>
+                    }
+                  >
                     <View style={{ flex: 1, justifyContent: 'center' }}>
                       <EmptyState
                         icon="checkCircle"

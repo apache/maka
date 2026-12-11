@@ -37,7 +37,7 @@ import {
   configureServer,
   connectSavedHost,
   hostById,
-  hostConnectionState,
+  manualHostConnection,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton, Icon, ScreenHeader } from '../ui';
@@ -415,13 +415,9 @@ export function ServerMirror(props: {
   open(ref: SessionRef): void;
   onTitle?(title: string): void;
 }) {
-  const isManuallyDisconnected = () => {
+  const needsConnect = () => {
     const id = props.session()?.rootId ?? props.rootId;
-    if (!id) return false;
-    const state = hostConnectionState(id);
-    return (
-      (state.status === 'offline' || state.status === 'error') && state.autoReconnect === false
-    );
+    return id && manualHostConnection(id);
   };
   const mirrorTitle = () => {
     const id = props.session()?.rootId ?? props.rootId;
@@ -441,7 +437,7 @@ export function ServerMirror(props: {
         open={props.open}
         onTitle={props.onTitle}
         hideHeaderTitle
-        connect={isManuallyDisconnected() ? (id) => void connectSavedHost(id) : undefined}
+        connect={needsConnect() ? (id) => void connectSavedHost(id) : undefined}
         theme={() => iosServerTheme('canvas')}
         renderTranscript={(ctx) => <MirrorTranscriptList ctx={ctx} />}
         formatError={(cause) =>

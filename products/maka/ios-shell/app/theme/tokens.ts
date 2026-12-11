@@ -53,7 +53,7 @@ const light = {
   separator: 'rgba(60, 60, 67, 0.22)',
   border: 'rgba(60, 60, 67, 0.14)',
   foreground: '#000000',
-  'muted-foreground': 'rgba(60, 60, 67, 0.68)',
+  'muted-foreground': 'rgba(60, 60, 67, 0.74)',
   'tertiary-foreground': 'rgba(60, 60, 67, 0.36)',
   'glass-foreground': '#171719',
   'glass-muted': '#4F4F57',
