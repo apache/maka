@@ -624,6 +624,30 @@ impl Boundary {
             .await;
     }
 
+    pub(crate) async fn reactivate_external_with_root_seed<T>(
+        &mut self,
+        external: Option<Value>,
+        seed: impl AsyncFnOnce(&Arc<RootStore>) -> T,
+    ) -> T {
+        self.host.shutdown().await.expect("shutdown prior host");
+        let (store, state) = Self::open_state(self.root.clone()).await;
+        let seeded = seed(&store).await;
+        let (host, services) = Self::activate(
+            store,
+            state,
+            self.deployment,
+            self.revision,
+            &self.access,
+            self.bot,
+            external,
+        )
+        .await;
+        self.revision += 1;
+        self.host = host;
+        self.services = services;
+        seeded
+    }
+
     pub(super) async fn reactivate_external_with_seed<T>(
         &mut self,
         external: Option<Value>,
@@ -658,6 +682,13 @@ impl Boundary {
                 CancellationToken::new(),
             )
             .expect("user request")
+    }
+
+    pub(crate) async fn is_idle(&self, allow_observations: bool) -> bool {
+        self.host
+            .is_idle(allow_observations)
+            .await
+            .expect("host idle state")
     }
 
     pub(crate) async fn query(&self, method: &str, input: Value) -> Value {
