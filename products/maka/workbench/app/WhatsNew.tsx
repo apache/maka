@@ -112,7 +112,7 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
             {
               ...floatingStyle(),
               position: 'absolute',
-              bottom: PANEL_INSET + 12,
+              bottom: windowSize().height >= 540 ? PANEL_INSET + 88 : PANEL_INSET + 12,
               right: PANEL_INSET + 16,
               zIndex: 84,
               width: Math.min(356, Math.max(260, windowSize().width - 32)),
