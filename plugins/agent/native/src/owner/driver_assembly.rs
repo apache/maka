@@ -444,7 +444,7 @@ impl Owner {
                 let cells_enabled = uses_maka_tools && mode == ToolMode::CodeMode;
                 let cells = cells_enabled.then(|| driver_cells::RunCells::new(
                     self.clone(), access.clone(), self.code_executor.clone().with_language(language),
-                    workers.clone(), cleanup.clone(),
+                    cleanup.clone(),
                 )).transpose().map_err(RunError::Tool)?;
                 let backend = match (&basis.model, &basis.executor) {
                     (Some(accepted), None) => {

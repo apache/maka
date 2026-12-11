@@ -875,7 +875,17 @@ impl Application {
         policy: Arc<dyn Policy>,
         scripts: Option<Arc<dyn backend::Factory>>,
     ) -> Result<Self> {
-        Self::start_owned(input, packages, native, issuer, policy, scripts, None, None)
+        Self::start_owned(
+            input,
+            packages,
+            native,
+            issuer,
+            policy,
+            scripts,
+            None,
+            None,
+            owner::DEFAULT_SHUTDOWN_RECOVERY_GRACE,
+        )
     }
 
     /// Loads the original source and exact bytes in one storage snapshot.
@@ -900,10 +910,30 @@ impl Application {
     pub fn start_loaded(
         store: Arc<maka_event_log::root_store::RootStore>,
         loaded: maka_event_log::applications::LoadedDeployment,
+        native: NativeRegistry,
+        issuer: Issuer,
+        policy: Arc<dyn Policy>,
+        scripts: Option<Arc<dyn backend::Factory>>,
+    ) -> Result<Self> {
+        Self::start_loaded_with_grace(
+            store,
+            loaded,
+            native,
+            issuer,
+            policy,
+            scripts,
+            owner::DEFAULT_SHUTDOWN_RECOVERY_GRACE,
+        )
+    }
+
+    pub(crate) fn start_loaded_with_grace(
+        store: Arc<maka_event_log::root_store::RootStore>,
+        loaded: maka_event_log::applications::LoadedDeployment,
         mut native: NativeRegistry,
         issuer: Issuer,
         policy: Arc<dyn Policy>,
         scripts: Option<Arc<dyn backend::Factory>>,
+        shutdown_recovery_grace: std::time::Duration,
     ) -> Result<Self> {
         store
             .check_application(&loaded)
@@ -926,6 +956,7 @@ impl Application {
             scripts,
             Some((snapshot, store)),
             Some(plan),
+            shutdown_recovery_grace,
         )
     }
 
@@ -959,6 +990,7 @@ impl Application {
             Arc<maka_event_log::root_store::RootStore>,
         )>,
         plan: Option<Plan>,
+        shutdown_recovery_grace: std::time::Duration,
     ) -> Result<Self> {
         let (plan, sources) = match plan {
             Some(plan) => prepare_plan(packages, &native, persisted.is_some(), plan)?,
@@ -1004,6 +1036,7 @@ impl Application {
                 updates,
                 Arc::downgrade(&dispatch),
                 persisted,
+                shutdown_recovery_grace,
             )
             .run(receiver, controls, adoption_requests, stop.clone()),
         );
