@@ -345,10 +345,12 @@ export class WechatAccountWorker {
   private readonly inboundSleeps: SleepRegistry;
   private readonly outboxSleeps: SleepRegistry;
   private readonly sentChunkProgress = new Map<number, number>();
+  private readonly latestInboundContextTokens = new Map<string, string>();
 
   private stopped = false;
   private sessionExpired = false;
   private outboundContextExpired = false;
+  private inboundAcceptedEpoch = 0;
   private cursor = '';
   private skippedInboundCount = 0;
   private lastStatus: string | null = null;
@@ -403,6 +405,7 @@ export class WechatAccountWorker {
     if (this.stopped) return;
     this.stopped = true;
     this.sentChunkProgress.clear();
+    this.latestInboundContextTokens.clear();
     this.inboundSleeps.close();
     this.outboxSleeps.close();
   }
@@ -414,6 +417,16 @@ export class WechatAccountWorker {
       const oldest = this.sentChunkProgress.keys().next().value;
       if (oldest === undefined) break;
       this.sentChunkProgress.delete(oldest);
+    }
+  }
+
+  private recordInboundContextToken(userId: string, contextToken: string): void {
+    this.latestInboundContextTokens.delete(userId);
+    this.latestInboundContextTokens.set(userId, contextToken);
+    while (this.latestInboundContextTokens.size > MAX_TRACKED_OUTBOX_PROGRESS) {
+      const oldest = this.latestInboundContextTokens.keys().next().value;
+      if (oldest === undefined) break;
+      this.latestInboundContextTokens.delete(oldest);
     }
   }
 
@@ -435,45 +448,53 @@ export class WechatAccountWorker {
     return this.outboundContextExpired ? ILINK_CONTEXT_EXPIRED_DETAIL : null;
   }
 
-  private safeReportStatus(
-    status: string,
-    detail: string | null = null,
-    onlyIfConnected = false,
-  ): Promise<boolean> {
-    const run = async (): Promise<boolean> => {
-      if (this.stopped) return false;
-      if (this.sessionExpired && status !== 'session_expired') return false;
-      if (onlyIfConnected && this.lastStatus !== 'connected') return true;
-      const resolvedDetail = status === 'connected' ? this.connectedStatusDetail() : detail;
-      const cleanDetail = resolvedDetail ? redactDiagnostic(resolvedDetail) : null;
-      if (this.lastStatus === status && this.lastStatusDetail === cleanDetail) {
-        return true;
-      }
-      try {
-        const res = await this.runtime.reportStatus(
-          this.accountId,
-          this.generation,
-          status,
-          cleanDetail,
-        );
-        if (this.stopped || isFenced(res)) {
-          this.stop();
-          return false;
-        }
-        this.lastStatus = status;
-        this.lastStatusDetail = cleanDetail;
-        return true;
-      } catch {
-        return !this.stopped;
-      }
-    };
+  private enqueueStatusReport(task: () => Promise<boolean>): Promise<boolean> {
     // Serialize status IPCs so concurrent inbound/outbox loops cannot reorder detail updates.
-    const next = this.statusReportQueue.then(run, run);
+    const next = this.statusReportQueue.then(task, task);
     this.statusReportQueue = next.then(
       () => undefined,
       () => undefined,
     );
     return next;
+  }
+
+  private async commitStatusReport(status: string, detail: string | null): Promise<boolean> {
+    if (this.stopped) return false;
+    if (this.sessionExpired && status !== 'session_expired') return false;
+    const cleanDetail = detail ? redactDiagnostic(detail) : null;
+    if (this.lastStatus === status && this.lastStatusDetail === cleanDetail) {
+      return true;
+    }
+    try {
+      const res = await this.runtime.reportStatus(
+        this.accountId,
+        this.generation,
+        status,
+        cleanDetail,
+      );
+      if (this.stopped || isFenced(res)) {
+        this.stop();
+        return false;
+      }
+      this.lastStatus = status;
+      this.lastStatusDetail = cleanDetail;
+      return true;
+    } catch {
+      return !this.stopped;
+    }
+  }
+
+  private safeReportStatus(status: string, detail: string | null = null): Promise<boolean> {
+    return this.enqueueStatusReport(() => this.commitStatusReport(status, detail));
+  }
+
+  private syncConnectedStatus(onlyIfConnected = false): Promise<boolean> {
+    return this.enqueueStatusReport(() => {
+      if (onlyIfConnected && this.lastStatus !== 'connected') {
+        return Promise.resolve(!this.stopped);
+      }
+      return this.commitStatusReport('connected', this.connectedStatusDetail());
+    });
   }
 
   private async run(): Promise<void> {
@@ -545,7 +566,7 @@ export class WechatAccountWorker {
         if (batch.skippedCount > 0) {
           this.skippedInboundCount += batch.skippedCount;
         }
-        if (!(await this.safeReportStatus('connected', this.connectedStatusDetail()))) return;
+        if (!(await this.syncConnectedStatus())) return;
 
         let backpressured = false;
         for (const msg of batch.messages) {
@@ -568,9 +589,11 @@ export class WechatAccountWorker {
             break;
           }
           if (admission.outcome === 'accepted') {
+            this.inboundAcceptedEpoch += 1;
+            this.recordInboundContextToken(msg.replyTarget.userId, msg.replyTarget.contextToken);
             if (this.outboundContextExpired) {
               this.outboundContextExpired = false;
-              if (!(await this.safeReportStatus('connected', this.connectedStatusDetail()))) return;
+              if (!(await this.syncConnectedStatus())) return;
             }
             this.nudgeOutbox();
           }
@@ -713,6 +736,7 @@ export class WechatAccountWorker {
     for (let chunkIndex = startChunk; chunkIndex < chunks.length; chunkIndex += 1) {
       if (this.stopped || this.sessionExpired) return false;
       const chunk = chunks[chunkIndex]!;
+      const sendEpoch = this.inboundAcceptedEpoch;
       try {
         const clientId = `maka-${item.id}-${chunkIndex}`;
         const body = buildSendMessageBody(target, chunk, clientId);
@@ -768,9 +792,16 @@ export class WechatAccountWorker {
             this.stop();
             return false;
           }
-          this.outboundContextExpired = true;
-          if (!(await this.safeReportStatus('connected', null, true))) {
-            return false;
+          // Avoid re-arming the paused warning from an in-flight or pre-queued stale-token send after a newer inbound message arrived.
+          const latestToken = this.latestInboundContextTokens.get(target.userId);
+          const staleContext =
+            sendEpoch !== this.inboundAcceptedEpoch ||
+            (latestToken !== undefined && latestToken !== target.contextToken);
+          if (!staleContext) {
+            this.outboundContextExpired = true;
+            if (!(await this.syncConnectedStatus(true))) {
+              return false;
+            }
           }
           return true;
         }
@@ -815,7 +846,7 @@ export class WechatAccountWorker {
     }
     if (this.outboundContextExpired) {
       this.outboundContextExpired = false;
-      if (!(await this.safeReportStatus('connected', null, true))) {
+      if (!(await this.syncConnectedStatus(true))) {
         return false;
       }
     }

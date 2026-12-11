@@ -441,24 +441,30 @@ export function checkIlinkResponseCode(response: unknown): Record<string, unknow
   if (!isRecord(response)) {
     throw new IlinkProtocolError('protocol', 'iLink response must be a JSON object');
   }
+  const codes: Array<{ key: 'errcode' | 'ret'; code: number }> = [];
   for (const key of ['errcode', 'ret'] as const) {
     if (key in response && response[key] !== undefined && response[key] !== null) {
       const code = response[key];
       if (typeof code !== 'number' || !Number.isInteger(code)) {
         throw new IlinkProtocolError('protocol', `invalid iLink ${key} field`);
       }
-      if (code === ILINK_SESSION_EXPIRED_CODE) {
-        throw new IlinkProtocolError('session_expired', 'iLink session expired (-14)', {
-          code,
-          retryable: false,
-        });
-      }
-      if (code !== 0) {
-        throw new IlinkProtocolError('api_error', `iLink API error (${key}=${code})`, {
-          code,
-          retryable: code < 0,
-        });
-      }
+      codes.push({ key, code });
+    }
+  }
+  for (const entry of codes) {
+    if (entry.code === ILINK_SESSION_EXPIRED_CODE) {
+      throw new IlinkProtocolError('session_expired', 'iLink session expired (-14)', {
+        code: entry.code,
+        retryable: false,
+      });
+    }
+  }
+  for (const entry of codes) {
+    if (entry.code !== 0) {
+      throw new IlinkProtocolError('api_error', `iLink API error (${entry.key}=${entry.code})`, {
+        code: entry.code,
+        retryable: entry.code < 0,
+      });
     }
   }
   return response;

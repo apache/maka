@@ -608,6 +608,18 @@ test('checkSendMessageResponseCode treats -2 as non-retryable context_expired wi
     (err) => err.kind === 'session_expired' && err.code === -14 && err.retryable === false,
   );
   assert.throws(
+    () => protocol.checkSendMessageResponseCode({ errcode: -2, ret: -14 }),
+    (err) => err.kind === 'session_expired' && err.code === -14 && err.retryable === false,
+  );
+  assert.throws(
+    () => protocol.checkIlinkResponseCode({ errcode: -2, ret: -14 }),
+    (err) => err.kind === 'session_expired' && err.code === -14 && err.retryable === false,
+  );
+  assert.throws(
+    () => protocol.checkIlinkResponseCode({ errcode: -14, ret: 'invalid' }),
+    (err) => err.kind === 'protocol',
+  );
+  assert.throws(
     () => protocol.checkSendMessageResponseCode({ ret: -1 }),
     (err) => err.kind === 'api_error' && err.code === -1 && err.retryable === true,
   );
