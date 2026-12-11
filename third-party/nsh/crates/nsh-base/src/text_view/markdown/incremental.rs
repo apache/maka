@@ -93,7 +93,6 @@
 //! from its start every time, in parts when it is long.
 
 use std::{
-    borrow::Cow,
     ops::{Deref, Range},
     sync::Arc,
 };
@@ -1308,11 +1307,12 @@ impl Prefix {
         }
         // Where the lines after a blank line start, for the repair's scan.
         let mut blanks = Vec::new();
+        let source = super::Source::at(tail, if mapped { self.end } else { 0 });
         let repaired = if parser.options.streaming {
-            repair_tail(tail, &mut |at| blanks.push(at))?
+            repair_tail(source, &mut |at| blanks.push(at))?
         } else {
             blank_lines(tail, &mut |at| blanks.push(at));
-            Cow::Borrowed(tail)
+            source
         };
         // The repair changes the last block alone: the text before its
         // first change is as written.
@@ -1323,20 +1323,18 @@ impl Prefix {
             .count();
         // Nothing rewritten anywhere: what a strict-shape failure means
         // here cannot be undone by a later repair, so it may be latched.
-        let repair_clean = matches!(repaired, Cow::Borrowed(_));
+        let repair_clean = unchanged == tail.len() && repaired.len() == tail.len();
         // The same for the rewrite's scan, with where each is in what it
         // wrote.
         let mut written = Vec::new();
         let source = if parser.options.math {
-            Cow::Owned(latex::rewrite_blanks(&repaired, &mut |at, to| {
-                written.push((at, to))
-            }))
+            latex::rewrite_blanks(repaired, &mut |at, to| written.push((at, to)))
         } else {
             repaired
         };
 
         // The repair can make one (`[docs][: /guide`, its open `[` removed).
-        if !first && matches!(source, Cow::Owned(_)) && may_define(&source) {
+        if !first && may_define(&source) {
             self.reset();
             return self.settle(parser, conversion, text, whole, open);
         }
@@ -1419,19 +1417,7 @@ impl Prefix {
                 return Some(Read::Open(vec![Block::Table(table)], Vec::new()));
             }
         }
-        let prepared = if !mapped {
-            super::Source::original(&source)
-        } else if tail == &*source {
-            super::Source::at(tail, self.end)
-        } else {
-            let prepared = super::prepare(parser, super::Source::at(tail, self.end));
-            if *prepared != *source {
-                self.reset();
-                return None;
-            }
-            prepared
-        };
-        let mut tree = tree(parser, prepared, first);
+        let mut tree = tree(parser, source, first);
         let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
         if let Some((last, before)) = nodes.split_last() {
             // A definition in a block that is closed stays: so does the
@@ -1542,11 +1528,12 @@ impl Prefix {
             && parser.plugins.is_empty()
             && let [Block::Table(table)] = after.as_slice()
         {
-            self.table = TablePrefix::from_read(&source[to..], table);
+            self.table = TablePrefix::from_read(&tree.source[to..], table);
         }
         self.slugger = std::mem::take(&mut converter.slugger);
 
         if at != 0 {
+            self.code = None;
             self.code_failed = false;
         }
         self.end += at;
@@ -2286,6 +2273,72 @@ mod tests {
             streaming,
             ..MarkdownOptions::default()
         })
+    }
+
+    #[test]
+    fn mapped_stream_matches_fresh_source_coordinates() {
+        let parser = Parser::new().options(MarkdownOptions {
+            streaming: true,
+            preserve_line_breaks: true,
+            ..Default::default()
+        });
+        for source in [
+            "Start with **bold** &amp; 😀.\n\nRepeated text.\n\nRepeated text.\n\nA [link](https://example.org) and **the tail**.",
+            "Intro with **bold**.\n\n```rust title=main.rs\n  let 你好 = \"👩🏽‍💻\";\n\tprintln!(\"done\");\n\n```\n\nText after the fence.",
+            "Intro with **bold**.\n\n    indented\n\n   ```rust\n   code\n   ```",
+            "First [link][target].\n\nSecond paragraph.\n\nThird paragraph.\n\n[target]: https://example.org\n",
+            "First[^note].\n\nSecond paragraph.\n\nThird paragraph.\n\n[^note]: Note &amp; text.\n",
+            "Intro.\r\n\r\n**中🙂**\r\n\r\n```txt\r\nx\r\n```",
+        ] {
+            let parser = if let Some(offset) = source.find("Second paragraph.") {
+                parser.clone().extension(MarkdownExtension {
+                    name: "citation".into(),
+                    after_byte: Some((offset + "Second".len()) as u32),
+                    ..Default::default()
+                })
+            } else {
+                parser.clone()
+            };
+            let mut stream = Incremental::default();
+            for end in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
+                let prefix = &source[..end];
+                assert_eq!(
+                    stream.project(&parser, &shared(prefix)),
+                    parser.markdown_projection(prefix),
+                    "while reading {prefix:?}"
+                );
+            }
+        }
+
+        let mut stream = Incremental::default();
+        let opening = "Intro paragraph.\n\n```rust\nlet x = 1;\n";
+        let growing = format!("{opening}let y = 2;\n");
+        let closed = format!(
+            "{growing}```\n\nFormula {} here.\n\nMore prose.\n\n{}\n\nUnclosed **bold\nnext",
+            r"\(x\)", r"\[y\]"
+        );
+        for source in [opening, &growing, &closed] {
+            assert_eq!(
+                stream.project(&parser, &shared(source)),
+                parser.markdown_projection(source),
+            );
+        }
+
+        let mut source = "A paragraph with **mapped** text.\n\n".repeat(2 * STEP / 32 + 1);
+        let cut = source.len();
+        source.push_str("Last paragraph with a citation.");
+        let parser = parser.extension(MarkdownExtension {
+            name: "citation".into(),
+            after_byte: Some((cut + "Last paragraph".len()) as u32),
+            ..Default::default()
+        });
+        let mut stream = Incremental::default();
+        for source in [&source[..cut], &source] {
+            assert_eq!(
+                stream.project(&parser, &shared(source)),
+                parser.markdown_projection(source),
+            );
+        }
     }
 
     #[test]
