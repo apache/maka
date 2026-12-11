@@ -37,9 +37,8 @@ import {
   type SystemPermissionRequest,
   type ComputerPermissionStatus,
 } from './computerPermissionSetupState';
-import { PermissionRow } from './ComputerPermissionControls';
 import { Icon } from './Icon';
-import { LoadingState } from './Loading';
+import { LoadingIndicator, LoadingState } from './Loading';
 import { tr } from './locale';
 import { DialogFooter, DialogHeader } from './ModalDialog';
 import { errorText, renderText } from './text';
@@ -48,8 +47,10 @@ import {
   captionTextStyle,
   C,
   Disclosure,
+  fontWeights,
   IconButton,
   inputTextStyle,
+  lineWidth,
   radius,
 } from './ui';
 
@@ -259,6 +260,7 @@ export function ComputerPermissionSetup(props: {
                   </Text>
                   <ActionButton
                     label={tr('permissionSetup.finder')}
+                    style={{ alignSelf: 'flex-start' }}
                     disabled={busy()}
                     onPress={() => void controller.open('reveal_application')}
                   />
@@ -284,6 +286,7 @@ export function ComputerPermissionSetup(props: {
           <If when={!status()}>
             <ActionButton
               label={tr('Retry')}
+              style={{ alignSelf: 'flex-start' }}
               disabled={busy()}
               onPress={() => void controller.refresh()}
             />
@@ -378,6 +381,53 @@ export function ComputerPermissionSetup(props: {
             />
           </If>
         </DialogFooter>
+      </View>
+    </View>
+  );
+}
+
+function PermissionRow(props: {
+  name: string;
+  purpose: string;
+  index: number;
+  ready: boolean;
+  active: boolean;
+  busy: boolean;
+}) {
+  return (
+    <View
+      class="flex-row gap-3 py-2"
+      style={
+        props.index > 0 ? { borderTopWidth: lineWidth(), borderTopColor: C.lineSoft } : undefined
+      }
+    >
+      <View class="w-4 h-5 items-center justify-center" accessibilityElementsHidden>
+        <If
+          when={props.ready}
+          else={<Text style={{ ...captionTextStyle, color: C.muted }}>{props.index + 1}</Text>}
+        >
+          <Icon name="check" color={C.success} />
+        </If>
+      </View>
+      <View class="flex-1 min-w-0 gap-1">
+        <Text style={{ ...inputTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+          {props.name}
+        </Text>
+        <Text style={{ ...captionTextStyle, color: C.secondary }}>{props.purpose}</Text>
+        <View class="flex-row items-center gap-2">
+          <If when={props.busy}>
+            <LoadingIndicator />
+          </If>
+          <Text style={{ ...captionTextStyle, color: props.ready ? C.success : C.muted }}>
+            {props.ready
+              ? tr('permissionSetup.ready')
+              : props.busy
+                ? tr('permissionSetup.waitingForMac')
+                : props.active
+                  ? tr('permissionSetup.notEnabled')
+                  : tr('permissionSetup.next')}
+          </Text>
+        </View>
       </View>
     </View>
   );
