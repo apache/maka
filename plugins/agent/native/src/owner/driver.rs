@@ -834,6 +834,9 @@ impl NativeDriver {
         .map(PreparedDispatch::ordinary)
     }
     pub(super) async fn finish(&self) -> Result<(), RunError> {
+        if let Some(cells) = self.run_cells() {
+            cells.join_original_workers().await;
+        }
         if !self.original_cleanup_confirmed().await? {
             return Err(RunError::CleanupUnconfirmed);
         }
@@ -844,13 +847,24 @@ impl NativeDriver {
     }
 
     pub(super) async fn join_original_workers(&self) -> Result<(), RunError> {
+        if let Some(cells) = self.run_cells() {
+            cells.coordinator.cancel();
+        }
         self.workers.close();
         self.workers.wait().await;
         match &self.backend {
-            NativeBackend::Model { model, .. } => model.original_worker_join().await?,
+            NativeBackend::Model { model, cells } => {
+                model.original_worker_join().await?;
+                if let Some(cells) = cells {
+                    cells.join_original_workers().await;
+                }
+            }
             NativeBackend::Executor(executor) => {
                 executor.workers.close();
                 executor.workers.wait().await;
+                if let Some(cells) = self.run_cells() {
+                    cells.join_original_workers().await;
+                }
             }
         }
         Ok(())
@@ -861,6 +875,9 @@ impl NativeDriver {
         signals.extend(self.access.binding_cleanup_signals().await);
         if let Some(external) = self.external_effects.get() {
             signals.extend(external.original_cleanup_signals().await);
+        }
+        if let Some(cells) = self.run_cells() {
+            signals.extend(cells.original_cleanup_signals());
         }
         if self.cleanup_signals_armed.set(()).is_ok() {
             let workers = self.workers.clone();
@@ -890,6 +907,7 @@ impl NativeDriver {
         self.prepared.lock().await.clear();
         if let Some(cells) = self.run_cells() {
             cells.coordinator.cancel();
+            cells.close_original_workers();
         }
         if let NativeBackend::Executor(executor) = &self.backend {
             executor.retire_root_observation().await?

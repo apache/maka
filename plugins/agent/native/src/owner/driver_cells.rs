@@ -83,8 +83,18 @@ pub(super) struct RunCells {
     effects: Arc<Mutex<BTreeMap<(CellId, Uuid), EffectCustody>>>,
     readers: Arc<Mutex<Vec<Arc<NativeRequest>>>>,
     workers: TaskTracker,
+    child_workers: TaskTracker,
+    in_flight_children: Arc<std::sync::atomic::AtomicUsize>,
     cleanup_signals_armed: Arc<std::sync::OnceLock<()>>,
     cleanup: Evidence,
+}
+struct InFlightChildGuard {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Drop for InFlightChildGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 struct OriginalPublication {
     changes: Vec<Change>,
@@ -183,6 +193,8 @@ impl RunCells {
             effects: Arc::default(),
             readers: Arc::default(),
             workers,
+            child_workers: TaskTracker::new(),
+            in_flight_children: Arc::default(),
             cleanup_signals_armed: Arc::default(),
             cleanup,
         }))
@@ -197,15 +209,38 @@ impl RunCells {
         let (javascript, python) = self.executor.physical_changes();
         (javascript, python, self.coordinator.physical_changes())
     }
+    fn enter_child_invocation(&self) -> InFlightChildGuard {
+        self.in_flight_children
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        InFlightChildGuard {
+            count: self.in_flight_children.clone(),
+        }
+    }
+    fn has_in_flight_children(&self) -> bool {
+        self.in_flight_children
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
     pub(super) fn has_original_workers(&self) -> bool {
-        !self.workers.is_empty()
+        !self.workers.is_empty() || !self.child_workers.is_empty()
     }
     pub(super) fn close_original_workers(&self) {
         self.workers.close();
+        self.child_workers.close();
     }
     pub(super) async fn join_original_workers(&self) {
+        self.coordinator.join_local_teardown().await;
         self.workers.close();
         self.workers.wait().await;
+        self.child_workers.close();
+        if self.coordinator.is_idle()
+            && !self.coordinator.has_active_nested_tools()
+            && !self.has_in_flight_children()
+        {
+            // Every nested child invocation has already passed its final reply send;
+            // only its synchronous task drop can remain.
+            self.child_workers.wait().await;
+        }
     }
     pub(super) fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
         if self.cleanup_signals_armed.set(()).is_err() {
@@ -213,14 +248,28 @@ impl RunCells {
         }
         let workers = self.workers.clone();
         workers.close();
-        vec![Box::pin(async move {
-            workers.wait().await;
-        })]
+        let child_workers = self.child_workers.clone();
+        child_workers.close();
+        let coordinator_idle = self.coordinator.cleanup_signal();
+        vec![
+            Box::pin(async move {
+                workers.wait().await;
+            }),
+            Box::pin(async move {
+                child_workers.wait().await;
+            }),
+            coordinator_idle,
+        ]
     }
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
+        self.coordinator.cancel();
+        self.close_original_workers();
+        if !self.coordinator.is_idle() || self.has_original_workers() {
+            return Ok(false);
+        }
         // Shutdown joins the original coordinator tasks; its historical error is not positive or negative cleanup truth.
         let _shutdown = self.coordinator.shutdown().await;
-        if !self.coordinator.is_idle() || !self.workers.is_empty() {
+        if !self.coordinator.is_idle() || self.has_original_workers() {
             return Ok(false);
         }
         let publications: Vec<_> = self
@@ -2424,24 +2473,27 @@ impl CellPersistence for NativeCellPort {
         let port = self.clone();
         Box::pin(async move {
             let (send, receive) = oneshot::channel();
-            let workers = port.run.workers.clone();
+            let workers = port.run.child_workers.clone();
             workers.spawn(async move {
-                let result = AssertUnwindSafe(port.invoke_child(
-                    cell,
-                    operation,
-                    name,
-                    input,
-                    catalog,
-                    cancellation,
-                ))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| {
-                    Err(ToolError::OutcomeUnknown(
-                        "Cell child worker panicked".into(),
+                let result = {
+                    let _in_flight = port.run.enter_child_invocation();
+                    let result = AssertUnwindSafe(port.invoke_child(
+                        cell,
+                        operation,
+                        name,
+                        input,
+                        catalog,
+                        cancellation,
                     ))
-                });
-                let result = port.fence_uncertain(cell, result).await;
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ToolError::OutcomeUnknown(
+                            "Cell child worker panicked".into(),
+                        ))
+                    });
+                    port.fence_uncertain(cell, result).await
+                };
                 let _ = send.send(result);
             });
             receive.await.map_err(|_| {

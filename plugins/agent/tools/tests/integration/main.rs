@@ -17,5 +17,6 @@
  * under the License.
  */
 
+mod cell_cleanup;
 mod cell_image_authorization;
 mod support {}
