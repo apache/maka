@@ -909,7 +909,7 @@ class WebHostRuntime {
         return runtime.locale();
       },
       initialSession: null,
-      hasService: (name: string) =>
+      hasService: async (name: string) =>
         [
           'agent',
           'settings',

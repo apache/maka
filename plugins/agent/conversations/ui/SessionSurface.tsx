@@ -1872,8 +1872,7 @@ export function createConversationUi(
     const lost = connectionLost();
     if (lost || (side && !bot)) return;
     untracked(() => {
-      void host
-        .hasService('settings')
+      void Promise.resolve(host.hasService('settings'))
         .then((available) => (alive && available ? preferences() : undefined))
         .catch(() => undefined);
     });
