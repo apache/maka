@@ -89,8 +89,12 @@ function makeSpreadsheetModel(
 mount(() => {
   const openCount = signal(0);
 
+  const pendingSlowResolvers: Array<() => void> = [];
+  const multiSheets = ['Sales', 'Summary', 'Empty', 'SlowSheet'];
   const multiSheetData: Record<string, SpreadsheetPreviewReady> = {
     Sales: makeReady({
+      sheets: multiSheets,
+      totalSheets: multiSheets.length,
       activeSheet: 'Sales',
       activeSheetIndex: 0,
       headers: ['A', 'B', 'C'],
@@ -101,6 +105,8 @@ mount(() => {
       ],
     }),
     Summary: makeReady({
+      sheets: multiSheets,
+      totalSheets: multiSheets.length,
       activeSheet: 'Summary',
       activeSheetIndex: 1,
       headers: ['A', 'B'],
@@ -110,6 +116,8 @@ mount(() => {
       ],
     }),
     Empty: makeReady({
+      sheets: multiSheets,
+      totalSheets: multiSheets.length,
       activeSheet: 'Empty',
       activeSheetIndex: 2,
       headers: [],
@@ -117,14 +125,30 @@ mount(() => {
       totalRows: 0,
       totalCols: 0,
     }),
+    SlowSheet: makeReady({
+      sheets: multiSheets,
+      totalSheets: multiSheets.length,
+      activeSheet: 'SlowSheet',
+      activeSheetIndex: 3,
+      headers: ['A', 'B'],
+      rows: [
+        ['Status', 'Value'],
+        ['SLOW_PAYLOAD', '999'],
+      ],
+    }),
   };
 
   const multi = makeSpreadsheetModel(
     'quarterly.xlsx',
     { kind: 'spreadsheet', preview: multiSheetData.Sales },
-    async (req) => {
+    (req) => {
       const sheet = req.sheet ?? 'Sales';
-      return multiSheetData[sheet] ?? multiSheetData.Sales;
+      if (sheet === 'SlowSheet') {
+        return new Promise((resolve) => {
+          pendingSlowResolvers.push(() => resolve(multiSheetData.SlowSheet));
+        });
+      }
+      return Promise.resolve(multiSheetData[sheet] ?? multiSheetData.Sales);
     },
   );
   multi.model.openInDefaultApp = async () => {
@@ -146,6 +170,7 @@ mount(() => {
         totalCols: 2,
         rowsTruncated: true,
         omittedRows: 500,
+        cellsTruncated: true,
         hasMoreRows: true,
       }),
     },
@@ -166,6 +191,7 @@ mount(() => {
         totalCols: 2,
         rowsTruncated: true,
         omittedRows: 500,
+        cellsTruncated: true,
         hasMoreRows: start + count < 20_000,
       });
     },
@@ -202,6 +228,17 @@ mount(() => {
           onPress={() => active.set(locked.model)}
         >
           <Text>Open Locked Sheet</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Resolve Slow Sheet"
+          onPress={() => {
+            while (pendingSlowResolvers.length > 0) {
+              pendingSlowResolvers.shift()?.();
+            }
+          }}
+        >
+          <Text>Resolve Slow Sheet</Text>
         </View>
         <Text>{`opened:${openCount()}`}</Text>
       </View>

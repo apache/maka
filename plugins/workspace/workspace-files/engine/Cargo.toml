@@ -36,6 +36,7 @@ dunce = "1.0.5"
 calamine = { version = "0.40.0", features = ["dates"] }
 chrono = { version = "0.4.45", default-features = false }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+quick-xml = { version = "0.42.0", features = ["encoding"] }
 zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 gix = { workspace = true, features = ["status", "worktree-mutation"] }
 ignore = "0.4.35"

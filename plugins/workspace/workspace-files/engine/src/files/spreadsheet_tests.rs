@@ -18,7 +18,7 @@
  */
 
 use super::*;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 
@@ -730,4 +730,431 @@ fn external_spreadsheet_preview_and_version_mismatch() {
     };
     assert_eq!(current_version, preview.version);
     assert_eq!(total_bytes, xlsx.len() as u64);
+}
+
+/// Build a minimal valid OLE2 Compound File (CFB v3, 512-byte sectors) containing one named stream.
+fn build_minimal_ole2_cfb(stream_name: &str, stream_data: &[u8]) -> Vec<u8> {
+    // Layout (512-byte sectors):
+    // Header (512B) | Sector 0: FAT | Sector 1: Directory | Sector 2..: Stream data
+    let data_sectors = stream_data.len().div_ceil(512).max(1);
+    let mut out = vec![0_u8; 512 * (3 + data_sectors)];
+
+    // CFB Header
+    out[0..8].copy_from_slice(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+    out[24..26].copy_from_slice(&0x003Eu16.to_le_bytes()); // minor version
+    out[26..28].copy_from_slice(&0x0003u16.to_le_bytes()); // major version 3
+    out[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes()); // little endian
+    out[30..32].copy_from_slice(&9u16.to_le_bytes()); // sector shift = 512B
+    out[32..34].copy_from_slice(&6u16.to_le_bytes()); // mini sector shift = 64B
+    out[44..48].copy_from_slice(&1u32.to_le_bytes()); // total FAT sectors
+    out[48..52].copy_from_slice(&1u32.to_le_bytes()); // first directory sector = 1
+    out[56..60].copy_from_slice(&4096u32.to_le_bytes()); // mini stream cutoff
+    out[60..64].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes()); // first mini FAT = ENDOFCHAIN
+    out[68..72].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes()); // first DIFAT = ENDOFCHAIN
+    out[76..80].copy_from_slice(&0u32.to_le_bytes()); // DIFAT[0] = sector 0
+    for i in 1..109 {
+        let off = 76 + i * 4;
+        out[off..off + 4].copy_from_slice(&0xFFFFFFFFu32.to_le_bytes()); // FREESECT
+    }
+
+    // Sector 0: FAT
+    let fat = &mut out[512..1024];
+    for chunk in fat.as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+    }
+    fat[0..4].copy_from_slice(&0xFFFFFFFDu32.to_le_bytes()); // sector 0 = FATSECT
+    fat[4..8].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes()); // sector 1 = ENDOFCHAIN (Directory)
+    for i in 0..data_sectors {
+        let sec = 2 + i;
+        let next = if i + 1 < data_sectors {
+            (sec + 1) as u32
+        } else {
+            0xFFFFFFFEu32
+        };
+        fat[sec * 4..sec * 4 + 4].copy_from_slice(&next.to_le_bytes());
+    }
+
+    // Sector 1: Directory (Entry 0 = Root Entry, Entry 1 = stream_name)
+    let dir = &mut out[1024..1536];
+    let write_dir_entry =
+        |slot: &mut [u8], name: &str, obj_type: u8, child_id: u32, start_sec: u32, size: u32| {
+            let utf16: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            for (i, ch) in utf16.iter().enumerate() {
+                slot[i * 2..i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+            }
+            slot[64..66].copy_from_slice(&((utf16.len() * 2) as u16).to_le_bytes());
+            slot[66] = obj_type;
+            slot[67] = 1; // black node
+            slot[68..72].copy_from_slice(&0xFFFFFFFFu32.to_le_bytes()); // left sibling
+            slot[72..76].copy_from_slice(&0xFFFFFFFFu32.to_le_bytes()); // right sibling
+            slot[76..80].copy_from_slice(&child_id.to_le_bytes());
+            slot[116..120].copy_from_slice(&start_sec.to_le_bytes());
+            slot[120..124].copy_from_slice(&size.to_le_bytes());
+        };
+    write_dir_entry(&mut dir[0..128], "Root Entry", 5, 1, 0xFFFFFFFE, 0);
+    // Ensure size >= 4096 so CFB reads from regular sectors rather than mini-stream.
+    let padded_len = stream_data.len().max(4096) as u32;
+    let total_needed_sectors = (padded_len as usize).div_ceil(512);
+    if total_needed_sectors > data_sectors {
+        out.resize(512 * (3 + total_needed_sectors), 0);
+        let fat2 = &mut out[512..1024];
+        for i in 0..total_needed_sectors {
+            let sec = 2 + i;
+            let next = if i + 1 < total_needed_sectors {
+                (sec + 1) as u32
+            } else {
+                0xFFFFFFFEu32
+            };
+            fat2[sec * 4..sec * 4 + 4].copy_from_slice(&next.to_le_bytes());
+        }
+    }
+    write_dir_entry(
+        &mut out[1024 + 128..1024 + 256],
+        stream_name,
+        2,
+        0xFFFFFFFF,
+        2,
+        padded_len,
+    );
+    out[1536..1536 + stream_data.len()].copy_from_slice(stream_data);
+    out
+}
+
+/// Build a minimal valid BIFF8 .xls workbook stream with one sheet containing cells at the given positions.
+fn build_biff8_xls(cells: &[(u16, u16, f64)]) -> Vec<u8> {
+    let mut wb = Vec::new();
+    let push_rec = |buf: &mut Vec<u8>, id: u16, payload: &[u8]| {
+        buf.extend_from_slice(&id.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        buf.extend_from_slice(payload);
+    };
+
+    // Workbook Globals BOF (0x0809, BIFF8, type=0x0005)
+    let mut bof = [0_u8; 16];
+    bof[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+    bof[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+    push_rec(&mut wb, 0x0809, &bof);
+
+    // BoundSheet8 (0x0085): offset placeholder (4B), flags (2B), name len=5 (1B), flags=0 (1B), "Sheet"
+    let boundsheet_offset_pos = wb.len() + 4;
+    let mut bs = Vec::new();
+    bs.extend_from_slice(&0u32.to_le_bytes());
+    bs.extend_from_slice(&0u16.to_le_bytes());
+    bs.push(5); // cch
+    bs.push(0); // compressed ASCII
+    bs.extend_from_slice(b"Sheet");
+    push_rec(&mut wb, 0x0085, &bs);
+
+    // Globals EOF (0x000A)
+    push_rec(&mut wb, 0x000A, &[]);
+
+    // Patch BoundSheet8 stream offset to start of worksheet substream
+    let sheet_offset = wb.len() as u32;
+    wb[boundsheet_offset_pos..boundsheet_offset_pos + 4]
+        .copy_from_slice(&sheet_offset.to_le_bytes());
+
+    // Worksheet BOF (0x0809, BIFF8, type=0x0010)
+    bof[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+    push_rec(&mut wb, 0x0809, &bof);
+
+    // NUMBER records (0x0203): row (2B), col (2B), xf (2B), f64 (8B)
+    for &(row, col, val) in cells {
+        let mut num = [0_u8; 14];
+        num[0..2].copy_from_slice(&row.to_le_bytes());
+        num[2..4].copy_from_slice(&col.to_le_bytes());
+        num[6..14].copy_from_slice(&val.to_le_bytes());
+        push_rec(&mut wb, 0x0203, &num);
+    }
+
+    // Worksheet EOF (0x000A)
+    push_rec(&mut wb, 0x000A, &[]);
+
+    build_minimal_ole2_cfb("Workbook", &wb)
+}
+
+#[test]
+fn rejects_sfx_prefixed_zip_bombs_for_xlsx_and_ods() {
+    let mut bomb_cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut bomb_cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        let zeros = vec![0_u8; 1024 * 1024];
+        for _ in 0..65 {
+            zip.write_all(&zeros).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let mut sfx_payload = vec![0x00_u8];
+    sfx_payload.extend_from_slice(&bomb_cursor.into_inner());
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, dir) = open_test_dir(&temp);
+    let cancel = AtomicBool::new(false);
+
+    for filename in ["sfx.xlsx", "sfx.ods", "sfx.xlsb"] {
+        std::fs::write(root.join(filename), &sfx_payload).unwrap();
+        let wp = WorkspacePath::from_bytes(filename.as_bytes()).unwrap();
+        assert_eq!(
+            dir.preview_permitted_spreadsheet(&wp, &default_opts(), None, &cancel)
+                .unwrap(),
+            SpreadsheetCapture::Invalid {
+                reason: SpreadsheetInvalidReason::UnsafeArchive,
+                bytes: sfx_payload.len() as u64,
+            },
+            "SFX preamble must not bypass ZIP guard for {filename}"
+        );
+    }
+}
+
+#[test]
+fn bounds_shared_string_amplification_and_single_row_json_payload() {
+    // 1 shared string of 4,096 4-byte UTF-8 emojis (16 KiB) referenced across 200 cols x 200 rows.
+    let emoji_cell = "🚀".repeat(MAX_SPREADSHEET_CELL_CHARS);
+    let mut sheet = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+    );
+    for r in 1..=200_u32 {
+        sheet.push_str(&format!(r#"<row r="{r}">"#));
+        for c in 0..200_u32 {
+            let col = excel_column_label(c);
+            sheet.push_str(&format!(r#"<c r="{col}{r}" t="s"><v>0</v></c>"#));
+        }
+        sheet.push_str("</row>");
+    }
+    sheet.push_str("</sheetData></worksheet>");
+
+    let xlsx = build_xlsx(&[("Amp", &sheet)], &[&emoji_cell]);
+    let temp = tempfile::tempdir().unwrap();
+    let (root, dir) = open_test_dir(&temp);
+    std::fs::write(root.join("amp.xlsx"), &xlsx).unwrap();
+    let wp = WorkspacePath::from_bytes(b"amp.xlsx").unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let opts = SpreadsheetReadOptions {
+        sheet: None,
+        row_offset: 0,
+        row_limit: MAX_SPREADSHEET_PAGE_ROWS,
+        expected_version: None,
+    };
+    let SpreadsheetCapture::Ready(preview) = dir
+        .preview_permitted_spreadsheet(&wp, &opts, None, &cancel)
+        .unwrap()
+    else {
+        panic!("expected Ready preview for shared-string amplification sheet");
+    };
+    assert_eq!(preview.total_rows, 200);
+    assert_eq!(preview.total_cols, 200);
+    assert!(preview.cells_truncated);
+    assert!(!preview.rows.is_empty());
+    let serialized_rows = serde_json::to_vec(&preview.rows).unwrap();
+    assert!(
+        serialized_rows.len() <= MAX_SPREADSHEET_SINGLE_ROW_JSON_BYTES + 16 * 1024,
+        "serialized page rows ({} bytes) must stay well under 2 MiB WebSocket cap",
+        serialized_rows.len()
+    );
+}
+
+#[test]
+fn bounds_ods_massive_repeat_attributes_without_oom() {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("mimetype", stored).unwrap();
+        zip.write_all(b"application/vnd.oasis.opendocument.spreadsheet")
+            .unwrap();
+        zip.start_file("content.xml", deflated).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body>
+    <office:spreadsheet>
+      <table:table table:name="HugeRepeat">
+        <table:table-row table:number-rows-repeated="100000">
+          <table:table-cell office:value-type="string" table:number-columns-repeated="999"><text:p>A&amp;B</text:p></table:table-cell>
+        </table:table-row>
+      </table:table>
+    </office:spreadsheet>
+  </office:body>
+</office:document-content>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    let ods_bytes = cursor.into_inner();
+    assert!(ods_bytes.len() < 2048);
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, dir) = open_test_dir(&temp);
+    std::fs::write(root.join("repeat_bomb.ods"), &ods_bytes).unwrap();
+    let wp = WorkspacePath::from_bytes(b"repeat_bomb.ods").unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let opts = SpreadsheetReadOptions {
+        sheet: None,
+        row_offset: 0,
+        row_limit: 5,
+        expected_version: None,
+    };
+    let SpreadsheetCapture::Ready(preview) = dir
+        .preview_permitted_spreadsheet(&wp, &opts, None, &cancel)
+        .unwrap()
+    else {
+        panic!("expected Ready preview for repeated ODS");
+    };
+    assert_eq!(preview.total_rows, MAX_SPREADSHEET_ROWS);
+    assert_eq!(preview.total_cols, MAX_SPREADSHEET_COLS);
+    assert!(preview.rows_truncated);
+    assert!(preview.cols_truncated);
+    assert_eq!(preview.omitted_rows, 80_000);
+    assert_eq!(preview.omitted_cols, 799);
+    assert_eq!(preview.rows.len(), 5);
+    assert_eq!(preview.rows[0][0], "A&B");
+    assert_eq!(preview.rows[4][199], "A&B");
+}
+
+#[test]
+fn rejects_oversized_shared_strings_and_skips_unreferenced_media() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, dir) = open_test_dir(&temp);
+    let cancel = AtomicBool::new(false);
+
+    // 1. Oversized sharedStrings.xml (> 16 MiB) must be rejected as UnsafeArchive.
+    let mut sst_bomb = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut sst_bomb);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("xl/sharedStrings.xml", opts).unwrap();
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..17 {
+            zip.write_all(&chunk).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let sst_bytes = sst_bomb.into_inner();
+    std::fs::write(root.join("big_sst.xlsx"), &sst_bytes).unwrap();
+    let sst_wp = WorkspacePath::from_bytes(b"big_sst.xlsx").unwrap();
+    assert_eq!(
+        dir.preview_permitted_spreadsheet(&sst_wp, &default_opts(), None, &cancel)
+            .unwrap(),
+        SpreadsheetCapture::Invalid {
+            reason: SpreadsheetInvalidReason::UnsafeArchive,
+            bytes: sst_bytes.len() as u64,
+        }
+    );
+
+    // 2. Valid workbook with a large unreferenced xl/media/huge.png still opens cleanly because
+    // selective OOXML validation does not decompress unreferenced media assets.
+    let sheet1 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Clean</t></is></c></row></sheetData>
+</worksheet>"#;
+    let base_xlsx = build_xlsx(&[("Sheet1", sheet1)], &[]);
+    let mut with_media = Cursor::new(Vec::new());
+    {
+        let mut src = zip::ZipArchive::new(Cursor::new(&base_xlsx)).unwrap();
+        let mut dst = zip::ZipWriter::new(&mut with_media);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for i in 0..src.len() {
+            let mut f = src.by_index(i).unwrap();
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            dst.start_file(f.name().unwrap().into_owned(), opts)
+                .unwrap();
+            dst.write_all(&data).unwrap();
+        }
+        dst.start_file("xl/media/huge.png", opts).unwrap();
+        let chunk = vec![0_u8; 1024 * 1024];
+        for _ in 0..20 {
+            dst.write_all(&chunk).unwrap();
+        }
+        dst.finish().unwrap();
+    }
+    let media_bytes = with_media.into_inner();
+    std::fs::write(root.join("with_media.xlsx"), &media_bytes).unwrap();
+    let media_wp = WorkspacePath::from_bytes(b"with_media.xlsx").unwrap();
+    let SpreadsheetCapture::Ready(preview) = dir
+        .preview_permitted_spreadsheet(&media_wp, &default_opts(), None, &cancel)
+        .unwrap()
+    else {
+        panic!("expected Ready preview when unreferenced media is present");
+    };
+    assert_eq!(preview.rows, vec![vec!["Clean"]]);
+}
+
+#[test]
+fn detects_ole2_encrypted_ooxml_and_rejects_sparse_xls_cell_bomb() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, dir) = open_test_dir(&temp);
+    let cancel = AtomicBool::new(false);
+
+    // 1. OLE2 container with EncryptedPackage stream -> PasswordProtected.
+    let encrypted = build_minimal_ole2_cfb("EncryptedPackage", b"encrypted-ooxml-payload");
+    std::fs::write(root.join("locked.xlsx"), &encrypted).unwrap();
+    let locked_wp = WorkspacePath::from_bytes(b"locked.xlsx").unwrap();
+    assert_eq!(
+        dir.preview_permitted_spreadsheet(&locked_wp, &default_opts(), None, &cancel)
+            .unwrap(),
+        SpreadsheetCapture::Invalid {
+            reason: SpreadsheetInvalidReason::PasswordProtected,
+            bytes: encrypted.len() as u64,
+        }
+    );
+
+    // 2. Valid small .xls parses cleanly.
+    let small_xls = build_biff8_xls(&[(0, 0, 12.5), (1, 1, 99.0)]);
+    std::fs::write(root.join("small.xls"), &small_xls).unwrap();
+    let small_wp = WorkspacePath::from_bytes(b"small.xls").unwrap();
+    let SpreadsheetCapture::Ready(xls_preview) = dir
+        .preview_permitted_spreadsheet(&small_wp, &default_opts(), None, &cancel)
+        .unwrap()
+    else {
+        panic!("expected Ready for valid .xls");
+    };
+    assert_eq!(xls_preview.rows[0], vec!["12.5", ""]);
+    assert_eq!(xls_preview.rows[1], vec!["", "99"]);
+
+    // 3. Sparse .xls coordinate bomb (A1 + IV65536 = 16,777,216 dense cells > MAX_XLS_CELLS) -> UnsafeArchive.
+    let bomb_xls = build_biff8_xls(&[(0, 0, 1.0), (65535, 255, 2.0)]);
+    std::fs::write(root.join("sparse.xls"), &bomb_xls).unwrap();
+    let bomb_wp = WorkspacePath::from_bytes(b"sparse.xls").unwrap();
+    assert_eq!(
+        dir.preview_permitted_spreadsheet(&bomb_wp, &default_opts(), None, &cancel)
+            .unwrap(),
+        SpreadsheetCapture::Invalid {
+            reason: SpreadsheetInvalidReason::UnsafeArchive,
+            bytes: bomb_xls.len() as u64,
+        }
+    );
+}
+
+#[test]
+fn mid_parse_cancellation_returns_files_cancelled_not_corrupted() {
+    let mut buf = vec![0_u8; CANCELLABLE_READ_QUANTUM * 4];
+    let cancel = AtomicBool::new(false);
+    let mut cursor = CancellableCursor::new(&buf, &cancel);
+
+    let mut chunk = [0_u8; CANCELLABLE_READ_QUANTUM];
+    assert_eq!(cursor.read(&mut chunk).unwrap(), CANCELLABLE_READ_QUANTUM);
+    cancel.store(true, Ordering::Relaxed);
+    let err = cursor.read(&mut chunk).unwrap_err();
+    assert_ne!(err.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(err.to_string(), "files_cancelled");
+
+    // Verify parse_with_format surfaces files_cancelled when cancel flips mid-parse.
+    let sheet = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>
+</worksheet>"#;
+    buf = build_xlsx(&[("S1", sheet)], &[]);
+    let err = parse_with_format(&buf, WorkbookFormat::Xlsx, "v1", &default_opts(), &cancel)
+        .err()
+        .expect("cancelled parse must return Err(files_cancelled)");
+    assert_eq!(err.to_string(), "files_cancelled");
 }

@@ -1558,7 +1558,6 @@ mod tests {
         let corrupted_ext = fx.outside_dir.join("ext_broken.xlsx");
         std::fs::write(&corrupted_ext, b"not-a-valid-xlsx").expect("write ext broken xlsx");
 
-        // Workspace preview routes cleanly and maps corrupted bytes without erroring RPC.
         let ws_raw = fx
             .query(
                 &fx.native_req(),
@@ -1580,7 +1579,6 @@ mod tests {
             }
         ));
 
-        // External preview routes cleanly for remote user client.
         let ext_raw = fx
             .query(
                 &fx.remote_req(),
@@ -1600,7 +1598,6 @@ mod tests {
             }
         ));
 
-        // Agent identity must be rejected by require_user_file_client.
         let agent_err = fx
             .query(
                 &fx.agent_req(&session_id),
@@ -1617,7 +1614,6 @@ mod tests {
             "expected user client failure, got: {agent_err}"
         );
 
-        // Out-of-bounds pagination parameters are rejected.
         for (offset, limit) in [
             (0_u32, 0_u32),
             (0_u32, MAX_SPREADSHEET_PAGE_ROWS + 1),
@@ -1641,7 +1637,6 @@ mod tests {
             );
         }
 
-        // Traversal path is rejected with static agent_files_invalid_path error.
         let traversal = fx
             .query(
                 &fx.remote_req(),

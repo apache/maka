@@ -7570,6 +7570,7 @@ dependencies = [
  "maka-plugin-core",
  "maka-sandbox",
  "notify",
+ "quick-xml 0.42.0",
  "rustix 1.1.6",
  "schemars 1.2.3",
  "serde",

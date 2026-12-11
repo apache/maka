@@ -78,13 +78,13 @@ fn spreadsheet_multisheet_switching_empty_sheet_truncation_and_error_states() {
     let gone_timeout = Duration::from_secs(5);
 
     // Multi-sheet workbook opens on the first sheet (Sales).
-    app.wait_for("text:3 rows × 3 columns · 3 sheets").unwrap();
+    app.wait_for("text:3 rows × 3 columns · 4 sheets").unwrap();
     app.wait_for("text:APAC").unwrap();
     app.wait_for("text:2026-01-15").unwrap();
 
     // Switch to second sheet (Summary) via sheet tab pill.
     app.press("role:button[Summary]").unwrap();
-    app.wait_for("text:2 rows × 2 columns · 3 sheets").unwrap();
+    app.wait_for("text:2 rows × 2 columns · 4 sheets").unwrap();
     app.wait_for("text:Grand Total").unwrap();
     app.wait_for("text:222700").unwrap();
     app.wait_for_gone("text:APAC", gone_timeout).unwrap();
@@ -92,16 +92,41 @@ fn spreadsheet_multisheet_switching_empty_sheet_truncation_and_error_states() {
     // Switch to Empty sheet and verify clean empty state.
     app.press("role:button[Empty]").unwrap();
     app.wait_for("text:This sheet is empty.").unwrap();
-    app.wait_for("text:0 rows × 0 columns · 3 sheets").unwrap();
+    app.wait_for("text:0 rows × 0 columns · 4 sheets").unwrap();
 
     // Switch back to Sales (served from page cache).
     app.press("role:button[Sales]").unwrap();
     app.wait_for("text:APAC").unwrap();
 
-    // Open truncated 20,000-row paged sheet and verify banner + scroll pagination refill.
-    app.press("role:button[Open Truncated Paged]").unwrap();
-    app.wait_for("text:Showing the first 20,000 rows (500 more omitted).")
+    // P1-1: Start slow switch to SlowSheet, switch back to cached Sales before it settles,
+    // then resolve the stale RPC: cached Sales must remain visible and never be overwritten.
+    app.press("role:button[SlowSheet]").unwrap();
+    app.wait_for("text:Loading sheet…").unwrap();
+    app.press("role:button[Sales]").unwrap();
+    app.wait_for_gone("text:Loading sheet…", gone_timeout)
         .unwrap();
+    app.press("role:button[Resolve Slow Sheet]").unwrap();
+    app.wait_for("text:APAC").unwrap();
+    app.wait_for_gone("text:SLOW_PAYLOAD", gone_timeout)
+        .unwrap();
+
+    // P1-2: Start slow switch to SlowSheet, wheel-scroll the outgoing sheet while pending,
+    // then resolve: pending switch must still complete cleanly onto SlowSheet.
+    app.press("role:button[SlowSheet]").unwrap();
+    app.wait_for("text:Loading sheet…").unwrap();
+    app.wheel("text:APAC", Point::new(px(0.0), px(28.0 * 4.0)))
+        .unwrap();
+    app.press("role:button[Resolve Slow Sheet]").unwrap();
+    app.wait_for("text:SLOW_PAYLOAD").unwrap();
+    app.wait_for_gone("text:Loading sheet…", gone_timeout)
+        .unwrap();
+
+    // Open truncated 20,000-row paged sheet with cellsTruncated and verify combined banner + refill.
+    app.press("role:button[Open Truncated Paged]").unwrap();
+    app.wait_for(
+        "text:Showing the first 20,000 rows (500 more omitted). Some cells exceeded the preview length limit and were shortened.",
+    )
+    .unwrap();
     app.wait_for("text:20,000 rows × 2 columns").unwrap();
     app.wait_for("text:row_1").unwrap();
     app.wheel("text:row_1", Point::new(px(0.0), px(28.0 * 600.0)))
@@ -119,10 +144,10 @@ fn spreadsheet_multisheet_switching_empty_sheet_truncation_and_error_states() {
 fn spreadsheet_viewer_renders_safely_in_terminal_idiom() {
     let mut app = start_spreadsheet_viewer_app(Idiom::Terminal);
 
-    app.wait_for("text:3 rows × 3 columns · 3 sheets").unwrap();
+    app.wait_for("text:3 rows × 3 columns · 4 sheets").unwrap();
     app.wait_for("text:APAC").unwrap();
 
     app.press("role:button[Summary]").unwrap();
     app.wait_for("text:Grand Total").unwrap();
-    app.wait_for("text:2 rows × 2 columns · 3 sheets").unwrap();
+    app.wait_for("text:2 rows × 2 columns · 4 sheets").unwrap();
 }

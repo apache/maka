@@ -21,13 +21,18 @@
 
 use super::preview::{same_file, same_version, time};
 use super::*;
-use calamine::{Data, DataRef, ExcelDateTime, Ods, Range, Reader, Xls, Xlsb, Xlsx};
+use calamine::{Data, DataRef, ExcelDateTime, Range, Reader, Xls, XlsOptions, Xlsb, Xlsx};
 use cap_fs_ext::MetadataExt;
 use cap_std::fs::Metadata;
 use chrono::{Datelike, Timelike};
 use maka_agent_facts::artifact::content_digest;
-use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use quick_xml::Reader as XmlReader;
+use quick_xml::events::Event;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{BufReader, Read, Seek, SeekFrom};
+
+#[path = "spreadsheet_ods.rs"]
+mod ods;
 
 /// Hard cap on raw spreadsheet file size read into memory (32 MiB).
 pub const MAX_SPREADSHEET_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -35,8 +40,16 @@ pub const MAX_SPREADSHEET_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_ZIP_ENTRIES: usize = 2_048;
 /// Hard cap on any single decompressed ZIP entry (64 MiB).
 pub const MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
-/// Hard cap on total decompressed bytes across all entries in a ZIP container (128 MiB).
+/// Tighter decompression cap on shared string tables (16 MiB) to bound eager Xlsx::new heap use.
+pub const MAX_SHARED_STRINGS_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
+/// Hard cap on OOXML structural metadata XML entries such as workbook.xml and styles.xml (16 MiB).
+pub const MAX_OOXML_METADATA_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+/// Hard cap on OOXML relationship files (4 MiB).
+pub const MAX_OOXML_RELS_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
+/// Hard cap on total decompressed bytes inspected per preview request (128 MiB).
 pub const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard cap on dense cells materialized across all sheets in legacy .xls workbooks.
+pub const MAX_XLS_CELLS: usize = 2_000_000;
 /// Maximum number of sheets listed in a preview response.
 pub const MAX_SPREADSHEET_SHEETS: usize = 64;
 /// Maximum previewable rows per sheet.
@@ -51,6 +64,12 @@ pub const DEFAULT_SPREADSHEET_PAGE_ROWS: u32 = 400;
 pub const MAX_SPREADSHEET_CELL_CHARS: usize = 4_096;
 /// Soft JSON payload budget per page (512 KiB) so responses stay well below the 2 MiB WebSocket cap.
 pub const MAX_SPREADSHEET_PAGE_BYTES: usize = 512 * 1024;
+/// Hard JSON byte cap for any single serialized row (512 KiB) to prevent single-row WS overflow.
+pub const MAX_SPREADSHEET_SINGLE_ROW_JSON_BYTES: usize = 512 * 1024;
+/// Hard memory cap during streaming row accumulation (1 MiB) to defeat shared-string amplification.
+const MAX_SPREADSHEET_ACCUMULATED_BYTES: usize = MAX_SPREADSHEET_PAGE_BYTES * 2;
+/// Chunk quantum for CancellableCursor reads so blocking parsers observe cancellation promptly.
+const CANCELLABLE_READ_QUANTUM: usize = 16 * 1024;
 
 const ZIP_LOCAL_HEADER_MAGIC: &[u8; 4] = b"PK\x03\x04";
 const ZIP_EMPTY_ARCHIVE_MAGIC: &[u8; 4] = b"PK\x05\x06";
@@ -132,9 +151,63 @@ enum ExternalTarget {
     Regular { canonical_path: PathBuf },
 }
 
-enum ParseOutcome {
+pub(super) enum ParseOutcome {
     Ready(SpreadsheetPreview),
     Invalid(SpreadsheetInvalidReason),
+}
+
+/// `Read + Seek` adapter over an in-memory slice that checks `cancel` on every chunk.
+///
+/// Always returns `io::Error::other(Failure("files_cancelled"))` rather than
+/// `io::ErrorKind::Interrupted`, because `quick-xml` retries `ErrorKind::Interrupted` forever.
+pub(super) struct CancellableCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> CancellableCursor<'a> {
+    pub(super) fn new(bytes: &'a [u8], cancel: &'a AtomicBool) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            cancel,
+        }
+    }
+}
+
+impl Read for CancellableCursor<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        interrupted(self.cancel)?;
+        if self.pos >= self.bytes.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        let available = self.bytes.len() - self.pos;
+        let n = buf.len().min(available).min(CANCELLABLE_READ_QUANTUM);
+        buf[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Seek for CancellableCursor<'_> {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        interrupted(self.cancel)?;
+        let len = self.bytes.len() as i128;
+        let next = match style {
+            SeekFrom::Start(offset) => offset as i128,
+            SeekFrom::End(offset) => len + offset as i128,
+            SeekFrom::Current(offset) => self.pos as i128 + offset as i128,
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to negative position",
+            ));
+        }
+        self.pos = (next as u64).min(self.bytes.len() as u64) as usize;
+        Ok(self.pos as u64)
+    }
 }
 
 impl Directory {
@@ -451,12 +524,6 @@ fn parse_spreadsheet_bytes(
         return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
     }
 
-    if is_zip_container(bytes)
-        && let Some(invalid_reason) = validate_zip_bounds(bytes, cancel)?
-    {
-        return Ok(ParseOutcome::Invalid(invalid_reason));
-    }
-
     let preferred = extension.and_then(format_from_extension);
     let mut candidates = Vec::with_capacity(4);
     if let Some(fmt) = preferred {
@@ -486,6 +553,7 @@ fn parse_spreadsheet_bytes(
     }
 
     let mut saw_password = false;
+    let mut saw_unsafe = false;
     for fmt in candidates {
         interrupted(cancel)?;
         match parse_with_format(bytes, fmt, version, options, cancel)? {
@@ -495,9 +563,8 @@ fn parse_spreadsheet_bytes(
                 break;
             }
             ParseOutcome::Invalid(SpreadsheetInvalidReason::UnsafeArchive) => {
-                return Ok(ParseOutcome::Invalid(
-                    SpreadsheetInvalidReason::UnsafeArchive,
-                ));
+                saw_unsafe = true;
+                break;
             }
             ParseOutcome::Invalid(_) => {}
         }
@@ -506,6 +573,10 @@ fn parse_spreadsheet_bytes(
     if saw_password {
         Ok(ParseOutcome::Invalid(
             SpreadsheetInvalidReason::PasswordProtected,
+        ))
+    } else if saw_unsafe {
+        Ok(ParseOutcome::Invalid(
+            SpreadsheetInvalidReason::UnsafeArchive,
         ))
     } else {
         Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted))
@@ -529,61 +600,475 @@ fn is_zip_container(bytes: &[u8]) -> bool {
             || bytes.starts_with(ZIP_SPANNED_ARCHIVE_MAGIC))
 }
 
-/// Defend against ZIP bombs (including forged uncompressed-size headers) by streaming every
-/// entry through a fixed stack buffer before handing the archive to calamine.
-fn validate_zip_bounds(
+/// Unconditionally validate OOXML (.xlsx/.xlsb) ZIP containers before invoking calamine.
+///
+/// - Rejects SFX / non-zero-offset ZIP preambles so attackers cannot bypass ZIP checks.
+/// - Bounds total ZIP entry count and header-declared sizes across the entire central directory.
+/// - Streams and enforces strict real-decompression limits on every entry calamine will read
+///   (rels, workbook, styles, sharedStrings <= 16 MiB, and the active worksheet <= 64 MiB),
+///   skipping unreferenced media assets and inactive sheets on pagination.
+fn validate_ooxml_zip_bounds(
     bytes: &[u8],
+    requested_sheet: Option<&str>,
+    is_xlsb: bool,
     cancel: &AtomicBool,
 ) -> io::Result<Option<SpreadsheetInvalidReason>> {
-    let mut archive = match zip::ZipArchive::new(Cursor::new(bytes)) {
+    let mut archive = match zip::ZipArchive::new(CancellableCursor::new(bytes, cancel)) {
         Ok(archive) => archive,
-        Err(_) => return Ok(Some(SpreadsheetInvalidReason::Corrupted)),
+        Err(_) => {
+            interrupted(cancel)?;
+            return Ok(Some(SpreadsheetInvalidReason::Corrupted));
+        }
     };
-    if archive.len() > MAX_ZIP_ENTRIES {
+    if archive.offset() != 0 || archive.len() > MAX_ZIP_ENTRIES {
         return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
     }
 
-    let mut total_uncompressed: u64 = 0;
-    let mut scratch = [0_u8; 8192];
-
+    let mut entry_names = Vec::with_capacity(archive.len());
     for idx in 0..archive.len() {
         interrupted(cancel)?;
-        let mut entry = match archive.by_index(idx) {
+        let entry = match archive.by_index_raw(idx) {
             Ok(entry) => entry,
-            Err(zip::result::ZipError::UnsupportedArchive(msg))
-                if msg.to_ascii_lowercase().contains("password") =>
-            {
-                return Ok(Some(SpreadsheetInvalidReason::PasswordProtected));
+            Err(_) => {
+                interrupted(cancel)?;
+                return Ok(Some(SpreadsheetInvalidReason::Corrupted));
             }
-            Err(_) => return Ok(Some(SpreadsheetInvalidReason::Corrupted)),
         };
         if entry.encrypted() {
             return Ok(Some(SpreadsheetInvalidReason::PasswordProtected));
         }
-        if entry.size() > MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES {
+        let Ok(raw_name) = entry.name() else {
+            return Ok(Some(SpreadsheetInvalidReason::Corrupted));
+        };
+        let name = raw_name.into_owned();
+        let entry_cap = if name.to_ascii_lowercase().contains("sharedstrings") {
+            MAX_SHARED_STRINGS_UNCOMPRESSED_BYTES
+        } else {
+            MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES
+        };
+        if entry.size() > entry_cap {
             return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
         }
-        let mut entry_bytes: u64 = 0;
-        loop {
-            interrupted(cancel)?;
-            let count = match entry.read(&mut scratch) {
-                Ok(n) => n,
-                Err(_) => return Ok(Some(SpreadsheetInvalidReason::Corrupted)),
-            };
-            if count == 0 {
-                break;
+        entry_names.push(name);
+    }
+
+    let mut total_uncompressed: u64 = 0;
+    let mut verified_entries: HashSet<String> = HashSet::new();
+
+    // 1. Locate officeDocument via _rels/.rels (fallback to default workbook path).
+    let mut workbook_path = if is_xlsb {
+        "xl/workbook.bin".to_owned()
+    } else {
+        "xl/workbook.xml".to_owned()
+    };
+    if let Some(root_rels_name) = find_zip_entry_case_insensitive(&entry_names, "_rels/.rels") {
+        let Some(root_rels_bytes) = read_and_verify_zip_entry(
+            &mut archive,
+            &root_rels_name,
+            MAX_OOXML_RELS_ENTRY_BYTES,
+            &mut total_uncompressed,
+            &mut verified_entries,
+            cancel,
+        )?
+        else {
+            return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
+        };
+        if let Some(target) = parse_rels_for_office_document(&root_rels_bytes) {
+            workbook_path = normalize_zip_path("", &target);
+        }
+    }
+
+    // 2. Read & verify workbook entry (workbook.xml or workbook.bin).
+    let workbook_entry = find_zip_entry_case_insensitive(&entry_names, &workbook_path);
+    let mut workbook_xml_bytes: Option<Vec<u8>> = None;
+    if let Some(wb_name) = workbook_entry.as_deref() {
+        if is_xlsb {
+            if let Some(reason) = stream_verify_zip_entry(
+                &mut archive,
+                wb_name,
+                MAX_OOXML_METADATA_ENTRY_BYTES,
+                &mut total_uncompressed,
+                &mut verified_entries,
+                cancel,
+            )? {
+                return Ok(Some(reason));
             }
-            entry_bytes = entry_bytes.saturating_add(count as u64);
-            total_uncompressed = total_uncompressed.saturating_add(count as u64);
-            if entry_bytes > MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES
-                || total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES
+        } else {
+            match read_and_verify_zip_entry(
+                &mut archive,
+                wb_name,
+                MAX_OOXML_METADATA_ENTRY_BYTES,
+                &mut total_uncompressed,
+                &mut verified_entries,
+                cancel,
+            )? {
+                Some(data) => workbook_xml_bytes = Some(data),
+                None => return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive)),
+            }
+        }
+    }
+
+    // 3. Parse workbook relationships so even renamed/relocated sharedStrings/styles/worksheets are verified.
+    let (wb_dir, wb_file) = split_zip_dir_and_file(&workbook_path);
+    let wb_rels_path = if wb_dir.is_empty() {
+        format!("_rels/{wb_file}.rels")
+    } else {
+        format!("{wb_dir}_rels/{wb_file}.rels")
+    };
+
+    let mut rels_map: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut shared_strings_paths: Vec<String> = Vec::new();
+    let mut styles_paths: Vec<String> = Vec::new();
+    let mut worksheet_paths: Vec<String> = Vec::new();
+
+    if let Some(rels_name) = find_zip_entry_case_insensitive(&entry_names, &wb_rels_path) {
+        let Some(rels_bytes) = read_and_verify_zip_entry(
+            &mut archive,
+            &rels_name,
+            MAX_OOXML_RELS_ENTRY_BYTES,
+            &mut total_uncompressed,
+            &mut verified_entries,
+            cancel,
+        )?
+        else {
+            return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
+        };
+        for (id, rel_type, target) in parse_ooxml_relationships(&rels_bytes) {
+            let resolved = normalize_zip_path(wb_dir, &target);
+            let lower_type = rel_type.to_ascii_lowercase();
+            if lower_type.contains("sharedstrings") {
+                shared_strings_paths.push(resolved.clone());
+            } else if lower_type.contains("styles") {
+                styles_paths.push(resolved.clone());
+            } else if lower_type.contains("worksheet") {
+                worksheet_paths.push(resolved.clone());
+            }
+            rels_map.insert(id, (rel_type, resolved));
+        }
+    }
+
+    // Also include default paths if present so calamine's fallback lookups are always covered.
+    for default_sst in [
+        format!("{wb_dir}sharedStrings.xml"),
+        format!("{wb_dir}sharedStrings.bin"),
+    ] {
+        if !shared_strings_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&default_sst))
+        {
+            shared_strings_paths.push(default_sst);
+        }
+    }
+    for default_styles in [format!("{wb_dir}styles.xml"), format!("{wb_dir}styles.bin")] {
+        if !styles_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&default_styles))
+        {
+            styles_paths.push(default_styles);
+        }
+    }
+
+    for sst_path in &shared_strings_paths {
+        if let Some(actual) = find_zip_entry_case_insensitive(&entry_names, sst_path)
+            && let Some(reason) = stream_verify_zip_entry(
+                &mut archive,
+                &actual,
+                MAX_SHARED_STRINGS_UNCOMPRESSED_BYTES,
+                &mut total_uncompressed,
+                &mut verified_entries,
+                cancel,
+            )?
+        {
+            return Ok(Some(reason));
+        }
+    }
+    for style_path in &styles_paths {
+        if let Some(actual) = find_zip_entry_case_insensitive(&entry_names, style_path)
+            && let Some(reason) = stream_verify_zip_entry(
+                &mut archive,
+                &actual,
+                MAX_OOXML_METADATA_ENTRY_BYTES,
+                &mut total_uncompressed,
+                &mut verified_entries,
+                cancel,
+            )?
+        {
+            return Ok(Some(reason));
+        }
+    }
+
+    // 4. Verify the target worksheet entry (for XLSX, only the selected sheet; for XLSB, worksheet entries).
+    let mut verified_target_sheet = false;
+    if !is_xlsb && let Some(wb_bytes) = workbook_xml_bytes.as_deref() {
+        let wb_sheets = parse_workbook_xml_sheets(wb_bytes);
+        if !wb_sheets.is_empty() {
+            let names: Vec<String> = wb_sheets.iter().map(|(name, _)| name.clone()).collect();
+            if let Some((_, _, _, _, active_idx)) = select_sheet(names, requested_sheet)
+                && let Some((_, rid)) = wb_sheets.get(active_idx as usize)
+                && let Some((_, target_path)) = rels_map.get(rid)
+                && let Some(actual) = find_zip_entry_case_insensitive(&entry_names, target_path)
             {
-                return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
+                if let Some(reason) = stream_verify_zip_entry(
+                    &mut archive,
+                    &actual,
+                    MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES,
+                    &mut total_uncompressed,
+                    &mut verified_entries,
+                    cancel,
+                )? {
+                    return Ok(Some(reason));
+                }
+                verified_target_sheet = true;
+            }
+        }
+    }
+
+    if !verified_target_sheet {
+        if !worksheet_paths.is_empty() {
+            for ws_path in &worksheet_paths {
+                if let Some(actual) = find_zip_entry_case_insensitive(&entry_names, ws_path)
+                    && let Some(reason) = stream_verify_zip_entry(
+                        &mut archive,
+                        &actual,
+                        MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES,
+                        &mut total_uncompressed,
+                        &mut verified_entries,
+                        cancel,
+                    )?
+                {
+                    return Ok(Some(reason));
+                }
+            }
+        } else {
+            // Fallback when relationships are missing or non-standard: verify all non-media entries.
+            for name in &entry_names {
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("xl/media/") || lower.contains("/media/") {
+                    continue;
+                }
+                let cap = if lower.contains("sharedstrings") {
+                    MAX_SHARED_STRINGS_UNCOMPRESSED_BYTES
+                } else {
+                    MAX_ZIP_SINGLE_ENTRY_UNCOMPRESSED_BYTES
+                };
+                if let Some(reason) = stream_verify_zip_entry(
+                    &mut archive,
+                    name,
+                    cap,
+                    &mut total_uncompressed,
+                    &mut verified_entries,
+                    cancel,
+                )? {
+                    return Ok(Some(reason));
+                }
             }
         }
     }
 
     Ok(None)
+}
+
+fn stream_verify_zip_entry(
+    archive: &mut zip::ZipArchive<CancellableCursor<'_>>,
+    name: &str,
+    max_entry_bytes: u64,
+    total_uncompressed: &mut u64,
+    verified_entries: &mut HashSet<String>,
+    cancel: &AtomicBool,
+) -> io::Result<Option<SpreadsheetInvalidReason>> {
+    if !verified_entries.insert(name.to_owned()) {
+        return Ok(None);
+    }
+    let mut entry = match archive.by_name(name) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::UnsupportedArchive(msg))
+            if msg.to_ascii_lowercase().contains("password") =>
+        {
+            return Ok(Some(SpreadsheetInvalidReason::PasswordProtected));
+        }
+        Err(_) => {
+            interrupted(cancel)?;
+            return Ok(Some(SpreadsheetInvalidReason::Corrupted));
+        }
+    };
+    if entry.encrypted() {
+        return Ok(Some(SpreadsheetInvalidReason::PasswordProtected));
+    }
+    if entry.size() > max_entry_bytes {
+        return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
+    }
+    let mut scratch = [0_u8; 8192];
+    let mut entry_bytes: u64 = 0;
+    loop {
+        interrupted(cancel)?;
+        let count = match entry.read(&mut scratch) {
+            Ok(n) => n,
+            Err(_) => {
+                interrupted(cancel)?;
+                return Ok(Some(SpreadsheetInvalidReason::Corrupted));
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        entry_bytes = entry_bytes.saturating_add(count as u64);
+        *total_uncompressed = total_uncompressed.saturating_add(count as u64);
+        if entry_bytes > max_entry_bytes || *total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
+            return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
+        }
+    }
+    Ok(None)
+}
+
+fn read_and_verify_zip_entry(
+    archive: &mut zip::ZipArchive<CancellableCursor<'_>>,
+    name: &str,
+    max_entry_bytes: u64,
+    total_uncompressed: &mut u64,
+    verified_entries: &mut HashSet<String>,
+    cancel: &AtomicBool,
+) -> io::Result<Option<Vec<u8>>> {
+    verified_entries.insert(name.to_owned());
+    let mut entry = match archive.by_name(name) {
+        Ok(entry) => entry,
+        Err(_) => {
+            interrupted(cancel)?;
+            return Ok(None);
+        }
+    };
+    if entry.encrypted() || entry.size() > max_entry_bytes {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity((entry.size() as usize).min(64 * 1024));
+    let mut scratch = [0_u8; 8192];
+    loop {
+        interrupted(cancel)?;
+        let count = match entry.read(&mut scratch) {
+            Ok(n) => n,
+            Err(_) => {
+                interrupted(cancel)?;
+                return Ok(None);
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        let next_len = (out.len() as u64).saturating_add(count as u64);
+        *total_uncompressed = total_uncompressed.saturating_add(count as u64);
+        if next_len > max_entry_bytes || *total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
+            return Ok(None);
+        }
+        out.extend_from_slice(&scratch[..count]);
+    }
+    Ok(Some(out))
+}
+
+fn find_zip_entry_case_insensitive(entries: &[String], wanted: &str) -> Option<String> {
+    let normalized = wanted.trim_start_matches('/');
+    entries
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(normalized))
+        .cloned()
+}
+
+fn split_zip_dir_and_file(path: &str) -> (&str, &str) {
+    match path.rfind('/') {
+        Some(idx) => (&path[..=idx], &path[idx + 1..]),
+        None => ("", path),
+    }
+}
+
+fn normalize_zip_path(base_dir: &str, target: &str) -> String {
+    let raw = target.replace('\\', "/");
+    let combined = if let Some(abs) = raw.strip_prefix('/') {
+        abs.to_owned()
+    } else {
+        format!("{base_dir}{raw}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn parse_rels_for_office_document(xml: &[u8]) -> Option<String> {
+    for (_, rel_type, target) in parse_ooxml_relationships(xml) {
+        if rel_type.to_ascii_lowercase().contains("officedocument") {
+            return Some(target);
+        }
+    }
+    None
+}
+
+fn parse_ooxml_relationships(xml: &[u8]) -> Vec<(String, String, String)> {
+    let mut reader = XmlReader::from_reader(BufReader::new(xml));
+    let mut buf = Vec::with_capacity(512);
+    let mut rels = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.local_name().as_ref() == "Relationship" =>
+            {
+                let mut id = None;
+                let mut rel_type = None;
+                let mut target = None;
+                for attr in e.attributes().flatten() {
+                    if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::default()) {
+                        match attr.key.local_name().as_ref() {
+                            "Id" => id = Some(val.into_owned()),
+                            "Type" => rel_type = Some(val.into_owned()),
+                            "Target" => target = Some(val.into_owned()),
+                            _ => {}
+                        }
+                    }
+                }
+                if let (Some(id), Some(rel_type), Some(target)) = (id, rel_type, target) {
+                    rels.push((id, rel_type, target));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    rels
+}
+
+fn parse_workbook_xml_sheets(xml: &[u8]) -> Vec<(String, String)> {
+    let mut reader = XmlReader::from_reader(BufReader::new(xml));
+    let mut buf = Vec::with_capacity(512);
+    let mut sheets = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == "sheet" => {
+                let mut name = None;
+                let mut rid = None;
+                for attr in e.attributes().flatten() {
+                    if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::default()) {
+                        match attr.key.local_name().as_ref() {
+                            "name" => name = Some(val.into_owned()),
+                            "id" => rid = Some(val.into_owned()),
+                            _ => {}
+                        }
+                    }
+                }
+                if let (Some(name), Some(rid)) = (name, rid) {
+                    sheets.push((name, rid));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    sheets
 }
 
 fn parse_with_format(
@@ -596,14 +1081,23 @@ fn parse_with_format(
     let file_bytes = bytes.len() as u64;
     match format {
         WorkbookFormat::Xlsx => {
-            let mut wb = match Xlsx::new(Cursor::new(bytes)) {
+            if !bytes.starts_with(OLE2_MAGIC)
+                && let Some(reason) =
+                    validate_ooxml_zip_bounds(bytes, options.sheet.as_deref(), false, cancel)?
+            {
+                return Ok(ParseOutcome::Invalid(reason));
+            }
+            let mut wb = match Xlsx::new(CancellableCursor::new(bytes, cancel)) {
                 Ok(wb) => wb,
                 Err(calamine::XlsxError::Password) => {
                     return Ok(ParseOutcome::Invalid(
                         SpreadsheetInvalidReason::PasswordProtected,
                     ));
                 }
-                Err(_) => return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted)),
+                Err(_) => {
+                    interrupted(cancel)?;
+                    return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
+                }
             };
             let sheet_selection = select_sheet(wb.sheet_names(), options.sheet.as_deref());
             let Some((sheets, total_sheets, sheets_truncated, active_sheet, active_sheet_index)) =
@@ -634,13 +1128,16 @@ fn parse_with_format(
                         SpreadsheetInvalidReason::PasswordProtected,
                     ));
                 }
-                Err(_) => return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted)),
+                Err(_) => {
+                    interrupted(cancel)?;
+                    return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
+                }
             };
 
             let mut acc = StreamingSheetAccumulator::new(options.row_offset, options.row_limit);
             let mut scanned = 0_u32;
             loop {
-                if scanned & 0x0FFF == 0 {
+                if scanned & 0x03FF == 0 {
                     interrupted(cancel)?;
                 }
                 scanned = scanned.wrapping_add(1);
@@ -651,6 +1148,7 @@ fn parse_with_format(
                     }
                     Ok(None) => break,
                     Err(_) => {
+                        interrupted(cancel)?;
                         return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
                     }
                 }
@@ -666,14 +1164,23 @@ fn parse_with_format(
             )))
         }
         WorkbookFormat::Xlsb => {
-            let mut wb = match Xlsb::new(Cursor::new(bytes)) {
+            if !bytes.starts_with(OLE2_MAGIC)
+                && let Some(reason) =
+                    validate_ooxml_zip_bounds(bytes, options.sheet.as_deref(), true, cancel)?
+            {
+                return Ok(ParseOutcome::Invalid(reason));
+            }
+            let mut wb = match Xlsb::new(CancellableCursor::new(bytes, cancel)) {
                 Ok(wb) => wb,
                 Err(calamine::XlsbError::Password) => {
                     return Ok(ParseOutcome::Invalid(
                         SpreadsheetInvalidReason::PasswordProtected,
                     ));
                 }
-                Err(_) => return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted)),
+                Err(_) => {
+                    interrupted(cancel)?;
+                    return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
+                }
             };
             let sheet_selection = select_sheet(wb.sheet_names(), options.sheet.as_deref());
             let Some((sheets, total_sheets, sheets_truncated, active_sheet, active_sheet_index)) =
@@ -692,12 +1199,15 @@ fn parse_with_format(
                         SpreadsheetInvalidReason::PasswordProtected,
                     ));
                 }
-                Err(_) => return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted)),
+                Err(_) => {
+                    interrupted(cancel)?;
+                    return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
+                }
             };
             let mut acc = StreamingSheetAccumulator::new(options.row_offset, options.row_limit);
             let mut scanned = 0_u32;
             loop {
-                if scanned & 0x0FFF == 0 {
+                if scanned & 0x03FF == 0 {
                     interrupted(cancel)?;
                 }
                 scanned = scanned.wrapping_add(1);
@@ -708,6 +1218,7 @@ fn parse_with_format(
                     }
                     Ok(None) => break,
                     Err(_) => {
+                        interrupted(cancel)?;
                         return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
                     }
                 }
@@ -723,15 +1234,26 @@ fn parse_with_format(
             )))
         }
         WorkbookFormat::Xls => {
-            let mut wb = match Xls::new(Cursor::new(bytes)) {
-                Ok(wb) => wb,
-                Err(calamine::XlsError::Password) => {
-                    return Ok(ParseOutcome::Invalid(
-                        SpreadsheetInvalidReason::PasswordProtected,
-                    ));
-                }
-                Err(_) => return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted)),
-            };
+            let mut xls_options = XlsOptions::default();
+            xls_options.max_cells = MAX_XLS_CELLS;
+            let mut wb =
+                match Xls::new_with_options(CancellableCursor::new(bytes, cancel), xls_options) {
+                    Ok(wb) => wb,
+                    Err(calamine::XlsError::Password) => {
+                        return Ok(ParseOutcome::Invalid(
+                            SpreadsheetInvalidReason::PasswordProtected,
+                        ));
+                    }
+                    Err(calamine::XlsError::CellLimitExceeded { .. }) => {
+                        return Ok(ParseOutcome::Invalid(
+                            SpreadsheetInvalidReason::UnsafeArchive,
+                        ));
+                    }
+                    Err(_) => {
+                        interrupted(cancel)?;
+                        return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
+                    }
+                };
             let sheet_selection = select_sheet(wb.sheet_names(), options.sheet.as_deref());
             let Some((sheets, total_sheets, sheets_truncated, active_sheet, active_sheet_index)) =
                 sheet_selection
@@ -749,7 +1271,15 @@ fn parse_with_format(
                         SpreadsheetInvalidReason::PasswordProtected,
                     ));
                 }
-                Err(_) => return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted)),
+                Err(calamine::XlsError::CellLimitExceeded { .. }) => {
+                    return Ok(ParseOutcome::Invalid(
+                        SpreadsheetInvalidReason::UnsafeArchive,
+                    ));
+                }
+                Err(_) => {
+                    interrupted(cancel)?;
+                    return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted));
+                }
             };
             Ok(ParseOutcome::Ready(range_to_preview(
                 &range,
@@ -764,48 +1294,7 @@ fn parse_with_format(
                 cancel,
             )?))
         }
-        WorkbookFormat::Ods => {
-            let mut wb = match Ods::new(Cursor::new(bytes)) {
-                Ok(wb) => wb,
-                Err(calamine::OdsError::Password) => {
-                    return Ok(ParseOutcome::Invalid(
-                        SpreadsheetInvalidReason::PasswordProtected,
-                    ));
-                }
-                Err(_) => return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted)),
-            };
-            let sheet_selection = select_sheet(wb.sheet_names(), options.sheet.as_deref());
-            let Some((sheets, total_sheets, sheets_truncated, active_sheet, active_sheet_index)) =
-                sheet_selection
-            else {
-                return Ok(ParseOutcome::Ready(empty_workbook_preview(
-                    version,
-                    file_bytes,
-                    options.row_offset,
-                )));
-            };
-            let range = match wb.worksheet_range(&active_sheet) {
-                Ok(r) => r,
-                Err(calamine::OdsError::Password) => {
-                    return Ok(ParseOutcome::Invalid(
-                        SpreadsheetInvalidReason::PasswordProtected,
-                    ));
-                }
-                Err(_) => return Ok(ParseOutcome::Invalid(SpreadsheetInvalidReason::Corrupted)),
-            };
-            Ok(ParseOutcome::Ready(range_to_preview(
-                &range,
-                version,
-                file_bytes,
-                sheets,
-                total_sheets,
-                sheets_truncated,
-                active_sheet,
-                active_sheet_index,
-                options,
-                cancel,
-            )?))
-        }
+        WorkbookFormat::Ods => ods::parse_ods_streaming(bytes, version, options, cancel),
     }
 }
 
@@ -835,7 +1324,11 @@ fn select_sheet(
     ))
 }
 
-fn empty_workbook_preview(version: &str, file_bytes: u64, row_offset: u32) -> SpreadsheetPreview {
+pub(super) fn empty_workbook_preview(
+    version: &str,
+    file_bytes: u64,
+    row_offset: u32,
+) -> SpreadsheetPreview {
     SpreadsheetPreview {
         version: version.to_owned(),
         file_bytes,
@@ -891,10 +1384,12 @@ fn empty_sheet_preview(
     }
 }
 
-struct StreamingSheetAccumulator {
+pub(super) struct StreamingSheetAccumulator {
     row_offset: u32,
     row_end: u32,
     page_cells: BTreeMap<u32, Vec<(u32, String)>>,
+    row_json_bytes: BTreeMap<u32, usize>,
+    accumulated_bytes: usize,
     max_row_in_window: Option<u32>,
     max_col_in_window: Option<u32>,
     max_row_overall: Option<u32>,
@@ -903,7 +1398,7 @@ struct StreamingSheetAccumulator {
 }
 
 impl StreamingSheetAccumulator {
-    fn new(row_offset: u32, row_limit: u32) -> Self {
+    pub(super) fn new(row_offset: u32, row_limit: u32) -> Self {
         let row_end = row_offset
             .saturating_add(row_limit)
             .min(MAX_SPREADSHEET_ROWS);
@@ -911,6 +1406,8 @@ impl StreamingSheetAccumulator {
             row_offset,
             row_end,
             page_cells: BTreeMap::new(),
+            row_json_bytes: BTreeMap::new(),
+            accumulated_bytes: 0,
             max_row_in_window: None,
             max_col_in_window: None,
             max_row_overall: None,
@@ -919,42 +1416,164 @@ impl StreamingSheetAccumulator {
         }
     }
 
-    fn push_data_ref(&mut self, row: u32, col: u32, value: &DataRef<'_>) {
+    pub(super) fn push_data_ref(&mut self, row: u32, col: u32, value: &DataRef<'_>) {
         if matches!(value, DataRef::Empty) {
             return;
         }
         self.record_coords(row, col);
-        if row >= self.row_offset && row < self.row_end && col < MAX_SPREADSHEET_COLS {
-            let (formatted, truncated) = format_data_ref(value);
-            if truncated {
-                self.cells_truncated = true;
-            }
-            if !formatted.is_empty() {
-                self.page_cells
-                    .entry(row)
-                    .or_default()
-                    .push((col, formatted));
-            }
+        if !self.should_buffer_cell(row, col) {
+            return;
         }
+        let (formatted, truncated) = format_data_ref(value);
+        self.store_buffered_cell(row, col, formatted, truncated);
     }
 
-    fn push_data(&mut self, row: u32, col: u32, value: &Data) {
+    pub(super) fn push_data(&mut self, row: u32, col: u32, value: &Data) {
         if matches!(value, Data::Empty) {
             return;
         }
         self.record_coords(row, col);
-        if row >= self.row_offset && row < self.row_end && col < MAX_SPREADSHEET_COLS {
-            let (formatted, truncated) = format_data(value);
-            if truncated {
-                self.cells_truncated = true;
+        if !self.should_buffer_cell(row, col) {
+            return;
+        }
+        let (formatted, truncated) = format_data(value);
+        self.store_buffered_cell(row, col, formatted, truncated);
+    }
+
+    /// Record a repeated ODS cell block in O(1) for out-of-window bounds while capping
+    /// materialized cells to the intersection of the requested row window and byte budget.
+    pub(super) fn push_repeated_formatted(
+        &mut self,
+        row_start: u32,
+        row_repeat: u32,
+        col_start: u32,
+        col_repeat: u32,
+        raw: &str,
+    ) {
+        if row_repeat == 0 || col_repeat == 0 || raw.is_empty() {
+            return;
+        }
+        let row_last = row_start.saturating_add(row_repeat - 1);
+        let col_last = col_start.saturating_add(col_repeat - 1);
+        self.max_row_overall = Some(
+            self.max_row_overall
+                .map_or(row_last, |prev| prev.max(row_last)),
+        );
+        self.max_col_overall = Some(
+            self.max_col_overall
+                .map_or(col_last, |prev| prev.max(col_last)),
+        );
+        if row_start < MAX_SPREADSHEET_ROWS {
+            let max_in_r = row_last.min(MAX_SPREADSHEET_ROWS - 1);
+            self.max_row_in_window = Some(
+                self.max_row_in_window
+                    .map_or(max_in_r, |prev| prev.max(max_in_r)),
+            );
+        }
+        if col_start < MAX_SPREADSHEET_COLS {
+            let max_in_c = col_last.min(MAX_SPREADSHEET_COLS - 1);
+            self.max_col_in_window = Some(
+                self.max_col_in_window
+                    .map_or(max_in_c, |prev| prev.max(max_in_c)),
+            );
+        }
+
+        let vis_r_start = row_start.max(self.row_offset);
+        let vis_r_end = row_last.min(self.row_end.saturating_sub(1));
+        let vis_c_end = col_last.min(MAX_SPREADSHEET_COLS - 1);
+        if vis_r_start > vis_r_end
+            || col_start >= MAX_SPREADSHEET_COLS
+            || self.row_offset >= self.row_end
+        {
+            return;
+        }
+
+        let (formatted, truncated) = sanitize_and_truncate_cell(raw);
+        if formatted.is_empty() {
+            return;
+        }
+        for r in vis_r_start..=vis_r_end {
+            if !self.should_buffer_cell(r, col_start) {
+                break;
             }
-            if !formatted.is_empty() {
-                self.page_cells
-                    .entry(row)
-                    .or_default()
-                    .push((col, formatted));
+            for c in col_start..=vis_c_end {
+                if !self.should_buffer_cell(r, c) {
+                    break;
+                }
+                self.store_buffered_cell(r, c, formatted.clone(), truncated);
             }
         }
+    }
+
+    fn should_buffer_cell(&self, row: u32, col: u32) -> bool {
+        if row < self.row_offset || row >= self.row_end || col >= MAX_SPREADSHEET_COLS {
+            return false;
+        }
+        if self.accumulated_bytes < MAX_SPREADSHEET_ACCUMULATED_BYTES {
+            return true;
+        }
+        // Once the accumulation cap is reached, only accept cells for rows at or before the
+        // currently buffered tail (so out-of-order XML cannot drop earlier rows, while later
+        // rows stop allocating immediately).
+        self.page_cells
+            .keys()
+            .next_back()
+            .is_none_or(|&tail_row| row <= tail_row)
+    }
+
+    fn store_buffered_cell(&mut self, row: u32, col: u32, mut formatted: String, truncated: bool) {
+        if truncated {
+            self.cells_truncated = true;
+        }
+        if formatted.is_empty() {
+            return;
+        }
+
+        // Enforce hard per-row JSON byte cap so even a single 200-column row with heavy escaping
+        // can never exceed the WebSocket message limit.
+        let current_row_bytes = self.row_json_bytes.get(&row).copied().unwrap_or(0);
+        let base_overhead = (MAX_SPREADSHEET_COLS as usize) * 3 + 4;
+        let row_budget = MAX_SPREADSHEET_SINGLE_ROW_JSON_BYTES.saturating_sub(base_overhead);
+        let remaining_row = row_budget.saturating_sub(current_row_bytes);
+        let mut cell_json_bytes = json_escaped_len(&formatted);
+        if cell_json_bytes > remaining_row {
+            self.cells_truncated = true;
+            if remaining_row <= 8 {
+                return;
+            }
+            let (shortened, _) = truncate_to_json_byte_budget(&formatted, remaining_row);
+            if shortened.is_empty() {
+                return;
+            }
+            cell_json_bytes = json_escaped_len(&shortened);
+            formatted = shortened;
+        }
+
+        // If out-of-order XML inserts an earlier row when already at cap, evict trailing rows.
+        while self.accumulated_bytes.saturating_add(cell_json_bytes)
+            > MAX_SPREADSHEET_ACCUMULATED_BYTES
+        {
+            let Some(&tail_row) = self.page_cells.keys().next_back() else {
+                break;
+            };
+            if tail_row <= row {
+                if row > self.row_offset {
+                    return;
+                }
+                break;
+            }
+            self.page_cells.remove(&tail_row);
+            if let Some(freed) = self.row_json_bytes.remove(&tail_row) {
+                self.accumulated_bytes = self.accumulated_bytes.saturating_sub(freed);
+            }
+        }
+
+        *self.row_json_bytes.entry(row).or_insert(0) += cell_json_bytes;
+        self.accumulated_bytes = self.accumulated_bytes.saturating_add(cell_json_bytes);
+        self.page_cells
+            .entry(row)
+            .or_default()
+            .push((col, formatted));
     }
 
     fn record_coords(&mut self, row: u32, col: u32) {
@@ -969,7 +1588,7 @@ impl StreamingSheetAccumulator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish(
+    pub(super) fn finish(
         self,
         version: &str,
         file_bytes: u64,
@@ -1023,7 +1642,7 @@ impl StreamingSheetAccumulator {
                     for (col, val) in entries {
                         let c = *col as usize;
                         if c < col_count {
-                            row_bytes = row_bytes.saturating_add(val.len());
+                            row_bytes = row_bytes.saturating_add(json_escaped_len(val));
                             row_vec[c] = val.clone();
                         }
                     }
@@ -1081,7 +1700,7 @@ fn range_to_preview(
     let mut scanned = 0_u32;
     if let Some((start_row, start_col)) = range.start() {
         for (rel_r, rel_c, cell) in range.used_cells() {
-            if scanned & 0x0FFF == 0 {
+            if scanned & 0x03FF == 0 {
                 interrupted(cancel)?;
             }
             scanned = scanned.wrapping_add(1);
@@ -1099,6 +1718,47 @@ fn range_to_preview(
         active_sheet,
         active_sheet_index,
     ))
+}
+
+/// Exact serialized JSON string byte length including quotes and escape expansion.
+fn json_escaped_len(s: &str) -> usize {
+    let mut len = 2_usize;
+    for b in s.bytes() {
+        len += match b {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1F => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+fn truncate_to_json_byte_budget(s: &str, max_json_bytes: usize) -> (String, bool) {
+    let ellipsis_bytes = '…'.len_utf8();
+    if max_json_bytes <= 2 + ellipsis_bytes {
+        return (String::new(), true);
+    }
+    let limit = max_json_bytes - 2 - ellipsis_bytes;
+    let mut used = 0_usize;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let ch_bytes = if ch.is_ascii() {
+            match ch as u8 {
+                b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+                0x00..=0x1F => 6,
+                _ => 1,
+            }
+        } else {
+            ch.len_utf8()
+        };
+        if used + ch_bytes > limit {
+            out.push('…');
+            return (out, true);
+        }
+        used += ch_bytes;
+        out.push(ch);
+    }
+    (out, false)
 }
 
 /// Convert 0-based column index to Excel column label (0 -> A, 25 -> Z, 26 -> AA).
@@ -1301,7 +1961,7 @@ fn format_excel_datetime(dt: &ExcelDateTime) -> String {
     }
 }
 
-fn format_iso_datetime(raw: &str) -> String {
+pub(super) fn format_iso_datetime(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(date) = trimmed.strip_suffix("T00:00:00")
         && date.len() == 10

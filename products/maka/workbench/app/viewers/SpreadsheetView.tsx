@@ -72,39 +72,46 @@ export type SpreadsheetPageRequest = {
 const MAX_CACHED_PAGES = 16;
 
 function truncationMessage(data: SpreadsheetPreviewReady): string | null {
+  const parts: string[] = [];
   if (data.rowsTruncated && data.colsTruncated) {
-    return tr(
-      'Showing the first {rows} rows and {cols} columns ({omittedRows} rows and {omittedCols} columns omitted).',
-      {
+    parts.push(
+      tr(
+        'Showing the first {rows} rows and {cols} columns ({omittedRows} rows and {omittedCols} columns omitted).',
+        {
+          rows: formatCount(data.totalRows),
+          cols: formatCount(data.totalCols),
+          omittedRows: formatCount(data.omittedRows),
+          omittedCols: formatCount(data.omittedCols),
+        },
+      ),
+    );
+  } else if (data.rowsTruncated) {
+    parts.push(
+      tr('Showing the first {rows} rows ({omitted} more omitted).', {
         rows: formatCount(data.totalRows),
+        omitted: formatCount(data.omittedRows),
+      }),
+    );
+  } else if (data.colsTruncated) {
+    parts.push(
+      tr('Showing the first {cols} columns ({omitted} more omitted).', {
         cols: formatCount(data.totalCols),
-        omittedRows: formatCount(data.omittedRows),
-        omittedCols: formatCount(data.omittedCols),
-      },
+        omitted: formatCount(data.omittedCols),
+      }),
     );
   }
-  if (data.rowsTruncated) {
-    return tr('Showing the first {rows} rows ({omitted} more omitted).', {
-      rows: formatCount(data.totalRows),
-      omitted: formatCount(data.omittedRows),
-    });
-  }
-  if (data.colsTruncated) {
-    return tr('Showing the first {cols} columns ({omitted} more omitted).', {
-      cols: formatCount(data.totalCols),
-      omitted: formatCount(data.omittedCols),
-    });
-  }
   if (data.cellsTruncated) {
-    return tr('Some cells exceeded the preview length limit and were shortened.');
+    parts.push(tr('Some cells exceeded the preview length limit and were shortened.'));
   }
   if (data.sheetsTruncated) {
-    return tr('Showing the first {shown} of {total} sheets.', {
-      shown: formatCount(data.sheets.length),
-      total: formatCount(data.totalSheets),
-    });
+    parts.push(
+      tr('Showing the first {shown} of {total} sheets.', {
+        shown: formatCount(data.sheets.length),
+        total: formatCount(data.totalSheets),
+      }),
+    );
   }
-  return null;
+  return parts.length > 0 ? parts.join(' ') : null;
 }
 
 export function SpreadsheetView(props: {
@@ -125,8 +132,10 @@ export function SpreadsheetView(props: {
   let lastVersion = untracked(props.initial).version;
   let inFlightKey: string | null = null;
   const pageCache = new Map<string, SpreadsheetPreviewReady>();
+  const columnCache = new Map<string, DataTableColumn[]>();
 
   const cacheKey = (sheet: string, offset: number) => `${sheet}\0${offset}`;
+  const columnCacheKey = (version: string, sheet: string) => `${version}\0${sheet}`;
   const rememberPage = (preview: SpreadsheetPreviewReady) => {
     const key = cacheKey(preview.activeSheet, preview.rowOffset);
     if (pageCache.has(key)) pageCache.delete(key);
@@ -152,6 +161,9 @@ export function SpreadsheetView(props: {
     const key = cacheKey(sheet, rowOffset);
     const cached = pageCache.get(key);
     if (cached && cached.version === expectedVersion) {
+      // Invalidate any slower in-flight RPC so it cannot overwrite this cached sheet/page.
+      requestSeq += 1;
+      inFlightKey = null;
       pageError.set('');
       pendingSheet.set(null);
       loadingKind.set('none');
@@ -206,6 +218,7 @@ export function SpreadsheetView(props: {
     requestSeq += 1;
     inFlightKey = null;
     pageCache.clear();
+    columnCache.clear();
     rememberPage(next);
     pageError.set('');
     pendingSheet.set(null);
@@ -228,6 +241,8 @@ export function SpreadsheetView(props: {
   };
 
   const handleVisibleRowsChange = (range: DataTableRange) => {
+    // Ignore scroll pagination from the outgoing sheet while a sheet switch is in flight.
+    if (pendingSheet() !== null) return;
     const current = active();
     if (current.totalRows <= 0) return;
     const loadedStart = current.rowOffset;
@@ -258,28 +273,41 @@ export function SpreadsheetView(props: {
     fetchPage(current.activeSheet, nextOffset, 'rows', current.version);
   };
 
-  const columns = computed<DataTableColumn[]>(() => {
-    const data = active();
-    return data.headers.map((title, index) => {
-      const numeric = isSpreadsheetNumericColumn(data.rows, index);
-      return {
-        key: `c${index}`,
-        title,
-        align: numeric ? 'end' : 'start',
-        width: 120,
-        minWidth: 56,
-        maxWidth: 420,
-        fitPadding: 16,
-        autoFit: true,
-        grow: numeric ? 0 : 1,
-        resizable: true,
-        movable: true,
-        selectable: true,
-      };
-    });
-  });
+  const columns = computed<DataTableColumn[]>(
+    () => {
+      const data = active();
+      const key = columnCacheKey(data.version, data.activeSheet);
+      const cached = columnCache.get(key);
+      if (cached && cached.length === data.headers.length) {
+        return cached;
+      }
+      const sampleRows =
+        data.rowOffset === 0
+          ? data.rows
+          : (pageCache.get(cacheKey(data.activeSheet, 0))?.rows ?? data.rows);
+      const built = data.headers.map((title, index) => {
+        const numeric = isSpreadsheetNumericColumn(sampleRows, index);
+        return {
+          key: `c${index}`,
+          title,
+          align: numeric ? ('end' as const) : ('start' as const),
+          width: 120,
+          minWidth: 56,
+          maxWidth: 420,
+          fitPadding: 16,
+          autoFit: true,
+          grow: numeric ? 0 : 1,
+          resizable: true,
+          movable: true,
+          selectable: true,
+        };
+      });
+      columnCache.set(key, built);
+      return built;
+    },
+    { equals: (left, right) => left === right },
+  );
 
-  const selectedSheetName = () => pendingSheet() ?? active().activeSheet;
   const hasNoSheets = () => active().sheets.length === 0;
   const isSheetEmpty = () => {
     const data = active();
@@ -377,10 +405,16 @@ export function SpreadsheetView(props: {
               style={{ flex: 1, minWidth: 0 }}
             >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <Each of={active().sheets} key={(sheet) => sheet}>
-                  {(sheet) => {
-                    const name = () => sheet();
-                    const isSelected = () => selectedSheetName() === name();
+                <Each
+                  of={active().sheets.map((name, index) => ({ name, index }))}
+                  key={(item) => `${item.index}\0${item.name}`}
+                >
+                  {(item) => {
+                    const name = () => item().name;
+                    const isSelected = () =>
+                      pendingSheet() !== null
+                        ? pendingSheet() === name()
+                        : active().activeSheetIndex === item().index;
                     return (
                       <Button
                         accessibilityLabel={name()}
