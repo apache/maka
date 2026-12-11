@@ -29,7 +29,7 @@ import { MarkdownImageView } from './MarkdownImage';
 import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
 import { SourceText } from './SourceText';
-import { createTextViewLinkContextMenu } from './LinkContextMenu';
+import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
@@ -173,7 +173,6 @@ export function MarkdownBody(props: {
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
   const blockGap = props.compact ? 6 : 16;
 
-  const linkMenu = createTextViewLinkContextMenu({ selection: props.selection });
   const ownsSelection = props.selectable !== false;
   const body = (
     <View
@@ -281,8 +280,10 @@ export function MarkdownBody(props: {
                       labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
                       onScrollIntent={props.userScroll}
                       onParseError={({ reason }) => failure.set(reason)}
-                      contextMenu={linkMenu.items()}
-                      onContextMenuSelect={linkMenu.onSelect}
+                      contextMenu={textViewLinkContextMenu({ selection: props.selection })}
+                      onContextMenuSelect={(event) =>
+                        handleTextViewLinkContextMenuSelect(event, { selection: props.selection })
+                      }
                       onLinkPress={(event) => {
                         const owns = makeLinkGuard();
                         const target = event.target;

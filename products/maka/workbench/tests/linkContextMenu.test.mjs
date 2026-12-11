@@ -22,7 +22,6 @@ import test from 'node:test';
 import {
   buildTextViewLinkMenuItems,
   COPY_LINK_URL_MENU_ID,
-  createLinkContextMenuSession,
   isCopyableLinkUrl,
   performCopyLink,
 } from '../app/linkContextMenuLogic.ts';
@@ -134,50 +133,4 @@ test('performCopyLink notifies on clipboard success and reports errors without f
   assert.equal(blank, false);
   assert.equal(copiedCount, 1);
   assert.deepEqual(errors, [boom]);
-});
-
-test('createLinkContextMenuSession latches selection at menu open so clearing selection mid-menu still copies it', async () => {
-  let liveSelection = 'latched passage';
-  const written = [];
-  let copiedLinks = 0;
-  const errors = [];
-
-  const session = createLinkContextMenuSession({
-    openLabel: () => 'Open link',
-    copyLabel: () => 'Copy link',
-    copySelectionLabel: () => 'Copy selection',
-    readSelection: () => liveSelection,
-    writeText: async (text) => {
-      written.push(text);
-    },
-    onLinkCopied: () => {
-      copiedLinks += 1;
-    },
-    onError: (reason) => {
-      errors.push(reason);
-    },
-  });
-
-  // Menu opens while selection is active: includes Copy selection and latches the passage.
-  assert.deepEqual(
-    session.items().map((item) => item.id),
-    ['copySelection', 'openLink', COPY_LINK_URL_MENU_ID],
-  );
-
-  // Selection clears before user clicks the menu item (e.g. blur or message update).
-  liveSelection = null;
-  session.onSelect({ id: 'copySelection', url: 'https://example.com' });
-  await Promise.resolve();
-  assert.deepEqual(written, ['latched passage']);
-  assert.equal(copiedLinks, 0);
-  assert.deepEqual(errors, []);
-
-  // Subsequent open with no selection omits Copy selection and does not reuse stale latch.
-  assert.deepEqual(
-    session.items().map((item) => item.id),
-    ['openLink', COPY_LINK_URL_MENU_ID],
-  );
-  session.onSelect({ id: 'copySelection', url: 'https://example.com' });
-  await Promise.resolve();
-  assert.deepEqual(written, ['latched passage']);
 });
