@@ -93,8 +93,9 @@ use windows::{
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Imaging::{
-                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
-                IWICImagingFactory, WICBitmapInterpolationModeFant, WICConvertBitmapSource,
+                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA,
+                GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+                WICBitmapInterpolationModeFant, WICConvertBitmapSource,
                 WICDecodeMetadataCacheOnDemand,
             },
         },
@@ -515,6 +516,38 @@ fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
                 data,
             };
             Ok(Picture::still(pixels, Natural::Pixels(w, h)))
+        }
+    })
+}
+
+/// Decodes the first frame of an encoded image with WIC into straight 32-bit
+/// top-down BGRA pixels without downscaling.
+pub(crate) fn decode_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    WIC.with(|wic| {
+        let wic = wic.as_ref()?;
+        // SAFETY: COM calls on live objects of this thread; `bytes` outlives
+        // the stream and decoder created here.
+        unsafe {
+            let stream = wic.CreateStream().ok()?;
+            stream.InitializeFromMemory(bytes).ok()?;
+            let decoder = wic
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            let source: IWICBitmapSource =
+                WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame).ok()?;
+            let (mut w, mut h) = (0, 0);
+            source.GetSize(&mut w, &mut h).ok()?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let stride = w.checked_mul(4)?;
+            let len = (stride as usize).checked_mul(h as usize)?;
+            let mut data = vec![0u8; len];
+            source
+                .CopyPixels(std::ptr::null(), stride, &mut data)
+                .ok()?;
+            Some((w, h, data))
         }
     })
 }
