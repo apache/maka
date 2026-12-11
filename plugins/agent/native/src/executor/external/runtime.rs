@@ -391,13 +391,11 @@ pub(super) async fn resolve<'a>(config: &'a NativeCommand, cwd: &str) -> Resolut
         add_candidates(std::path::Path::new(cwd).join(executable));
     } else {
         #[cfg(windows)]
-        let configured_path = config.env.get("PATH").or_else(|| {
-            config
-                .env
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-                .map(|(_, value)| value)
-        });
+        let configured_path = config
+            .env
+            .iter()
+            .rfind(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value);
         #[cfg(not(windows))]
         let configured_path = config.env.get("PATH");
         let Some(search) = configured_path
@@ -1659,6 +1657,16 @@ mod tests {
 
         let tool = command("tool", path_env.clone());
         let resolved = resolve(&tool, cwd).await.require().unwrap();
+        assert_eq!(resolved.executable, bin.join("tool.exe"));
+
+        let empty_dir = dir.path().join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let last_wins_env = BTreeMap::from([
+            ("PATH".to_owned(), empty_dir.to_str().unwrap().to_owned()),
+            ("Path".to_owned(), bin.to_str().unwrap().to_owned()),
+        ]);
+        let last_wins = command("tool", last_wins_env);
+        let resolved = resolve(&last_wins, cwd).await.require().unwrap();
         assert_eq!(resolved.executable, bin.join("tool.exe"));
 
         let dotted = command("agent.v2", path_env.clone());
