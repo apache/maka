@@ -2325,31 +2325,24 @@ pub(crate) fn set_clipboard_item(text: &str, html: Option<&str>) -> bool {
 const CLIPBOARD_OPEN_ATTEMPTS: usize = 6;
 /// Delay between `OpenClipboard` retry attempts (at most ~25 ms total).
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(5);
-
-fn retry_open_clipboard(
-    attempts: usize,
-    delay: Duration,
-    mut try_open: impl FnMut() -> bool,
-) -> bool {
-    for attempt in 0..attempts {
-        if try_open() {
-            return true;
-        }
-        if attempt + 1 < attempts && !delay.is_zero() {
-            std::thread::sleep(delay);
-        }
-    }
-    false
-}
+/// Maximum uncompressed 32bpp `CF_DIB` pixel buffer (256 MiB, aligned with
+/// `image.rs` so tall exports succeed while crafted PNG headers return `None`).
+const MAX_CLIPBOARD_DIB_BYTES: usize = 256 * 1024 * 1024;
 
 /// Opens the system clipboard with bounded retries to survive transient locks
 /// held by clipboard managers or other processes.
 fn open_clipboard() -> bool {
     use windows::Win32::System::DataExchange::OpenClipboard;
-    retry_open_clipboard(CLIPBOARD_OPEN_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || {
+    for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
         // SAFETY: opens the process clipboard without tying it to an HWND.
-        unsafe { OpenClipboard(None).is_ok() }
-    })
+        if unsafe { OpenClipboard(None).is_ok() } {
+            return true;
+        }
+        if attempt + 1 < CLIPBOARD_OPEN_ATTEMPTS {
+            std::thread::sleep(CLIPBOARD_RETRY_DELAY);
+        }
+    }
+    false
 }
 
 /// Puts `text` on the clipboard (Unicode text).
@@ -2490,41 +2483,107 @@ fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
     set_clipboard_formats(&[(format, bytes)])
 }
 
-/// Converts top-down 32-bit BGRA pixels into a packed bottom-up `CF_DIB`
-/// (`BITMAPINFOHEADER` + BGRA rows) accepted by standard Windows paste targets.
-fn bgra_to_dib(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let width_i32 = i32::try_from(width).ok()?;
-    let height_i32 = i32::try_from(height).ok()?;
-    let row_bytes = (width as usize).checked_mul(4)?;
-    let image_bytes = row_bytes.checked_mul(height as usize)?;
-    if pixels.len() != image_bytes {
-        return None;
-    }
-    let image_size = u32::try_from(image_bytes).ok()?;
-    let total = 40usize.checked_add(image_bytes)?;
-    let _ = u32::try_from(14usize.checked_add(total)?).ok()?;
-    let mut dib = Vec::with_capacity(total);
+fn write_dib_header(dib: &mut Vec<u8>, width: i32, height: i32, image_size: u32) {
     dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
-    dib.extend_from_slice(&width_i32.to_le_bytes()); // biWidth
-    dib.extend_from_slice(&height_i32.to_le_bytes()); // biHeight (bottom-up)
+    dib.extend_from_slice(&width.to_le_bytes()); // biWidth
+    dib.extend_from_slice(&height.to_le_bytes()); // biHeight (bottom-up)
     dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
     dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
     dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
     dib.extend_from_slice(&image_size.to_le_bytes()); // biSizeImage
     dib.extend_from_slice(&[0u8; 16]); // pels/meter, clrUsed, clrImportant
-    for row in pixels.chunks_exact(row_bytes).rev() {
-        dib.extend_from_slice(row);
-    }
-    Some(dib)
 }
 
-/// Decodes PNG bytes into a packed `CF_DIB` payload.
+/// Composites premultiplied top-down BGRA pixels over white (since 32-bit
+/// `BI_RGB` `CF_DIB` ignores alpha in legacy GDI targets) and flips rows
+/// in place to bottom-up order.
+fn finalize_pbgra_dib_pixels(pixels: &mut [u8], row_bytes: usize) {
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3];
+        if a < 255 {
+            let bg = 255 - a;
+            px[0] = px[0].saturating_add(bg);
+            px[1] = px[1].saturating_add(bg);
+            px[2] = px[2].saturating_add(bg);
+            px[3] = 255;
+        }
+    }
+    let height = pixels.len() / row_bytes;
+    for y in 0..height / 2 {
+        let top = y * row_bytes;
+        let bottom = (height - 1 - y) * row_bytes;
+        let (head, tail) = pixels.split_at_mut(bottom);
+        head[top..top + row_bytes].swap_with_slice(&mut tail[..row_bytes]);
+    }
+}
+
+/// Decodes PNG bytes into a packed bottom-up 32-bit `CF_DIB` payload using a
+/// local WIC factory so UI/caller threads never retain TLS COM objects across
+/// `OleUninitialize` or alter their COM apartment.
 fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
-    let (w, h, pixels) = crate::image::decode_bgra(png)?;
-    bgra_to_dib(w, h, &pixels)
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    // SAFETY: initializes COM on this thread when needed; balanced below if
+    // it succeeded (`S_OK` or `S_FALSE`), after all local COM objects drop.
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let dib = decode_png_to_dib(png);
+    if com {
+        // SAFETY: every COM object created in `decode_png_to_dib` is dropped.
+        unsafe { CoUninitialize() };
+    }
+    dib
+}
+
+fn dib_buffer_layout(w: u32, h: u32) -> Option<(i32, i32, u32, u32, usize)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let width_i32 = i32::try_from(w).ok()?;
+    let height_i32 = i32::try_from(h).ok()?;
+    let stride = w.checked_mul(4)?;
+    let image_bytes = (stride as usize).checked_mul(h as usize)?;
+    if image_bytes > MAX_CLIPBOARD_DIB_BYTES {
+        return None;
+    }
+    let image_size = u32::try_from(image_bytes).ok()?;
+    let total = 40usize.checked_add(image_bytes)?;
+    let _ = u32::try_from(14usize.checked_add(total)?).ok()?;
+    Some((width_i32, height_i32, stride, image_size, total))
+}
+
+fn decode_png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Graphics::Imaging::{
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
+            IWICImagingFactory, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+        },
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    };
+    // SAFETY: COM is initialized on this thread; `png` outlives the WIC stream
+    // and decoder, and all COM objects drop before returning.
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(png).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let source: IWICBitmapSource =
+            WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
+        let (mut w, mut h) = (0, 0);
+        source.GetSize(&mut w, &mut h).ok()?;
+        let (width_i32, height_i32, stride, image_size, total) = dib_buffer_layout(w, h)?;
+        let mut dib = Vec::new();
+        dib.try_reserve_exact(total).ok()?;
+        write_dib_header(&mut dib, width_i32, height_i32, image_size);
+        dib.resize(total, 0);
+        source
+            .CopyPixels(std::ptr::null(), stride, &mut dib[40..])
+            .ok()?;
+        finalize_pbgra_dib_pixels(&mut dib[40..], stride as usize);
+        Some(dib)
+    }
 }
 
 /// Puts a PNG image on the clipboard in both `"PNG"` and `CF_DIB` formats so
@@ -3080,19 +3139,22 @@ mod tests {
     }
 
     #[test]
-    fn bgra_to_dib_builds_bottom_up_dib_and_round_trips_as_bmp() {
-        // 2x2 top-down BGRA: top row red/green, bottom row blue/white.
+    fn finalize_pbgra_dib_composites_alpha_over_white_and_flips_bottom_up() {
+        // 2x2 top-down premultiplied BGRA:
+        // top row: opaque red, 50% red (premultiplied);
+        // bottom row: fully transparent, opaque blue.
         let top_left = [0, 0, 255, 255];
-        let top_right = [0, 255, 0, 255];
-        let bottom_left = [255, 0, 0, 255];
-        let bottom_right = [255, 255, 255, 255];
-        let mut pixels = Vec::new();
-        pixels.extend_from_slice(&top_left);
-        pixels.extend_from_slice(&top_right);
-        pixels.extend_from_slice(&bottom_left);
-        pixels.extend_from_slice(&bottom_right);
+        let top_right = [0, 0, 128, 128];
+        let bottom_left = [0, 0, 0, 0];
+        let bottom_right = [255, 0, 0, 255];
+        let mut dib = Vec::with_capacity(40 + 16);
+        write_dib_header(&mut dib, 2, 2, 16);
+        dib.extend_from_slice(&top_left);
+        dib.extend_from_slice(&top_right);
+        dib.extend_from_slice(&bottom_left);
+        dib.extend_from_slice(&bottom_right);
+        finalize_pbgra_dib_pixels(&mut dib[40..], 8);
 
-        let dib = bgra_to_dib(2, 2, &pixels).expect("valid 2x2 DIB");
         assert_eq!(dib.len(), 40 + 16);
         assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
         assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
@@ -3100,20 +3162,25 @@ mod tests {
         assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
         assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
         assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16);
-        // Bottom row must come first in the packed bottom-up DIB.
-        assert_eq!(&dib[40..44], &bottom_left);
-        assert_eq!(&dib[44..48], &bottom_right);
-        assert_eq!(&dib[48..52], &top_left);
-        assert_eq!(&dib[52..56], &top_right);
+        // Bottom row first; transparent becomes white, 50% red blends over white.
+        assert_eq!(&dib[40..44], &[255, 255, 255, 255]);
+        assert_eq!(&dib[44..48], &[255, 0, 0, 255]);
+        assert_eq!(&dib[48..52], &[0, 0, 255, 255]);
+        assert_eq!(&dib[52..56], &[127, 127, 255, 255]);
 
         let bmp = bmp_file(&dib).expect("wrapped BMP file");
         let sniffed = clipboard::Image::sniff(&bmp).expect("recognized BMP");
         assert_eq!(sniffed.mime, "image/bmp");
         assert_eq!((sniffed.width, sniffed.height), (2, 2));
+
+        // Tall valid exports fit under the 256 MiB cap; crafted huge headers do not.
+        assert!(dib_buffer_layout(1440, 16_000).is_some());
+        assert!(dib_buffer_layout(65_535, 65_535).is_none());
+        assert!(dib_buffer_layout(0, 10).is_none());
     }
 
     #[test]
-    fn png_to_dib_decodes_png_via_wic() {
+    fn png_to_dib_decodes_opaque_and_transparent_pngs_without_poisoning_com() {
         // Minimal valid 1x1 opaque red PNG.
         const RED_1X1_PNG: &[u8] = &[
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
@@ -3122,26 +3189,38 @@ mod tests {
             0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
             0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
-        let dib = png_to_dib(RED_1X1_PNG).expect("WIC decoded 1x1 PNG to DIB");
-        assert_eq!(dib.len(), 44);
-        assert_eq!(&dib[40..44], &[0, 0, 255, 255]);
-        assert!(png_to_dib(b"not a png").is_none());
-    }
+        // Minimal valid 1x1 fully transparent RGBA PNG.
+        const TRANSPARENT_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
 
-    #[test]
-    fn retry_open_clipboard_absorbs_transient_contention_with_bound() {
-        let mut calls = 0;
-        assert!(retry_open_clipboard(6, Duration::ZERO, || {
-            calls += 1;
-            calls == 3
-        }));
-        assert_eq!(calls, 3);
+        // Run on a fresh uninitialized thread and confirm STA `OleInitialize`
+        // still succeeds afterward (COM apartment was not poisoned to MTA).
+        std::thread::spawn(|| {
+            let red = png_to_dib(RED_1X1_PNG).expect("opaque red PNG");
+            assert_eq!(red.len(), 44);
+            assert_eq!(&red[40..44], &[0, 0, 255, 255]);
 
-        let mut failed_calls = 0;
-        assert!(!retry_open_clipboard(6, Duration::ZERO, || {
-            failed_calls += 1;
-            false
-        }));
-        assert_eq!(failed_calls, 6);
+            let transparent = png_to_dib(TRANSPARENT_1X1_PNG).expect("transparent PNG");
+            assert_eq!(transparent.len(), 44);
+            assert_eq!(&transparent[40..44], &[255, 255, 255, 255]);
+
+            assert!(png_to_dib(b"not a png").is_none());
+
+            // SAFETY: fresh thread with balanced uninitialization.
+            let ole = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+            assert!(
+                ole.is_ok(),
+                "png_to_dib must not poison thread COM apartment: {ole:?}"
+            );
+            // SAFETY: matches successful `OleInitialize` above.
+            unsafe { windows::Win32::System::Ole::OleUninitialize() };
+        })
+        .join()
+        .expect("worker thread completed");
     }
 }
