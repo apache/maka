@@ -142,5 +142,8 @@
   "title.Web search": "网页搜索",
   "title.WeChat iLink": "微信 iLink",
   "title.Write note": "写入笔记",
-  "title.Your persistent Bot conversation, created on first use": "常驻的 Bot 对话，首次使用时创建"
+  "title.Your persistent Bot conversation, created on first use": "常驻的 Bot 对话，首次使用时创建",
+  "pkg.maka.channel.dingtalk.description": "通过 Stream 模式连接钉钉机器人，支持消息收发与发送者配对审批。",
+  "pkg.maka.channel.dingtalk.displayName": "钉钉",
+  "title.DingTalk": "钉钉"
 }

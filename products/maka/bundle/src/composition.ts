@@ -48,6 +48,7 @@ export const packageNames = [
   'channel-wechat',
   'channel-telegram',
   'channel-feishu',
+  'channel-dingtalk',
   'screenshot',
   'symbols',
   'dictation',
@@ -92,6 +93,7 @@ export const instanceNames = [
   'channel-wechat-ui',
   'channel-telegram-ui',
   'channel-feishu-ui',
+  'channel-dingtalk-ui',
   'screenshot-ui',
   'symbols-ui',
   'dictation-ui',
@@ -173,6 +175,7 @@ const defaultUi = {
   'channel-wechat-ui': { package: 'channel-wechat', views: {} },
   'channel-telegram-ui': { package: 'channel-telegram', views: {} },
   'channel-feishu-ui': { package: 'channel-feishu', views: {} },
+  'channel-dingtalk-ui': { package: 'channel-dingtalk', views: {} },
   'screenshot-ui': { package: 'screenshot', views: {} },
   'symbols-ui': { package: 'symbols', views: {} },
   'dictation-ui': { package: 'dictation', views: {} },
@@ -302,6 +305,13 @@ function settingsComposition(configuration: CompositionConfiguration) {
           channelRuntime: [local('settings', 'ChannelRuntime')],
         },
       ),
+      'channel-dingtalk': node(
+        'channel-dingtalk',
+        {},
+        {
+          channelRuntime: [local('settings', 'ChannelRuntime')],
+        },
+      ),
       'settings-authentication': node('settings-authentication'),
       'settings-setup': node('settings-setup'),
       receipts: node('receipts'),
@@ -408,6 +418,10 @@ export function composition(configuration: CompositionConfiguration): Applicatio
   source.host.instances['channel-feishu-ui']!.bindings = {
     ...selectUiBindings(bindings, ['settings']),
     feishu: [{ kind: 'instance' as const, path: ['channel-feishu'], export: 'feishu' }],
+  };
+  source.host.instances['channel-dingtalk-ui']!.bindings = {
+    ...selectUiBindings(bindings, ['settings']),
+    dingtalk: [{ kind: 'instance' as const, path: ['channel-dingtalk'], export: 'dingtalk' }],
   };
   return source;
 }

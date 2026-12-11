@@ -142,5 +142,8 @@
   "title.Web search": "Поиск в интернете",
   "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "Записать заметку",
-  "title.Your persistent Bot conversation, created on first use": "Ваш постоянный диалог с Bot, создаваемый при первом использовании"
+  "title.Your persistent Bot conversation, created on first use": "Ваш постоянный диалог с Bot, создаваемый при первом использовании",
+  "pkg.maka.channel.dingtalk.description": "Подключает ботов DingTalk через Stream Mode для обмена сообщениями и одобрения отправителей.",
+  "pkg.maka.channel.dingtalk.displayName": "DingTalk",
+  "title.DingTalk": "DingTalk"
 }
