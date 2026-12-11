@@ -22,9 +22,10 @@ use std::{ffi::CStr, io, mem::size_of};
 
 pub(super) fn capture(pid: u32) -> io::Result<ProcessIdentity> {
     let origin = boot_session()?;
+    let host = host_uuid();
     let first = start(pid)?;
     let second = start(pid)?;
-    if first != second || boot_session()? != origin {
+    if first != second || boot_session()? != origin || host_uuid() != host {
         return Err(unobservable(
             "process or boot origin changed during capture",
         ));
@@ -33,6 +34,7 @@ pub(super) fn capture(pid: u32) -> io::Result<ProcessIdentity> {
         pid,
         instance: Instance::MacOs {
             boot_session_uuid: origin,
+            host_uuid: host,
             start_seconds: first.0,
             start_microseconds: first.1,
         },
@@ -42,13 +44,21 @@ pub(super) fn capture(pid: u32) -> io::Result<ProcessIdentity> {
 pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
     let Instance::MacOs {
         boot_session_uuid,
+        host_uuid: expected_host,
         start_seconds,
         start_microseconds,
     } = &identity.instance
     else {
         return Err(unobservable("process identity belongs to another platform"));
     };
-    if boot_session()? != *boot_session_uuid {
+    let current_boot = boot_session()?;
+    if current_boot != *boot_session_uuid {
+        if expected_host.is_some() && host_uuid() == *expected_host {
+            if boot_session()? != current_boot || host_uuid() != *expected_host {
+                return Err(unobservable("boot origin changed during observation"));
+            }
+            return Ok(Status::Gone);
+        }
         return Err(unobservable(
             "process identity belongs to another boot origin",
         ));
@@ -138,4 +148,21 @@ fn boot_session() -> io::Result<String> {
         })
         .ok_or_else(|| unobservable("invalid kernel boot session UUID"))?;
     Ok(value.to_owned())
+}
+
+fn host_uuid() -> Option<String> {
+    unsafe extern "C" {
+        fn gethostuuid(id: *mut u8, wait: *const libc::timespec) -> libc::c_int;
+    }
+    let mut id = [0u8; 16];
+    let wait = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `id` is a valid 16-byte writable buffer and `wait` points to a valid initialized timespec.
+    if unsafe { gethostuuid(id.as_mut_ptr(), &wait) } != 0 {
+        return None;
+    }
+    let uuid = uuid::Uuid::from_bytes(id);
+    (!uuid.is_nil()).then(|| uuid.to_string())
 }

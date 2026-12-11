@@ -451,3 +451,130 @@ impl Drop for PreparedCell {
 fn owner_lost() -> CellAbort {
     CellAbort::VmCleanupUnconfirmed("prepared VM owner ended without cleanup confirmation".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mutate_reboot_fields(binding: &mut VmBinding) -> (bool, Vec<VmBinding>) {
+        let mut rebooted = binding.descriptor.clone();
+        let instance = &mut rebooted["process"]["instance"];
+        let mut invalid_cases = Vec::new();
+
+        match instance["platform"].as_str() {
+            Some("linux") => {
+                instance["origin"]["bootId"] =
+                    serde_json::json!("00000000-0000-0000-0000-000000000001");
+                let has_host = instance["origin"].get("host").is_some();
+
+                let mut no_host = rebooted.clone();
+                no_host["process"]["instance"]["origin"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("host");
+                invalid_cases.push(VmBinding {
+                    descriptor: no_host,
+                    ..binding.clone()
+                });
+
+                if has_host {
+                    let mut foreign = rebooted.clone();
+                    foreign["process"]["instance"]["origin"]["host"]["volumeId"] =
+                        serde_json::json!("fsid:000f423f:000d9038");
+                    invalid_cases.push(VmBinding {
+                        descriptor: foreign,
+                        ..binding.clone()
+                    });
+                }
+
+                binding.descriptor = rebooted;
+                (has_host, invalid_cases)
+            }
+            Some("macOs") => {
+                instance["boot_session_uuid"] =
+                    serde_json::json!("00000000-0000-0000-0000-000000000001");
+                let has_host = instance.get("host_uuid").is_some();
+                assert!(has_host, "macOS host_uuid must be captured");
+
+                let mut no_host = rebooted.clone();
+                no_host["process"]["instance"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("host_uuid");
+                invalid_cases.push(VmBinding {
+                    descriptor: no_host,
+                    ..binding.clone()
+                });
+
+                let mut foreign = rebooted.clone();
+                foreign["process"]["instance"]["host_uuid"] =
+                    serde_json::json!("ffffffff-ffff-4fff-8fff-ffffffffffff");
+                invalid_cases.push(VmBinding {
+                    descriptor: foreign,
+                    ..binding.clone()
+                });
+
+                binding.descriptor = rebooted;
+                (has_host, invalid_cases)
+            }
+            Some("windows") => {
+                let first = &mut instance["boot_identifier"][0];
+                *first = serde_json::json!(first.as_u64().unwrap() ^ 1);
+                let has_host = instance.get("machine_guid").is_some();
+                assert!(has_host, "Windows machine_guid must be captured");
+
+                let mut no_host = rebooted.clone();
+                no_host["process"]["instance"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("machine_guid");
+                invalid_cases.push(VmBinding {
+                    descriptor: no_host,
+                    ..binding.clone()
+                });
+
+                let mut foreign = rebooted.clone();
+                foreign["process"]["instance"]["machine_guid"] =
+                    serde_json::json!("ffffffff-ffff-4fff-8fff-ffffffffffff");
+                invalid_cases.push(VmBinding {
+                    descriptor: foreign,
+                    ..binding.clone()
+                });
+
+                binding.descriptor = rebooted;
+                (has_host, invalid_cases)
+            }
+            other => panic!("unexpected platform {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn javascript_and_python_vm_bindings_recover_only_on_same_host_reboot() {
+        let bindings = [
+            VmBinding::javascript_host().expect("javascript_host binding"),
+            VmBinding::python_child(std::process::id(), Uuid::new_v4())
+                .expect("python_child binding"),
+        ];
+
+        for mut binding in bindings {
+            assert!(matches!(
+                observe_binding(&binding).await,
+                RuntimeVmObservation::Alive
+            ));
+
+            let (has_host, invalid_cases) = mutate_reboot_fields(&mut binding);
+            if has_host {
+                assert!(matches!(
+                    observe_binding(&binding).await,
+                    RuntimeVmObservation::Gone(proof) if proof.binding() == &binding
+                ));
+            }
+            for invalid in invalid_cases {
+                assert!(matches!(
+                    observe_binding(&invalid).await,
+                    RuntimeVmObservation::Unobservable { .. }
+                ));
+            }
+        }
+    }
+}

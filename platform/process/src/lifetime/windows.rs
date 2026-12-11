@@ -22,21 +22,29 @@ use std::{
     io,
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT},
-    System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        WaitForSingleObject,
+    Foundation::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::{
+        Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_SZ, RegCloseKey,
+            RegOpenKeyExW, RegQueryValueExW,
+        },
+        Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        },
     },
 };
 
 pub(super) fn capture(pid: u32) -> io::Result<ProcessIdentity> {
     let origin = boot_identifier()?;
+    let guid = machine_guid();
     let handle =
         open(pid)?.ok_or_else(|| io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32))?;
     let creation_time = creation_time(&handle)?;
-    if exited(&handle)? || boot_identifier()? != origin {
+    if exited(&handle)? || boot_identifier()? != origin || machine_guid() != guid {
         return Err(unobservable(
             "process or boot origin changed during capture",
         ));
@@ -45,6 +53,7 @@ pub(super) fn capture(pid: u32) -> io::Result<ProcessIdentity> {
         pid,
         instance: Instance::Windows {
             boot_identifier: origin,
+            machine_guid: guid,
             creation_time,
         },
     })
@@ -53,12 +62,20 @@ pub(super) fn capture(pid: u32) -> io::Result<ProcessIdentity> {
 pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
     let Instance::Windows {
         boot_identifier: expected_origin,
+        machine_guid: expected_guid,
         creation_time: expected_start,
     } = &identity.instance
     else {
         return Err(unobservable("process identity belongs to another platform"));
     };
-    if boot_identifier()? != *expected_origin {
+    let current_boot = boot_identifier()?;
+    if current_boot != *expected_origin {
+        if expected_guid.is_some() && machine_guid() == *expected_guid {
+            if boot_identifier()? != current_boot || machine_guid() != *expected_guid {
+                return Err(unobservable("boot origin changed during observation"));
+            }
+            return Ok(Status::Gone);
+        }
         return Err(unobservable(
             "process identity belongs to another boot origin",
         ));
@@ -179,4 +196,63 @@ fn boot_identifier() -> io::Result<[u8; 16]> {
         ));
     }
     Ok(info.identifier)
+}
+
+struct RegistryKey(HKEY);
+
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open registry key returned by `RegOpenKeyExW`.
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+
+fn machine_guid() -> Option<String> {
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Cryptography\0"
+        .encode_utf16()
+        .collect();
+    let value_name: Vec<u16> = "MachineGuid\0".encode_utf16().collect();
+    let mut key = ptr::null_mut();
+    // SAFETY: NUL-terminated static UTF-16 subkey name and valid output pointer.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if status != ERROR_SUCCESS || key.is_null() {
+        return None;
+    }
+    let key = RegistryKey(key);
+    let mut reg_type = 0u32;
+    let mut buf = [0u16; 128];
+    let mut byte_len = (buf.len() * size_of::<u16>()) as u32;
+    // SAFETY: `key.0` is open, `value_name` is NUL-terminated UTF-16, and `buf` holds `byte_len` bytes.
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            value_name.as_ptr(),
+            ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast(),
+            &mut byte_len,
+        )
+    };
+    if status != ERROR_SUCCESS || reg_type != REG_SZ || !byte_len.is_multiple_of(2) {
+        return None;
+    }
+    let len = (byte_len as usize) / 2;
+    let units = buf.get(..len)?;
+    let end = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+    let text = String::from_utf16(&units[..end]).ok()?;
+    let guid = uuid::Uuid::parse_str(text.trim()).ok()?;
+    (!guid.is_nil()).then(|| guid.to_string())
 }
