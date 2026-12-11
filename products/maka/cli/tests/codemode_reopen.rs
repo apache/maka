@@ -1320,7 +1320,7 @@ async fn case(
         "known successful original result: {child_reply:?}"
     );
     let child_result = one_event(&before, &run, &draft, "child_result_recorded");
-    one_event(&before, &run, &draft, "child_admitted");
+    let child_admission = one_event(&before, &run, &draft, "child_admitted");
     let prepared = one_event(&before, &run, &draft, "child_prepared");
     assert_eq!(
         prepared["item"]["recorded"]["fact"]["event"]["name"],
@@ -1514,7 +1514,14 @@ async fn case(
     );
     let interrupted = one_event(&after, &run, &draft, "interrupted");
     one_event(&after, &run, &draft, "started");
-    one_event(&after, &run, &draft, "child_admitted");
+    assert_eq!(
+        one_event(&after, &run, &draft, "child_admitted"),
+        child_admission
+    );
+    assert!(
+        event_rows(&after, &run, &draft, "child_rejected").is_empty(),
+        "a known admitted Shell must not be treated as a prepared child"
+    );
     assert!(event_rows(&after, &run, &draft, "completed").is_empty());
     assert!(event_rows(&after, &run, &draft, "result_accepted").is_empty());
     assert!(event_rows(&after, &run, &draft, "session_value_published").is_empty());
