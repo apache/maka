@@ -186,6 +186,17 @@ struct Harness {
 
 impl Harness {
     async fn start(first_close: CloseBehavior) -> Self {
+        Self::start_with_options(
+            first_close,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn start_with_options(first_close: CloseBehavior, options: Options) -> Self {
         let dir = tempfile::tempdir().unwrap();
         private_directory(dir.path()).unwrap();
         let root = Arc::new(
@@ -302,10 +313,7 @@ impl Harness {
             native,
             None,
             configuration,
-            Options {
-                lifecycle_mode: LifecycleMode::Ephemeral,
-                ..Default::default()
-            },
+            options,
         )
         .await
         .unwrap();
@@ -1217,11 +1225,18 @@ async fn authenticated_peer_half_close_during_refresh_receives_closed_ack() {
 async fn host_shutdown_bounded_grace_fails_truly_stuck_recoverable_activation() {
     let closed = Arc::new(Notify::new());
     let (_release_tx, release_rx) = oneshot::channel();
-    let harness = Harness::start(CloseBehavior::Recoverable {
-        error: "agent_cleanup_unconfirmed".into(),
-        closed: closed.clone(),
-        recovery: Mutex::new(Some(release_rx)),
-    })
+    let harness = Harness::start_with_options(
+        CloseBehavior::Recoverable {
+            error: "agent_cleanup_unconfirmed".into(),
+            closed: closed.clone(),
+            recovery: Mutex::new(Some(release_rx)),
+        },
+        Options {
+            lifecycle_mode: LifecycleMode::Ephemeral,
+            shutdown_recovery_grace: Duration::from_millis(200),
+            ..Default::default()
+        },
+    )
     .await;
 
     let shutdown = tokio::time::timeout(Duration::from_secs(3), harness.host.shutdown())
@@ -1415,6 +1430,7 @@ async fn host_shutdown_allows_recoverable_activation_to_confirm_while_sibling_dr
         configuration,
         Options {
             lifecycle_mode: LifecycleMode::Ephemeral,
+            shutdown_recovery_grace: Duration::from_millis(200),
             ..Default::default()
         },
     )
@@ -1463,9 +1479,9 @@ async fn host_shutdown_allows_recoverable_activation_to_confirm_while_sibling_dr
         .await
         .expect("recovering activation must run close immediately while sibling still drains");
 
-    // Hold sibling's pending call longer than the 500ms post-drain grace window to prove
+    // Hold sibling's pending call longer than the 200ms post-drain grace window to prove
     // the grace countdown only begins after sibling drains its pending calls and closes.
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
     assert!(
         !shutdown_task.is_finished(),
         "shutdown must wait for sibling pending call without prematurely failing recovering activation"

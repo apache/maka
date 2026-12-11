@@ -246,25 +246,37 @@ async fn join_local_teardown_never_blocks_on_stuck_nested_tool_and_wakes_on_late
         .await
         .expect("nested tool must enter before teardown");
 
-    let mut signal = coordinator.cleanup_signal();
+    let mut changes = coordinator.physical_changes();
     tokio::time::timeout(Duration::from_secs(2), coordinator.join_local_teardown())
         .await
         .expect("join_local_teardown must not hang on a stuck external nested tool");
     assert!(coordinator.has_active_nested_tools());
     assert!(!coordinator.is_idle());
+    changes.borrow_and_update();
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut signal)
+        tokio::time::timeout(Duration::from_millis(50), changes.changed())
             .await
             .is_err(),
-        "cleanup signal must remain pending while stuck nested tool is active"
+        "physical_changes must stay quiet while stuck nested tool is active"
     );
 
     release_tx
         .send(Ok(ToolOutput::Text("late-return".into())))
         .expect("release stuck nested tool");
-    tokio::time::timeout(Duration::from_secs(10), signal)
-        .await
-        .expect("cleanup signal must wake once stuck nested tool finishes");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            changes.borrow_and_update();
+            if coordinator.is_idle() {
+                break;
+            }
+            changes
+                .changed()
+                .await
+                .expect("physical_changes channel open");
+        }
+    })
+    .await
+    .expect("physical_changes must wake once stuck nested tool finishes");
     assert!(
         coordinator.is_idle(),
         "coordinator must be idle after late completion"

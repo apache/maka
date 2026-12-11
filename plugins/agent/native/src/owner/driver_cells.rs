@@ -82,13 +82,16 @@ pub(super) struct RunCells {
     owned: Arc<Mutex<BTreeSet<CellId>>>,
     effects: Arc<Mutex<BTreeMap<(CellId, Uuid), EffectCustody>>>,
     readers: Arc<Mutex<Vec<Arc<NativeRequest>>>>,
-    vm_workers: TaskTracker,
-    child_workers: TaskTracker,
+    workers: CellWorkers,
+    cleanup: Evidence,
+}
+#[derive(Clone, Default)]
+struct CellWorkers {
+    vm: TaskTracker,
+    child: TaskTracker,
     in_flight_children: Arc<std::sync::atomic::AtomicUsize>,
     vm_signal_armed: Arc<std::sync::atomic::AtomicBool>,
     child_signal_armed: Arc<std::sync::atomic::AtomicBool>,
-    coordinator_signal_armed: Arc<std::sync::atomic::AtomicBool>,
-    cleanup: Evidence,
 }
 struct InFlightChildGuard {
     count: Arc<std::sync::atomic::AtomicUsize>,
@@ -105,6 +108,56 @@ impl Drop for SignalArmedGuard {
     fn drop(&mut self) {
         self.armed
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+impl CellWorkers {
+    fn enter_child_invocation(&self) -> InFlightChildGuard {
+        self.in_flight_children
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        InFlightChildGuard {
+            count: self.in_flight_children.clone(),
+        }
+    }
+    fn has_in_flight_children(&self) -> bool {
+        self.in_flight_children
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+    fn has_original_workers(&self) -> bool {
+        !self.vm.is_empty() || !self.child.is_empty()
+    }
+    fn close_original_workers(&self) {
+        self.vm.close();
+        self.child.close();
+    }
+    async fn join_original_workers(&self, coordinator_idle: bool) {
+        self.vm.close();
+        self.vm.wait().await;
+        self.child.close();
+        if coordinator_idle && !self.has_in_flight_children() {
+            // Safe once in-flight children hit zero: only synchronous task drop can remain.
+            self.child.wait().await;
+        }
+    }
+    fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
+        let mut signals: Vec<BoxFuture<'static, ()>> = Vec::new();
+        for (tracker, armed) in [
+            (&self.vm, &self.vm_signal_armed),
+            (&self.child, &self.child_signal_armed),
+        ] {
+            if !tracker.is_empty() && !armed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let tracker = tracker.clone();
+                tracker.close();
+                let guard = SignalArmedGuard {
+                    armed: armed.clone(),
+                };
+                signals.push(Box::pin(async move {
+                    let _guard = guard;
+                    tracker.wait().await;
+                }));
+            }
+        }
+        signals
     }
 }
 struct OriginalPublication {
@@ -202,12 +255,7 @@ impl RunCells {
             owned: Arc::default(),
             effects: Arc::default(),
             readers: Arc::default(),
-            vm_workers: TaskTracker::new(),
-            child_workers: TaskTracker::new(),
-            in_flight_children: Arc::default(),
-            vm_signal_armed: Arc::default(),
-            child_signal_armed: Arc::default(),
-            coordinator_signal_armed: Arc::default(),
+            workers: CellWorkers::default(),
             cleanup,
         }))
     }
@@ -222,85 +270,24 @@ impl RunCells {
         (javascript, python, self.coordinator.physical_changes())
     }
     fn enter_child_invocation(&self) -> InFlightChildGuard {
-        self.in_flight_children
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        InFlightChildGuard {
-            count: self.in_flight_children.clone(),
-        }
-    }
-    fn has_in_flight_children(&self) -> bool {
-        self.in_flight_children
-            .load(std::sync::atomic::Ordering::Acquire)
-            > 0
+        self.workers.enter_child_invocation()
     }
     pub(super) fn has_original_workers(&self) -> bool {
-        !self.vm_workers.is_empty() || !self.child_workers.is_empty()
+        self.workers.has_original_workers()
     }
     pub(super) fn close_original_workers(&self) {
-        self.vm_workers.close();
-        self.child_workers.close();
+        self.workers.close_original_workers();
     }
     pub(super) async fn join_original_workers(&self) {
         self.coordinator.join_local_teardown().await;
-        self.vm_workers.close();
-        self.vm_workers.wait().await;
-        self.child_workers.close();
-        if self.coordinator.is_idle()
-            && !self.coordinator.has_active_nested_tools()
-            && !self.has_in_flight_children()
-        {
-            // Every nested child invocation has already passed its final reply send;
-            // only its synchronous task drop can remain.
-            self.child_workers.wait().await;
-        }
+        self.workers
+            .join_original_workers(
+                self.coordinator.is_idle() && !self.coordinator.has_active_nested_tools(),
+            )
+            .await;
     }
     pub(super) fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
-        let mut signals: Vec<BoxFuture<'static, ()>> = Vec::new();
-        if !self.vm_workers.is_empty()
-            && !self
-                .vm_signal_armed
-                .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            let vm_workers = self.vm_workers.clone();
-            vm_workers.close();
-            let guard = SignalArmedGuard {
-                armed: self.vm_signal_armed.clone(),
-            };
-            signals.push(Box::pin(async move {
-                let _guard = guard;
-                vm_workers.wait().await;
-            }));
-        }
-        if !self.child_workers.is_empty()
-            && !self
-                .child_signal_armed
-                .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            let child_workers = self.child_workers.clone();
-            child_workers.close();
-            let guard = SignalArmedGuard {
-                armed: self.child_signal_armed.clone(),
-            };
-            signals.push(Box::pin(async move {
-                let _guard = guard;
-                child_workers.wait().await;
-            }));
-        }
-        if !self.coordinator.is_idle()
-            && !self
-                .coordinator_signal_armed
-                .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            let coordinator_idle = self.coordinator.cleanup_signal();
-            let guard = SignalArmedGuard {
-                armed: self.coordinator_signal_armed.clone(),
-            };
-            signals.push(Box::pin(async move {
-                let _guard = guard;
-                coordinator_idle.await;
-            }));
-        }
-        signals
+        self.workers.original_cleanup_signals()
     }
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         self.coordinator.cancel();
@@ -1279,7 +1266,7 @@ impl RunCells {
                         result: result.clone(),
                     });
                     let run = self.clone();
-                    self.vm_workers.spawn(async move {
+                    self.workers.vm.spawn(async move {
                         let outcome = AssertUnwindSafe(run.publish_vm_gone(&original))
                             .catch_unwind()
                             .await
@@ -2514,7 +2501,7 @@ impl CellPersistence for NativeCellPort {
         let port = self.clone();
         Box::pin(async move {
             let (send, receive) = oneshot::channel();
-            let workers = port.run.child_workers.clone();
+            let workers = port.run.workers.child.clone();
             let in_flight = port.run.enter_child_invocation();
             workers.spawn(async move {
                 let result = {
@@ -3416,5 +3403,99 @@ mod tests {
             .admit(run3_admission)
             .await
             .expect("follow-up Run 3 admission must succeed");
+    }
+
+    #[tokio::test]
+    async fn cell_workers_join_isolates_shared_driver_workers_and_never_blocks_on_stuck_child() {
+        let driver_workers = TaskTracker::new();
+        let (_driver_release_tx, driver_release_rx) = oneshot::channel::<()>();
+        driver_workers.spawn(async move {
+            let _ = driver_release_rx.await;
+        });
+
+        let cell_workers = CellWorkers::default();
+        let (vm_release_tx, vm_release_rx) = oneshot::channel::<()>();
+        cell_workers.vm.spawn(async move {
+            let _ = vm_release_rx.await;
+        });
+        let (child_release_tx, child_release_rx) = oneshot::channel::<()>();
+        let in_flight = cell_workers.enter_child_invocation();
+        cell_workers.child.spawn(async move {
+            let _in_flight = in_flight;
+            let _ = child_release_rx.await;
+        });
+
+        // Releasing vm_workers lets join_original_workers return immediately without blocking
+        // on either the stuck child worker or an unrelated shared driver TaskTracker.
+        let _ = vm_release_tx.send(());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cell_workers.join_original_workers(true),
+        )
+        .await
+        .expect("join_original_workers must not block on stuck child or shared driver workers");
+        assert!(cell_workers.has_original_workers());
+        assert!(!driver_workers.is_empty());
+
+        // Once the child releases, join_original_workers drains child_workers too.
+        let _ = child_release_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), cell_workers.child.wait())
+            .await
+            .expect("released child worker must exit");
+        cell_workers.join_original_workers(true).await;
+        assert!(!cell_workers.has_original_workers());
+    }
+
+    #[tokio::test]
+    async fn cell_workers_cleanup_signals_rearm_after_drop_or_completion_without_duplication() {
+        let cell_workers = CellWorkers::default();
+        let (vm_tx1, vm_rx1) = oneshot::channel::<()>();
+        let (child_tx1, child_rx1) = oneshot::channel::<()>();
+        cell_workers.vm.spawn(async move {
+            let _ = vm_rx1.await;
+        });
+        cell_workers.child.spawn(async move {
+            let _ = child_rx1.await;
+        });
+
+        let first = cell_workers.original_cleanup_signals();
+        assert_eq!(first.len(), 2, "must arm one signal per non-empty pool");
+        assert!(
+            cell_workers.original_cleanup_signals().is_empty(),
+            "must not duplicate signals while armed"
+        );
+
+        // Dropping armed signals resets their guards so subsequent polls can re-arm.
+        drop(first);
+        let mut second = cell_workers.original_cleanup_signals();
+        assert_eq!(second.len(), 2, "dropped signals must re-arm");
+        let _ = vm_tx1.send(());
+        let _ = child_tx1.send(());
+        for sig in second.drain(..) {
+            tokio::time::timeout(std::time::Duration::from_secs(2), sig)
+                .await
+                .expect("signal must resolve after workers drain");
+        }
+
+        // Late-spawned worker after previous signal completed must still arm a fresh signal.
+        let late_workers = TaskTracker::new();
+        let (late_tx, late_rx) = oneshot::channel::<()>();
+        late_workers.spawn(async move {
+            let _ = late_rx.await;
+        });
+        let cell_workers = CellWorkers {
+            vm: late_workers,
+            ..cell_workers
+        };
+        let mut late = cell_workers.original_cleanup_signals();
+        assert_eq!(
+            late.len(),
+            1,
+            "completed signal must re-arm for late worker"
+        );
+        let _ = late_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), late.remove(0))
+            .await
+            .expect("late signal must resolve");
     }
 }

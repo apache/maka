@@ -89,25 +89,25 @@ struct InitializedCode {
     owner: CodeOwner,
 }
 // Code custody is independent of Runtime's publication and invocation admission.
-// Bounded post-drain grace window during Host shutdown so a recoverable
-// activation (e.g. agent Cell teardown finishing right after a sibling Shell
-// provider drains its pending calls) can confirm cleanup without ever allowing
-// a truly stuck external tool to wedge shutdown.
-const SHUTDOWN_RECOVERY_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+// Bounded within the 5s outer Host control/close budget so slow post-drain
+// teardown (V8 unwind, SQLite fsync, VM close) completes without wedging shutdown.
+pub(super) const DEFAULT_SHUTDOWN_RECOVERY_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(3);
 
 enum ActivationLifecycle {
-    Initializing {
-        vm: Option<usize>,
-    },
+    Initializing { vm: Option<usize> },
     Initialized(InitializedCode),
     Retiring(InitializedCode),
     Closing(CodeOwner),
-    Recovering {
-        owner: CodeOwner,
-        during_shutdown: bool,
-    },
+    Recovering(CodeOwner),
     // Initializer panics return no owner; failed closes retain their actual owner.
     CleanupUnconfirmed(Option<CodeOwner>),
+}
+
+enum ShutdownRecoveryState {
+    Idle,
+    Grace(std::pin::Pin<Box<tokio::time::Sleep>>),
+    Expired,
 }
 enum Initialization {
     Native(Arc<dyn NativeOwner>),
@@ -122,7 +122,7 @@ impl ActivationLifecycle {
         match self {
             Self::Initializing { .. } => None,
             Self::Initialized(code) | Self::Retiring(code) => Some(&code.owner),
-            Self::Closing(owner) | Self::Recovering { owner, .. } => Some(owner),
+            Self::Closing(owner) | Self::Recovering(owner) => Some(owner),
             Self::CleanupUnconfirmed(owner) => owner.as_ref(),
         }
     }
@@ -196,16 +196,7 @@ impl ActivationLifecycle {
         matches!(self, Self::Initialized(_) | Self::Retiring(_))
     }
     fn is_closing_or_recovering(&self) -> bool {
-        matches!(self, Self::Closing(_) | Self::Recovering { .. })
-    }
-    fn is_shutdown_recovering(&self) -> bool {
-        matches!(
-            self,
-            Self::Recovering {
-                during_shutdown: true,
-                ..
-            }
-        )
+        matches!(self, Self::Closing(_) | Self::Recovering(_))
     }
     fn release_vm(&mut self) {
         let Self::Closing(CodeOwner::JavaScript { vm }) = self else {
@@ -213,7 +204,7 @@ impl ActivationLifecycle {
         };
         *vm = None;
     }
-    fn begin_recovery(&mut self, during_shutdown: bool) -> Option<BoxFuture<'static, Result<()>>> {
+    fn begin_recovery(&mut self) -> Option<BoxFuture<'static, Result<()>>> {
         let Self::Closing(CodeOwner::Native(native)) = self else {
             return None;
         };
@@ -226,15 +217,12 @@ impl ActivationLifecycle {
         let Self::Closing(owner) = std::mem::replace(self, Self::CleanupUnconfirmed(None)) else {
             unreachable!("closing native activation checked above")
         };
-        *self = Self::Recovering {
-            owner,
-            during_shutdown,
-        };
+        *self = Self::Recovering(owner);
         Some(recovery)
     }
     fn cleanup_unconfirmed(&mut self) {
         let owner = match std::mem::replace(self, Self::CleanupUnconfirmed(None)) {
-            Self::Closing(owner) | Self::Recovering { owner, .. } => owner,
+            Self::Closing(owner) | Self::Recovering(owner) => owner,
             _ => unreachable!("only a closing or recovering activation reports cleanup failure"),
         };
         *self = Self::CleanupUnconfirmed(Some(owner));
@@ -302,7 +290,6 @@ enum Done {
         activation: Activation,
         result: Result<()>,
     },
-    ShutdownRecoveryGraceElapsed,
     VmsClosed,
 }
 
@@ -334,6 +321,7 @@ pub(super) struct Owner {
     vms: BTreeMap<usize, Arc<dyn backend::Realm>>,
     next_vm: usize,
     jobs: Jobs,
+    shutdown_recoveries: FuturesUnordered<BoxFuture<'static, (Activation, Result<()>)>>,
     terminals: FuturesUnordered<BoxFuture<'static, (usize, String)>>,
     failed: Vec<Failed>,
     observations: BTreeMap<Uuid, Observation>,
@@ -346,8 +334,8 @@ pub(super) struct Owner {
     other_cleanup_error: Option<String>,
     closing_token: CancellationToken,
     shutdown_recovery_token: CancellationToken,
-    shutdown_recovery_grace_started: bool,
-    shutdown_recovery_grace_pending: bool,
+    shutdown_recovery_grace: std::time::Duration,
+    shutdown_recovery_state: ShutdownRecoveryState,
     closing: bool,
     closing_vms: bool,
     shutdown_complete: bool,
@@ -371,6 +359,7 @@ impl Owner {
             maka_event_log::applications::SourceSnapshot,
             Arc<maka_event_log::root_store::RootStore>,
         )>,
+        shutdown_recovery_grace: std::time::Duration,
     ) -> Self {
         Self {
             dispatch,
@@ -400,6 +389,7 @@ impl Owner {
             vms: BTreeMap::new(),
             next_vm: 0,
             jobs: Jobs::new(),
+            shutdown_recoveries: FuturesUnordered::new(),
             terminals: FuturesUnordered::new(),
             failed: Vec::new(),
             observations: BTreeMap::new(),
@@ -412,8 +402,8 @@ impl Owner {
             other_cleanup_error: None,
             closing_token: CancellationToken::new(),
             shutdown_recovery_token: CancellationToken::new(),
-            shutdown_recovery_grace_started: false,
-            shutdown_recovery_grace_pending: false,
+            shutdown_recovery_grace,
+            shutdown_recovery_state: ShutdownRecoveryState::Idle,
             closing: false,
             closing_vms: false,
             shutdown_complete: false,
@@ -475,6 +465,18 @@ impl Owner {
                     commands.close();
                 },
                 Some(done) = self.jobs.next(), if !self.jobs.is_empty() => self.complete(done),
+                Some((activation, result)) = self.shutdown_recoveries.next(), if !self.shutdown_recoveries.is_empty() => {
+                    self.complete_cleanup_recovery(activation, result);
+                },
+                () = async {
+                    let ShutdownRecoveryState::Grace(deadline) = &mut self.shutdown_recovery_state else {
+                        unreachable!("grace arm guarded by state check")
+                    };
+                    deadline.as_mut().await;
+                }, if matches!(self.shutdown_recovery_state, ShutdownRecoveryState::Grace(_)) => {
+                    self.shutdown_recovery_state = ShutdownRecoveryState::Expired;
+                    self.shutdown_recovery_token.cancel();
+                },
                 Some((vm, reason)) = self.terminals.next(), if !self.terminals.is_empty() => self.retire_vm(vm, reason),
                 // Desired-source reads serialize independently of immediate
                 // lifecycle revocation. Only the application root owns ingress.
@@ -673,11 +675,12 @@ impl Owner {
         &mut self,
         allow_observations: bool,
     ) -> Result<Option<Vec<Box<dyn NativeRetirement>>>> {
-        let non_observation_jobs = if allow_observations {
-            self.jobs.len() != self.observations.len()
-        } else {
-            !self.jobs.is_empty()
-        };
+        let non_observation_jobs = !self.shutdown_recoveries.is_empty()
+            || if allow_observations {
+                self.jobs.len() != self.observations.len()
+            } else {
+                !self.jobs.is_empty()
+            };
         let has_active_calls = self.activations.values().any(|activation| {
             let expected_calls = if allow_observations {
                 self.observations
@@ -985,7 +988,7 @@ impl Owner {
                             if self.owned.get(&id).is_some_and(|owned| {
                                 matches!(
                                     owned.lifecycle,
-                                    ActivationLifecycle::Recovering { .. }
+                                    ActivationLifecycle::Recovering(_)
                                         | ActivationLifecycle::CleanupUnconfirmed(_)
                                 )
                             }) => {}
@@ -1004,44 +1007,24 @@ impl Owner {
             return;
         }
         if self.closing {
-            let shutdown_recovering = self
-                .owned
-                .values()
-                .filter(|owned| owned.lifecycle.is_shutdown_recovering())
-                .count();
-            if shutdown_recovering == 0 && self.shutdown_recovery_grace_pending {
-                self.shutdown_recovery_token.cancel();
-            } else if shutdown_recovering > 0 && !self.shutdown_recovery_grace_started {
-                let grace_jobs = usize::from(self.shutdown_recovery_grace_pending);
-                let has_non_recovering_work = self.jobs.len()
-                    > shutdown_recovering.saturating_add(grace_jobs)
-                    || self.owned.values().any(|owned| {
-                        owned.lifecycle.initializing()
-                            || owned.lifecycle.has_pending_close()
-                            || matches!(owned.lifecycle, ActivationLifecycle::Closing(_))
-                    })
-                    || self.activations.values().any(|activation| {
-                        self.runtime
-                            .pending_calls(activation)
-                            .is_ok_and(|calls| calls > 0)
-                    });
-                if !has_non_recovering_work {
-                    self.shutdown_recovery_grace_started = true;
-                    self.shutdown_recovery_grace_pending = true;
-                    let cancel = self.shutdown_recovery_token.clone();
-                    self.jobs.push(Box::pin(async move {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => {},
-                            () = tokio::time::sleep(SHUTDOWN_RECOVERY_GRACE) => {},
-                        }
-                        Done::ShutdownRecoveryGraceElapsed
-                    }));
+            if self.shutdown_recoveries.is_empty() {
+                if matches!(
+                    self.shutdown_recovery_state,
+                    ShutdownRecoveryState::Grace(_)
+                ) {
+                    self.shutdown_recovery_state = ShutdownRecoveryState::Idle;
                 }
+            } else if matches!(self.shutdown_recovery_state, ShutdownRecoveryState::Idle)
+                && self.has_no_non_recovering_shutdown_work()
+            {
+                self.shutdown_recovery_state = ShutdownRecoveryState::Grace(Box::pin(
+                    tokio::time::sleep(self.shutdown_recovery_grace),
+                ));
             }
         }
         if self.closing
             && self.jobs.is_empty()
+            && self.shutdown_recoveries.is_empty()
             && !self.closing_vms
             && self.owned.values().all(|owned| {
                 !owned.lifecycle.initializing() && !owned.lifecycle.has_pending_close()
@@ -2780,19 +2763,20 @@ impl Owner {
                         self.runtime
                             .complete_resource(&owned.resource, Err(error.clone()))
                             .expect("owned resource");
-                        let allow_recovery =
-                            !self.closing || !self.shutdown_recovery_token.is_cancelled();
-                        if allow_recovery
-                            && let Some(recovery) = owned.lifecycle.begin_recovery(self.closing)
-                        {
+                        let allow_recovery = !self.closing
+                            || !matches!(
+                                self.shutdown_recovery_state,
+                                ShutdownRecoveryState::Expired
+                            );
+                        if allow_recovery && let Some(recovery) = owned.lifecycle.begin_recovery() {
+                            let activation = activation.clone();
                             let stop = if self.closing {
                                 self.shutdown_recovery_token.clone()
                             } else {
                                 self.closing_token.clone()
                             };
-                            let activation = activation.clone();
-                            self.jobs.push(Box::pin(async move {
-                                let result = tokio::select! {
+                            let run_recovery = async move {
+                                tokio::select! {
                                     biased;
                                     () = stop.cancelled() => Err(error),
                                     result = AssertUnwindSafe(recovery).catch_unwind() => {
@@ -2800,9 +2784,20 @@ impl Owner {
                                             Err("native cleanup recovery panicked".into())
                                         })
                                     }
-                                };
-                                Done::CleanupRecovered { activation, result }
-                            }));
+                                }
+                            };
+                            if self.closing {
+                                self.shutdown_recoveries.push(Box::pin(async move {
+                                    (activation, run_recovery.await)
+                                }));
+                            } else {
+                                self.jobs.push(Box::pin(async move {
+                                    Done::CleanupRecovered {
+                                        activation,
+                                        result: run_recovery.await,
+                                    }
+                                }));
+                            }
                         } else {
                             owned.lifecycle.cleanup_unconfirmed();
                             self.activation_diagnostic_span(&activation).in_scope(|| {
@@ -2827,43 +2822,55 @@ impl Owner {
                 self.sync_observers();
             }
             Done::CleanupRecovered { activation, result } => {
-                match result {
-                    Ok(()) => {
-                        let owned = self
-                            .owned
-                            .remove(activation.instance())
-                            .expect("recovering activation has an owner");
-                        self.cleanup_failures.remove(activation.instance());
-                        self.runtime
-                            .complete_resource(&owned.resource, Ok(()))
-                            .expect("owned resource");
-                    }
-                    Err(error) => {
-                        let owned = self
-                            .owned
-                            .get_mut(activation.instance())
-                            .expect("recovering activation has an owner");
-                        self.runtime
-                            .complete_resource(&owned.resource, Err(error.clone()))
-                            .expect("owned resource");
-                        owned.lifecycle.cleanup_unconfirmed();
-                        self.activation_diagnostic_span(&activation).in_scope(|| {
-                            tracing::error!(target: "maka_host_runtime::application", stage = "activation_cleanup", cause = "cleanup_unconfirmed", "Host runtime failure");
-                        });
-                        self.cleanup_failures
-                            .insert(activation.instance().clone(), error);
-                    }
-                }
-                self.sync_observers();
-            }
-            Done::ShutdownRecoveryGraceElapsed => {
-                self.shutdown_recovery_grace_pending = false;
-                self.shutdown_recovery_token.cancel();
+                self.complete_cleanup_recovery(activation, result);
             }
             Done::VmsClosed => {
                 self.shutdown_complete = true;
             }
         }
+    }
+    fn has_no_non_recovering_shutdown_work(&self) -> bool {
+        self.jobs.is_empty()
+            && !self.owned.values().any(|owned| {
+                owned.lifecycle.initializing()
+                    || owned.lifecycle.has_pending_close()
+                    || matches!(owned.lifecycle, ActivationLifecycle::Closing(_))
+            })
+            && !self.activations.values().any(|activation| {
+                self.runtime
+                    .pending_calls(activation)
+                    .is_ok_and(|calls| calls > 0)
+            })
+    }
+    fn complete_cleanup_recovery(&mut self, activation: Activation, result: Result<()>) {
+        match result {
+            Ok(()) => {
+                let owned = self
+                    .owned
+                    .remove(activation.instance())
+                    .expect("recovering activation has an owner");
+                self.cleanup_failures.remove(activation.instance());
+                self.runtime
+                    .complete_resource(&owned.resource, Ok(()))
+                    .expect("owned resource");
+            }
+            Err(error) => {
+                let owned = self
+                    .owned
+                    .get_mut(activation.instance())
+                    .expect("recovering activation has an owner");
+                self.runtime
+                    .complete_resource(&owned.resource, Err(error.clone()))
+                    .expect("owned resource");
+                owned.lifecycle.cleanup_unconfirmed();
+                self.activation_diagnostic_span(&activation).in_scope(|| {
+                    tracing::error!(target: "maka_host_runtime::application", stage = "activation_cleanup", cause = "cleanup_unconfirmed", "Host runtime failure");
+                });
+                self.cleanup_failures
+                    .insert(activation.instance().clone(), error);
+            }
+        }
+        self.sync_observers();
     }
     /// Retiring activations that can never finish cleanup (either directly
     /// stalled or blocked solely by stalled child activations).

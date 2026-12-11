@@ -427,21 +427,11 @@ impl CodeCells {
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
     }
-    /// Cancel all live Cells and wait for owned local teardown (VM unwind and
-    /// canonical interruption persistence) without blocking on any in-flight
-    /// external nested tool invocation.
-    ///
-    /// `has_active_nested_tools()` is tracked at coordinator scope: if multiple
-    /// Cells are live and any Cell has an in-flight external nested tool, this
-    /// still cancels every live Cell (so sibling Cells unwind in the background)
-    /// and returns immediately without waiting on the external tool, deferring
-    /// confirmation to retained cleanup signals (`cleanup_signal()` /
-    /// `physical_changes()`).
+    // Coordinator-scoped `active_nested` intentionally bails early without waiting
+    // on an in-flight external nested tool; late completion wakes via `physical_changes()`.
     pub async fn join_local_teardown(&self) {
         self.cancel();
         {
-            // Drain any in-flight start_cell admission (local persistence only);
-            // cancellation is already set so subsequent start_cell calls reject immediately.
             let _admission = self.0.admission.lock().await;
         }
         let mut changes = self.physical_changes();
@@ -458,22 +448,6 @@ impl CodeCells {
             self.0.tasks.close();
             self.0.tasks.wait().await;
         }
-    }
-    /// Wakeup signal that resolves once live/starting Cells reach idle.
-    pub fn cleanup_signal(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-        let state = self.0.clone();
-        Box::pin(async move {
-            let mut changes = state.physical_changes.subscribe();
-            loop {
-                changes.borrow_and_update();
-                if state.is_idle() {
-                    break;
-                }
-                if changes.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
     }
     pub async fn shutdown(&self) -> Result<(), ToolError> {
         self.cancel();

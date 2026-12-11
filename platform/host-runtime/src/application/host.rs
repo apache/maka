@@ -89,6 +89,7 @@ pub struct Options {
     pub generation: Option<String>,
     pub lifecycle_mode: LifecycleMode,
     pub handshake_timeout: Duration,
+    pub shutdown_recovery_grace: Duration,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -97,6 +98,7 @@ impl Default for Options {
             generation: None,
             lifecycle_mode: LifecycleMode::Service,
             handshake_timeout: Duration::from_secs(10),
+            shutdown_recovery_grace: super::owner::DEFAULT_SHUTDOWN_RECOVERY_GRACE,
         }
     }
 }
@@ -305,13 +307,14 @@ impl Host {
                 .as_ref()
                 .and_then(|router| router.ingress_grant());
             let policy = Arc::new(PeerPolicy::default());
-            application_owner = Some(Application::start_loaded(
+            application_owner = Some(Application::start_loaded_with_grace(
                 store.clone(),
                 loaded,
                 with_gateway(native)?,
                 policy.issuer(),
                 policy.clone(),
                 scripts,
+                options.shutdown_recovery_grace,
             )?);
             let application = application_owner.as_ref().expect("application started");
             Endpoints::start(&application.client(), endpoints).await?;
