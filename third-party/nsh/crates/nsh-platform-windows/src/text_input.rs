@@ -2108,6 +2108,9 @@ fn drop_quietly(surface: &Surface, field: &NshView) {
             .expect("native focus generation exhausted"),
     );
     if let Some(input) = input_of(field) {
+        if input.is_composing() {
+            notify_composition(surface, field, CPS_CANCEL);
+        }
         input.focused.set(false);
         input.dragging.set(false);
         #[cfg(feature = "terminal")]
@@ -2183,14 +2186,10 @@ fn move_focus(surface: &Rc<Surface>, old: Option<NshView>, view: Option<&NshView
     );
     surface.chrome.context_area.take();
     if let Some(old) = &old {
-        notify_composition(surface, CPS_COMPLETE);
+        notify_composition(surface, old, CPS_COMPLETE);
         if let Some(input) = input_of(old) {
             #[cfg(feature = "terminal")]
             cancel_terminal_preedit(&input);
-            if input.is_composing() {
-                // What is composed stays, where it was typed.
-                notify_composition(surface, CPS_COMPLETE);
-            }
             input.focused.set(false);
             input.dragging.set(false);
             input.composing.set(None);
@@ -2540,18 +2539,69 @@ pub(crate) fn commit_composition(view: &NshView) {
     } else {
         CPS_COMPLETE
     };
-    notify_composition(&surface, action);
+    notify_composition(&surface, view, action);
     process(&surface, view, &input);
     view.changed();
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPOSITION_NOTIFICATIONS: RefCell<Option<Vec<(isize, NOTIFY_IME_INDEX)>>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_composition_notifications_for_test<T>(
+    f: impl FnOnce() -> T,
+) -> (T, Vec<(HWND, NOTIFY_IME_INDEX)>) {
+    COMPOSITION_NOTIFICATIONS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    let result = f();
+    let recorded = COMPOSITION_NOTIFICATIONS.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(raw, action)| (HWND(raw as *mut _), action))
+            .collect()
+    });
+    (result, recorded)
+}
+
+#[cfg(test)]
+pub(crate) fn start_composition_for_test(view: &NshView) {
+    if let Some(input) = input_of(view) {
+        input.with_editor(Editor::start_composition);
+    }
+}
+
+fn composition_hwnd(surface: &Surface, view: &NshView) -> HWND {
+    let shown = crate::app_window::hwnd_showing(surface, view);
+    if shown != surface.hwnd() {
+        return shown;
+    }
+    if let Some(input) = input_of(view)
+        && let Some(editor_hwnd) = input.with_editor(Editor::shown_in)
+        && !editor_hwnd.is_invalid()
+        && crate::app_window::hwnds(surface).contains(&editor_hwnd)
+    {
+        return editor_hwnd;
+    }
+    shown
+}
+
 /// Tells the IME to finish (`CPS_COMPLETE`) or drop (`CPS_CANCEL`) what it
-/// composes.
-fn notify_composition(surface: &Surface, action: NOTIFY_IME_INDEX) {
-    let hwnd = surface.hwnd();
+/// composes on the window showing `view`.
+fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDEX) {
+    let hwnd = composition_hwnd(surface, view);
     if hwnd.is_invalid() {
         return;
     }
+    #[cfg(test)]
+    COMPOSITION_NOTIFICATIONS.with(|slot| {
+        if let Some(log) = slot.borrow_mut().as_mut() {
+            log.push((hwnd.0 as isize, action));
+        }
+    });
     // SAFETY: the context is released after use.
     unsafe {
         let himc = ImmGetContext(hwnd);
@@ -2920,6 +2970,18 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     }
     if secure_changed {
         input.drawn.borrow_mut().take();
+    }
+    if input.focused.get() && input.is_composing() && (!config.editable || config.secure) {
+        notify_composition(
+            surface,
+            view,
+            if config.secure {
+                CPS_CANCEL
+            } else {
+                CPS_COMPLETE
+            },
+        );
+        process(surface, view, &input);
     }
     input.record_retries.set(0);
     input.placeholder.borrow_mut().take();
@@ -3291,7 +3353,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
         PointerKind::Down => {
             if input.is_composing() {
                 // What is composed is kept, where it was typed.
-                notify_composition(surface, CPS_COMPLETE);
+                notify_composition(surface, view, CPS_COMPLETE);
             }
             input.dragging.set(true);
             keys |= MK_LBUTTON;
@@ -3687,7 +3749,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
                 // The IME takes the return that commits a composition (it
                 // comes as `VK_PROCESSKEY`); one that comes anyway only
                 // commits it.
-                notify_composition(surface, CPS_COMPLETE);
+                notify_composition(surface, &view, CPS_COMPLETE);
                 return true;
             }
             let behavior = input.config.borrow().submit();
@@ -3708,7 +3770,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         // from the field (`navigation::key_pressed`).
         _ if vk == VK_ESCAPE.0 => {
             if input.is_composing() {
-                notify_composition(surface, CPS_CANCEL);
+                notify_composition(surface, &view, CPS_CANCEL);
                 return true;
             }
             if !m.ctrl && !m.alt && !event.repeat {

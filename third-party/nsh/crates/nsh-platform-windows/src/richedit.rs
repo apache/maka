@@ -554,6 +554,11 @@ impl Editor {
         self.host().shown_in.set(hwnd);
     }
 
+    /// The window the field currently shows in (where its IME context lives).
+    pub(crate) fn shown_in(&self) -> HWND {
+        self.host().shown_in.get()
+    }
+
     /// Sets how RichEdit's client pixels map to the showing window's client
     /// pixels for transformed/zoomed views. Returns `true` when changed.
     pub(crate) fn set_client_transform(&self, transform: ClientTransform) -> bool {
