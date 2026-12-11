@@ -1260,22 +1260,54 @@ export function Conversation(props: ConversationProps) {
       rows().findIndex((row) => row.position && sameHistoryRow(row.position, position));
     return positions.reduce((best, next) => (at(best) >= at(next) ? best : next));
   };
+  const positionOfTurn = (turnId: string): HistoryRowAddress | null => {
+    if (turnId === runTurn()) return null;
+    const list = rows();
+    const body = list.findLast(
+      (row) => row.position && row.field === 'body' && row.turnId === turnId,
+    );
+    if (body?.position) return body.position;
+    const turn = historyRows().byTurn.get(turnId);
+    return turn?.findLast((row) => row.position)?.position ?? null;
+  };
+  const turnHasPosition = (turnId: string, anchor: HistoryRowAddress): boolean => {
+    const turn = historyRows().byTurn.get(turnId);
+    if (turn?.some((row) => row.position && sameHistoryRow(row.position, anchor))) return true;
+    const pos = positionOfTurn(turnId);
+    return pos !== null && sameHistoryRow(pos, anchor);
+  };
   const positionOfQuote = (quote: QuoteRef): HistoryRowAddress | null => {
+    const running = runTurn();
     const list = rows();
     if (quote.sourceMessageId) {
-      const match = list.find((row) => row.position && row.messageId === quote.sourceMessageId);
-      if (match?.position) return match.position;
-    }
-    if (quote.sourceTurnId) {
-      const match = list.findLast(
-        (row) => row.position && row.field === 'body' && row.turnId === quote.sourceTurnId,
+      const match = list.find(
+        (row) => row.position && row.messageId === quote.sourceMessageId && row.turnId !== running,
       );
       if (match?.position) return match.position;
     }
+    if (quote.sourceTurnId) return positionOfTurn(quote.sourceTurnId);
     return null;
   };
-  const latestRowPosition = (): HistoryRowAddress | null =>
-    rows().findLast((row) => row.position && row.field === 'body')?.position ?? null;
+  const latestRowPosition = (): HistoryRowAddress | null => {
+    const running = runTurn();
+    const list = rows();
+    return (
+      list.findLast((row) => row.position && row.field === 'body' && row.turnId !== running)
+        ?.position ??
+      list.findLast((row) => row.position && row.turnId !== running)?.position ??
+      null
+    );
+  };
+  const buildBotQuote = (turnId: string, message: BotTranscriptMessage, text: string): QuoteRef => {
+    const ref = quoteBotMessage(
+      message,
+      sessionId,
+      message.discovery ? tr('Proactive discovery') : (title() ?? tr('New conversation')),
+      text,
+      Date.now(),
+    );
+    return ref.sourceTurnId ? ref : { ...ref, sourceTurnId: turnId };
+  };
   // Side questions copy the selected/draft quotes without clearing the main draft,
   // so edits made while the side card is open or a cancelled card never lose user notes.
   const askAbout = (position: HistoryRowAddress, sidePassages: readonly QuoteRef[]) =>
@@ -1365,7 +1397,38 @@ export function Conversation(props: ConversationProps) {
             const anchor = positions.length > 0 ? latestOf(positions) : fallback;
             if (anchor) askAbout(anchor, currentQuotes);
           },
+          askBot: (turnId: string, message: BotTranscriptMessage, passage: string | null) => {
+            if (turnId === runTurn()) return false;
+            const position = positionOfTurn(turnId);
+            if (!position) return false;
+            const currentQuotes = quotes();
+            let combined = currentQuotes;
+            if (passage && passage.trim()) {
+              const here = buildBotQuote(turnId, message, passage);
+              const merged = upsertDraftQuote(currentQuotes, here, []);
+              if (!merged) {
+                notice.set(tr('Too many quotes'));
+                return false;
+              }
+              combined = merged.quotes;
+            }
+            const positions = [
+              position,
+              ...combined
+                .map(positionOfQuote)
+                .filter((pos): pos is HistoryRowAddress => pos !== null),
+            ];
+            askAbout(latestOf(positions), combined);
+            return true;
+          },
           asked: (position: HistoryRowAddress) => sideQuestionsAt(sideQuestions(), position),
+          askedForTurn: (turnId: string) =>
+            sideQuestions()
+              .filter((item) => {
+                const anchor = sideAnchor(item);
+                return anchor !== null && turnHasPosition(turnId, anchor);
+              })
+              .reverse(),
           // A side question marks the reply it was asked beside, and each
           // other reply a passage of it was gathered from.
           marks: (row: Row) =>
@@ -1377,6 +1440,17 @@ export function Conversation(props: ConversationProps) {
                   anchor !== null && !!row.position && sameHistoryRow(anchor, row.position);
                 const quotes = (sideQuotes().get(item.id) ?? [])
                   .filter((quote) => (quote.turnId ? quote.turnId === row.turnId : beside))
+                  .map((quote) => quote.text);
+                return beside || quotes.length > 0 ? [{ item, quotes }] : [];
+              }),
+          marksForTurn: (turnId: string) =>
+            sideQuestions()
+              .toReversed()
+              .flatMap((item) => {
+                const anchor = sideAnchor(item);
+                const beside = anchor !== null && turnHasPosition(turnId, anchor);
+                const quotes = (sideQuotes().get(item.id) ?? [])
+                  .filter((quote) => (quote.turnId ? quote.turnId === turnId : beside))
                   .map((quote) => quote.text);
                 return beside || quotes.length > 0 ? [{ item, quotes }] : [];
               }),
@@ -6828,19 +6902,73 @@ export function Conversation(props: ConversationProps) {
                       }
                     : undefined
                 }
-                quote={(message, text) => {
-                  quoteDraft(
-                    quoteBotMessage(
-                      message,
-                      sessionId,
-                      message.discovery
-                        ? tr('Proactive discovery')
-                        : (title() ?? tr('New conversation')),
-                      text,
-                      Date.now(),
-                    ),
-                  );
+                quote={(message, text) => quoteDraft(buildBotQuote(initial.turnId, message, text))}
+                comment={(message, text) =>
+                  commentDraft(buildBotQuote(initial.turnId, message, text))
+                }
+                askBeside={
+                  sideActions &&
+                  initial.turnId !== runTurn() &&
+                  positionOfTurn(initial.turnId) !== null
+                    ? (message, passage) => sideActions.askBot(initial.turnId, message, passage)
+                    : undefined
+                }
+                sideMarks={(message) => {
+                  const sideList = sideActions
+                    ? sideActions.marksForTurn(initial.turnId).map(({ item, quotes }) => ({
+                        id: item.id as string,
+                        title: item.title as string,
+                        quotes,
+                        open: sideActions.shown() === item.id,
+                      }))
+                    : [];
+                  const messageId = `bot/${message.sequence}`;
+                  const draftList = quotes()
+                    .map((quote, index) => ({ quote, index }))
+                    .filter(({ quote }) =>
+                      quote.sourceMessageId
+                        ? quote.sourceMessageId === messageId
+                        : !!quote.sourceTurnId && quote.sourceTurnId === initial.turnId,
+                    )
+                    .map(({ quote, index }) => ({
+                      id: `draft-quote:${index}`,
+                      title: quote.note ?? tr('Quoted passage'),
+                      quotes: [quote.text],
+                      open: focusedQuote() === index,
+                    }));
+                  return [...sideList, ...draftList];
                 }}
+                openSide={(id) => {
+                  if (id.startsWith('draft-quote:')) {
+                    const idx = Number(id.slice('draft-quote:'.length));
+                    if (Number.isInteger(idx) && idx >= 0 && idx < quotes().length) {
+                      focusedQuote.set(idx);
+                    }
+                    return;
+                  }
+                  sideActions?.open(id);
+                }}
+                replyNotes={
+                  sideActions
+                    ? (marked) => (
+                        <SideNotes
+                          questions={() =>
+                            sideActions
+                              .askedForTurn(initial.turnId)
+                              .filter(
+                                (item) =>
+                                  !marked().has(item.id) ||
+                                  item.activity !== 'idle' ||
+                                  item.hasUnread,
+                              )
+                          }
+                          shown={sideActions.shown}
+                          open={sideActions.open}
+                        />
+                      )
+                    : undefined
+                }
+                scrollTick={selectionScrollTick}
                 openInvestigation={openWorker}
                 worker={
                   worker() !== undefined && canOpenWorker()

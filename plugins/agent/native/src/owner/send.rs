@@ -448,22 +448,24 @@ impl Owner {
                     .collect()
             }
         });
-        let behavior = self.bot_behavior(
-            id,
-            self.capture_behavior(
-                (!host_bridge).then_some(&session.configuration.workspace),
-                Some(&session.configuration.workspace),
+        let behavior = self
+            .bot_behavior(
+                id,
+                self.capture_behavior(
+                    (!host_bridge).then_some(&session.configuration.workspace),
+                    Some(&session.configuration.workspace),
+                    &snapshot,
+                    language,
+                    session.configuration.applied_role.as_ref(),
+                    session.configuration.system_prompt.as_deref(),
+                    advertise_roles,
+                )
+                .await?,
                 &snapshot,
                 language,
-                session.configuration.applied_role.as_ref(),
-                session.configuration.system_prompt.as_deref(),
-                advertise_roles,
+                prompt_tools.as_deref(),
             )
-            .await?,
-            &snapshot,
-            language,
-            prompt_tools.as_deref(),
-        );
+            .await?;
         let memory = match pinned {
             Some(capture) => self
                 .store

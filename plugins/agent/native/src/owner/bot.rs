@@ -1031,21 +1031,42 @@ impl Owner {
         )
     }
     /// Append the Bot's standing instructions to the behavior frozen for a message
-    /// admitted to the Bot Session. Other Sessions are unchanged.
-    pub(super) fn bot_behavior(
+    /// admitted to the Bot Session, or clarify direct-reply behavior for sessions
+    /// forked from a Bot whose inherited history used `SendUser` and `sleep`.
+    pub(super) async fn bot_behavior(
         &self,
         session: &str,
         behavior: Option<maka_agent_facts::execution::SystemPrompt>,
         snapshot: &RuntimePolicySnapshot,
         language: Language,
         held: Option<&[String]>,
-    ) -> Option<maka_agent_facts::execution::SystemPrompt> {
-        if !self.settings.bot || !self.bot.is(session) {
-            return behavior;
+    ) -> Result<Option<maka_agent_facts::execution::SystemPrompt>, String> {
+        if !self.settings.bot {
+            return Ok(behavior);
         }
-        // The instructions name only what the Session really holds.
-        let text = bot_prompt(language, held.unwrap_or_default());
-        Some(match behavior {
+        let text = if self.bot.is(session) {
+            // The instructions name only what the Session really holds.
+            bot_prompt(language, held.unwrap_or_default())
+        } else {
+            let parent = self
+                .canonical_catalog()?
+                .record(session)
+                .await
+                .map_err(|error| error.to_string())?
+                .and_then(|record| record.lineage)
+                .and_then(|lineage| {
+                    lineage
+                        .branch()
+                        .map(|origin| origin.parent_session_id.clone())
+                });
+            match parent {
+                Some(parent_id) if self.has_bot_history(&parent_id).await? => {
+                    "Earlier turns in this conversation came from a Bot session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.".to_owned()
+                }
+                _ => return Ok(behavior),
+            }
+        };
+        Ok(Some(match behavior {
             Some(mut prompt) => {
                 prompt.text = format!("{}\n\n{text}", prompt.text);
                 prompt
@@ -1059,7 +1080,7 @@ impl Owner {
                     sources: vec![source],
                 }
             }
-        })
+        }))
     }
     pub fn bot_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.bot.changed.subscribe()

@@ -911,4 +911,161 @@ mod tests {
             "focus must have moved off the sibling pane on enter()"
         );
     }
+
+    #[test]
+    fn bot_reply_selection_toolbar_context_menu_footer_marks_and_active_turn_guard() {
+        use nsh_core::prelude::px;
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:bot-side:idle|opened=none|active=false")
+            .unwrap();
+
+        // 1. SideNotes under BotReply: unmatched & unread side questions show; idle matched mark
+        //    is underlined in TextView and omitted from SideNotes.
+        app.press("role:button[Toggle bot side notes]").unwrap();
+        app.wait_for("role:button[Side question: Whole Bot side]")
+            .unwrap();
+        app.wait_for("role:button[Side question: Unread Bot side]")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Side question: Matched Bot side]")
+                .unwrap(),
+            "idle side question whose quote matched in TextView should be underlined rather than duplicated in SideNotes"
+        );
+        app.press("role:button[Side question: Whole Bot side]")
+            .unwrap();
+        app.wait_for("text:bot-side:idle|opened=side-unmatched|active=false")
+            .unwrap();
+
+        // 2. Selecting text in BotReply reveals floating SelectionToolbar (Quote / Comment / Ask beside)
+        //    and scrollTick dismisses the floating overlay.
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Comment]").unwrap();
+        assert!(
+            app.screen().matches("role:button[Ask beside]").unwrap(),
+            "SelectionToolbar must show Ask beside for finished Bot turns"
+        );
+        app.press("role:button[Bump bot scroll tick]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Comment]").unwrap(),
+            "scrollTick must dismiss floating SelectionToolbar on BotReply"
+        );
+
+        // 3. SelectionToolbar actions: Comment and Ask beside.
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Comment]").unwrap();
+        app.press("role:button[Comment]").unwrap();
+        app.wait_for(r"text:/bot-side:comment:[^|]+\|opened=side-unmatched/")
+            .unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=0").unwrap();
+        // Verify context menu coexistence with Quick Q&A, Comment on selection…, and Ask about the selection beside.
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
+        app.wait_for("role:menuitem[Quote selection]").unwrap();
+        app.wait_for("role:menuitem[Comment on selection…]")
+            .unwrap();
+        app.wait_for("role:menuitem[Ask about the selection beside]")
+            .unwrap();
+        app.press("role:menuitem[Ask about the selection beside]")
+            .unwrap();
+        app.wait_for(r"text:/bot-side:ask:[A-Za-z][^|]*\|opened=side-unmatched/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+                .unwrap(),
+            "context menu Ask about the selection beside must pass the selected passage, not whole"
+        );
+
+        // 4. Right-click without selection offers Quote message & Ask beside (no Comment on selection…).
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quote message]").unwrap();
+        app.wait_for("role:menuitem[Ask beside]").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Comment on selection…]")
+                .unwrap(),
+            "Comment on selection… must only appear when text is selected"
+        );
+        app.press("role:menuitem[Ask beside]").unwrap();
+        app.wait_for("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+            .unwrap();
+
+        // 5. Bottom hover bar buttons: Quote message and Ask beside (plus bindPress preserving selection).
+        app.press("role:button[Ask beside]").unwrap();
+        app.wait_for("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+            .unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.press("role:button[Ask about the selection beside]")
+            .unwrap();
+        app.wait_for(r"text:/bot-side:ask:[A-Za-z][^|]*\|opened=side-unmatched/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+                .unwrap(),
+            "bottom Ask about the selection beside button must preserve selected passage via bindPress"
+        );
+
+        // 6. Active Turn guard: while active, Ask beside disappears from footer, context menu, and toolbar.
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=true/").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "bottom Ask beside button must be hidden during an active Bot turn"
+        );
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Quote message]").unwrap();
+        assert!(
+            !app.screen().matches("role:menuitem[Ask beside]").unwrap(),
+            "context menu Ask beside must be hidden during an active Bot turn"
+        );
+        app.press_key("escape").unwrap();
+
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::Point::new(px(120.0), px(0.0)),
+            nsh_testing::DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("role:button[Quote]").unwrap();
+        app.wait_for("role:button[Comment]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Ask beside]").unwrap(),
+            "SelectionToolbar must omit Ask beside during an active Bot turn"
+        );
+
+        // Finishing the active turn restores Ask beside immediately.
+        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.wait_for("text:/active=false/").unwrap();
+        app.wait_for("role:button[Ask beside]").unwrap();
+    }
 }

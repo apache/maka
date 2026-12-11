@@ -20,6 +20,7 @@
 //! Read-only retirement preconditions over the existing transactional indexes.
 use super::*;
 use rusqlite::params;
+use std::collections::{BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionObligation {
@@ -229,34 +230,50 @@ pub fn unarchived_descendants_in_tx(
     prefix: &str,
     root_session: &str,
 ) -> Result<Vec<String>, StoreError> {
-    // SQLite skips the expression index `session_catalog_children` in the recursive
-    // step unless `p.id` strips affinity via `+p.id` and `p` drives the join.
-    let mut stmt = c.prepare_cached(
-        "WITH RECURSIVE descendants(id) AS (
-            SELECT s.id
-            FROM session_control s
-            CROSS JOIN session_creations c ON c.session_id=s.id AND c.ready=1 AND c.visible=1
-            WHERE json_extract(s.configuration,'$.parentSessionId')=?2
-              AND substr(s.id,1,length(?1))=?1
-              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
-            UNION
-            SELECT s.id
-            FROM descendants p
-            CROSS JOIN session_control s ON json_extract(s.configuration,'$.parentSessionId')=+p.id
-            CROSS JOIN session_creations c ON c.session_id=s.id AND c.ready=1 AND c.visible=1
-            WHERE substr(s.id,1,length(?1))=?1
-              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
-        )
-        SELECT s.id
-        FROM descendants d
-        CROSS JOIN session_control s ON s.id=d.id
-        WHERE s.archived=0 AND s.id!=?2
-        ORDER BY s.id",
+    // Traverse both worker children (indexed by `session_catalog_children`) and
+    // tucked side questions (`Lineage::Branch` / `Lineage::Revision` with `side = 1`)
+    // in one breadth-first walk inside the current transaction.
+    let mut child_stmt = c.prepare_cached(
+        "SELECT s.id, s.archived
+         FROM session_control s
+         CROSS JOIN session_creations c ON c.session_id=s.id AND c.ready=1 AND c.visible=1
+         WHERE json_extract(s.configuration,'$.parentSessionId')=?2
+           AND substr(s.id,1,length(?1))=?1
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
     )?;
-    let ids = stmt
-        .query_map(params![prefix, root_session], |row| row.get(0))?
-        .collect::<Result<Vec<String>, _>>()?;
-    Ok(ids)
+    let mut side_stmt = c.prepare_cached(
+        "SELECT s.id, s.archived
+         FROM agent_catalog_controls k
+         CROSS JOIN session_control s ON s.id=k.session
+         CROSS JOIN session_creations c ON c.session_id=s.id AND c.ready=1 AND c.visible=1
+         WHERE COALESCE(json_extract(k.lineage,'$.origin.side'),json_extract(k.lineage,'$.branch.side'),0)=1
+           AND COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id'))=?2
+           AND substr(s.id,1,length(?1))=?1
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
+    )?;
+    let mut visited = BTreeSet::new();
+    let mut unarchived = BTreeSet::new();
+    let mut frontier = VecDeque::new();
+    visited.insert(root_session.to_owned());
+    frontier.push_back(root_session.to_owned());
+    while let Some(parent) = frontier.pop_front() {
+        for stmt in [&mut child_stmt, &mut side_stmt] {
+            let rows = stmt
+                .query_map(params![prefix, parent.as_str()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, archived) in rows {
+                if visited.insert(id.clone()) {
+                    if !archived {
+                        unarchived.insert(id.clone());
+                    }
+                    frontier.push_back(id);
+                }
+            }
+        }
+    }
+    Ok(unarchived.into_iter().collect())
 }
 
 pub(crate) fn observe(

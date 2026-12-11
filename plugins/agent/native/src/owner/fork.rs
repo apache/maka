@@ -320,10 +320,18 @@ impl Owner {
             .is_none()
             .then_some(parent.native_access_before_external)
             .flatten();
+        let backend = match parent.backend {
+            Some(backend) => Some(backend),
+            None => self
+                .remembered_backend(&input.session_id)
+                .await
+                .ok()
+                .flatten(),
+        };
         let configuration = StoredSessionConfiguration {
             incognito,
             parent_session_id,
-            backend: parent.backend,
+            backend,
             applied_role: parent.applied_role,
             compaction_prompt: parent.compaction_prompt,
             system_prompt: parent.system_prompt,

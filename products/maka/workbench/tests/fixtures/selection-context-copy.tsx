@@ -37,6 +37,7 @@ import { MessageRow } from '../../app/MessageRow';
 import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
+import { SideNotes } from '../../app/SideQuestionCard';
 import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
 import { Button } from '../../app/ui';
 import {
@@ -262,6 +263,31 @@ mount(() => {
   ];
 
   const activeSession = signal('s1');
+  const botShowSideNotes = signal(false);
+  const botActiveTurn = signal(false);
+  const botScrollTick = signal(0);
+  const botActionState = signal('idle');
+  const botOpenedSide = signal('none');
+  const botSideQuestions = [
+    {
+      id: 'side-matched',
+      title: 'Matched Bot side',
+      activity: 'idle' as const,
+      hasUnread: false,
+    },
+    {
+      id: 'side-unmatched',
+      title: 'Whole Bot side',
+      activity: 'idle' as const,
+      hasUnread: false,
+    },
+    {
+      id: 'side-unread',
+      title: 'Unread Bot side',
+      activity: 'idle' as const,
+      hasUnread: true,
+    },
+  ];
   const readingMode = signal<'chat' | 'trajectory'>('chat');
   const quickQaEnabled = signal(true);
   const rejectQuickQaOpen = signal(false);
@@ -567,7 +593,28 @@ mount(() => {
 
     return (
       <View style={{ padding: 16, gap: 16, width: 700 }}>
-        <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
+        <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+          <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
+          <Text>{`bot-side:${botActionState()}|opened=${botOpenedSide()}|active=${botActiveTurn()}`}</Text>
+          <Button
+            accessibilityLabel="Toggle bot side notes"
+            onPress={() => botShowSideNotes.set(!botShowSideNotes())}
+          >
+            <Text>Bot notes</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Toggle bot active turn"
+            onPress={() => botActiveTurn.set(!botActiveTurn())}
+          >
+            <Text>Bot active</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Bump bot scroll tick"
+            onPress={() => botScrollTick.set(botScrollTick() + 1)}
+          >
+            <Text>Bot scroll</Text>
+          </Button>
+        </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
           <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
@@ -724,7 +771,49 @@ mount(() => {
             messages={() => botMessages}
             userScroll={() => {}}
             openLink={async () => {}}
-            quote={() => {}}
+            quote={(_message, text) => {
+              botActionState.set(`quote:${text.trim()}`);
+              return true;
+            }}
+            comment={(_message, text) => {
+              botActionState.set(`comment:${text.trim()}`);
+              return true;
+            }}
+            askBeside={
+              !botActiveTurn()
+                ? (_message, text) => {
+                    botActionState.set(`ask:${text?.trim() || 'whole'}`);
+                    return true;
+                  }
+                : undefined
+            }
+            sideMarks={() => [
+              {
+                id: 'side-matched',
+                title: 'Matched Bot side',
+                quotes: ['elderberry'],
+                open: botOpenedSide() === 'side-matched',
+              },
+              {
+                id: 'side-unread',
+                title: 'Unread Bot side',
+                quotes: ['elderberry'],
+                open: botOpenedSide() === 'side-unread',
+              },
+            ]}
+            openSide={(id) => botOpenedSide.set(id)}
+            replyNotes={(marked) => (
+              <SideNotes
+                questions={() =>
+                  botShowSideNotes()
+                    ? botSideQuestions.filter((item) => !marked().has(item.id) || item.hasUnread)
+                    : []
+                }
+                shown={() => (botOpenedSide() === 'none' ? null : botOpenedSide())}
+                open={(id) => botOpenedSide.set(id)}
+              />
+            )}
+            scrollTick={botScrollTick}
             multiSelect={batchExport.selection}
           />
           <MessageSelectionBar controller={batchExport} />
