@@ -980,6 +980,7 @@ impl Projects {
         if !super::floor_allows_mcp(floor) {
             return Ok(Prepared::Ready(self.base()));
         }
+        self.tool_providers.wait_initial_ready().await;
         self.prepared(self.proposal(workspace).await?, floor).await
     }
     pub async fn capture_global(
@@ -989,6 +990,7 @@ impl Projects {
         if !super::floor_allows_mcp(floor) {
             return Ok(self.base());
         }
+        self.tool_providers.wait_initial_ready().await;
         match self.prepared(self.propose(None).await?, floor).await? {
             Prepared::Ready(revision) => Ok(revision),
             Prepared::Startup(proposal) => self.start(*proposal, floor).await,

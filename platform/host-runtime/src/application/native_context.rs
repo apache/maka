@@ -143,6 +143,7 @@ pub struct NativeServices {
     pub(super) activation: Activation,
     pub(super) imports: Arc<BTreeMap<String, Vec<Binding>>>,
     pub(super) dynamic_imports: tokio::sync::watch::Receiver<Arc<BTreeMap<String, Vec<Binding>>>>,
+    pub(super) dynamic_imports_settling: tokio::sync::watch::Receiver<bool>,
     pub(super) exports: Arc<BTreeMap<String, Binding>>,
     pub(super) dispatch: Weak<Dispatch>,
     pub(super) issuer: Issuer,
@@ -215,6 +216,10 @@ impl NativeServices {
         &self,
     ) -> tokio::sync::watch::Receiver<Arc<BTreeMap<String, Vec<Binding>>>> {
         self.dynamic_imports.clone()
+    }
+    /// Whether any non-disabled local target bound to a dynamic import is still starting.
+    pub fn watch_dynamic_imports_settling(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.dynamic_imports_settling.clone()
     }
     /// Select one captured service, including an export published by this owner.
     /// Own exports cannot execute until activation has successfully published them.

@@ -53,16 +53,19 @@ pub(super) struct Candidate {
 
 impl Candidate {
     pub(super) async fn run(self) -> Result<(), HostError> {
+        let startup_started = tokio::time::Instant::now();
         if std::env::var_os("MAKA_RUNTIME_HOST_LAUNCH_OWNER_LEASE_FD").is_some()
             || std::env::var_os("NODE_CHANNEL_FD").is_some()
         {
             return Err("native candidate requires its dedicated launcher pipe, not Node IPC or an updater lease".into());
         }
         let path = self.root.root;
+        let root_open_started = tokio::time::Instant::now();
         let root = tokio::task::spawn_blocking(move || {
             RootOwner::open(&path, &RootNamespaces::for_current_account()?)
         })
         .await??;
+        let root_open_elapsed = root_open_started.elapsed();
         if root.root_id() != self.expected_root_id {
             return Err("candidate State Root identity mismatch".into());
         }
@@ -104,6 +107,7 @@ impl Candidate {
         let mut product = host;
         let result = async {
             let host = &product.host;
+            let publish_started = tokio::time::Instant::now();
             let endpoint = LocalEndpoint::bind()?;
             let registration = host.publish_registration(
                 &endpoint.path,
@@ -112,6 +116,12 @@ impl Candidate {
                     .map(|listener| listener.local_addr())
                     .transpose()?,
             )?;
+            product.log_startup(
+                "candidate",
+                root_open_elapsed,
+                publish_started.elapsed(),
+                startup_started.elapsed(),
+            );
             let idle_host = host.clone();
             let idle_cancel = cancel.clone();
             let idle_grace = if deployment.is_some() {

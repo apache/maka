@@ -77,6 +77,7 @@ struct Owned {
     exports: Arc<BTreeMap<String, Binding>>,
     imports: Arc<BTreeMap<String, Vec<Binding>>>,
     dynamic_imports: Option<watch::Sender<Arc<BTreeMap<String, Vec<Binding>>>>>,
+    dynamic_imports_settling: Option<watch::Sender<bool>>,
     resource: Resource,
     lifecycle: ActivationLifecycle,
 }
@@ -307,6 +308,9 @@ pub(super) struct Owner {
     effective: Option<DeploymentRef>,
     origins: BTreeMap<InstanceId, maka_event_log::applications::SourceSnapshot>,
     pending: Vec<Instance>,
+    priority: BTreeSet<InstanceId>,
+    init_started: BTreeMap<InstanceId, tokio::time::Instant>,
+    slowest_init: Option<(String, std::time::Duration)>,
     activations: BTreeMap<InstanceId, Activation>,
     owned: BTreeMap<InstanceId, Owned>,
     sources: BTreeMap<PackageRef, Arc<Package>>,
@@ -360,7 +364,9 @@ impl Owner {
             Arc<maka_event_log::root_store::RootStore>,
         )>,
         shutdown_recovery_grace: std::time::Duration,
+        priority_consumers: BTreeSet<InstanceId>,
     ) -> Self {
+        let priority = priority_closure(&plan, &priority_consumers);
         Self {
             dispatch,
             pending: plan
@@ -369,6 +375,9 @@ impl Owner {
                 .filter(|i| !i.disabled)
                 .cloned()
                 .collect(),
+            priority,
+            init_started: BTreeMap::new(),
+            slowest_init: None,
             runtime: Runtime::new(plan),
             _input: input,
             persisted,
@@ -651,6 +660,8 @@ impl Owner {
         self._input = input;
         self.has_skill_packages = sources.values().any(|p| !p.manifest().skills.is_empty());
         self.sources = sources;
+        self.priority.clear();
+        self.init_started.clear();
         self.startup_error = None;
         self.startup_error_revision = None;
         self.initialization_failures.clear();
@@ -664,6 +675,8 @@ impl Owner {
         self.closing = true;
         self.starting = false;
         self.pending.clear();
+        self.priority.clear();
+        self.init_started.clear();
         for activation in self.activations.values() {
             self.runtime
                 .retire(activation)
@@ -805,17 +818,40 @@ impl Owner {
             self.sync_observers();
         }
     }
+    fn priority_settled(&self) -> bool {
+        self.priority.iter().all(|id| {
+            self.initialization_failures.contains(id)
+                || self
+                    .runtime
+                    .desired()
+                    .instances()
+                    .get(id)
+                    .is_none_or(|instance| instance.disabled)
+                || self
+                    .activations
+                    .get(id)
+                    .and_then(|a| self.runtime.status(a).ok())
+                    .is_some_and(|s| s.phase == Phase::Active)
+        })
+    }
     fn drive(&mut self) {
         if self.starting {
             let stalled = self.retiring_stalled();
             let mut progressed = true;
             while progressed {
                 progressed = false;
+                if !self.priority.is_empty() && self.priority_settled() {
+                    self.priority.clear();
+                }
                 for instance in std::mem::take(&mut self.pending) {
                     if self.closing || !self.starting {
                         break;
                     }
                     if self.initialization_failures.contains(&instance.identity) {
+                        continue;
+                    }
+                    if !self.priority.is_empty() && !self.priority.contains(&instance.identity) {
+                        self.pending.push(instance);
                         continue;
                     }
                     if let Some(reason) = stalled.get(&instance.identity) {
@@ -860,6 +896,23 @@ impl Owner {
                         self.fail_initialization(id, error);
                     }
                 }
+                if !progressed
+                    && !self.priority.is_empty()
+                    && (self.priority_settled()
+                        || (!self
+                            .owned
+                            .values()
+                            .any(|owned| owned.lifecycle.initializing())
+                            && !self.activations.iter().any(|(id, a)| {
+                                self.runtime
+                                    .status(a)
+                                    .is_ok_and(|s| s.phase == Phase::Retiring)
+                                    && !stalled.contains_key(id)
+                            })))
+                {
+                    self.priority.clear();
+                    progressed = true;
+                }
             }
             if self.starting
                 && self.initialization_failures.is_empty()
@@ -888,6 +941,7 @@ impl Owner {
                     .persisted
                     .as_ref()
                     .map(|(source, _)| source.reference().clone());
+                self.sync_dynamic_imports();
             } else if self.pending.is_empty()
                 && !self
                     .owned
@@ -898,6 +952,7 @@ impl Owner {
                 // All attempts have ended; failed resource cleanup remains
                 // separately owned. This source has never fully converged.
                 self.starting = false;
+                self.sync_dynamic_imports();
             } else if !self
                 .owned
                 .values()
@@ -918,6 +973,7 @@ impl Owner {
                     self.fail_initialization(instance.identity, reason);
                 }
                 self.starting = false;
+                self.sync_dynamic_imports();
             }
         }
         for observation in self.observations.values() {
@@ -1096,6 +1152,10 @@ impl Owner {
         } else {
             None
         };
+        let dynamic_imports_settling = has_dynamic
+            .then(|| watch::channel(self.has_settling_dynamic_targets(&instance.identity)).0);
+        self.init_started
+            .insert(instance.identity.clone(), tokio::time::Instant::now());
         // This fence precedes every asynchronous initialization step, including
         // module readiness. Retire cannot release an initializer's owner early.
         let resource = self
@@ -1108,6 +1168,7 @@ impl Owner {
                 exports: Arc::default(),
                 imports: Arc::new(imports),
                 dynamic_imports,
+                dynamic_imports_settling,
                 resource,
                 lifecycle: ActivationLifecycle::Initializing { vm: None },
             },
@@ -1150,6 +1211,10 @@ impl Owner {
                                 || watch::channel(Arc::default()).1,
                                 watch::Sender::subscribe,
                             ),
+                        dynamic_imports_settling: self.owned[activation.instance()]
+                            .dynamic_imports_settling
+                            .as_ref()
+                            .map_or_else(|| watch::channel(false).1, watch::Sender::subscribe),
                         exports: self.owned[activation.instance()].exports.clone(),
                         dispatch: self.dispatch.clone(),
                         issuer: self.issuer.clone(),
@@ -1263,12 +1328,14 @@ impl Owner {
                                 activation: activation.clone(),
                                 imports: self.owned[activation.instance()].imports.clone(),
                                 dynamic_imports: watch::channel(Arc::default()).1,
+                                dynamic_imports_settling: watch::channel(false).1,
                                 exports: self.owned[activation.instance()].exports.clone(),
                                 dispatch: self.dispatch.clone(),
                                 issuer: self.issuer.clone(),
                                 preparation_resources: self.preparation_resources.clone(),
                             },
                             state: instance_state,
+                            shutdown: self.closing_token.child_token(),
                         };
                         let close_module = module.clone();
                         let close: Close = Box::pin(async move {
@@ -2548,6 +2615,23 @@ impl Owner {
                 exports,
                 initialization,
             } => {
+                if let Some(started) = self.init_started.remove(activation.instance()) {
+                    let elapsed = started.elapsed();
+                    if self
+                        .slowest_init
+                        .as_ref()
+                        .is_none_or(|(_, previous)| elapsed > *previous)
+                    {
+                        let path = self
+                            .runtime
+                            .desired()
+                            .instances()
+                            .get(activation.instance())
+                            .map(|instance| instance.path.join("/"))
+                            .unwrap_or_else(|| format!("{:?}", activation.instance()));
+                        self.slowest_init = Some((path, elapsed));
+                    }
+                }
                 let was_retiring = self
                     .runtime
                     .status(&activation)
@@ -2974,6 +3058,7 @@ impl Owner {
                 .values()
                 .map(|a| self.runtime.status(a).expect("live activation"))
                 .collect(),
+            slowest_init: self.slowest_init.clone(),
         }
     }
     fn sync_observers(&self) {
@@ -3007,46 +3092,110 @@ impl Owner {
             self.active_packages.send_replace(Arc::new(active));
         }
     }
+    fn has_settling_dynamic_targets(&self, consumer: &InstanceId) -> bool {
+        if !self.starting || self.closing {
+            return false;
+        }
+        let Some(instance) = self.runtime.desired().instances().get(consumer) else {
+            return false;
+        };
+        let Some(entry) = instance.host_entry() else {
+            return false;
+        };
+        entry.imports.iter().any(|(name, import)| {
+            import.cardinality.is_dynamic()
+                && instance
+                    .bindings
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .any(|binding| {
+                        let maka_plugin_core::plan::Provider::Local {
+                            instance: target, ..
+                        } = &binding.provider
+                        else {
+                            return false;
+                        };
+                        let Some(target_instance) = self.runtime.desired().instances().get(target)
+                        else {
+                            return false;
+                        };
+                        if target_instance.disabled || self.initialization_failures.contains(target)
+                        {
+                            return false;
+                        }
+                        !self.activations.get(target).is_some_and(|activation| {
+                            self.runtime
+                                .status(activation)
+                                .is_ok_and(|s| s.phase == Phase::Active)
+                        })
+                    })
+        })
+    }
     fn sync_dynamic_imports(&self) {
         for (id, owned) in &self.owned {
-            let Some(sender) = &owned.dynamic_imports else {
-                continue;
-            };
-            let next = self
-                .activations
-                .get(id)
-                .filter(|activation| {
-                    self.runtime
-                        .phase(activation)
-                        .is_ok_and(|phase| phase != Phase::Retiring)
-                })
-                .and_then(|activation| {
-                    let instance = self.runtime.instance(activation).ok()?;
-                    let entry = instance.host_entry()?;
-                    let mut map = BTreeMap::new();
-                    for (name, import) in &entry.imports {
-                        if import.cardinality.is_dynamic() {
-                            let bindings = self
-                                .capture_dynamic_bindings(activation, name)
-                                .unwrap_or_default();
-                            map.insert(name.clone(), bindings);
+            if let Some(sender) = &owned.dynamic_imports {
+                let next = self
+                    .activations
+                    .get(id)
+                    .filter(|activation| {
+                        self.runtime
+                            .phase(activation)
+                            .is_ok_and(|phase| phase != Phase::Retiring)
+                    })
+                    .and_then(|activation| {
+                        let instance = self.runtime.instance(activation).ok()?;
+                        let entry = instance.host_entry()?;
+                        let mut map = BTreeMap::new();
+                        for (name, import) in &entry.imports {
+                            if import.cardinality.is_dynamic() {
+                                let bindings = self
+                                    .capture_dynamic_bindings(activation, name)
+                                    .unwrap_or_default();
+                                map.insert(name.clone(), bindings);
+                            }
                         }
-                    }
-                    Some(map)
-                })
-                .unwrap_or_default();
-            let unchanged = {
-                let current = sender.borrow();
-                same_dynamic_bindings(&current, &next)
-            };
-            if !unchanged {
-                sender.send_replace(Arc::new(next));
+                        Some(map)
+                    })
+                    .unwrap_or_default();
+                let unchanged = {
+                    let current = sender.borrow();
+                    same_dynamic_bindings(&current, &next)
+                };
+                if !unchanged {
+                    sender.send_replace(Arc::new(next));
+                }
+            }
+            if let Some(settling) = &owned.dynamic_imports_settling {
+                let next_settling = self.has_settling_dynamic_targets(id);
+                if *settling.borrow() != next_settling {
+                    settling.send_replace(next_settling);
+                }
             }
         }
     }
     fn publish(&self) {
         self.updates.send_replace(self.snapshot());
     }
+}
+
+fn priority_closure(plan: &Plan, consumers: &BTreeSet<InstanceId>) -> BTreeSet<InstanceId> {
+    let mut closure = BTreeSet::new();
+    let mut stack: Vec<InstanceId> = consumers.iter().cloned().collect();
+    while let Some(id) = stack.pop() {
+        let Some(instance) = plan.instances().get(&id) else {
+            continue;
+        };
+        if instance.disabled || !closure.insert(id) {
+            continue;
+        }
+        for dependency in instance.dependencies() {
+            if let maka_plugin_core::plan::Dependency::Local(dep) = dependency {
+                stack.push(dep.clone());
+            }
+        }
+    }
+    closure
 }
 
 fn same_dynamic_bindings(

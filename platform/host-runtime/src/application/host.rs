@@ -111,11 +111,22 @@ pub struct AuthenticatedPeerStream {
     pub stream: Channel,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct StartupTimings {
+    pub application_start: Duration,
+    pub endpoints_start: Duration,
+    pub access_prepare: Duration,
+    pub release_superseded: Duration,
+    pub total: Duration,
+    pub slowest_plugin: Option<(String, Duration)>,
+}
+
 /// Opened only from a checked, persisted source and trusted endpoint grants.
 /// The caller retains this owner after any failed cleanup acknowledgement.
 pub struct Host {
     root: Arc<maka_event_log::root::RootOwner>,
     options: Options,
+    startup_timings: StartupTimings,
     application: Application,
     store: Arc<RootStore>,
     access: Arc<maka_config::ConfigurationStore>,
@@ -245,6 +256,7 @@ impl Host {
         configuration: Configuration,
         options: Options,
     ) -> std::result::Result<Arc<Self>, StartupFailure> {
+        let startup_started = tokio::time::Instant::now();
         let mut application_owner: Option<Application> = None;
         let mut access_owner: Option<Arc<maka_config::ConfigurationStore>> = None;
         let mut access_cleanup = None;
@@ -270,31 +282,6 @@ impl Host {
             let source = loaded.source().reference.clone();
             let access_grant = publication_grant(&source, &configuration)?;
             let device_grant = device_grant(&source);
-            let identity_path = root
-                .canonical_path()
-                .join(maka_remote_pairing::HOST_IDENTITY_FILE);
-            let identity = tokio::task::spawn_blocking(move || {
-                maka_remote_pairing::DeviceIdentity::load_or_create(&identity_path)
-            })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
-            access_owner = Some(Arc::new(
-                maka_config::ConfigurationStore::for_root(root.clone())
-                    .await
-                    .map_err(|error| {
-                        if matches!(
-                            &error,
-                            maka_config::ConfigError::Store(
-                                maka_event_log::StoreError::StartupCleanupFailed { .. }
-                            )
-                        ) {
-                            access_cleanup = Some(error.to_string());
-                        }
-                        error.to_string()
-                    })?,
-            ));
-            let access = access_owner.as_ref().expect("configuration opened").clone();
             let local_peers = Arc::new(local_peers::LocalPeerRouter::new());
             if let Some(inner) = native.root_router.take() {
                 native.root_router = Some(local_peers::CombinedRootRouter::new(
@@ -307,7 +294,12 @@ impl Host {
                 .as_ref()
                 .and_then(|router| router.ingress_grant());
             let policy = Arc::new(PeerPolicy::default());
-            application_owner = Some(Application::start_loaded_with_grace(
+            let priority_consumers = endpoints
+                .values()
+                .map(|endpoint| endpoint.consumer.clone())
+                .collect();
+            let application_started = tokio::time::Instant::now();
+            application_owner = Some(Application::start_loaded_with_options(
                 store.clone(),
                 loaded,
                 with_gateway(native)?,
@@ -315,20 +307,90 @@ impl Host {
                 policy.clone(),
                 scripts,
                 options.shutdown_recovery_grace,
+                priority_consumers,
             )?);
-            let application = application_owner.as_ref().expect("application started");
-            Endpoints::start(&application.client(), endpoints).await?;
-            access
-                .prepare_host_peer_access(access_grant.clone(), device_grant.clone())
+            let application_start = application_started.elapsed();
+            let application_client = application_owner
+                .as_ref()
+                .expect("application started")
+                .client();
+            let identity_path = root
+                .canonical_path()
+                .join(maka_remote_pairing::HOST_IDENTITY_FILE);
+            let access_root = root.clone();
+            let grant_for_access = access_grant.clone();
+            let device_for_access = device_grant.clone();
+            let endpoints_fut = async {
+                let started = tokio::time::Instant::now();
+                let res = Endpoints::start(&application_client, endpoints).await;
+                (res, started.elapsed())
+            };
+            let identity_fut = async {
+                tokio::task::spawn_blocking(move || {
+                    maka_remote_pairing::DeviceIdentity::load_or_create(&identity_path)
+                })
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())
+            };
+            let access_fut = async {
+                let started = tokio::time::Instant::now();
+                match maka_config::ConfigurationStore::for_root(access_root).await {
+                    Ok(opened) => {
+                        let access = Arc::new(opened);
+                        let prepared = access
+                            .prepare_host_peer_access(grant_for_access, device_for_access)
+                            .await
+                            .map_err(|error| error.to_string());
+                        (Ok(access), prepared, None, started.elapsed())
+                    }
+                    Err(error) => {
+                        let cleanup = matches!(
+                            &error,
+                            maka_config::ConfigError::Store(
+                                maka_event_log::StoreError::StartupCleanupFailed { .. }
+                            )
+                        )
+                        .then(|| error.to_string());
+                        (Err(error.to_string()), Ok(()), cleanup, started.elapsed())
+                    }
+                }
+            };
+            let (
+                (endpoints_res, endpoints_start),
+                identity_res,
+                (access_res, peer_access_res, cleanup_err, access_prepare),
+            ) = tokio::join!(endpoints_fut, identity_fut, access_fut);
+            if let Some(err) = cleanup_err {
+                access_cleanup = Some(err);
+            }
+            match access_res {
+                Ok(access) => access_owner = Some(access),
+                Err(error) => return Err(error),
+            }
+            let identity = identity_res?;
+            endpoints_res?;
+            peer_access_res?;
+            let access = access_owner.as_ref().expect("configuration opened").clone();
+            let release_started = tokio::time::Instant::now();
             // Only this running revision and newer ones can still have callers.
             if let Err(error) = store.release_superseded_application_sources(&source).await {
                 tracing::error!(%error, "Superseded application sources remain installed");
             }
+            let release_superseded = release_started.elapsed();
+            let slowest_plugin = application_client.snapshot().slowest_init;
+            let startup_timings = StartupTimings {
+                application_start,
+                endpoints_start,
+                access_prepare,
+                release_superseded,
+                total: startup_started.elapsed(),
+                slowest_plugin,
+            };
             let host = Arc::new(Self {
                 root,
                 options,
+                startup_timings,
                 source,
                 application: application_owner.take().expect("application started"),
                 store,
@@ -579,6 +641,43 @@ impl Host {
                 .map(|instance| instance.calls)
                 .sum(),
         }
+    }
+    pub fn startup_timings(&self) -> &StartupTimings {
+        &self.startup_timings
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_startup(
+        &self,
+        mode: &'static str,
+        root_open: Duration,
+        open_store: Duration,
+        catalog: Duration,
+        prepare: Duration,
+        host_open: Duration,
+        publish_registration: Duration,
+        total: Duration,
+    ) {
+        let host = &self.startup_timings;
+        let (slowest_plugin, slowest_plugin_ms) = match &host.slowest_plugin {
+            Some((name, duration)) => (name.as_str(), duration.as_millis() as u64),
+            None => ("none", 0),
+        };
+        tracing::info!(
+            target: "maka::startup",
+            mode,
+            root_open_ms = root_open.as_millis() as u64,
+            open_store_ms = open_store.as_millis() as u64,
+            catalog_ms = catalog.as_millis() as u64,
+            prepare_ms = prepare.as_millis() as u64,
+            endpoints_start_ms = host.endpoints_start.as_millis() as u64,
+            access_prepare_ms = host.access_prepare.as_millis() as u64,
+            host_open_ms = host_open.as_millis() as u64,
+            publish_registration_ms = publish_registration.as_millis() as u64,
+            total_ms = total.as_millis() as u64,
+            slowest_plugin,
+            slowest_plugin_ms,
+            "Host startup ready"
+        );
     }
     pub fn wait_for_drain(&self) -> impl Future<Output = ()> + Send + 'static {
         let stop = self.stop.clone();

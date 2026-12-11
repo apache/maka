@@ -114,22 +114,31 @@ impl Snapshot {
     }
 }
 
+struct ReadyOnDrop(tokio::sync::watch::Sender<bool>);
+impl Drop for ReadyOnDrop {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
 pub(crate) struct Registry {
     services: NativeServices,
     snapshot: RwLock<Arc<Snapshot>>,
+    initial_ready: tokio::sync::watch::Receiver<bool>,
+    stop: CancellationToken,
 }
 
 impl Registry {
-    pub(crate) async fn start(
+    pub(crate) fn start(
         services: NativeServices,
         base_tools: &crate::tools::Declarations,
         workers: &TaskTracker,
         stop: CancellationToken,
     ) -> Arc<Self> {
-        Self::start_with_timeout(services, base_tools, workers, stop, DISCOVERY_TIMEOUT).await
+        Self::start_with_timeout(services, base_tools, workers, stop, DISCOVERY_TIMEOUT)
     }
 
-    async fn start_with_timeout(
+    fn start_with_timeout(
         services: NativeServices,
         base_tools: &crate::tools::Declarations,
         workers: &TaskTracker,
@@ -138,45 +147,39 @@ impl Registry {
     ) -> Arc<Self> {
         let base_tool_names: Arc<BTreeSet<String>> =
             Arc::new(base_tools.as_catalog().names().into_iter().collect());
-        let registry = Arc::new(Self {
-            services: services.clone(),
-            snapshot: RwLock::new(Arc::new(Snapshot::empty())),
-        });
         let mut watch = services.watch_dynamic_imports();
+        let mut settling = services.watch_dynamic_imports_settling();
         let initial_bindings = watch
             .borrow_and_update()
             .get(IMPORT)
             .cloned()
             .unwrap_or_default();
-        let mut discovered: BTreeMap<String, DiscoveredProvider> = BTreeMap::new();
-        let (_, initial_targets) = prune_and_diff(&mut discovered, &initial_bindings);
-        if !initial_targets.is_empty() {
-            discover_providers(&services, &stop, timeout, &mut discovered, initial_targets).await;
-            if !stop.is_cancelled() {
-                let latest_bindings = watch.borrow().get(IMPORT).cloned().unwrap_or_default();
-                let (_, _) = prune_and_diff(&mut discovered, &latest_bindings);
-                registry.publish(&discovered, &base_tool_names);
-            }
-        }
+        let initial_settling = *settling.borrow_and_update();
+        let already_ready = initial_bindings.is_empty() && !initial_settling;
+        let (ready_tx, initial_ready) = tokio::sync::watch::channel(already_ready);
+        let registry = Arc::new(Self {
+            services: services.clone(),
+            snapshot: RwLock::new(Arc::new(Snapshot::empty())),
+            initial_ready,
+            stop: stop.clone(),
+        });
         let watch_registry = registry.clone();
         let watch_services = services;
         let watch_base_names = base_tool_names;
         let watch_stop = stop;
         workers.spawn(async move {
+            let ready_guard = ReadyOnDrop(ready_tx);
+            let mut discovered: BTreeMap<String, DiscoveredProvider> = BTreeMap::new();
+            let mut pending_bindings = Some(initial_bindings);
             loop {
-                tokio::select! {
-                    _ = watch_stop.cancelled() => break,
-                    changed = watch.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                }
-                let current_bindings = watch
-                    .borrow_and_update()
-                    .get(IMPORT)
-                    .cloned()
-                    .unwrap_or_default();
+                let current_bindings = match pending_bindings.take() {
+                    Some(bindings) => bindings,
+                    None => watch
+                        .borrow_and_update()
+                        .get(IMPORT)
+                        .cloned()
+                        .unwrap_or_default(),
+                };
                 let (removed_any, to_discover) = prune_and_diff(&mut discovered, &current_bindings);
                 if removed_any {
                     watch_registry.publish(&discovered, &watch_base_names);
@@ -197,9 +200,56 @@ impl Registry {
                     let (_, _) = prune_and_diff(&mut discovered, &latest_bindings);
                     watch_registry.publish(&discovered, &watch_base_names);
                 }
+                if !*ready_guard.0.borrow() {
+                    let latest_bindings = watch
+                        .borrow_and_update()
+                        .get(IMPORT)
+                        .cloned()
+                        .unwrap_or_default();
+                    let (_, remaining) = prune_and_diff(&mut discovered, &latest_bindings);
+                    let still_settling = *settling.borrow_and_update();
+                    if !remaining.is_empty() {
+                        pending_bindings = Some(latest_bindings);
+                        continue;
+                    }
+                    if !still_settling {
+                        ready_guard.0.send_replace(true);
+                    }
+                }
+                let wait_settling = !*ready_guard.0.borrow();
+                tokio::select! {
+                    _ = watch_stop.cancelled() => break,
+                    changed = watch.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = settling.changed(), if wait_settling => {
+                        if changed.is_err() {
+                            ready_guard.0.send_replace(true);
+                        }
+                    }
+                }
             }
         });
         registry
+    }
+
+    pub(crate) async fn wait_initial_ready(&self) {
+        if *self.initial_ready.borrow() || self.stop.is_cancelled() {
+            return;
+        }
+        let mut ready = self.initial_ready.clone();
+        while !*ready.borrow_and_update() {
+            tokio::select! {
+                _ = self.stop.cancelled() => return,
+                changed = ready.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
@@ -716,7 +766,7 @@ async fn discover_one_provider(
     let value = tokio::select! {
         _ = stop.cancelled() => {
             cancel.cancel();
-            let _ = request.finish().await;
+            let _ = tokio::time::timeout(DISCOVERY_FINISH_TIMEOUT, request.finish()).await;
             return None;
         }
         outcome = tokio::time::timeout(timeout, call) => match outcome {
@@ -1512,8 +1562,7 @@ mod tests {
             &workers,
             stop.clone(),
             Duration::from_millis(120),
-        )
-        .await;
+        );
         // Wait briefly for dynamic providers that activated concurrently with consumer.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let snapshot = loop {
@@ -2410,8 +2459,7 @@ mod tests {
             &workers,
             stop.clone(),
             Duration::from_secs(2),
-        )
-        .await;
+        );
 
         let wait_for = |predicate: Box<dyn Fn(&Snapshot) -> bool>| {
             let registry = registry.clone();
@@ -2616,5 +2664,293 @@ mod tests {
         workers.close();
         workers.wait().await;
         app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_start_is_nonblocking_and_wait_initial_ready_synchronizes_slow_provider_and_shutdown()
+     {
+        use maka_host_runtime::application::{
+            Application, NativeActivation, NativeRegistry,
+            transport::{PeerPolicy, with_gateway},
+        };
+        use maka_plugin_core::{
+            composition::Input,
+            contract::{Availability, Cardinality, Export, Import},
+            package::{Declaration, EntryDeclaration, Implementation},
+        };
+        use tokio::sync::Notify;
+
+        struct SlowProviderHandler {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl maka_host_runtime::application::Handler for SlowProviderHandler {
+            fn call(
+                &self,
+                method: String,
+                _input: Value,
+                context: maka_host_runtime::application::Context,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                maka_host_runtime::application::HandlerResult,
+            > {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                Box::pin(async move {
+                    if method == "listTools" {
+                        entered.notify_one();
+                        tokio::select! {
+                            _ = context.scope().cancellation.cancelled() => {
+                                return Err(maka_host_runtime::application::HandlerError::from(
+                                    "cancelled".to_owned(),
+                                ));
+                            }
+                            _ = release.notified() => {}
+                        }
+                        return Ok(maka_host_runtime::application::HandlerValue::Json(
+                            serde_json::json!({
+                                "tools": [{
+                                    "name": "SlowTool",
+                                    "description": "Loaded after startup",
+                                    "inputSchema": { "type": "object" }
+                                }]
+                            }),
+                        ));
+                    }
+                    Ok(maka_host_runtime::application::HandlerValue::Json(
+                        serde_json::json!({ "content": {}, "isError": false }),
+                    ))
+                })
+            }
+        }
+
+        let provider_pkg = make_pkg(
+            "test.slow.toolprovider",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.slow.toolprovider".into(),
+                    },
+                    configuration: serde_json::json!({ "type": "object" }).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        "tools".into(),
+                        Export {
+                            contract: maka_agent_api::tool_provider::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let consumer_pkg = make_pkg(
+            "test.slow.consumer",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.slow.consumer".into(),
+                    },
+                    configuration: serde_json::json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "toolProviders".into(),
+                        Import {
+                            contract: maka_agent_api::tool_provider::contract(),
+                            cardinality: Cardinality::Dynamic { max: 8 },
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+
+        let list_entered = Arc::new(Notify::new());
+        let list_release = Arc::new(Notify::new());
+        let (services_tx, services_rx) = tokio::sync::oneshot::channel();
+        let services_tx = Arc::new(std::sync::Mutex::new(Some(services_tx)));
+
+        let mut native = NativeRegistry::default();
+        let entered_for_provider = list_entered.clone();
+        let release_for_provider = list_release.clone();
+        native
+            .insert(
+                "test.slow.toolprovider".into(),
+                Arc::new(move |_ctx, _cfg| {
+                    let entered = entered_for_provider.clone();
+                    let release = release_for_provider.clone();
+                    Box::pin(async move {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "tools".into(),
+                                maka_plugin_core::runtime::Published {
+                                    contract: maka_agent_api::tool_provider::contract(),
+                                    value: Arc::new(SlowProviderHandler { entered, release })
+                                        as Arc<dyn maka_host_runtime::application::Handler>,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+        let tx_for_consumer = services_tx.clone();
+        native
+            .insert(
+                "test.slow.consumer".into(),
+                Arc::new(move |ctx, _cfg| {
+                    let tx = tx_for_consumer.clone();
+                    Box::pin(async move {
+                        if let Some(tx) = tx.lock().unwrap().take() {
+                            let _ = tx.send(ctx.services().clone());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let input: Input = serde_json::from_value(serde_json::json!({
+            "instances": {
+                "provider": {
+                    "key": Uuid::new_v4(),
+                    "package": { "source": "pinned", "package": provider_pkg.application_ref() },
+                    "usePackage": "host"
+                },
+                "consumer": {
+                    "key": Uuid::new_v4(),
+                    "package": { "source": "pinned", "package": consumer_pkg.application_ref() },
+                    "usePackage": "host",
+                    "bindings": {
+                        "toolProviders": [{ "kind": "instance", "path": ["provider"], "export": "tools" }]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+        let deployment = Uuid::new_v4();
+        store
+            .commit_application(
+                deployment,
+                0,
+                input,
+                vec![],
+                vec![provider_pkg, consumer_pkg],
+            )
+            .await
+            .unwrap();
+        let policy = Arc::new(PeerPolicy::default());
+        let app = Application::start_from_store(
+            store.clone(),
+            deployment,
+            with_gateway(native).unwrap(),
+            policy.issuer(),
+            policy,
+            None,
+        )
+        .await
+        .unwrap();
+        app.ready().await.unwrap();
+        let services = services_rx.await.unwrap();
+
+        let base_catalog = crate::tools::Declarations::from_catalog(
+            maka_tools::ToolCatalog::new(std::iter::empty()).unwrap(),
+        );
+        let workers = TaskTracker::new();
+        let stop = CancellationToken::new();
+
+        // Start returns immediately without waiting for slow provider's listTools().
+        let started = tokio::time::Instant::now();
+        let registry = Registry::start_with_timeout(
+            services.clone(),
+            &base_catalog,
+            &workers,
+            stop.clone(),
+            Duration::from_secs(10),
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "Registry::start must not block on slow provider discovery"
+        );
+
+        // Wait until background discovery actually enters listTools().
+        tokio::time::timeout(Duration::from_secs(2), list_entered.notified())
+            .await
+            .expect("background discovery must start promptly");
+        assert!(!registry.contains("SlowTool"));
+
+        // First-call ready-barrier waits deterministically for initial discovery.
+        let barrier_registry = registry.clone();
+        let barrier = tokio::spawn(async move {
+            barrier_registry.wait_initial_ready().await;
+            barrier_registry.contains("SlowTool")
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!barrier.is_finished());
+
+        list_release.notify_one();
+        let found = tokio::time::timeout(Duration::from_secs(2), barrier)
+            .await
+            .expect("ready barrier must unblock once initial discovery completes")
+            .unwrap();
+        assert!(
+            found,
+            "SlowTool must be visible immediately after ready barrier"
+        );
+
+        stop.cancel();
+        workers.close();
+        workers.wait().await;
+
+        // Shutdown cancellation during blocked listTools() must unwind promptly without waiting for timeout.
+        let stop2 = CancellationToken::new();
+        let workers2 = TaskTracker::new();
+        let registry2 = Registry::start_with_timeout(
+            services,
+            &base_catalog,
+            &workers2,
+            stop2.clone(),
+            Duration::from_secs(10),
+        );
+        tokio::time::timeout(Duration::from_secs(2), list_entered.notified())
+            .await
+            .unwrap();
+        let wait_task = tokio::spawn({
+            let registry2 = registry2.clone();
+            async move { registry2.wait_initial_ready().await }
+        });
+        stop2.cancel();
+        tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("wait_initial_ready must unblock promptly on shutdown")
+            .unwrap();
+        workers2.close();
+        tokio::time::timeout(Duration::from_secs(2), workers2.wait())
+            .await
+            .expect("discovery background task must exit promptly on shutdown");
+
+        app.shutdown().await.unwrap();
+        store.drain().await;
     }
 }
