@@ -40,3 +40,18 @@ test("hidesBottomBarWhenPushed survives cancelled edge swipe and restores on set
   await app.press("id:tap-tab-stats");
   await app.waitFor("depth=1 selected=1 hits=2");
 });
+
+// Detaching a sibling stack whose active page hid the TabBar must restore the
+// bar on the surviving page rather than leaving it hidden.
+test("detaching a stack that hid the TabBar restores it on the surviving page", async () => {
+  const app = await open("./BottomBar.tsx");
+  await app.waitFor("depth=1 selected=0 hits=0");
+  await app.press("id:mount-hiding-stack");
+  await app.waitFor("overlay=1");
+  await app.wait(600);
+  await app.press("id:unmount-hiding-stack");
+  await app.waitFor("depth=1 selected=0 hits=0");
+  await app.wait(600);
+  await app.press("id:tap-tab-stats");
+  await app.waitFor("depth=1 selected=1 hits=0");
+});

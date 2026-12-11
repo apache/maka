@@ -2391,15 +2391,21 @@ fn update_bottom_bar(nav: &UINavigationController, update: BottomBarUpdate) {
             return;
         }
         for sub in view.subviews().iter() {
-            if sub.isHidden() {
-                continue;
-            }
             // SAFETY: asking UIKit for the class of a subview.
             let is_bar: bool =
                 unsafe { msg_send![&*sub, isKindOfClass: objc2_ui_kit::UITabBar::class()] };
             if is_bar {
-                out.push(sub.clone());
-            } else {
+                // Our bar hides itself once a push has moved it out of sight
+                // (`nshSetBottomHidden:`), so a hidden one is still the bar
+                // the pop has to bring back. A hidden container still rules
+                // it out (checked above at each level).
+                // SAFETY: asking a view whether it is ours.
+                let ours: bool =
+                    unsafe { msg_send![&*sub, respondsToSelector: sel!(nshSetBottomHidden:)] };
+                if ours || !sub.isHidden() {
+                    out.push(sub.clone());
+                }
+            } else if !sub.isHidden() {
                 collect_tab_bars(&sub, depth - 1, out);
             }
         }

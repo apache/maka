@@ -826,7 +826,7 @@ pub(crate) struct Mounter {
     /// Views whose transform went back to the identity: the stacks inside
     /// them are laid out again ([`Mounter::lay_out_untransformed`]).
     untransformed: Vec<NodeId>,
-    /// A retained tab changed visibility; sync the newly visible stack.
+    /// A tab's visibility or stack membership changed; sync surviving visible stacks.
     bottom_bar_dirty: bool,
     /// Stacks whose screens changed during a push or pop transition: they
     /// catch up when it ends (UIKit breaks transitions that start while
@@ -1559,7 +1559,8 @@ impl Mounter {
                         self.untransformed.push(child);
                     }
                 }
-                if let (Some(p), Some(c)) = (self.slot(parent), self.slot(child)) {
+                let is_stack = if let (Some(p), Some(c)) = (self.slot(parent), self.slot(child)) {
+                    let is_stack = matches!(c.native, Native::Stack(_));
                     let zoom = p.zoom_view();
                     let p = zoom
                         .as_deref()
@@ -1569,6 +1570,12 @@ impl Mounter {
                         Some(b) => p.insertSubview_belowSubview(c, b.native.view()),
                         None => p.addSubview(c),
                     }
+                    is_stack
+                } else {
+                    false
+                };
+                if is_stack {
+                    self.bottom_bar_dirty = true;
                 }
                 let mirrored = self.slot(parent).is_some_and(|p| p.mirrored);
                 self.set_in_mirrored(child, mirrored);
@@ -1585,7 +1592,8 @@ impl Mounter {
                 if self.remove_hosted(id) {
                     return false;
                 }
-                if let Some(s) = self.slot(id) {
+                let is_stack = if let Some(s) = self.slot(id) {
+                    let is_stack = matches!(s.native, Native::Stack(_));
                     match self.layout_animation.and_then(|a| a.delete) {
                         Some(t) => {
                             disappear(s.native.view(), id, &t, self.shared.clone(), self.mtm);
@@ -1593,6 +1601,12 @@ impl Mounter {
                         }
                         None => s.native.view().removeFromSuperview(),
                     }
+                    is_stack
+                } else {
+                    false
+                };
+                if is_stack {
+                    self.bottom_bar_dirty = true;
                 }
             }
             MountItem::Delete { id } => {
@@ -1678,6 +1692,9 @@ impl Mounter {
                     }
                     self.unlink_anim_view_nodes(id, &s.bindings);
                     self.dirty_animated.remove(&id);
+                    if matches!(s.native, Native::Stack(_)) {
+                        self.bottom_bar_dirty = true;
+                    }
                 }
                 let was_screen = self.shaders.draws_screen(id);
                 self.shaders.remove(id);
@@ -3778,10 +3795,15 @@ impl Mounter {
         if !matches!(s.native, Native::Image(_)) {
             return;
         }
-        // `center` shows the image at its own size: decoded so, where the
-        // other modes decode it at the view's.
-        let natural = |m: ResizeMode| m == ResizeMode::Center;
-        let same_decode = natural(s.decor.resize_mode()) == natural(resize_mode);
+        // `center` shows the image at its own size and decodes it so,
+        // `cover` decodes it to fill the view, the other modes to fit it
+        // ([`crate::image::ImageLoader::request`]).
+        let decode_size = |m: ResizeMode| match m {
+            ResizeMode::Center => 0,
+            ResizeMode::Cover => 1,
+            _ => 2,
+        };
+        let same_decode = decode_size(s.decor.resize_mode()) == decode_size(resize_mode);
         s.decor.set_fit(resize_mode, options.position);
         let same_source = same_decode
             && s.image.as_ref().map(|src| &src.uri) == source.as_ref().map(|src| &src.uri);
@@ -3908,17 +3930,26 @@ impl Mounter {
                 continue;
             };
             let size = view.bounds().size;
+            let mode = s.decor.resize_mode();
+            let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
+                crate::zoom::image_zoom(view).unwrap_or(1.0)
+            } else {
+                1.0
+            };
             // 0: the image's own size, which `center` shows.
-            let max_pixels = if s.decor.resize_mode() == ResizeMode::Center {
+            let max_pixels = if mode == ResizeMode::Center {
                 0
             } else {
-                let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
-                    crate::zoom::image_zoom(view).unwrap_or(1.0)
-                } else {
-                    1.0
-                };
                 crate::image::display_pixels(size.width.max(size.height), scale, zoom)
             };
+            // `cover` fills the view: an image of another shape decodes
+            // past its longer side.
+            let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
+                (
+                    crate::image::display_pixels(size.width, scale, zoom),
+                    crate::image::display_pixels(size.height, scale, zoom),
+                )
+            });
             let first_load = !s.image_shown;
             let filters = s
                 .style
@@ -3943,7 +3974,7 @@ impl Mounter {
                 }
                 match self
                     .images
-                    .request(id, &uri, data.as_ref(), max_pixels, scale, look)
+                    .request(id, &uri, data.as_ref(), max_pixels, cover, scale, look)
                 {
                     Request::Ready(decoded) => {
                         if let Some(s) = self.slot_mut(id) {
@@ -3957,7 +3988,7 @@ impl Mounter {
                     }
                     Request::Pending => {
                         if let Some(s) = self.slot_mut(id) {
-                            s.image_key = Some(ImageLoader::key(&uri, max_pixels, look));
+                            s.image_key = Some(ImageLoader::key(&uri, max_pixels, cover, look));
                             if first_load && s.events.contains(EventKind::LoadStart) {
                                 self.control.dispatch_event(
                                     id,
@@ -3975,7 +4006,7 @@ impl Mounter {
                 let plain = crate::image::Look::default();
                 match self
                     .images
-                    .request(id, &uri, data.as_ref(), max_pixels, scale, plain)
+                    .request(id, &uri, data.as_ref(), max_pixels, cover, scale, plain)
                 {
                     Request::Ready(decoded) => {
                         if let Some(s) = self.slot_mut(id) {
@@ -3984,7 +4015,8 @@ impl Mounter {
                     }
                     Request::Pending => {
                         if let Some(s) = self.slot_mut(id) {
-                            s.placeholder_key = Some(ImageLoader::key(&uri, max_pixels, plain));
+                            s.placeholder_key =
+                                Some(ImageLoader::key(&uri, max_pixels, cover, plain));
                         }
                     }
                 }
@@ -4015,6 +4047,7 @@ impl Mounter {
                 &image.uri,
                 None,
                 0,
+                None,
                 scale,
                 crate::image::Look::default(),
             ) {
@@ -4745,15 +4778,7 @@ impl Mounter {
             }
         }
         if std::mem::take(&mut self.bottom_bar_dirty) {
-            for (_, slot) in self.views.iter() {
-                if let Native::Stack(stack) = &slot.native {
-                    stack.sync_bottom_bar();
-                }
-            }
-            // A collapsed split's pages are in its compact stack.
-            for split in self.splits.values() {
-                split.compact.sync_bottom_bar();
-            }
+            self.sync_bottom_bars();
         }
         let mut headers = std::mem::take(&mut self.dirty_headers);
         headers.sort_unstable();
@@ -5787,10 +5812,23 @@ impl Mounter {
     /// Node `id` was deleted: if it was a split's, the split lets its
     /// columns go (their stacks take back their navigation controllers and
     /// pages).
+    fn sync_bottom_bars(&self) {
+        for (_, slot) in self.views.iter() {
+            if let Native::Stack(stack) = &slot.native {
+                stack.sync_bottom_bar();
+            }
+        }
+        // A collapsed split's pages are in its compact stack.
+        for split in self.splits.values() {
+            split.compact.sync_bottom_bar();
+        }
+    }
+
     fn split_deleted(&mut self, id: NodeId) {
         let Some(mut split) = self.splits.remove(&id) else {
             return;
         };
+        self.bottom_bar_dirty = true;
         split.compact.detach_screens();
         for &stack in split.columns.iter().flatten() {
             if let Some(Slot {
@@ -5835,10 +5873,17 @@ impl Mounter {
         };
         let scale = self.display_scale();
         let max_pixels = (size.width.max(size.height) * scale).ceil() as u32;
-        let key = crate::image::ImageLoader::key(uri, max_pixels, Default::default());
+        // A covering poster fills the video, as a covering image does.
+        let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
+            (
+                crate::image::display_pixels(size.width, scale, 1.0),
+                crate::image::display_pixels(size.height, scale, 1.0),
+            )
+        });
+        let key = crate::image::ImageLoader::key(uri, max_pixels, cover, Default::default());
         match self
             .images
-            .request(id, uri, None, max_pixels, scale, Default::default())
+            .request(id, uri, None, max_pixels, cover, scale, Default::default())
         {
             crate::image::Request::Ready(decoded) => {
                 if let Some(s) = self.slot_mut(id)
@@ -6607,13 +6652,20 @@ impl Mounter {
 
     /// The removal animation of view `id` finished.
     pub(crate) fn disappeared(&mut self, id: NodeId) {
-        if self.disappearing.remove(&id)
+        let is_stack = if self.disappearing.remove(&id)
             && let Some(s) = self.views.get_mut(id as usize)
         {
+            let is_stack = matches!(s.native, Native::Stack(_));
             let view = s.native.view();
             view.removeFromSuperview();
             view.layer().removeAllAnimations();
             apply_dynamic(s, &self.animator, true);
+            is_stack
+        } else {
+            false
+        };
+        if is_stack {
+            self.sync_bottom_bars();
         }
     }
 

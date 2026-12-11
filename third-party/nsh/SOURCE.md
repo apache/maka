@@ -148,14 +148,27 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 - **iOS navigation:** the persistent system tab bar reconciles directly with
   the visible stack at `didShow`, even when UIKit still exposes the finished
   transition coordinator. A coordinator that refuses an animation does not
-  drop the bar update.
+  drop the bar update. Includes upstream `longbridge/nsh#5502`
+  (`b0962015ec229f011320d14948799df9f161f2f9`), which finds the stack's own
+  hidden `UITabBar` during `collect_tab_bars` while continuing to skip hidden
+  containers, plus local `mount.rs` `sync_bottom_bars` / `bottom_bar_dirty`
+  reconciliation when a `Native::Stack` is inserted, removed, deleted, or
+  detached on split teardown.
+- **iOS interactive Liquid Glass:** includes upstream `longbridge/nsh#5326`
+  (`7183348247db189fdea6a0bf491f6b78f6a63c58`) across `decor.rs`, `visual.rs`,
+  `native_view.rs`, and `nsh-engine` platform tests so interactive glass
+  surfaces route touches into UIKit's glass container and respond to presses.
 - **iOS image decoding:** ImageIO selects a bounded single-frame raster size
   and uses a 64 MiB decoded-frame budget. Animations that don't fit show their
   first frame rather than accumulating all frames in memory. Once a native zoom
   settles, inline images re-decode from their mounted bytes at the zoomed pixel
   size, within the same bounds, without another download or app load event.
   Natural-size decodes keep Canvas crop coordinates intact when the raster
-  fits the byte budget, even past the view-sized long-edge limit.
+  fits the byte budget, even past the view-sized long-edge limit. Includes
+  upstream `longbridge/nsh#5316` (`ebbda0fb238076454bfb9f7d04c685616632d09d`)
+  across `image.rs`, `mount.rs`, and `canvas/offscreen.rs` so cover-resized
+  rasters decode large enough to fill their view and include cover dimensions in
+  their cache key.
 
 ## Maintenance and verification
 
