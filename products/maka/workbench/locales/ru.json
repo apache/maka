@@ -4446,5 +4446,12 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Архивировать неактивные сессии и безвозвратно удалить устаревшие трассировки инструментов в {count} подходящих сессиях (~{size} можно освободить). Сообщения диалогов останутся доступными для поиска.",
   "startup.failed": "Не удалось запустить Maka",
   "startup.stepProgress": "Шаг {current} из {total}",
-  "startup.upgradingDatabase": "Обновление базы данных"
+  "startup.upgradingDatabase": "Обновление базы данных",
+  "Move to Trash": "Переместить в Корзину",
+  "Move to Recycle Bin": "Переместить в Корзину",
+  "Uninstall in Settings": "Удалить в Параметрах",
+  "Move {app} to the Trash? You can restore it from the Trash later.": "Переместить «{app}» в Корзину? Вы сможете восстановить его из Корзины позже.",
+  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "Завершить «{app}» и переместить в Корзину? Вы сможете восстановить его из Корзины позже.",
+  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "Переместить «{name}» ({path}) в Корзину? Вы сможете восстановить этот объект из Корзины позже.",
+  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "Переместить «{name}» ({path}) в Корзину? Вы сможете восстановить этот объект из Корзины позже."
 }

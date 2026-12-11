@@ -564,5 +564,9 @@
   "{rows} rows × {cols} columns · {delimiter}": "{rows} 行 × {cols} 欄 · {delimiter}",
   "Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.": "部分儲存格超出預覽長度上限並已縮短。切換到原始碼可查看完整檔案。",
   "Reset default order": "重設預設次序",
-  "No fallback commands.": "暫無可用的回退命令。"
+  "No fallback commands.": "暫無可用的回退命令。",
+  "Move to Trash": "移至垃圾桶",
+  "Move {app} to the Trash? You can restore it from the Trash later.": "將「{app}」移至垃圾桶？你稍後可以從垃圾桶還原。",
+  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "結束「{app}」並將其移至垃圾桶？你稍後可以從垃圾桶還原。",
+  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "將「{name}」（{path}）移至垃圾桶？你稍後可以從垃圾桶還原。"
 }

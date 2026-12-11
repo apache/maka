@@ -4446,5 +4446,12 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "대상 세션 {count}개의 콜드 아카이브 및 오래된 도구 기록 영구 정리를 실행합니다(약 {size} 확보 예상). 대화 메시지는 계속 검색할 수 있습니다.",
   "startup.failed": "Maka를 시작하지 못했습니다",
   "startup.stepProgress": "{current} / {total}단계",
-  "startup.upgradingDatabase": "데이터베이스 업그레이드 중"
+  "startup.upgradingDatabase": "데이터베이스 업그레이드 중",
+  "Move to Trash": "휴지통으로 이동",
+  "Move to Recycle Bin": "휴지통으로 이동",
+  "Uninstall in Settings": "설정에서 제거",
+  "Move {app} to the Trash? You can restore it from the Trash later.": "“{app}” 앱을 휴지통으로 이동할까요? 나중에 휴지통에서 복원할 수 있습니다.",
+  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "“{app}” 앱을 종료하고 휴지통으로 이동할까요? 나중에 휴지통에서 복원할 수 있습니다.",
+  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "“{name}”({path}) 항목을 휴지통으로 이동할까요? 나중에 휴지통에서 복원할 수 있습니다.",
+  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "“{name}”({path}) 항목을 휴지통으로 이동할까요? 나중에 휴지통에서 복원할 수 있습니다."
 }

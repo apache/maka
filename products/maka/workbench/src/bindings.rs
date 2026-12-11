@@ -1402,6 +1402,16 @@ impl ApplicationHost {
         nsh_core::element::reveal_path(translate_host_path(&filesystem, path)?).await
     }
 
+    pub async fn trash_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
+        let (owner, filesystem) =
+            this.with(|host| (host.owner.clone(), host.owner.filesystem.clone()));
+        drop(this);
+        if matches!(filesystem, HostFilesystem::Remote) {
+            return Err("Requires local Host".into());
+        }
+        execute(owner, quick_tools::trash_local_path(path)).await
+    }
+
     pub async fn frontmost_application(this: Instance<Self>) -> Result<Option<String>, String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);

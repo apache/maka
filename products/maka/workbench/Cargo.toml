@@ -72,7 +72,7 @@ image = { version = "0.25", default-features = false, features = ["tiff"] }
 libc.workspace = true
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "NSResponder", "libc"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSArray", "NSBundle", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSLocale", "NSPropertyList", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSArray", "NSBundle", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSLocale", "NSPropertyList", "NSString", "NSURL"] }
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

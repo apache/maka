@@ -21,6 +21,13 @@ export function supportsFileSearch(os: string) {
   return os === 'macos' || os === 'windows';
 }
 
+export type Translate = (key: string, params?: Readonly<Record<string, string | number>>) => string;
+
+export interface FileTrashDescriptor {
+  readonly title: string;
+  readonly confirm: string;
+}
+
 export function pathLabel(path: string, os: string) {
   const windows = os === 'windows';
   const slash = Math.max(path.lastIndexOf('/'), windows ? path.lastIndexOf('\\') : -1);
@@ -32,5 +39,30 @@ export function pathLabel(path: string, os: string) {
         ? path.slice(0, slash + 1)
         : parent
       : parent.replace(/^\/Users\/[^/]+/, '~'),
+  };
+}
+
+export function fileTrashDescriptor(
+  path: string,
+  os: string,
+  translate: Translate,
+): FileTrashDescriptor {
+  const { title, detail } = pathLabel(path, os);
+  const location = detail || path;
+  if (os === 'windows') {
+    return {
+      title: translate('Move to Recycle Bin'),
+      confirm: translate(
+        'Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.',
+        { name: title, path: location },
+      ),
+    };
+  }
+  return {
+    title: translate('Move to Trash'),
+    confirm: translate(
+      'Move {name} ({path}) to the Trash? You can restore it from the Trash later.',
+      { name: title, path: location },
+    ),
   };
 }

@@ -4446,5 +4446,12 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archivar sesiones inactivas y podar permanentemente trazas antiguas de herramientas en {count} sesión(es) elegible(s) (~{size} recuperables). Los mensajes de conversación siguen siendo buscables.",
   "startup.failed": "No se pudo iniciar Maka",
   "startup.stepProgress": "Paso {current} de {total}",
-  "startup.upgradingDatabase": "Actualizando base de datos"
+  "startup.upgradingDatabase": "Actualizando base de datos",
+  "Move to Trash": "Trasladar a la Papelera",
+  "Move to Recycle Bin": "Mover a la Papelera de reciclaje",
+  "Uninstall in Settings": "Desinstalar en Configuración",
+  "Move {app} to the Trash? You can restore it from the Trash later.": "¿Trasladar {app} a la Papelera? Podrás restaurarla desde la Papelera más tarde.",
+  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "¿Salir de {app} y trasladarla a la Papelera? Podrás restaurarla desde la Papelera más tarde.",
+  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "¿Trasladar {name} ({path}) a la Papelera? Podrás restaurarlo desde la Papelera más tarde.",
+  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "¿Mover {name} ({path}) a la Papelera de reciclaje? Podrás restaurarlo desde la Papelera de reciclaje más tarde."
 }

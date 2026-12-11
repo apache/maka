@@ -28,7 +28,7 @@ import {
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { UiError } from '../../../products/maka/workbench/app/text';
 import { createScopes, ScopeSettings, statusLabel } from './settings';
-import { pathLabel, supportsFileSearch } from './paths';
+import { fileTrashDescriptor, pathLabel, supportsFileSearch } from './paths';
 import { afterKeyword } from '../../shared/quick-search';
 
 const keywords = () => localizedKeywords(['f', 'file'], 'launcher.keywords.file_search');
@@ -42,11 +42,13 @@ function FileSearch(props: {
   const { input, host } = props;
   const found = signal<readonly string[]>([]);
   const hint = signal('');
+  let refreshCurrent: (() => void) | null = null;
   effect(() => {
     const text = afterKeyword(input.query(), keywords());
     const roots = props.settings.roots();
     found.set([]);
     hint.set('');
+    refreshCurrent = null;
     if (!text || roots === null) return;
     if (!roots.length) {
       hint.set(tr('Choose a search folder in Settings.'));
@@ -67,8 +69,13 @@ function FileSearch(props: {
         if (current) input.report(reason);
       }
     }
+    refreshCurrent = () => {
+      clearTimeout(timer);
+      void refresh();
+    };
     cleanup(() => {
       current = false;
+      refreshCurrent = null;
       clearTimeout(timer);
     });
   });
@@ -76,6 +83,7 @@ function FileSearch(props: {
     emptyMessage: () => hint(),
     items: () =>
       found().map((path): QuickItem => {
+        const trash = fileTrashDescriptor(path, platform.os, tr);
         return {
           id: path,
           ...pathLabel(path, platform.os),
@@ -103,6 +111,17 @@ function FileSearch(props: {
                         : input.close(),
                     input.report,
                   ),
+              },
+              {
+                icon: 'trash',
+                startsGroup: true,
+                title: trash.title,
+                confirm: trash.confirm,
+                run: () =>
+                  void host.trashLocalPath(path).then(() => {
+                    found.set(found().filter((entry) => entry !== path));
+                    refreshCurrent?.();
+                  }, input.report),
               },
             ]),
         };

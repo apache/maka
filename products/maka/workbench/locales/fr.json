@@ -4446,5 +4446,12 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archiver les sessions inactives et purger définitivement les anciennes traces d'outils sur {count} session(s) éligible(s) (~{size} récupérables). Les messages restent recherchables.",
   "startup.failed": "Impossible de démarrer Maka",
   "startup.stepProgress": "Étape {current} sur {total}",
-  "startup.upgradingDatabase": "Mise à niveau de la base de données"
+  "startup.upgradingDatabase": "Mise à niveau de la base de données",
+  "Move to Trash": "Placer dans la Corbeille",
+  "Move to Recycle Bin": "Placer dans la Corbeille",
+  "Uninstall in Settings": "Désinstaller dans les Paramètres",
+  "Move {app} to the Trash? You can restore it from the Trash later.": "Placer « {app} » dans la Corbeille ? Vous pourrez la restaurer depuis la Corbeille ultérieurement.",
+  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "Quitter « {app} » et la placer dans la Corbeille ? Vous pourrez la restaurer depuis la Corbeille ultérieurement.",
+  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "Placer « {name} » ({path}) dans la Corbeille ? Vous pourrez le restaurer depuis la Corbeille ultérieurement.",
+  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "Placer « {name} » ({path}) dans la Corbeille ? Vous pourrez le restaurer depuis la Corbeille ultérieurement."
 }

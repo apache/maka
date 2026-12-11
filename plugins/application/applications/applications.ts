@@ -20,6 +20,33 @@
 export interface InstalledApplicationEntry {
   readonly path: string;
   readonly localizedName?: string | null | undefined;
+  readonly removable?: boolean | undefined;
+}
+
+export type Translate = (key: string, params?: Readonly<Record<string, string | number>>) => string;
+
+export interface ApplicationTrashDescriptor {
+  readonly title: string;
+  readonly confirm: string;
+}
+
+export function macApplicationTrashDescriptor(
+  app: InstalledApplicationEntry,
+  running: boolean,
+  translate: Translate,
+): ApplicationTrashDescriptor | null {
+  if (!app.removable) return null;
+  const name = applicationDisplayName(app);
+  return {
+    title: translate('Move to Trash'),
+    confirm: running
+      ? translate('Quit {app} and move it to the Trash? You can restore it from the Trash later.', {
+          app: name,
+        })
+      : translate('Move {app} to the Trash? You can restore it from the Trash later.', {
+          app: name,
+        }),
+  };
 }
 
 export function applicationFileName(path: string): string {

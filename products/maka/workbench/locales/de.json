@@ -4446,5 +4446,12 @@
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Kalte Sitzungen archivieren und veraltete Tool-Traces in {count} berechtigten Sitzungen dauerhaft entfernen (~{size} freigebbar). Gesprächsnachrichten bleiben durchsuchbar.",
   "startup.failed": "Maka konnte nicht gestartet werden",
   "startup.stepProgress": "Schritt {current} von {total}",
-  "startup.upgradingDatabase": "Datenbank wird aktualisiert"
+  "startup.upgradingDatabase": "Datenbank wird aktualisiert",
+  "Move to Trash": "In den Papierkorb legen",
+  "Move to Recycle Bin": "In den Papierkorb verschieben",
+  "Uninstall in Settings": "In den Einstellungen deinstallieren",
+  "Move {app} to the Trash? You can restore it from the Trash later.": "„{app}“ in den Papierkorb legen? Sie können sie später aus dem Papierkorb wiederherstellen.",
+  "Quit {app} and move it to the Trash? You can restore it from the Trash later.": "„{app}“ beenden und in den Papierkorb legen? Sie können sie später aus dem Papierkorb wiederherstellen.",
+  "Move {name} ({path}) to the Trash? You can restore it from the Trash later.": "„{name}“ ({path}) in den Papierkorb legen? Sie können das Objekt später aus dem Papierkorb wiederherstellen.",
+  "Move {name} ({path}) to the Recycle Bin? You can restore it from the Recycle Bin later.": "„{name}“ ({path}) in den Papierkorb verschieben? Sie können das Element später aus dem Papierkorb wiederherstellen."
 }

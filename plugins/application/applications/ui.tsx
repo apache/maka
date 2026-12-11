@@ -32,6 +32,7 @@ import {
   applicationDisplayName,
   applicationListsEqual,
   applicationSearchTerms,
+  macApplicationTrashDescriptor,
 } from './applications';
 
 const APPLICATION_REFRESH_TTL_MS = 15_000;
@@ -47,11 +48,20 @@ function useApplicationList<T>(
   const installed = signal<readonly T[]>([]);
   let alive = true;
   let inFlight = false;
+  let forcePending = false;
   let lastLoadedAt: number | null = null;
 
-  const refresh = () => {
-    if (!alive || inFlight) return;
-    if (lastLoadedAt !== null && performance.now() - lastLoadedAt < APPLICATION_REFRESH_TTL_MS) {
+  const refresh = (force = false) => {
+    if (!alive) return;
+    if (inFlight) {
+      if (force) forcePending = true;
+      return;
+    }
+    if (
+      !force &&
+      lastLoadedAt !== null &&
+      performance.now() - lastLoadedAt < APPLICATION_REFRESH_TTL_MS
+    ) {
       return;
     }
     inFlight = true;
@@ -63,12 +73,22 @@ function useApplicationList<T>(
         if (!applicationListsEqual(installed(), next, sameItem)) {
           installed.set(next);
         }
+        if (forcePending) {
+          forcePending = false;
+          refresh(true);
+        }
       },
       (error) => {
         inFlight = false;
+        forcePending = false;
         if (alive) input.report(error);
       },
     );
+  };
+
+  const remove = (predicate: (item: T) => boolean) => {
+    lastLoadedAt = null;
+    installed.set(installed().filter((item) => !predicate(item)));
   };
 
   cleanup(() => {
@@ -78,7 +98,7 @@ function useApplicationList<T>(
   effect(() => {
     if (input.visible()) refresh();
   });
-  return installed;
+  return { items: installed, remove, refresh };
 }
 
 function applicationIcons(host: ApplicationHost) {
@@ -119,14 +139,17 @@ function runningActions(
 }
 
 function macItems(input: QuickToolInput, host: ApplicationHost) {
-  const installed = useApplicationList(
+  const list = useApplicationList(
     input,
     () => host.installedApplications(),
-    (a, b) => a.path === b.path && (a.localizedName ?? null) === (b.localizedName ?? null),
+    (a, b) =>
+      a.path === b.path &&
+      (a.localizedName ?? null) === (b.localizedName ?? null) &&
+      a.removable === b.removable,
   );
   const iconOf = applicationIcons(host);
   return computed(() =>
-    search(installed(), input.query(), keywords(), applicationSearchTerms, true).map(
+    search(list.items(), input.query(), keywords(), applicationSearchTerms, true).map(
       ({ item: app, match }): QuickItem => {
         const title = applicationDisplayName(app);
         return {
@@ -139,6 +162,7 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
           async actions(): Promise<readonly QuickAction[]> {
             const pid = await host.applicationInstance(app.path);
             const run = (task: Promise<unknown>) => void task.then(input.close, input.report);
+            const trash = macApplicationTrashDescriptor(app, pid != null, tr);
             return [
               {
                 title: tr('Reveal in Finder'),
@@ -155,6 +179,21 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
                 : runningActions(title, 'hide', (action) =>
                     run(host.applicationAction(app.path, pid, action)),
                   )),
+              ...(trash === null
+                ? []
+                : [
+                    {
+                      title: trash.title,
+                      icon: 'trash' as const,
+                      startsGroup: true,
+                      confirm: trash.confirm,
+                      run: () =>
+                        void host.applicationAction(app.path, pid ?? 0, 'trash').then(() => {
+                          list.remove((entry) => entry.path === app.path);
+                          list.refresh(true);
+                        }, input.report),
+                    },
+                  ]),
             ];
           },
           match,
@@ -167,14 +206,14 @@ function macItems(input: QuickToolInput, host: ApplicationHost) {
 }
 
 function windowsItems(input: QuickToolInput, host: ApplicationHost) {
-  const installed = useApplicationList(
+  const list = useApplicationList(
     input,
     () => host.startMenuApplications(),
     (a, b) => a.id === b.id && a.name === b.name,
   );
   const iconOf = applicationIcons(host);
   return computed(() =>
-    search(installed(), input.query(), keywords(), (app) => [app.name], true).map(
+    search(list.items(), input.query(), keywords(), (app) => [app.name], true).map(
       ({ item, match }): QuickItem => ({
         id: item.id,
         title: item.name,
@@ -201,6 +240,12 @@ function windowsItems(input: QuickToolInput, host: ApplicationHost) {
               : runningActions(item.name, 'minimize', (action) =>
                   run(host.startMenuAction(item.id, action, instance)),
                 )),
+            {
+              title: tr('Uninstall in Settings'),
+              icon: 'trash',
+              startsGroup: true,
+              run: () => run(host.startMenuAction(item.id, 'uninstall', null)),
+            },
           ];
         },
         match,

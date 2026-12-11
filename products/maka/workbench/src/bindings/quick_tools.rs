@@ -61,6 +61,7 @@ pub struct StartMenuApplication {
 pub struct InstalledApplication {
     pub path: String,
     pub localized_name: Option<String>,
+    pub removable: bool,
 }
 
 #[derive(Clone, JsObject)]
@@ -569,6 +570,8 @@ fn default_standalone_applications() -> Vec<PathBuf> {
 fn installed_applications_in_roots_cached(
     roots: &[(PathBuf, u8)],
     standalone_apps: &[PathBuf],
+    removable_roots: &[PathBuf],
+    self_app: Option<&Path>,
     preferred_languages: &objc2_foundation::NSArray<objc2_foundation::NSString>,
     cache: &std::sync::Mutex<LocalizedNameCache>,
 ) -> Vec<InstalledApplication> {
@@ -618,9 +621,12 @@ fn installed_applications_in_roots_cached(
                 .as_deref()
                 .and_then(|name| normalize_display_name(name, file_name));
             if let Ok(path) = path.into_os_string().into_string() {
+                let removable =
+                    validate_removable_application_path(&path, removable_roots, self_app).is_ok();
                 results.push(InstalledApplication {
                     path,
                     localized_name,
+                    removable,
                 });
             }
         }
@@ -648,9 +654,13 @@ pub async fn installed_applications() -> Result<Vec<InstalledApplication>, Strin
         {
             objc2::rc::autoreleasepool(|_| {
                 let preferred_languages = objc2_foundation::NSLocale::preferredLanguages();
+                let removable_roots = removable_application_roots();
+                let self_app = current_app_bundle();
                 installed_applications_in_roots_cached(
                     &default_application_roots(),
                     &default_standalone_applications(),
+                    &removable_roots,
+                    self_app.as_deref(),
                     &preferred_languages,
                     &LOCALIZED_NAME_CACHE,
                 )
@@ -668,6 +678,7 @@ pub async fn installed_applications() -> Result<Vec<InstalledApplication>, Strin
                 Some(InstalledApplication {
                     path,
                     localized_name: None,
+                    removable: false,
                 })
             })
             .collect();
@@ -1213,9 +1224,548 @@ pub async fn application_instance(path: String) -> Result<Option<i32>, String> {
     }
 }
 
+fn enclosing_app_bundle(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|ancestor| {
+            ancestor
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        })
+        .map(Path::to_path_buf)
+}
+
+fn current_executable_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+fn current_app_bundle() -> Option<PathBuf> {
+    let exe = current_executable_path()?;
+    enclosing_app_bundle(&exe)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn removable_application_roots() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/Applications")];
+    if let Some(home) = std::env::home_dir() {
+        roots.push(home.join("Applications"));
+    }
+    roots
+}
+
+// Check raw segments directly because Path::components() silently strips interior "." segments.
+fn has_traversal_components(raw: &str, path: &Path) -> bool {
+    raw.split(['/', '\\'])
+        .any(|segment| segment == "." || segment == "..")
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+}
+
+fn is_unc_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+        }
+        _ => path
+            .to_str()
+            .is_some_and(|raw| raw.starts_with(r"\\") && !raw.starts_with(r"\\?\")),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(raw) => {
+            if let Some(rest) = raw.strip_prefix(r"\\?\")
+                && !rest.to_ascii_uppercase().starts_with("UNC\\")
+            {
+                PathBuf::from(rest)
+            } else {
+                path.to_path_buf()
+            }
+        }
+        None => path.to_path_buf(),
+    }
+}
+
+fn path_starts_with(candidate: &Path, prefix: &Path) -> bool {
+    #[cfg(windows)]
+    let (candidate, prefix) = (
+        strip_windows_verbatim_prefix(candidate),
+        strip_windows_verbatim_prefix(prefix),
+    );
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let mut cand_iter = candidate.components();
+        for pref_comp in prefix.components() {
+            let Some(cand_comp) = cand_iter.next() else {
+                return false;
+            };
+            let cand_s = cand_comp.as_os_str().to_string_lossy();
+            let pref_s = pref_comp.as_os_str().to_string_lossy();
+            if !cand_s.eq_ignore_ascii_case(&pref_s) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        candidate.starts_with(prefix)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_removable_application_path(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+    self_app: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("Invalid application path.".into());
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() || has_traversal_components(raw, path) {
+        return Err("Invalid application path.".into());
+    }
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        return Err("Target is not an application bundle.".into());
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Application not found.".to_owned())?;
+    if meta.file_type().is_symlink() {
+        return Err("Symbolic links cannot be moved to Trash from Applications.".into());
+    }
+    if !meta.is_dir() {
+        return Err("Target is not an application bundle.".into());
+    }
+    let parent = path.parent().ok_or("Invalid application path.")?;
+    let file_name = path.file_name().ok_or("Invalid application path.")?;
+    let canonical_parent =
+        std::fs::canonicalize(parent).map_err(|_| "Application folder not found.".to_owned())?;
+    let matched_root = allowed_roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .find(|root| path_starts_with(&canonical_parent, root))
+        .ok_or_else(|| {
+            "Only applications in /Applications or ~/Applications can be moved to Trash.".to_owned()
+        })?;
+    if let Ok(rel_parent) = canonical_parent.strip_prefix(&matched_root) {
+        for component in rel_parent.components() {
+            if Path::new(component.as_os_str())
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            {
+                return Err(
+                    "Embedded helper applications cannot be moved to Trash directly.".into(),
+                );
+            }
+        }
+    }
+    let joined = canonical_parent.join(file_name);
+    let canonical_target = std::fs::canonicalize(&joined).unwrap_or(joined);
+    if let Some(self_bundle) = self_app {
+        let canonical_self =
+            std::fs::canonicalize(self_bundle).unwrap_or_else(|_| self_bundle.to_path_buf());
+        if path_starts_with(&canonical_target, &canonical_self)
+            || path_starts_with(&canonical_self, &canonical_target)
+        {
+            return Err("Maka cannot move itself to Trash.".into());
+        }
+    }
+    Ok(canonical_target)
+}
+
+#[derive(Clone, Debug)]
+struct TrashPolicyContext {
+    protected_subtrees: Vec<PathBuf>,
+    protected_exact_and_ancestors: Vec<PathBuf>,
+    self_app: Option<PathBuf>,
+    self_exe: Option<PathBuf>,
+}
+
+impl TrashPolicyContext {
+    fn push_with_canonical(list: &mut Vec<PathBuf>, path: PathBuf) {
+        if let Ok(canonical) = std::fs::canonicalize(&path)
+            && canonical != path
+        {
+            list.push(canonical);
+        }
+        list.push(path);
+    }
+
+    fn system() -> Self {
+        let mut protected_subtrees = Vec::new();
+        let mut protected_exact_and_ancestors = Vec::new();
+
+        #[cfg(not(windows))]
+        {
+            for dir in [
+                "/System", "/Library", "/usr", "/bin", "/sbin", "/etc", "/var", "/private", "/dev",
+                "/cores", "/Network",
+            ] {
+                Self::push_with_canonical(&mut protected_subtrees, PathBuf::from(dir));
+            }
+            for dir in ["/", "/Users", "/Volumes", "/Applications"] {
+                Self::push_with_canonical(&mut protected_exact_and_ancestors, PathBuf::from(dir));
+            }
+            if let Some(home) = std::env::home_dir() {
+                Self::push_with_canonical(
+                    &mut protected_exact_and_ancestors,
+                    home.join("Applications"),
+                );
+                Self::push_with_canonical(&mut protected_exact_and_ancestors, home);
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let system_drive = std::env::var("SystemDrive")
+                .ok()
+                .filter(|drive| !drive.trim().is_empty())
+                .unwrap_or_else(|| "C:".to_owned());
+            let drive_root = format!("{system_drive}\\");
+            for rel in [
+                "Windows",
+                "Program Files",
+                "Program Files (x86)",
+                "ProgramData",
+                "$Recycle.Bin",
+                "System Volume Information",
+            ] {
+                Self::push_with_canonical(
+                    &mut protected_subtrees,
+                    PathBuf::from(&drive_root).join(rel),
+                );
+            }
+            for env_key in [
+                "SystemRoot",
+                "WINDIR",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "ProgramData",
+            ] {
+                if let Some(val) = std::env::var_os(env_key)
+                    && !val.is_empty()
+                {
+                    Self::push_with_canonical(&mut protected_subtrees, PathBuf::from(val));
+                }
+            }
+            Self::push_with_canonical(
+                &mut protected_exact_and_ancestors,
+                PathBuf::from(&drive_root).join("Users"),
+            );
+            if let Some(home) = std::env::home_dir() {
+                Self::push_with_canonical(&mut protected_exact_and_ancestors, home);
+            }
+        }
+
+        Self {
+            protected_subtrees,
+            protected_exact_and_ancestors,
+            self_app: current_app_bundle(),
+            self_exe: current_executable_path(),
+        }
+    }
+}
+
+fn validate_trash_file_path(raw: &str, policy: &TrashPolicyContext) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("Invalid file path.".into());
+    }
+    let path = Path::new(raw);
+    if is_unc_path(path) {
+        return Err("Network paths cannot be moved to Trash.".into());
+    }
+    if !path.is_absolute() || has_traversal_components(raw, path) {
+        return Err("Invalid file path.".into());
+    }
+    let parent = path
+        .parent()
+        .ok_or("Root directories cannot be moved to Trash.")?;
+    let file_name = path
+        .file_name()
+        .ok_or("Root directories cannot be moved to Trash.")?;
+    // Check symlink_metadata without following the final link so trashing a symlink only removes
+    // the link itself rather than resolving and deleting its target.
+    std::fs::symlink_metadata(path).map_err(|_| "File or folder not found.".to_owned())?;
+    let canonical_parent =
+        std::fs::canonicalize(parent).map_err(|_| "Parent folder not found.".to_owned())?;
+    let resolved_target = canonical_parent.join(file_name);
+
+    for candidate in [path, resolved_target.as_path()] {
+        for protected in &policy.protected_subtrees {
+            if path_starts_with(candidate, protected) {
+                return Err("System directories and files cannot be moved to Trash.".into());
+            }
+        }
+        for protected in &policy.protected_exact_and_ancestors {
+            if path_starts_with(protected, candidate) {
+                return Err("This protected folder cannot be moved to Trash.".into());
+            }
+        }
+        if let Some(self_bundle) = policy.self_app.as_deref()
+            && (path_starts_with(candidate, self_bundle)
+                || path_starts_with(self_bundle, candidate))
+        {
+            return Err("Maka cannot move itself to Trash.".into());
+        }
+        if let Some(self_exe) = policy.self_exe.as_deref()
+            && (path_starts_with(candidate, self_exe) || path_starts_with(self_exe, candidate))
+        {
+            return Err("Maka cannot move itself to Trash.".into());
+        }
+    }
+    Ok(resolved_target)
+}
+
+#[cfg(target_os = "macos")]
+fn invalidate_localized_name_cache(target: &Path) {
+    let mut guard = LOCALIZED_NAME_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.entries.remove(target);
+}
+
+#[cfg(target_os = "macos")]
+fn format_macos_trash_error(error: &objc2_foundation::NSError) -> String {
+    let domain = error.domain().to_string();
+    let code = error.code();
+    let is_permission_denied = (domain == "NSCocoaErrorDomain" && matches!(code, 257 | 513))
+        || (domain == "NSPOSIXErrorDomain" && matches!(code, 1 | 13));
+    if is_permission_denied {
+        return "Permission denied. Move this item to Trash in Finder if administrator privileges are required."
+            .to_owned();
+    }
+    error.localizedDescription().to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn move_path_to_system_trash(path: &Path) -> Result<(), String> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not access path: {error}"))?;
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| "Path contains invalid UTF-8.".to_owned())?;
+    objc2::rc::autoreleasepool(|_| {
+        let is_dir = !meta.file_type().is_symlink() && meta.is_dir();
+        let url = NSURL::fileURLWithPath_isDirectory_relativeToURL(
+            &NSString::from_str(path_str),
+            is_dir,
+            None,
+        );
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url, None)
+            .map_err(|error| format_macos_trash_error(&error))
+    })
+}
+
+#[cfg(windows)]
+fn move_path_to_system_trash(path: &Path) -> Result<(), String> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+        FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
+        IShellItem, SHCreateItemFromParsingName,
+    };
+    use windows::core::HSTRING;
+
+    struct ComApartment;
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            // SAFETY: CoInitializeEx succeeded on this blocking worker thread before creating the guard.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    let shell_path = strip_windows_verbatim_prefix(path);
+    let path_hstring = HSTRING::from(shell_path.as_os_str());
+    // SAFETY: COM apartment and Shell objects stay confined to this blocking worker thread.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .map_err(|error| format!("Could not initialize Windows Shell: {error}"))?;
+    let _apartment = ComApartment;
+
+    // SAFETY: IFileOperation with FOFX_RECYCLEONDELETE + FOF_WANTNUKEWARNING recycles reversibly
+    // and never silently destroys items when the Recycle Bin is unavailable.
+    unsafe {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)
+            .map_err(|error| format!("Could not create Windows file operation: {error}"))?;
+        op.SetOperationFlags(
+            FOFX_RECYCLEONDELETE
+                | FOF_ALLOWUNDO
+                | FOFX_ADDUNDORECORD
+                | FOF_NOCONFIRMATION
+                | FOF_WANTNUKEWARNING
+                | FOF_NOERRORUI
+                | FOF_SILENT
+                | FOFX_EARLYFAILURE,
+        )
+        .map_err(|error| format!("Could not configure Recycle Bin operation: {error}"))?;
+        let item: IShellItem = SHCreateItemFromParsingName(&path_hstring, None)
+            .map_err(|error| format!("Could not locate item for Recycle Bin: {error}"))?;
+        op.DeleteItem(&item, None)
+            .map_err(|error| format!("Could not queue item for Recycle Bin: {error}"))?;
+        op.PerformOperations()
+            .map_err(|error| format!("Could not move item to Recycle Bin: {error}"))?;
+        if op
+            .GetAnyOperationsAborted()
+            .map_err(|error| format!("Could not confirm Recycle Bin result: {error}"))?
+            .as_bool()
+        {
+            return Err("Moving item to Recycle Bin was cancelled.".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn move_path_to_system_trash(_path: &Path) -> Result<(), String> {
+    Err("Moving items to Trash requires macOS or Windows.".into())
+}
+
+#[cfg(target_os = "macos")]
+fn terminate_running_instances_before_trash(target: &Path) -> Result<(), String> {
+    objc2::rc::autoreleasepool(|_| {
+        let running: Vec<_> = objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .iter()
+            .filter(|app| !app.isTerminated() && bundle_matches(app, target))
+            .collect();
+        if running.is_empty() {
+            return Ok(());
+        }
+        let self_pid = std::process::id();
+        if running
+            .iter()
+            .any(|app| app.processIdentifier() as u32 == self_pid)
+        {
+            return Err("Maka cannot move itself to Trash.".into());
+        }
+        // Only send graceful terminate() — never forceTerminate() — so unsaved documents are never lost.
+        for app in &running {
+            if !app.terminate() {
+                return Err("Quit the application before moving it to Trash.".into());
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while running.iter().any(|app| !app.isTerminated()) {
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    "Application is still running. Quit it and check for unsaved documents before moving it to Trash."
+                        .into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn trash_application_with(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+    self_app: Option<&Path>,
+    cache: &std::sync::Mutex<LocalizedNameCache>,
+    before_trash: impl FnOnce(&Path) -> Result<(), String>,
+    trash_fn: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let target = validate_removable_application_path(raw, allowed_roots, self_app)?;
+    before_trash(&target)?;
+    trash_fn(&target)?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .remove(&target);
+    super::file_search::forget_path(Path::new(raw));
+    super::file_search::forget_path(&target);
+    Ok(target)
+}
+
+fn trash_local_path_with(
+    raw: &str,
+    policy: &TrashPolicyContext,
+    before_trash: impl FnOnce(&Path) -> Result<(), String>,
+    trash_fn: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let target = validate_trash_file_path(raw, policy)?;
+    before_trash(&target)?;
+    trash_fn(&target)?;
+    super::file_search::forget_path(Path::new(raw));
+    super::file_search::forget_path(&target);
+    #[cfg(target_os = "macos")]
+    if target
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        invalidate_localized_name_cache(&target);
+    }
+    Ok(target)
+}
+
+pub async fn trash_local_path(path: String) -> Result<(), String> {
+    blocking(move || {
+        let policy = TrashPolicyContext::system();
+        trash_local_path_with(
+            &path,
+            &policy,
+            |target| {
+                #[cfg(target_os = "macos")]
+                {
+                    if let Ok(meta) = std::fs::symlink_metadata(target)
+                        && !meta.file_type().is_symlink()
+                        && meta.is_dir()
+                        && target
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                    {
+                        terminate_running_instances_before_trash(target)?;
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = target;
+                Ok(())
+            },
+            move_path_to_system_trash,
+        )
+        .map(|_| ())
+    })
+    .await?
+}
+
 pub async fn application_action(path: String, pid: i32, action: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
+        if action == "trash" {
+            return blocking(move || {
+                let roots = removable_application_roots();
+                let self_app = current_app_bundle();
+                trash_application_with(
+                    &path,
+                    &roots,
+                    self_app.as_deref(),
+                    &LOCALIZED_NAME_CACHE,
+                    terminate_running_instances_before_trash,
+                    move_path_to_system_trash,
+                )
+                .map(|_| ())
+            })
+            .await?;
+        }
         let target = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
         if target.extension().is_none_or(|ext| ext != "app") {
             return Err("Invalid application path".into());
@@ -1642,14 +2192,23 @@ mod tests {
         let zh = NSArray::from_retained_slice(&[NSString::from_str("zh-Hans-CN")]);
         let cache = std::sync::Mutex::new(LocalizedNameCache::default());
 
+        let removable_roots = vec![root.clone()];
+
         // Initial scan has no localization.
-        let initial =
-            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &zh, &cache);
+        let initial = installed_applications_in_roots_cached(
+            &[(root.clone(), 1)],
+            &[],
+            &removable_roots,
+            None,
+            &zh,
+            &cache,
+        );
         assert_eq!(
             initial,
             vec![InstalledApplication {
                 path: app.to_string_lossy().into_owned(),
                 localized_name: None,
+                removable: true,
             }]
         );
         assert_eq!(cache.lock().unwrap().entries.len(), 1);
@@ -1661,8 +2220,14 @@ mod tests {
             r#""CFBundleDisplayName" = "动态应用";"#,
         )
         .unwrap();
-        let after_strings =
-            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &zh, &cache);
+        let after_strings = installed_applications_in_roots_cached(
+            &[(root.clone(), 1)],
+            &[],
+            &removable_roots,
+            None,
+            &zh,
+            &cache,
+        );
         assert_eq!(after_strings[0].localized_name.as_deref(), Some("动态应用"));
 
         // Adding InfoPlist.loctable in place must also be observed immediately.
@@ -1675,8 +2240,14 @@ mod tests {
 </dict></plist>"#,
         )
         .unwrap();
-        let after_loctable =
-            installed_applications_in_roots_cached(&[(root.clone(), 1)], &[], &zh, &cache);
+        let after_loctable = installed_applications_in_roots_cached(
+            &[(root.clone(), 1)],
+            &[],
+            &removable_roots,
+            None,
+            &zh,
+            &cache,
+        );
         assert_eq!(
             after_loctable[0].localized_name.as_deref(),
             Some("动态应用新版")
@@ -1684,8 +2255,391 @@ mod tests {
 
         // Uninstalling the app must evict its stale entry from the cache.
         fs::remove_dir_all(&app).unwrap();
-        let after_remove = installed_applications_in_roots_cached(&[(root, 1)], &[], &zh, &cache);
+        let after_remove = installed_applications_in_roots_cached(
+            &[(root, 1)],
+            &[],
+            &removable_roots,
+            None,
+            &zh,
+            &cache,
+        );
         assert!(after_remove.is_empty());
         assert!(cache.lock().unwrap().entries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removable_application_path_enforces_allowed_roots_bundle_type_symlinks_and_self_protection()
+    {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let apps = temp.path().join("Applications");
+        let user_apps = temp.path().join("Home/Applications");
+        let system_apps = temp.path().join("System/Applications");
+        let outside = temp.path().join("Outside");
+        let foo_app = apps.join("Foo.app");
+        let nested_helper = foo_app.join("Contents/Helpers/Helper.app");
+        let suite_app = apps.join("Suite/Bar.app");
+        let user_app = user_apps.join("UserTool.app");
+        let maka_app = apps.join("Maka.app");
+        let system_app = system_apps.join("Calculator.app");
+        let outside_app = outside.join("Escape.app");
+        let plain_dir = apps.join("Utilities");
+        let fake_file_app = apps.join("NotABundle.app");
+
+        for dir in [
+            &nested_helper,
+            &suite_app,
+            &user_app,
+            &maka_app,
+            &system_app,
+            &outside_app,
+            &plain_dir,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(&fake_file_app, b"not a directory").unwrap();
+
+        let top_symlink = apps.join("LinkToFoo.app");
+        symlink(&foo_app, &top_symlink).unwrap();
+        let system_symlink = apps.join("LinkToSystem.app");
+        symlink(&system_app, &system_symlink).unwrap();
+        let dir_escape = apps.join("EscapeDir");
+        symlink(&outside, &dir_escape).unwrap();
+
+        let allowed_roots = vec![apps.clone(), user_apps.clone()];
+        let self_app = Some(maka_app.as_path());
+
+        // Allowed user-installed .app bundles.
+        assert_eq!(
+            validate_removable_application_path(
+                foo_app.to_str().unwrap(),
+                &allowed_roots,
+                self_app
+            )
+            .unwrap(),
+            fs::canonicalize(&foo_app).unwrap()
+        );
+        assert_eq!(
+            validate_removable_application_path(
+                user_app.to_str().unwrap(),
+                &allowed_roots,
+                self_app
+            )
+            .unwrap(),
+            fs::canonicalize(&user_app).unwrap()
+        );
+        assert_eq!(
+            validate_removable_application_path(
+                suite_app.to_str().unwrap(),
+                &allowed_roots,
+                self_app
+            )
+            .unwrap(),
+            fs::canonicalize(&suite_app).unwrap()
+        );
+
+        // Self-app bundle detection helper.
+        assert_eq!(
+            enclosing_app_bundle(&maka_app.join("Contents/MacOS/maka")),
+            Some(maka_app.clone())
+        );
+
+        let traversal = format!("{}/../System/Applications/Calculator.app", apps.display());
+        let dot_path = format!("{}/./Foo.app", apps.display());
+        let escape_via_dir_link = dir_escape.join("Escape.app");
+
+        for rejected in [
+            "",
+            "Applications/Foo.app",
+            "/Applications/Foo\0.app",
+            traversal.as_str(),
+            dot_path.as_str(),
+            apps.to_str().unwrap(),
+            user_apps.to_str().unwrap(),
+            system_app.to_str().unwrap(),
+            outside_app.to_str().unwrap(),
+            plain_dir.to_str().unwrap(),
+            fake_file_app.to_str().unwrap(),
+            top_symlink.to_str().unwrap(),
+            system_symlink.to_str().unwrap(),
+            escape_via_dir_link.to_str().unwrap(),
+            nested_helper.to_str().unwrap(),
+            maka_app.to_str().unwrap(),
+            apps.join("Missing.app").to_str().unwrap(),
+        ] {
+            assert!(
+                validate_removable_application_path(rejected, &allowed_roots, self_app).is_err(),
+                "expected path to be rejected: {rejected}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trash_application_respects_removable_flag_aborts_when_running_and_invalidates_cache() {
+        use objc2_foundation::{NSArray, NSString};
+
+        let temp = tempfile::tempdir().unwrap();
+        let apps = temp.path().join("Applications");
+        let system_apps = temp.path().join("System/Applications");
+        let fake_trash = temp.path().join("Trash");
+        let removable_app = apps.join("Demo.app");
+        let maka_app = apps.join("Maka.app");
+        let system_app = system_apps.join("FinderLike.app");
+
+        for dir in [&removable_app, &maka_app, &system_app, &fake_trash] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let roots = vec![(apps.clone(), 1), (system_apps.clone(), 1)];
+        let removable_roots = vec![apps.clone()];
+        let en = NSArray::from_retained_slice(&[NSString::from_str("en-US")]);
+        let cache = std::sync::Mutex::new(LocalizedNameCache::default());
+
+        let listed = installed_applications_in_roots_cached(
+            &roots,
+            &[],
+            &removable_roots,
+            Some(&maka_app),
+            &en,
+            &cache,
+        );
+        let flag = |path: &Path| {
+            listed
+                .iter()
+                .find(|app| app.path == path.to_string_lossy())
+                .unwrap()
+                .removable
+        };
+        assert!(flag(&removable_app));
+        assert!(!flag(&maka_app));
+        assert!(!flag(&system_app));
+
+        let canonical_removable = fs::canonicalize(&removable_app).unwrap();
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&canonical_removable)
+        );
+
+        // If graceful termination fails, trash_fn must not run and cache must stay intact.
+        let mut called = false;
+        let blocked = trash_application_with(
+            removable_app.to_str().unwrap(),
+            &removable_roots,
+            Some(&maka_app),
+            &cache,
+            |_| Err("Application is still running.".into()),
+            |_| {
+                called = true;
+                Ok(())
+            },
+        );
+        assert!(blocked.is_err());
+        assert!(!called);
+        assert!(removable_app.exists());
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&canonical_removable)
+        );
+
+        // Successful trash moves the bundle via seam and immediately evicts the cache entry.
+        trash_application_with(
+            removable_app.to_str().unwrap(),
+            &removable_roots,
+            Some(&maka_app),
+            &cache,
+            |_| Ok(()),
+            |target| fs::rename(target, fake_trash.join("Demo.app")).map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        assert!(!removable_app.exists());
+        assert!(fake_trash.join("Demo.app").exists());
+        assert!(
+            !cache
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&canonical_removable)
+        );
+
+        let after = installed_applications_in_roots_cached(
+            &roots,
+            &[],
+            &removable_roots,
+            Some(&maka_app),
+            &en,
+            &cache,
+        );
+        assert!(
+            !after
+                .iter()
+                .any(|app| app.path == removable_app.to_string_lossy())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_file_path_blocks_system_roots_self_and_preserves_symlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let fake_system = root.join("System");
+        let system_file = fake_system.join("Core.plist");
+        let fake_home = root.join("Users/alice");
+        let docs = fake_home.join("Documents");
+        let user_file = docs.join("draft.txt");
+        let user_dir = docs.join("OldNotes");
+        let apps = root.join("Applications");
+        let maka_app = apps.join("Maka.app");
+        let maka_inner = maka_app.join("Contents/MacOS/maka");
+        let home_apps = fake_home.join("Applications");
+
+        for dir in [
+            &fake_system,
+            &docs,
+            &user_dir,
+            &home_apps,
+            maka_inner.parent().unwrap(),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(&system_file, b"protected").unwrap();
+        fs::write(&user_file, b"hello").unwrap();
+        fs::write(&maka_inner, b"bin").unwrap();
+
+        // Direct symlink inside Documents pointing to protected system dir.
+        let link_to_system = docs.join("system-link");
+        symlink(&fake_system, &link_to_system).unwrap();
+        // Directory symlink escaping into protected system dir.
+        let escape_dir = docs.join("escape-dir");
+        symlink(&fake_system, &escape_dir).unwrap();
+
+        let policy = TrashPolicyContext {
+            protected_subtrees: vec![fake_system.clone()],
+            protected_exact_and_ancestors: vec![
+                root.clone(),
+                apps.clone(),
+                fake_home.clone(),
+                home_apps.clone(),
+            ],
+            self_app: Some(maka_app.clone()),
+            self_exe: Some(maka_inner.clone()),
+        };
+
+        // Allowed normal file and directory.
+        assert_eq!(
+            validate_trash_file_path(user_file.to_str().unwrap(), &policy).unwrap(),
+            user_file
+        );
+        assert_eq!(
+            validate_trash_file_path(user_dir.to_str().unwrap(), &policy).unwrap(),
+            user_dir
+        );
+
+        // Direct symlink resolves to the link itself, never its target; trashing removes only the link.
+        let mut trashed_paths = Vec::new();
+        trash_local_path_with(
+            link_to_system.to_str().unwrap(),
+            &policy,
+            |_| Ok(()),
+            |target| {
+                trashed_paths.push(target.to_path_buf());
+                fs::remove_file(target).map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(trashed_paths, vec![link_to_system.clone()]);
+        assert!(!link_to_system.exists());
+        assert!(fake_system.exists());
+        assert!(system_file.exists());
+
+        // Rejected dangerous paths under custom policy.
+        let traversal = format!("{}/../../System/Core.plist", docs.display());
+        let escape_target = escape_dir.join("Core.plist");
+        for rejected in [
+            "",
+            "relative.txt",
+            "/tmp/bad\0path",
+            "/",
+            r"\\server\share\file.txt",
+            traversal.as_str(),
+            fake_system.to_str().unwrap(),
+            system_file.to_str().unwrap(),
+            escape_target.to_str().unwrap(),
+            fake_home.to_str().unwrap(),
+            fake_home.parent().unwrap().to_str().unwrap(),
+            apps.to_str().unwrap(),
+            home_apps.to_str().unwrap(),
+            maka_app.to_str().unwrap(),
+            maka_inner.to_str().unwrap(),
+            docs.join("does-not-exist.txt").to_str().unwrap(),
+        ] {
+            assert!(
+                validate_trash_file_path(rejected, &policy).is_err(),
+                "expected path to be rejected: {rejected}"
+            );
+        }
+
+        // Verify production system policy rejects real OS roots and protected directories.
+        let system_policy = TrashPolicyContext::system();
+        for sys_path in [
+            "/",
+            "/System",
+            "/Library",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/var",
+            "/private",
+            "/Applications",
+        ] {
+            if Path::new(sys_path).exists() {
+                assert!(
+                    validate_trash_file_path(sys_path, &system_policy).is_err(),
+                    "production policy must reject {sys_path}"
+                );
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for mac_case in ["/applications", "/system/Applications"] {
+                if Path::new(mac_case).exists() {
+                    assert!(
+                        validate_trash_file_path(mac_case, &system_policy).is_err(),
+                        "production policy must reject case variant {mac_case}"
+                    );
+                }
+            }
+        }
+        if let Some(home) = std::env::home_dir() {
+            assert!(validate_trash_file_path(home.to_str().unwrap(), &system_policy).is_err());
+            let home_apps_real = home.join("Applications");
+            if home_apps_real.exists() {
+                assert!(
+                    validate_trash_file_path(home_apps_real.to_str().unwrap(), &system_policy)
+                        .is_err()
+                );
+            }
+        }
+
+        // Verify Windows verbatim prefix helper preserves UNC verbatim paths while stripping disk prefix.
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\alice\note.txt")),
+            PathBuf::from(r"C:\Users\alice\note.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\file.txt")),
+            PathBuf::from(r"\\?\UNC\server\share\file.txt")
+        );
     }
 }
