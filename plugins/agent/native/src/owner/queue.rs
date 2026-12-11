@@ -41,6 +41,7 @@ type AdmissionGuards = (runs::Ordered, Option<tokio::sync::OwnedMutexGuard<()>>)
 struct AdmissionEpochs {
     observation: u64,
     queue: u64,
+    sources: u64,
 }
 
 struct AdmissionResult {
@@ -206,7 +207,13 @@ fn settle_admission(
                 .retries
                 .get(&session)
                 .filter(|entry| entry.request == request);
-            let next_retry = Retry::after_failure(previous.map(|entry| entry.retry), now);
+            let mut next_retry = Retry::after_failure(previous.map(|entry| entry.retry), now);
+            // A capability/source change that arrived while this attempt was in
+            // flight or in the same biased select wave must not be lost behind
+            // backoff; wake once while preserving delay and log-throttle state.
+            if attempt.sources != current.sources {
+                next_retry = next_retry.wake_now(now);
+            }
             let attempts = previous.map_or(1, |entry| entry.attempts.saturating_add(1));
             let (last_logged_at, suppressed_logs) = match previous {
                 Some(entry)
@@ -424,6 +431,7 @@ impl Owner {
                 epochs.queue = epochs.queue.wrapping_add(1);
             }
             if sources_observed {
+                epochs.sources = epochs.sources.wrapping_add(1);
                 admissions.wake_retries_now(Instant::now());
             }
             if let Some(outcome) = completed.take() {
@@ -541,6 +549,7 @@ impl Owner {
                     if changed.is_err() { return; }
                     cause = ReadyCause::CapabilitySourceChanged;
                     epochs.observation = epochs.observation.wrapping_add(1);
+                    epochs.sources = epochs.sources.wrapping_add(1);
                     admissions.deferred.clear();
                     admissions.wake_retries_now(Instant::now());
                 },
@@ -1544,6 +1553,7 @@ mod tests {
     };
     use maka_agent_facts::execution::CollaborationMode;
     use maka_agent_facts::executor::Settings;
+    use maka_agent_facts::input::RunInput;
     use maka_agent_facts::language::Language;
     use maka_agent_facts::memory::MemoryAdmission;
     use maka_agent_state::queue::{Placement as QueuePlacement, PreparedRequest};
@@ -1563,6 +1573,9 @@ mod tests {
     };
     use serde_json::json;
     use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+    const TEST_AGENT_KEY: Uuid = Uuid::from_u128(0xA6E1);
+    const TEST_GATEWAY_KEY: Uuid = Uuid::from_u128(0x6A72);
 
     fn req(id: &str) -> RequestId {
         RequestId(id.into())
@@ -1589,11 +1602,14 @@ mod tests {
         let attempt = AdmissionEpochs {
             observation: 1,
             queue: 1,
+            sources: 0,
         };
-        // Simulate an unrelated observation occurring while the attempt was in flight.
+        // Unrelated commits advanced epochs while the attempt was in flight;
+        // activation-permanent blocks must still park instead of re-spawning.
         let current = AdmissionEpochs {
             observation: 4,
             queue: 2,
+            sources: 1,
         };
         admissions.in_flight.insert("s1".into());
         settle_admission(
@@ -1616,13 +1632,10 @@ mod tests {
         assert_eq!(admissions.retry_at(start), None);
         assert!(admissions.is_skipped("s1", &req("req-codex"), current.queue, start));
 
-        // Even after unrelated runs/completions/queue/deferred churn, the
-        // activation-permanent request stays parked without arming a retry.
         admissions.deferred.clear();
         assert!(admissions.is_skipped("s1", &req("req-codex"), current.queue + 10, start));
         assert_eq!(admissions.retry_at(start), None);
 
-        // Replacing or cancelling the head request immediately unblocks the session.
         assert!(!admissions.is_skipped("s1", &req("req-next"), current.queue + 10, start));
         let pending = BTreeMap::from([("s1".into(), req("req-next"))]);
         admissions.retain_pending(&BTreeSet::new(), &pending);
@@ -1636,6 +1649,7 @@ mod tests {
         let epochs = AdmissionEpochs {
             observation: 2,
             queue: 3,
+            sources: 0,
         };
         admissions.in_flight.insert("s-arch".into());
         settle_admission(
@@ -1653,18 +1667,14 @@ mod tests {
         );
 
         assert_eq!(admissions.retry_at(start), None);
-        // Unrelated observation churn does not unpark it.
         admissions.deferred.clear();
         assert!(admissions.is_skipped("s-arch", &req("req-1"), 3, start));
-
-        // Advancing queue_epoch (e.g. session restore commits CommitTopic::Queue)
-        // permits one re-evaluation.
         assert!(!admissions.is_skipped("s-arch", &req("req-1"), 4, start));
 
-        // If still archived, re-settling at queue_epoch 4 parks it again.
         let next_epochs = AdmissionEpochs {
             observation: 5,
             queue: 4,
+            sources: 0,
         };
         settle_admission(
             &mut admissions,
@@ -1679,7 +1689,7 @@ mod tests {
             ),
             start + Duration::from_secs(1),
         );
-        assert!(admissions.is_skipped("s-arch", &req("req-1"), 4, start + Duration::from_secs(1),));
+        assert!(admissions.is_skipped("s-arch", &req("req-1"), 4, start + Duration::from_secs(1)));
     }
 
     #[test]
@@ -1710,14 +1720,12 @@ mod tests {
                 admissions.retry_at(now),
                 Some(now + Duration::from_secs(secs))
             );
-            // Strictly skipped before the backoff deadline (prevents 2ms spin).
             assert!(admissions.is_skipped(
                 "s-retry",
                 &req("req-1"),
                 epochs.queue,
                 now + Duration::from_millis(5),
             ));
-            // Admissible once the backoff deadline arrives.
             assert!(!admissions.is_skipped(
                 "s-retry",
                 &req("req-1"),
@@ -1731,15 +1739,13 @@ mod tests {
                 assert_eq!(entry.suppressed_logs, index as u64);
                 assert_eq!(entry.last_logged_at, t0);
             } else {
-                // Once RETRY_LOG_INTERVAL has elapsed (attempt 7 at t0 + 61s),
-                // the throttled summary logs and resets the suppression counter.
+                // Attempt 7 at t0 + 61s crosses RETRY_LOG_INTERVAL and resets suppression.
                 assert_eq!(entry.suppressed_logs, 0);
                 assert_eq!(entry.last_logged_at, now);
             }
             now += Duration::from_secs(secs);
         }
 
-        // Changing the error message logs immediately even within RETRY_LOG_INTERVAL.
         let last_logged = admissions
             .retries
             .get("s-retry")
@@ -1761,19 +1767,15 @@ mod tests {
         assert_eq!(entry.suppressed_logs, 0);
         assert_eq!(entry.last_logged_at, soon);
 
-        // An explicit capability/source change interrupts backoff immediately
-        // while keeping delay/throttle intact so a persisting error still backs off.
         let wake_time = soon + Duration::from_millis(50);
         assert!(admissions.is_skipped("s-retry", &req("req-1"), epochs.queue, wake_time));
         admissions.wake_retries_now(wake_time);
         assert!(!admissions.is_skipped("s-retry", &req("req-1"), epochs.queue, wake_time));
 
-        // Lock contention (session in unresolved, not in pending) preserves retry state.
         let unresolved = BTreeSet::from(["s-retry".into()]);
         admissions.retain_pending(&unresolved, &BTreeMap::new());
         assert!(admissions.retries.contains_key("s-retry"));
 
-        // Settling clears retry state completely.
         settle_admission(
             &mut admissions,
             epochs,
@@ -1784,94 +1786,115 @@ mod tests {
         assert_eq!(admissions.retry_at(wake_time), None);
     }
 
+    #[test]
+    fn in_flight_retry_wakes_immediately_when_sources_epoch_advances_preserving_backoff_and_throttle()
+     {
+        let mut admissions = Admissions::default();
+        let t0 = Instant::now();
+        let initial = AdmissionEpochs {
+            observation: 1,
+            queue: 0,
+            sources: 1,
+        };
+        admissions.in_flight.insert("s-race".into());
+        settle_admission(
+            &mut admissions,
+            initial,
+            outcome(
+                "s-race",
+                "req-1",
+                initial,
+                Err(AdmissionError::Retry("workspace unavailable".into())),
+            ),
+            t0,
+        );
+        let t1 = t0 + Duration::from_secs(1);
+        admissions.in_flight.insert("s-race".into());
+        settle_admission(
+            &mut admissions,
+            initial,
+            outcome(
+                "s-race",
+                "req-1",
+                initial,
+                Err(AdmissionError::Retry("workspace unavailable".into())),
+            ),
+            t1,
+        );
+        assert_eq!(
+            admissions.retries["s-race"].retry.delay(),
+            Duration::from_secs(2)
+        );
+        assert_eq!(admissions.retries["s-race"].suppressed_logs, 1);
+
+        // Capability change arrives while attempt #3 is in flight (or in the
+        // same biased select wave before settle_admission runs).
+        let t2 = t1 + Duration::from_secs(2);
+        admissions.in_flight.insert("s-race".into());
+        let after_source = AdmissionEpochs {
+            observation: 2,
+            queue: 0,
+            sources: 2,
+        };
+        admissions.wake_retries_now(t2);
+        settle_admission(
+            &mut admissions,
+            after_source,
+            outcome(
+                "s-race",
+                "req-1",
+                initial,
+                Err(AdmissionError::Retry("workspace unavailable".into())),
+            ),
+            t2,
+        );
+        let entry = admissions.retries.get("s-race").expect("retry preserved");
+        assert_eq!(entry.attempts, 3);
+        assert_eq!(entry.retry.delay(), Duration::from_secs(4));
+        assert_eq!(entry.suppressed_logs, 2);
+        assert_eq!(entry.last_logged_at, t0);
+        assert!(!admissions.is_skipped("s-race", &req("req-1"), after_source.queue, t2));
+
+        // If the immediate post-source-change retry still fails at the new
+        // sources epoch, backoff resumes from the preserved step without spinning.
+        let t3 = t2 + Duration::from_millis(5);
+        admissions.in_flight.insert("s-race".into());
+        settle_admission(
+            &mut admissions,
+            after_source,
+            outcome(
+                "s-race",
+                "req-1",
+                after_source,
+                Err(AdmissionError::Retry("workspace unavailable".into())),
+            ),
+            t3,
+        );
+        let entry = admissions.retries.get("s-race").expect("retry backed off");
+        assert_eq!(entry.retry.delay(), Duration::from_secs(8));
+        assert_eq!(entry.suppressed_logs, 3);
+        assert!(admissions.is_skipped(
+            "s-race",
+            &req("req-1"),
+            after_source.queue,
+            t3 + Duration::from_millis(5),
+        ));
+        assert_eq!(admissions.retry_at(t3), Some(t3 + Duration::from_secs(8)));
+    }
+
     struct QueueTestFixture {
-        owner: Arc<Owner>,
-        _host: Arc<Host>,
+        owner: Option<Arc<Owner>>,
+        store: Option<Arc<RootStore>>,
+        deployment: Uuid,
+        revision: u64,
+        agent_pkg: Package,
+        gateway_pkg: Package,
+        host: Option<Arc<Host>>,
         ws_path: String,
         _temp: tempfile::TempDir,
     }
 
-    async fn open_queue_fixture(external: Option<ExternalConfiguration>) -> QueueTestFixture {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let ws_dir = temp.path().join("workspace");
-        std::fs::create_dir_all(&ws_dir).expect("workspace dir");
-        let ws_dir = std::fs::canonicalize(&ws_dir).expect("canonical workspace dir");
-        let root = Arc::new(
-            RootOwner::create(
-                &temp.path().join("root"),
-                &RootNamespaces {
-                    ownership: temp.path().join("ownership"),
-                    control: temp.path().join("control"),
-                },
-            )
-            .expect("create root"),
-        );
-        let mut migrations = ROOT_MIGRATIONS.to_vec();
-        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
-        let store = Arc::new(
-            RootStore::open(root, &migrations)
-                .await
-                .expect("open root store"),
-        );
-        let data = store.data_writer().expect("data writer");
-        let state = maka_agent_state::Store::new(
-            data.clone(),
-            maka_agent_state::DriverDomain::new(data).expect("driver domain"),
-        )
-        .expect("agent state");
-
-        let (tx, rx) = oneshot::channel::<Arc<Owner>>();
-        let tx = Arc::new(AsyncMutex::new(Some(tx)));
-        let catalog = Arc::new(maka_providers::catalog::Catalog::new(
-            maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
-        ));
-        let helper = std::env::current_exe().expect("current exe");
-        let mut native = NativeRegistry::default();
-        native
-            .insert(
-                "test.queue.agent".into(),
-                Arc::new(move |ctx, input| {
-                    let tx = tx.clone();
-                    let catalog = catalog.clone();
-                    let state = state.clone();
-                    let helper = helper.clone();
-                    Box::pin(async move {
-                        let owner = Owner::open(
-                            ctx,
-                            input,
-                            catalog,
-                            state,
-                            helper,
-                            crate::Resources::default(),
-                        )
-                        .await
-                        .expect("open owner");
-                        if let Some(sender) = tx.lock().await.take() {
-                            let _ = sender.send(owner.clone());
-                        }
-                        NativeActivation {
-                            exports: Ok(BTreeMap::new()),
-                            owner: Arc::new(()),
-                        }
-                    })
-                }),
-            )
-            .expect("insert queue test agent");
-
-        native
-            .insert(
-                "test.queue.gateway".into(),
-                Arc::new(|_, _| {
-                    Box::pin(async move {
-                        NativeActivation {
-                            exports: Ok(BTreeMap::new()),
-                            owner: Arc::new(()),
-                        }
-                    })
-                }),
-            )
-            .expect("insert queue test gateway");
-
+    fn build_queue_test_packages() -> (Package, Package) {
         let agent_manifest = json!({
             "schemaVersion": 1,
             "id": "test.queue.agent",
@@ -1932,6 +1955,74 @@ mod tests {
             serde_json::to_vec(&gateway_manifest).expect("gateway manifest json"),
         )]))
         .expect("gateway package");
+        (agent_pkg, gateway_pkg)
+    }
+
+    async fn activate_queue_host(
+        store: Arc<RootStore>,
+        deployment: Uuid,
+        expected_revision: u64,
+        agent_pkg: &Package,
+        gateway_pkg: &Package,
+        external: Option<ExternalConfiguration>,
+    ) -> (Arc<Owner>, Arc<Host>) {
+        let data = store.data_writer().expect("data writer");
+        let state = maka_agent_state::Store::new(
+            data.clone(),
+            maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("agent state");
+
+        let (tx, rx) = oneshot::channel::<Arc<Owner>>();
+        let tx = Arc::new(AsyncMutex::new(Some(tx)));
+        let catalog = Arc::new(maka_providers::catalog::Catalog::new(
+            maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+        ));
+        let helper = std::env::current_exe().expect("current exe");
+        let mut native = NativeRegistry::default();
+        native
+            .insert(
+                "test.queue.agent".into(),
+                Arc::new(move |ctx, input| {
+                    let tx = tx.clone();
+                    let catalog = catalog.clone();
+                    let state = state.clone();
+                    let helper = helper.clone();
+                    Box::pin(async move {
+                        let owner = Owner::open(
+                            ctx,
+                            input,
+                            catalog,
+                            state,
+                            helper,
+                            crate::Resources::default(),
+                        )
+                        .await
+                        .expect("open owner");
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send(owner.clone());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert queue test agent");
+        native
+            .insert(
+                "test.queue.gateway".into(),
+                Arc::new(|_, _| {
+                    Box::pin(async move {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert queue test gateway");
 
         let mut values = json!({
             "permissions": {
@@ -1943,23 +2034,20 @@ mod tests {
         if let Some(external) = external {
             values["external"] = serde_json::to_value(external).expect("external json");
         }
-        let agent_key = Uuid::from_u128(0xA6E1);
-        let gateway_key = Uuid::from_u128(0x6A72);
-        let deployment = Uuid::new_v4();
         let source = store
             .commit_application(
                 deployment,
-                0,
+                expected_revision,
                 serde_json::from_value(json!({
                     "instances": {
                         "agent": {
-                            "key": agent_key,
+                            "key": TEST_AGENT_KEY,
                             "package": { "source": "pinned", "package": agent_pkg.application_ref() },
                             "usePackage": "host",
                             "configuration": { "values": values }
                         },
                         "gateway": {
-                            "key": gateway_key,
+                            "key": TEST_GATEWAY_KEY,
                             "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
                             "usePackage": "host",
                             "bindings": {
@@ -1970,7 +2058,7 @@ mod tests {
                 }))
                 .expect("application spec"),
                 vec![],
-                vec![agent_pkg, gateway_pkg],
+                vec![agent_pkg.clone(), gateway_pkg.clone()],
             )
             .await
             .expect("commit application");
@@ -1978,7 +2066,7 @@ mod tests {
         let configuration = HostConfiguration::PublicHost {
             endpoints: serde_json::from_value(json!({
                 "agent": {
-                    "consumer": [gateway_key],
+                    "consumer": [TEST_GATEWAY_KEY],
                     "import": "agent",
                     "grant": {
                         "methods": ["queue"],
@@ -1989,13 +2077,15 @@ mod tests {
             .expect("endpoints"),
             product_methods: Default::default(),
         };
-        store
-            .select_committed_application_launch(
-                source,
-                serde_json::to_value(&configuration).expect("host config json"),
-            )
-            .await
-            .expect("select launch");
+        if expected_revision == 0 {
+            store
+                .select_committed_application_launch(
+                    source,
+                    serde_json::to_value(&configuration).expect("host config json"),
+                )
+                .await
+                .expect("select launch");
+        }
         let host = Host::open_with_options(
             store,
             deployment,
@@ -2011,19 +2101,105 @@ mod tests {
         .expect("open host");
 
         let owner = rx.await.expect("owner activated");
+        (owner, host)
+    }
+
+    async fn open_queue_fixture(external: Option<ExternalConfiguration>) -> QueueTestFixture {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws_dir = temp.path().join("workspace");
+        std::fs::create_dir_all(&ws_dir).expect("workspace dir");
+        let ws_dir = std::fs::canonicalize(&ws_dir).expect("canonical workspace dir");
+        let root = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("ownership"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let store = Arc::new(
+            RootStore::open(root, &migrations)
+                .await
+                .expect("open root store"),
+        );
+        let (agent_pkg, gateway_pkg) = build_queue_test_packages();
+        let deployment = Uuid::new_v4();
+        let (owner, host) = activate_queue_host(
+            store.clone(),
+            deployment,
+            0,
+            &agent_pkg,
+            &gateway_pkg,
+            external,
+        )
+        .await;
         QueueTestFixture {
-            owner,
-            _host: host,
+            owner: Some(owner),
+            store: Some(store),
+            deployment,
+            revision: 1,
+            agent_pkg,
+            gateway_pkg,
+            host: Some(host),
             ws_path: ws_dir.to_string_lossy().into_owned(),
             _temp: temp,
         }
     }
 
-    async fn enqueue_external_followup(
-        fixture: &QueueTestFixture,
-        session_id: &str,
-        runtime: &str,
-    ) -> RequestId {
+    impl QueueTestFixture {
+        fn owner(&self) -> &Arc<Owner> {
+            self.owner.as_ref().expect("active test owner")
+        }
+
+        async fn reactivate(&mut self, external: Option<ExternalConfiguration>) {
+            if let Some(owner) = self.owner.take() {
+                owner.stop.cancel();
+                owner.workers.close();
+                owner.workers.wait().await;
+            }
+            if let Some(host) = self.host.take() {
+                host.shutdown().await.expect("shutdown prior host");
+            }
+            // Drop all handles holding the exclusive RootOwner lock before reopening.
+            self.store.take();
+            let root = Arc::new(
+                RootOwner::open(
+                    &self._temp.path().join("root"),
+                    &RootNamespaces {
+                        ownership: self._temp.path().join("ownership"),
+                        control: self._temp.path().join("control"),
+                    },
+                )
+                .expect("reopen root"),
+            );
+            let mut migrations = ROOT_MIGRATIONS.to_vec();
+            migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+            let store = Arc::new(
+                RootStore::open(root, &migrations)
+                    .await
+                    .expect("reopen root store"),
+            );
+            let (owner, host) = activate_queue_host(
+                store.clone(),
+                self.deployment,
+                self.revision,
+                &self.agent_pkg,
+                &self.gateway_pkg,
+                external,
+            )
+            .await;
+            self.revision += 1;
+            self.store = Some(store);
+            self.owner = Some(owner);
+            self.host = Some(host);
+        }
+    }
+
+    async fn create_external_session(fixture: &QueueTestFixture, session_id: &str, runtime: &str) {
         let now_ms = now();
         let selection = Selection {
             executor: "external".into(),
@@ -2041,17 +2217,15 @@ mod tests {
             access: WorkspaceAccess::DangerFullAccess,
             request_permissions: true,
         };
-        let writer = fixture.owner.store.data_writer().expect("data writer");
-        let sel_clone = selection.clone();
-        let perms_clone = permissions.clone();
+        let writer = fixture.owner().store.data_writer().expect("data writer");
         let create_stmt = fixture
-            .owner
+            .owner()
             .store
             .prepare_session_creation(
                 SessionCreationRequest {
                     id: session_id,
                     fingerprint: &format!("fp-{session_id}"),
-                    owner_scope: &fixture.owner.prefix,
+                    owner_scope: &fixture.owner().prefix,
                     workspace: move |_| workspace,
                     project: None,
                     now: now_ms,
@@ -2062,7 +2236,7 @@ mod tests {
                         incognito: false,
                         parent_session_id: None,
                         backend: Some(BackendPreference::Executor {
-                            selection: sel_clone.clone(),
+                            selection: selection.clone(),
                         }),
                         applied_role: None,
                         collaboration_mode: CollaborationMode::default(),
@@ -2074,7 +2248,7 @@ mod tests {
                         pinned: false,
                         labels: Vec::new(),
                         workspace: binding,
-                        permissions: perms_clone.clone(),
+                        permissions: permissions.clone(),
                         native_access_before_external: None,
                         boundary_revision: 0,
                     };
@@ -2084,8 +2258,24 @@ mod tests {
             .await
             .expect("prepare session creation");
         writer.write(create_stmt).await.expect("create session");
+    }
+
+    async fn enqueue_external_followup_on_session(
+        fixture: &QueueTestFixture,
+        session_id: &str,
+        runtime: &str,
+        expected_revision: u64,
+    ) -> RequestId {
+        let now_ms = now();
+        let selection = Selection {
+            executor: "external".into(),
+            settings: Settings {
+                runtime: Some(runtime.into()),
+                ..Settings::default()
+            },
+        };
         let current = fixture
-            .owner
+            .owner()
             .mutable_session(session_id)
             .await
             .expect("read created session");
@@ -2103,8 +2293,7 @@ mod tests {
         let message_id = format!("m_{}", Uuid::new_v4().simple());
         let raw_message: MessageInput =
             serde_json::from_value(json!({ "text": "hello" })).expect("message input");
-        let input = ContentBlob::json(&raw_message).expect("input blob");
-        let source_msg = ContentBlob::json(&RootSourceMessage {
+        let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin: None,
                 message_id: message_id.clone(),
@@ -2113,21 +2302,28 @@ mod tests {
                     .expect("message content digest"),
                 content: raw_message.clone(),
             },
-            unprepared_content: raw_message,
+            unprepared_content: raw_message.clone(),
             submitted_placement: Placement::NextTurn,
             disposition: MessageDisposition::Followup,
             submitted_intent: None,
             from_channel: false,
+        };
+        let input = ContentBlob::json(&RunInput::Message {
+            content: raw_message,
+            request_fingerprint: None,
+            source_messages: vec![source.clone()],
         })
-        .expect("source blob");
+        .expect("input blob");
+        let source_msg = ContentBlob::json(&source).expect("source blob");
         let resources = ContentBlob::json(&json!({})).expect("resources blob");
+
         let resolved_perms = maka_sandbox::Permissions {
             sandbox: maka_sandbox::Sandbox::Disabled,
             approval: maka_sandbox::Approval::Never,
         };
         let spec = RunSpec {
             schema_version: 1,
-            owner: fixture.owner.run_owner(),
+            owner: fixture.owner().run_owner(),
             session_id: session_id.into(),
             turn_id: format!("t_{}", Uuid::new_v4().simple()),
             origin: RunOrigin::Local,
@@ -2174,14 +2370,14 @@ mod tests {
         let command = QueueCommand {
             id: FactId::new(),
             at: UnixMillis(now_ms as i64),
-            expected_revision: 0,
+            expected_revision,
             edit: QueueEdit::Enqueue {
                 request: Box::new(prepared),
                 placement: QueuePlacement::Followup,
             },
         };
         fixture
-            .owner
+            .owner()
             .durable
             .queue()
             .execute(
@@ -2201,6 +2397,15 @@ mod tests {
         request_id
     }
 
+    async fn enqueue_external_followup(
+        fixture: &QueueTestFixture,
+        session_id: &str,
+        runtime: &str,
+    ) -> RequestId {
+        create_external_session(fixture, session_id, runtime).await;
+        enqueue_external_followup_on_session(fixture, session_id, runtime, 0).await
+    }
+
     #[tokio::test]
     async fn disabled_external_runtime_is_classified_permanent_and_does_not_spin() {
         let external: ExternalConfiguration = serde_json::from_value(json!({
@@ -2211,13 +2416,12 @@ mod tests {
         }))
         .expect("external config");
         let fixture = open_queue_fixture(Some(external)).await;
-        let session = format!("{}{}", fixture.owner.prefix, Uuid::new_v4().simple());
+        let session = format!("{}{}", fixture.owner().prefix, Uuid::new_v4().simple());
         let request = enqueue_external_followup(&fixture, &session, "codex").await;
 
-        // 1. Direct admission classifies disabled external runtime as Permanent, not Retry.
-        let ordered = fixture.owner.runs.ordered(&session).await;
+        let ordered = fixture.owner().runs.ordered(&session).await;
         let direct = fixture
-            .owner
+            .owner()
             .admit_queued(&session, request.clone(), ordered, None)
             .await;
         match direct {
@@ -2230,19 +2434,16 @@ mod tests {
             other => panic!("expected Permanent admission error, got {other:?}"),
         }
 
-        // 2. Driving schedule_ready_at -> settle_admission parks the request
-        //    with zero retry timer and zero re-spawns on subsequent scans.
         let mut admissions = Admissions::default();
         let mut epochs = AdmissionEpochs::default();
-        let scan1 = Instant::now();
         let (_, wake_failed) = fixture
-            .owner
+            .owner()
             .schedule_ready_at(
                 UnixMillis(now() as i64),
                 ReadyCause::Ordinary,
                 &mut admissions,
                 epochs,
-                scan1,
+                Instant::now(),
             )
             .await
             .expect("scan 1");
@@ -2270,13 +2471,12 @@ mod tests {
             Some((&request, BlockScope::Activation))
         );
 
-        // Simulate unrelated observation & queue events clearing deferred.
         epochs.observation += 5;
         epochs.queue += 2;
         admissions.deferred.clear();
 
         let (_, wake_failed) = fixture
-            .owner
+            .owner()
             .schedule_ready_at(
                 UnixMillis(now() as i64),
                 ReadyCause::Ordinary,
@@ -2298,12 +2498,12 @@ mod tests {
     #[tokio::test]
     async fn missing_external_executor_is_classified_permanent_and_parks() {
         let fixture = open_queue_fixture(None).await;
-        let session = format!("{}{}", fixture.owner.prefix, Uuid::new_v4().simple());
+        let session = format!("{}{}", fixture.owner().prefix, Uuid::new_v4().simple());
         let request = enqueue_external_followup(&fixture, &session, "codex").await;
 
-        let ordered = fixture.owner.runs.ordered(&session).await;
+        let ordered = fixture.owner().runs.ordered(&session).await;
         let direct = fixture
-            .owner
+            .owner()
             .admit_queued(&session, request, ordered, None)
             .await;
         assert_eq!(
@@ -2312,5 +2512,201 @@ mod tests {
                 "agent_executor_unavailable".into()
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn retrying_session_backoff_does_not_block_unrelated_ready_session() {
+        let fixture = open_queue_fixture(None).await;
+        let s1 = format!("{}{}", fixture.owner().prefix, Uuid::new_v4().simple());
+        let s2 = format!("{}{}", fixture.owner().prefix, Uuid::new_v4().simple());
+        let req1 = enqueue_external_followup(&fixture, &s1, "codex").await;
+        let _req2 = enqueue_external_followup(&fixture, &s2, "codex").await;
+
+        let mut admissions = Admissions::default();
+        let epochs = AdmissionEpochs::default();
+        let scan_now = Instant::now();
+        let mut backoff = Retry::after_failure(None, scan_now);
+        for _ in 0..5 {
+            backoff = Retry::after_failure(Some(backoff), scan_now);
+        }
+        assert_eq!(backoff.delay(), Duration::from_secs(30));
+        admissions.retries.insert(
+            s1.clone(),
+            RetryAdmission {
+                request: req1,
+                retry: backoff,
+                attempts: 6,
+                last_error: "database busy".into(),
+                last_logged_at: scan_now,
+                suppressed_logs: 5,
+            },
+        );
+
+        let (_, wake_failed) = fixture
+            .owner()
+            .schedule_ready_at(
+                UnixMillis(now() as i64),
+                ReadyCause::Ordinary,
+                &mut admissions,
+                epochs,
+                scan_now,
+            )
+            .await
+            .expect("multi-session scan");
+        assert!(!wake_failed);
+        assert!(!admissions.in_flight.contains(&s1));
+        assert!(admissions.in_flight.contains(&s2));
+        assert_eq!(admissions.jobs.len(), 1);
+        assert_eq!(admissions.retry_at(scan_now), Some(backoff.at()));
+
+        let completed = admissions.jobs.next().await.expect("s2 job completed");
+        assert_eq!(completed.session, s2);
+    }
+
+    #[tokio::test]
+    async fn retracting_blocked_head_and_enabling_runtime_in_new_activation_unblock_queue() {
+        let codex_disabled: ExternalConfiguration = serde_json::from_value(json!({
+            "runtimes": {
+                "claude": true,
+                "codex": false
+            },
+            "commands": {
+                "claude": { "executable": "/nonexistent-test-claude-bin" }
+            }
+        }))
+        .expect("codex disabled config");
+        let mut fixture = open_queue_fixture(Some(codex_disabled)).await;
+
+        let s_retract = format!("{}{}", fixture.owner().prefix, Uuid::new_v4().simple());
+        let blocked_req = enqueue_external_followup(&fixture, &s_retract, "codex").await;
+        let next_req =
+            enqueue_external_followup_on_session(&fixture, &s_retract, "claude", 1).await;
+
+        let s_enable = format!("{}{}", fixture.owner().prefix, Uuid::new_v4().simple());
+        let enable_req = enqueue_external_followup(&fixture, &s_enable, "codex").await;
+
+        let mut admissions = Admissions::default();
+        let mut epochs = AdmissionEpochs::default();
+        let (_, wake_failed) = fixture
+            .owner()
+            .schedule_ready_at(
+                UnixMillis(now() as i64),
+                ReadyCause::Ordinary,
+                &mut admissions,
+                epochs,
+                Instant::now(),
+            )
+            .await
+            .expect("initial scan");
+        assert!(!wake_failed);
+        assert_eq!(admissions.in_flight.len(), 2);
+        while let Some(completed) = admissions.jobs.next().await {
+            settle_admission(&mut admissions, epochs, completed, Instant::now());
+        }
+        assert_eq!(
+            admissions.blocked.get(&s_retract).map(|b| &b.request),
+            Some(&blocked_req)
+        );
+        assert_eq!(
+            admissions.blocked.get(&s_enable).map(|b| &b.request),
+            Some(&enable_req)
+        );
+
+        // Retracting the blocked head unblocks the queued follower on the next scan.
+        fixture
+            .owner()
+            .durable
+            .queue()
+            .execute(
+                s_retract.clone(),
+                QueueCommand {
+                    id: FactId::new(),
+                    at: UnixMillis(now() as i64),
+                    expected_revision: 2,
+                    edit: QueueEdit::Retract {
+                        request: blocked_req,
+                    },
+                },
+                Vec::new(),
+            )
+            .await
+            .expect("retract blocked head");
+        epochs.queue += 1;
+
+        let (_, wake_failed) = fixture
+            .owner()
+            .schedule_ready_at(
+                UnixMillis(now() as i64),
+                ReadyCause::Ordinary,
+                &mut admissions,
+                epochs,
+                Instant::now(),
+            )
+            .await
+            .expect("post-retract scan");
+        assert!(!wake_failed);
+        assert!(admissions.in_flight.contains(&s_retract));
+        assert!(!admissions.in_flight.contains(&s_enable));
+        assert!(!admissions.blocked.contains_key(&s_retract));
+
+        let completed = admissions.jobs.next().await.expect("follower admitted");
+        assert_eq!(completed.session, s_retract);
+        assert_eq!(completed.request, next_req);
+        assert_eq!(completed.result, Ok(AdmissionOutcome::Settled));
+        assert!(
+            fixture
+                .owner()
+                .durable
+                .latest_run(s_retract.clone())
+                .await
+                .expect("read s_retract latest run")
+                .is_some()
+        );
+
+        // Enabling codex triggers a new Owner activation that admits the
+        // previously parked codex request from durable queue state.
+        let codex_enabled: ExternalConfiguration = serde_json::from_value(json!({
+            "runtimes": {
+                "claude": true,
+                "codex": true
+            },
+            "commands": {
+                "claude": { "executable": "/nonexistent-test-claude-bin" },
+                "codex": { "executable": "/nonexistent-test-codex-bin" }
+            }
+        }))
+        .expect("codex enabled config");
+        fixture.reactivate(Some(codex_enabled)).await;
+
+        let ordered = fixture.owner().runs.ordered(&s_enable).await;
+        let admitted = fixture
+            .owner()
+            .admit_queued(&s_enable, enable_req, ordered, None)
+            .await;
+        assert_eq!(admitted, Ok(AdmissionOutcome::Settled));
+        assert!(
+            fixture
+                .owner()
+                .durable
+                .queue()
+                .read(s_enable.clone())
+                .await
+                .expect("read queue")
+                .entries
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .owner()
+                .durable
+                .latest_run(s_enable)
+                .await
+                .expect("read s_enable latest run")
+                .is_some()
+        );
+
+        fixture.owner().stop.cancel();
+        fixture.owner().workers.close();
+        fixture.owner().workers.wait().await;
     }
 }
