@@ -176,6 +176,27 @@ impl RootStore {
         Self::open_with_checkpoint_storage(owner, catalog, None).await
     }
 
+    pub async fn open_for_offline_maintenance(
+        owner: Arc<root::RootOwner>,
+        catalog: &[crate::migration::Migration],
+    ) -> Result<Self, StoreError> {
+        owner.validate_current()?;
+        let log = EventLog::open_owned(
+            &owner.canonical_path().join(root::ROOT_DATABASE),
+            Some(owner.clone()),
+            OpenPurpose::OfflineMaintenance,
+            catalog,
+        )
+        .await?;
+        Ok(Self {
+            log: Arc::new(log),
+            closed: Arc::new(AtomicBool::new(false)),
+            gates: gates::Gates::new(&owner),
+            lifecycle: None,
+            project_mutations: Arc::new(tokio::sync::Mutex::new(())),
+        })
+    }
+
     /// Trusted composition supplies external checkpoint authority before recovery.
     /// This does not enable cross-Root Session execution or grant an Activation.
     pub async fn open_with_checkpoint_storage(

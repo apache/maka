@@ -654,6 +654,9 @@ pub enum Fact {
         wait: WaitId,
         evidence: ContentRef,
     },
+    LocalProcessDisposed {
+        target: LocalProcessTarget,
+    },
     RunTerminated {
         terminal: Terminal,
         diagnostic: Option<String>,
@@ -712,6 +715,7 @@ impl Fact {
             Self::WaitRegistered { .. } => "wait_registered",
             Self::WaitCancelled { .. } => "wait_cancelled",
             Self::WaitSatisfied { .. } => "wait_satisfied",
+            Self::LocalProcessDisposed { .. } => "local_process_disposed",
             Self::RunTerminated { .. } => "run_terminated",
         }
     }
@@ -955,6 +959,13 @@ pub struct RecordedFact {
     pub revision: u64,
     pub at: UnixMillis,
     pub fact: Fact,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalProcessTarget {
+    ModelReader { attempt: ModelAttemptId },
+    CellVm { cell: crate::cells::CellId },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]

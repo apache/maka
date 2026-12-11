@@ -190,6 +190,514 @@ fn binding() -> ModelBinding {
     }
 }
 
+#[tokio::test]
+async fn offline_model_disposition_reopens_local_goal_admission_without_cleanup_proof() {
+    use maka_agent_facts::durable::{
+        BlockerKind, ExecutionIdentity, LocalProcessTarget, ModelAttemptId,
+    };
+    use maka_plugin_core::operation::OperationCleanup;
+
+    let fx = Fixture::open().await;
+    let session = "sess-offline-disposition";
+    let (run, head, claim) = fx.admit_at(session, 100).await;
+    let view = fx.store.frontier(run).await.unwrap();
+    let step = StepId::new();
+    let attempt = ModelAttemptId::new();
+    let target = LocalProcessTarget::ModelReader { attempt };
+    let surface = ContentBlob::json(&CompositionSurface {
+        system_prompt: None,
+        tools: Vec::new(),
+        sources: Vec::new(),
+    })
+    .unwrap();
+    let request = ContentBlob::json(&step_spec(
+        step,
+        surface.reference().clone(),
+        fx.empty.reference().clone(),
+    ))
+    .unwrap();
+    let process = json!({"pid": 11, "instance": {"platform": "windows", "boot_identifier": [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0], "creation_time": 42}});
+    let head = fx.store.append(
+        &claim,
+        head,
+        vec![
+            Change::new(Fact::StepPrepared { step, request: request.reference().clone(), adjudications: vec![] }, UnixMillis(102)),
+            Change::new(Fact::ModelAttemptPrepared { step, attempt }, UnixMillis(103)),
+            Change::new(Fact::ModelAttemptAdmitted {
+                attempt,
+                upstream: json!({"nativeReader": {
+                    "version": 1, "owner": fx.owner, "step": step, "attempt": attempt,
+                    "execution": ExecutionIdentity { run_id: run, session_id: session.into(), turn_id: view.spec.turn_id },
+                    "process": process,
+                }}),
+            }, UnixMillis(104)),
+            Change::new(Fact::Blocked {
+                blocker: maka_agent_facts::durable::BlockerId::new(),
+                reason: BlockerKind::ModelCleanupUnconfirmed { attempt, diagnostic: "legacy reader".into() },
+            }, UnixMillis(105)),
+        ],
+        vec![surface, request],
+    ).await.unwrap().head;
+    let validate = |_: Option<&maka_agent_facts::cells::CellVmBinding>,
+                    identity: &serde_json::Value| {
+        identity
+            .pointer("/instance/creation_time")
+            .and_then(serde_json::Value::as_u64)
+            == Some(42)
+    };
+    assert!(
+        fx.store
+            .dispose_local_process(
+                &fx.root,
+                session.into(),
+                run,
+                target,
+                UnixMillis(106),
+                validate
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        !fx.store
+            .session_tree_admits_run(fx.owner.clone(), session.into(), "sess-".into())
+            .await
+            .unwrap()
+    );
+
+    drop(claim);
+    let Fixture {
+        _temp,
+        root,
+        store,
+        owner,
+        ..
+    } = fx;
+    drop(store);
+    Arc::try_unwrap(root).ok().unwrap().close().await.unwrap();
+    let path = _temp.path().join("root");
+    let ns = RootNamespaces {
+        ownership: _temp.path().join("owners"),
+        control: _temp.path().join("control"),
+    };
+    let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    let lease = RootOwner::open_existing(&path, &ns).unwrap();
+    assert_eq!(
+        RootOwner::open_existing(&path, &ns).err().unwrap().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let offline = RootStore::open_for_offline_maintenance(Arc::new(lease), &catalog)
+        .await
+        .unwrap();
+    let data = offline.data_writer().unwrap();
+    let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+    let wrong = LocalProcessTarget::ModelReader {
+        attempt: ModelAttemptId::new(),
+    };
+    for (session, target) in [("wrong-session", target), (session, wrong)] {
+        assert!(
+            store
+                .dispose_local_process(
+                    &offline,
+                    session.into(),
+                    run,
+                    target,
+                    UnixMillis(106),
+                    validate
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(Head::from(&store.frontier(run).await.unwrap()), head);
+    }
+    assert!(
+        store
+            .dispose_local_process(
+                &offline,
+                session.into(),
+                run,
+                target,
+                UnixMillis(106),
+                validate
+            )
+            .await
+            .unwrap()
+    );
+    let after = Head::from(&store.frontier(run).await.unwrap());
+    assert!(
+        !store
+            .dispose_local_process(
+                &offline,
+                session.into(),
+                run,
+                target,
+                UnixMillis(107),
+                validate
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(Head::from(&store.frontier(run).await.unwrap()), after);
+    drop(store);
+    offline.close().await.unwrap();
+
+    let reopened = RootStore::open(Arc::new(RootOwner::open(&path, &ns).unwrap()), &catalog)
+        .await
+        .unwrap();
+    let data = reopened.data_writer().unwrap();
+    let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+    let original = store.frontier(run).await.unwrap();
+    assert_eq!(original.terminal, Some(Terminal::Failed));
+    assert_eq!(
+        original.attempts[&attempt].cleanup,
+        OperationCleanup::Unconfirmed
+    );
+    assert!(original.attempts[&attempt].closed.is_none());
+    assert!(original.has_unsettled_recovery());
+    assert!(!original.blocks_followup());
+    assert!(
+        store
+            .session_tree_admits_run(owner.clone(), session.into(), "sess-".into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .session_quiescence(owner.clone(), session.into())
+            .await
+            .unwrap()
+            .is_quiescent()
+    );
+    let goal_id = Uuid::new_v4();
+    let message_id = "m-goal-after-offline-disposition";
+    let prompt: MessageInput = "advance the goal after the old run".to_owned().into();
+    let source = RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: message_id.into(),
+            submitted_content_digest: prompt.content_digest().unwrap(),
+            content: prompt.clone(),
+            origin: Some(maka_agent_facts::message::MessageOrigin::Goal {
+                goal_id: goal_id.to_string(),
+                objective: "advance the goal".into(),
+            }),
+        },
+        unprepared_content: prompt.clone(),
+        submitted_placement: Placement::NextTurn,
+        disposition: MessageDisposition::Followup,
+        submitted_intent: None,
+        from_channel: false,
+    };
+    let source_blob = ContentBlob::json(&source).unwrap();
+    let input = ContentBlob::json(&RunInput::Message {
+        content: prompt,
+        request_fingerprint: None,
+        source_messages: vec![source],
+    })
+    .unwrap();
+    let mut spec = original.spec;
+    spec.trigger = Trigger::Goal { goal_id };
+    spec.turn_id = Uuid::new_v4().to_string();
+    spec.input = input.reference().clone();
+    spec.budget_basis = Some(input.reference().clone());
+    use maka_agent_state::queue::{
+        Consume, MessageResolution, PreparedRequest, QueueCommand, QueueEdit, RequestId,
+    };
+    let queue = store.queue();
+    let queued = RequestId(message_id.into());
+    let revision = queue.revision(session.into()).await.unwrap();
+    queue
+        .execute(
+            session.into(),
+            QueueCommand {
+                id: maka_agent_facts::durable::FactId::new(),
+                at: UnixMillis(108),
+                expected_revision: revision,
+                edit: QueueEdit::Enqueue {
+                    placement: maka_agent_state::queue::Placement::Followup,
+                    request: Box::new(PreparedRequest {
+                        id: queued.clone(),
+                        message_id: message_id.into(),
+                        enqueue_memory_epoch: None,
+                        source: source_blob.reference().clone(),
+                        resources: input.reference().clone(),
+                        spec: spec.clone(),
+                        required_tools: Default::default(),
+                    }),
+                },
+            },
+            vec![source_blob, input],
+        )
+        .await
+        .unwrap();
+    let (expected_revision, entry) = queue
+        .admittable_followup(owner, session.into(), "sess-".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.request.id, queued);
+    struct GoalBasis(ContentRef);
+    impl maka_agent_state::AdmissionGuard for GoalBasis {
+        fn validate(
+            &self,
+            _: &Connection,
+            _: RunId,
+            spec: &RunSpec,
+        ) -> Result<(), maka_event_log::StoreError> {
+            if spec.budget_basis.as_ref() != Some(&self.0) {
+                return Err(maka_event_log::StoreError::InvalidTransition(
+                    "Goal admission lost its budget basis".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+    let basis = Arc::new(GoalBasis(spec.budget_basis.clone().unwrap()));
+    let admission = Admission::new(spec, UnixMillis(109), vec![])
+        .with_guard(basis)
+        .with_goal_completion_owner("sess-".into())
+        .with_queue(Consume {
+            session: session.into(),
+            requests: vec![queued],
+            expected_revision,
+        });
+    let successor = admission.run();
+    store.admit(admission).await.unwrap();
+    assert_eq!(
+        queue
+            .resolve_message(session.into(), message_id.into())
+            .await
+            .unwrap(),
+        MessageResolution::Delivered {
+            run: successor,
+            shared: false
+        }
+    );
+    drop(store);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn offline_cell_disposition_preserves_unknown_child_effects() {
+    use maka_agent_facts::{
+        cells::{CellEvent, CellOwner, CellVmBinding},
+        durable::{
+            AgentStepLink, LocalProcessTarget, ModelAttemptId, ToolDecision, ToolDisplay, ToolKey,
+        },
+        model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+        tools::ToolSemantics,
+    };
+    use maka_plugin_core::operation::OperationCleanup;
+
+    let fx = Fixture::open().await;
+    let mut cases = Vec::new();
+    for (session, unresolved) in [("sess-no-child", false), ("sess-unknown-child", true)] {
+        let (run, head, claim) = fx.admit_at(session, 100).await;
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        let tool = ToolKey {
+            attempt,
+            call: "code".into(),
+        };
+        let owner = CellOwner::Agent {
+            link: AgentStepLink { run, step, attempt },
+            call: tool.call.clone(),
+        };
+        let cell = owner.cell_id().unwrap();
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let input = fx.empty.reference().clone();
+        let request =
+            ContentBlob::json(&step_spec(step, surface.reference().clone(), input.clone()))
+                .unwrap();
+        let vm = CellVmBinding {
+            runtime: "maka.javascript.v8-host".into(),
+            version: 1,
+            descriptor: input.clone(),
+        };
+        let change = |fact| Change::new(fact, UnixMillis(105));
+        let event = |event| change(Fact::Cell { event });
+        let mut changes = vec![
+            change(Fact::StepPrepared {
+                step,
+                request: request.reference().clone(),
+                adjudications: vec![],
+            }),
+            change(Fact::ModelAttemptPrepared { attempt, step }),
+            change(Fact::ModelAttemptAdmitted {
+                attempt,
+                upstream: json!({}),
+            }),
+            change(Fact::ModelObserved {
+                attempt,
+                index: 0,
+                continuation: None,
+                part: ModelPart::ToolCall {
+                    call: ModelToolCall {
+                        id: tool.call.clone(),
+                        name: "exec".into(),
+                        input: ToolInput::Json(json!({})),
+                        provider_options: None,
+                        provider_executed: false,
+                    },
+                },
+            }),
+            change(Fact::ModelClosed {
+                attempt,
+                outcome: maka_agent_facts::accounting::Outcome::Success,
+                diagnostic: None,
+                usage: ModelUsage::default(),
+                protocol: json!({}),
+            }),
+            change(Fact::ModelCleanupObserved {
+                attempt,
+                cleanup: OperationCleanup::Confirmed,
+            }),
+            change(Fact::ToolDecided {
+                tool: tool.clone(),
+                decision: ToolDecision::Approved {
+                    input: input.clone(),
+                    resources: vec![],
+                    approval: None,
+                    display: ToolDisplay {
+                        title: None,
+                        presentation: None,
+                    },
+                    semantics: ToolSemantics::Parallel,
+                },
+            }),
+            change(Fact::ToolAdmitted { tool }),
+            Change {
+                id: cell.started_fact_id(),
+                at: UnixMillis(105),
+                fact: Fact::Cell {
+                    event: CellEvent::Started {
+                        cell,
+                        owner,
+                        source: input.clone(),
+                    },
+                },
+            },
+            event(CellEvent::VmBound {
+                cell,
+                binding: vm.clone(),
+            }),
+        ];
+        let operation = Uuid::new_v4();
+        if unresolved {
+            changes.extend([
+                event(CellEvent::ChildPrepared {
+                    cell,
+                    operation,
+                    name: "external".into(),
+                    semantics: ToolSemantics::Parallel,
+                    input,
+                    resources: vec![],
+                }),
+                event(CellEvent::ChildAdmitted { cell, operation }),
+            ]);
+        }
+        let head = fx
+            .store
+            .append(&claim, head, changes, vec![surface, request])
+            .await
+            .unwrap()
+            .head;
+        fx.store
+            .observe_at_head(
+                run,
+                head,
+                vec![event(CellEvent::VmCleanupUnconfirmed {
+                    cell,
+                    binding: Some(vm),
+                    diagnostic: "legacy VM".into(),
+                })],
+                vec![],
+            )
+            .await
+            .unwrap();
+        cases.push((session, run, cell, unresolved.then_some(operation)));
+    }
+
+    let Fixture {
+        _temp,
+        root,
+        store,
+        owner,
+        ..
+    } = fx;
+    drop(store);
+    Arc::try_unwrap(root).ok().unwrap().close().await.unwrap();
+    let path = _temp.path().join("root");
+    let ns = RootNamespaces {
+        ownership: _temp.path().join("owners"),
+        control: _temp.path().join("control"),
+    };
+    let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    let offline = RootStore::open_for_offline_maintenance(
+        Arc::new(RootOwner::open_existing(&path, &ns).unwrap()),
+        &catalog,
+    )
+    .await
+    .unwrap();
+    let data = offline.data_writer().unwrap();
+    let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+    for &(session, run, cell, _) in &cases {
+        assert!(
+            store
+                .dispose_local_process(
+                    &offline,
+                    session.into(),
+                    run,
+                    LocalProcessTarget::CellVm { cell },
+                    UnixMillis(106),
+                    |binding, _| binding.is_some()
+                )
+                .await
+                .unwrap()
+        );
+    }
+    drop(store);
+    offline.close().await.unwrap();
+    let root = RootStore::open(Arc::new(RootOwner::open(&path, &ns).unwrap()), &catalog)
+        .await
+        .unwrap();
+    let data = root.data_writer().unwrap();
+    let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+    for (session, run, cell, unknown) in cases {
+        let old = store.frontier(run).await.unwrap();
+        assert_eq!(old.terminal, Some(Terminal::Failed));
+        let vm = &old.cells[&cell];
+        assert_eq!(vm.vm_uncertainty.as_deref(), Some("legacy VM"));
+        assert!(!vm.physical_cleanup_confirmed());
+        if let Some(child) = unknown {
+            assert!(!vm.children[&child].known());
+            assert!(vm.children[&child].reply.is_none());
+        }
+        assert_eq!(old.blocks_followup(), unknown.is_some());
+        assert_eq!(
+            store
+                .session_tree_admits_run(owner.clone(), session.into(), "sess-".into())
+                .await
+                .unwrap(),
+            unknown.is_none()
+        );
+    }
+    drop(store);
+    root.close().await.unwrap();
+}
+
 fn step_spec(step: StepId, surface: ContentRef, blob: ContentRef) -> RequestSpec {
     RequestSpec {
         schema_version: SCHEMA_VERSION,

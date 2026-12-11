@@ -666,6 +666,9 @@ impl Targets {
                 self.steps.insert(step.to_string());
             }
             Fact::ModelSourceFailureCaptured { attempt, .. }
+            | Fact::LocalProcessDisposed {
+                target: LocalProcessTarget::ModelReader { attempt },
+            }
             | Fact::ModelTransportSelected { attempt, .. }
             | Fact::ModelPrivatePartialCaptured { attempt, .. }
             | Fact::ModelInterrupted { attempt, .. }
@@ -1105,7 +1108,8 @@ fn upsert_attempt(
     pending: bool,
     value: &Attempt,
 ) -> Result<(), StoreError> {
-    let cleanup_pending = value.admission.is_some()
+    let cleanup_pending = !value.disposed_locally
+        && value.admission.is_some()
         && value.cleanup != maka_plugin_core::operation::OperationCleanup::Confirmed;
     let raw = serde_json::to_string(value)?;
     let encoded = maka_event_log::content::encode(raw.as_bytes())?;
@@ -2026,6 +2030,173 @@ pub(crate) struct AppendMaterial<'a> {
     pub artifacts: &'a crate::artifacts::ArtifactBatch,
 }
 
+pub(crate) fn dispose_local_process(
+    c: &Connection,
+    session: &str,
+    run: RunId,
+    target: LocalProcessTarget,
+    at: UnixMillis,
+    legacy_identity: crate::store::LocalIdentityCheck,
+) -> Result<Prepared<bool>, StoreError> {
+    let disposition = Fact::LocalProcessDisposed { target };
+    let (view, admission_sequence) = load_with_admission(c, run, &[&disposition], false)?;
+    if view.spec.session_id != session || !matches!(view.spec.origin, RunOrigin::Local) {
+        return Err(invalid(
+            "disposition requires the exact local Session and Run",
+        ));
+    }
+    let recorded = match target {
+        LocalProcessTarget::ModelReader { attempt } => {
+            let original = view
+                .attempts
+                .get(&attempt)
+                .ok_or_else(|| invalid("unknown original model attempt"))?;
+            if !original.disposed_locally {
+                let reader = original
+                    .admission
+                    .as_ref()
+                    .and_then(|admission| admission.upstream.get("nativeReader"))
+                    .ok_or_else(|| invalid("original attempt has no native model reader"))?;
+                let execution = ExecutionIdentity {
+                    run_id: run,
+                    session_id: session.to_owned(),
+                    turn_id: view.spec.turn_id.clone(),
+                };
+                if original.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed
+                    || reader["version"] != 1
+                    || reader["owner"] != serde_json::to_value(&view.spec.owner)?
+                    || reader["execution"] != serde_json::to_value(execution)?
+                    || reader["attempt"] != serde_json::to_value(attempt)?
+                    || reader["step"] != serde_json::to_value(original.step)?
+                    || !legacy_identity(None, &reader["process"])
+                {
+                    return Err(invalid("target has no pending legacy native model reader"));
+                }
+            }
+            original.disposed_locally
+        }
+        LocalProcessTarget::CellVm { cell } => {
+            let original = view
+                .cells
+                .get(&cell)
+                .ok_or_else(|| invalid("unknown original Cell"))?;
+            if !original.disposed_locally {
+                let binding = original
+                    .vm
+                    .as_ref()
+                    .ok_or_else(|| invalid("Cell has no original VM binding"))?;
+                let descriptor = content::read(c, &binding.descriptor.digest)?
+                    .ok_or_else(|| invalid("missing original VM descriptor"))?;
+                if original.owner.run() != Some(run)
+                    || !matches!(
+                        original.status,
+                        maka_agent_facts::cells::CellStatus::Running
+                    )
+                    || !legacy_identity(Some(binding), &serde_json::from_slice(&descriptor)?)
+                {
+                    return Err(invalid("target has no pending legacy native VM"));
+                }
+            }
+            original.disposed_locally
+        }
+    };
+    if recorded {
+        return Ok(Prepared {
+            value: false,
+            changed: false,
+            notification: Notification::NONE,
+        });
+    }
+    if view.terminal == Some(Terminal::Completed) {
+        return Err(invalid("completed Run cannot receive a local disposition"));
+    }
+    let mut changes = vec![Change::new(disposition, at)];
+    if view.terminal.is_none() {
+        let belongs = |reason: &BlockerKind| match (target, reason) {
+            (
+                LocalProcessTarget::ModelReader { attempt },
+                BlockerKind::ModelCleanupUnconfirmed {
+                    attempt: original, ..
+                },
+            ) => attempt == *original,
+            (
+                LocalProcessTarget::CellVm { cell },
+                BlockerKind::CodeCellRecoveryUnavailable { cell: original },
+            ) => cell.to_string() == *original,
+            _ => false,
+        };
+        for (&wait, pending) in &view.waits {
+            let targeted = match (&pending.reason, target) {
+                (
+                    WaitReason::Model { attempt }
+                    | WaitReason::ProviderBackoff { attempt }
+                    | WaitReason::Retry { attempt },
+                    LocalProcessTarget::ModelReader { attempt: original },
+                ) => *attempt == original,
+                (WaitReason::Cell { cell }, LocalProcessTarget::CellVm { cell: original }) => {
+                    *cell == original
+                }
+                (WaitReason::Blocker { blocker }, _) => view
+                    .blockers
+                    .get(blocker)
+                    .is_some_and(|b| belongs(&b.reason)),
+                _ => false,
+            };
+            if targeted && pending.satisfied.is_none() && pending.cancelled.is_none() {
+                changes.push(Change::new(
+                    Fact::WaitCancelled {
+                        wait,
+                        diagnostic: "Original local process disposed by the operator".into(),
+                    },
+                    at,
+                ));
+            }
+        }
+        let terminal = if view.cancelled_by_risk {
+            Terminal::Cancelled
+        } else {
+            Terminal::Failed
+        };
+        changes.push(Change::new(
+            Fact::RunTerminated {
+                terminal,
+                diagnostic: Some("Original local process disposed by the operator".into()),
+            },
+            at,
+        ));
+    }
+    let (_, topic, material_released) = commit_changes(
+        c,
+        run,
+        view,
+        admission_sequence,
+        &changes,
+        AppendMaterial {
+            contents: &[],
+            precomputed_facts: &[],
+            artifacts: &Default::default(),
+        },
+        None,
+        crate::cells::CellApprovalValidation::Check,
+        None,
+    )?;
+    let mut notification = Notification::METADATA
+        .with_sessions([session.to_owned()])
+        .with_topic(CommitTopic::RunFinished)
+        .with_topic(CommitTopic::Queue);
+    if let Some(topic) = topic {
+        notification = notification.with_topic(topic);
+    }
+    if material_released {
+        notification = notification.combine(Notification::MATERIAL_RELEASED);
+    }
+    Ok(Prepared {
+        value: true,
+        changed: true,
+        notification,
+    })
+}
+
 pub(crate) fn append(
     c: &Connection,
     run: RunId,
@@ -2103,6 +2274,11 @@ pub(crate) fn append(
     let mut seen = BTreeSet::new();
     let mut originals = Vec::new();
     for change in changes {
+        if matches!(change.fact, Fact::LocalProcessDisposed { .. }) {
+            return Err(invalid(
+                "local process disposition requires offline Root ownership",
+            ));
+        }
         if !seen.insert(change.id) {
             return Err(StoreError::EventConflict);
         }
@@ -2708,6 +2884,11 @@ fn commit_changes(
                 Some(sequence),
             )?;
             dirty_cells.insert(event.cell());
+        } else if let Fact::LocalProcessDisposed {
+            target: LocalProcessTarget::CellVm { cell },
+        } = &recorded.fact
+        {
+            dirty_cells.insert(*cell);
         } else if matches!(&recorded.fact, Fact::ContextCompacted { .. })
             && matches!(&view.spec.origin, RunOrigin::Local)
         {

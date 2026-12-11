@@ -56,6 +56,15 @@ impl Drop for Work {
 }
 
 impl RootStore {
+    pub fn validate_offline_writer(&self, writer: &DataWriter) -> Result<(), StoreError> {
+        if self.lifecycle.is_some() {
+            return Err(StoreError::InvalidTransition(
+                "offline maintenance cannot use a running Root".into(),
+            ));
+        }
+        self.validate_data_writer(writer)
+    }
+
     /// Validate the original live owner without admitting new Root work.
     pub fn validate_data_writer(&self, writer: &DataWriter) -> Result<(), StoreError> {
         let owner = self.log.owned_root()?;

@@ -157,6 +157,9 @@ pub(crate) fn load_run(
         .iter()
         .filter_map(|f| match f {
             Fact::Cell { event } => Some(event.cell().to_string()),
+            Fact::LocalProcessDisposed {
+                target: maka_agent_facts::durable::LocalProcessTarget::CellVm { cell },
+            } => Some(cell.to_string()),
             Fact::ToolResultAccepted {
                 outcome: AcceptedResult::CellRecovered { cell },
                 ..

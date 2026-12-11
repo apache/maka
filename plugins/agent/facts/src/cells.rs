@@ -431,6 +431,8 @@ pub struct CellView {
     pub source: ContentRef,
     pub vm: Option<CellVmBinding>,
     pub vm_uncertainty: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disposed_locally: bool,
     pub status: CellStatus,
     pub children: BTreeMap<Uuid, CellChild>,
     pub notifications: BTreeSet<FactId>,
@@ -457,6 +459,7 @@ impl CellView {
             source: source.clone(),
             vm: None,
             vm_uncertainty: None,
+            disposed_locally: false,
             status: CellStatus::Running,
             children: BTreeMap::new(),
             notifications: BTreeSet::new(),
@@ -531,6 +534,16 @@ impl CellView {
                 self.has_unsettled_effects() && !self.settled_for_cancellation()
             }
             None => self.pending(),
+        }
+    }
+    pub fn blocks_local_admission(&self, terminal: Option<&Terminal>) -> bool {
+        if self.disposed_locally {
+            self.children.values().any(|child| {
+                (child.admitted || child.reference.is_some())
+                    && (!child.known() || !child.cleanup_terminal())
+            })
+        } else {
+            self.blocks_session_retirement(terminal)
         }
     }
     pub fn settlement_pending(&self) -> bool {

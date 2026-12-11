@@ -101,6 +101,24 @@ pub fn run(connection: &Connection, migrations: &[Migration]) -> Result<(), Stor
     }
 }
 
+pub(crate) fn require_current(
+    connection: &Connection,
+    migrations: &[Migration],
+) -> Result<(), StoreError> {
+    let applied = read_applied(connection)?;
+    if applied.len() != migrations.len()
+        || migrations
+            .iter()
+            .any(|migration| applied.get(&migration.version) != Some(&checksum(migration.sql)))
+    {
+        return Err(StoreError::Migration("offline maintenance requires the current schema; start and stop the upgraded Host first".into()));
+    }
+    for configure in migrations.iter().filter_map(|m| m.configure) {
+        configure(connection)?;
+    }
+    Ok(())
+}
+
 fn apply(connection: &Connection, migrations: &[Migration]) -> Result<(), StoreError> {
     let mut ordered = migrations.to_vec();
     ordered.sort_by_key(|migration| migration.version);
@@ -122,23 +140,7 @@ fn apply(connection: &Connection, migrations: &[Migration]) -> Result<(), StoreE
             execution_time BIGINT NOT NULL
         )",
     )?;
-    let dirty: Option<i64> = connection
-        .prepare_cached(
-            "SELECT version FROM _sqlx_migrations WHERE success = false ORDER BY version LIMIT 1",
-        )?
-        .query_row([], |row| row.get(0))
-        .optional()?;
-    if let Some(version) = dirty {
-        return Err(StoreError::Migration(format!(
-            "migration {version} is partially applied"
-        )));
-    }
-    let applied = connection
-        .prepare_cached("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")?
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let applied = read_applied(connection)?;
     for version in applied.keys() {
         if ordered
             .binary_search_by_key(version, |migration| migration.version)
@@ -178,6 +180,26 @@ fn apply(connection: &Connection, migrations: &[Migration]) -> Result<(), StoreE
         )?;
     }
     Ok(())
+}
+
+fn read_applied(connection: &Connection) -> Result<BTreeMap<i64, Vec<u8>>, StoreError> {
+    let dirty: Option<i64> = connection
+        .prepare_cached(
+            "SELECT version FROM _sqlx_migrations WHERE success = false ORDER BY version LIMIT 1",
+        )?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    if let Some(version) = dirty {
+        return Err(StoreError::Migration(format!(
+            "migration {version} is partially applied"
+        )));
+    }
+    Ok(connection
+        .prepare_cached("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")?
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<Result<BTreeMap<_, _>, _>>()?)
 }
 
 #[cfg(test)]

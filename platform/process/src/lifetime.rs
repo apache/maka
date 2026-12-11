@@ -105,6 +105,14 @@ impl ProcessIdentity {
     pub fn pid(&self) -> u32 {
         self.pid
     }
+
+    pub fn has_persistent_host_identity(&self) -> bool {
+        match &self.instance {
+            Instance::Linux { origin, .. } => origin.host.is_some(),
+            Instance::MacOs { host_uuid, .. } => host_uuid.is_some(),
+            Instance::Windows { machine_guid, .. } => machine_guid.is_some(),
+        }
+    }
 }
 
 #[derive(Debug)]

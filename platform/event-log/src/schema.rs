@@ -160,6 +160,21 @@ fn migrate_bot_watch_notified(connection: &SqliteConnection) -> Result<(), Store
     Ok(())
 }
 
+pub(crate) fn initialize_current_connection(
+    connection: &SqliteConnection,
+    catalog: &[crate::migration::Migration],
+) -> Result<(), StoreError> {
+    let application_id: i64 =
+        connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if application_id != 0x4d414b52 || version != 1 {
+        return Err(StoreError::UnsupportedDatabase);
+    }
+    crate::migration::require_current(connection, catalog)?;
+    connection.execute_batch("PRAGMA synchronous = FULL;")?;
+    Ok(())
+}
+
 pub(crate) fn initialize_connection(
     connection: &SqliteConnection,
     catalog: &[crate::migration::Migration],

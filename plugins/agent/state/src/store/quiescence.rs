@@ -123,7 +123,7 @@ struct ReadTreeAdmission(RunOwner, String, String);
 impl Query for ReadTreeAdmission {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<bool, StoreError> {
-        Ok(observe(c, &self.0, &self.1)?.admits_run()
+        Ok(observe_for(c, &self.0, &self.1, true)?.admits_run()
             && descendants_idle(c, &self.0, &self.1, &self.2)?)
     }
 }
@@ -309,6 +309,15 @@ pub(crate) fn observe(
     owner: &RunOwner,
     session: &str,
 ) -> Result<SessionQuiescence, StoreError> {
+    observe_for(c, owner, session, false)
+}
+
+fn observe_for(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+    local_admission: bool,
+) -> Result<SessionQuiescence, StoreError> {
     let owner = serde_json::to_string(owner)?;
     // Each check uses the existing session/run/pending indexes. Imported and
     // forked records are evidence, never local runtime obligations.
@@ -327,11 +336,28 @@ pub(crate) fn observe(
         ),
         (
             SessionObligation::Model,
-            "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND a.pending=1))",
+            if local_admission {
+                "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND a.pending=1 AND maka_content_text(a.body,a.body_encoding)->>'$.disposedLocally' IS NOT 1))"
+            } else {
+                "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND a.pending=1))"
+            },
         ),
         (
             SessionObligation::Tool,
-            "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1))",
+            if local_admission {
+                "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND EXISTS(
+                    SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1 AND NOT EXISTS(
+                        SELECT 1 FROM agent_cells c
+                        WHERE c.run=t.run
+                          AND c.owner_attempt=maka_content_text(t.body,t.body_encoding)->>'$.key.attempt'
+                          AND c.owner_call=maka_content_text(t.body,t.body_encoding)->>'$.key.call'
+                          AND maka_content_text(t.body,t.body_encoding)->>'$.original' IS NULL
+                          AND maka_content_text(t.body,t.body_encoding)->>'$.admitted'=1
+                          AND maka_content_text(t.body,t.body_encoding)->>'$.call.provider_executed' IS NOT 1
+                          AND maka_content_text(c.body,c.body_encoding)->>'$.disposedLocally'=1)))"
+            } else {
+                "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1))"
+            },
         ),
         (
             SessionObligation::Wait,
@@ -389,7 +415,11 @@ pub(crate) fn observe(
             .get::<_, Option<String>>(1)?
             .map(|body| serde_json::from_str(&body))
             .transpose()?;
-        if cell.blocks_session_retirement(terminal.as_ref()) {
+        if if local_admission {
+            cell.blocks_local_admission(terminal.as_ref())
+        } else {
+            cell.blocks_session_retirement(terminal.as_ref())
+        } {
             return Ok(SessionQuiescence::Busy(SessionObligation::Cell));
         }
     }
