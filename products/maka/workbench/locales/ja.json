@@ -4445,5 +4445,8 @@
   "No sessions currently eligible": "現在対象のセッションはありません",
   "{count} sessions ready (~{size} reclaimable)": "{count} 件のセッションが対象（約 {size} 削減見込み）",
   "Run lifecycle sweep?": "ライフサイクルクリーンアップを実行しますか？",
-  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "対象となる {count} 件のセッションでコールドアーカイブと古いツール履歴の完全削除を行います（約 {size} 解放見込み）。会話メッセージは引き続き検索可能です。"
+  "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "対象となる {count} 件のセッションでコールドアーカイブと古いツール履歴の完全削除を行います（約 {size} 解放見込み）。会話メッセージは引き続き検索可能です。",
+  "startup.failed": "Maka の起動に失敗しました",
+  "startup.stepProgress": "ステップ {current} / {total}",
+  "startup.upgradingDatabase": "データベースを更新中"
 }
