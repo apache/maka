@@ -170,6 +170,20 @@ fn evaluate_authorization(
             .components()
             .filter(|part| *part != Component::CurDir)
             .collect();
+        if in_workspace && let Some(parent) = relative.parent() {
+            let mut prefix = PathBuf::new();
+            for component in parent.components() {
+                if let Component::Normal(name) = component {
+                    prefix.push(name);
+                    if directory
+                        .symlink_metadata(&prefix)
+                        .is_ok_and(|metadata| metadata.is_symlink())
+                    {
+                        return Err(failed("Write does not support symlink targets"));
+                    }
+                }
+            }
+        }
         let resolved = match directory.canonicalize(&relative) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -188,34 +202,26 @@ fn evaluate_authorization(
                     .unwrap_or(Path::new("."));
                 directory.canonicalize(parent).map_err(failed)?.join(name)
             }
-            Err(error) => return Err(failed(error)),
+            Err(error) => {
+                if directory
+                    .symlink_metadata(&relative)
+                    .is_ok_and(|metadata| metadata.is_symlink())
+                {
+                    return Err(failed("Write does not support symlink targets"));
+                }
+                return Err(failed(error));
+            }
         };
         let resolved: PathBuf = resolved
             .components()
             .filter(|part| *part != Component::CurDir)
             .collect();
-        let symlink_target = if in_workspace {
-            let mut prefix = PathBuf::new();
-            let mut symlink_component = false;
-            for component in relative.components() {
-                if let Component::Normal(name) = component {
-                    prefix.push(name);
-                    if directory
-                        .symlink_metadata(&prefix)
-                        .is_ok_and(|metadata| metadata.is_symlink())
-                    {
-                        symlink_component = true;
-                        break;
-                    }
-                }
-            }
-            !maka_fs_tools::same_path_spelling(&resolved, &relative) || symlink_component
-        } else {
-            directory
-                .symlink_metadata(&relative)
-                .is_ok_and(|metadata| metadata.is_symlink())
-        };
-        if symlink_target {
+        let leaf_symlink = directory
+            .symlink_metadata(&relative)
+            .is_ok_and(|metadata| metadata.is_symlink());
+        if (in_workspace && !maka_fs_tools::same_path_spelling(&resolved, &relative))
+            || leaf_symlink
+        {
             return Err(failed("Write does not support symlink targets"));
         }
         let target = maka_sandbox::policy_path_from_resolved(&root.join(&resolved))
