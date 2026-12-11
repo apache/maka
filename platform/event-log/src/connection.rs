@@ -1266,6 +1266,15 @@ impl OwnedConnection {
         let generation = Arc::clone(&self.write_generation);
         self.run(move |connection| {
             connection.execute_batch("VACUUM;")?;
+            let mut pending = PendingStorageChanges {
+                requires_full_rescan: true,
+                ..PendingStorageChanges::default()
+            };
+            let next_gen = feed
+                .lock()
+                .expect("writer storage change feed")
+                .commit(&mut pending);
+            generation.store(next_gen, Ordering::Release);
             let has_pack_state: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='content_pack_state')",
                 [],
@@ -1277,15 +1286,6 @@ impl OwnedConnection {
                     [],
                 )?;
             }
-            let mut pending = PendingStorageChanges {
-                requires_full_rescan: true,
-                ..PendingStorageChanges::default()
-            };
-            let next_gen = feed
-                .lock()
-                .expect("writer storage change feed")
-                .commit(&mut pending);
-            generation.store(next_gen, Ordering::Release);
             Ok(())
         })
         .await

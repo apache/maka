@@ -31,7 +31,7 @@ use crate::{
     },
     root,
 };
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -53,27 +53,24 @@ const DEFAULT_COMPACT_PACK_STEPS: usize = 256;
 pub const VACUUM_MIN_SLACK_BYTES: u64 = 64 * 1024 * 1024;
 const VACUUM_DISK_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DbstatTableBreakdown {
-    pub available: bool,
-    pub table_bytes: BTreeMap<String, u64>,
-    pub vacuum_reclaimable_bytes: u64,
-}
-
-pub fn full_vacuum_reclaimable_bytes(total_pgsize: u64, unused_bytes: u64) -> u64 {
-    full_vacuum_reclaimable_bytes_with_min(total_pgsize, unused_bytes, VACUUM_MIN_SLACK_BYTES)
+pub fn full_vacuum_reclaimable_bytes(total_pgsize: u64, mergeable_slack_bytes: u64) -> u64 {
+    full_vacuum_reclaimable_bytes_with_min(
+        total_pgsize,
+        mergeable_slack_bytes,
+        VACUUM_MIN_SLACK_BYTES,
+    )
 }
 
 fn full_vacuum_reclaimable_bytes_with_min(
     total_pgsize: u64,
-    unused_bytes: u64,
+    mergeable_slack_bytes: u64,
     min_slack_bytes: u64,
 ) -> u64 {
-    if unused_bytes >= min_slack_bytes
+    if mergeable_slack_bytes >= min_slack_bytes
         && total_pgsize > 0
-        && unused_bytes.saturating_mul(4) >= total_pgsize
+        && mergeable_slack_bytes.saturating_mul(4) >= total_pgsize
     {
-        unused_bytes
+        mergeable_slack_bytes
     } else {
         0
     }
@@ -90,7 +87,13 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
         return None;
     }
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    // Some POSIX filesystems report f_frsize == 0 and place the unit size in f_bsize.
+    let unit = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Some((stat.f_bavail as u64).saturating_mul(unit))
 }
 
 /// Available disk bytes for the filesystem containing path (returns None if unavailable).
@@ -112,18 +115,49 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
     (ok != 0).then_some(free_bytes)
 }
 
-fn sqlite_temp_dir() -> std::path::PathBuf {
-    std::env::var_os("SQLITE_TMPDIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+#[cfg(unix)]
+fn is_writable_dir(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_dir() {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: c_path is a NUL-terminated path passed to POSIX access(2).
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
-fn has_enough_vacuum_disk_space(db_dir: &Path, estimated_compacted_bytes: u64) -> bool {
-    let wal_and_margin = estimated_compacted_bytes
-        .saturating_mul(2)
-        .saturating_add(VACUUM_DISK_HEADROOM_BYTES);
-    let temp_and_margin = estimated_compacted_bytes.saturating_add(VACUUM_DISK_HEADROOM_BYTES);
+/// Mirror bundled SQLite's `unixTempFileDir` order so VACUUM headroom checks the
+/// actual mount where SQLite places its temporary database copy.
+#[cfg(unix)]
+fn sqlite_temp_dir() -> std::path::PathBuf {
+    for var in ["SQLITE_TMPDIR", "TMPDIR"] {
+        if let Some(raw) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let candidate = std::path::PathBuf::from(raw);
+            if is_writable_dir(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    for fixed in ["/var/tmp", "/usr/tmp", "/tmp", "."] {
+        let candidate = std::path::PathBuf::from(fixed);
+        if is_writable_dir(&candidate) {
+            return candidate;
+        }
+    }
+    std::env::temp_dir()
+}
+
+#[cfg(windows)]
+fn sqlite_temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir()
+}
+
+pub fn has_enough_vacuum_disk_space(db_dir: &Path, live_bytes: u64, headroom_bytes: u64) -> bool {
+    let wal_and_margin = live_bytes.saturating_mul(2).saturating_add(headroom_bytes);
+    let temp_and_margin = live_bytes.saturating_add(headroom_bytes);
     let Some(db_avail) = available_disk_bytes(db_dir) else {
         return false;
     };
@@ -131,10 +165,7 @@ fn has_enough_vacuum_disk_space(db_dir: &Path, estimated_compacted_bytes: u64) -
         return false;
     }
     let tmp_dir = sqlite_temp_dir();
-    match available_disk_bytes(&tmp_dir) {
-        Some(tmp_avail) => tmp_avail >= temp_and_margin,
-        None => false,
-    }
+    available_disk_bytes(&tmp_dir).is_some_and(|tmp_avail| tmp_avail >= temp_and_margin)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -267,12 +298,12 @@ impl RootStore {
             .await
     }
 
-    /// Measure page-level SQLite storage via a single `dbstat` pass, collecting
-    /// per-table sizes matching `include` and total VACUUM-reclaimable B-tree slack.
+    /// Measure page-level SQLite storage for tables/indexes matching `include` via
+    /// per-table `dbstat` queries (`aggregate=TRUE`), skipping large unrequested tables.
     pub async fn storage_database_table_bytes<F>(
         &self,
         include: F,
-    ) -> Result<DbstatTableBreakdown, StoreError>
+    ) -> Result<(bool, BTreeMap<String, u64>), StoreError>
     where
         F: Fn(&str) -> bool + Send + 'static,
     {
@@ -352,6 +383,7 @@ impl RootStore {
         &self,
         min_slack_bytes: u64,
     ) -> Result<StorageCompactionReport, StoreError> {
+        let _compact_guard = self.compact_lock.lock().await;
         let owner = self.owned_root()?;
         let root_path = owner.canonical_path().to_owned();
         let bytes_before = runtime_db_total_bytes(&root_path).await?;
@@ -509,29 +541,41 @@ impl RootStore {
             vacuumed_pages = vacuumed_pages.saturating_add(reclaimed);
         }
 
-        // In-place updates (such as content_packs replacing blobs with 20B pointers) leave
-        // half-empty B-tree leaf pages that PRAGMA incremental_vacuum cannot reclaim.
-        // Run a physical VACUUM when unused B-tree slack exceeds threshold and disk space permits.
-        if let Some((total_pgsize, unused_bytes)) = self
+        // In-place content_packs pointer updates leave sparsely populated contents leaf pages
+        // that PRAGMA incremental_vacuum cannot reclaim. Run a best-effort physical VACUUM when
+        // mergeable contents leaf slack exceeds threshold and conservative disk headroom permits.
+        if let Some((contents_pgsize, mergeable_slack, live_db_bytes)) = self
             .log
             .connection
-            .read(|connection| read_dbstat_slack(connection))
+            .read(|connection| read_contents_mergeable_slack(connection))
             .await?
-            && full_vacuum_reclaimable_bytes_with_min(total_pgsize, unused_bytes, min_slack_bytes)
-                > 0
+            && full_vacuum_reclaimable_bytes_with_min(
+                contents_pgsize,
+                mergeable_slack,
+                min_slack_bytes,
+            ) > 0
         {
-            let compacted_estimate = total_pgsize.saturating_sub(unused_bytes);
             let enough_space = tokio::task::spawn_blocking({
                 let dir = root_path.clone();
-                move || has_enough_vacuum_disk_space(&dir, compacted_estimate)
+                move || {
+                    has_enough_vacuum_disk_space(&dir, live_db_bytes, VACUUM_DISK_HEADROOM_BYTES)
+                }
             })
             .await
             .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
             if enough_space {
-                self.log.connection.vacuum_and_reset_storage_feed().await?;
-                // Wait for pre-VACUUM WAL readers so wal_checkpoint(TRUNCATE) can shrink both
-                // the main database file and the WAL immediately.
-                self.log.connection.wait_reader_barrier().await?;
+                match self.log.connection.vacuum_and_reset_storage_feed().await {
+                    Ok(()) => {
+                        // Wait for pre-VACUUM WAL readers so wal_checkpoint(TRUNCATE) can shrink
+                        // both the main database file and the WAL immediately.
+                        self.log.connection.wait_reader_barrier().await?;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "event-log compact_storage: best-effort VACUUM failed ({err}); continuing with WAL checkpoint"
+                        );
+                    }
+                }
             }
         }
 
@@ -745,7 +789,7 @@ fn read_quick_database_stats(
 
 fn read_dbstat_table_bytes(connection: &Connection) -> (bool, BTreeMap<String, u64>) {
     let Ok(mut stmt) =
-        connection.prepare("SELECT name, CAST(SUM(pgsize) AS INTEGER) FROM dbstat GROUP BY name")
+        connection.prepare("SELECT name, CAST(pgsize AS INTEGER) FROM dbstat WHERE aggregate=TRUE")
     else {
         return (false, BTreeMap::new());
     };
@@ -772,54 +816,83 @@ fn is_missing_dbstat_vtab(error: &rusqlite::Error) -> bool {
     msg.contains("no such table") && msg.contains("dbstat")
 }
 
-fn read_dbstat_slack(connection: &Connection) -> Result<Option<(u64, u64)>, StoreError> {
+/// Measure VACUUM-mergeable leaf-page slack in `contents` plus conservative live DB bytes.
+/// Restricting to small-cell leaf pages (<= 50% full and avg cell <= 512 B) excludes
+/// structural tail waste on large single-cell raw blobs and overflow pages that VACUUM
+/// cannot compact.
+fn read_contents_mergeable_slack(
+    connection: &Connection,
+) -> Result<Option<(u64, u64, u64)>, StoreError> {
+    let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let page_count: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let freelist_count: i64 =
+        connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    let live_db_bytes = (page_count.max(0) as u64)
+        .saturating_sub(freelist_count.max(0) as u64)
+        .saturating_mul(page_size.max(0) as u64);
+
     let mut stmt = match connection.prepare(
-        "SELECT COALESCE(CAST(SUM(pgsize) AS INTEGER), 0), COALESCE(CAST(SUM(unused) AS INTEGER), 0) FROM dbstat",
+        "SELECT
+             COALESCE(CAST(SUM(pgsize) AS INTEGER), 0),
+             COALESCE(CAST(SUM(
+                 CASE
+                     WHEN pagetype = 'leaf'
+                      AND ncell > 0
+                      AND (pgsize - unused) * 2 <= pgsize
+                      AND (pgsize - unused) <= ncell * 512
+                     THEN MAX(0, unused - (pgsize / 10))
+                     ELSE 0
+                 END
+             ) AS INTEGER), 0)
+         FROM dbstat
+         WHERE name = 'contents'",
     ) {
         Ok(stmt) => stmt,
         Err(err) if is_missing_dbstat_vtab(&err) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let (pgsize, unused): (i64, i64) = stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(Some((pgsize.max(0) as u64, unused.max(0) as u64)))
+    let (contents_pgsize, mergeable_slack): (i64, i64) =
+        stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(Some((
+        contents_pgsize.max(0) as u64,
+        mergeable_slack.max(0) as u64,
+        live_db_bytes,
+    )))
 }
 
 fn read_filtered_dbstat_table_bytes(
     connection: &Connection,
     include: &dyn Fn(&str) -> bool,
-) -> Result<DbstatTableBreakdown, StoreError> {
+) -> Result<(bool, BTreeMap<String, u64>), StoreError> {
+    let mut master = connection.prepare(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND name IS NOT NULL",
+    )?;
+    let mut target_names = Vec::new();
+    for row in master.query_map([], |row| row.get::<_, String>(0))? {
+        let name = row?;
+        if include(&name) {
+            target_names.push(name);
+        }
+    }
+
     let mut stmt = match connection.prepare(
-        "SELECT name, CAST(SUM(pgsize) AS INTEGER), CAST(SUM(unused) AS INTEGER) FROM dbstat GROUP BY name",
+        "SELECT COALESCE(CAST(pgsize AS INTEGER), 0) FROM dbstat WHERE name = ?1 AND aggregate=TRUE",
     ) {
         Ok(stmt) => stmt,
-        Err(err) if is_missing_dbstat_vtab(&err) => return Ok(DbstatTableBreakdown::default()),
+        Err(err) if is_missing_dbstat_vtab(&err) => return Ok((false, BTreeMap::new())),
         Err(err) => return Err(err.into()),
     };
     let mut map = BTreeMap::new();
-    let mut total_pgsize = 0u64;
-    let mut total_unused = 0u64;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (name, size, unused) = row?;
-        let size_u = size.max(0) as u64;
-        let unused_u = unused.max(0) as u64;
-        total_pgsize = total_pgsize.saturating_add(size_u);
-        total_unused = total_unused.saturating_add(unused_u);
-        if size_u > 0 && include(&name) {
-            map.insert(name, size_u);
+    for name in target_names {
+        let size: i64 = stmt
+            .query_row([name.as_str()], |row| row.get(0))
+            .optional()?
+            .unwrap_or(0);
+        if size > 0 {
+            map.insert(name, size as u64);
         }
     }
-    Ok(DbstatTableBreakdown {
-        available: true,
-        table_bytes: map,
-        vacuum_reclaimable_bytes: full_vacuum_reclaimable_bytes(total_pgsize, total_unused),
-    })
+    Ok((true, map))
 }
 
 fn read_installed_packages(
@@ -1871,8 +1944,8 @@ mod tests {
         );
         let store = RootStore::open(owner, ROOT_MIGRATIONS).await.unwrap();
 
-        // Populate contents with many ~1.5 KiB pseudo-random-prefixed rows so packing into
-        // 20-byte pointers creates substantial internal B-tree leaf slack with zero freelist.
+        // Populate contents with many packable rows so in-place 20-byte pointer updates
+        // create substantial mergeable B-tree leaf slack with zero freelist.
         let mut expected_rows = Vec::new();
         let base_gen = store
             .log
@@ -1965,5 +2038,89 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_storage_skips_vacuum_for_unmergeable_large_raw_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(dir.path(), &RootNamespaces::for_current_account().unwrap()).unwrap(),
+        );
+        let store = RootStore::open(owner, ROOT_MIGRATIONS).await.unwrap();
+
+        // Populate contents with 9 KiB raw blobs on 16 KiB pages: only one row fits per leaf
+        // page (~7 KiB tail unused per page), which VACUUM can never merge.
+        store
+            .log
+            .connection
+            .run(|conn| {
+                let tx = conn.transaction()?;
+                for i in 0..300u32 {
+                    let mut payload = vec![0u8; 9 * 1024];
+                    let mut state = (i as u64)
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(1);
+                    for chunk in payload.chunks_exact_mut(8) {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        chunk.copy_from_slice(&state.to_le_bytes());
+                    }
+                    let digest = hex::encode(Sha256::digest(&payload));
+                    tx.execute(
+                        "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes)
+                         VALUES (?1, ?2, 0, NULL)",
+                        params![digest, payload],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE content_pack_state SET ops_cursor_rowid = 777777 WHERE singleton = 1",
+                    [],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (contents_pgsize, mergeable_slack, _live) = store
+            .log
+            .connection
+            .read(|conn| read_contents_mergeable_slack(conn))
+            .await
+            .unwrap()
+            .expect("bundled SQLite includes dbstat");
+        assert!(contents_pgsize > 2 * 1024 * 1024);
+        assert_eq!(
+            mergeable_slack, 0,
+            "single-cell large raw blobs must report zero mergeable leaf slack"
+        );
+
+        let gen_before = store.write_generation();
+        let _report = store
+            .compact_storage_with_vacuum_min_slack(64 * 1024)
+            .await
+            .unwrap();
+
+        assert!(
+            !matches!(
+                store.storage_changes_since(gen_before),
+                crate::connection::StorageChangesSince::RequiresFullRescan { .. }
+            ),
+            "unmergeable raw-blob tail waste must not trigger VACUUM"
+        );
+        let ops_cursor: i64 = store
+            .log
+            .connection
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT ops_cursor_rowid FROM content_pack_state WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(ops_cursor, 777777);
     }
 }

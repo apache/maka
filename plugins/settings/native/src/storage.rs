@@ -25,9 +25,7 @@ use maka_agent_state::storage::{
 };
 use maka_event_log::{
     StoreError,
-    root_store::{
-        DataWriter, DbstatTableBreakdown, QuickDatabaseStorageStats, RootStore, StorageChangesSince,
-    },
+    root_store::{DataWriter, QuickDatabaseStorageStats, RootStore, StorageChangesSince},
 };
 use maka_fs_tools::worktree::{Binding, Worktrees, is_valid_id as is_valid_worktree_id};
 use maka_plugin_core::{
@@ -50,12 +48,12 @@ const MAX_SESSIONS_PAGE_LIMIT: usize = 100;
 const WORKTREE_CLEANUP_BATCH_SIZE: usize = 64;
 const WORKTREE_SCAN_MAX_THREADS: usize = 8;
 const DISK_CACHE_FILE: &str = ".storage-dbstat-cache-v1.json";
-const DISK_CACHE_VERSION: u32 = 2;
-/// Databases <= 128 MiB (32,768 * 4 KiB pages) run filtered `dbstat` synchronously (< 20 ms).
+const DISK_CACHE_VERSION: u32 = 1;
+/// Databases <= 128 MiB run filtered `dbstat` synchronously (< 20 ms).
 /// Multi-GB databases serve cached `table_bytes` immediately and refresh asynchronously.
-const SYNC_DBSTAT_MAX_PAGES: u64 = 32_768;
-/// Trigger background `dbstat` refresh once total/used/freelist pages drift by >= 2% or >= 64 MiB.
-const DBSTAT_REFRESH_MIN_PAGE_DELTA: u64 = 16_384;
+const SYNC_DBSTAT_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// Trigger background `dbstat` refresh once total/used/freelist size drifts by >= 2% or >= 64 MiB.
+const DBSTAT_REFRESH_MIN_BYTES: u64 = 64 * 1024 * 1024;
 /// Bound initial uncached cold-open wait for `dbstat` on multi-GB databases so UI never stalls.
 const COLD_DBSTAT_WAIT_MS: u64 = 150;
 
@@ -85,13 +83,12 @@ struct PersistedDbstatCache {
     root_id: String,
     dbstat_available: bool,
     dbstat_table_bytes: BTreeMap<String, u64>,
-    dbstat_vacuum_reclaimable_bytes: u64,
     dbstat_page_count: u64,
     dbstat_freelist_count: u64,
 }
 
 type DbstatWatchRx =
-    tokio::sync::watch::Receiver<Option<Result<DbstatTableBreakdown, &'static str>>>;
+    tokio::sync::watch::Receiver<Option<Result<(bool, BTreeMap<String, u64>), &'static str>>>;
 
 #[derive(Default)]
 struct RootCacheState {
@@ -104,7 +101,6 @@ struct RootCacheState {
     tracker: Option<AgentStorageTracker>,
     dbstat_available: bool,
     dbstat_table_bytes: Option<BTreeMap<String, u64>>,
-    dbstat_vacuum_reclaimable_bytes: u64,
     dbstat_page_count: u64,
     dbstat_freelist_count: u64,
     dbstat_inflight: Option<DbstatWatchRx>,
@@ -151,7 +147,6 @@ async fn invalidate_root_cache(root_id: &str, root_path: &Path) {
         state.tracker_generation = None;
         state.tracker = None;
         state.dbstat_table_bytes = None;
-        state.dbstat_vacuum_reclaimable_bytes = 0;
         state.dbstat_page_count = 0;
         state.dbstat_freelist_count = 0;
     }
@@ -195,7 +190,6 @@ async fn publish_dbstat_disk_cache(
             root_id: root_id.to_owned(),
             dbstat_available: state.dbstat_available,
             dbstat_table_bytes: table_bytes,
-            dbstat_vacuum_reclaimable_bytes: state.dbstat_vacuum_reclaimable_bytes,
             dbstat_page_count: state.dbstat_page_count,
             dbstat_freelist_count: state.dbstat_freelist_count,
         }
@@ -245,7 +239,6 @@ async fn ensure_dbstat_disk_loaded(cache: &Arc<RootStorageCache>, root_path: &Pa
         {
             state.dbstat_available = disk.dbstat_available;
             state.dbstat_table_bytes = Some(disk.dbstat_table_bytes);
-            state.dbstat_vacuum_reclaimable_bytes = disk.dbstat_vacuum_reclaimable_bytes;
             state.dbstat_page_count = disk.dbstat_page_count;
             state.dbstat_freelist_count = disk.dbstat_freelist_count;
         }
@@ -392,8 +385,13 @@ fn dbstat_needs_refresh(
     cached_freelist: u64,
     cur_pages: u64,
     cur_freelist: u64,
+    page_size: u64,
 ) -> bool {
-    let threshold = (cached_pages / 50).max(DBSTAT_REFRESH_MIN_PAGE_DELTA);
+    let min_page_delta = DBSTAT_REFRESH_MIN_BYTES
+        .checked_div(page_size.max(1))
+        .unwrap_or(16_384)
+        .max(1);
+    let threshold = (cached_pages / 50).max(min_page_delta);
     let page_delta = cur_pages.abs_diff(cached_pages);
     let cached_used = cached_pages.saturating_sub(cached_freelist);
     let cur_used = cur_pages.saturating_sub(cur_freelist);
@@ -441,7 +439,7 @@ fn start_or_join_dbstat_refresh(
         let clear_guard = ClearDbstatInflight {
             cache: cache.clone(),
         };
-        let breakdown = match log
+        let (available, table_bytes) = match log
             .storage_database_table_bytes(should_measure_dbstat_table)
             .await
         {
@@ -457,9 +455,8 @@ fn start_or_join_dbstat_refresh(
         if let Ok(mut state) = cache.state.lock()
             && state.invalidation_epoch == epoch
         {
-            state.dbstat_available = breakdown.available;
-            state.dbstat_table_bytes = Some(breakdown.table_bytes.clone());
-            state.dbstat_vacuum_reclaimable_bytes = breakdown.vacuum_reclaimable_bytes;
+            state.dbstat_available = available;
+            state.dbstat_table_bytes = Some(table_bytes.clone());
             state.dbstat_page_count = page_count;
             state.dbstat_freelist_count = freelist_count;
             should_publish = true;
@@ -468,13 +465,13 @@ fn start_or_join_dbstat_refresh(
             publish_dbstat_disk_cache(&cache, &root_path, &root_id, epoch).await;
         }
         drop(clear_guard);
-        let _ = tx.send(Some(Ok(breakdown)));
+        let _ = tx.send(Some(Ok((available, table_bytes))));
     });
 
     rx
 }
 
-/// Returns `Ok((dbstat_available, dbstat_pending, table_bytes, vacuum_reclaimable_bytes))`.
+/// Returns `Ok((dbstat_available, dbstat_pending, table_bytes))`.
 /// Propagates SQLite query failures instead of caching/persisting an empty breakdown.
 async fn cached_dbstat_table_bytes(
     log: &RootStore,
@@ -482,7 +479,7 @@ async fn cached_dbstat_table_bytes(
     root_path: &Path,
     quick: &QuickDatabaseStorageStats,
     wait_for_dbstat: bool,
-) -> Result<(bool, bool, BTreeMap<String, u64>, u64), String> {
+) -> Result<(bool, bool, BTreeMap<String, u64>), String> {
     let owner = log
         .owned_root()
         .map_err(|_| "settings_storage_unavailable".to_owned())?;
@@ -490,26 +487,21 @@ async fn cached_dbstat_table_bytes(
     let cache = cache_for_root(&root_id);
     ensure_dbstat_disk_loaded(&cache, root_path, &root_id).await;
 
-    // Small databases (<= 128 MiB): synchronous dbstat is < 20 ms and exact.
-    if quick.page_count <= SYNC_DBSTAT_MAX_PAGES {
+    // Small databases (<= 128 MiB): synchronous filtered dbstat is < 20 ms and exact.
+    if quick.page_count.saturating_mul(quick.page_size) <= SYNC_DBSTAT_MAX_BYTES {
         if let Ok(state) = cache.state.lock()
             && state.dbstat_page_count == quick.page_count
             && state.dbstat_freelist_count == quick.freelist_count
             && let Some(ref map) = state.dbstat_table_bytes
         {
-            return Ok((
-                state.dbstat_available,
-                false,
-                map.clone(),
-                state.dbstat_vacuum_reclaimable_bytes,
-            ));
+            return Ok((state.dbstat_available, false, map.clone()));
         }
         let epoch = cache
             .state
             .lock()
             .map(|s| s.invalidation_epoch)
             .unwrap_or(0);
-        let breakdown = log
+        let (available, table_bytes) = log
             .storage_database_table_bytes(should_measure_dbstat_table)
             .await
             .map_err(|_| "settings_storage_unavailable".to_owned())?;
@@ -517,9 +509,8 @@ async fn cached_dbstat_table_bytes(
         if let Ok(mut state) = cache.state.lock()
             && state.invalidation_epoch == epoch
         {
-            state.dbstat_available = breakdown.available;
-            state.dbstat_table_bytes = Some(breakdown.table_bytes.clone());
-            state.dbstat_vacuum_reclaimable_bytes = breakdown.vacuum_reclaimable_bytes;
+            state.dbstat_available = available;
+            state.dbstat_table_bytes = Some(table_bytes.clone());
             state.dbstat_page_count = quick.page_count;
             state.dbstat_freelist_count = quick.freelist_count;
             should_publish = true;
@@ -527,12 +518,7 @@ async fn cached_dbstat_table_bytes(
         if should_publish {
             publish_dbstat_disk_cache(&cache, root_path, &root_id, epoch).await;
         }
-        return Ok((
-            breakdown.available,
-            false,
-            breakdown.table_bytes,
-            breakdown.vacuum_reclaimable_bytes,
-        ));
+        return Ok((available, false, table_bytes));
     }
 
     // Multi-GB databases: serve cached table_bytes immediately and refresh via true singleflight
@@ -544,17 +530,13 @@ async fn cached_dbstat_table_bytes(
                 state.dbstat_freelist_count,
                 quick.page_count,
                 quick.freelist_count,
+                quick.page_size,
             );
-            (
-                state.dbstat_available,
-                map.clone(),
-                state.dbstat_vacuum_reclaimable_bytes,
-                stale,
-            )
+            (state.dbstat_available, map.clone(), stale)
         })
     });
 
-    if let Some((available, map, vacuum_reclaimable, stale)) = cached {
+    if let Some((available, map, stale)) = cached {
         if stale && let Some(arc_log) = bg_log {
             let _ = start_or_join_dbstat_refresh(
                 Arc::clone(arc_log),
@@ -565,20 +547,15 @@ async fn cached_dbstat_table_bytes(
                 quick.freelist_count,
             );
         }
-        return Ok((available, false, map, vacuum_reclaimable));
+        return Ok((available, false, map));
     }
 
     let Some(arc_log) = bg_log else {
-        let breakdown = log
+        let (available, table_bytes) = log
             .storage_database_table_bytes(should_measure_dbstat_table)
             .await
             .map_err(|_| "settings_storage_unavailable".to_owned())?;
-        return Ok((
-            breakdown.available,
-            false,
-            breakdown.table_bytes,
-            breakdown.vacuum_reclaimable_bytes,
-        ));
+        return Ok((available, false, table_bytes));
     };
 
     // Cold uncached multi-GB database: start/join the single in-flight dbstat scan.
@@ -595,14 +572,7 @@ async fn cached_dbstat_table_bytes(
     );
     if let Some(res) = rx.borrow().clone() {
         return res
-            .map(|b| {
-                (
-                    b.available,
-                    false,
-                    b.table_bytes,
-                    b.vacuum_reclaimable_bytes,
-                )
-            })
+            .map(|(available, map)| (available, false, map))
             .map_err(str::to_owned);
     }
     let await_result = async {
@@ -615,12 +585,7 @@ async fn cached_dbstat_table_bytes(
     };
     if wait_for_dbstat {
         match await_result.await {
-            Some(Ok(b)) => Ok((
-                b.available,
-                false,
-                b.table_bytes,
-                b.vacuum_reclaimable_bytes,
-            )),
+            Some(Ok((available, map))) => Ok((available, false, map)),
             Some(Err(code)) => Err(code.to_owned()),
             None => Err("settings_storage_unavailable".to_owned()),
         }
@@ -631,15 +596,10 @@ async fn cached_dbstat_table_bytes(
         )
         .await
         {
-            Ok(Some(Ok(b))) => Ok((
-                b.available,
-                false,
-                b.table_bytes,
-                b.vacuum_reclaimable_bytes,
-            )),
+            Ok(Some(Ok((available, map)))) => Ok((available, false, map)),
             Ok(Some(Err(code))) => Err(code.to_owned()),
             Ok(None) => Err("settings_storage_unavailable".to_owned()),
-            Err(_) => Ok((true, true, BTreeMap::new(), 0)),
+            Err(_) => Ok((true, true, BTreeMap::new())),
         }
     }
 }
@@ -672,6 +632,7 @@ pub fn spawn_background_warmup(log: Arc<RootStore>) {
                         s.dbstat_freelist_count,
                         quick.page_count,
                         quick.freelist_count,
+                        quick.page_size,
                     ),
                 })
                 .unwrap_or(false);
@@ -1060,15 +1021,14 @@ async fn overview_inner(
         }
     )?;
 
-    let (dbstat_available, dbstat_pending, table_bytes, vacuum_reclaimable_bytes) =
-        cached_dbstat_table_bytes(
-            log,
-            bg_log.as_ref(),
-            &root_path,
-            &quick_stats,
-            req.wait_for_dbstat,
-        )
-        .await?;
+    let (dbstat_available, dbstat_pending, table_bytes) = cached_dbstat_table_bytes(
+        log,
+        bg_log.as_ref(),
+        &root_path,
+        &quick_stats,
+        req.wait_for_dbstat,
+    )
+    .await?;
 
     let pinned_worktrees: HashSet<String> = raw_fs
         .worktree_dirs
@@ -1095,7 +1055,6 @@ async fn overview_inner(
         dbstat_available,
         dbstat_pending,
         &table_bytes,
-        vacuum_reclaimable_bytes,
         &ckpt_overview,
         &agent_summary,
         &fs_scan,
@@ -1789,7 +1748,6 @@ fn assemble_overview(
     dbstat_available: bool,
     dbstat_pending: bool,
     table_bytes: &BTreeMap<String, u64>,
-    vacuum_reclaimable_bytes: u64,
     ckpt: &maka_event_log::root_store::CheckpointStorageOverview,
     agent: &AgentStorageSummary,
     fs_scan: &FilesystemScan,
@@ -1872,8 +1830,7 @@ fn assemble_overview(
         .map(|s| s.reclaimable_bytes)
         .sum();
 
-    let database_free_space_bytes = db.freelist_bytes.saturating_add(vacuum_reclaimable_bytes);
-    let db_reclaimable_bytes = database_free_space_bytes.saturating_add(db.wal_bytes);
+    let db_reclaimable_bytes = db.freelist_bytes.saturating_add(db.wal_bytes);
     let system_reclaimable_bytes = db_reclaimable_bytes.saturating_add(fs_scan.updates_cache_bytes);
 
     let reclaimable_safe_bytes = db_reclaimable_bytes
@@ -1947,7 +1904,7 @@ fn assemble_overview(
             memory_entry_count: agent.memory_entry_count,
             database_bytes: runtime_total_bytes,
             database_wal_bytes: db.wal_bytes,
-            database_freelist_bytes: database_free_space_bytes,
+            database_freelist_bytes: db.freelist_bytes,
             pending_content_releases: db.pending_content_releases,
             dbstat_available,
             dbstat_pending,

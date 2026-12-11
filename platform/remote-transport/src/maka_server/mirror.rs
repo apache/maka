@@ -496,22 +496,11 @@ fn mirror_has_enough_vacuum_disk_space(db_path: &Path, live_bytes: u64) -> bool 
     let Some(db_dir) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return false;
     };
-    let db_needed = live_bytes
-        .saturating_mul(2)
-        .saturating_add(MIRROR_VACUUM_DISK_HEADROOM_BYTES);
-    let tmp_needed = live_bytes.saturating_add(MIRROR_VACUUM_DISK_HEADROOM_BYTES);
-    let Some(db_avail) = maka_event_log::root_store::available_disk_bytes(db_dir) else {
-        return false;
-    };
-    if db_avail < db_needed {
-        return false;
-    }
-    let tmp_dir = std::env::var_os("SQLITE_TMPDIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    maka_event_log::root_store::available_disk_bytes(&tmp_dir)
-        .is_some_and(|avail| avail >= tmp_needed)
+    maka_event_log::root_store::has_enough_vacuum_disk_space(
+        db_dir,
+        live_bytes,
+        MIRROR_VACUUM_DISK_HEADROOM_BYTES,
+    )
 }
 
 fn reclaim_excess_freelist(db: &mut Connection, path: &Path, migrated_from_v1: bool) {
