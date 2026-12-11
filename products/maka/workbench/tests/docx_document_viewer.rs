@@ -76,21 +76,21 @@ fn start_docx_viewer_app(idiom: Idiom) -> nsh_testing::Headless {
 fn docx_opens_with_native_markdown_headings_table_truncation_and_error_states() {
     let mut app = start_docx_viewer_app(Idiom::Desktop);
 
-    // Rich DOCX renders metadata bar, headings, prose, lists, and GFM table natively.
     app.wait_for("text:Ada Lovelace · 42 words · 6 paragraphs")
         .unwrap();
     app.wait_for("text:/Q4 Architecture Plan/").unwrap();
+    app.wait_for(r"text:/\$100 to \$200/").unwrap();
+    app.wait_for(r#"text:/<img src="https://evil/p.png">/"#)
+        .unwrap();
     app.wait_for("text:/OOXML Parser/").unwrap();
     app.wait_for("text:/Stage Preview/").unwrap();
 
-    // Refresh updates rendered document and word count.
     app.press("role:button[Reload DOCX]").unwrap();
     app.wait_for("text:Ada Lovelace · 55 words · 7 paragraphs")
         .unwrap();
     app.wait_for("text:/Updated after external edit in Word/")
         .unwrap();
 
-    // Truncated DOCX shows warning callout and Truncated indicator in status bar.
     app.press("role:button[Open Truncated DOCX]").unwrap();
     app.wait_for("text:Grace Hopper · 52,000 words · 420 paragraphs · Truncated")
         .unwrap();
@@ -100,26 +100,22 @@ fn docx_opens_with_native_markdown_headings_table_truncation_and_error_states() 
     .unwrap();
     app.wait_for("text:/Executive summary excerpt/").unwrap();
 
-    // Empty DOCX renders friendly empty message.
     app.press("role:button[Open Empty DOCX]").unwrap();
     app.wait_for("text:This Word document has no readable text.")
         .unwrap();
 
-    // Encrypted DOCX renders friendly password-protected notice.
     app.press("role:button[Open Encrypted DOCX]").unwrap();
     app.wait_for(
         "text:This Word document is password-protected or encrypted and cannot be previewed.",
     )
     .unwrap();
 
-    // Corrupt DOCX renders friendly corruption notice.
     app.press("role:button[Open Corrupt DOCX]").unwrap();
     app.wait_for(
         "text:This Word document appears to be corrupted or unreadable. Try opening it in the default app.",
     )
     .unwrap();
 
-    // Oversized XML DOCX renders friendly too-large notice.
     app.press("role:button[Open Oversize XML DOCX]").unwrap();
     app.wait_for(
         "text:This Word document is too large to preview safely. Open it in the default app instead.",
