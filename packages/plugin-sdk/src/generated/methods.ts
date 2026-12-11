@@ -1684,6 +1684,14 @@ export type AgentReadFileOutput_AgentFileContent =
       mimeType: string;
     };
 export type AgentReadFileOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
+/**
+ * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ */
+export type AgentReadFileRangeInput_FileReadPath =
+  | AgentReadFileRangeInput_WorkspacePath
+  | {
+      absolute: string;
+    };
 export type AgentReadHistoryCheckpointOutput_AgentHistoryCheckpointFrame =
   | {
       kind: 'checkpoint';
@@ -5731,6 +5739,47 @@ export interface ServiceMethods {
       };
       output: AgentReadFileOutput_AgentFileReadPart | null;
     };
+    readFileRange: {
+      mode: 'query';
+      /**
+       * One bounded byte-range read for binary preview (e.g. PDF pagination).
+       * A version is a consistency precondition, never read authority.
+       */
+      input: {
+        sessionId: string;
+        path: AgentReadFileRangeInput_FileReadPath;
+        offset: number;
+        limit: number;
+        expectedVersion?: string | null;
+      };
+      /**
+       * Result of a bounded byte-range read.
+       * Offsets and byte counts refer to raw file bytes, not Base64 string lengths.
+       */
+      output:
+        | {
+            kind: 'ready';
+            dataBase64: string;
+            offset: number;
+            bytesRead: number;
+            totalBytes: number;
+            eof: boolean;
+            version: string;
+            mimeType: string;
+          }
+        | {
+            kind: 'version_mismatch';
+            currentVersion: string;
+            totalBytes: number;
+          }
+        | {
+            kind: 'absent';
+          }
+        | {
+            kind: 'unsupported';
+            fileKind: Runtime.AgentFileKind;
+          };
+    };
     readHistoryCheckpoint: {
       mode: 'subscription';
       input: {
@@ -9626,6 +9675,9 @@ export interface AgentQuickToolsSyncInput_QuickToolCommandInfo {
   keywords?: string[];
 }
 export interface AgentReadFileInput_WorkspacePath {
+  bytesBase64: string;
+}
+export interface AgentReadFileRangeInput_WorkspacePath {
   bytesBase64: string;
 }
 export interface AgentReadHistoryCheckpointOutput_AgentHistoryCheckpointHead {

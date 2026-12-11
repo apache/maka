@@ -19,7 +19,11 @@
 
 pub use maka_fs_tools::files::{
     FileChange, FileContent, FileCursor, FileEntry, FileKind, FilePage, FileUnavailable,
+    MAX_RANGE_BASE64_BYTES, MAX_RANGE_BYTES,
 };
+
+const _: () = assert!(MAX_RANGE_BYTES == 262_144);
+const _: () = assert!(MAX_RANGE_BASE64_BYTES == 349_528);
 pub use maka_fs_tools::path::{FileReadPath, WorkspacePath};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -136,6 +140,61 @@ pub enum FileReadPart {
     },
 }
 
+/// One bounded byte-range read for binary preview (e.g. PDF pagination).
+/// A version is a consistency precondition, never read authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentFileRangeRead")]
+pub struct FileRangeRead {
+    pub session_id: String,
+    pub path: FileReadPath,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub offset: u64,
+    #[schemars(range(min = 1, max = 262_144u32))]
+    pub limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 71, max = 71), regex(pattern = "^sha256:[a-f0-9]{64}$"))]
+    pub expected_version: Option<String>,
+}
+
+/// Result of a bounded byte-range read.
+/// Offsets and byte counts refer to raw file bytes, not Base64 string lengths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentFileRangeResult")]
+pub enum FileRangeResult {
+    Ready {
+        #[schemars(length(max = 349_528))]
+        data_base64: String,
+        #[schemars(range(max = 9_007_199_254_740_991u64))]
+        offset: u64,
+        #[schemars(range(max = 262_144u64))]
+        bytes_read: u64,
+        #[schemars(range(max = 9_007_199_254_740_991u64))]
+        total_bytes: u64,
+        eof: bool,
+        #[schemars(length(min = 71, max = 71), regex(pattern = "^sha256:[a-f0-9]{64}$"))]
+        version: String,
+        #[schemars(length(min = 1))]
+        mime_type: String,
+    },
+    VersionMismatch {
+        #[schemars(length(min = 71, max = 71), regex(pattern = "^sha256:[a-f0-9]{64}$"))]
+        current_version: String,
+        #[schemars(range(max = 9_007_199_254_740_991u64))]
+        total_bytes: u64,
+    },
+    Absent,
+    Unsupported {
+        file_kind: FileKind,
+    },
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSaveFile")]
@@ -151,4 +210,28 @@ pub struct SaveFile {
 pub enum SaveFileResult {
     Saved { version: String },
     Conflict,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{MethodMode, contract};
+    use maka_plugin_core::contract::Interface;
+
+    #[test]
+    fn read_file_range_contract_invariants() {
+        let Interface::Service { methods } = contract().interface else {
+            panic!("expected service interface");
+        };
+        let rpc = methods
+            .get("readFileRange")
+            .expect("readFileRange registered on agent contract");
+        assert_eq!(rpc.mode, MethodMode::Query);
+        let input_schema = serde_json::to_value(&rpc.input).unwrap();
+        assert_eq!(input_schema["properties"]["limit"]["minimum"], 1);
+        assert_eq!(
+            input_schema["properties"]["limit"]["maximum"],
+            MAX_RANGE_BYTES
+        );
+    }
 }

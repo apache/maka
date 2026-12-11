@@ -1349,6 +1349,16 @@ impl Handler for Agent {
             "readFile" => json_rpc(&mut args, |owner, input, context| async move {
                 owner.read_file(decode(input)?, context).await
             }),
+            "readFileRange" => json_rpc(&mut args, |owner, input, context| async move {
+                let result = encode(
+                    owner
+                        .read_file_range(decode(input)?, context.scope())
+                        .await?,
+                )?;
+                maka_plugin_core::json::exact_numbers(&result)
+                    .map_err(|_| "agent_files_output_unavailable")?;
+                Ok(result)
+            }),
             "codeDefinition" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(
                     owner
