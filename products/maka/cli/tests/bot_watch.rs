@@ -469,6 +469,148 @@ async fn bot_reports_a_worker_on_its_current_route() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let state = Arc::new(MockState {
+        worker: Mutex::new(None),
+        wakes: AtomicUsize::new(0),
+        wake_models: Mutex::new(Vec::new()),
+    });
+    let server = start_mock(state.clone(), nonce.clone()).await;
+    let base = server.base_url();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &base).await;
+
+    let opened = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({"title": "Bot completion regression"}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(opened["kind"], "opened", "{opened}");
+    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("delegate-{nonce}"),
+            "delivery": "queue",
+            "backend": {
+                "kind": "model",
+                "connectionId": connection,
+                "modelId": "gpt-4.1",
+                "thinkingLevel": null,
+            },
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    let worker = wait_worker(&client, &bot, &state).await;
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    let db_path = sandbox.root.join("runtime-rust.sqlite");
+    // Session ids are `<owner prefix><32 hex chars>`; the completion key hex-encodes
+    // the owner, worker and recipient exactly as the store does.
+    let prefix = &bot[..bot.len() - 32];
+    let owner_prefix = format!("v1/{}/", hex::encode(prefix));
+    let bad = format!(
+        "{owner_prefix}{}/{}/00undecodable",
+        hex::encode(&worker),
+        hex::encode(&bot)
+    );
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute(
+        "INSERT INTO plugin_data(package_id,scope_id,key,revision,value_json) VALUES ('maka.agent.completions','profile',?,1,?)",
+        rusqlite::params![bad, r#"{"bad":true}"#],
+    )
+    .unwrap();
+    let inserted: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM plugin_data WHERE package_id='maka.agent.completions' AND scope_id='profile' AND key=?",
+            [&bad],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        inserted, 1,
+        "the corrupted row must exist before the restart"
+    );
+    drop(db);
+
+    // The row is scanned before the producer waits on commit topics, so a restart
+    // reproduces the durable-corruption path rather than relying on a topic event.
+    host.cleanup().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+
+    let mut remaining = None;
+    for _ in 0..600 {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        remaining = Some(
+            db.query_row(
+                "SELECT COUNT(*) FROM plugin_data WHERE package_id='maka.agent.completions' AND scope_id='profile' AND key=?",
+                [&bad],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        );
+        if remaining == Some(0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        remaining,
+        Some(0),
+        "the undecodable completion row must be retired on startup"
+    );
+
+    let finished = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": worker,
+            "message": format!("finish-{nonce}"),
+            "delivery": "queue",
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(finished["kind"], "queued", "{finished}");
+    wait_completed(&client, &worker, &finished["messageId"]).await;
+
+    for _ in 0..600 {
+        if state.wakes.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Give a duplicate wake a chance to arrive so the count is a real convergence check.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        state.wakes.load(Ordering::SeqCst),
+        1,
+        "the undecodable row must not block the worker completion wake"
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_controls_existing_sessions_tools_and_prompt() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let other_id = Arc::new(Mutex::new(String::new()));

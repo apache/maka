@@ -37,6 +37,14 @@ pub struct Completion {
     pub request: serde_json::Value,
     pub notification: Option<serde_json::Value>,
 }
+
+/// One bounded scan. `last` advances past undecodable rows so callers never re-read
+/// them, and `invalid` carries the keys plus decode errors for retirement diagnostics.
+pub struct CompletionPage {
+    pub entries: Vec<Completion>,
+    pub invalid: Vec<(String, String)>,
+    pub last: Option<String>,
+}
 fn owner_prefix(owner: &str) -> String {
     format!("v1/{}/", hex::encode(owner))
 }
@@ -85,13 +93,22 @@ pub fn any_message_completion(
     let prefix = worker_prefix(owner, worker);
     let upper = format!("{prefix}g");
     let mut statement = db.prepare_cached(
-        "SELECT value_json->>'$.recipient', value_json->>'$.message_id'
+        "SELECT CASE WHEN json_valid(value_json)
+                     THEN CASE WHEN json_type(value_json, '$.recipient')='text'
+                               THEN value_json->>'$.recipient' END END,
+                CASE WHEN json_valid(value_json)
+                     THEN CASE WHEN json_type(value_json, '$.message_id')='text'
+                               THEN value_json->>'$.message_id' END END
          FROM plugin_data WHERE package_id=? AND scope_id='profile' AND key>=? AND key<?",
     )?;
     let mut rows = statement.query(rusqlite::params![PACKAGE, prefix, upper])?;
     while let Some(row) = rows.next()? {
-        let recipient: String = row.get(0)?;
-        let message: String = row.get(1)?;
+        let (Some(recipient), Some(message)) = (
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+        ) else {
+            continue;
+        };
         if matches(&recipient, &message)? {
             return Ok(true);
         }
@@ -162,7 +179,7 @@ impl RootStore {
         &self,
         owner: &str,
         after: Option<&str>,
-    ) -> Result<Vec<Completion>, StoreError> {
+    ) -> Result<CompletionPage, StoreError> {
         self.scan_message_completions(owner_prefix(owner), after)
             .await
     }
@@ -173,7 +190,7 @@ impl RootStore {
         session: &str,
         recipient: &str,
         after: Option<&str>,
-    ) -> Result<Vec<Completion>, StoreError> {
+    ) -> Result<CompletionPage, StoreError> {
         self.scan_message_completions(recipient_prefix(owner, session, recipient), after)
             .await
     }
@@ -181,7 +198,7 @@ impl RootStore {
         &self,
         prefix: String,
         after: Option<&str>,
-    ) -> Result<Vec<Completion>, StoreError> {
+    ) -> Result<CompletionPage, StoreError> {
         self.require_open()?;
         if after.is_some_and(|key| !key.starts_with(&prefix)) {
             return Err(StoreError::InvalidTransition(
@@ -202,7 +219,8 @@ impl RootStore {
             ), bounded AS (
                 SELECT key, ROW_NUMBER() OVER (ORDER BY key) AS position,
                     SUM(bytes) OVER (ORDER BY key) AS total FROM candidates
-            ) SELECT p.key,p.value_json FROM bounded b JOIN plugin_data p
+            ) SELECT p.key, CASE WHEN typeof(p.value_json)='text' THEN p.value_json END
+              FROM bounded b JOIN plugin_data p
               ON p.package_id=?1 AND p.scope_id='profile' AND p.key=b.key
               WHERE b.position=1 OR b.total<=?4 ORDER BY p.key",
                     )?
@@ -213,16 +231,26 @@ impl RootStore {
                             upper,
                             maka_plugin_core::storage::MAX_PAGE_BYTES as i64
                         ],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
                     )?
                     .collect::<Result<Vec<_>, _>>()?;
-                rows.into_iter()
-                    .map(|(key, value)| {
-                        let mut entry: Completion = serde_json::from_str(&value)?;
-                        entry.key = key;
-                        Ok(entry)
-                    })
-                    .collect()
+                let mut page = CompletionPage {
+                    entries: Vec::new(),
+                    invalid: Vec::new(),
+                    last: None,
+                };
+                for (key, value) in rows {
+                    page.last = Some(key.clone());
+                    match value.map(|value| serde_json::from_str::<Completion>(&value)) {
+                        Some(Ok(mut entry)) => {
+                            entry.key = key;
+                            page.entries.push(entry);
+                        }
+                        Some(Err(error)) => page.invalid.push((key, error.to_string())),
+                        None => page.invalid.push((key, "null completion payload".into())),
+                    }
+                }
+                Ok(page)
             })
             .await
     }
