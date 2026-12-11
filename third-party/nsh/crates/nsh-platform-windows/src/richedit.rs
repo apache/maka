@@ -369,10 +369,10 @@ const NOTES_LATER: u32 = u32::MAX;
 struct Host {
     vtbl: *const HostVtbl,
     refs: Cell<u32>,
-    /// The window the text services were created on: `TxGetWindow` and the
-    /// input context stay here (moving them to `shown_in` leaves compositions
-    /// lost, #2094), so `update_ime` keeps this window's IMC attached whenever
-    /// any window's field takes IME input.
+    /// The window the text services were created on: `TxGetWindow` stays here,
+    /// while the IME input context is queried from `shown_in`. `update_ime`
+    /// keeps this window's IMC attached alongside `shown_in` whenever any
+    /// window's field takes IME input.
     hwnd: HWND,
     /// The window the field shows in (`hwnd`'s, or one of the app's own):
     /// where its client points are on the screen.

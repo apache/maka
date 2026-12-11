@@ -294,10 +294,13 @@ impl Mounter {
             }
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = &self.get(*id) else { return };
-                let old = std::mem::replace(&mut view.state_mut().style, style.clone());
-                if !old.hidden && style.hidden {
+                if !view.state().style.hidden && style.hidden {
+                    // Blur and commit any active IME composition before flipping
+                    // `hidden`, so synchronous WM_IME_COMPOSITION commits instead
+                    // of hitting `!can_hold_focus` -> `drop_quietly()`.
                     crate::text_input::removing(surface, view);
                 }
+                let old = std::mem::replace(&mut view.state_mut().style, style.clone());
                 crate::input::style_changed(view);
                 if old.cursor != style.cursor {
                     crate::input::cursor_changed(surface);

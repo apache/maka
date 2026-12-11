@@ -2107,23 +2107,30 @@ fn drop_quietly(surface: &Surface, field: &NshView) {
             .checked_add(1)
             .expect("native focus generation exhausted"),
     );
-    if let Some(input) = input_of(field) {
-        if input.is_composing() {
-            notify_composition(surface, field, CPS_CANCEL);
-        }
+    let was_composing = if let Some(input) = input_of(field) {
+        let composing = input.is_composing();
         input.focused.set(false);
         input.dragging.set(false);
         #[cfg(feature = "terminal")]
         cancel_terminal_preedit(&input);
         input.composing.set(None);
         input.with_editor(|e| e.set_focus(false));
-    }
+        composing
+    } else {
+        false
+    };
     FOCUS.with(|f| {
         if let Some(f) = f.borrow_mut().get_mut(&surface.key()) {
             f.view = None;
         }
     });
     crate::input::set_state(surface, field, state::FOCUSED, false);
+    if was_composing {
+        // Clear focus first so synchronous WM_IME_* callbacks from ImmNotifyIME
+        // cannot re-enter drop_quietly() or emit events, while keeping the IMC
+        // attached until update_ime() detaches it below.
+        notify_composition(surface, field, CPS_CANCEL);
+    }
     update_ime(surface);
     blink::update();
 }
@@ -2186,10 +2193,13 @@ fn move_focus(surface: &Rc<Surface>, old: Option<NshView>, view: Option<&NshView
     );
     surface.chrome.context_area.take();
     if let Some(old) = &old {
-        notify_composition(surface, old, CPS_COMPLETE);
         if let Some(input) = input_of(old) {
             #[cfg(feature = "terminal")]
             cancel_terminal_preedit(&input);
+            if input.is_composing() {
+                // What is composed stays, where it was typed.
+                notify_composition(surface, old, CPS_COMPLETE);
+            }
             input.focused.set(false);
             input.dragging.set(false);
             input.composing.set(None);
@@ -2545,33 +2555,57 @@ pub(crate) fn commit_composition(view: &NshView) {
 }
 
 #[cfg(test)]
+struct CompositionRecorder {
+    log: Vec<(isize, NOTIFY_IME_INDEX)>,
+    dispatch_end: bool,
+}
+
+#[cfg(test)]
 thread_local! {
-    static COMPOSITION_NOTIFICATIONS: RefCell<Option<Vec<(isize, NOTIFY_IME_INDEX)>>> =
+    static COMPOSITION_NOTIFICATIONS: RefCell<Option<CompositionRecorder>> =
         const { RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) fn record_composition_notifications_for_test<T>(
+    dispatch_end: bool,
     f: impl FnOnce() -> T,
 ) -> (T, Vec<(HWND, NOTIFY_IME_INDEX)>) {
-    COMPOSITION_NOTIFICATIONS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COMPOSITION_NOTIFICATIONS.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    COMPOSITION_NOTIFICATIONS.with(|slot| {
+        *slot.borrow_mut() = Some(CompositionRecorder {
+            log: Vec::new(),
+            dispatch_end,
+        });
+    });
+    let _reset = Reset;
     let result = f();
     let recorded = COMPOSITION_NOTIFICATIONS.with(|slot| {
         slot.borrow_mut()
             .take()
+            .map(|recorder| {
+                recorder
+                    .log
+                    .into_iter()
+                    .map(|(raw, action)| (HWND(raw as *mut _), action))
+                    .collect()
+            })
             .unwrap_or_default()
-            .into_iter()
-            .map(|(raw, action)| (HWND(raw as *mut _), action))
-            .collect()
     });
     (result, recorded)
 }
 
 #[cfg(test)]
-pub(crate) fn start_composition_for_test(view: &NshView) {
-    if let Some(input) = input_of(view) {
-        input.with_editor(Editor::start_composition);
-    }
+pub(crate) fn start_ime_composition_for_test(surface: &Rc<Surface>, view: &NshView) {
+    let hwnd = composition_hwnd(surface, view);
+    let _ = ime(surface, hwnd, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
 }
 
 fn composition_hwnd(surface: &Surface, view: &NshView) -> HWND {
@@ -2597,19 +2631,33 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
         return;
     }
     #[cfg(test)]
-    COMPOSITION_NOTIFICATIONS.with(|slot| {
-        if let Some(log) = slot.borrow_mut().as_mut() {
-            log.push((hwnd.0 as isize, action));
+    let dispatch_end = COMPOSITION_NOTIFICATIONS.with(|slot| {
+        if let Some(recorder) = slot.borrow_mut().as_mut() {
+            recorder.log.push((hwnd.0 as isize, action));
+            recorder.dispatch_end
+        } else {
+            false
         }
     });
     // SAFETY: the context is released after use.
     unsafe {
         let himc = ImmGetContext(hwnd);
-        if himc.is_invalid() {
-            return;
+        if !himc.is_invalid() {
+            let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, action, 0);
+            let _ = ImmReleaseContext(hwnd, himc);
         }
-        let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, action, 0);
-        let _ = ImmReleaseContext(hwnd, himc);
+    }
+    #[cfg(test)]
+    if dispatch_end && let Some(surface_rc) = Surface::by_key(surface.key()) {
+        // Mirror Windows synchronously dispatching WM_IME_ENDCOMPOSITION back
+        // through the window procedure while ImmNotifyIME is on the stack.
+        let _ = ime(
+            &surface_rc,
+            hwnd,
+            WM_IME_ENDCOMPOSITION,
+            WPARAM(0),
+            LPARAM(0),
+        );
     }
 }
 
