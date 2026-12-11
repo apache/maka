@@ -120,7 +120,11 @@ const WATCH_MAX_RECONNECTS = 5;
 
 function ownsWindowLocale(host: Host): boolean {
   const localRootId = (nativeHost as { rootId?: unknown }).rootId;
-  if (typeof localRootId === 'string' && localRootId.length > 0 && localRootId !== '__web__') {
+  if (localRootId === '__web__') {
+    const preferred = (nativeHost as { preferredRootId?: () => string | null }).preferredRootId?.();
+    return !preferred || host.rootId === preferred;
+  }
+  if (typeof localRootId === 'string' && localRootId.length > 0) {
     return host.rootId === localRootId;
   }
   return true;

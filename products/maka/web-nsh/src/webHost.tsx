@@ -335,7 +335,7 @@ class WebHostRuntime {
   private readonly uiModuleLoaders = new Map<string, () => Promise<unknown>>();
   private uiCatalogProvider: (() => unknown) | null = null;
   private readonly recentModelByRoot = new Map<string, unknown>();
-  private readonly recentWorkspacesByRoot = new Map<string, unknown[]>();
+  private readonly recentWorkspacesByRoot = new Map<string, { path: string }[]>();
 
   private async readRecentModel(rootId: string): Promise<unknown> {
     if (this.recentModelByRoot.has(rootId)) return this.recentModelByRoot.get(rootId) ?? null;
@@ -356,13 +356,25 @@ class WebHostRuntime {
     return value;
   }
 
-  private async readRecentWorkspaces(rootId: string): Promise<unknown[]> {
+  private async readRecentWorkspaces(rootId: string): Promise<{ path: string }[]> {
     const cached = this.recentWorkspacesByRoot.get(rootId);
     if (cached) return cached;
     try {
       const savedWs = await browserStorageGet(`${STORAGE_RECENT_WORKSPACES_KEY}:${rootId}`);
       const parsed = savedWs ? JSON.parse(savedWs) : [];
-      const list = Array.isArray(parsed) ? parsed : [];
+      const list = Array.isArray(parsed)
+        ? parsed
+            .map((item) =>
+              typeof item === 'string'
+                ? { path: item }
+                : item &&
+                    typeof item === 'object' &&
+                    typeof (item as { path?: unknown }).path === 'string'
+                  ? { path: (item as { path: string }).path }
+                  : null,
+            )
+            .filter((item): item is { path: string } => item !== null)
+        : [];
       this.recentWorkspacesByRoot.set(rootId, list);
       return list;
     } catch {
@@ -371,12 +383,9 @@ class WebHostRuntime {
     }
   }
 
-  private async writeRecentWorkspace(rootId: string, value: unknown): Promise<unknown[]> {
+  private async writeRecentWorkspace(rootId: string, path: string): Promise<{ path: string }[]> {
     const existing = await this.readRecentWorkspaces(rootId);
-    const next = [
-      value,
-      ...existing.filter((item) => JSON.stringify(item) !== JSON.stringify(value)),
-    ].slice(0, 12);
+    const next = [{ path }, ...existing.filter((item) => item.path !== path)].slice(0, 12);
     this.recentWorkspacesByRoot.set(rootId, next);
     await browserStorageSet(`${STORAGE_RECENT_WORKSPACES_KEY}:${rootId}`, JSON.stringify(next));
     return next;
@@ -994,7 +1003,7 @@ class WebHostRuntime {
       recentModel: async () => this.readRecentModel(resolveRoot()),
       setRecentModel: async (value: unknown) => this.writeRecentModel(resolveRoot(), value),
       recentWorkspaces: async () => this.readRecentWorkspaces(resolveRoot()),
-      setRecentWorkspace: async (value: unknown) => this.writeRecentWorkspace(resolveRoot(), value),
+      setRecentWorkspace: async (path: string) => this.writeRecentWorkspace(resolveRoot(), path),
       listRoots: async () => this.listRoots(),
       preferredRootId: () => this.activeRootId(),
       onSelectRoot: (listener: (rootId: string) => void) => this.onSelectComputer(listener),

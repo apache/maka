@@ -284,6 +284,50 @@ test('remote GeneralSettings never mutates Desktop window locale or blocks local
   assert.equal(currentLocale(), 'fr');
   assert.equal(localLocaleCallbacks.at(-1), 'fr');
 
+  // On Web (rootId === '__web__'), only the active preferredRootId may mutate the window locale.
+  const prevRootId = globalThis.__makaTestHost.rootId;
+  globalThis.__makaTestHost.rootId = '__web__';
+  globalThis.__makaTestHost.preferredRootId = () => 'web-root-a';
+  try {
+    const webLocaleCallbacksA = [];
+    const webLocaleCallbacksB = [];
+    const webHostA = {
+      rootId: 'web-root-a',
+      query: async () =>
+        makePreferences({ revision: 1, language: 'zh-CN', resolvedLanguage: 'zh-CN' }),
+      mutate: async () => ({ kind: 'committed', revision: 2 }),
+    };
+    const webHostB = {
+      rootId: 'web-root-b',
+      query: async () => makePreferences({ revision: 20, language: 'de', resolvedLanguage: 'de' }),
+      mutate: async () => ({ kind: 'committed', revision: 21 }),
+    };
+    const webGeneralA = createGeneralSettings(
+      webHostA,
+      makeSettingsOperations(webHostA),
+      () => true,
+      undefined,
+      (locale) => webLocaleCallbacksA.push(locale),
+    );
+    const webGeneralB = createGeneralSettings(
+      webHostB,
+      makeSettingsOperations(webHostB),
+      () => true,
+      undefined,
+      (locale) => webLocaleCallbacksB.push(locale),
+    );
+    await webGeneralA.initializeLanguage();
+    assert.equal(currentLocale(), 'zh-CN');
+    assert.deepEqual(webLocaleCallbacksA, ['zh-CN']);
+
+    await webGeneralB.initializeLanguage();
+    assert.equal(currentLocale(), 'zh-CN');
+    assert.deepEqual(webLocaleCallbacksB, []);
+  } finally {
+    globalThis.__makaTestHost.rootId = prevRootId;
+    delete globalThis.__makaTestHost.preferredRootId;
+  }
+
   while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
 });
 
@@ -459,6 +503,40 @@ test('resolveScopedCreateBackend prefers validated recentModel, normalizes stale
     modelId: 'claude-opus-4-6',
     serviceTier: null,
     thinkingLevel: 'high',
+  });
+
+  // 2b. Unsupported thinkingLevel on a remembered model clears explicit effort while keeping the model.
+  const staleEffortBackend = {
+    kind: 'model',
+    connectionId: 'anthropic',
+    modelId: 'claude-sonnet-4-6',
+    thinkingLevel: 'high',
+  };
+  const resolvedClearedEffort = await resolveScopedCreateBackend({
+    hasSettings: true,
+    recentModel: async () => ({ backend: staleEffortBackend }),
+    checkModel: async () => ({
+      kind: 'ready',
+      choice: {
+        selection: {
+          kind: 'model',
+          connectionId: 'anthropic',
+          modelId: 'claude-sonnet-4-6',
+          thinkingLevel: null,
+        },
+        label: 'Claude Sonnet 4.6',
+        thinkingLevels: ['low'],
+        defaultThinkingLevel: 'low',
+        serviceTiers: [],
+      },
+    }),
+    defaultTarget: async () => ({ connectionId: 'openai', modelId: 'gpt-5.4' }),
+  });
+  assert.deepEqual(resolvedClearedEffort, {
+    kind: 'model',
+    connectionId: 'anthropic',
+    modelId: 'claude-sonnet-4-6',
+    thinkingLevel: null,
   });
 
   // 3. Unavailable recentModel falls back cleanly to Host defaultTarget.

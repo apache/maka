@@ -1159,7 +1159,7 @@ export function createConversationUi(
       overlay()?.instance !== instance
     )
       throw new UiError('This model selection is no longer open.');
-    const wasEmpty = owner.empty();
+    const rememberForRoot = owner.empty() && owner.sessionId !== botSession() && !side;
     const result = await control('selectBackend', {
       sessionId: owner.sessionId,
       backend,
@@ -1168,7 +1168,7 @@ export function createConversationUi(
       throw new UiError('Model selection rejected: {reason}', {
         reason: result.reason ?? result.kind,
       });
-    if (wasEmpty && !isBotSession() && !side) rememberModel(backend, label ?? null);
+    if (rememberForRoot) rememberModel(backend, label ?? null);
     await owner.refresh();
   };
   const automationsView = signal<{ sessionId: string | null } | null>(null);
@@ -1870,9 +1870,12 @@ export function createConversationUi(
   effect(() => {
     const bot = isBotSession();
     const lost = connectionLost();
-    if (!bot || lost) return;
+    if (lost || (side && !bot)) return;
     untracked(() => {
-      void preferences().catch(() => undefined);
+      void host
+        .hasService('settings')
+        .then((available) => (alive && available ? preferences() : undefined))
+        .catch(() => undefined);
     });
   });
   const activeBotWorkers = computed(() => {

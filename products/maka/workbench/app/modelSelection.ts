@@ -177,7 +177,10 @@ export async function resolveScopedCreateBackend(options: {
     if (saved?.backend) {
       const checked = await options.checkModel(saved.backend);
       if (checked.kind === 'ready' && 'choice' in checked) {
-        return selectionForChoice(saved.backend, checked.choice) ?? saved.backend;
+        const normalized = selectionForChoice(saved.backend, checked.choice) ?? saved.backend;
+        return unsupportedThinkingLevel(normalized, checked.choice) !== null
+          ? withThinkingLevel(normalized, null)
+          : normalized;
       }
     }
   } catch {
