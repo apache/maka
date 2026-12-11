@@ -41,6 +41,7 @@ mod discovery;
 mod history;
 mod journal;
 mod mcp;
+mod probe_cache;
 mod replay;
 mod runtime;
 mod steering;
@@ -184,6 +185,13 @@ struct AgyUpdateState {
     last_attempt: Option<Instant>,
 }
 
+#[cfg(test)]
+type TestProbe = Arc<
+    dyn Fn(String, DiscoverWork, CancellationToken) -> BoxFuture<'static, Result<Value, Error>>
+        + Send
+        + Sync,
+>;
+
 pub(crate) struct External {
     commands: BTreeMap<ExternalRuntime, NativeCommand>,
     names: BTreeMap<ExternalRuntime, String>,
@@ -192,6 +200,10 @@ pub(crate) struct External {
     catalog: tokio::sync::Mutex<Catalog>,
     catalog_changes: tokio::sync::watch::Sender<()>,
     usage_limits: tokio::sync::Mutex<UsageLimitsCache>,
+    probe_cache: Arc<probe_cache::ProbeCache>,
+    probe_tasks: tokio_util::task::TaskTracker,
+    #[cfg(test)]
+    test_probe: Option<TestProbe>,
     #[cfg(windows)]
     agy_update: std::sync::Mutex<AgyUpdateState>,
     stop: CancellationToken,
@@ -277,6 +289,13 @@ impl External {
             catalog: tokio::sync::Mutex::new(Catalog::default()),
             catalog_changes: tokio::sync::watch::channel(()).0,
             usage_limits: tokio::sync::Mutex::new(UsageLimitsCache::default()),
+            probe_cache: Arc::new(probe_cache::ProbeCache::new(
+                root.canonical_path().to_owned(),
+                root.root_id().to_owned(),
+            )),
+            probe_tasks: tokio_util::task::TaskTracker::new(),
+            #[cfg(test)]
+            test_probe: None,
             #[cfg(windows)]
             agy_update: std::sync::Mutex::new(AgyUpdateState::default()),
             stop: CancellationToken::new(),
@@ -546,6 +565,16 @@ impl External {
         self.catalog_changes.subscribe()
     }
 
+    async fn probe_fingerprint(
+        &self,
+        runtime: &ExternalRuntime,
+        cwd: &str,
+    ) -> Option<probe_cache::ProbeFingerprint> {
+        let command = self.commands.get(runtime)?;
+        let display_name = self.display_name(runtime);
+        probe_cache::compute_fingerprint(runtime, &display_name, command, cwd).await
+    }
+
     async fn read_catalog<T>(
         self: &Arc<Self>,
         cwd: String,
@@ -555,6 +584,34 @@ impl External {
         cancellation: CancellationToken,
         extract: impl Fn(&Catalog) -> (T, bool),
     ) -> Result<T, Error> {
+        if cancellation.is_cancelled() || self.stop.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let runtimes: Vec<ExternalRuntime> = self
+            .commands
+            .keys()
+            .filter(|runtime| {
+                selected
+                    .as_ref()
+                    .is_none_or(|selected| selected == *runtime)
+            })
+            .cloned()
+            .collect();
+        let mut fingerprints: BTreeMap<ExternalRuntime, Option<probe_cache::ProbeFingerprint>> =
+            BTreeMap::new();
+        let mut persisted_stale: BTreeMap<ExternalRuntime, Value> = BTreeMap::new();
+        if read != catalog::Read::Snapshot {
+            for runtime in &runtimes {
+                let fp = self.probe_fingerprint(runtime, &cwd).await;
+                if !force_refresh
+                    && let Some(ref fingerprint) = fp
+                    && let Some(snapshot) = self.probe_cache.get_catalog(fingerprint).await
+                {
+                    persisted_stale.insert(runtime.clone(), snapshot);
+                }
+                fingerprints.insert(runtime.clone(), fp);
+            }
+        }
         let mut changes = self.catalog_changes();
         let mut cache = self.catalog.lock().await;
         cache.failure()?;
@@ -564,30 +621,50 @@ impl External {
         if force_refresh {
             cache.invalidate();
         }
-        let (generation, work) = cache.prepare(
-            &cwd,
-            self.commands
-                .keys()
-                .cloned()
-                .filter(|runtime| selected.as_ref().is_none_or(|selected| selected == runtime)),
-            read != catalog::Read::Snapshot,
-        );
+        if read != catalog::Read::Snapshot {
+            cache.prepare_cwd(&cwd);
+            for runtime in &runtimes {
+                let fp = fingerprints.get(runtime).cloned().flatten();
+                if let Some(ref fingerprint) = fp {
+                    cache.reconcile_fingerprint(runtime, fingerprint);
+                }
+                if !force_refresh && let Some(snapshot) = persisted_stale.remove(runtime) {
+                    cache.seed_stale(runtime.clone(), fp, snapshot);
+                }
+            }
+        }
+        let (generation, work) =
+            cache.prepare(&cwd, runtimes.into_iter(), read != catalog::Read::Snapshot);
         for runtime in work {
             let owner = self.clone();
             let cwd = cwd.clone();
-            tokio::spawn(async move {
-                let result = owner
-                    .discover(
-                        cwd,
-                        DiscoverWork::Runtime(runtime.clone()),
-                        owner.stop.child_token(),
-                    )
-                    .await;
+            let fingerprint = fingerprints.get(&runtime).cloned().flatten();
+            self.probe_tasks.spawn(async move {
+                let result = if owner.stop.is_cancelled() {
+                    Err(Error::Cancelled)
+                } else {
+                    owner
+                        .discover(
+                            cwd,
+                            DiscoverWork::Runtime(runtime.clone()),
+                            owner.stop.child_token(),
+                        )
+                        .await
+                };
+                if !owner.stop.is_cancelled()
+                    && let Ok(ref value) = result
+                    && let Some(ref fp) = fingerprint
+                {
+                    owner
+                        .probe_cache
+                        .store_catalog(fp.clone(), value, &owner.stop)
+                        .await;
+                }
                 owner
                     .catalog
                     .lock()
                     .await
-                    .publish(generation, runtime, result);
+                    .publish(generation, runtime, fingerprint, result);
                 owner.catalog_changes.send_modify(|_| {});
             });
         }
@@ -667,6 +744,46 @@ impl External {
         Ok(Value::Array(records))
     }
 
+    fn spawn_usage_limits_probe(
+        self: &Arc<Self>,
+        cwd: String,
+        runtime: ExternalRuntime,
+        fingerprint: Option<probe_cache::ProbeFingerprint>,
+        tx: tokio::sync::watch::Sender<UsageOutcome>,
+    ) {
+        let owner = self.clone();
+        self.probe_tasks.spawn(async move {
+            let result = if owner.stop.is_cancelled() {
+                Err(Error::Cancelled)
+            } else {
+                owner
+                    .discover(
+                        cwd.clone(),
+                        DiscoverWork::UsageLimits(runtime.clone()),
+                        owner.stop.child_token(),
+                    )
+                    .await
+            };
+            if !owner.stop.is_cancelled()
+                && let Ok(ref value) = result
+                && let Some(ref fp) = fingerprint
+            {
+                owner
+                    .probe_cache
+                    .store_usage_limits(fp.clone(), value, &owner.stop)
+                    .await;
+            }
+            owner.usage_limits.lock().await.complete(
+                &cwd,
+                runtime,
+                fingerprint,
+                tx,
+                result,
+                Instant::now(),
+            );
+        });
+    }
+
     async fn usage_limits(
         self: &Arc<Self>,
         cwd: String,
@@ -675,33 +792,36 @@ impl External {
         cancellation: CancellationToken,
     ) -> Result<Value, Error> {
         self.catalog.lock().await.failure()?;
+        if cancellation.is_cancelled() || self.stop.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let fingerprint = self.probe_fingerprint(&runtime, &cwd).await;
+        let persisted_stale = if !force_refresh && let Some(ref fp) = fingerprint {
+            self.probe_cache.get_usage_limits(fp).await
+        } else {
+            None
+        };
         let mut completion = {
             let mut cache = self.usage_limits.lock().await;
             if cancellation.is_cancelled() || self.stop.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            match cache.prepare(&cwd, runtime.clone(), force_refresh, Instant::now()) {
-                UsagePlan::Cached(value) => return Ok(value),
+            match cache.prepare(
+                &cwd,
+                runtime.clone(),
+                fingerprint.clone(),
+                persisted_stale,
+                force_refresh,
+                Instant::now(),
+            ) {
+                UsagePlan::Immediate(value) => return Ok(value),
+                UsagePlan::StaleAndRefresh { value, tx } => {
+                    self.spawn_usage_limits_probe(cwd.clone(), runtime, fingerprint, tx);
+                    return Ok(value);
+                }
                 UsagePlan::Wait(rx) => rx,
-                UsagePlan::Fetch { tx, rx } => {
-                    let owner = self.clone();
-                    let fetch_cwd = cwd.clone();
-                    tokio::spawn(async move {
-                        let result = owner
-                            .discover(
-                                fetch_cwd.clone(),
-                                DiscoverWork::UsageLimits(runtime.clone()),
-                                owner.stop.child_token(),
-                            )
-                            .await;
-                        owner.usage_limits.lock().await.complete(
-                            &fetch_cwd,
-                            runtime,
-                            tx,
-                            result,
-                            Instant::now(),
-                        );
-                    });
+                UsagePlan::FetchAndWait { tx, rx } => {
+                    self.spawn_usage_limits_probe(cwd.clone(), runtime, fingerprint, tx);
                     rx
                 }
             }
@@ -735,6 +855,10 @@ impl External {
             ticket.start();
             let cancel = cancellation.child_token();
             let work = async {
+                #[cfg(test)]
+                if let Some(hook) = owner.test_probe.clone() {
+                    return hook(cwd, work_kind, cancel.clone()).await;
+                }
                 match work_kind {
                     DiscoverWork::Runtime(runtime) => {
                         let name = owner.display_name(&runtime);
@@ -920,6 +1044,7 @@ impl External {
     }
     pub async fn finish(&self) -> Result<(), String> {
         self.stop.cancel();
+        self.probe_tasks.close();
         self.catalog.lock().await.invalidate();
         let selected = self
             .endpoints
@@ -930,6 +1055,9 @@ impl External {
             .collect();
         let endpoints = self.finish_endpoints(selected).await;
         let queries = self.queries.finish().await.map_err(|e| e.to_string());
+        // Wait for background SWR tasks after stop cancels their probes so no
+        // cache file write can outlive State Root lease release.
+        self.probe_tasks.wait().await;
         let sessions = self.sessions.finish().await;
         queries?;
         endpoints?;
@@ -1348,23 +1476,25 @@ type UsageOutcome = Option<Result<Value, Error>>;
 
 #[derive(Default)]
 struct UsageLimitsCache {
-    entries: BTreeMap<(String, ExternalRuntime), UsageState>,
+    entries: BTreeMap<(String, ExternalRuntime), UsageEntry>,
 }
 
-enum UsageState {
-    Ready {
-        value: Value,
-        checked: Instant,
-    },
-    Fetching {
-        result: tokio::sync::watch::Receiver<UsageOutcome>,
-    },
+struct UsageEntry {
+    fingerprint: Option<probe_cache::ProbeFingerprint>,
+    value: Option<Value>,
+    checked: Option<Instant>,
+    last_failed: Option<Instant>,
+    in_flight: Option<tokio::sync::watch::Receiver<UsageOutcome>>,
 }
 
 enum UsagePlan {
-    Cached(Value),
+    Immediate(Value),
+    StaleAndRefresh {
+        value: Value,
+        tx: tokio::sync::watch::Sender<UsageOutcome>,
+    },
     Wait(tokio::sync::watch::Receiver<UsageOutcome>),
-    Fetch {
+    FetchAndWait {
         tx: tokio::sync::watch::Sender<UsageOutcome>,
         rx: tokio::sync::watch::Receiver<UsageOutcome>,
     },
@@ -1375,64 +1505,834 @@ impl UsageLimitsCache {
         &mut self,
         cwd: &str,
         runtime: ExternalRuntime,
+        fingerprint: Option<probe_cache::ProbeFingerprint>,
+        persisted_stale: Option<Value>,
         force_refresh: bool,
         now: Instant,
     ) -> UsagePlan {
         let key = (cwd.to_owned(), runtime);
-        if let Some(state) = self.entries.get(&key) {
-            match state {
-                UsageState::Fetching { result } => return UsagePlan::Wait(result.clone()),
-                UsageState::Ready { value, checked }
-                    if !force_refresh
-                        && now.saturating_duration_since(*checked) < USAGE_LIMITS_TTL =>
-                {
-                    return UsagePlan::Cached(value.clone());
-                }
-                UsageState::Ready { .. } => {}
+        if let Some(entry) = self.entries.get_mut(&key)
+            && fingerprint.is_some()
+            && entry.fingerprint.is_some()
+            && entry.fingerprint != fingerprint
+        {
+            entry.fingerprint = fingerprint.clone();
+            entry.value = None;
+            entry.checked = None;
+            entry.last_failed = None;
+            entry.in_flight = None;
+        }
+        if !force_refresh && let Some(stale) = persisted_stale {
+            let entry = self
+                .entries
+                .entry(key.clone())
+                .or_insert_with(|| UsageEntry {
+                    fingerprint: fingerprint.clone(),
+                    value: None,
+                    checked: None,
+                    last_failed: None,
+                    in_flight: None,
+                });
+            if entry.value.is_none() && entry.checked.is_none() && entry.in_flight.is_none() {
+                entry.fingerprint = fingerprint.clone();
+                entry.value = Some(stale);
             }
         }
-        if self.entries.len() >= USAGE_LIMITS_MAX_ENTRIES {
-            self.entries.retain(|_, state| match state {
-                UsageState::Fetching { .. } => true,
-                UsageState::Ready { checked, .. } => {
-                    now.saturating_duration_since(*checked) < USAGE_LIMITS_TTL
+
+        if force_refresh {
+            if let Some(entry) = self.entries.get(&key)
+                && let Some(rx) = &entry.in_flight
+            {
+                return UsagePlan::Wait(rx.clone());
+            }
+            self.evict_if_full(now);
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            let entry = self.entries.entry(key).or_insert_with(|| UsageEntry {
+                fingerprint: fingerprint.clone(),
+                value: None,
+                checked: None,
+                last_failed: None,
+                in_flight: None,
+            });
+            entry.in_flight = Some(rx.clone());
+            return UsagePlan::FetchAndWait { tx, rx };
+        }
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if let Some(value) = entry.value.clone() {
+                let is_fresh = entry.checked.is_some_and(|checked| {
+                    now.saturating_duration_since(checked) < USAGE_LIMITS_TTL
+                });
+                let in_failure_cooldown = entry
+                    .last_failed
+                    .is_some_and(|failed| now.saturating_duration_since(failed) < USAGE_LIMITS_TTL);
+                if is_fresh || entry.in_flight.is_some() || in_failure_cooldown {
+                    return UsagePlan::Immediate(value);
                 }
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                entry.in_flight = Some(rx);
+                return UsagePlan::StaleAndRefresh { value, tx };
+            }
+            if let Some(rx) = &entry.in_flight {
+                return UsagePlan::Wait(rx.clone());
+            }
+        }
+
+        self.evict_if_full(now);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let entry = self.entries.entry(key).or_insert_with(|| UsageEntry {
+            fingerprint,
+            value: None,
+            checked: None,
+            last_failed: None,
+            in_flight: None,
+        });
+        entry.in_flight = Some(rx.clone());
+        UsagePlan::FetchAndWait { tx, rx }
+    }
+
+    fn evict_if_full(&mut self, now: Instant) {
+        if self.entries.len() >= USAGE_LIMITS_MAX_ENTRIES {
+            self.entries.retain(|_, entry| {
+                entry.in_flight.is_some()
+                    || entry.checked.is_some_and(|checked| {
+                        now.saturating_duration_since(checked) < USAGE_LIMITS_TTL
+                    })
             });
         }
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        self.entries
-            .insert(key, UsageState::Fetching { result: rx.clone() });
-        UsagePlan::Fetch { tx, rx }
     }
 
     fn complete(
         &mut self,
         cwd: &str,
         runtime: ExternalRuntime,
+        fingerprint: Option<probe_cache::ProbeFingerprint>,
         tx: tokio::sync::watch::Sender<UsageOutcome>,
         result: Result<Value, Error>,
         now: Instant,
     ) {
         let key = (cwd.to_owned(), runtime);
-        let is_current = matches!(
-            self.entries.get(&key),
-            Some(UsageState::Fetching { result: rx }) if rx.same_channel(&tx.subscribe())
-        );
+        let is_current = self.entries.get(&key).is_some_and(|entry| {
+            entry
+                .in_flight
+                .as_ref()
+                .is_some_and(|rx| rx.same_channel(&tx.subscribe()))
+        });
         if is_current {
             if let Ok(value) = &result
                 && value.get("kind").and_then(Value::as_str) == Some("ready")
             {
-                self.entries.insert(
-                    key,
-                    UsageState::Ready {
-                        value: value.clone(),
-                        checked: now,
-                    },
-                );
-            } else {
-                self.entries.remove(&key);
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.in_flight = None;
+                    entry.fingerprint = fingerprint;
+                    entry.value = Some(value.clone());
+                    entry.checked = Some(now);
+                    entry.last_failed = None;
+                }
+            } else if let Some(entry) = self.entries.get_mut(&key) {
+                entry.in_flight = None;
+                if entry.value.is_some() {
+                    entry.last_failed = Some(now);
+                } else {
+                    self.entries.remove(&key);
+                }
             }
         }
         let _ = tx.send(Some(result));
+    }
+}
+
+#[cfg(test)]
+mod probe_swr_tests {
+    use super::*;
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestEnv {
+        _dir: tempfile::TempDir,
+        root_dir: PathBuf,
+        root_id: String,
+        store: Arc<RootStore>,
+        binary: PathBuf,
+        cwd: String,
+    }
+
+    impl TestEnv {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root_dir = dir.path().join("root");
+            let root_owner = Arc::new(
+                RootOwner::create(
+                    &root_dir,
+                    &RootNamespaces {
+                        ownership: dir.path().join("ownership"),
+                        control: dir.path().join("control"),
+                    },
+                )
+                .unwrap(),
+            );
+            let root_id = root_owner.root_id().to_owned();
+            let canonical_root = root_owner.canonical_path().to_owned();
+            let store = Arc::new(RootStore::open(root_owner, ROOT_MIGRATIONS).await.unwrap());
+            let binary = dir.path().join("stub-agy");
+            std::fs::write(&binary, b"#!/bin/sh\necho v1\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let cwd = dir.path().to_string_lossy().into_owned();
+            Self {
+                _dir: dir,
+                root_dir: canonical_root,
+                root_id,
+                store,
+                binary,
+                cwd,
+            }
+        }
+
+        fn external(&self, probe: TestProbe) -> Arc<External> {
+            let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
+            let mut commands = BTreeMap::new();
+            let mut names = BTreeMap::new();
+            commands.insert(
+                runtime.clone(),
+                NativeCommand {
+                    executable: self.binary.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+            );
+            names.insert(runtime, "Antigravity".into());
+            let sessions = maka_host_runtime::storage::Storage::new(
+                self.store.clone(),
+                "test/".into(),
+                maka_plugin_core::storage::Namespace::new(
+                    "maka.agent.external",
+                    maka_plugin_core::scope::Scope::Profile,
+                )
+                .unwrap(),
+            );
+            Arc::new(External {
+                commands,
+                names,
+                active_acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
+                queries: Arc::default(),
+                catalog: tokio::sync::Mutex::new(Catalog::default()),
+                catalog_changes: tokio::sync::watch::channel(()).0,
+                usage_limits: tokio::sync::Mutex::new(UsageLimitsCache::default()),
+                probe_cache: Arc::new(probe_cache::ProbeCache::new(
+                    self.root_dir.clone(),
+                    self.root_id.clone(),
+                )),
+                probe_tasks: tokio_util::task::TaskTracker::new(),
+                test_probe: Some(probe),
+                #[cfg(windows)]
+                agy_update: std::sync::Mutex::new(AgyUpdateState::default()),
+                stop: CancellationToken::new(),
+                endpoints: tokio::sync::Mutex::new(BTreeMap::new()),
+                root: self.store.clone(),
+                sessions,
+                package: "test".into(),
+                activation: "1".into(),
+                basis: "test-basis".into(),
+            })
+        }
+    }
+
+    fn catalog_value(model_id: &str) -> Value {
+        serde_json::json!({
+            "runtime": "antigravity",
+            "installation": {"kind": "available"},
+            "authentication": {"kind": "unknown", "source": "agy models"},
+            "models": {
+                "kind": "ok",
+                "models": [
+                    {"id": model_id, "displayName": model_id}
+                ]
+            }
+        })
+    }
+
+    fn usage_value(used_percent: f64) -> Value {
+        serde_json::json!({
+            "kind": "ready",
+            "limits": [
+                {
+                    "kind": "window",
+                    "label": "Gemini",
+                    "period": {"kind": "duration", "seconds": 18000},
+                    "resetsAt": 1700000000u64,
+                    "usedPercent": used_percent,
+                    "models": ["Gemini 3 Pro"]
+                }
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn cold_restart_serves_stale_under_50ms_and_singleflights_background_refresh() {
+        let env = TestEnv::new().await;
+        let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
+
+        // Warm run persists v1 catalog and v1 usage limits to disk.
+        let ext1 = env.external(Arc::new(|_, work, _| {
+            Box::pin(async move {
+                match work {
+                    DiscoverWork::Runtime(_) => Ok(catalog_value("model-v1")),
+                    DiscoverWork::UsageLimits(_) => Ok(usage_value(10.0)),
+                }
+            })
+        }));
+        let (values, _, _) = ext1
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Resolve,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(values[0]["models"]["models"][0]["id"], "model-v1");
+        let usage = ext1
+            .usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage["limits"][0]["usedPercent"], 10.0);
+        ext1.finish().await.unwrap();
+
+        // Cold restart with a brand new External instance and slow (250ms) v2 probe.
+        let catalog_probes = Arc::new(AtomicUsize::new(0));
+        let usage_probes = Arc::new(AtomicUsize::new(0));
+        let cp = catalog_probes.clone();
+        let up = usage_probes.clone();
+        let ext2 = env.external(Arc::new(move |_, work, cancel| {
+            let cp = cp.clone();
+            let up = up.clone();
+            Box::pin(async move {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(Error::Cancelled),
+                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                match work {
+                    DiscoverWork::Runtime(_) => {
+                        cp.fetch_add(1, Ordering::SeqCst);
+                        Ok(catalog_value("model-v2"))
+                    }
+                    DiscoverWork::UsageLimits(_) => {
+                        up.fetch_add(1, Ordering::SeqCst);
+                        Ok(usage_value(42.0))
+                    }
+                }
+            })
+        }));
+
+        let mut changes = ext2.catalog_changes();
+        changes.borrow_and_update();
+
+        let started = Instant::now();
+        let (c1, c2, c3) = tokio::join!(
+            ext2.catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Refresh,
+                CancellationToken::new(),
+            ),
+            ext2.catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Refresh,
+                CancellationToken::new(),
+            ),
+            ext2.catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Refresh,
+                CancellationToken::new(),
+            ),
+        );
+        let (u1, u2, u3) = tokio::join!(
+            ext2.usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            ),
+            ext2.usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            ),
+            ext2.usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            ),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "cold SWR hit took {elapsed:?}, expected <50ms"
+        );
+        for res in [c1, c2, c3] {
+            let (vals, refreshing, _) = res.unwrap();
+            assert!(refreshing);
+            assert_eq!(vals[0]["models"]["models"][0]["id"], "model-v1");
+        }
+        for res in [u1, u2, u3] {
+            assert_eq!(res.unwrap()["limits"][0]["usedPercent"], 10.0);
+        }
+
+        // Wait for background singleflight refreshes to complete and persist v2.
+        tokio::time::timeout(Duration::from_secs(2), changes.changed())
+            .await
+            .expect("catalog_changes notification")
+            .unwrap();
+        let (resolved_catalog, refreshing, _) = ext2
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Resolve,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!refreshing);
+        assert_eq!(resolved_catalog[0]["models"]["models"][0]["id"], "model-v2");
+
+        // Poll until the background usage refresh has updated memory.
+        let mut refreshed_usage = None;
+        for _ in 0..40 {
+            let current = ext2
+                .usage_limits(
+                    env.cwd.clone(),
+                    runtime.clone(),
+                    false,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            if current["limits"][0]["usedPercent"] == 42.0 {
+                refreshed_usage = Some(current);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            refreshed_usage.is_some(),
+            "background usage refresh did not publish v2"
+        );
+        assert_eq!(catalog_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(usage_probes.load(Ordering::SeqCst), 1);
+        ext2.finish().await.unwrap();
+
+        // Third restart verifies v2 was persisted to disk.
+        let ext3 = env.external(Arc::new(|_, _, cancel| {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(Error::Cancelled)
+            })
+        }));
+        let (vals3, _, _) = ext3
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Refresh,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vals3[0]["models"]["models"][0]["id"], "model-v2");
+        let usage3 = ext3
+            .usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage3["limits"][0]["usedPercent"], 42.0);
+        ext3.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn binary_mtime_change_and_corrupt_json_fall_back_to_live_probe() {
+        let env = TestEnv::new().await;
+        let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
+
+        let ext1 = env.external(Arc::new(|_, work, _| {
+            Box::pin(async move {
+                match work {
+                    DiscoverWork::Runtime(_) => Ok(catalog_value("old-model")),
+                    DiscoverWork::UsageLimits(_) => Ok(usage_value(15.0)),
+                }
+            })
+        }));
+        ext1.catalog(
+            env.cwd.clone(),
+            Some(runtime.clone()),
+            catalog::Read::Resolve,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        ext1.usage_limits(
+            env.cwd.clone(),
+            runtime.clone(),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let cache_file = ext1.probe_cache.file_path();
+        ext1.finish().await.unwrap();
+
+        // Modify the binary (size + mtime) so persisted fingerprint must miss.
+        std::fs::write(&env.binary, b"#!/bin/sh\necho upgraded-binary-v2\n").unwrap();
+        let ext2 = env.external(Arc::new(|_, work, _| {
+            Box::pin(async move {
+                match work {
+                    DiscoverWork::Runtime(_) => Ok(catalog_value("new-model")),
+                    DiscoverWork::UsageLimits(_) => Ok(usage_value(55.0)),
+                }
+            })
+        }));
+        let (vals, refreshing, _) = ext2
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Refresh,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(refreshing);
+        assert!(
+            vals.is_empty(),
+            "stale cache must not match upgraded binary"
+        );
+        let usage = ext2
+            .usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage["limits"][0]["usedPercent"], 55.0);
+        let (resolved, _, _) = ext2
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Resolve,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved[0]["models"]["models"][0]["id"], "new-model");
+        ext2.finish().await.unwrap();
+
+        // Corrupt the on-disk JSON and verify safe fallback without crashing.
+        std::fs::write(&cache_file, b"{{not valid json").unwrap();
+        let ext3 = env.external(Arc::new(|_, work, _| {
+            Box::pin(async move {
+                match work {
+                    DiscoverWork::Runtime(_) => Ok(catalog_value("repaired-model")),
+                    DiscoverWork::UsageLimits(_) => Ok(usage_value(66.0)),
+                }
+            })
+        }));
+        let usage = ext3
+            .usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage["limits"][0]["usedPercent"], 66.0);
+        let (resolved, _, _) = ext3
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Resolve,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved[0]["models"]["models"][0]["id"], "repaired-model");
+        ext3.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn force_refresh_bypasses_stale_and_updates_disk_cache() {
+        let env = TestEnv::new().await;
+        let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
+
+        let ext1 = env.external(Arc::new(|_, work, _| {
+            Box::pin(async move {
+                match work {
+                    DiscoverWork::Runtime(_) => Ok(catalog_value("stale-model")),
+                    DiscoverWork::UsageLimits(_) => Ok(usage_value(20.0)),
+                }
+            })
+        }));
+        ext1.catalog(
+            env.cwd.clone(),
+            Some(runtime.clone()),
+            catalog::Read::Resolve,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        ext1.usage_limits(
+            env.cwd.clone(),
+            runtime.clone(),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        ext1.finish().await.unwrap();
+
+        let ext2 = env.external(Arc::new(|_, work, _| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                match work {
+                    DiscoverWork::Runtime(_) => Ok(catalog_value("forced-model")),
+                    DiscoverWork::UsageLimits(_) => Ok(usage_value(88.0)),
+                }
+            })
+        }));
+        let usage = ext2
+            .usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                true,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage["limits"][0]["usedPercent"], 88.0);
+
+        let status = ext2
+            .status(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                true,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status[0]["models"]["kind"], "ready");
+        ext2.finish().await.unwrap();
+
+        // Confirm forced values replaced stale disk entries.
+        let ext3 = env.external(Arc::new(|_, _, cancel| {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(Error::Cancelled)
+            })
+        }));
+        let (vals, _, _) = ext3
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Refresh,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vals[0]["models"]["models"][0]["id"], "forced-model");
+        let usage3 = ext3
+            .usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage3["limits"][0]["usedPercent"], 88.0);
+        ext3.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_failure_never_overwrites_valid_disk_snapshot() {
+        let env = TestEnv::new().await;
+        let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
+
+        let ext1 = env.external(Arc::new(|_, work, _| {
+            Box::pin(async move {
+                match work {
+                    DiscoverWork::Runtime(_) => Ok(catalog_value("good-model")),
+                    DiscoverWork::UsageLimits(_) => Ok(usage_value(33.0)),
+                }
+            })
+        }));
+        ext1.catalog(
+            env.cwd.clone(),
+            Some(runtime.clone()),
+            catalog::Read::Resolve,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        ext1.usage_limits(
+            env.cwd.clone(),
+            runtime.clone(),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        ext1.finish().await.unwrap();
+
+        // Restart with a failing probe (both Err and error-shaped payloads).
+        let ext2 = env.external(Arc::new(|_, work, _| {
+            Box::pin(async move {
+                match work {
+                    DiscoverWork::Runtime(_) => Ok(serde_json::json!({
+                        "runtime": "antigravity",
+                        "installation": {"kind": "available"},
+                        "authentication": {"kind": "unknown"},
+                        "models": {"kind": "error", "detail": "network timeout"}
+                    })),
+                    DiscoverWork::UsageLimits(_) => Err(Error::Provider("probe failed".into())),
+                }
+            })
+        }));
+        let _ = ext2
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Resolve,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let forced_err = ext2
+            .usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                true,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(forced_err.is_err());
+        ext2.finish().await.unwrap();
+
+        // Restart again: valid disk snapshot from ext1 must still be intact.
+        let ext3 = env.external(Arc::new(|_, _, cancel| {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(Error::Cancelled)
+            })
+        }));
+        let (vals, _, _) = ext3
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Refresh,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vals[0]["models"]["models"][0]["id"], "good-model");
+        let usage = ext3
+            .usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage["limits"][0]["usedPercent"], 33.0);
+        ext3.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_cancels_in_flight_background_swr_refresh_promptly() {
+        let env = TestEnv::new().await;
+        let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
+
+        let ext1 = env.external(Arc::new(|_, work, _| {
+            Box::pin(async move {
+                match work {
+                    DiscoverWork::Runtime(_) => Ok(catalog_value("cached-model")),
+                    DiscoverWork::UsageLimits(_) => Ok(usage_value(25.0)),
+                }
+            })
+        }));
+        ext1.catalog(
+            env.cwd.clone(),
+            Some(runtime.clone()),
+            catalog::Read::Resolve,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        ext1.usage_limits(
+            env.cwd.clone(),
+            runtime.clone(),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        ext1.finish().await.unwrap();
+
+        let ext2 = env.external(Arc::new(|_, _, cancel| {
+            Box::pin(async move {
+                tokio::select! {
+                    () = cancel.cancelled() => Err(Error::Cancelled),
+                    () = tokio::time::sleep(Duration::from_secs(10)) => Ok(usage_value(99.0)),
+                }
+            })
+        }));
+        let _ = ext2
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Refresh,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let _ = ext2
+            .usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let close_started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), ext2.finish())
+            .await
+            .expect("finish must cancel background SWR tasks promptly")
+            .unwrap();
+        assert!(
+            close_started.elapsed() < Duration::from_millis(500),
+            "finish took {:?}",
+            close_started.elapsed()
+        );
     }
 }

@@ -34,6 +34,7 @@ pub(super) struct Catalog {
 }
 
 struct Source {
+    fingerprint: Option<probe_cache::ProbeFingerprint>,
     checked: Option<Instant>,
     refreshing: bool,
     last_failed: bool,
@@ -72,17 +73,62 @@ impl Catalog {
         }
     }
 
+    pub(super) fn prepare_cwd(&mut self, cwd: &str) {
+        if self.cwd.as_deref() != Some(cwd) {
+            self.cwd = Some(cwd.into());
+            self.generation += 1;
+            self.sources.clear();
+        }
+    }
+
+    pub(super) fn reconcile_fingerprint(
+        &mut self,
+        runtime: &ExternalRuntime,
+        fingerprint: &probe_cache::ProbeFingerprint,
+    ) {
+        let Some(source) = self.sources.get_mut(runtime) else {
+            return;
+        };
+        if source
+            .fingerprint
+            .as_ref()
+            .is_some_and(|existing| existing != fingerprint)
+        {
+            source.fingerprint = Some(fingerprint.clone());
+            source.checked = None;
+            source.last_failed = false;
+            source.value = None;
+            source.latest = None;
+        }
+    }
+
+    pub(super) fn seed_stale(
+        &mut self,
+        runtime: ExternalRuntime,
+        fingerprint: Option<probe_cache::ProbeFingerprint>,
+        value: Value,
+    ) {
+        let source = self.sources.entry(runtime).or_insert_with(|| Source {
+            fingerprint: None,
+            checked: None,
+            refreshing: false,
+            last_failed: false,
+            value: None,
+            latest: None,
+        });
+        if source.value.is_none() && source.checked.is_none() && !source.refreshing {
+            source.fingerprint = fingerprint;
+            source.value = Some(value);
+        }
+    }
+
     pub(super) fn prepare(
         &mut self,
         cwd: &str,
         runtimes: impl Iterator<Item = ExternalRuntime>,
         refresh: bool,
     ) -> (u64, Vec<ExternalRuntime>) {
-        if self.cwd.as_deref() != Some(cwd) {
-            self.cwd = Some(cwd.into());
-            self.generation += 1;
-            self.sources.clear();
-        }
+        self.prepare_cwd(cwd);
         let mut work = Vec::new();
         if refresh {
             for runtime in runtimes {
@@ -90,6 +136,7 @@ impl Catalog {
                     .sources
                     .entry(runtime.clone())
                     .or_insert_with(|| Source {
+                        fingerprint: None,
                         checked: None,
                         refreshing: false,
                         last_failed: false,
@@ -113,6 +160,7 @@ impl Catalog {
         &mut self,
         generation: u64,
         runtime: ExternalRuntime,
+        fingerprint: Option<probe_cache::ProbeFingerprint>,
         result: Result<Value, Error>,
     ) {
         if generation != self.generation {
@@ -132,6 +180,9 @@ impl Catalog {
                 source.latest = Some(Ok(value.clone()));
                 if failed {
                     tracing::warn!(runtime = runtime.as_str(), detail = %value, "Native model discovery failed; retaining the last catalog");
+                }
+                if !failed {
+                    source.fingerprint = fingerprint;
                 }
                 if !failed || source.value.is_none() {
                     source.value = Some(value);
@@ -254,6 +305,7 @@ mod tests {
         catalog.publish(
             generation,
             runtime.clone(),
+            None,
             Ok(serde_json::json!({
                 "installation": {"kind": "available"},
                 "models": {"models": []},

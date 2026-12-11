@@ -74,6 +74,7 @@ export function usageTargetKey(target: UsageTarget): string {
 const STORE_KEY = Symbol.for('maka.usageLimitsStore');
 const HOST_IDENTITY = Symbol.for('maka.hostIdentity');
 const REFRESH_INTERVAL = 60_000;
+const EXTERNAL_SWR_FOLLOWUP_INTERVAL = 8_000;
 
 type SharedEntry = {
   host: UsageLimitsHost;
@@ -88,6 +89,7 @@ type SharedEntry = {
   freshUntil: number;
   inFlight: boolean;
   forceRefresh: boolean;
+  coldRevalidatePending: boolean;
   generation: number;
   timer: ReturnType<typeof setTimeout> | undefined;
 };
@@ -189,6 +191,7 @@ async function queryEntry(
 
 async function fetchEntry(entry: SharedEntry) {
   const generation = entry.generation;
+  const wasForceRefresh = entry.forceRefresh;
   entry.inFlight = true;
   clearTimer(entry);
 
@@ -222,11 +225,20 @@ async function fetchEntry(entry: SharedEntry) {
       };
   entry.observation = observation;
   if (!keptPrevious) entry.observationRevision = revision ?? null;
-  entry.freshUntil = Date.now() + REFRESH_INTERVAL;
+  // The first non-forced external read may return a persisted stale SWR snapshot while
+  // the Host refreshes in the background; follow up once soon to surface fresh limits.
+  const scheduleColdFollowup =
+    entry.target.kind === 'external' &&
+    entry.coldRevalidatePending &&
+    !wasForceRefresh &&
+    result.kind === 'ready';
+  entry.coldRevalidatePending = false;
+  const nextInterval = scheduleColdFollowup ? EXTERNAL_SWR_FOLLOWUP_INTERVAL : REFRESH_INTERVAL;
+  entry.freshUntil = Date.now() + nextInterval;
   for (const subscriber of [...entry.subscribers]) subscriber(observation);
 
   if (entry.subscribers.size > 0 && result.kind !== 'unsupported') {
-    scheduleRefresh(entry, REFRESH_INTERVAL);
+    scheduleRefresh(entry, nextInterval);
   }
 }
 
@@ -279,6 +291,7 @@ export function invalidateUsageLimits(host: object, target: UsageTarget) {
   entry.generation++;
   entry.inFlight = false;
   entry.forceRefresh = true;
+  entry.coldRevalidatePending = false;
   clearTimer(entry);
   entry.observation = null;
   entry.observationRevision = null;
@@ -338,17 +351,14 @@ export function watchUsageLimits(
       freshUntil: 0,
       inFlight: false,
       forceRefresh: false,
+      coldRevalidatePending: target.kind === 'external',
       generation: 0,
       timer: undefined,
     };
     entries.set(key, entry);
   } else {
     entry.host = host;
-    if (
-      target.kind === 'external' &&
-      entry.target.kind === 'external' &&
-      target.sourceName
-    ) {
+    if (target.kind === 'external' && entry.target.kind === 'external' && target.sourceName) {
       entry.target.sourceName = target.sourceName;
     }
   }
