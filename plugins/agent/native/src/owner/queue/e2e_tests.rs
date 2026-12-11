@@ -21,10 +21,10 @@ use crate::owner::settings_test_support::*;
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 fn codex_backend() -> Value {
     json!({
@@ -50,19 +50,16 @@ async fn wait_for_condition(label: &str, mut check: impl AsyncFnMut() -> bool) {
 async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_retract_or_reenable()
 {
     let held_calls = Arc::new(AtomicUsize::new(0));
-    let release = Arc::new(AtomicBool::new(false));
-    let wake = Arc::new(Notify::new());
-    let (h, r, w) = (held_calls.clone(), release.clone(), wake.clone());
+    let release = CancellationToken::new();
+    let (h, r) = (held_calls.clone(), release.clone());
     let script = Arc::new(Script::default());
     let mock = mock_ai(script, move |_, request, _| {
-        let (h, r, w) = (h.clone(), r.clone(), w.clone());
+        let (h, r) = (h.clone(), r.clone());
         let text = last_user(&request).to_owned();
         async move {
-            if text == "hold" && !r.load(Ordering::SeqCst) {
+            if text == "hold" && !r.is_cancelled() {
                 h.fetch_add(1, Ordering::SeqCst);
-                while !r.load(Ordering::SeqCst) {
-                    w.notified().await;
-                }
+                r.cancelled().await;
             }
             reply("ok")
         }
@@ -125,8 +122,7 @@ async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_r
         "runtimes": { "claude": true, "codex": false }
     })))
     .await;
-    release.store(true, Ordering::SeqCst);
-    wake.notify_waiters();
+    release.cancel();
 
     fx.wait_done(&s_retract, &hold_1).await;
     fx.wait_done(&s_reenable, &hold_2).await;
