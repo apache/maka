@@ -20,8 +20,11 @@
 // Matches MAX_RANGE_BYTES in plugins/workspace/workspace-files/engine/src/files/range.rs.
 export const MAX_RANGE_CHUNK_BYTES = 256 * 1024;
 export const PDF_INITIAL_PROBE_BYTES = 64 * 1024;
-// Cap a single bridge range_request so an untrusted WebView cannot trigger unbounded Host allocation.
+// Bound per-request size, concurrent RPCs, and buffered bytes so an untrusted WebView cannot OOM Host.
 export const MAX_BRIDGE_REQUEST_BYTES = 4 * 1024 * 1024;
+export const MAX_CONCURRENT_RANGE_REQUESTS = 4;
+export const MAX_INFLIGHT_BRIDGE_BYTES = 4 * 1024 * 1024;
+export const MAX_QUEUED_RANGE_REQUESTS = 64;
 export const MAX_SAFE_OFFSET = Number.MAX_SAFE_INTEGER;
 const MAX_VIEWER_MESSAGE_CHARS = 512;
 
@@ -84,6 +87,7 @@ export type PdfViewerErrorCode = 'password' | 'invalid' | 'version_mismatch' | '
 
 export type ViewerInboundMessage =
   | { type: 'ready' }
+  | { type: 'open_find' }
   | {
       type: 'loaded';
       docId: number;
@@ -148,6 +152,8 @@ export function parseViewerInboundMessage(raw: string): ViewerInboundMessage | n
   switch (msg.type) {
     case 'ready':
       return { type: 'ready' };
+    case 'open_find':
+      return { type: 'open_find' };
     case 'range_request':
       if (
         !isPositiveSafeInt(msg.docId) ||
@@ -257,9 +263,12 @@ export function isPdfFileName(name: string): boolean {
 }
 
 const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_CODES = new Uint8Array(B64_ALPHABET.length);
 const B64_LOOKUP = new Int16Array(128).fill(-1);
 for (let i = 0; i < B64_ALPHABET.length; i += 1) {
-  B64_LOOKUP[B64_ALPHABET.charCodeAt(i)] = i;
+  const code = B64_ALPHABET.charCodeAt(i);
+  B64_CODES[i] = code;
+  B64_LOOKUP[code] = i;
 }
 
 export function base64ToBytes(base64: string): Uint8Array {
@@ -293,22 +302,32 @@ export function base64ToBytes(base64: string): Uint8Array {
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
-  if (bytes.byteLength === 0) return '';
-  let out = '';
   const len = bytes.byteLength;
-  for (let i = 0; i < len; i += 3) {
-    const b0 = bytes[i];
-    const has1 = i + 1 < len;
-    const has2 = i + 2 < len;
-    const b1 = has1 ? bytes[i + 1] : 0;
-    const b2 = has2 ? bytes[i + 2] : 0;
-    const triple = (b0 << 16) | (b1 << 8) | b2;
-    out += B64_ALPHABET[(triple >>> 18) & 0x3f];
-    out += B64_ALPHABET[(triple >>> 12) & 0x3f];
-    out += has1 ? B64_ALPHABET[(triple >>> 6) & 0x3f] : '=';
-    out += has2 ? B64_ALPHABET[triple & 0x3f] : '=';
+  if (len === 0) return '';
+  // Process in 3 KiB blocks (4096 chars per fromCharCode call) to avoid per-triple string churn
+  // while staying well below call-argument limits across JS engines.
+  const blockBytes = 3072;
+  const parts: string[] = [];
+  const codes = new Array<number>(Math.ceil(Math.min(len, blockBytes) / 3) * 4);
+  for (let start = 0; start < len; start += blockBytes) {
+    const end = Math.min(len, start + blockBytes);
+    let c = 0;
+    for (let i = start; i < end; i += 3) {
+      const b0 = bytes[i];
+      const has1 = i + 1 < end;
+      const has2 = i + 2 < end;
+      const b1 = has1 ? bytes[i + 1] : 0;
+      const b2 = has2 ? bytes[i + 2] : 0;
+      const triple = (b0 << 16) | (b1 << 8) | b2;
+      codes[c++] = B64_CODES[(triple >>> 18) & 0x3f];
+      codes[c++] = B64_CODES[(triple >>> 12) & 0x3f];
+      codes[c++] = has1 ? B64_CODES[(triple >>> 6) & 0x3f] : 61;
+      codes[c++] = has2 ? B64_CODES[triple & 0x3f] : 61;
+    }
+    const slice = c === codes.length ? codes : codes.slice(0, c);
+    parts.push(String.fromCharCode(...slice));
   }
-  return out;
+  return parts.length === 1 ? parts[0] : parts.join('');
 }
 
 export function parsePdfHeaderVersion(initialBase64: string): string | null {
@@ -403,7 +422,7 @@ function normalizeStrictHttpOrigin(origin: string): string {
 
 export function buildWebPdfShellHtml(origin: string): string {
   const safeOrigin = normalizeStrictHttpOrigin(origin);
-  const csp = `default-src 'none'; script-src 'self' ${safeOrigin} 'wasm-unsafe-eval'; style-src 'self' ${safeOrigin} 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';`;
+  const csp = `default-src 'none'; script-src 'self' ${safeOrigin}; style-src 'self' ${safeOrigin} 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';`;
   return [
     '<!doctype html>',
     '<html lang="en">',
@@ -439,6 +458,9 @@ export function createPdfRangeBridge(options: {
   onVersionMismatch?: (info: { currentVersion: string; totalBytes: number }) => void;
   maxChunkBytes?: number;
   maxRequestBytes?: number;
+  maxConcurrent?: number;
+  maxInFlightBytes?: number;
+  maxQueued?: number;
 }): PdfRangeBridge {
   const {
     docId,
@@ -449,8 +471,19 @@ export function createPdfRangeBridge(options: {
     onVersionMismatch,
     maxChunkBytes = MAX_RANGE_CHUNK_BYTES,
     maxRequestBytes = MAX_BRIDGE_REQUEST_BYTES,
+    maxConcurrent = MAX_CONCURRENT_RANGE_REQUESTS,
+    maxInFlightBytes = MAX_INFLIGHT_BRIDGE_BYTES,
+    maxQueued = MAX_QUEUED_RANGE_REQUESTS,
   } = options;
   let disposed = false;
+  let inFlightCount = 0;
+  let inFlightBytes = 0;
+  const queue: Array<{
+    request: PdfRangeRequestMessage;
+    slices: ByteRangeSlice[];
+    expectedTotal: number;
+    resolve: () => void;
+  }> = [];
   let initialBytes: Uint8Array | null = null;
   try {
     initialBytes = options.initialChunkBase64 ? base64ToBytes(options.initialChunkBase64) : null;
@@ -463,9 +496,163 @@ export function createPdfRangeBridge(options: {
     postReply(reply);
   };
 
+  const clearQueue = () => {
+    while (queue.length > 0) {
+      queue.shift()?.resolve();
+    }
+  };
+
+  const executeRequest = async (
+    request: PdfRangeRequestMessage,
+    slices: ByteRangeSlice[],
+    expectedTotal: number,
+  ): Promise<void> => {
+    const assembled = slices.length === 1 ? null : new Uint8Array(expectedTotal);
+    let written = 0;
+
+    for (const slice of slices) {
+      if (disposed) return;
+      let result: PdfRangeReadResult;
+      try {
+        result = await readRange(slice.offset, slice.limit, version);
+      } catch (reason) {
+        if (disposed) return;
+        const message =
+          reason instanceof Error && reason.message
+            ? reason.message
+            : 'Could not read PDF byte range.';
+        send({
+          type: 'range_error',
+          docId,
+          requestId: request.requestId,
+          code: 'load_failed',
+          message,
+        });
+        return;
+      }
+      if (disposed) return;
+
+      if (result.kind === 'version_mismatch') {
+        disposed = true;
+        clearQueue();
+        postReply({
+          type: 'range_error',
+          docId,
+          requestId: request.requestId,
+          code: 'version_mismatch',
+          message: 'This PDF changed on disk while loading.',
+        });
+        onVersionMismatch?.({
+          currentVersion: result.currentVersion,
+          totalBytes: result.totalBytes,
+        });
+        return;
+      }
+
+      if (result.kind === 'absent') {
+        send({
+          type: 'range_error',
+          docId,
+          requestId: request.requestId,
+          code: 'absent',
+          message: 'This file no longer exists.',
+        });
+        return;
+      }
+
+      if (result.kind === 'unsupported') {
+        send({
+          type: 'range_error',
+          docId,
+          requestId: request.requestId,
+          code: 'unsupported',
+          message: 'This file cannot be previewed.',
+        });
+        return;
+      }
+
+      let chunkBytes: Uint8Array;
+      try {
+        chunkBytes = base64ToBytes(result.dataBase64);
+      } catch {
+        send({
+          type: 'range_error',
+          docId,
+          requestId: request.requestId,
+          code: 'load_failed',
+          message: 'Received invalid binary chunk.',
+        });
+        return;
+      }
+
+      if (result.offset !== slice.offset || chunkBytes.byteLength !== result.bytesRead) {
+        send({
+          type: 'range_error',
+          docId,
+          requestId: request.requestId,
+          code: 'load_failed',
+          message: 'PDF byte range response metadata mismatch.',
+        });
+        return;
+      }
+
+      if (!assembled) {
+        const dataBase64 =
+          chunkBytes.byteLength <= expectedTotal
+            ? result.dataBase64
+            : bytesToBase64(chunkBytes.subarray(0, expectedTotal));
+        send({
+          type: 'range_response',
+          docId,
+          requestId: request.requestId,
+          dataBase64,
+        });
+        return;
+      }
+
+      const copyLen = Math.min(chunkBytes.byteLength, expectedTotal - written);
+      assembled.set(chunkBytes.subarray(0, copyLen), written);
+      written += copyLen;
+      if (result.eof || chunkBytes.byteLength < slice.limit) {
+        break;
+      }
+    }
+
+    if (disposed || !assembled) return;
+    const finalSlice = written === expectedTotal ? assembled : assembled.subarray(0, written);
+    send({
+      type: 'range_response',
+      docId,
+      requestId: request.requestId,
+      dataBase64: bytesToBase64(finalSlice),
+    });
+  };
+
+  const pumpQueue = () => {
+    if (disposed) {
+      clearQueue();
+      return;
+    }
+    while (queue.length > 0 && inFlightCount < maxConcurrent) {
+      const next = queue[0];
+      if (inFlightCount > 0 && inFlightBytes + next.expectedTotal > maxInFlightBytes) {
+        break;
+      }
+      queue.shift();
+      inFlightCount += 1;
+      inFlightBytes += next.expectedTotal;
+      void executeRequest(next.request, next.slices, next.expectedTotal).finally(() => {
+        inFlightCount -= 1;
+        inFlightBytes -= next.expectedTotal;
+        next.resolve();
+        pumpQueue();
+      });
+    }
+  };
+
   return {
-    async handleRangeRequest(request) {
-      if (disposed || request.docId !== docId) return;
+    handleRangeRequest(request) {
+      if (disposed || request.docId !== docId) return Promise.resolve();
       if (
         !isNonNegativeSafeInt(request.offset) ||
         !isNonNegativeSafeInt(request.limit) ||
@@ -478,7 +665,7 @@ export function createPdfRangeBridge(options: {
           code: 'load_failed',
           message: 'PDF byte range request exceeds maximum size.',
         });
-        return;
+        return Promise.resolve();
       }
       const slices = planByteRangeSlices(request.offset, request.limit, totalBytes, maxChunkBytes);
       if (slices.length === 0) {
@@ -488,7 +675,7 @@ export function createPdfRangeBridge(options: {
           requestId: request.requestId,
           dataBase64: '',
         });
-        return;
+        return Promise.resolve();
       }
 
       const endOffset = slices[slices.length - 1].offset + slices[slices.length - 1].limit;
@@ -500,119 +687,31 @@ export function createPdfRangeBridge(options: {
           requestId: request.requestId,
           dataBase64: bytesToBase64(sub),
         });
-        return;
+        return Promise.resolve();
+      }
+
+      if (queue.length >= maxQueued) {
+        send({
+          type: 'range_error',
+          docId,
+          requestId: request.requestId,
+          code: 'load_failed',
+          message: 'Too many concurrent PDF range requests.',
+        });
+        return Promise.resolve();
       }
 
       const expectedTotal = endOffset - request.offset;
-      const assembled = new Uint8Array(expectedTotal);
-      let written = 0;
-
-      for (const slice of slices) {
-        if (disposed) return;
-        let result: PdfRangeReadResult;
-        try {
-          result = await readRange(slice.offset, slice.limit, version);
-        } catch (reason) {
-          if (disposed) return;
-          const message =
-            reason instanceof Error && reason.message
-              ? reason.message
-              : 'Could not read PDF byte range.';
-          send({
-            type: 'range_error',
-            docId,
-            requestId: request.requestId,
-            code: 'load_failed',
-            message,
-          });
-          return;
-        }
-        if (disposed) return;
-
-        if (result.kind === 'version_mismatch') {
-          disposed = true;
-          postReply({
-            type: 'range_error',
-            docId,
-            requestId: request.requestId,
-            code: 'version_mismatch',
-            message: 'This PDF changed on disk while loading.',
-          });
-          onVersionMismatch?.({
-            currentVersion: result.currentVersion,
-            totalBytes: result.totalBytes,
-          });
-          return;
-        }
-
-        if (result.kind === 'absent') {
-          send({
-            type: 'range_error',
-            docId,
-            requestId: request.requestId,
-            code: 'absent',
-            message: 'This file no longer exists.',
-          });
-          return;
-        }
-
-        if (result.kind === 'unsupported') {
-          send({
-            type: 'range_error',
-            docId,
-            requestId: request.requestId,
-            code: 'unsupported',
-            message: 'This file cannot be previewed.',
-          });
-          return;
-        }
-
-        let chunkBytes: Uint8Array;
-        try {
-          chunkBytes = base64ToBytes(result.dataBase64);
-        } catch {
-          send({
-            type: 'range_error',
-            docId,
-            requestId: request.requestId,
-            code: 'load_failed',
-            message: 'Received invalid binary chunk.',
-          });
-          return;
-        }
-
-        if (result.offset !== slice.offset || chunkBytes.byteLength !== result.bytesRead) {
-          send({
-            type: 'range_error',
-            docId,
-            requestId: request.requestId,
-            code: 'load_failed',
-            message: 'PDF byte range response metadata mismatch.',
-          });
-          return;
-        }
-
-        const copyLen = Math.min(chunkBytes.byteLength, expectedTotal - written);
-        assembled.set(chunkBytes.subarray(0, copyLen), written);
-        written += copyLen;
-        if (result.eof || chunkBytes.byteLength < slice.limit) {
-          break;
-        }
-      }
-
-      if (disposed) return;
-      const finalSlice = written === expectedTotal ? assembled : assembled.subarray(0, written);
-      send({
-        type: 'range_response',
-        docId,
-        requestId: request.requestId,
-        dataBase64: bytesToBase64(finalSlice),
+      return new Promise<void>((resolve) => {
+        queue.push({ request, slices, expectedTotal, resolve });
+        pumpQueue();
       });
     },
 
     dispose() {
       disposed = true;
       initialBytes = null;
+      clearQueue();
     },
 
     isDisposed() {

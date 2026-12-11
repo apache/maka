@@ -69,6 +69,7 @@ type HostToViewerMessage =
 
 type ViewerToHostMessage =
   | { type: 'ready' }
+  | { type: 'open_find' }
   | {
       type: 'loaded';
       docId: number;
@@ -110,6 +111,7 @@ type PageRecord = {
   renderTask: RenderTask | null;
   textLayer: InstanceType<typeof pdfjsLib.TextLayer> | null;
   renderedScale: number;
+  renderingScale: number;
   rendering: boolean;
   pageWidthPt: number;
   pageHeightPt: number;
@@ -117,13 +119,21 @@ type PageRecord = {
 
 type SearchMatch = {
   pageNumber: number;
+  start: number;
+  end: number;
   occurrenceInPage: number;
 };
 
 const MIN_SCALE = 0.25;
 const MAX_SCALE = 4.0;
 const RANGE_CHUNK_SIZE = 65536;
+// Align each bridge request with agent.readFileRange's 256 KiB ceiling so Host avoids multi-MiB reassembly.
+const MAX_RANGE_REQUEST_BYTES = 256 * 1024;
 const EVICT_DISTANCE_PAGES = 12;
+const MAX_CACHED_TEXT_PAGES = 64;
+const MAX_EAGER_SEARCH_PAGES = 100;
+const LARGE_PDF_SEARCH_RADIUS = 50;
+const MAX_SEARCH_MATCHES = 1000;
 const CONTAINER_HORIZONTAL_PADDING = 40;
 
 // Block popups and navigation inside the sandboxed PDF frame.
@@ -144,6 +154,18 @@ document.addEventListener(
     if (target?.closest?.('a[href]')) {
       event.preventDefault();
       event.stopPropagation();
+    }
+  },
+  true,
+);
+
+window.addEventListener(
+  'keydown',
+  (event) => {
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'f') {
+      event.preventDefault();
+      event.stopPropagation();
+      sendToHost({ type: 'open_find' });
     }
   },
   true,
@@ -205,21 +227,24 @@ class BridgeRangeTransport extends pdfjsLib.PDFDataRangeTransport {
     if (this.aborted) return;
     const clampedBegin = Math.max(0, Math.min(this.length, Math.floor(begin)));
     const clampedEnd = Math.max(clampedBegin, Math.min(this.length, Math.floor(end)));
-    const limit = clampedEnd - clampedBegin;
-    if (limit <= 0) {
+    const totalLimit = clampedEnd - clampedBegin;
+    if (totalLimit <= 0) {
       this.onDataRange(clampedBegin, new Uint8Array(0));
       return;
     }
-    const requestId = this.nextRequestId;
-    this.nextRequestId += 1;
-    this.pending.set(requestId, { begin: clampedBegin, end: clampedEnd });
-    sendToHost({
-      type: 'range_request',
-      docId: this.docId,
-      requestId,
-      offset: clampedBegin,
-      limit,
-    });
+    for (let cursor = clampedBegin; cursor < clampedEnd; cursor += MAX_RANGE_REQUEST_BYTES) {
+      const chunkEnd = Math.min(clampedEnd, cursor + MAX_RANGE_REQUEST_BYTES);
+      const requestId = this.nextRequestId;
+      this.nextRequestId += 1;
+      this.pending.set(requestId, { begin: cursor, end: chunkEnd });
+      sendToHost({
+        type: 'range_request',
+        docId: this.docId,
+        requestId,
+        offset: cursor,
+        limit: chunkEnd - cursor,
+      });
+    }
   }
 
   resolveRange(requestId: number, dataBase64: string): void {
@@ -278,7 +303,8 @@ let searchGeneration = 0;
 let searchQuery = '';
 let searchMatches: SearchMatch[] = [];
 let activeMatchIndex = -1;
-const pageTextCache = new Map<number, string[]>();
+let pendingScrollToActiveMatchPage: number | null = null;
+const pageTextCache = new Map<number, string>();
 
 function applyTheme(palette: ThemePalette): void {
   const rootStyle = document.documentElement.style;
@@ -320,6 +346,7 @@ function clearPageRender(record: PageRecord): void {
     record.textLayer = null;
   }
   record.rendering = false;
+  record.renderingScale = 0;
   record.renderedScale = 0;
   record.canvas.width = 0;
   record.canvas.height = 0;
@@ -339,6 +366,7 @@ async function disposeActiveDocument(): Promise<void> {
   searchQuery = '';
   searchMatches = [];
   activeMatchIndex = -1;
+  pendingScrollToActiveMatchPage = null;
   pageTextCache.clear();
   visiblePages.clear();
 
@@ -425,61 +453,120 @@ function applyHighlightsToPage(record: PageRecord): void {
   const allSpans = Array.from(record.textLayerDiv.querySelectorAll('span:not(.markedContent)'));
   if (!allSpans.length) return;
 
+  const leafSpans: Array<{ span: HTMLSpanElement; raw: string; start: number; end: number }> = [];
+  let totalLen = 0;
   for (const span of allSpans) {
     if (span.dataset.rawText !== undefined) {
       span.textContent = span.dataset.rawText;
       delete span.dataset.rawText;
     }
-  }
-
-  if (!searchQuery || !searchMatches.length) return;
-  const activeMatch = activeMatchIndex >= 0 ? searchMatches[activeMatchIndex] : undefined;
-  const activeOccurrenceInPage =
-    activeMatch && activeMatch.pageNumber === record.pageNumber ? activeMatch.occurrenceInPage : -1;
-  const needle = searchQuery.toLowerCase();
-  if (!needle) return;
-
-  // Match against rendered leaf text spans directly rather than getTextContent() item indices,
-  // because PDF.js v5 inserts .markedContent wrapper spans and omits empty items.
-  let occurrenceCursor = 0;
-  for (const span of allSpans) {
     if (span.childElementCount > 0) continue;
     const raw = span.textContent ?? '';
     if (!raw) continue;
-    const hay = raw.toLowerCase();
-    let idx = hay.indexOf(needle, 0);
-    if (idx === -1) continue;
+    leafSpans.push({
+      span: span as HTMLSpanElement,
+      raw,
+      start: totalLen,
+      end: totalLen + raw.length,
+    });
+    totalLen += raw.length;
+  }
 
-    span.dataset.rawText = raw;
+  if (!searchQuery || !searchMatches.length || !leafSpans.length) return;
+  const needle = searchQuery.toLowerCase();
+  if (!needle) return;
+
+  const pageMatches: Array<{ start: number; end: number; active: boolean }> = [];
+  for (let i = 0; i < searchMatches.length; i += 1) {
+    const m = searchMatches[i];
+    if (m.pageNumber === record.pageNumber) {
+      pageMatches.push({ start: m.start, end: m.end, active: i === activeMatchIndex });
+    }
+  }
+  if (!pageMatches.length) return;
+
+  // Verify the flat concatenated TextLayer stream matches our search offsets; if a PDF's
+  // TextLayer ever alters spacing, fall back to re-locating occurrences in the DOM stream.
+  const domTextLower = leafSpans
+    .map((entry) => entry.raw)
+    .join('')
+    .toLowerCase();
+  let effectiveMatches = pageMatches;
+  const offsetsAligned = pageMatches.every(
+    (m) => m.end <= domTextLower.length && domTextLower.slice(m.start, m.end) === needle,
+  );
+  if (!offsetsAligned) {
+    const activeEntry = pageMatches.findIndex((m) => m.active);
+    effectiveMatches = [];
+    let idx = 0;
+    let occ = 0;
+    while ((idx = domTextLower.indexOf(needle, idx)) !== -1) {
+      effectiveMatches.push({
+        start: idx,
+        end: idx + needle.length,
+        active: occ === activeEntry,
+      });
+      occ += 1;
+      idx += needle.length;
+    }
+    if (!effectiveMatches.length) return;
+  }
+
+  let matchCursor = 0;
+  for (const entry of leafSpans) {
+    while (
+      matchCursor < effectiveMatches.length &&
+      effectiveMatches[matchCursor].end <= entry.start
+    ) {
+      matchCursor += 1;
+    }
+    if (matchCursor >= effectiveMatches.length) break;
+    if (effectiveMatches[matchCursor].start >= entry.end) continue;
+
+    entry.span.dataset.rawText = entry.raw;
     const frag = document.createDocumentFragment();
-    let cursor = 0;
-    while (idx !== -1) {
-      if (idx > cursor) {
-        frag.appendChild(document.createTextNode(raw.slice(cursor, idx)));
+    let localPos = 0;
+    let idx = matchCursor;
+    while (idx < effectiveMatches.length && effectiveMatches[idx].start < entry.end) {
+      const m = effectiveMatches[idx];
+      const segStart = Math.max(0, m.start - entry.start);
+      const segEnd = Math.min(entry.raw.length, m.end - entry.start);
+      if (segStart > localPos) {
+        frag.appendChild(document.createTextNode(entry.raw.slice(localPos, segStart)));
       }
-      const mark = document.createElement('mark');
-      mark.className =
-        occurrenceCursor === activeOccurrenceInPage ? 'pdf-match pdf-match-active' : 'pdf-match';
-      mark.textContent = raw.slice(idx, idx + needle.length);
-      frag.appendChild(mark);
-      occurrenceCursor += 1;
-      cursor = idx + needle.length;
-      idx = hay.indexOf(needle, cursor);
+      if (segEnd > segStart) {
+        const mark = document.createElement('mark');
+        mark.className = m.active ? 'pdf-match pdf-match-active' : 'pdf-match';
+        mark.textContent = entry.raw.slice(segStart, segEnd);
+        frag.appendChild(mark);
+        localPos = segEnd;
+      }
+      if (m.end <= entry.end) {
+        idx += 1;
+      } else {
+        break;
+      }
     }
-    if (cursor < raw.length) {
-      frag.appendChild(document.createTextNode(raw.slice(cursor)));
+    if (localPos < entry.raw.length) {
+      frag.appendChild(document.createTextNode(entry.raw.slice(localPos)));
     }
-    span.replaceChildren(frag);
+    entry.span.replaceChildren(frag);
   }
 }
 
 async function renderPage(record: PageRecord, docId: number): Promise<void> {
   if (!pdfDoc || docId !== activeDocId) return;
-  if (Math.abs(record.renderedScale - currentScale) < 0.001) return;
+  if (
+    Math.abs(record.renderedScale - currentScale) < 0.001 ||
+    (record.rendering && Math.abs(record.renderingScale - currentScale) < 0.001)
+  ) {
+    return;
+  }
 
   clearPageRender(record);
-  record.rendering = true;
   const targetScale = currentScale;
+  record.rendering = true;
+  record.renderingScale = targetScale;
 
   let page: PDFPageProxy | null = null;
   try {
@@ -531,8 +618,20 @@ async function renderPage(record: PageRecord, docId: number): Promise<void> {
 
     record.renderedScale = targetScale;
     record.rendering = false;
+    record.renderingScale = 0;
     record.container.dataset.rendered = 'true';
-    if (searchQuery) applyHighlightsToPage(record);
+    if (searchQuery) {
+      applyHighlightsToPage(record);
+      if (pendingScrollToActiveMatchPage === record.pageNumber) {
+        pendingScrollToActiveMatchPage = null;
+        const activeMark = record.textLayerDiv.querySelector(
+          '.pdf-match-active',
+        ) as HTMLElement | null;
+        if (activeMark) {
+          activeMark.scrollIntoView({ block: 'center', inline: 'nearest' });
+        }
+      }
+    }
   } catch (err) {
     if (err && typeof err === 'object') {
       const name = String((err as { name?: unknown }).name ?? '');
@@ -541,6 +640,7 @@ async function renderPage(record: PageRecord, docId: number): Promise<void> {
       }
     }
     record.rendering = false;
+    record.renderingScale = 0;
   } finally {
     if (page) {
       try {
@@ -662,21 +762,31 @@ function setZoom(mode: ZoomMode, requestedScale?: number): void {
   });
 }
 
-async function getPageSpanTexts(pageNumber: number, docId: number): Promise<string[]> {
+async function getPageText(pageNumber: number, docId: number): Promise<string> {
   const cached = pageTextCache.get(pageNumber);
-  if (cached) return cached;
-  if (!pdfDoc || docId !== activeDocId) return [];
+  if (cached !== undefined) {
+    pageTextCache.delete(pageNumber);
+    pageTextCache.set(pageNumber, cached);
+    return cached;
+  }
+  if (!pdfDoc || docId !== activeDocId) return '';
   const page = await pdfDoc.getPage(pageNumber);
   try {
     const content = await page.getTextContent();
-    const strings: string[] = [];
+    const parts: string[] = [];
     for (const item of content.items) {
-      if ('str' in item) strings.push(item.str);
+      if ('str' in item && item.str.length > 0) parts.push(item.str);
     }
+    const joined = parts.join('');
     if (docId === activeDocId) {
-      pageTextCache.set(pageNumber, strings);
+      pageTextCache.set(pageNumber, joined);
+      while (pageTextCache.size > MAX_CACHED_TEXT_PAGES) {
+        const oldestKey = pageTextCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        pageTextCache.delete(oldestKey);
+      }
     }
-    return strings;
+    return joined;
   } finally {
     try {
       page.cleanup();
@@ -691,13 +801,20 @@ function focusActiveMatch(): void {
     if (record.renderedScale > 0) applyHighlightsToPage(record);
   }
   const match = activeMatchIndex >= 0 ? searchMatches[activeMatchIndex] : undefined;
-  if (!match) return;
+  if (!match) {
+    pendingScrollToActiveMatchPage = null;
+    return;
+  }
   const record = pages[match.pageNumber - 1];
   if (!record) return;
+  pendingScrollToActiveMatchPage = match.pageNumber;
   scrollToPage(match.pageNumber);
-  const activeMark = record.textLayerDiv.querySelector('.pdf-match-active') as HTMLElement | null;
-  if (activeMark) {
-    activeMark.scrollIntoView({ block: 'center', inline: 'nearest' });
+  if (record.renderedScale > 0) {
+    const activeMark = record.textLayerDiv.querySelector('.pdf-match-active') as HTMLElement | null;
+    if (activeMark) {
+      pendingScrollToActiveMatchPage = null;
+      activeMark.scrollIntoView({ block: 'center', inline: 'nearest' });
+    }
   }
 }
 
@@ -708,6 +825,7 @@ async function runSearch(query: string): Promise<void> {
   searchQuery = trimmed;
   searchMatches = [];
   activeMatchIndex = -1;
+  pendingScrollToActiveMatchPage = null;
 
   if (!trimmed || !pdfDoc) {
     for (const record of pages) {
@@ -735,30 +853,49 @@ async function runSearch(query: string): Promise<void> {
 
   const needle = trimmed.toLowerCase();
   const matches: SearchMatch[] = [];
+  // On very large documents, bound the search window around currentPage so a search
+  // does not defeat on-demand range loading by pulling hundreds of pages at once.
+  const scanStart =
+    pages.length > MAX_EAGER_SEARCH_PAGES ? Math.max(1, currentPage - LARGE_PDF_SEARCH_RADIUS) : 1;
+  const scanEnd =
+    pages.length > MAX_EAGER_SEARCH_PAGES
+      ? Math.min(pages.length, currentPage + LARGE_PDF_SEARCH_RADIUS)
+      : pages.length;
 
-  for (let p = 1; p <= pages.length; p += 1) {
+  for (let p = scanStart; p <= scanEnd; p += 1) {
     if (gen !== searchGeneration || docId !== activeDocId || !pdfDoc) return;
-    let spanTexts: string[];
+    let pageText: string;
     try {
-      spanTexts = await getPageSpanTexts(p, docId);
+      pageText = await getPageText(p, docId);
     } catch {
       continue;
     }
     if (gen !== searchGeneration || docId !== activeDocId) return;
+    const hay = pageText.toLowerCase();
+    let idx = 0;
     let occurrenceInPage = 0;
-    for (let s = 0; s < spanTexts.length; s += 1) {
-      const text = spanTexts[s];
-      if (!text) continue;
-      const hay = text.toLowerCase();
-      let idx = 0;
-      while ((idx = hay.indexOf(needle, idx)) !== -1) {
-        matches.push({
-          pageNumber: p,
-          occurrenceInPage,
-        });
-        occurrenceInPage += 1;
-        idx += needle.length;
-      }
+    while ((idx = hay.indexOf(needle, idx)) !== -1) {
+      matches.push({
+        pageNumber: p,
+        start: idx,
+        end: idx + needle.length,
+        occurrenceInPage,
+      });
+      occurrenceInPage += 1;
+      idx += needle.length;
+      if (matches.length >= MAX_SEARCH_MATCHES) break;
+    }
+    if (matches.length >= MAX_SEARCH_MATCHES) break;
+    if ((p - scanStart) % 8 === 7) {
+      sendToHost({
+        type: 'search_state',
+        docId,
+        query: trimmed,
+        matchIndex: matches.length > 0 ? 1 : 0,
+        matchCount: matches.length,
+        searching: true,
+      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
   }
 
@@ -909,6 +1046,7 @@ async function openDocument(
       renderTask: null,
       textLayer: null,
       renderedScale: 0,
+      renderingScale: 0,
       rendering: false,
       pageWidthPt: defaultPageWidthPt,
       pageHeightPt: defaultPageHeightPt,
@@ -991,6 +1129,7 @@ container.addEventListener(
 container.addEventListener(
   'wheel',
   (event) => {
+    pendingScrollToActiveMatchPage = null;
     if (!(event.ctrlKey || event.metaKey)) return;
     event.preventDefault();
     const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
@@ -1002,138 +1141,20 @@ container.addEventListener(
 const expectedHostOrigin =
   document.querySelector<HTMLMetaElement>('meta[name="maka-host-origin"]')?.content ?? '';
 
-function isTrustedHostEvent(event: MessageEvent): boolean {
-  if (window.parent !== window) {
-    if (event.source !== window.parent) return false;
-    if (expectedHostOrigin && event.origin !== expectedHostOrigin) return false;
-    return true;
-  }
-  // Desktop WebViews deliver postMessage via synthetic window.dispatchEvent(new MessageEvent(...)),
-  // which has source === null and origin === ''.
-  return event.source === null && event.origin === '';
-}
-
-function isValidThemePalette(value: unknown): value is ThemePalette {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const p = value as Record<string, unknown>;
-  return (
-    typeof p.background === 'string' &&
-    typeof p.surface === 'string' &&
-    typeof p.text === 'string' &&
-    typeof p.muted === 'string' &&
-    typeof p.border === 'string' &&
-    typeof p.accent === 'string' &&
-    typeof p.selection === 'string' &&
-    typeof p.isDark === 'boolean'
-  );
-}
-
-function parseHostMessage(raw: string): HostToViewerMessage | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  const msg = parsed as Record<string, unknown>;
-  switch (msg.type) {
-    case 'open':
-      if (
-        typeof msg.docId !== 'number' ||
-        !Number.isSafeInteger(msg.docId) ||
-        msg.docId < 1 ||
-        typeof msg.totalBytes !== 'number' ||
-        !Number.isSafeInteger(msg.totalBytes) ||
-        msg.totalBytes < 0 ||
-        typeof msg.initialChunkBase64 !== 'string' ||
-        (msg.theme !== undefined && !isValidThemePalette(msg.theme))
-      ) {
-        return null;
-      }
-      return {
-        type: 'open',
-        docId: msg.docId,
-        totalBytes: msg.totalBytes,
-        initialChunkBase64: msg.initialChunkBase64,
-        theme: msg.theme,
-      };
-    case 'range_response':
-      if (
-        typeof msg.docId !== 'number' ||
-        !Number.isSafeInteger(msg.docId) ||
-        msg.docId < 1 ||
-        typeof msg.requestId !== 'number' ||
-        !Number.isSafeInteger(msg.requestId) ||
-        msg.requestId < 1 ||
-        typeof msg.dataBase64 !== 'string'
-      ) {
-        return null;
-      }
-      return {
-        type: 'range_response',
-        docId: msg.docId,
-        requestId: msg.requestId,
-        dataBase64: msg.dataBase64,
-      };
-    case 'range_error':
-      if (
-        typeof msg.docId !== 'number' ||
-        !Number.isSafeInteger(msg.docId) ||
-        msg.docId < 1 ||
-        typeof msg.requestId !== 'number' ||
-        !Number.isSafeInteger(msg.requestId) ||
-        msg.requestId < 1 ||
-        (msg.code !== 'version_mismatch' &&
-          msg.code !== 'absent' &&
-          msg.code !== 'unsupported' &&
-          msg.code !== 'load_failed') ||
-        typeof msg.message !== 'string'
-      ) {
-        return null;
-      }
-      return {
-        type: 'range_error',
-        docId: msg.docId,
-        requestId: msg.requestId,
-        code: msg.code,
-        message: msg.message,
-      };
-    case 'theme':
-      if (!isValidThemePalette(msg.palette)) return null;
-      return { type: 'theme', palette: msg.palette };
-    case 'goto_page':
-      if (typeof msg.page !== 'number' || !Number.isSafeInteger(msg.page) || msg.page < 1) {
-        return null;
-      }
-      return { type: 'goto_page', page: msg.page };
-    case 'zoom':
-      if (
-        (msg.mode !== 'fit-width' && msg.mode !== 'custom') ||
-        (msg.scale !== undefined && (typeof msg.scale !== 'number' || !Number.isFinite(msg.scale)))
-      ) {
-        return null;
-      }
-      return { type: 'zoom', mode: msg.mode, scale: msg.scale };
-    case 'search':
-      if (typeof msg.query !== 'string') return null;
-      return { type: 'search', query: msg.query };
-    case 'search_navigate':
-      if (msg.direction !== 'next' && msg.direction !== 'prev') return null;
-      return { type: 'search_navigate', direction: msg.direction };
-    case 'search_clear':
-      return { type: 'search_clear' };
-    case 'dispose':
-      return { type: 'dispose' };
-    default:
-      return null;
-  }
-}
-
 window.addEventListener('message', (event) => {
-  if (!isTrustedHostEvent(event) || typeof event.data !== 'string') return;
-  const parsed = parseHostMessage(event.data);
-  if (!parsed) return;
+  if (window.parent !== window) {
+    if (event.source !== window.parent) return;
+    if (expectedHostOrigin && event.origin !== expectedHostOrigin) return;
+  }
+  if (typeof event.data !== 'string') return;
+  let parsed: HostToViewerMessage;
+  try {
+    const raw = JSON.parse(event.data);
+    if (!raw || typeof raw !== 'object' || typeof raw.type !== 'string') return;
+    parsed = raw as HostToViewerMessage;
+  } catch {
+    return;
+  }
   switch (parsed.type) {
     case 'open':
       void openDocument(parsed.docId, parsed.totalBytes, parsed.initialChunkBase64, parsed.theme);
@@ -1152,6 +1173,7 @@ window.addEventListener('message', (event) => {
       applyTheme(parsed.palette);
       break;
     case 'goto_page':
+      pendingScrollToActiveMatchPage = null;
       scrollToPage(parsed.page);
       break;
     case 'zoom':

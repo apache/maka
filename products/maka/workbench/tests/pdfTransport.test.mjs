@@ -74,6 +74,11 @@ test('base64 round-trip and header version / size formatting helpers', () => {
   const sample = new Uint8Array([0, 1, 2, 127, 128, 254, 255, 37, 80, 68, 70]);
   assert.deepEqual(base64ToBytes(bytesToBase64(sample)), sample);
 
+  // Exercise multi-block base64 encoding (>32 KiB) across chunk boundaries.
+  const multiBlock = new Uint8Array(40000);
+  for (let i = 0; i < multiBlock.length; i += 1) multiBlock[i] = (i * 31) & 0xff;
+  assert.deepEqual(base64ToBytes(bytesToBase64(multiBlock)), multiBlock);
+
   const pdfHeader = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n');
   assert.equal(parsePdfHeaderVersion(bytesToBase64(pdfHeader)), '1.7');
   assert.equal(parsePdfHeaderVersion(bytesToBase64(new TextEncoder().encode('plain text'))), null);
@@ -241,6 +246,7 @@ test('buildWebPdfShellHtml emits strict offline CSP with zero inline scripts and
   assert.match(html, /default-src 'none'/);
   assert.match(html, /connect-src 'none'/);
   assert.match(html, /object-src 'none'/);
+  assert.equal(html.includes('wasm-unsafe-eval'), false);
   assert.ok(html.includes('https://maka.local:8443/pdf-viewer/pdf.worker.classic.js'));
   assert.ok(html.includes('https://maka.local:8443/pdf-viewer/viewer.js'));
   // Every <script> tag must have a src attribute (no inline script bodies).
@@ -293,6 +299,9 @@ test('createPdfRangeBridge rejects oversized single range_request before allocat
 
 test('parseViewerInboundMessage validates message types, bounds, and enums strictly', () => {
   assert.deepEqual(parseViewerInboundMessage(JSON.stringify({ type: 'ready' })), { type: 'ready' });
+  assert.deepEqual(parseViewerInboundMessage(JSON.stringify({ type: 'open_find' })), {
+    type: 'open_find',
+  });
   assert.deepEqual(
     parseViewerInboundMessage(
       JSON.stringify({
@@ -345,4 +354,87 @@ test('parseViewerInboundMessage validates message types, bounds, and enums stric
   );
   assert.equal(longError?.type, 'error');
   assert.equal(longError.message.length, 512);
+});
+
+test('createPdfRangeBridge bounds concurrency, in-flight byte budget, and queue depth', async () => {
+  const replies = [];
+  const gates = [];
+  let active = 0;
+  let maxActive = 0;
+  const bridge = createPdfRangeBridge({
+    docId: 9,
+    version: 'v1',
+    totalBytes: 1024 * 1024,
+    initialChunkBase64: '',
+    maxConcurrent: 2,
+    maxInFlightBytes: 150,
+    maxQueued: 2,
+    readRange: (offset, limit, expectedVersion) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      return new Promise((resolve) => {
+        gates.push(() => {
+          active -= 1;
+          resolve({
+            kind: 'ready',
+            dataBase64: bytesToBase64(new Uint8Array(limit)),
+            offset,
+            bytesRead: limit,
+            totalBytes: 1024 * 1024,
+            eof: false,
+            version: expectedVersion,
+            mimeType: 'application/pdf',
+          });
+        });
+      });
+    },
+    postReply: (reply) => replies.push(reply),
+  });
+
+  // 1st request (100 B) starts immediately; 2nd (100 B) queues because 100+100 > maxInFlightBytes (150);
+  // 3rd (40 B) also queues (queue depth = 2); 4th overflows maxQueued (2) and fails fast.
+  const p1 = bridge.handleRangeRequest({
+    type: 'range_request',
+    docId: 9,
+    requestId: 1,
+    offset: 0,
+    limit: 100,
+  });
+  const p2 = bridge.handleRangeRequest({
+    type: 'range_request',
+    docId: 9,
+    requestId: 2,
+    offset: 100,
+    limit: 100,
+  });
+  const p3 = bridge.handleRangeRequest({
+    type: 'range_request',
+    docId: 9,
+    requestId: 3,
+    offset: 200,
+    limit: 40,
+  });
+  await bridge.handleRangeRequest({
+    type: 'range_request',
+    docId: 9,
+    requestId: 4,
+    offset: 240,
+    limit: 40,
+  });
+
+  assert.equal(maxActive, 1);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].type, 'range_error');
+  assert.equal(replies[0].requestId, 4);
+
+  // Release 1st -> both 2nd (100 B) and 3rd (40 B) now fit in 150 B budget & maxConcurrent=2.
+  gates.shift()();
+  await p1;
+  assert.equal(gates.length, 2);
+  assert.equal(maxActive, 2);
+  gates.shift()();
+  gates.shift()();
+  await Promise.all([p2, p3]);
+
+  assert.equal(replies.filter((r) => r.type === 'range_response').length, 3);
 });

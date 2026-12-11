@@ -121,7 +121,9 @@ fn main() {
         )
         .expect("write shared UI surface");
     }
-    build_pdf_viewer_assets(&crate_dir, &output);
+    if std::env::var_os("CARGO_FEATURE_PDF_VIEWER_ASSETS").is_some() {
+        build_pdf_viewer_assets(&crate_dir, &output);
+    }
 }
 
 fn build_pdf_viewer_assets(crate_dir: &std::path::Path, output: &std::path::Path) {

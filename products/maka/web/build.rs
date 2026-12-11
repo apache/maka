@@ -110,7 +110,7 @@ fn main() {
             continue;
         }
         let content_type = content_type_for(&file_path);
-        let immutable = route != "/index.html";
+        let immutable = route != "/index.html" && !route.starts_with("/pdf-viewer/");
         let mut gz_os = file_path.as_os_str().to_os_string();
         gz_os.push(".gz");
         let gz_path = PathBuf::from(gz_os);

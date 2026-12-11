@@ -41,9 +41,12 @@ function makeMockHost(opts: {
   version: () => string;
   absent?: boolean;
   viewerUrlFailCount?: number;
+  consumeNextRangeError?: () => string | null;
+  registerWatchReject?: (rejecter: ((err: Error) => void) | null) => void;
   onRangeRead: () => void;
   onFullReadCalled: () => void;
   onOpenExternal: () => void;
+  onViewerUrlCalled: () => void;
 }): Host {
   let remainingViewerFailures = opts.viewerUrlFailCount ?? 0;
   return {
@@ -57,6 +60,8 @@ function makeMockHost(opts: {
         throw new Error(`Unexpected query method: ${method}`);
       }
       opts.onRangeRead();
+      const nextErr = opts.consumeNextRangeError?.();
+      if (nextErr) throw new Error(nextErr);
       if (opts.absent) return { kind: 'absent' };
       const bytesRead = Math.min(opts.totalBytes, input.limit);
       return {
@@ -77,6 +82,7 @@ function makeMockHost(opts: {
       let emittedReady = false;
       let closed = false;
       let resolvePending: ((value: null) => void) | null = null;
+      let rejectPending: ((err: Error) => void) | null = null;
       return {
         next: async () => {
           if (closed) return null;
@@ -84,14 +90,23 @@ function makeMockHost(opts: {
             emittedReady = true;
             return { kind: 'ready' };
           }
-          return new Promise<null>((resolve) => {
+          return new Promise<null>((resolve, reject) => {
             resolvePending = resolve;
+            rejectPending = reject;
+            opts.registerWatchReject?.((err) => {
+              const r = rejectPending;
+              rejectPending = null;
+              resolvePending = null;
+              r?.(err);
+            });
           });
         },
         close: async () => {
           closed = true;
+          opts.registerWatchReject?.(null);
           resolvePending?.(null);
           resolvePending = null;
+          rejectPending = null;
         },
       };
     },
@@ -100,6 +115,7 @@ function makeMockHost(opts: {
       opts.onOpenExternal();
     },
     pdfViewerUrl: async () => {
+      opts.onViewerUrlCalled();
       if (remainingViewerFailures > 0) {
         remainingViewerFailures -= 1;
         throw new Error('Viewer runtime unavailable');
@@ -114,26 +130,46 @@ function makePdfModel(
   opts: {
     totalBytes: number;
     absent?: boolean;
+    externalAbsolutePath?: string;
     viewerUrlFailCount?: number;
     onRangeRead: () => void;
     onFullReadCalled: () => void;
     onOpenExternal: () => void;
+    onViewerUrlCalled: () => void;
   },
-): { model: CurrentFileModel; markStale: () => void } {
+): {
+  model: CurrentFileModel;
+  markStale: () => void;
+  failNextRangeRead: () => void;
+  failWatch: () => void;
+} {
   const versionCounter = signal(1);
   const staleOverride = signal(false);
+  let nextRangeError: string | null = null;
+  let rejectWatch: ((err: Error) => void) | null = null;
   const host = makeMockHost({
     totalBytes: opts.totalBytes,
     version: () => `v${versionCounter()}`,
     absent: opts.absent,
     viewerUrlFailCount: opts.viewerUrlFailCount,
+    consumeNextRangeError: () => {
+      const err = nextRangeError;
+      nextRangeError = null;
+      return err;
+    },
+    registerWatchReject: (fn) => {
+      rejectWatch = fn;
+    },
     onRangeRead: opts.onRangeRead,
     onFullReadCalled: opts.onFullReadCalled,
     onOpenExternal: opts.onOpenExternal,
+    onViewerUrlCalled: opts.onViewerUrlCalled,
   });
   const base = createCurrentFile(host, {
     sessionId: 'session-pdf',
-    path: { bytesBase64: bytesToBase64(new TextEncoder().encode(title)) },
+    path: opts.externalAbsolutePath
+      ? { absolute: opts.externalAbsolutePath }
+      : { bytesBase64: bytesToBase64(new TextEncoder().encode(title)) },
     parent: null,
     title,
   });
@@ -152,6 +188,12 @@ function makePdfModel(
     markStale() {
       staleOverride.set(true);
     },
+    failNextRangeRead() {
+      nextRangeError = 'Disk read failed';
+    },
+    failWatch() {
+      rejectWatch?.(new Error('Watcher disconnected'));
+    },
   };
 }
 
@@ -159,33 +201,38 @@ function Harness() {
   const rangeReads = signal(0);
   const fullReads = signal(0);
   const externalOpens = signal(0);
+  const viewerUrlCalls = signal(0);
   const closed = signal(false);
+
+  const callbacks = {
+    onRangeRead: () => rangeReads.set(rangeReads() + 1),
+    onFullReadCalled: () => fullReads.set(fullReads() + 1),
+    onOpenExternal: () => externalOpens.set(externalOpens() + 1),
+    onViewerUrlCalled: () => viewerUrlCalls.set(viewerUrlCalls() + 1),
+  };
 
   const primary = makePdfModel('report.pdf', {
     totalBytes: LARGE_PDF_BYTES,
-    onRangeRead: () => rangeReads.set(rangeReads() + 1),
-    onFullReadCalled: () => fullReads.set(fullReads() + 1),
-    onOpenExternal: () => externalOpens.set(externalOpens() + 1),
+    ...callbacks,
+  });
+  const external = makePdfModel('manual.pdf', {
+    totalBytes: 8192,
+    externalAbsolutePath: '/tmp/shared/manual.pdf',
+    ...callbacks,
   });
   const empty = makePdfModel('empty.pdf', {
     totalBytes: 0,
-    onRangeRead: () => rangeReads.set(rangeReads() + 1),
-    onFullReadCalled: () => fullReads.set(fullReads() + 1),
-    onOpenExternal: () => externalOpens.set(externalOpens() + 1),
+    ...callbacks,
   });
   const brokenRuntime = makePdfModel('broken.pdf', {
     totalBytes: 4096,
     viewerUrlFailCount: 1,
-    onRangeRead: () => rangeReads.set(rangeReads() + 1),
-    onFullReadCalled: () => fullReads.set(fullReads() + 1),
-    onOpenExternal: () => externalOpens.set(externalOpens() + 1),
+    ...callbacks,
   });
   const absent = makePdfModel('missing.pdf', {
     totalBytes: 0,
     absent: true,
-    onRangeRead: () => rangeReads.set(rangeReads() + 1),
-    onFullReadCalled: () => fullReads.set(fullReads() + 1),
-    onOpenExternal: () => externalOpens.set(externalOpens() + 1),
+    ...callbacks,
   });
 
   const active = signal(primary);
@@ -196,8 +243,30 @@ function Harness() {
         <Text>{() => `rangeReads=${rangeReads()}`}</Text>
         <Text>{() => `fullReads=${fullReads()}`}</Text>
         <Text>{() => `externalOpens=${externalOpens()}`}</Text>
+        <Text>{() => `viewerUrlCalls=${viewerUrlCalls()}`}</Text>
         <Button accessibilityLabel="Mark Stale" onPress={() => active().markStale()}>
           <Text>Mark Stale</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Fail Next Reload"
+          onPress={() => {
+            active().failNextRangeRead();
+            active().markStale();
+          }}
+        >
+          <Text>Fail Next Reload</Text>
+        </Button>
+        <Button accessibilityLabel="Fail Watch" onPress={() => active().failWatch()}>
+          <Text>Fail Watch</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Open External PDF"
+          onPress={() => {
+            closed.set(false);
+            active.set(external);
+          }}
+        >
+          <Text>Open External PDF</Text>
         </Button>
         <Button
           accessibilityLabel="Open Empty PDF"

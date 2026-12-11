@@ -38,7 +38,7 @@ impl PdfViewerTestHost {
     }
 }
 
-fn start_pdf_viewer_app(idiom: Idiom) -> nsh_testing::Headless {
+fn start_pdf_viewer_app(os: Os, idiom: Idiom, web_views: bool) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(PdfViewerTestHost));
@@ -63,8 +63,9 @@ fn start_pdf_viewer_app(idiom: Idiom) -> nsh_testing::Headless {
     nsh_testing::Headless::start(nsh_engine::EngineConfig {
         viewport,
         environment: Environment {
-            os: Os::MacOs,
+            os,
             idiom,
+            web_views,
             ..Environment::default()
         },
         ui_sets: sets,
@@ -75,7 +76,7 @@ fn start_pdf_viewer_app(idiom: Idiom) -> nsh_testing::Headless {
 
 #[test]
 fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_desktop() {
-    let mut app = start_pdf_viewer_app(Idiom::Desktop);
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Desktop, true);
     let gone_timeout = Duration::from_secs(5);
 
     app.wait_for("text:1.50 MiB").unwrap();
@@ -96,10 +97,36 @@ fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_deskt
     )
     .unwrap();
 
+    // Refresh failure must clear the loading overlay and surface a Retry callout.
+    app.press("role:button[Fail Next Reload]").unwrap();
+    app.wait_for("text:This PDF changed on disk. Reload to view the latest version.")
+        .unwrap();
+    app.press("role:button[Reload]").unwrap();
+    app.wait_for("text:/Disk read failed/").unwrap();
+    app.wait_for_gone("text:Loading PDF preview…", gone_timeout)
+        .unwrap();
+    app.press("role:button[Retry]").unwrap();
+    app.wait_for_gone("text:/Disk read failed/", gone_timeout)
+        .unwrap();
+
+    // Watch failure must surface the error callout rather than a misleading stale banner.
+    app.press("role:button[Fail Watch]").unwrap();
+    app.wait_for("text:/Watcher disconnected/").unwrap();
+    app.wait_for_gone(
+        "text:This PDF changed on disk. Reload to view the latest version.",
+        gone_timeout,
+    )
+    .unwrap();
+    app.press("role:button[Retry]").unwrap();
+    app.wait_for_gone("text:/Watcher disconnected/", gone_timeout)
+        .unwrap();
+
+    app.press("role:button[Open External PDF]").unwrap();
+    app.wait_for(r"text:/^/tmp/shared/manual\.pdf$/").unwrap();
+
     app.press("role:button[Open Broken Runtime PDF]").unwrap();
     app.wait_for("text:Viewer runtime unavailable").unwrap();
-    // Top toolbar Reload (nth=0) retries source resolution and clears the error overlay.
-    app.press("role:button[Reload PDF] >> nth=0").unwrap();
+    app.press("role:button[Reload PDF]").unwrap();
     app.wait_for_gone("text:Viewer runtime unavailable", gone_timeout)
         .unwrap();
     app.wait_for("text:Loading PDF preview…").unwrap();
@@ -116,8 +143,25 @@ fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_deskt
 }
 
 #[test]
+fn pdf_degrades_gracefully_when_webview_is_unavailable_on_desktop() {
+    let mut app = start_pdf_viewer_app(Os::Linux, Idiom::Desktop, false);
+
+    app.wait_for("text:report.pdf").unwrap();
+    app.wait_for("text:Format: PDF 1.7").unwrap();
+    app.wait_for("text:Size: 1.50 MiB (1,572,864 bytes)")
+        .unwrap();
+    app.wait_for("text:PDF preview runtime is unavailable in this environment.")
+        .unwrap();
+    app.wait_for("text:viewerUrlCalls=0").unwrap();
+    app.wait_for("text:fullReads=0").unwrap();
+
+    app.press("role:button[Open in default app]").unwrap();
+    app.wait_for("text:externalOpens=1").unwrap();
+}
+
+#[test]
 fn pdf_renders_graceful_summary_card_in_terminal_mode() {
-    let mut app = start_pdf_viewer_app(Idiom::Terminal);
+    let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Terminal, false);
 
     app.wait_for("text:report.pdf").unwrap();
     app.wait_for("text:Format: PDF 1.7").unwrap();
@@ -127,6 +171,7 @@ fn pdf_renders_graceful_summary_card_in_terminal_mode() {
         "text:Graphical PDF preview is unavailable in terminal mode. Open this file in Maka Desktop, Web, or an external PDF viewer.",
     )
     .unwrap();
+    app.wait_for("text:viewerUrlCalls=0").unwrap();
     app.wait_for("text:fullReads=0").unwrap();
 
     app.press("role:button[Reload PDF]").unwrap();
