@@ -269,7 +269,6 @@ ALTER TABLE agent_recall_messages_v89 RENAME TO agent_recall_messages;
 CREATE INDEX agent_recall_visible_order ON agent_recall_messages(namespace_id, internal, sequence, ordinal);
 CREATE INDEX agent_recall_turn ON agent_recall_messages(namespace_id, turn, sequence, ordinal);
 CREATE INDEX agent_recall_messages_run ON agent_recall_messages(run);
-CREATE INDEX agent_recall_messages_sequence ON agent_recall_messages(sequence);
 CREATE INDEX agent_recall_body_ref ON agent_recall_messages(namespace_id, body_ref_sequence) WHERE body_ref_sequence IS NOT NULL;
 CREATE INDEX agent_recall_messages_block ON agent_recall_messages(block_id, block_slot) WHERE block_id IS NOT NULL;
 "#,

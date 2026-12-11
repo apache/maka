@@ -2187,6 +2187,8 @@ fn commit_prune_in_tx(
         &pruned.tail_prefix_digest_str,
     ])?;
 
+    let _ = crate::recall::blocks::slim_namespace_for_stale_archive(c, ns_id)?;
+
     Ok(PruneOutcome::Pruned {
         pruned_trace_facts: pruned.pruned_trace_facts,
         pruned_blob_bytes: pruned.pruned_blob_bytes,

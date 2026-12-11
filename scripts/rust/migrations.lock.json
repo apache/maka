@@ -56,7 +56,7 @@
       },
       "platform/event-log/migrations/0091_content_packs.sql": {
         "version": 91,
-        "sha384": "21c689217448ca7007366bde14830679631030375993ec71109c3a4bc6916880bef4cb984371fb0248ee44978bd21fe9"
+        "sha384": "391356147671d0246dec0616c530a21b6bcbcf5f06a88a25933b26495977aedf19a1d09ea0148dc86af66be5bc5105fc"
       },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,

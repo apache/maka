@@ -26,9 +26,10 @@ CREATE TABLE content_pack_state (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     cursor_id INTEGER NOT NULL DEFAULT 0,
     ops_cursor_rowid INTEGER NOT NULL DEFAULT 0,
-    intents_cursor INTEGER NOT NULL DEFAULT 0
+    intents_cursor INTEGER NOT NULL DEFAULT 0,
+    repack_cursor_pack_id INTEGER NOT NULL DEFAULT 0
 );
-INSERT OR IGNORE INTO content_pack_state(singleton, cursor_id, ops_cursor_rowid, intents_cursor) VALUES (1, 0, 0, 0);
+INSERT OR IGNORE INTO content_pack_state(singleton, cursor_id, ops_cursor_rowid, intents_cursor, repack_cursor_pack_id) VALUES (1, 0, 0, 0, 0);
 
 ALTER TABLE contents ADD COLUMN pack_id INTEGER REFERENCES content_packs(id);
 CREATE INDEX contents_pack_id ON contents(pack_id) WHERE pack_id IS NOT NULL;
@@ -72,6 +73,18 @@ WHEN COALESCE(
         AND NEW.pack_id IS NOT NULL
         AND length(NEW.payload) = 20
         AND NEW.logical_bytes = COALESCE(OLD.logical_bytes, length(OLD.payload))
+        AND EXISTS(SELECT 1 FROM content_packs p WHERE p.id = NEW.pack_id)
+    )
+    OR (
+        OLD.encoding = 4
+        AND OLD.pack_id IS NOT NULL
+        AND NEW.id = OLD.id
+        AND NEW.content_sha256 = OLD.content_sha256
+        AND NEW.encoding = 4
+        AND NEW.pack_id IS NOT NULL
+        AND NEW.pack_id != OLD.pack_id
+        AND length(NEW.payload) = 20
+        AND NEW.logical_bytes = OLD.logical_bytes
         AND EXISTS(SELECT 1 FROM content_packs p WHERE p.id = NEW.pack_id)
     ),
     0

@@ -314,6 +314,18 @@ impl RootStore {
                 break;
             }
         }
+        for _ in 0..DEFAULT_COMPACT_PACK_STEPS {
+            let repacked = self
+                .log
+                .connection
+                .run(|connection| {
+                    crate::content::packs::repack_sparse_packs_one_step_sync(connection)
+                })
+                .await?;
+            if !repacked {
+                break;
+            }
+        }
 
         let mut vacuumed_pages = 0u64;
         for _ in 0..DEFAULT_COMPACT_VACUUM_STEPS {

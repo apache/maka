@@ -510,3 +510,174 @@ async fn safety_guards_skip_active_and_recent_sessions() {
     assert_eq!(sweep.frozen_sessions, 0);
     assert_eq!(sweep.pruned_sessions, 0);
 }
+
+#[tokio::test]
+async fn tier2_stale_trace_pruning_slims_recall_blocks_and_keeps_conversation_searchable() {
+    let fx = Fixture::open().await;
+    let session = "sess-recall-slim";
+    let t0 = 1_700_000_000_000u64;
+    let (run, head, claim) = fx.admit_at(session, t0).await;
+
+    fx.store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::BudgetCharged { tokens: 42 },
+                    UnixMillis((t0 + 10) as i64),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis((t0 + 20) as i64),
+                ),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let run_str = run.to_string();
+
+    // Seed agent_recall_messages with conversation rows + heavy tool_result/tool_call/internal rows
+    // and pack them into agent_recall_blocks + agent_recall_terms.
+    struct SeedRecall {
+        owner_json: String,
+        session: String,
+        run: String,
+        t0: i64,
+    }
+    impl maka_event_log::writeback::Statement for SeedRecall {
+        type Value = i64;
+        type Output = i64;
+        fn execute(
+            &self,
+            c: &Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<i64>, maka_event_log::StoreError> {
+            let ns_id: i64 = c.query_row(
+                "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                rusqlite::params![self.owner_json, self.session],
+                |r| r.get(0),
+            )?;
+            let rows = [
+                (1i64, 0i64, r#""user""#, 0i64, "needle_user_question_alpha"),
+                (1, 1, r#""assistant""#, 1, "needle_internal_thought_beta"),
+                (1, 2, r#""tool_call""#, 0, "needle_tool_call_gamma"),
+                (1, 3, r#""tool_result""#, 0, "needle_tool_stdout_delta"),
+                (2, 0, r#""assistant""#, 0, "needle_assistant_answer_omega"),
+            ];
+            for (seq, ord, role, internal, body) in rows {
+                c.execute(
+                    "INSERT INTO agent_recall_messages(
+                         namespace_id, sequence, ordinal, run, turn, message, at, role,
+                         body, body_encoding, body_bytes,
+                         fields_json, fields_encoding, origin_json, internal,
+                         attachments, references_json, references_encoding
+                     ) VALUES(?1,?2,?3,?4,'t1',?5,?6,?7,?8,0,?9,'[]',0,NULL,?10,'[]','[]',0)",
+                    rusqlite::params![
+                        ns_id,
+                        seq,
+                        ord,
+                        self.run,
+                        format!("m-{seq}-{ord}"),
+                        self.t0,
+                        role,
+                        body.as_bytes(),
+                        body.len() as i64,
+                        internal,
+                    ],
+                )?;
+                let id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO agent_recall_terms(rowid, grams) VALUES(?1, ?2)",
+                    rusqlite::params![-id, body],
+                )?;
+            }
+            Ok(maka_event_log::writeback::Prepared {
+                value: ns_id,
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(value: i64) -> i64 {
+            value
+        }
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+    let ns_id = data
+        .write(SeedRecall {
+            owner_json: owner_json.clone(),
+            session: session.into(),
+            run: run_str,
+            t0: t0 as i64,
+        })
+        .await
+        .unwrap();
+
+    // Run Tier 1 + Tier 2 lifecycle sweep (100 days old).
+    let now_ms = t0 + 100 * MS_PER_DAY;
+    let sweep = apply_storage_lifecycle(
+        &data,
+        StorageLifecyclePolicy::default(),
+        now_ms,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sweep.frozen_sessions, 1);
+    assert_eq!(sweep.pruned_sessions, 1);
+
+    // Verify Recall dropped tool_result/tool_call/internal=1, kept user+assistant visible,
+    // repacked into compact block(s), and stayed searchable via FTS5 without thawing!
+    struct VerifySlimRecall(i64, String, String);
+    impl Query for VerifySlimRecall {
+        type Output = ();
+        fn execute(self, c: &Connection) -> Result<(), maka_event_log::StoreError> {
+            assert!(is_archived_sync(c, &self.1, &self.2)?);
+            let kept_roles: Vec<(String, i64, Option<i64>)> = c
+                .prepare("SELECT role, internal, block_id FROM agent_recall_messages WHERE namespace_id=?1 ORDER BY id")?
+                .query_map([self.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(kept_roles.len(), 2);
+            assert_eq!(kept_roles[0].0, r#""user""#);
+            assert_eq!(kept_roles[0].1, 0);
+            assert!(kept_roles[0].2.is_some());
+            assert_eq!(kept_roles[1].0, r#""assistant""#);
+            assert_eq!(kept_roles[1].1, 0);
+            assert!(kept_roles[1].2.is_some());
+
+            let block_count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM agent_recall_blocks WHERE namespace_id=?1",
+                [self.0],
+                |r| r.get(0),
+            )?;
+            assert_eq!(block_count, 1);
+
+            // Check FTS5: surviving conversation block must have postings, old loose negative rowids must be gone.
+            let loose_fts: i64 = c.query_row(
+                "SELECT COUNT(*) FROM agent_recall_terms WHERE rowid < 0",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(loose_fts, 0);
+            let block_fts: i64 = c.query_row(
+                "SELECT COUNT(*) FROM agent_recall_terms WHERE rowid > 0",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(block_fts, 1);
+            Ok(())
+        }
+    }
+    data.query(VerifySlimRecall(ns_id, owner_json, session.into()))
+        .await
+        .unwrap();
+}

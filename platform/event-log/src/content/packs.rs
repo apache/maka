@@ -18,7 +18,9 @@
  */
 
 use crate::StoreError;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io;
@@ -146,7 +148,11 @@ fn pack_tag(compressed: &[u8]) -> u32 {
     u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
 }
 
-fn decompress_pack(compressed: &[u8], logical_bytes: i64, expected_tag: u32) -> io::Result<Arc<[u8]>> {
+fn decompress_pack(
+    compressed: &[u8],
+    logical_bytes: i64,
+    expected_tag: u32,
+) -> io::Result<Arc<[u8]>> {
     let actual_tag = pack_tag(compressed);
     if actual_tag != expected_tag {
         return Err(io::Error::new(
@@ -155,7 +161,10 @@ fn decompress_pack(compressed: &[u8], logical_bytes: i64, expected_tag: u32) -> 
         ));
     }
     let expected = usize::try_from(logical_bytes).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "invalid content pack logical_bytes")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid content pack logical_bytes",
+        )
     })?;
     let mut out = vec![0u8; expected];
     let written = super::decode_zstd_into(compressed, &mut out)?;
@@ -692,8 +701,14 @@ pub(crate) fn migrate_v91_app_tables(c: &Connection) -> Result<(), StoreError> {
             let req_enc: i64 = row.get(5)?;
             let req_val = row.get_ref(4)?;
             let req_bytes = match req_val {
-                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
-                _ => return Err(StoreError::InvalidTransition("unexpected operation request_json".into())),
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                    b.to_vec()
+                }
+                _ => {
+                    return Err(StoreError::InvalidTransition(
+                        "unexpected operation request_json".into(),
+                    ));
+                }
             };
             let decoded = super::decode_inline_text(req_val, req_enc)?;
             let offset = raw_buf.len();
@@ -702,7 +717,14 @@ pub(crate) fn migrate_v91_app_tables(c: &Connection) -> Result<(), StoreError> {
                 && (pending.len() >= PACK_MAX_ROWS
                     || raw_buf.len().saturating_add(len) > PACK_TARGET_LOGICAL_BYTES)
             {
-                flush_ops(c, &mut insert, &mut pending, &mut raw_buf, &mut slices, &mut stored_sum)?;
+                flush_ops(
+                    c,
+                    &mut insert,
+                    &mut pending,
+                    &mut raw_buf,
+                    &mut slices,
+                    &mut stored_sum,
+                )?;
             }
             let offset = if pending.is_empty() { 0 } else { offset };
             stored_sum = stored_sum.saturating_add(req_bytes.len());
@@ -721,7 +743,14 @@ pub(crate) fn migrate_v91_app_tables(c: &Connection) -> Result<(), StoreError> {
                 contract_digest: row.get(9)?,
             });
         }
-        flush_ops(c, &mut insert, &mut pending, &mut raw_buf, &mut slices, &mut stored_sum)?;
+        flush_ops(
+            c,
+            &mut insert,
+            &mut pending,
+            &mut raw_buf,
+            &mut slices,
+            &mut stored_sum,
+        )?;
     }
     c.execute_batch(
         "DROP TABLE application_operations;
@@ -844,12 +873,24 @@ pub(crate) fn migrate_v91_app_tables(c: &Connection) -> Result<(), StoreError> {
             let ref_val = row.get_ref(5)?;
             let rec_val = row.get_ref(7)?;
             let ref_bytes = match ref_val {
-                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
-                _ => return Err(StoreError::InvalidTransition("unexpected intent reference_json".into())),
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                    b.to_vec()
+                }
+                _ => {
+                    return Err(StoreError::InvalidTransition(
+                        "unexpected intent reference_json".into(),
+                    ));
+                }
             };
             let rec_bytes = match rec_val {
-                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
-                _ => return Err(StoreError::InvalidTransition("unexpected intent recovery_json".into())),
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                    b.to_vec()
+                }
+                _ => {
+                    return Err(StoreError::InvalidTransition(
+                        "unexpected intent recovery_json".into(),
+                    ));
+                }
             };
             let ref_text = super::decode_inline_text(ref_val, ref_enc)?;
             let rec_text = super::decode_inline_text(rec_val, rec_enc)?;
@@ -858,7 +899,14 @@ pub(crate) fn migrate_v91_app_tables(c: &Connection) -> Result<(), StoreError> {
                 && (pending.len() >= PACK_MAX_ROWS / 2
                     || raw_buf.len().saturating_add(added) > PACK_TARGET_LOGICAL_BYTES)
             {
-                flush_intents(c, &mut insert, &mut pending, &mut raw_buf, &mut slices, &mut stored_sum)?;
+                flush_intents(
+                    c,
+                    &mut insert,
+                    &mut pending,
+                    &mut raw_buf,
+                    &mut slices,
+                    &mut stored_sum,
+                )?;
             }
             stored_sum = stored_sum
                 .saturating_add(ref_bytes.len())
@@ -881,7 +929,14 @@ pub(crate) fn migrate_v91_app_tables(c: &Connection) -> Result<(), StoreError> {
                 rec_enc,
             });
         }
-        flush_intents(c, &mut insert, &mut pending, &mut raw_buf, &mut slices, &mut stored_sum)?;
+        flush_intents(
+            c,
+            &mut insert,
+            &mut pending,
+            &mut raw_buf,
+            &mut slices,
+            &mut stored_sum,
+        )?;
     }
     c.execute_batch(
         "DROP TABLE application_intents;
@@ -940,7 +995,9 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
         )?;
         stmt.query_map([ops_cursor], |r| {
             let raw = match r.get_ref(1)? {
-                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                    b.to_vec()
+                }
                 _ => Vec::new(),
             };
             Ok((r.get(0)?, raw, r.get(2)?))
@@ -955,7 +1012,9 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
         let mut next_cursor = ops_cursor;
         for (rowid, bytes, enc) in op_rows {
             let text = super::decode_inline_text(rusqlite::types::ValueRef::Blob(&bytes), enc)?;
-            if !rowids.is_empty() && raw_buf.len().saturating_add(text.len()) > PACK_TARGET_LOGICAL_BYTES {
+            if !rowids.is_empty()
+                && raw_buf.len().saturating_add(text.len()) > PACK_TARGET_LOGICAL_BYTES
+            {
                 break;
             }
             stored_sum = stored_sum.saturating_add(bytes.len());
@@ -967,7 +1026,9 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
         }
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
-        if (comp.len() + rowids.len() * PACK_POINTER_BYTES).saturating_mul(10) < stored_sum.saturating_mul(9) {
+        if (comp.len() + rowids.len() * PACK_POINTER_BYTES).saturating_mul(10)
+            < stored_sum.saturating_mul(9)
+        {
             let ptrs = insert_app_pack(&tx, raw_buf.len(), &comp, &slices)?;
             let mut upd = tx.prepare_cached(
                 "UPDATE application_operations SET request_json = ?1, request_encoding = ?2
@@ -995,11 +1056,15 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
         )?;
         stmt.query_map([intents_cursor], |r| {
             let b1 = match r.get_ref(1)? {
-                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                    b.to_vec()
+                }
                 _ => Vec::new(),
             };
             let b2 = match r.get_ref(3)? {
-                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
+                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                    b.to_vec()
+                }
                 _ => Vec::new(),
             };
             Ok((r.get(0)?, b1, r.get(2)?, b2, r.get(4)?))
@@ -1013,8 +1078,16 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
         let mut stored_sum = 0usize;
         let mut next_cursor = intents_cursor;
         for (cursor, b1, e1, b2, e2) in intent_rows {
-            let t1 = super::decode_inline_text_with_conn(conn, rusqlite::types::ValueRef::Blob(&b1), e1)?;
-            let t2 = super::decode_inline_text_with_conn(conn, rusqlite::types::ValueRef::Blob(&b2), e2)?;
+            let t1 = super::decode_inline_text_with_conn(
+                conn,
+                rusqlite::types::ValueRef::Blob(&b1),
+                e1,
+            )?;
+            let t2 = super::decode_inline_text_with_conn(
+                conn,
+                rusqlite::types::ValueRef::Blob(&b2),
+                e2,
+            )?;
             if !cursors.is_empty()
                 && raw_buf.len().saturating_add(t1.len() + t2.len()) > PACK_TARGET_LOGICAL_BYTES
             {
@@ -1032,7 +1105,9 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
         }
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
-        if (comp.len() + slices.len() * PACK_POINTER_BYTES).saturating_mul(10) < stored_sum.saturating_mul(9) {
+        if (comp.len() + slices.len() * PACK_POINTER_BYTES).saturating_mul(10)
+            < stored_sum.saturating_mul(9)
+        {
             let ptrs = insert_app_pack(&tx, raw_buf.len(), &comp, &slices)?;
             let mut upd = tx.prepare_cached(
                 "UPDATE application_intents
@@ -1059,6 +1134,204 @@ pub(crate) fn pack_app_tables_one_step_sync(conn: &mut Connection) -> Result<boo
     }
 
     Ok(false)
+}
+
+/// Repack one bounded batch of fragmented content_packs (owned_by_apps = 0) whose live rows
+/// occupy < 50% of the pack's logical bytes, reclaiming dead bytes trapped by surviving siblings.
+pub(crate) fn repack_sparse_packs_one_step_sync(conn: &mut Connection) -> Result<bool, StoreError> {
+    if !has_pack_tables(conn)? {
+        return Ok(false);
+    }
+    let cursor: i64 = conn
+        .prepare_cached("SELECT repack_cursor_pack_id FROM content_pack_state WHERE singleton = 1")?
+        .query_row([], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
+
+    let packs: Vec<(i64, i64, usize)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, logical_bytes, length(payload)
+             FROM content_packs
+             WHERE owned_by_apps = 0 AND id > ?1
+             ORDER BY id ASC
+             LIMIT 64",
+        )?;
+        stmt.query_map([cursor], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                usize::try_from(r.get::<_, i64>(2)?.max(0)).unwrap_or(0),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    if packs.is_empty() {
+        if cursor > 0 {
+            conn.execute(
+                "UPDATE content_pack_state SET repack_cursor_pack_id = 0 WHERE singleton = 1",
+                [],
+            )?;
+        }
+        return Ok(false);
+    }
+
+    struct SparsePack {
+        pack_id: i64,
+        logical_bytes: i64,
+        stored_bytes: usize,
+        live_rows: Vec<(i64, PackPointer)>,
+    }
+
+    let mut empty_pack_ids = Vec::new();
+    let mut sparse_packs: Vec<SparsePack> = Vec::new();
+    let mut acc_live_bytes = 0usize;
+    let mut next_cursor = cursor;
+
+    {
+        let mut live_stmt = conn.prepare_cached(
+            "SELECT id, payload, logical_bytes FROM contents WHERE pack_id = ?1 AND encoding = 4",
+        )?;
+        for (pack_id, pack_logical, pack_stored) in packs {
+            next_cursor = pack_id;
+            let rows: Vec<(i64, Vec<u8>, i64)> = live_stmt
+                .query_map([pack_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            if rows.is_empty() {
+                empty_pack_ids.push(pack_id);
+                continue;
+            }
+            let live_logical: i64 = rows.iter().map(|(_, _, lb)| (*lb).max(0)).sum();
+            if live_logical.saturating_mul(2) >= pack_logical {
+                continue;
+            }
+            let live_usize = usize::try_from(live_logical.max(0)).unwrap_or(0);
+            if !sparse_packs.is_empty()
+                && acc_live_bytes.saturating_add(live_usize) > PACK_TARGET_LOGICAL_BYTES
+            {
+                next_cursor = pack_id - 1;
+                break;
+            }
+            let mut parsed = Vec::with_capacity(rows.len());
+            for (cid, ptr_bytes, _) in rows {
+                let ptr = PackPointer::decode(&ptr_bytes).map_err(StoreError::Io)?;
+                parsed.push((cid, ptr));
+            }
+            acc_live_bytes = acc_live_bytes.saturating_add(live_usize);
+            sparse_packs.push(SparsePack {
+                pack_id,
+                logical_bytes: pack_logical,
+                stored_bytes: pack_stored,
+                live_rows: parsed,
+            });
+            if sparse_packs.len() >= 16 || acc_live_bytes >= PACK_TARGET_LOGICAL_BYTES {
+                break;
+            }
+        }
+    }
+
+    if empty_pack_ids.is_empty() && sparse_packs.is_empty() {
+        conn.execute(
+            "UPDATE content_pack_state SET repack_cursor_pack_id = ?1 WHERE singleton = 1",
+            [next_cursor],
+        )?;
+        return Ok(true);
+    }
+
+    let mut raw_buf = Vec::with_capacity(acc_live_bytes);
+    let mut relocated: Vec<(i64, i64, usize, usize)> = Vec::new();
+    let mut old_stored_sum = 0usize;
+    let mut old_pack_ids = Vec::with_capacity(sparse_packs.len());
+
+    if !sparse_packs.is_empty() {
+        let mut fetch_payload =
+            conn.prepare_cached("SELECT payload FROM content_packs WHERE id = ?1")?;
+        for sp in sparse_packs {
+            let Some(comp): Option<Vec<u8>> = fetch_payload
+                .query_row([sp.pack_id], |r| r.get(0))
+                .optional()?
+            else {
+                continue;
+            };
+            let Some((_, first_ptr)) = sp.live_rows.first() else {
+                continue;
+            };
+            let decompressed =
+                decompress_pack(&comp, sp.logical_bytes, first_ptr.tag).map_err(StoreError::Io)?;
+            old_stored_sum = old_stored_sum.saturating_add(sp.stored_bytes);
+            old_pack_ids.push(sp.pack_id);
+            for (cid, ptr) in sp.live_rows {
+                let slice = slice_pack(&decompressed, ptr).map_err(StoreError::Io)?;
+                let offset = raw_buf.len();
+                let len = slice.len();
+                raw_buf.extend_from_slice(&slice);
+                relocated.push((cid, sp.pack_id, offset, len));
+            }
+        }
+    }
+
+    let compressed = if !raw_buf.is_empty() {
+        let comp = zstd::bulk::compress(&raw_buf, PACK_ZSTD_LEVEL)?;
+        if comp.len() < old_stored_sum || old_pack_ids.len() >= 2 {
+            Some(comp)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    for pid in empty_pack_ids {
+        tx.prepare_cached(
+            "DELETE FROM content_packs
+             WHERE id = ?1 AND owned_by_apps = 0
+               AND NOT EXISTS(SELECT 1 FROM contents WHERE pack_id = ?1)",
+        )?
+        .execute([pid])?;
+    }
+    if let Some(comp) = compressed {
+        let tag = pack_tag(&comp);
+        let logical_i64 = i64::try_from(raw_buf.len())
+            .map_err(|_| StoreError::InvalidTransition("repacked logical size overflow".into()))?;
+        let new_pack_id: i64 = tx.query_row(
+            "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps)
+             VALUES(?1, ?2, 0) RETURNING id",
+            params![logical_i64, comp.as_slice()],
+            |r| r.get(0),
+        )?;
+        {
+            let mut upd = tx.prepare_cached(
+                "UPDATE contents SET payload = ?1, pack_id = ?2
+                 WHERE id = ?3 AND pack_id = ?4 AND encoding = 4",
+            )?;
+            for (cid, old_pack_id, offset, len) in relocated {
+                let ptr = PackPointer {
+                    pack_id: new_pack_id,
+                    offset,
+                    len,
+                    tag,
+                }
+                .encode()?;
+                upd.execute(params![ptr.as_slice(), new_pack_id, cid, old_pack_id])?;
+            }
+        }
+        {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM content_packs
+                 WHERE id = ?1 AND owned_by_apps = 0
+                   AND NOT EXISTS(SELECT 1 FROM contents WHERE pack_id = ?1)",
+            )?;
+            for old_pid in old_pack_ids {
+                del.execute([old_pid])?;
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE content_pack_state SET repack_cursor_pack_id = ?1 WHERE singleton = 1",
+        [next_cursor],
+    )?;
+    tx.commit().map_err(StoreError::CommitUnknown)?;
+    Ok(true)
 }
 
 /// Synchronous one-pack step used by compact_storage() (yields between packs).
