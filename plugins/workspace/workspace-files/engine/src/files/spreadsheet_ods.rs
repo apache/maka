@@ -529,6 +529,7 @@ fn read_ods_cell_text<R: Read>(
 ) -> io::Result<(String, Option<SpreadsheetInvalidReason>)> {
     let mut text = String::new();
     let mut depth: usize = 1;
+    let mut annotation_depth: usize = 0;
     let mut in_paragraph = false;
     let mut para_count: usize = 0;
     let mut buf = Vec::with_capacity(512);
@@ -541,7 +542,9 @@ fn read_ods_cell_text<R: Read>(
                 let local = e.local_name();
                 if local.as_ref() == cell_local_name {
                     depth += 1;
-                } else if depth == 1 && local.as_ref() == "p" {
+                } else if local.as_ref() == "annotation" {
+                    annotation_depth += 1;
+                } else if depth == 1 && annotation_depth == 0 && local.as_ref() == "p" {
                     if para_count > 0 && text.len() < MAX_ODS_CELL_TEXT_ACCUM_BYTES {
                         text.push(' ');
                     }
@@ -593,7 +596,9 @@ fn read_ods_cell_text<R: Read>(
                 let local = e.local_name();
                 if local.as_ref() == cell_local_name {
                     depth -= 1;
-                } else if depth == 1 && local.as_ref() == "p" {
+                } else if local.as_ref() == "annotation" {
+                    annotation_depth = annotation_depth.saturating_sub(1);
+                } else if depth == 1 && annotation_depth == 0 && local.as_ref() == "p" {
                     in_paragraph = false;
                 }
             }

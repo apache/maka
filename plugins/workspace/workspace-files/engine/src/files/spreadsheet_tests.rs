@@ -1158,3 +1158,183 @@ fn mid_parse_cancellation_returns_files_cancelled_not_corrupted() {
         .expect("cancelled parse must return Err(files_cancelled)");
     assert_eq!(err.to_string(), "files_cancelled");
 }
+
+#[test]
+fn blocks_ooxml_theme_multi_office_doc_and_xlsb_external_link_bombs() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, dir) = open_test_dir(&temp);
+    let cancel = AtomicBool::new(false);
+
+    let simple_sheet = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row></sheetData>
+</worksheet>"#;
+    let base_xlsx = build_xlsx(&[("Sheet1", simple_sheet)], &[]);
+
+    // 1. XLSX with oversized xl/theme/theme1.xml (> 16 MiB) must be blocked by streaming check.
+    let mut theme_bomb = Cursor::new(Vec::new());
+    {
+        let mut src = zip::ZipArchive::new(Cursor::new(&base_xlsx)).unwrap();
+        let mut dst = zip::ZipWriter::new(&mut theme_bomb);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for i in 0..src.len() {
+            let mut f = src.by_index(i).unwrap();
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            dst.start_file(f.name().unwrap().into_owned(), opts)
+                .unwrap();
+            dst.write_all(&data).unwrap();
+        }
+        dst.start_file("xl/theme/theme1.xml", opts).unwrap();
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..17 {
+            dst.write_all(&chunk).unwrap();
+        }
+        dst.finish().unwrap();
+    }
+    let theme_bytes = theme_bomb.into_inner();
+    std::fs::write(root.join("theme_bomb.xlsx"), &theme_bytes).unwrap();
+    let theme_wp = WorkspacePath::from_bytes(b"theme_bomb.xlsx").unwrap();
+    assert_eq!(
+        dir.preview_permitted_spreadsheet(&theme_wp, &default_opts(), None, &cancel)
+            .unwrap(),
+        SpreadsheetCapture::Invalid {
+            reason: SpreadsheetInvalidReason::UnsafeArchive,
+            bytes: theme_bytes.len() as u64,
+        }
+    );
+
+    // 2. Multi-officeDocument _rels/.rels: first points to decoy, last points to real workbook with oversized sharedStrings.
+    let mut multi_rels = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut multi_rels);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("_rels/.rels", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="decoy/workbook.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="real/workbook.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("decoy/workbook.xml", opts).unwrap();
+        zip.write_all(b"<workbook><sheets/></workbook>").unwrap();
+        zip.start_file("real/workbook.xml", opts).unwrap();
+        zip.write_all(b"<workbook><sheets/></workbook>").unwrap();
+        zip.start_file("real/_rels/workbook.xml.rels", opts)
+            .unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdSst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sst_custom.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("real/sst_custom.xml", opts).unwrap();
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..17 {
+            zip.write_all(&chunk).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let multi_bytes = multi_rels.into_inner();
+    std::fs::write(root.join("multi_rels.xlsx"), &multi_bytes).unwrap();
+    let multi_wp = WorkspacePath::from_bytes(b"multi_rels.xlsx").unwrap();
+    assert_eq!(
+        dir.preview_permitted_spreadsheet(&multi_wp, &default_opts(), None, &cancel)
+            .unwrap(),
+        SpreadsheetCapture::Invalid {
+            reason: SpreadsheetInvalidReason::UnsafeArchive,
+            bytes: multi_bytes.len() as u64,
+        }
+    );
+
+    // 3. XLSB with decoy _rels/.rels redirect and oversized xl/externalLinks/externalLink1.bin.
+    let mut xlsb_bomb = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut xlsb_bomb);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("_rels/.rels", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="decoy/workbook.bin"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("xl/workbook.bin", opts).unwrap();
+        zip.write_all(b"dummy").unwrap();
+        zip.start_file("xl/_rels/workbook.bin.rels", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdExt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.bin"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("xl/externalLinks/externalLink1.bin", opts)
+            .unwrap();
+        let chunk = vec![0_u8; 1024 * 1024];
+        for _ in 0..17 {
+            zip.write_all(&chunk).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let xlsb_bytes = xlsb_bomb.into_inner();
+    std::fs::write(root.join("extlink.xlsb"), &xlsb_bytes).unwrap();
+    let xlsb_wp = WorkspacePath::from_bytes(b"extlink.xlsb").unwrap();
+    assert_eq!(
+        dir.preview_permitted_spreadsheet(&xlsb_wp, &default_opts(), None, &cancel)
+            .unwrap(),
+        SpreadsheetCapture::Invalid {
+            reason: SpreadsheetInvalidReason::UnsafeArchive,
+            bytes: xlsb_bytes.len() as u64,
+        }
+    );
+}
+
+#[test]
+fn ods_cell_text_ignores_nested_office_annotations() {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("content.xml", deflated).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body>
+    <office:spreadsheet>
+      <table:table table:name="Sheet1">
+        <table:table-row>
+          <table:table-cell office:value-type="string">
+            <office:annotation><text:p>Internal comment</text:p></office:annotation>
+            <text:p>Visible value</text:p>
+          </table:table-cell>
+        </table:table-row>
+      </table:table>
+    </office:spreadsheet>
+  </office:body>
+</office:document-content>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (root, dir) = open_test_dir(&temp);
+    std::fs::write(root.join("annotated.ods"), cursor.into_inner()).unwrap();
+    let wp = WorkspacePath::from_bytes(b"annotated.ods").unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let SpreadsheetCapture::Ready(preview) = dir
+        .preview_permitted_spreadsheet(&wp, &default_opts(), None, &cancel)
+        .unwrap()
+    else {
+        panic!("expected Ready preview");
+    };
+    assert_eq!(preview.rows, vec![vec!["Visible value"]]);
+}

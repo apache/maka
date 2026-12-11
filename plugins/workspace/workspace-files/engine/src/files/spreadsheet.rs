@@ -655,23 +655,26 @@ fn validate_ooxml_zip_bounds(
     let mut total_uncompressed: u64 = 0;
     let mut verified_entries: HashSet<String> = HashSet::new();
 
-    // 1. Locate officeDocument via _rels/.rels (fallback to default workbook path).
+    // 1. Locate officeDocument via _rels/.rels for XLSX.
+    // calamine::Xlsb hardcodes xl/workbook.bin and ignores _rels/.rels, so skip redirection for XLSB.
     let mut workbook_path = if is_xlsb {
         "xl/workbook.bin".to_owned()
     } else {
         "xl/workbook.xml".to_owned()
     };
-    if let Some(root_rels_name) = find_zip_entry_case_insensitive(&entry_names, "_rels/.rels") {
-        let Some(root_rels_bytes) = read_and_verify_zip_entry(
+    if !is_xlsb
+        && let Some(root_rels_name) = find_zip_entry_case_insensitive(&entry_names, "_rels/.rels")
+    {
+        let root_rels_bytes = match read_and_verify_zip_entry(
             &mut archive,
             &root_rels_name,
             MAX_OOXML_RELS_ENTRY_BYTES,
             &mut total_uncompressed,
             &mut verified_entries,
             cancel,
-        )?
-        else {
-            return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
+        )? {
+            Ok(data) => data,
+            Err(reason) => return Ok(Some(reason)),
         };
         if let Some(target) = parse_rels_for_office_document(&root_rels_bytes) {
             workbook_path = normalize_zip_path("", &target);
@@ -702,13 +705,13 @@ fn validate_ooxml_zip_bounds(
                 &mut verified_entries,
                 cancel,
             )? {
-                Some(data) => workbook_xml_bytes = Some(data),
-                None => return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive)),
+                Ok(data) => workbook_xml_bytes = Some(data),
+                Err(reason) => return Ok(Some(reason)),
             }
         }
     }
 
-    // 3. Parse workbook relationships so even renamed/relocated sharedStrings/styles/worksheets are verified.
+    // 3. Parse workbook relationships so even renamed/relocated sharedStrings/styles/theme/externalLinks/worksheets are verified.
     let (wb_dir, wb_file) = split_zip_dir_and_file(&workbook_path);
     let wb_rels_path = if wb_dir.is_empty() {
         format!("_rels/{wb_file}.rels")
@@ -718,28 +721,34 @@ fn validate_ooxml_zip_bounds(
 
     let mut rels_map: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut shared_strings_paths: Vec<String> = Vec::new();
-    let mut styles_paths: Vec<String> = Vec::new();
+    let mut metadata_paths: Vec<String> = Vec::new();
     let mut worksheet_paths: Vec<String> = Vec::new();
 
     if let Some(rels_name) = find_zip_entry_case_insensitive(&entry_names, &wb_rels_path) {
-        let Some(rels_bytes) = read_and_verify_zip_entry(
+        let rels_bytes = match read_and_verify_zip_entry(
             &mut archive,
             &rels_name,
             MAX_OOXML_RELS_ENTRY_BYTES,
             &mut total_uncompressed,
             &mut verified_entries,
             cancel,
-        )?
-        else {
-            return Ok(Some(SpreadsheetInvalidReason::UnsafeArchive));
+        )? {
+            Ok(data) => data,
+            Err(reason) => return Ok(Some(reason)),
         };
         for (id, rel_type, target) in parse_ooxml_relationships(&rels_bytes) {
             let resolved = normalize_zip_path(wb_dir, &target);
             let lower_type = rel_type.to_ascii_lowercase();
+            let lower_target = target.trim_start_matches('/').to_ascii_lowercase();
             if lower_type.contains("sharedstrings") {
                 shared_strings_paths.push(resolved.clone());
-            } else if lower_type.contains("styles") {
-                styles_paths.push(resolved.clone());
+            } else if lower_type.contains("styles")
+                || lower_type.contains("theme")
+                || (is_xlsb
+                    && (lower_target.starts_with("externallinks/")
+                        || lower_type.contains("externallink")))
+            {
+                metadata_paths.push(resolved.clone());
             } else if lower_type.contains("worksheet") {
                 worksheet_paths.push(resolved.clone());
             }
@@ -747,7 +756,7 @@ fn validate_ooxml_zip_bounds(
         }
     }
 
-    // Also include default paths if present so calamine's fallback lookups are always covered.
+    // Also include default paths calamine probes directly (including XLSX theme/theme1.xml).
     for default_sst in [
         format!("{wb_dir}sharedStrings.xml"),
         format!("{wb_dir}sharedStrings.bin"),
@@ -759,12 +768,16 @@ fn validate_ooxml_zip_bounds(
             shared_strings_paths.push(default_sst);
         }
     }
-    for default_styles in [format!("{wb_dir}styles.xml"), format!("{wb_dir}styles.bin")] {
-        if !styles_paths
+    let mut default_metadata = vec![format!("{wb_dir}styles.xml"), format!("{wb_dir}styles.bin")];
+    if !is_xlsb {
+        default_metadata.push(format!("{wb_dir}theme/theme1.xml"));
+    }
+    for default_meta in default_metadata {
+        if !metadata_paths
             .iter()
-            .any(|p| p.eq_ignore_ascii_case(&default_styles))
+            .any(|p| p.eq_ignore_ascii_case(&default_meta))
         {
-            styles_paths.push(default_styles);
+            metadata_paths.push(default_meta);
         }
     }
 
@@ -782,8 +795,8 @@ fn validate_ooxml_zip_bounds(
             return Ok(Some(reason));
         }
     }
-    for style_path in &styles_paths {
-        if let Some(actual) = find_zip_entry_case_insensitive(&entry_names, style_path)
+    for meta_path in &metadata_paths {
+        if let Some(actual) = find_zip_entry_case_insensitive(&entry_names, meta_path)
             && let Some(reason) = stream_verify_zip_entry(
                 &mut archive,
                 &actual,
@@ -927,17 +940,25 @@ fn read_and_verify_zip_entry(
     total_uncompressed: &mut u64,
     verified_entries: &mut HashSet<String>,
     cancel: &AtomicBool,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<Result<Vec<u8>, SpreadsheetInvalidReason>> {
     verified_entries.insert(name.to_owned());
     let mut entry = match archive.by_name(name) {
         Ok(entry) => entry,
+        Err(zip::result::ZipError::UnsupportedArchive(msg))
+            if msg.to_ascii_lowercase().contains("password") =>
+        {
+            return Ok(Err(SpreadsheetInvalidReason::PasswordProtected));
+        }
         Err(_) => {
             interrupted(cancel)?;
-            return Ok(None);
+            return Ok(Err(SpreadsheetInvalidReason::Corrupted));
         }
     };
-    if entry.encrypted() || entry.size() > max_entry_bytes {
-        return Ok(None);
+    if entry.encrypted() {
+        return Ok(Err(SpreadsheetInvalidReason::PasswordProtected));
+    }
+    if entry.size() > max_entry_bytes {
+        return Ok(Err(SpreadsheetInvalidReason::UnsafeArchive));
     }
     let mut out = Vec::with_capacity((entry.size() as usize).min(64 * 1024));
     let mut scratch = [0_u8; 8192];
@@ -947,7 +968,7 @@ fn read_and_verify_zip_entry(
             Ok(n) => n,
             Err(_) => {
                 interrupted(cancel)?;
-                return Ok(None);
+                return Ok(Err(SpreadsheetInvalidReason::Corrupted));
             }
         };
         if count == 0 {
@@ -956,11 +977,11 @@ fn read_and_verify_zip_entry(
         let next_len = (out.len() as u64).saturating_add(count as u64);
         *total_uncompressed = total_uncompressed.saturating_add(count as u64);
         if next_len > max_entry_bytes || *total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
-            return Ok(None);
+            return Ok(Err(SpreadsheetInvalidReason::UnsafeArchive));
         }
         out.extend_from_slice(&scratch[..count]);
     }
-    Ok(Some(out))
+    Ok(Ok(out))
 }
 
 fn find_zip_entry_case_insensitive(entries: &[String], wanted: &str) -> Option<String> {
@@ -999,12 +1020,17 @@ fn normalize_zip_path(base_dir: &str, target: &str) -> String {
 }
 
 fn parse_rels_for_office_document(xml: &[u8]) -> Option<String> {
+    // Match calamine::Xlsx::read_package_relationships by taking the last matching officeDocument target.
+    let mut last_target = None;
     for (_, rel_type, target) in parse_ooxml_relationships(xml) {
-        if rel_type.to_ascii_lowercase().contains("officedocument") {
-            return Some(target);
+        if rel_type
+            .to_ascii_lowercase()
+            .ends_with("/relationships/officedocument")
+        {
+            last_target = Some(target);
         }
     }
-    None
+    last_target
 }
 
 fn parse_ooxml_relationships(xml: &[u8]) -> Vec<(String, String, String)> {
