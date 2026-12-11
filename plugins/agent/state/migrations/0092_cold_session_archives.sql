@@ -23,7 +23,6 @@ CREATE TABLE agent_session_archives (
     archived_at_ms INTEGER NOT NULL CHECK(archived_at_ms >= 0),
     last_activity_ms INTEGER NOT NULL CHECK(last_activity_ms >= 0),
     fact_count INTEGER NOT NULL CHECK(fact_count >= 0),
-    pruned_trace_facts INTEGER NOT NULL DEFAULT 0 CHECK(pruned_trace_facts >= 0),
     pruned_blob_bytes INTEGER NOT NULL DEFAULT 0 CHECK(pruned_blob_bytes >= 0),
     pruned_checked_min_blob_bytes INTEGER CHECK(pruned_checked_min_blob_bytes IS NULL OR pruned_checked_min_blob_bytes >= 0),
     uncompressed_bytes INTEGER NOT NULL CHECK(uncompressed_bytes >= 0),

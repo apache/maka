@@ -3298,7 +3298,7 @@ fn head(
         MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => c.query_row(
             "SELECT prefix_digest FROM agent_session_history WHERE owner=? AND session=? AND sequence=?",
             params![owner, spec.session_id, number(sequence)?],
-            |r| crate::session_history::read_prefix_digest(r, 0),
+            |r| r.get::<_, String>(0),
         )?,
     };
     c.execute(

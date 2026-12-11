@@ -241,7 +241,7 @@ impl Query for SessionTableCounts {
         )?;
         let archived = is_archived_sync(c, &self.0, &self.1)?;
         let pruned: i64 = c.query_row(
-            "SELECT COALESCE(MAX(pruned_trace_facts), 0) FROM agent_session_archives WHERE owner=?1 AND session=?2",
+            "SELECT COALESCE(MAX(pruned_blob_bytes), 0) FROM agent_session_archives WHERE owner=?1 AND session=?2",
             rusqlite::params![self.0, self.1],
             |r| r.get(0),
         )?;
@@ -464,7 +464,7 @@ async fn append_completed_attempt_with_first_token(
 }
 
 #[tokio::test]
-async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
+async fn tier2_preserves_canonical_facts_and_diagnostics_bootstrap_across_freeze_and_thaw() {
     let fx = Fixture::open().await;
     let session = "sess-stale-tier2";
     let t0 = 1_700_000_000_000u64;
@@ -473,7 +473,6 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
     assert_eq!(head.revision, 9);
 
     let data = fx.root.data_writer().unwrap();
-    // Populate agent_diagnostic_coverage at revision 9 before freeze.
     let diag_before = maka_agent_state::diagnostics::DiagnosticsStore::new(
         data.clone(),
         fx.owner.clone(),
@@ -496,34 +495,38 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
         prune_min_blob_bytes: 4096,
     };
 
+    // Session has no oversized tool outputs: freezes cleanly, marks checked at 4096, and does not
+    // delete canonical facts or re-queue itself on subsequent sweeps.
     let sweep = apply_storage_lifecycle(&data, policy, now_ms, false, None)
         .await
         .unwrap();
     assert_eq!(sweep.frozen_sessions, 1);
-    assert_eq!(sweep.pruned_sessions, 1);
-    assert_eq!(sweep.pruned_trace_facts, 1);
+    assert_eq!(sweep.pruned_sessions, 0);
+
+    let second = apply_storage_lifecycle(&data, policy, now_ms, true, None)
+        .await
+        .unwrap();
+    assert_eq!(second.eligible_to_prune, 0);
 
     // Owner startup diagnostics bootstrap must succeed without thawing cold-archived sessions.
     fx.store.ensure_diagnostics(fx.owner.clone()).await.unwrap();
 
     let owner_json = serde_json::to_string(&fx.owner).unwrap();
-    let (facts, hist, archived, pruned) = data
+    let (facts, hist, archived, pruned_bytes) = data
         .query(SessionTableCounts(owner_json.clone(), session.into()))
         .await
         .unwrap();
     assert_eq!(facts, 0);
     assert_eq!(hist, 0);
     assert!(archived);
-    assert_eq!(pruned, 1);
+    assert_eq!(pruned_bytes, 0);
 
-    // Thaw verifies remapped diagnostic_coverage FK (rev 9 -> 8), re-chained prefix_digest,
-    // contiguous revisions (1..=8), preserved BudgetCharged tokens (view_at), and attempts (find_run).
+    // Thaw restores all 9 canonical facts/revisions, diagnostic_coverage, tokens, and attempts.
     let cut = history.capture().await.unwrap();
     let page = history.page(&cut, 0, 100).await.unwrap();
-    assert_eq!(page.items.len(), 8);
+    assert_eq!(page.items.len(), 9);
     for (idx, item) in page.items.iter().enumerate() {
         assert_eq!(item.recorded.revision, (idx + 1) as u64);
-        assert_ne!(item.recorded.fact.kind(), "model_first_token_observed");
     }
     let view_after = history.view_at(&cut, run).await.unwrap();
     assert_eq!(view_after.tokens, 321);
@@ -535,7 +538,7 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
     let diag_head_after = diag_before.head().await.unwrap();
     assert_eq!(diag_head_after.through, diag_head_before.through);
 
-    // Admitting a new run on a previously pruned & thawed session works seamlessly.
+    // Admitting a new run on a previously archived & thawed session works seamlessly.
     let (_run2, head2, claim2) = fx.admit_at(session, now_ms + 1000).await;
     fx.store
         .append(
@@ -554,7 +557,7 @@ async fn tier2_stale_trace_pruning_rechains_prefix_digest_and_thaws_validly() {
         .unwrap();
     let cut2 = history.capture().await.unwrap();
     let page2 = history.page(&cut2, 0, 100).await.unwrap();
-    assert_eq!(page2.items.len(), 10);
+    assert_eq!(page2.items.len(), 11);
 }
 
 #[tokio::test]

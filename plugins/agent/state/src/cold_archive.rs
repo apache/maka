@@ -40,7 +40,7 @@ use maka_event_log::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const ARCHIVE_MAGIC: &[u8; 4] = b"MKSA";
 const ARCHIVE_FORMAT_VERSION: u32 = 1;
@@ -48,10 +48,6 @@ const SOLID_ZSTD_LEVEL: i32 = 9;
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 const MS_PER_DAY: u64 = 86_400_000;
 const DEFAULT_SWEEP_MAX_SESSIONS: usize = 64;
-
-// Only strictly informational telemetry facts whose removal leaves fold::RunView replay
-// and live continuation 100% state-machine equivalent.
-const PRUNABLE_TRACE_KINDS: &[&str] = &["model_first_token_observed"];
 
 const TOOL_OUTPUT_KINDS: &[&str] = &["local_tool_returned", "host_tool_result_recorded"];
 
@@ -63,7 +59,6 @@ pub struct LifecycleSweepReport {
     pub eligible_to_prune: u64,
     pub frozen_sessions: u64,
     pub pruned_sessions: u64,
-    pub pruned_trace_facts: u64,
     pub pruned_blob_bytes: u64,
     pub archived_uncompressed_bytes: u64,
     pub archived_compressed_bytes: u64,
@@ -86,7 +81,6 @@ pub enum FreezeOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PruneOutcome {
     Pruned {
-        pruned_trace_facts: u64,
         pruned_blob_bytes: u64,
         before_compressed_bytes: u64,
         after_compressed_bytes: u64,
@@ -1293,9 +1287,9 @@ fn commit_freeze_in_tx(
     c.prepare_cached(
         "INSERT INTO agent_session_archives(
              namespace_id, owner, session, format_version, archived_at_ms, last_activity_ms,
-             fact_count, pruned_trace_facts, pruned_blob_bytes, uncompressed_bytes,
+             fact_count, pruned_blob_bytes, uncompressed_bytes,
              compressed_bytes, tail_sequence, tail_prefix_digest, payload
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,0,0,?8,?9,?10,?11,?12)",
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9,?10,?11,?12)",
     )?
     .execute(params![
         ns_id,
@@ -1739,7 +1733,6 @@ pub(crate) fn ensure_thawed_in_tx(
 struct ArchiveVersion {
     tail_sequence: i64,
     tail_prefix_digest: Vec<u8>,
-    pruned_trace_facts: i64,
     pruned_blob_bytes: i64,
     pruned_checked_min_blob_bytes: Option<i64>,
 }
@@ -1753,7 +1746,7 @@ impl Query for ReadArchivePayload {
     type Output = Option<(i64, ArchiveVersion, Vec<u8>)>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         Ok(c.prepare_cached(
-            "SELECT namespace_id, tail_sequence, tail_prefix_digest, pruned_trace_facts,
+            "SELECT namespace_id, tail_sequence, tail_prefix_digest,
                     pruned_blob_bytes, pruned_checked_min_blob_bytes, payload
              FROM agent_session_archives WHERE owner=?1 AND session=?2",
         )?
@@ -1763,11 +1756,10 @@ impl Query for ReadArchivePayload {
                 ArchiveVersion {
                     tail_sequence: r.get(1)?,
                     tail_prefix_digest: r.get(2)?,
-                    pruned_trace_facts: r.get(3)?,
-                    pruned_blob_bytes: r.get(4)?,
-                    pruned_checked_min_blob_bytes: r.get(5)?,
+                    pruned_blob_bytes: r.get(3)?,
+                    pruned_checked_min_blob_bytes: r.get(4)?,
                 },
-                r.get(6)?,
+                r.get(5)?,
             ))
         })
         .optional()?)
@@ -1795,7 +1787,7 @@ impl Statement for CommitThaw {
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let cur: Option<ArchiveVersion> = c
             .prepare_cached(
-                "SELECT tail_sequence, tail_prefix_digest, pruned_trace_facts,
+                "SELECT tail_sequence, tail_prefix_digest,
                         pruned_blob_bytes, pruned_checked_min_blob_bytes
                  FROM agent_session_archives WHERE namespace_id=?1 AND owner=?2 AND session=?3",
             )?
@@ -1803,9 +1795,8 @@ impl Statement for CommitThaw {
                 Ok(ArchiveVersion {
                     tail_sequence: r.get(0)?,
                     tail_prefix_digest: r.get(1)?,
-                    pruned_trace_facts: r.get(2)?,
-                    pruned_blob_bytes: r.get(3)?,
-                    pruned_checked_min_blob_bytes: r.get(4)?,
+                    pruned_blob_bytes: r.get(2)?,
+                    pruned_checked_min_blob_bytes: r.get(3)?,
                 })
             })
             .optional()?;
@@ -1991,87 +1982,49 @@ fn prune_tool_return_json(bytes: &[u8], min_blob_bytes: u64) -> Option<Vec<u8>> 
 
 struct PrunedArchiveResult {
     archive: DecodedArchive,
-    pruned_trace_facts: u64,
     pruned_blob_bytes: u64,
-    tail_sequence: i64,
     tail_prefix_digest: [u8; 32],
-    tail_prefix_digest_str: String,
-    surviving_history: Vec<(i64, String)>,
-    run_revisions: Vec<(String, i64)>,
+    history_digests: Vec<(i64, String)>,
 }
 
-/// Tier 2: strips intermediate execution trace facts & oversized tool-output blobs from a
-/// decoded cold archive, renumbers surviving run revisions contiguously (1..=K), and re-chains
-/// `prefix_digest` deterministically so thawing remains 100% invariant-valid.
+/// Tier 2: shortens oversized leaf text inside stale non-artifact `ToolReturn` blobs,
+/// propagates updated `ContentRef` digests across `ToolResultAccepted` envelopes, tool facts,
+/// and `agent_tools` projections, and re-chains `prefix_digest` without deleting any
+/// canonical facts or renumbering revisions.
 fn prune_decoded_archive(
     mut archive: DecodedArchive,
     min_blob_bytes: u64,
 ) -> Result<Option<PrunedArchiveResult>, StoreError> {
-    let original_fact_count = archive.meta.facts.len();
-    if original_fact_count == 0 {
+    if archive.meta.facts.is_empty() {
         return Ok(None);
     }
 
-    // Protect any fact referenced by durable artifact bindings, continuations, snapshots, or steering.
-    let mut protected_fact_ids: HashSet<String> = HashSet::new();
-    let mut protected_source_digests: HashSet<String> = HashSet::new();
-    for b in &archive.meta.artifact_run_bindings {
-        protected_fact_ids.insert(b.fact.clone());
-        protected_source_digests.insert(b.source_digest.clone());
-    }
-    for cs in &archive.meta.continuation_successors {
-        protected_fact_ids.insert(cs.admission.clone());
-    }
-    for sa in &archive.meta.snapshot_adoptions {
-        protected_fact_ids.insert(sa.fact.clone());
-    }
-    for es in &archive.meta.external_steering {
-        protected_fact_ids.insert(es.prepared_fact.clone());
-        if let Some(adm) = &es.admitted_fact {
-            protected_fact_ids.insert(adm.clone());
-        }
-    }
+    let protected_source_digests: HashSet<String> = archive
+        .meta
+        .artifact_run_bindings
+        .iter()
+        .map(|b| b.source_digest.clone())
+        .collect();
 
-    let mut kept_history = Vec::with_capacity(archive.meta.history.len());
-    let mut kept_sequences = HashSet::new();
     let mut tool_output_sequences = HashSet::new();
     let mut tool_accepted_sequences = HashSet::new();
-    let mut pruned_trace_facts = 0u64;
-
-    for h in archive.meta.history {
-        let is_prunable = PRUNABLE_TRACE_KINDS.contains(&h.kind.as_str())
-            && !protected_fact_ids.contains(&h.fact_id)
-            && h.opening_message == 0;
-        if is_prunable {
-            pruned_trace_facts += 1;
-            continue;
-        }
+    for h in &archive.meta.history {
         if TOOL_OUTPUT_KINDS.contains(&h.kind.as_str()) {
             tool_output_sequences.insert(h.sequence);
         } else if h.kind == "tool_result_accepted" {
             tool_accepted_sequences.insert(h.sequence);
         }
-        kept_sequences.insert(h.sequence);
-        kept_history.push(h);
     }
 
-    // Collect oversized ToolReturn JSON blobs referenced by surviving tool-output facts
-    // and shorten only oversized leaf string values inside ToolReturn.body while preserving
-    // schemaVersion, artifacts, and JSON structure.
-    let mut fact_body_blobs: HashSet<u32> = HashSet::new();
-    for f in &archive.meta.facts {
-        if kept_sequences.contains(&f.sequence) {
-            fact_body_blobs.insert(f.body_blob);
-        }
-    }
+    let fact_body_blobs: HashSet<u32> = archive.meta.facts.iter().map(|f| f.body_blob).collect();
     let mut tool_blob_replacements: HashMap<u32, (String, i64, Vec<u8>, String)> = HashMap::new();
     let mut pruned_blob_bytes = 0u64;
 
     for r in &archive.meta.history_content_refs {
-        if !tool_output_sequences.contains(&r.first_sequence) {
-            continue;
-        }
-        if fact_body_blobs.contains(&r.blob) || tool_blob_replacements.contains_key(&r.blob) {
+        if !tool_output_sequences.contains(&r.first_sequence)
+            || fact_body_blobs.contains(&r.blob)
+            || tool_blob_replacements.contains_key(&r.blob)
+        {
             continue;
         }
         let Some(blob) = archive.blobs.get(r.blob as usize) else {
@@ -2096,13 +2049,12 @@ fn prune_decoded_archive(
         );
     }
 
-    if pruned_trace_facts == 0 && tool_blob_replacements.is_empty() {
+    if tool_blob_replacements.is_empty() {
         return Ok(None);
     }
 
-    // Two-hop propagation: rewrite any non-fact JSON envelope blobs (e.g. ToolResultAccepted
-    // envelopes) that reference a pruned ToolReturn digest, collecting their updated digests
-    // so surviving facts referencing either layer stay consistent.
+    // Two-hop propagation: update non-fact JSON envelopes (e.g. ToolResultAccepted),
+    // affected tool facts, and agent_tools projections to reference the shortened ToolReturn.
     let mut all_ref_rewrites: Vec<(String, i64, String, i64)> = tool_blob_replacements
         .values()
         .map(|(old_d, old_b, new_bytes, new_d)| {
@@ -2110,105 +2062,73 @@ fn prune_decoded_archive(
         })
         .collect();
 
-    if !tool_blob_replacements.is_empty() {
-        let mut envelope_rewrites: Vec<(usize, String, Vec<u8>, String, i64)> = Vec::new();
-        for (idx, blob) in archive.blobs.iter().enumerate() {
-            let local_id = idx as u32;
-            if fact_body_blobs.contains(&local_id) || tool_blob_replacements.contains_key(&local_id)
-            {
-                continue;
-            }
-            if !blob.bytes.starts_with(b"{") {
-                continue;
-            }
-            let Ok(mut doc) = serde_json::from_slice::<Value>(&blob.bytes) else {
-                continue;
-            };
-            let mut mutated = false;
-            for (old_digest, old_bytes, new_digest, new_bytes) in &all_ref_rewrites {
-                mutated |= replace_content_ref_in_value(
-                    &mut doc, old_digest, *old_bytes, new_digest, *new_bytes,
-                );
-            }
-            if mutated {
-                let new_env = serde_json::to_vec(&doc)?;
-                let new_sha = content_digest(&new_env);
-                envelope_rewrites.push((
-                    idx,
-                    new_sha,
-                    new_env,
-                    blob.sha256.clone(),
-                    blob.bytes.len() as i64,
-                ));
-            }
-        }
-        for (idx, new_sha, new_env, old_sha, old_len) in envelope_rewrites {
-            let new_len = new_env.len() as i64;
-            archive.blobs[idx].sha256 = new_sha.clone();
-            archive.blobs[idx].bytes = new_env;
-            all_ref_rewrites.push((old_sha, old_len, new_sha, new_len));
-        }
-    }
-
-    // Filter surviving facts and renumber revisions contiguously (1..=K) per run.
-    let mut kept_facts = Vec::with_capacity(kept_sequences.len());
-    let mut rev_map: HashMap<(String, i64), i64> = HashMap::new();
-    let mut next_rev_by_run: BTreeMap<String, i64> = BTreeMap::new();
-
-    for mut f in archive.meta.facts {
-        if !kept_sequences.contains(&f.sequence) {
-            if let Some(blob) = archive.blobs.get(f.body_blob as usize) {
-                pruned_blob_bytes = pruned_blob_bytes.saturating_add(blob.bytes.len() as u64);
-            }
+    let mut envelope_rewrites: Vec<(usize, String, Vec<u8>, String, i64)> = Vec::new();
+    for (idx, blob) in archive.blobs.iter().enumerate() {
+        let local_id = idx as u32;
+        if fact_body_blobs.contains(&local_id)
+            || tool_blob_replacements.contains_key(&local_id)
+            || !blob.bytes.starts_with(b"{")
+        {
             continue;
         }
-        let entry = next_rev_by_run.entry(f.run.clone()).or_insert(0);
-        *entry += 1;
-        let new_rev = *entry;
-        let old_rev = f.revision;
-        rev_map.insert((f.run.clone(), old_rev), new_rev);
-
-        let needs_body_rewrite = new_rev != old_rev
-            || (!all_ref_rewrites.is_empty()
-                && (tool_output_sequences.contains(&f.sequence)
-                    || tool_accepted_sequences.contains(&f.sequence)));
-        if needs_body_rewrite {
-            let blob = archive
-                .blobs
-                .get(f.body_blob as usize)
-                .ok_or_else(|| invalid("missing fact body blob during trace prune"))?;
-            let mut doc: Value = serde_json::from_slice(&blob.bytes)?;
-            let mut mutated = false;
-            if new_rev != old_rev
-                && let Some(obj) = doc.as_object_mut()
-            {
-                obj.insert("revision".into(), Value::from(new_rev));
-                mutated = true;
-            }
-            if !all_ref_rewrites.is_empty() {
-                for (old_digest, old_bytes, new_digest, new_bytes) in &all_ref_rewrites {
-                    mutated |= replace_content_ref_in_value(
-                        &mut doc, old_digest, *old_bytes, new_digest, *new_bytes,
-                    );
-                }
-            }
-            if mutated {
-                let new_body = serde_json::to_vec(&doc)?;
-                let new_sha = content_digest(&new_body);
-                let new_local = u32::try_from(archive.blobs.len())
-                    .map_err(|_| invalid("blob table overflow"))?;
-                archive.blobs.push(ArchiveBlob {
-                    sha256: new_sha,
-                    bytes: new_body,
-                });
-                f.body_blob = new_local;
-            }
+        let Ok(mut doc) = serde_json::from_slice::<Value>(&blob.bytes) else {
+            continue;
+        };
+        let mut mutated = false;
+        for (old_digest, old_bytes, new_digest, new_bytes) in &all_ref_rewrites {
+            mutated |= replace_content_ref_in_value(
+                &mut doc, old_digest, *old_bytes, new_digest, *new_bytes,
+            );
         }
-        f.revision = new_rev;
-        kept_facts.push(f);
+        if mutated {
+            let new_env = serde_json::to_vec(&doc)?;
+            let new_sha = content_digest(&new_env);
+            envelope_rewrites.push((
+                idx,
+                new_sha,
+                new_env,
+                blob.sha256.clone(),
+                blob.bytes.len() as i64,
+            ));
+        }
+    }
+    for (idx, new_sha, new_env, old_sha, old_len) in envelope_rewrites {
+        let new_len = new_env.len() as i64;
+        archive.blobs[idx].sha256 = new_sha.clone();
+        archive.blobs[idx].bytes = new_env;
+        all_ref_rewrites.push((old_sha, old_len, new_sha, new_len));
     }
 
-    // Apply pruned ToolReturn JSON bytes for replaced oversized tool-output blobs.
+    for f in &mut archive.meta.facts {
+        if !tool_output_sequences.contains(&f.sequence)
+            && !tool_accepted_sequences.contains(&f.sequence)
+        {
+            continue;
+        }
+        let blob = archive
+            .blobs
+            .get(f.body_blob as usize)
+            .ok_or_else(|| invalid("missing fact body blob during tool output prune"))?;
+        let mut doc: Value = serde_json::from_slice(&blob.bytes)?;
+        let mut mutated = false;
+        for (old_digest, old_bytes, new_digest, new_bytes) in &all_ref_rewrites {
+            mutated |= replace_content_ref_in_value(
+                &mut doc, old_digest, *old_bytes, new_digest, *new_bytes,
+            );
+        }
+        if mutated {
+            let new_body = serde_json::to_vec(&doc)?;
+            let new_sha = content_digest(&new_body);
+            let new_local =
+                u32::try_from(archive.blobs.len()).map_err(|_| invalid("blob table overflow"))?;
+            archive.blobs.push(ArchiveBlob {
+                sha256: new_sha,
+                bytes: new_body,
+            });
+            f.body_blob = new_local;
+        }
+    }
+
     for (&local_id, (_, _, new_bytes, new_digest)) in &tool_blob_replacements {
         if let Some(slot) = archive.blobs.get_mut(local_id as usize) {
             slot.sha256 = new_digest.clone();
@@ -2216,116 +2136,47 @@ fn prune_decoded_archive(
         }
     }
 
-    // Recompute deterministic prefix_digest chain over surviving history rows.
+    for tool in &mut archive.meta.tools {
+        let mut doc: Value = serde_json::from_str(&tool.body)?;
+        let mut mutated = false;
+        for (old_digest, old_bytes, new_digest, new_bytes) in &all_ref_rewrites {
+            mutated |= replace_content_ref_in_value(
+                &mut doc, old_digest, *old_bytes, new_digest, *new_bytes,
+            );
+        }
+        if mutated {
+            tool.body = serde_json::to_string(&doc)?;
+        }
+    }
+
+    // Recompute deterministic prefix_digest chain over unchanged history sequences.
     let owner_val: RunOwner = serde_json::from_str(&archive.meta.owner)?;
-    let fact_sha_by_seq: HashMap<i64, String> = kept_facts
+    let fact_sha_by_seq: HashMap<i64, String> = archive
+        .meta
+        .facts
         .iter()
         .map(|f| {
-            let sha = archive.blobs[f.body_blob as usize].sha256.clone();
-            (f.sequence, sha)
+            (
+                f.sequence,
+                archive.blobs[f.body_blob as usize].sha256.clone(),
+            )
         })
         .collect();
     let mut prefix = prefix_seed(&owner_val, &archive.meta.session)?;
-    for h in &mut kept_history {
+    for h in &mut archive.meta.history {
         let sha = fact_sha_by_seq
             .get(&h.sequence)
-            .ok_or_else(|| invalid("surviving history row missing fact body"))?;
+            .ok_or_else(|| invalid("history row missing fact body"))?;
         prefix = prefix_chain(&prefix, u64::try_from(h.sequence).unwrap_or(0), sha)?;
         h.prefix_digest = prefix.clone();
     }
 
-    let Some(last_hist) = kept_history.last() else {
+    let Some(last_hist) = archive.meta.history.last() else {
         return Ok(None);
     };
-    let tail_sequence = last_hist.sequence;
-    let tail_prefix_digest_str = last_hist.prefix_digest.clone();
-    let tail_prefix_digest = encode_prefix_digest(&tail_prefix_digest_str)?;
+    let tail_prefix_digest = encode_prefix_digest(&last_hist.prefix_digest)?;
 
-    // Drop stale execution working caches and prune references to deleted trace facts.
-    let kept_fact_ids: HashSet<String> = kept_facts.iter().map(|f| f.id.clone()).collect();
-    archive.meta.facts = kept_facts;
-    archive.meta.history = kept_history;
-    archive
-        .meta
-        .history_content_refs
-        .retain(|r| kept_sequences.contains(&r.first_sequence));
-
-    archive
-        .meta
-        .model_items
-        .retain(|m| kept_fact_ids.contains(&m.fact_id));
-    archive.meta.answer_parts.retain_mut(|p| {
-        if let Some(&new_rev) = rev_map.get(&(p.run.clone(), p.revision)) {
-            p.revision = new_rev;
-            true
-        } else {
-            false
-        }
-    });
-    archive.meta.external_publications.retain_mut(|p| {
-        if let Some(&new_rev) = rev_map.get(&(p.run.clone(), p.revision)) {
-            p.revision = new_rev;
-            true
-        } else {
-            false
-        }
-    });
-    archive.meta.external_publication_items.retain_mut(|p| {
-        if let Some(&new_rev) = rev_map.get(&(p.run.clone(), p.revision)) {
-            p.revision = new_rev;
-            true
-        } else {
-            false
-        }
-    });
-    archive.meta.artifact_run_bindings.retain_mut(|b| {
-        if let Some(&new_rev) = rev_map.get(&(b.run.clone(), b.revision)) {
-            b.revision = new_rev;
-            true
-        } else {
-            false
-        }
-    });
-    archive.meta.external_effects.retain_mut(|e| {
-        if let Some(&new_rev) = rev_map.get(&(e.run.clone(), e.revision)) {
-            e.revision = new_rev;
-            true
-        } else {
-            false
-        }
-    });
-    archive.meta.diagnostic_coverage.retain_mut(|cov| {
-        let latest_covered = archive
-            .meta
-            .facts
-            .iter()
-            .filter(|f| f.run == cov.run && f.sequence <= cov.sequence)
-            .max_by_key(|f| f.sequence);
-        if let Some(f) = latest_covered {
-            cov.revision = f.revision;
-            cov.sequence = f.sequence;
-            true
-        } else {
-            false
-        }
-    });
-    if !all_ref_rewrites.is_empty() {
-        for tool in &mut archive.meta.tools {
-            let mut doc: Value = serde_json::from_str(&tool.body)?;
-            let mut mutated = false;
-            for (old_digest, old_bytes, new_digest, new_bytes) in &all_ref_rewrites {
-                mutated |= replace_content_ref_in_value(
-                    &mut doc, old_digest, *old_bytes, new_digest, *new_bytes,
-                );
-            }
-            if mutated {
-                tool.body = serde_json::to_string(&doc)?;
-            }
-        }
-    }
-
-    // Rebuild content_pins strictly from surviving references and compact the blob table so
-    // pruned trace blobs are completely dropped from the archive.
+    // Compact blob table so superseded fact body blobs are dropped from the archive.
     let mut live_blobs: BTreeSet<u32> = BTreeSet::new();
     for f in &archive.meta.facts {
         live_blobs.insert(f.body_blob);
@@ -2346,14 +2197,6 @@ fn prune_decoded_archive(
         .meta
         .content_pins
         .retain(|p| live_blobs.contains(&p.blob));
-
-    // Count bytes of blobs exclusively dropped because their owning trace facts were removed.
-    for (idx, blob) in archive.blobs.iter().enumerate() {
-        let local = idx as u32;
-        if !live_blobs.contains(&local) {
-            pruned_blob_bytes = pruned_blob_bytes.saturating_add(blob.bytes.len() as u64);
-        }
-    }
 
     let mut old_to_new: HashMap<u32, u32> = HashMap::with_capacity(live_blobs.len());
     let mut new_blobs = Vec::with_capacity(live_blobs.len());
@@ -2387,23 +2230,18 @@ fn prune_decoded_archive(
         es.descriptor_blob = old_to_new[&es.descriptor_blob];
     }
 
-    let surviving_history: Vec<(i64, String)> = archive
+    let history_digests: Vec<(i64, String)> = archive
         .meta
         .history
         .iter()
         .map(|h| (h.sequence, h.prefix_digest.clone()))
         .collect();
-    let run_revisions: Vec<(String, i64)> = next_rev_by_run.into_iter().collect();
 
     Ok(Some(PrunedArchiveResult {
         archive,
-        pruned_trace_facts,
         pruned_blob_bytes,
-        tail_sequence,
         tail_prefix_digest,
-        tail_prefix_digest_str,
-        surviving_history,
-        run_revisions,
+        history_digests,
     }))
 }
 
@@ -2415,7 +2253,7 @@ pub fn prune_archive_traces_sync(
 ) -> Result<PruneOutcome, StoreError> {
     let row: Option<(i64, ArchiveVersion, i64, Vec<u8>)> = c
         .prepare_cached(
-            "SELECT namespace_id, tail_sequence, tail_prefix_digest, pruned_trace_facts,
+            "SELECT namespace_id, tail_sequence, tail_prefix_digest,
                     pruned_blob_bytes, pruned_checked_min_blob_bytes, compressed_bytes, payload
              FROM agent_session_archives WHERE owner=?1 AND session=?2",
         )?
@@ -2425,12 +2263,11 @@ pub fn prune_archive_traces_sync(
                 ArchiveVersion {
                     tail_sequence: r.get(1)?,
                     tail_prefix_digest: r.get(2)?,
-                    pruned_trace_facts: r.get(3)?,
-                    pruned_blob_bytes: r.get(4)?,
-                    pruned_checked_min_blob_bytes: r.get(5)?,
+                    pruned_blob_bytes: r.get(3)?,
+                    pruned_checked_min_blob_bytes: r.get(4)?,
                 },
+                r.get(5)?,
                 r.get(6)?,
-                r.get(7)?,
             ))
         })
         .optional()?;
@@ -2446,12 +2283,12 @@ pub fn prune_archive_traces_sync(
     }
     let decoded = decode_archive(&payload)?;
     let Some(pruned) = prune_decoded_archive(decoded, min_blob_bytes)? else {
-        mark_prune_checked_in_tx(c, ns_id, &expected, min_blob_i64)?;
-        return Ok(PruneOutcome::NoOp);
+        let (_, slimmed_recall) = mark_prune_checked_in_tx(c, ns_id, &expected, min_blob_i64)?;
+        return Ok(recall_only_prune_outcome(slimmed_recall, before_compressed));
     };
     let Some(encoded) = encode_archive(&pruned.archive)? else {
-        mark_prune_checked_in_tx(c, ns_id, &expected, min_blob_i64)?;
-        return Ok(PruneOutcome::NoOp);
+        let (_, slimmed_recall) = mark_prune_checked_in_tx(c, ns_id, &expected, min_blob_i64)?;
+        return Ok(recall_only_prune_outcome(slimmed_recall, before_compressed));
     };
     commit_prune_in_tx(
         c,
@@ -2466,12 +2303,25 @@ pub fn prune_archive_traces_sync(
     )
 }
 
+fn recall_only_prune_outcome(slimmed_recall: u64, before_compressed: i64) -> PruneOutcome {
+    if slimmed_recall > 0 {
+        let bytes = u64::try_from(before_compressed).unwrap_or(0);
+        PruneOutcome::Pruned {
+            pruned_blob_bytes: 0,
+            before_compressed_bytes: bytes,
+            after_compressed_bytes: bytes,
+        }
+    } else {
+        PruneOutcome::NoOp
+    }
+}
+
 fn mark_prune_checked_in_tx(
     c: &Connection,
     ns_id: i64,
     expected: &ArchiveVersion,
     min_blob_i64: i64,
-) -> Result<bool, StoreError> {
+) -> Result<(bool, u64), StoreError> {
     let changed = c
         .prepare_cached(
             "UPDATE agent_session_archives
@@ -2482,21 +2332,21 @@ fn mark_prune_checked_in_tx(
              WHERE namespace_id = ?1
                AND tail_sequence = ?3
                AND tail_prefix_digest = ?4
-               AND pruned_trace_facts = ?5
-               AND pruned_blob_bytes = ?6",
+               AND pruned_blob_bytes = ?5",
         )?
         .execute(params![
             ns_id,
             min_blob_i64,
             expected.tail_sequence,
             expected.tail_prefix_digest.as_slice(),
-            expected.pruned_trace_facts,
             expected.pruned_blob_bytes,
         ])?;
-    if changed > 0 {
-        let _ = crate::recall::blocks::slim_namespace_for_stale_archive(c, ns_id)?;
-    }
-    Ok(changed > 0)
+    let slimmed = if changed > 0 {
+        crate::recall::blocks::slim_namespace_for_stale_archive(c, ns_id)?
+    } else {
+        0
+    };
+    Ok((changed > 0, slimmed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2513,7 +2363,7 @@ fn commit_prune_in_tx(
 ) -> Result<PruneOutcome, StoreError> {
     let cur: Option<ArchiveVersion> = c
         .prepare_cached(
-            "SELECT tail_sequence, tail_prefix_digest, pruned_trace_facts,
+            "SELECT tail_sequence, tail_prefix_digest,
                     pruned_blob_bytes, pruned_checked_min_blob_bytes
              FROM agent_session_archives WHERE namespace_id=?1",
         )?
@@ -2521,9 +2371,8 @@ fn commit_prune_in_tx(
             Ok(ArchiveVersion {
                 tail_sequence: r.get(0)?,
                 tail_prefix_digest: r.get(1)?,
-                pruned_trace_facts: r.get(2)?,
-                pruned_blob_bytes: r.get(3)?,
-                pruned_checked_min_blob_bytes: r.get(4)?,
+                pruned_blob_bytes: r.get(2)?,
+                pruned_checked_min_blob_bytes: r.get(3)?,
             })
         })
         .optional()?;
@@ -2540,70 +2389,47 @@ fn commit_prune_in_tx(
         return Ok(PruneOutcome::NoOp);
     }
 
-    let kept_facts = i64::try_from(pruned.archive.meta.facts.len()).unwrap_or(i64::MAX);
     c.prepare_cached(
         "UPDATE agent_session_archives
-         SET fact_count=?2,
-             pruned_trace_facts=pruned_trace_facts + ?3,
-             pruned_blob_bytes=pruned_blob_bytes + ?4,
-             pruned_checked_min_blob_bytes=MIN(COALESCE(pruned_checked_min_blob_bytes, ?5), ?5),
-             uncompressed_bytes=?6,
-             compressed_bytes=?7,
-             tail_sequence=?8,
-             tail_prefix_digest=?9,
-             payload=?10
+         SET pruned_blob_bytes=pruned_blob_bytes + ?2,
+             pruned_checked_min_blob_bytes=MIN(COALESCE(pruned_checked_min_blob_bytes, ?3), ?3),
+             uncompressed_bytes=?4,
+             compressed_bytes=?5,
+             tail_prefix_digest=?6,
+             payload=?7
          WHERE namespace_id=?1",
     )?
     .execute(params![
         ns_id,
-        kept_facts,
-        i64::try_from(pruned.pruned_trace_facts).unwrap_or(i64::MAX),
         i64::try_from(pruned.pruned_blob_bytes).unwrap_or(i64::MAX),
         min_blob_i64,
         encoded.uncompressed_bytes,
         encoded.compressed_bytes,
-        pruned.tail_sequence,
         &pruned.tail_prefix_digest[..],
         &encoded.payload[..],
     ])?;
 
-    for (run, rev) in &pruned.run_revisions {
-        c.prepare_cached("UPDATE agent_runs SET revision=?2 WHERE run=?1")?
-            .execute(params![run, rev])?;
-    }
-
-    // Rebase agent_recall_heads without fast-forwarding past unindexed history:
-    // if Recall was caught up to the pre-prune tail, move it to the pruned tail;
-    // otherwise clamp to the latest surviving sequence <= its previous position.
+    // Refresh agent_recall_heads.digest at its existing sequence (no sequences are ever deleted).
     let existing_head: Option<i64> = c
         .prepare_cached("SELECT sequence FROM agent_recall_heads WHERE owner=?1 AND session=?2")?
         .query_row(params![owner_json, session], |r| r.get(0))
         .optional()?;
-    if let Some(head_seq) = existing_head {
-        let rebased = if head_seq >= expected.tail_sequence {
-            Some((pruned.tail_sequence, pruned.tail_prefix_digest_str.as_str()))
-        } else {
-            pruned
-                .surviving_history
-                .iter()
-                .rev()
-                .find(|(seq, _)| *seq <= head_seq)
-                .map(|(seq, digest)| (*seq, digest.as_str()))
-        };
-        if let Some((new_seq, new_digest)) = rebased {
-            c.prepare_cached(
-                "UPDATE agent_recall_heads
-                 SET sequence=?3, digest=?4
-                 WHERE owner=?1 AND session=?2",
-            )?
-            .execute(params![owner_json, session, new_seq, new_digest])?;
-        }
+    if let Some(head_seq) = existing_head
+        && let Ok(idx) = pruned
+            .history_digests
+            .binary_search_by_key(&head_seq, |(seq, _)| *seq)
+    {
+        c.prepare_cached("UPDATE agent_recall_heads SET digest=?3 WHERE owner=?1 AND session=?2")?
+            .execute(params![
+                owner_json,
+                session,
+                pruned.history_digests[idx].1.as_str()
+            ])?;
     }
 
     let _ = crate::recall::blocks::slim_namespace_for_stale_archive(c, ns_id)?;
 
     Ok(PruneOutcome::Pruned {
-        pruned_trace_facts: pruned.pruned_trace_facts,
         pruned_blob_bytes: pruned.pruned_blob_bytes,
         before_compressed_bytes: u64::try_from(before_compressed).unwrap_or(0),
         after_compressed_bytes: u64::try_from(encoded.compressed_bytes).unwrap_or(0),
@@ -2715,7 +2541,7 @@ impl Query for ReadPruneTarget {
     type Output = Option<(i64, ArchiveVersion, i64, Vec<u8>)>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         Ok(c.prepare_cached(
-            "SELECT namespace_id, tail_sequence, tail_prefix_digest, pruned_trace_facts,
+            "SELECT namespace_id, tail_sequence, tail_prefix_digest,
                     pruned_blob_bytes, pruned_checked_min_blob_bytes, compressed_bytes, payload
              FROM agent_session_archives WHERE owner=?1 AND session=?2",
         )?
@@ -2725,12 +2551,11 @@ impl Query for ReadPruneTarget {
                 ArchiveVersion {
                     tail_sequence: r.get(1)?,
                     tail_prefix_digest: r.get(2)?,
-                    pruned_trace_facts: r.get(3)?,
-                    pruned_blob_bytes: r.get(4)?,
-                    pruned_checked_min_blob_bytes: r.get(5)?,
+                    pruned_blob_bytes: r.get(3)?,
+                    pruned_checked_min_blob_bytes: r.get(4)?,
                 },
+                r.get(5)?,
                 r.get(6)?,
-                r.get(7)?,
             ))
         })
         .optional()?)
@@ -2744,17 +2569,20 @@ struct MarkPruneChecked {
 }
 
 impl Statement for MarkPruneChecked {
-    type Value = ();
-    type Output = ();
+    type Value = u64;
+    type Output = u64;
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let changed = mark_prune_checked_in_tx(c, self.ns_id, &self.expected, self.min_blob_i64)?;
+        let (changed, slimmed) =
+            mark_prune_checked_in_tx(c, self.ns_id, &self.expected, self.min_blob_i64)?;
         Ok(Prepared {
-            value: (),
+            value: slimmed,
             notification: Default::default(),
             changed,
         })
     }
-    fn committed(_: ()) {}
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
     fn isolated_rejection(_: &StoreError) -> bool {
         false
     }
@@ -2839,13 +2667,14 @@ pub async fn prune_archive_traces(
     .await
     .map_err(|e| invalid(format!("cold archive prune task failed: {e}")))??;
     let Some((pruned, encoded)) = work else {
-        data.write(MarkPruneChecked {
-            ns_id,
-            expected,
-            min_blob_i64,
-        })
-        .await?;
-        return Ok(PruneOutcome::NoOp);
+        let slimmed = data
+            .write(MarkPruneChecked {
+                ns_id,
+                expected,
+                min_blob_i64,
+            })
+            .await?;
+        return Ok(recall_only_prune_outcome(slimmed, before_compressed));
     };
     data.write(CommitPrune {
         ns_id,
@@ -3063,14 +2892,10 @@ pub async fn apply_storage_lifecycle(
 
     for (owner, session) in prune_targets {
         if let PruneOutcome::Pruned {
-            pruned_trace_facts,
-            pruned_blob_bytes,
-            ..
+            pruned_blob_bytes, ..
         } = prune_archive_traces(data, owner, session, policy.prune_min_blob_bytes).await?
         {
             report.pruned_sessions += 1;
-            report.pruned_trace_facts =
-                report.pruned_trace_facts.saturating_add(pruned_trace_facts);
             report.pruned_blob_bytes = report.pruned_blob_bytes.saturating_add(pruned_blob_bytes);
         }
     }
