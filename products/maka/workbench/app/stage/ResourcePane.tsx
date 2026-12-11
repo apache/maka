@@ -35,6 +35,7 @@ import { CurrentDiff } from '../CurrentDiff';
 import { CurrentFile } from '../CurrentFile';
 import { createReorderSession, DragGhostOverlay } from '../dragDrop';
 import { RegionEmptyError } from '../Feedback';
+import { PaneSkeleton } from '../Loading';
 import { Icon } from '../Icon';
 import type { ImagePreview } from '../ImageThumbnail';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from '../ImageViewer';
@@ -914,59 +915,63 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             const tabSessionId = current.sessionId;
             return (
               <View style={{ flex: 1, minHeight: 0 }}>
-                {rt.renderStage(current.contribution, {
-                  sessionId: tabSessionId,
-                  workspaceDirectory: resources.directory,
-                  tabKey: current.tabKey,
-                  params: current.params,
-                  active: () => resources.shown() && resources.active() === current.instance,
-                  docked: () => props.docked,
-                  fullscreen: resources.fullscreen,
-                  stage: {
-                    setTabMeta(meta) {
-                      current.meta.set(meta);
-                    },
-                    open(target) {
-                      const tabScope =
-                        tabSessionId !== null
-                          ? ({ kind: 'session', sessionId: tabSessionId } as const)
-                          : ({ kind: 'root' } as const);
-                      if (typeof target === 'string') {
-                        if (resources.openStageUriInScope(target, tabScope)) return true;
-                        if (tabSessionId === null) return false;
-                        void resources.openLink(tabSessionId, target, () => false);
+                {rt.renderStage(
+                  current.contribution,
+                  {
+                    sessionId: tabSessionId,
+                    workspaceDirectory: resources.directory,
+                    tabKey: current.tabKey,
+                    params: current.params,
+                    active: () => resources.shown() && resources.active() === current.instance,
+                    docked: () => props.docked,
+                    fullscreen: resources.fullscreen,
+                    stage: {
+                      setTabMeta(meta) {
+                        current.meta.set(meta);
+                      },
+                      open(target) {
+                        const tabScope =
+                          tabSessionId !== null
+                            ? ({ kind: 'session', sessionId: tabSessionId } as const)
+                            : ({ kind: 'root' } as const);
+                        if (typeof target === 'string') {
+                          if (resources.openStageUriInScope(target, tabScope)) return true;
+                          if (tabSessionId === null) return false;
+                          void resources.openLink(tabSessionId, target, () => false);
+                          return true;
+                        }
+                        return resources.openStageRouteInScope(target, tabScope);
+                      },
+                      openRawFile(fileTarget) {
+                        if (tabSessionId === null || !fileTarget || typeof fileTarget !== 'object')
+                          return false;
+                        resources.openFileRaw(
+                          { ...(fileTarget as WorkspaceFileTarget), rawSource: true },
+                          undefined,
+                          tabSessionId,
+                        );
                         return true;
-                      }
-                      return resources.openStageRouteInScope(target, tabScope);
-                    },
-                    openRawFile(fileTarget) {
-                      if (tabSessionId === null || !fileTarget || typeof fileTarget !== 'object')
-                        return false;
-                      resources.openFileRaw(
-                        { ...(fileTarget as WorkspaceFileTarget), rawSource: true },
-                        undefined,
-                        tabSessionId,
-                      );
-                      return true;
-                    },
-                    close() {
-                      void resources.closeTab({
-                        sessionId: tabSessionId,
-                        instance: current.instance,
-                      });
-                    },
-                    prompt(payload) {
-                      if (tabSessionId === null) return false;
-                      return resources.deliverPrompt(tabSessionId, payload, payload.mode);
-                    },
-                    openOverlay(render) {
-                      return resources.openOverlay(render);
-                    },
-                    publishActiveContext(ctx) {
-                      current.activeContext.set(ctx);
+                      },
+                      close() {
+                        void resources.closeTab({
+                          sessionId: tabSessionId,
+                          instance: current.instance,
+                        });
+                      },
+                      prompt(payload) {
+                        if (tabSessionId === null) return false;
+                        return resources.deliverPrompt(tabSessionId, payload, payload.mode);
+                      },
+                      openOverlay(render) {
+                        return resources.openOverlay(render);
+                      },
+                      publishActiveContext(ctx) {
+                        current.activeContext.set(ctx);
+                      },
                     },
                   },
-                })}
+                  { loading: () => <PaneSkeleton /> },
+                )}
               </View>
             );
           }

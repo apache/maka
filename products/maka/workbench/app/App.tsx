@@ -107,7 +107,12 @@ import {
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
-import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
+import {
+  ConversationSkeleton,
+  PaneSkeleton,
+  SettingsSkeleton,
+  SidebarListSkeleton,
+} from './Loading';
 import { Icon } from './Icon';
 import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
@@ -2591,14 +2596,19 @@ function App(
             <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
               {(owner) => {
                 const isLocalOwner = owner().key === 'local' && platform.os !== 'web';
-                return owner().runtime.renderView(configuration.preview, conversationPreviewView, {
-                  shell: isLocalOwner ? localNavShell : shell,
-                  surface: 'pane' as const,
-                  docked,
-                  attach(handle) {
-                    if (preview() !== handle) preview.set(handle);
+                return owner().runtime.renderView(
+                  configuration.preview,
+                  conversationPreviewView,
+                  {
+                    shell: isLocalOwner ? localNavShell : shell,
+                    surface: 'pane' as const,
+                    docked,
+                    attach(handle) {
+                      if (preview() !== handle) preview.set(handle);
+                    },
                   },
-                });
+                  { loading: () => <PaneSkeleton /> },
+                );
               }}
             </Each>
           )}
@@ -2754,32 +2764,37 @@ function App(
                       const route = selection();
                       return route.kind === 'room' && route.rootId === root ? route : null;
                     };
-                    return owner.renderView(configuration.rooms, roomWorkspaceView, {
-                      directory: roomDirectory,
-                      sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
-                      selectRoom: (id) => {
-                        const route = current();
-                        if (!alive || !route || viewRuntime() !== owner) return false;
-                        setSelection({ ...route, sessionId: id });
-                        return true;
+                    return owner.renderView(
+                      configuration.rooms,
+                      roomWorkspaceView,
+                      {
+                        directory: roomDirectory,
+                        sessionId: () => (current() ? current()!.sessionId : lastRoomId(root)),
+                        selectRoom: (id) => {
+                          const route = current();
+                          if (!alive || !route || viewRuntime() !== owner) return false;
+                          setSelection({ ...route, sessionId: id });
+                          return true;
+                        },
+                        agentSessionId: () => lastAgent()?.sessionId ?? null,
+                        active: () => workspaceMode() === 'rooms',
+                        visible: () => !settingsOpened() && workspaceMode() === 'rooms',
+                        blocked,
+                        sidebarExpanded,
+                        setSidebarExpanded: sidebarExpanded.set,
+                        openSession: (id) => void openSession(id),
+                        openSettings: () => shell.openSettings(),
+                        modeSwitch,
+                        flushSessionDraft,
+                        sessionRemoved,
+                        sessionChanged,
+                        attach(handle) {
+                          attached = handle;
+                          roomWorkspace.set(handle);
+                        },
                       },
-                      agentSessionId: () => lastAgent()?.sessionId ?? null,
-                      active: () => workspaceMode() === 'rooms',
-                      visible: () => !settingsOpened() && workspaceMode() === 'rooms',
-                      blocked,
-                      sidebarExpanded,
-                      setSidebarExpanded: sidebarExpanded.set,
-                      openSession: (id) => void openSession(id),
-                      openSettings: () => shell.openSettings(),
-                      modeSwitch,
-                      flushSessionDraft,
-                      sessionRemoved,
-                      sessionChanged,
-                      attach(handle) {
-                        attached = handle;
-                        roomWorkspace.set(handle);
-                      },
-                    });
+                      { loading: () => <ConversationSkeleton /> },
+                    );
                   }}
                 </Each>
               </If>

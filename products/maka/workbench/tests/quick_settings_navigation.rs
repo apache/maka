@@ -798,3 +798,103 @@ fn quick_tools_settings_fallback_order_and_toggles_update_launcher_immediately()
     app.press_key("mod+enter").unwrap();
     app.wait_for("text:triggered:quick-qa:rust").unwrap();
 }
+
+#[test]
+fn transient_loading_spinners_defer_short_loads_and_use_pane_skeleton_for_lazy_stages() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/transient-loading-spinners.tsx",
+        Size::new(px(960.0), px(720.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+
+    // 1. MessageRow (FullAgentMessage): <200ms renders 0 spinners, >200ms shows spinner, resolve clears it.
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.run_for(Duration::from_millis(150)).unwrap();
+    app.wait_for("role:progressbar[Reading details…]").unwrap();
+    app.press("role:button[Resolve Reads]").unwrap();
+    app.wait_for("text:Full delegated body text").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    // 2. ToolCard (ToolField): <200ms renders 0 spinners, >200ms shows spinner, resolve clears it.
+    app.press("role:button[Mode Tool]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.run_for(Duration::from_millis(150)).unwrap();
+    app.wait_for("role:progressbar[Reading details…]").unwrap();
+    app.press("role:button[Resolve Reads]").unwrap();
+    app.wait_for("text:Read lines 1–1 / 1").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    // 3. ProviderSearchCard: <200ms renders 0 spinners, >200ms shows spinner, resolve clears it.
+    app.press("role:button[Mode Search]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.run_for(Duration::from_millis(150)).unwrap();
+    app.wait_for("role:progressbar[Reading details…]").unwrap();
+    app.press("role:button[Resolve Reads]").unwrap();
+    app.wait_for("text:maka workbench").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    // 4. WorkspaceBrowser refresh with existing rows: short refresh renders 0 spinners, long refresh shows spinner.
+    app.press("role:button[Mode Sidebar]").unwrap();
+    app.wait_for("text:Existing session").unwrap();
+    app.press("role:button[Start Sidebar Loading]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.press("role:button[Stop Sidebar Loading]").unwrap();
+    app.run_for(Duration::from_millis(250)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.press("role:button[Start Sidebar Loading]").unwrap();
+    app.run_for(Duration::from_millis(250)).unwrap();
+    app.wait_for("role:progressbar").unwrap();
+    app.press("role:button[Stop Sidebar Loading]").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    // 5. Composer: transient session.loading() is delayed; explicit continuing() is immediate.
+    app.press("role:button[Mode Composer]").unwrap();
+    app.wait_for("label:Conversation composer").unwrap();
+    app.press("role:button[Start Composer Loading]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.press("role:button[Stop Composer Loading]").unwrap();
+    app.run_for(Duration::from_millis(250)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.press("role:button[Start Composer Loading]").unwrap();
+    app.run_for(Duration::from_millis(250)).unwrap();
+    app.wait_for("role:progressbar").unwrap();
+    app.press("role:button[Stop Composer Loading]").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.press("role:button[Start Composer Continuing]").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(true));
+    app.press("role:button[Stop Composer Continuing]").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+
+    // 6. RuntimeView (renderStage): <200ms renders nothing; >200ms renders full-width PaneSkeleton (not 24x24 spinner).
+    app.press("role:button[Mode Stage]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+    app.run_for(Duration::from_millis(150)).unwrap();
+    app.wait_for("role:progressbar[Loading…]").unwrap();
+    let skeleton = app
+        .screen()
+        .layout("role:progressbar[Loading…]")
+        .unwrap()
+        .expect("PaneSkeleton layout");
+    assert!(
+        skeleton.bounds.size.width > px(100.0),
+        "expected full-width PaneSkeleton instead of 24px LoadingState spinner, got {:?}",
+        skeleton.bounds
+    );
+    app.press("role:button[Resolve Stage]").unwrap();
+    app.wait_for("text:Stage content ready").unwrap();
+    assert_eq!(app.screen().matches("role:progressbar"), Ok(false));
+}

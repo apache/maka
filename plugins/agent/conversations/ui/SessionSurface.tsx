@@ -111,6 +111,7 @@ import {
   type ComposerViewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
+import { PaneSkeleton } from '../../../../products/maka/workbench/app/Loading';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import {
   createText,
@@ -3372,7 +3373,7 @@ export function createConversationUi(
         paddingRight: handle()?.inspectorInset() ?? 0,
       }}
     >
-      {runtime.renderView(composerTarget, composerViewContract, input)}
+      {runtime.renderView(composerTarget, composerViewContract, input, { loading: false })}
     </View>
   );
   const commandCandidates = computed(() =>
@@ -3789,7 +3790,7 @@ export function createConversationUi(
         },
         {
           get loading() {
-            return input.surface !== 'overlays';
+            return input.surface === 'overlays' ? false : () => <PaneSkeleton />;
           },
         },
       );
