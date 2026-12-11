@@ -141,6 +141,7 @@ pub struct Host {
 struct Session {
     revoked: AtomicBool,
     principal: Principal,
+    internal: bool,
     peer: Arc<Peers>,
     transport: Arc<Server>,
     mode: SessionMode,
@@ -1020,9 +1021,14 @@ impl Host {
                     let _gate = self.access_gate.lock().await;
                     let mut sessions = self.sessions.lock().unwrap();
                     sessions.remove(&id);
-                    let stop = sessions.is_empty()
-                        && (!ephemeral_only
-                            || self.options.lifecycle_mode == LifecycleMode::Ephemeral);
+                    let has_local_owner = sessions.values().any(|session| {
+                        matches!(session.principal, Principal::Local) && !session.internal
+                    });
+                    let stop = if ephemeral_only {
+                        self.options.lifecycle_mode == LifecycleMode::Ephemeral && !has_local_owner
+                    } else {
+                        sessions.is_empty()
+                    };
                     if stop {
                         self.residency.lock().unwrap().paused = true;
                         self.stop.cancel();
@@ -1044,6 +1050,7 @@ impl Host {
                 wire::write(&mut output, &Response::Closed).await
             }
             request @ (Request::Connect
+            | Request::ConnectInternal
             | Request::ConnectPeer { .. }
             | Request::ConnectUi { .. }) => {
                 let mut gate = Some(self.access_gate.lock().await);
@@ -1071,8 +1078,12 @@ impl Host {
                     | Principal::CoLocatedRoot { root_id: root, .. } => Some(root),
                     _ => None,
                 };
+                let internal = matches!(request, Request::ConnectInternal);
                 let (mode, peer, endpoints, consumers, source, ui, parent) = match request {
-                    Request::Connect => {
+                    Request::Connect | Request::ConnectInternal => {
+                        if internal {
+                            authority.local()?;
+                        }
                         let selections = {
                             let configuration = self.configuration.lock().unwrap();
                             let Configuration::PublicHost { endpoints, .. } = &*configuration;
@@ -1232,6 +1243,7 @@ impl Host {
                 let session = Arc::new(Session {
                     revoked: AtomicBool::new(false),
                     principal,
+                    internal,
                     peer: Peers::new(peer),
                     transport: Server::new(
                         self.application.client(),
