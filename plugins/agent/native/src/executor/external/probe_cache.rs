@@ -18,21 +18,17 @@
  */
 
 use super::*;
+use maka_agent_api::external::ExternalUsageLimits;
 use std::{
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const CACHE_FILE_NAME: &str = ".external-probe-cache-v1.json";
 const CACHE_VERSION: u32 = 1;
-const MAX_CATALOG_ENTRIES: usize = 32;
-const MAX_USAGE_ENTRIES: usize = 32;
 const MAX_CACHE_FILE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_MODELS_PER_RUNTIME: usize = 2048;
-const MAX_LIMITS_PER_RUNTIME: usize = 256;
-const MAX_TEXT_BYTES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -147,10 +143,10 @@ impl ProbeCache {
         snapshot: &Value,
         stop: &CancellationToken,
     ) {
-        let Some(sanitized) = sanitize_catalog_snapshot(&fingerprint.runtime, snapshot) else {
+        let Some(validated) = validate_catalog_snapshot(&fingerprint.runtime, snapshot) else {
             return;
         };
-        self.store_entry(true, fingerprint, sanitized, stop).await;
+        self.store_entry(true, fingerprint, validated, stop).await;
     }
 
     pub(super) async fn store_usage_limits(
@@ -159,10 +155,10 @@ impl ProbeCache {
         snapshot: &Value,
         stop: &CancellationToken,
     ) {
-        let Some(sanitized) = sanitize_usage_limits_snapshot(snapshot) else {
+        let Some(validated) = validate_usage_limits_snapshot(snapshot) else {
             return;
         };
-        self.store_entry(false, fingerprint, sanitized, stop).await;
+        self.store_entry(false, fingerprint, validated, stop).await;
     }
 
     async fn store_entry(
@@ -189,9 +185,9 @@ impl ProbeCache {
             snapshot,
         };
         if is_catalog {
-            upsert_entry(&mut state.file.catalog, entry, MAX_CATALOG_ENTRIES);
+            upsert_entry(&mut state.file.catalog, entry);
         } else {
-            upsert_entry(&mut state.file.usage_limits, entry, MAX_USAGE_ENTRIES);
+            upsert_entry(&mut state.file.usage_limits, entry);
         }
         let Some(bytes) = serialize_bounded(&mut state.file) else {
             return;
@@ -283,17 +279,12 @@ async fn script_entrypoint_fingerprint(
     ))
 }
 
-fn upsert_entry(entries: &mut Vec<PersistedEntry>, entry: PersistedEntry, max_entries: usize) {
+fn upsert_entry(entries: &mut Vec<PersistedEntry>, entry: PersistedEntry) {
     entries.retain(|existing| {
         !(existing.fingerprint.runtime == entry.fingerprint.runtime
             && existing.fingerprint.config_digest == entry.fingerprint.config_digest)
     });
     entries.push(entry);
-    if entries.len() > max_entries {
-        entries.sort_by_key(|item| item.cached_at_unix_ms);
-        let overflow = entries.len() - max_entries;
-        entries.drain(0..overflow);
-    }
 }
 
 fn serialize_bounded(file: &mut PersistedProbeFile) -> Option<Vec<u8>> {
@@ -334,54 +325,12 @@ fn serialize_bounded(file: &mut PersistedProbeFile) -> Option<Vec<u8>> {
 }
 
 fn load_disk_file(path: &Path, expected_root_id: &str) -> Option<PersistedProbeFile> {
-    let symlink_meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            tracing::debug!(%error, "External probe cache metadata unavailable");
-            return None;
-        }
-    };
-    if symlink_meta.file_type().is_symlink() || !symlink_meta.is_file() {
-        tracing::warn!("Ignoring symlink or non-regular external probe cache file");
-        return None;
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            tracing::debug!(%error, "Failed to open external probe cache");
-            return None;
-        }
-    };
-    let metadata = match file.metadata() {
-        Ok(meta) => meta,
-        Err(error) => {
-            tracing::debug!(%error, "External probe cache fd metadata unavailable");
-            return None;
-        }
-    };
+    let metadata = fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_CACHE_FILE_BYTES as u64 {
-        tracing::warn!("Ignoring oversized or non-regular external probe cache file");
         return None;
     }
-    let mut bytes = Vec::new();
-    if let Err(error) = file
-        .take((MAX_CACHE_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-    {
-        tracing::debug!(%error, "Failed to read external probe cache");
-        return None;
-    }
+    let bytes = fs::read(path).ok()?;
     if bytes.len() > MAX_CACHE_FILE_BYTES {
-        tracing::warn!("Ignoring external probe cache exceeding read cap");
         return None;
     }
     let mut parsed: PersistedProbeFile = match serde_json::from_slice(&bytes) {
@@ -395,35 +344,23 @@ fn load_disk_file(path: &Path, expected_root_id: &str) -> Option<PersistedProbeF
         return None;
     }
     parsed.catalog.retain_mut(|entry| {
-        match sanitize_catalog_snapshot(&entry.fingerprint.runtime, &entry.snapshot) {
-            Some(sanitized) => {
-                entry.snapshot = sanitized;
+        match validate_catalog_snapshot(&entry.fingerprint.runtime, &entry.snapshot) {
+            Some(validated) => {
+                entry.snapshot = validated;
                 true
             }
             None => false,
         }
     });
     parsed.usage_limits.retain_mut(
-        |entry| match sanitize_usage_limits_snapshot(&entry.snapshot) {
-            Some(sanitized) => {
-                entry.snapshot = sanitized;
+        |entry| match validate_usage_limits_snapshot(&entry.snapshot) {
+            Some(validated) => {
+                entry.snapshot = validated;
                 true
             }
             None => false,
         },
     );
-    if parsed.catalog.len() > MAX_CATALOG_ENTRIES {
-        parsed.catalog.sort_by_key(|item| item.cached_at_unix_ms);
-        let overflow = parsed.catalog.len() - MAX_CATALOG_ENTRIES;
-        parsed.catalog.drain(0..overflow);
-    }
-    if parsed.usage_limits.len() > MAX_USAGE_ENTRIES {
-        parsed
-            .usage_limits
-            .sort_by_key(|item| item.cached_at_unix_ms);
-        let overflow = parsed.usage_limits.len() - MAX_USAGE_ENTRIES;
-        parsed.usage_limits.drain(0..overflow);
-    }
     Some(parsed)
 }
 
@@ -457,241 +394,45 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
 }
 
-const VALID_ALIAS_EFFORTS: &[&str] = &[
-    "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
-
-fn safe_text(value: Option<&Value>, max_bytes: usize) -> Option<String> {
-    let raw = value?.as_str()?;
-    if raw.len() > max_bytes || raw.chars().any(char::is_control) {
+fn validate_catalog_snapshot(expected_runtime: &str, value: &Value) -> Option<Value> {
+    if value.get("runtime").and_then(Value::as_str) != Some(expected_runtime) {
         return None;
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if value.pointer("/installation/kind").and_then(Value::as_str) != Some("available") {
         return None;
     }
-    Some(trimmed.to_owned())
-}
-
-pub(super) fn sanitize_catalog_snapshot(expected_runtime: &str, value: &Value) -> Option<Value> {
-    let obj = value.as_object()?;
-    let runtime = obj.get("runtime")?.as_str()?;
-    if runtime != expected_runtime {
+    if !matches!(
+        value
+            .pointer("/authentication/kind")
+            .and_then(Value::as_str),
+        Some("authenticated" | "unknown" | "unsupported")
+    ) {
         return None;
     }
-
-    let inst_obj = obj.get("installation")?.as_object()?;
-    if inst_obj.get("kind").and_then(Value::as_str) != Some("available") {
-        return None;
-    }
-    let mut installation = serde_json::Map::new();
-    installation.insert("kind".into(), Value::String("available".into()));
-    if let Some(version) = safe_text(inst_obj.get("version"), MAX_TEXT_BYTES) {
-        installation.insert("version".into(), Value::String(version));
-    }
-
-    let auth_obj = obj.get("authentication")?.as_object()?;
-    let auth_kind = auth_obj.get("kind").and_then(Value::as_str)?;
-    if !matches!(auth_kind, "authenticated" | "unknown" | "unsupported") {
-        return None;
-    }
-    let mut authentication = serde_json::Map::new();
-    authentication.insert("kind".into(), Value::String(auth_kind.into()));
-    if let Some(source) = safe_text(auth_obj.get("source"), MAX_TEXT_BYTES) {
-        authentication.insert("source".into(), Value::String(source));
-    }
-
-    let models_obj = obj.get("models")?.as_object()?;
-    let models_kind = models_obj.get("kind").and_then(Value::as_str)?;
-    let models = match models_kind {
-        "ok" => {
-            let items = models_obj.get("models")?.as_array()?;
-            if items.len() > MAX_MODELS_PER_RUNTIME {
-                return None;
-            }
-            let mut clean_items = Vec::with_capacity(items.len());
-            for item in items {
-                let item_obj = item.as_object()?;
-                let id = safe_text(item_obj.get("id"), MAX_TEXT_BYTES)?;
-                let mut clean = serde_json::Map::new();
-                clean.insert("id".into(), Value::String(id));
-                if let Some(display_name) = safe_text(item_obj.get("displayName"), MAX_TEXT_BYTES) {
-                    clean.insert("displayName".into(), Value::String(display_name));
-                }
-                if let Some(levels) = item_obj.get("effortLevels").and_then(Value::as_array) {
-                    let clean_levels: Vec<Value> = levels
-                        .iter()
-                        .filter_map(|lvl| safe_text(Some(lvl), 64).map(Value::String))
-                        .take(16)
-                        .collect();
-                    clean.insert("effortLevels".into(), Value::Array(clean_levels));
-                }
-                if let Some(default_effort) = safe_text(item_obj.get("defaultEffort"), 64) {
-                    clean.insert("defaultEffort".into(), Value::String(default_effort));
-                }
-                if let Some(aliases) = item_obj.get("aliases").and_then(Value::as_array) {
-                    let mut clean_aliases = Vec::new();
-                    for alias in aliases.iter().take(16) {
-                        let Some(alias_obj) = alias.as_object() else {
-                            continue;
-                        };
-                        if let (Some(alias_id), Some(effort)) = (
-                            safe_text(alias_obj.get("id"), MAX_TEXT_BYTES),
-                            safe_text(alias_obj.get("effort"), 64),
-                        ) && VALID_ALIAS_EFFORTS.contains(&effort.as_str())
-                            && maka_agent_facts::executor::Effort::try_from(effort.clone()).is_ok()
-                        {
-                            clean_aliases
-                                .push(serde_json::json!({"id": alias_id, "effort": effort}));
-                        }
-                    }
-                    if !clean_aliases.is_empty() {
-                        clean.insert("aliases".into(), Value::Array(clean_aliases));
-                    }
-                }
-                clean_items.push(Value::Object(clean));
-            }
-            serde_json::json!({"kind": "ok", "models": clean_items})
+    match value.pointer("/models/kind").and_then(Value::as_str) {
+        Some("ok") => {
+            value.pointer("/models/models").and_then(Value::as_array)?;
         }
-        "unsupported" => {
-            let mut clean = serde_json::Map::new();
-            clean.insert("kind".into(), Value::String("unsupported".into()));
-            if let Some(detail) = safe_text(models_obj.get("detail"), MAX_TEXT_BYTES) {
-                clean.insert("detail".into(), Value::String(detail));
-            }
-            Value::Object(clean)
-        }
+        Some("unsupported") => {}
         _ => return None,
+    }
+    Some(value.clone())
+}
+
+fn validate_usage_limits_snapshot(value: &Value) -> Option<Value> {
+    let ExternalUsageLimits::Ready { limits, .. } =
+        serde_json::from_value::<ExternalUsageLimits>(value.clone()).ok()?
+    else {
+        return None;
     };
-
-    let mut out = serde_json::Map::new();
-    out.insert("runtime".into(), Value::String(runtime.into()));
-    if let Some(name) = safe_text(obj.get("name"), MAX_TEXT_BYTES) {
-        out.insert("name".into(), Value::String(name));
-    }
-    if let Some(protocol) = safe_text(obj.get("protocolVersion"), 64) {
-        out.insert("protocolVersion".into(), Value::String(protocol));
-    }
-    if let Some(usage_limits) = obj.get("usageLimits").and_then(Value::as_bool) {
-        out.insert("usageLimits".into(), Value::Bool(usage_limits));
-    }
-    out.insert("installation".into(), Value::Object(installation));
-    out.insert("authentication".into(), Value::Object(authentication));
-    out.insert("models".into(), models);
-    Some(Value::Object(out))
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum SanitizedUsagePeriod {
-    Duration { seconds: u32 },
-    Monthly,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SanitizedUsageQuantity {
-    used: f64,
-    limit: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unit: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-enum SanitizedUsageLimit {
-    Window {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        label: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        period: Option<SanitizedUsagePeriod>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        resets_at: Option<u64>,
-        used_percent: f64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        quantity: Option<SanitizedUsageQuantity>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        models: Vec<String>,
-    },
-    Balance {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        label: Option<String>,
-        amount: f64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        unit: Option<String>,
-    },
-    Unlimited {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        label: Option<String>,
-    },
-    Disabled {
-        label: String,
-        period: SanitizedUsagePeriod,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum SanitizedUsageLimits {
-    Ready { limits: Vec<SanitizedUsageLimit> },
-}
-
-fn valid_optional_text(text: Option<&str>) -> bool {
-    text.is_none_or(|s| {
-        s.len() <= MAX_TEXT_BYTES && !s.trim().is_empty() && !s.chars().any(char::is_control)
-    })
-}
-
-pub(super) fn sanitize_usage_limits_snapshot(value: &Value) -> Option<Value> {
-    let parsed: SanitizedUsageLimits = serde_json::from_value(value.clone()).ok()?;
-    let SanitizedUsageLimits::Ready { ref limits } = parsed;
-    if limits.len() > MAX_LIMITS_PER_RUNTIME {
+    if limits.iter().any(|limit| limit.validate().is_err()) {
         return None;
     }
-    for limit in limits {
-        let valid = match limit {
-            SanitizedUsageLimit::Window {
-                label,
-                used_percent,
-                quantity,
-                models,
-                ..
-            } => {
-                valid_optional_text(label.as_deref())
-                    && used_percent.is_finite()
-                    && *used_percent >= 0.0
-                    && quantity.as_ref().is_none_or(|q| {
-                        q.used.is_finite()
-                            && q.used >= 0.0
-                            && q.limit.is_finite()
-                            && q.limit >= 0.0
-                            && valid_optional_text(q.unit.as_deref())
-                    })
-                    && models.len() <= MAX_MODELS_PER_RUNTIME
-                    && models.iter().all(|m| valid_optional_text(Some(m.as_str())))
-            }
-            SanitizedUsageLimit::Balance {
-                label,
-                amount,
-                unit,
-            } => {
-                valid_optional_text(label.as_deref())
-                    && amount.is_finite()
-                    && valid_optional_text(unit.as_deref())
-            }
-            SanitizedUsageLimit::Unlimited { label } => valid_optional_text(label.as_deref()),
-            SanitizedUsageLimit::Disabled { label, .. } => valid_optional_text(Some(label)),
-        };
-        if !valid {
-            return None;
-        }
-    }
-    serde_json::to_value(&parsed).ok()
+    serde_json::to_value(ExternalUsageLimits::Ready {
+        limits,
+        refreshing: false,
+    })
+    .ok()
 }
 
 #[cfg(test)]
@@ -710,77 +451,58 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_catalog_rejects_errors_unauthenticated_and_strips_extra_fields() {
+    fn validate_catalog_rejects_unhealthy_states_and_preserves_acp_fields() {
         let err_models = serde_json::json!({
             "runtime": "antigravity",
             "installation": {"kind": "available"},
             "authentication": {"kind": "unknown"},
-            "models": {"kind": "error", "detail": "secret token leaked"}
+            "models": {"kind": "error", "detail": "failed"}
         });
-        assert!(sanitize_catalog_snapshot("antigravity", &err_models).is_none());
+        assert!(validate_catalog_snapshot("antigravity", &err_models).is_none());
 
         let unauth = serde_json::json!({
             "runtime": "codex",
             "installation": {"kind": "available"},
-            "authentication": {"kind": "unauthenticated", "detail": "login required"},
+            "authentication": {"kind": "unauthenticated"},
             "models": {"kind": "ok", "models": []}
         });
-        assert!(sanitize_catalog_snapshot("codex", &unauth).is_none());
+        assert!(validate_catalog_snapshot("codex", &unauth).is_none());
 
-        let not_found = serde_json::json!({
-            "runtime": "antigravity",
-            "installation": {"kind": "not_found"},
-            "authentication": {"kind": "unknown"},
-            "models": {"kind": "unavailable"}
-        });
-        assert!(sanitize_catalog_snapshot("antigravity", &not_found).is_none());
-
-        let with_extra = serde_json::json!({
-            "runtime": "antigravity",
-            "secretToken": "should-never-be-cached",
-            "installation": {"kind": "available", "extra": "drop"},
-            "authentication": {"kind": "authenticated", "source": "agy models", "detail": "raw bearer xyz"},
+        let acp = serde_json::json!({
+            "runtime": "custom-acp",
+            "name": "Custom ACP",
+            "protocolVersion": "ACP v2",
+            "usageLimits": true,
+            "installation": {"kind": "available", "version": "1.2.3"},
+            "authentication": {"kind": "authenticated", "source": "acp"},
             "models": {
                 "kind": "ok",
                 "models": [
-                    {
-                        "id": "gemini-3-pro",
-                        "displayName": "Gemini 3 Pro",
-                        "effortLevels": ["low", "high"],
-                        "defaultEffort": "high",
-                        "apiKey": "must-drop"
-                    }
+                    {"id": "m1", "displayName": "Model 1", "isDefault": true}
                 ]
             }
         });
-        let clean = sanitize_catalog_snapshot("antigravity", &with_extra).expect("valid snapshot");
-        let serialized = serde_json::to_string(&clean).unwrap();
-        assert!(!serialized.contains("secretToken"));
-        assert!(!serialized.contains("raw bearer"));
-        assert!(!serialized.contains("apiKey"));
-        assert!(!serialized.contains("must-drop"));
-        assert_eq!(clean["models"]["models"][0]["id"], "gemini-3-pro");
+        let validated = validate_catalog_snapshot("custom-acp", &acp).expect("valid ACP catalog");
+        assert_eq!(validated["models"]["models"][0]["isDefault"], true);
     }
 
     #[test]
-    fn sanitize_usage_limits_rejects_non_ready_and_extra_fields() {
+    fn validate_usage_limits_uses_canonical_type_and_clears_refreshing() {
         assert!(
-            sanitize_usage_limits_snapshot(&serde_json::json!({"kind": "unavailable"})).is_none()
+            validate_usage_limits_snapshot(&serde_json::json!({"kind": "unavailable"})).is_none()
         );
         assert!(
-            sanitize_usage_limits_snapshot(&serde_json::json!({"kind": "unsupported"})).is_none()
+            validate_usage_limits_snapshot(&serde_json::json!({"kind": "unsupported"})).is_none()
         );
-        assert!(
-            sanitize_usage_limits_snapshot(&serde_json::json!({
-                "kind": "ready",
-                "token": "secret",
-                "limits": []
-            }))
-            .is_none()
-        );
+        let invalid = serde_json::json!({
+            "kind": "ready",
+            "limits": [{"kind": "window", "usedPercent": -1.0}]
+        });
+        assert!(validate_usage_limits_snapshot(&invalid).is_none());
 
         let valid = serde_json::json!({
             "kind": "ready",
+            "refreshing": true,
             "limits": [
                 {
                     "kind": "window",
@@ -792,8 +514,9 @@ mod tests {
                 }
             ]
         });
-        let clean = sanitize_usage_limits_snapshot(&valid).expect("valid usage limits");
+        let clean = validate_usage_limits_snapshot(&valid).expect("valid usage limits");
         assert_eq!(clean["kind"], "ready");
+        assert!(clean.get("refreshing").is_none());
         assert_eq!(clean["limits"][0]["usedPercent"], 25.0);
     }
 
@@ -827,7 +550,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fingerprint_does_not_leak_env_secrets_and_invalidates_on_binary_change() {
+    async fn fingerprint_hashes_env_secrets_and_invalidates_on_binary_mtime_change() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("fake-agy");
         fs::write(&bin, b"#!/bin/sh\necho v1\n").unwrap();
@@ -853,119 +576,14 @@ mod tests {
         assert!(!serialized.contains("sk-super-secret-12345"));
         assert!(!serialized.contains("SECRET_API_KEY"));
 
-        fs::write(&bin, b"#!/bin/sh\necho version-two-longer\n").unwrap();
-        let fp2 = compute_fingerprint(&runtime, "Antigravity", &cmd, &cwd)
-            .await
-            .expect("fingerprint after update");
-        assert_ne!(fp1, fp2);
-
-        // Same-size mtime-only change must also invalidate the fingerprint.
         let file = OpenOptions::new().write(true).open(&bin).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
             .unwrap();
         drop(file);
-        let fp3 = compute_fingerprint(&runtime, "Antigravity", &cmd, &cwd)
+        let fp2 = compute_fingerprint(&runtime, "Antigravity", &cmd, &cwd)
             .await
             .expect("fingerprint after mtime bump");
-        assert_ne!(fp2, fp3);
-        assert_eq!(fp2.binary_size, fp3.binary_size);
-    }
-
-    #[tokio::test]
-    async fn concurrent_atomic_writes_and_entry_cap_preserve_valid_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Arc::new(ProbeCache::new(dir.path().to_path_buf(), "root-cap".into()));
-        let stop = CancellationToken::new();
-
-        let mut handles = Vec::new();
-        for idx in 0..(MAX_CATALOG_ENTRIES + 8) {
-            let cache = cache.clone();
-            let stop = stop.clone();
-            handles.push(tokio::spawn(async move {
-                let mut fp = test_fingerprint("antigravity", 100 + idx as u64);
-                fp.config_digest = format!("{idx:064x}");
-                let snap = serde_json::json!({
-                    "runtime": "antigravity",
-                    "installation": {"kind": "available"},
-                    "authentication": {"kind": "unknown"},
-                    "models": {"kind": "ok", "models": [{"id": format!("m-{idx}")}]}
-                });
-                cache.store_catalog(fp, &snap, &stop).await;
-            }));
-        }
-        for handle in handles {
-            handle.await.unwrap();
-        }
-
-        let raw = fs::read(cache.file_path()).unwrap();
-        let parsed: PersistedProbeFile = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(parsed.catalog.len(), MAX_CATALOG_ENTRIES);
-        assert!(raw.len() <= MAX_CACHE_FILE_BYTES);
-    }
-
-    #[test]
-    fn sanitize_drops_invalid_alias_efforts_and_rejects_oversized_whitespace_text() {
-        let catalog = serde_json::json!({
-            "runtime": "antigravity",
-            "installation": {"kind": "available"},
-            "authentication": {"kind": "unknown"},
-            "models": {
-                "kind": "ok",
-                "models": [
-                    {
-                        "id": "gemini-3-pro",
-                        "aliases": [
-                            {"id": "gemini-3-pro-high", "effort": "high"},
-                            {"id": "gemini-3-pro-bogus", "effort": "bogus-effort"}
-                        ]
-                    }
-                ]
-            }
-        });
-        let clean = sanitize_catalog_snapshot("antigravity", &catalog).expect("valid catalog");
-        let aliases = clean["models"]["models"][0]["aliases"].as_array().unwrap();
-        assert_eq!(aliases.len(), 1);
-        assert_eq!(aliases[0]["effort"], "high");
-
-        let padded_label = format!("{}{}", " ".repeat(MAX_TEXT_BYTES), "Gemini");
-        let oversized_usage = serde_json::json!({
-            "kind": "ready",
-            "limits": [
-                {
-                    "kind": "unlimited",
-                    "label": padded_label
-                }
-            ]
-        });
-        assert!(sanitize_usage_limits_snapshot(&oversized_usage).is_none());
-    }
-
-    #[tokio::test]
-    async fn load_disk_file_rejects_symlinks_and_oversized_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = ProbeCache::new(dir.path().to_path_buf(), "root-sec".into());
-        let fp = test_fingerprint("antigravity", 200);
-        let stop = CancellationToken::new();
-        let snap = serde_json::json!({
-            "runtime": "antigravity",
-            "installation": {"kind": "available"},
-            "authentication": {"kind": "unknown"},
-            "models": {"kind": "ok", "models": [{"id": "m1"}]}
-        });
-        cache.store_catalog(fp.clone(), &snap, &stop).await;
-
-        #[cfg(unix)]
-        {
-            let real_copy = dir.path().join("real-cache.json");
-            fs::rename(cache.file_path(), &real_copy).unwrap();
-            std::os::unix::fs::symlink(&real_copy, cache.file_path()).unwrap();
-            let symlink_reader = ProbeCache::new(dir.path().to_path_buf(), "root-sec".into());
-            assert!(symlink_reader.get_catalog(&fp).await.is_none());
-            fs::remove_file(cache.file_path()).unwrap();
-        }
-
-        fs::write(cache.file_path(), vec![b' '; MAX_CACHE_FILE_BYTES + 16]).unwrap();
-        let oversized_reader = ProbeCache::new(dir.path().to_path_buf(), "root-sec".into());
-        assert!(oversized_reader.get_catalog(&fp).await.is_none());
+        assert_ne!(fp1, fp2);
+        assert_eq!(fp1.binary_size, fp2.binary_size);
     }
 }

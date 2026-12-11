@@ -23,7 +23,10 @@ import type {
   SettingsConnectionDetail,
 } from '../../../../packages/plugin-sdk/src/index.js';
 
-export type UsageResult = ServiceMethods['settings']['connectionUsageLimits']['output'];
+export type ExternalUsageResult = ServiceMethods['agent']['externalUsageLimits']['output'];
+export type UsageResult =
+  | ServiceMethods['settings']['connectionUsageLimits']['output']
+  | ExternalUsageResult;
 type UsageReading = { result: UsageResult; refreshFailed: boolean };
 
 export type UsageTarget =
@@ -52,7 +55,7 @@ export interface UsageLimitsHost {
     endpoint: 'agent',
     method: 'externalUsageLimits',
     input: { runtime: string; refresh?: boolean },
-  ): Promise<UsageResult>;
+  ): Promise<ExternalUsageResult>;
 }
 
 const EXTERNAL_USAGE_RUNTIME_NAMES: Record<string, string> = {
@@ -74,7 +77,6 @@ export function usageTargetKey(target: UsageTarget): string {
 const STORE_KEY = Symbol.for('maka.usageLimitsStore');
 const HOST_IDENTITY = Symbol.for('maka.hostIdentity');
 const REFRESH_INTERVAL = 60_000;
-const EXTERNAL_SWR_FOLLOWUP_INTERVAL = 8_000;
 
 type SharedEntry = {
   host: UsageLimitsHost;
@@ -89,7 +91,6 @@ type SharedEntry = {
   freshUntil: number;
   inFlight: boolean;
   forceRefresh: boolean;
-  coldRevalidatePending: boolean;
   generation: number;
   timer: ReturnType<typeof setTimeout> | undefined;
 };
@@ -189,9 +190,8 @@ async function queryEntry(
   return { result: retried, sourceName: resolved.name, revision: resolved.basis.revision };
 }
 
-async function fetchEntry(entry: SharedEntry) {
+async function fetchEntry(entry: SharedEntry, isFollowup = false) {
   const generation = entry.generation;
-  const wasForceRefresh = entry.forceRefresh;
   entry.inFlight = true;
   clearTimer(entry);
 
@@ -225,20 +225,24 @@ async function fetchEntry(entry: SharedEntry) {
       };
   entry.observation = observation;
   if (!keptPrevious) entry.observationRevision = revision ?? null;
-  // The first non-forced external read may return a persisted stale SWR snapshot while
-  // the Host refreshes in the background; follow up once soon to surface fresh limits.
-  const scheduleColdFollowup =
+  const refreshing =
     entry.target.kind === 'external' &&
-    entry.coldRevalidatePending &&
-    !wasForceRefresh &&
-    result.kind === 'ready';
-  entry.coldRevalidatePending = false;
-  const nextInterval = scheduleColdFollowup ? EXTERNAL_SWR_FOLLOWUP_INTERVAL : REFRESH_INTERVAL;
-  entry.freshUntil = Date.now() + nextInterval;
+    result.kind === 'ready' &&
+    'refreshing' in result &&
+    result.refreshing === true;
+  if (refreshing && !isFollowup && entry.subscribers.size > 0) {
+    entry.freshUntil = 0;
+    for (const subscriber of [...entry.subscribers]) subscriber(observation);
+    if (entry.generation === generation && entry.subscribers.size > 0 && !entry.inFlight) {
+      void fetchEntry(entry, true);
+    }
+    return;
+  }
+  entry.freshUntil = Date.now() + REFRESH_INTERVAL;
   for (const subscriber of [...entry.subscribers]) subscriber(observation);
 
   if (entry.subscribers.size > 0 && result.kind !== 'unsupported') {
-    scheduleRefresh(entry, nextInterval);
+    scheduleRefresh(entry, REFRESH_INTERVAL);
   }
 }
 
@@ -291,7 +295,6 @@ export function invalidateUsageLimits(host: object, target: UsageTarget) {
   entry.generation++;
   entry.inFlight = false;
   entry.forceRefresh = true;
-  entry.coldRevalidatePending = false;
   clearTimer(entry);
   entry.observation = null;
   entry.observationRevision = null;
@@ -351,7 +354,6 @@ export function watchUsageLimits(
       freshUntil: 0,
       inFlight: false,
       forceRefresh: false,
-      coldRevalidatePending: target.kind === 'external',
       generation: 0,
       timer: undefined,
     };

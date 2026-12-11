@@ -74,6 +74,20 @@ impl Catalog {
         }
     }
 
+    pub(super) fn is_hot(&self, cwd: &str, runtimes: &[ExternalRuntime]) -> bool {
+        if self.cwd.as_deref() != Some(cwd) {
+            return false;
+        }
+        runtimes.iter().all(|runtime| {
+            self.sources.get(runtime).is_some_and(|source| {
+                source.refreshing
+                    || source
+                        .checked
+                        .is_some_and(|checked| checked.elapsed() < Duration::from_secs(30))
+            })
+        })
+    }
+
     pub(super) fn is_current_probe(
         &self,
         generation: u64,

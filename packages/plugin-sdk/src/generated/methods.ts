@@ -4817,6 +4817,7 @@ export interface ServiceMethods {
         | {
             kind: 'ready';
             limits: AgentExternalUsageLimitsOutput_UsageLimit[];
+            refreshing?: boolean;
           }
         | {
             kind: 'unsupported';
