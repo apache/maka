@@ -864,6 +864,30 @@ pub(super) fn snapshot(
     })
 }
 
+pub(super) fn check_host_device(
+    db: &Connection,
+    token: TokenHash,
+    request: CheckHostDeviceRequest,
+) -> DbResult<bool> {
+    let authorized = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE peer_id = ?4 AND revoked_at_ms IS NULL)
+         FROM hosts WHERE token_hash = ?1 AND root_id = ?2 AND peer_id = ?3
+           AND revoked_at_ms IS NULL",
+        )?
+        .query_row(
+            params![
+                token.bytes(),
+                request.root_id.as_str(),
+                request.host_peer_id.as_str(),
+                request.device_peer_id.as_str(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    authorized.ok_or(Error::Unauthorized)
+}
+
 fn devices(
     db: &Connection,
     since: u64,

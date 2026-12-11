@@ -1233,6 +1233,9 @@ class WebHostRuntime {
       listPairedDevices: async () => [],
       prepareDevicePairing: async () => null,
       revokePairedDevice: async () => {},
+      setServerDeviceAccess: async () => {
+        throw new Error('Changing device access requires the local Host.');
+      },
       builtinServerStatus: async () => null,
       builtinServerInvite: async () => null,
       fleetServerStatus: async () => null,

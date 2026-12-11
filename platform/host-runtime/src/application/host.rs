@@ -39,6 +39,7 @@ use super::transport::{
 };
 use super::{Application, NativeRegistry, Result, RootIngressGrant};
 use crate::ipc::{LocalListener, LocalStream};
+pub use access::DirectoryPeerAccess;
 use access::{Authority, Principal};
 use maka_config::access::PeerGrant;
 pub use maka_config::access::{HostPeerAccess, PeerAccessSync, PeerId};
@@ -932,6 +933,18 @@ impl Host {
                 let peer_id = PeerId::new(peer_id).map_err(|error| error.to_string())?;
                 let result = self.revoke_peer_access(peer_id).await;
                 wire::write(&mut output, &Response::Revoked(result)).await
+            }
+            Request::SetServerDeviceAccess {
+                roster_id,
+                peer_id,
+                allowed,
+            } => {
+                authority.local()?;
+                let peer = PeerId::new(peer_id).map_err(|error| error.to_string())?;
+                let result = self
+                    .set_server_device_access(roster_id, peer, allowed)
+                    .await;
+                wire::write(&mut output, &Response::ServerDeviceAccessSet(result)).await
             }
             Request::PeerPairingInfo => {
                 if !matches!(authority, Authority::AuthenticatedPeer { .. }) {

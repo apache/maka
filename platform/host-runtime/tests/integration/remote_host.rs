@@ -1054,6 +1054,11 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         Request::RevokePeerAccess {
             peer_id: peer.as_str().into(),
         },
+        Request::SetServerDeviceAccess {
+            roster_id: uuid::Uuid::nil(),
+            peer_id: peer.as_str().into(),
+            allowed: true,
+        },
     ] {
         assert_peer_closed(opening(&open, request, None).await.inner).await;
     }

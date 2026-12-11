@@ -404,6 +404,20 @@ impl MakaServerClient {
         .await
     }
 
+    pub async fn check_host_device(
+        &self,
+        token: &str,
+        request: &CheckHostDeviceRequest,
+    ) -> Result<bool> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/hosts/check-device")
+                .bearer_auth(token)
+                .json(request),
+        )
+        .await
+    }
+
     pub async fn revoke(&self, token: &str, peer_id: ServerPeerId) -> Result<Revoked> {
         validate_bearer(token)?;
         Self::json(

@@ -31,6 +31,7 @@ import {
   hostById,
   hostCheckMessage,
   hostConnectionState,
+  hostConnectionErrorDetail,
   hostReconnectNotice,
   hostStatusKind,
   hostStatusText,
@@ -80,7 +81,9 @@ export function DeviceDetailScreen(props: {
   const reconnecting = () => hostReconnectNotice(props.rootId);
   const connectionError = () => {
     const state = connState();
-    return state.status === 'error' && !reconnecting() ? state.error : undefined;
+    return state.status === 'error' && !reconnecting()
+      ? hostConnectionErrorDetail(state.error, state.serverConnectFailure)
+      : undefined;
   };
 
   const subtitle = () => {

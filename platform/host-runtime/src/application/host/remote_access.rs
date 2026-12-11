@@ -19,14 +19,20 @@
 
 //! Trusted local control of the product-owned peer transport.
 use super::{Host, PeerId, Result, access::now};
+use maka_config::access::HostDevicePolicy;
 pub use maka_config::access::PairingInviteState;
 pub use maka_config::remote_access::{
     RelayAuthUpdate, RemoteAccessConfig, RemoteAccessUpdate, RemoteRelayUpdate, RemoteTransport,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, OnceLock};
-use tokio::sync::{mpsc, oneshot, watch};
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub fn normalize_relay_url(url: String) -> Option<String> {
     maka_remote_pairing::RelayEndpoint {
@@ -350,6 +356,9 @@ impl RemoteAccessControl {
 #[derive(Default)]
 pub(super) struct Runtime {
     supervisor: OnceLock<SupervisorChannel>,
+    directory_refresh: Notify,
+    directory_generation: AtomicU64,
+    server_roster: Mutex<Option<ServerRoster>>,
     state: Mutex<RuntimeState>,
 }
 
@@ -427,6 +436,7 @@ pub struct RemoteAccessStatus {
     pub status: ConnectionStatus,
     pub peer_id: String,
     pub connected_relays: Vec<String>,
+    pub server_devices: Option<ServerDevices>,
     pub sas: Option<SasNotice>,
     pub invite_state: Option<PairingInviteState>,
     pub error: Option<String>,
@@ -435,7 +445,171 @@ pub struct RemoteAccessStatus {
     pub external_server: Option<ExternalServerStatus>,
 }
 
+struct ServerRoster {
+    id: Uuid,
+    devices: BTreeMap<PeerId, String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDevices {
+    pub roster_id: Uuid,
+    pub devices: Vec<ServerDeviceAccess>,
+    error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDeviceAccess {
+    pub peer_id: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub policy: HostDevicePolicy,
+}
+
 impl Host {
+    pub fn server_directory_generation(&self) -> u64 {
+        self.remote_access
+            .directory_generation
+            .load(Ordering::Acquire)
+    }
+
+    pub async fn apply_server_directory(
+        self: &Arc<Self>,
+        id: Uuid,
+        generation: u64,
+        names: BTreeMap<PeerId, String>,
+        web_peer: Option<PeerId>,
+        hosts: BTreeMap<PeerId, String>,
+        revoked: Vec<PeerId>,
+    ) -> Result<bool> {
+        let host = self.clone();
+        tokio::spawn(async move {
+            let _gate = host.access_gate.lock().await;
+            if host.server_directory_generation() != generation {
+                return Ok(false);
+            }
+            let devices = names.keys().cloned().chain(web_peer).collect();
+            host.sync_peer_access_locked(super::PeerAccessSync::Snapshot, devices, hosts, revoked)
+                .await?;
+            *host.remote_access.server_roster.lock().unwrap() = Some(ServerRoster {
+                id,
+                devices: names,
+                error: None,
+            });
+            Ok(true)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    pub async fn clear_server_devices(&self) {
+        let _gate = self.access_gate.lock().await;
+        *self.remote_access.server_roster.lock().unwrap() = None;
+    }
+
+    pub(super) fn server_roster_contains(&self, peer: &PeerId) -> bool {
+        self.remote_access
+            .server_roster
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|roster| roster.devices.contains_key(peer))
+    }
+
+    pub(super) fn remove_revoked_server_devices(&self, revoked: &[PeerId]) {
+        if let Some(roster) = self.remote_access.server_roster.lock().unwrap().as_mut() {
+            for peer in revoked {
+                roster.devices.remove(peer);
+            }
+        }
+    }
+
+    pub fn set_server_directory_error(&self, error: Option<String>) {
+        if let Some(roster) = self.remote_access.server_roster.lock().unwrap().as_mut() {
+            roster.error = error;
+        }
+    }
+
+    pub(super) async fn set_server_device_access(
+        self: &Arc<Self>,
+        roster_id: Uuid,
+        peer: PeerId,
+        allowed: bool,
+    ) -> Result<()> {
+        let host = self.clone();
+        tokio::spawn(async move {
+            let _gate = host.access_gate.lock().await;
+            if !host
+                .remote_access
+                .server_roster
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|roster| roster.id == roster_id && roster.devices.contains_key(&peer))
+            {
+                return Err("This device is no longer in this Host's Server directory".into());
+            }
+            if allowed {
+                if host
+                    .access
+                    .clear_host_peer_local_revocation(peer)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    host.remote_access
+                        .directory_generation
+                        .fetch_add(1, Ordering::Release);
+                    host.remote_access.directory_refresh.notify_one();
+                }
+            } else {
+                host.block_server_device_locked(&peer).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    async fn server_devices(&self) -> Result<Option<ServerDevices>> {
+        let _gate = self.access_gate.lock().await;
+        let peers = match self.remote_access.server_roster.lock().unwrap().as_ref() {
+            Some(roster) => roster
+                .devices
+                .keys()
+                .map(|peer| peer.as_str().into())
+                .collect(),
+            None => return Ok(None),
+        };
+        let policies = self
+            .access
+            .host_device_policies(peers, self.device_grant.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let roster = self.remote_access.server_roster.lock().unwrap();
+        Ok(roster.as_ref().map(|roster| ServerDevices {
+            roster_id: roster.id,
+            error: roster.error.clone(),
+            devices: roster
+                .devices
+                .iter()
+                .map(|(peer, name)| {
+                    let id = peer.as_str();
+                    ServerDeviceAccess {
+                        peer_id: id.into(),
+                        name: name.clone(),
+                        policy: policies[id],
+                    }
+                })
+                .collect(),
+        }))
+    }
+
+    pub async fn directory_refresh_requested(&self) {
+        self.remote_access.directory_refresh.notified().await;
+    }
+
     pub fn remote_access_commands(&self) -> Result<RemoteAccessControl> {
         let (apply, commands) = mpsc::channel(1);
         let (ready_tx, ready) = watch::channel(false);
@@ -715,6 +889,7 @@ impl Host {
             .into_iter()
             .map(|relay| relay.url)
             .collect();
+        let server_devices = self.server_devices().await?;
         let now = now()?;
         let invite_state = match invite_id {
             Some(invite_id) => {
@@ -742,6 +917,7 @@ impl Host {
             status,
             peer_id: self.device_identity().public_key().to_string(),
             connected_relays,
+            server_devices,
             invite_state,
             sas: state
                 .sas
