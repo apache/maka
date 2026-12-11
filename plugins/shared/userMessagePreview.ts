@@ -19,7 +19,7 @@
 
 const previewLength = 320;
 export const userMessagePreviewLines = 5;
-const link = /\[((?:\[^\r\n]|[^[\]\\r\n])+)\]\([^\r\n)]+\)/y;
+const link = /\[((?:\\[^\r\n]|[^[\]\\\r\n])+)\]\([^\r\n)]+\)/y;
 const wideCharacter =
   /[\p{Ideographic}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}\uFF01-\uFF60]/u;
 
@@ -41,7 +41,7 @@ export function userMessagePreview(text: string, compact = false): string | null
       link.lastIndex = at;
       const match = link.exec(body);
       if (match) {
-        visible = match[1]!.replace(/\(\[|\]|\)/g, '$1');
+        visible = match[1]!.replace(/\\([\[\]\\])/g, '$1');
         at = link.lastIndex;
       }
     }

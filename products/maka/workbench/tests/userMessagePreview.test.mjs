@@ -60,3 +60,14 @@ test('narrow transcripts fold wide-script text sooner without folding desktop AS
   assert.equal(userMessagePreview('界'.repeat(81), true), '界'.repeat(80) + '…');
   assert.equal(userMessagePreview('x'.repeat(81), true), null);
 });
+
+test('preview preserves punctuation and unescapes brackets in session link labels', () => {
+  const labels = ['@reviewer', '#Session (1)', '#A\\]B'];
+  const target = 'maka://session/ma_' + '1'.repeat(100);
+  const message = labels.map((label) => '[' + label + '](' + target + ')').join(' ');
+  assert.equal(userMessagePreview(message, true), null);
+  assert.equal(
+    userMessagePreview([message, 'a', 'b', 'c', 'd', 'e'].join('\n')),
+    '@reviewer #Session (1) #A]B\na\nb\nc\nd…',
+  );
+});
