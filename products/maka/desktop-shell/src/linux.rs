@@ -79,16 +79,18 @@ fn run_deferred(
     let updater_slot: Rc<RefCell<Option<std::sync::Arc<crate::updater::Controller>>>> =
         Rc::new(RefCell::new(None));
     let updating_slot: Rc<RefCell<Option<watch::Receiver<bool>>>> = Rc::new(RefCell::new(None));
+    let startup_error_slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let (quit_tx, quit_rx) = watch::channel(false);
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
     let (startup_exit_tx, startup_exit_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (startup_config, startup_host) = crate::startup_progress::build_startup_config(
-        &root_path,
-        started,
-        handle.clone(),
-        startup_exit_tx,
-    );
+    let (startup_config, startup_host, view_ready_rx) =
+        crate::startup_progress::build_startup_config(
+            &root_path,
+            started,
+            handle.clone(),
+            startup_exit_tx,
+        );
     glib::set_prgname(Some(APP_ID));
     let app = gtk::Application::builder()
         .application_id(APP_ID)
@@ -97,6 +99,7 @@ fn run_deferred(
     let pending = RefCell::new(Some((
         startup_config,
         startup_host,
+        view_ready_rx,
         connect_rx,
         requests,
         startup_exit_rx,
@@ -106,11 +109,13 @@ fn run_deferred(
     let detach_activate = Rc::clone(&detach_slot);
     let updater_activate = Rc::clone(&updater_slot);
     let updating_activate = Rc::clone(&updating_slot);
+    let startup_error_activate = Rc::clone(&startup_error_slot);
     let quit_activate = quit_tx.clone();
     app.connect_activate(move |app| {
         let Some((
             startup_config,
             startup_host,
+            view_ready_rx,
             connect_rx,
             requests,
             mut startup_exit_rx,
@@ -170,6 +175,7 @@ fn run_deferred(
                 poll_root,
                 started,
                 startup_host,
+                view_ready_rx,
                 connect_rx,
                 &mut quit_rx,
             )
@@ -184,6 +190,7 @@ fn run_deferred(
         let detach_ref = Rc::clone(&detach_activate);
         let updater_ref = Rc::clone(&updater_activate);
         let updating_ref = Rc::clone(&updating_activate);
+        let startup_error_ref = Rc::clone(&startup_error_activate);
         glib::MainContext::default().spawn_local(async move {
             let Ok(Some(outcome)) = done_rx.await else {
                 return;
@@ -192,6 +199,7 @@ fn run_deferred(
                 Ok(connected) => connected,
                 Err(error) => {
                     eprintln!("maka-desktop-shell: startup failed: {error}");
+                    *startup_error_ref.borrow_mut() = Some(error);
                     return;
                 }
             };
@@ -265,10 +273,13 @@ fn run_deferred(
         let quit_host = updating_slot
             .borrow()
             .as_ref()
-            .map_or(true, |rx| !*rx.borrow());
+            .is_none_or(|rx| !*rx.borrow());
         glib::MainContext::default().block_on(detach.start(quit_host));
     } else if let Some(runtime) = runtime_slot.borrow_mut().take() {
         runtime.shutdown_background();
+    }
+    if let Some(error) = startup_error_slot.borrow_mut().take() {
+        return Err(error);
     }
     if result == glib::ExitCode::SUCCESS {
         Ok(())

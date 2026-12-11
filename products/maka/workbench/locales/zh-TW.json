@@ -4444,7 +4444,6 @@
   "Run lifecycle sweep?": "立即執行生命週期清理？",
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "將歸檔冷會話並永久裁剪 {count} 個符合條件會話的陳年工具軌跡（預計可釋放約 {size}）。對話內容仍可直接搜尋。",
   "startup.failed": "啟動 Maka 失敗",
-  "startup.starting": "正在啟動 Maka",
   "startup.stepProgress": "第 {current} / {total} 步",
   "startup.upgradingDatabase": "正在升級資料庫"
 }

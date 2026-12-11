@@ -80,12 +80,13 @@ fn run_deferred(
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
     let (quit, mut quitting) = watch::channel(false);
-    let (startup_config, startup_host) = crate::startup_progress::build_startup_config(
-        &root_path,
-        started,
-        runtime.handle().clone(),
-        shell.exit_sender(),
-    );
+    let (startup_config, startup_host, view_ready_rx) =
+        crate::startup_progress::build_startup_config(
+            &root_path,
+            started,
+            runtime.handle().clone(),
+            shell.exit_sender(),
+        );
     let events = shell.events.clone();
     let flags_changed =
         block2::RcBlock::new(move |event: std::ptr::NonNull<objc2_app_kit::NSEvent>| {
@@ -110,6 +111,8 @@ fn run_deferred(
     let updater_slot: Arc<std::sync::Mutex<Option<Arc<crate::updater::Controller>>>> =
         Arc::default();
     let updater_store = Arc::clone(&updater_slot);
+    let startup_error: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let startup_error_store = Arc::clone(&startup_error);
     let coordinator_root = root_path.clone();
     let handle = runtime.handle().clone();
     let following = runtime.spawn(async move {
@@ -117,6 +120,7 @@ fn run_deferred(
             coordinator_root,
             started,
             startup_host,
+            view_ready_rx,
             connect_rx,
             &mut quitting,
         )
@@ -128,6 +132,9 @@ fn run_deferred(
             Ok(connected) => connected,
             Err(error) => {
                 eprintln!("maka-desktop-shell: startup failed: {error}");
+                *startup_error_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(error);
                 return;
             }
         };
@@ -136,6 +143,7 @@ fn run_deferred(
             .data_dir
             .as_ref()
             .expect("Host admission sets the client directory");
+        let frame_autosave_name = format!("{TITLE} {}", directory.display());
         let (active_host_tx, active_host_rx) =
             watch::channel((first.endpoint.clone(), first.epoch));
         let (updating_tx, updating_rx) = watch::channel(false);
@@ -168,6 +176,11 @@ fn run_deferred(
         let reload_config = config.clone();
         let permission_storage = permissions::ParentStorage::from(&config);
         with_running_view(move |view| {
+            if let Some(window) = view.view().window() {
+                let name = objc2_foundation::NSString::from_str(&frame_autosave_name);
+                window.setFrameUsingName(&name);
+                window.setFrameAutosaveName(&name);
+            }
             view.load_with_config(config);
         });
         follow(
@@ -232,6 +245,13 @@ fn run_deferred(
         updater.wait_for_in_flight_swap();
     }
     runtime.shutdown_background();
+    if let Some(error) = startup_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        return Err(error);
+    }
     if result == std::process::ExitCode::SUCCESS {
         Ok(())
     } else {

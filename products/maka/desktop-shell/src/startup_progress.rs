@@ -24,6 +24,7 @@ use nsh_engine::{EngineConfig, HostChannel, JsonValue};
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -67,7 +68,7 @@ pub(crate) fn build_startup_config(
     started: Instant,
     runtime: Handle,
     exit_tx: mpsc::UnboundedSender<()>,
-) -> (EngineConfig, HostChannel) {
+) -> (EngineConfig, HostChannel, oneshot::Receiver<()>) {
     let config = maka_workbench::startup_configuration(runtime);
     if let JsonValue::Object(map) = progress_payload(root, started, None) {
         config.host.set_params(map);
@@ -75,8 +76,15 @@ pub(crate) fn build_startup_config(
     config.host.handle("desktop.quit", move |_| {
         let _ = exit_tx.send(());
     });
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let ready_tx = Mutex::new(Some(ready_tx));
+    config.host.handle("startup.ready", move |_| {
+        if let Some(tx) = ready_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(());
+        }
+    });
     let channel = config.host.clone();
-    (config, channel)
+    (config, channel, ready_rx)
 }
 
 /// Waits briefly for normal fast Host startup; returns `None` immediately when a
@@ -96,25 +104,48 @@ pub(crate) async fn wait_fast<T>(
 }
 
 /// Polls active migration status onto the startup view until `connect_rx` finishes
-/// or `quit_rx` triggers. On connection error, pushes the error to the UI before returning.
+/// or `quit_rx` triggers. Waits for `view_ready_rx` (emitted once the startup view
+/// mounts inside the running platform UI) before returning a connected result or
+/// pushing an error, preventing handoff calls from racing ahead of platform view registration.
 pub(crate) async fn await_with_progress<T>(
     root: PathBuf,
     started: Instant,
     host: HostChannel,
+    mut view_ready_rx: oneshot::Receiver<()>,
     mut connect_rx: oneshot::Receiver<Result<T, String>>,
     quit_rx: &mut watch::Receiver<bool>,
 ) -> Option<Result<T, String>> {
+    if *quit_rx.borrow() {
+        return None;
+    }
+    let mut view_ready = false;
     let mut tick = tokio::time::interval(PROGRESS_POLL_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
             _ = quit_rx.changed() => return None,
+            ready = &mut view_ready_rx, if !view_ready => {
+                view_ready = true;
+                if ready.is_ok() {
+                    let _ = host.send(
+                        "startup.progress",
+                        progress_payload(&root, started, None),
+                    );
+                }
+            }
             result = &mut connect_rx => {
                 let outcome = match result {
                     Ok(value) => value,
                     Err(_) => Err("startup task cancelled before connecting".into()),
                 };
+                if !view_ready {
+                    tokio::select! {
+                        biased;
+                        _ = quit_rx.changed() => return None,
+                        _ = &mut view_ready_rx => {}
+                    }
+                }
                 if let Err(error) = &outcome {
                     let _ = host.send(
                         "startup.progress",
@@ -123,12 +154,78 @@ pub(crate) async fn await_with_progress<T>(
                 }
                 return Some(outcome);
             }
-            _ = tick.tick() => {
+            _ = tick.tick(), if view_ready => {
                 let _ = host.send(
                     "startup.progress",
                     progress_payload(&root, started, None),
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[tokio::test]
+    async fn await_with_progress_waits_for_view_ready_before_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let host = HostChannel::default();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (connect_tx, connect_rx) = oneshot::channel::<Result<&'static str, String>>();
+        let (_quit_tx, mut quit_rx) = watch::channel(false);
+
+        connect_tx.send(Ok("connected")).unwrap();
+
+        let handed_off = Arc::new(AtomicBool::new(false));
+        let handed_off_task = Arc::clone(&handed_off);
+        let root = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            let result =
+                await_with_progress(root, started, host, ready_rx, connect_rx, &mut quit_rx).await;
+            handed_off_task.store(true, Ordering::SeqCst);
+            result
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !handed_off.load(Ordering::SeqCst),
+            "must not hand off before startup view reports ready"
+        );
+
+        ready_tx.send(()).unwrap();
+        let result = task.await.unwrap();
+        assert_eq!(result, Some(Ok("connected")));
+    }
+
+    #[tokio::test]
+    async fn await_with_progress_unblocks_on_quit_while_waiting_for_view_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let host = HostChannel::default();
+        let (_ready_tx, ready_rx) = oneshot::channel();
+        let (connect_tx, connect_rx) = oneshot::channel::<Result<&'static str, String>>();
+        let (quit_tx, mut quit_rx) = watch::channel(false);
+
+        connect_tx.send(Ok("connected")).unwrap();
+
+        let root = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            await_with_progress(root, started, host, ready_rx, connect_rx, &mut quit_rx).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        quit_tx.send(true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("quit must unblock await_with_progress")
+            .unwrap();
+        assert_eq!(result, None);
     }
 }

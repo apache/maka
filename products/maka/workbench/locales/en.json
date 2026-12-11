@@ -4444,7 +4444,6 @@
   "Run lifecycle sweep?": "Run lifecycle sweep?",
   "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.": "Archive cold sessions and permanently prune stale tool traces across {count} eligible session(s) (~{size} reclaimable). Conversation messages stay searchable.",
   "startup.failed": "Failed to start Maka",
-  "startup.starting": "Starting Maka",
   "startup.stepProgress": "Step {current} of {total}",
   "startup.upgradingDatabase": "Upgrading database"
 }

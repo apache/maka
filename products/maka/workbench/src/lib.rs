@@ -161,7 +161,7 @@ impl StartupHost {
 
 fn startup_progress_bundle() -> Bundle {
     let mut capabilities = Capabilities::all();
-    capabilities.host = vec!["desktop.quit".into()];
+    capabilities.host = vec!["desktop.quit".into(), "startup.ready".into()];
     Bundle::source(bundle_source(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/startup-progress.js.zst"
@@ -1373,9 +1373,20 @@ mod tests {
             runtime: Some(runtime.handle().clone()),
             ..EngineConfig::new(startup_progress_bundle())
         };
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        config.host.handle("startup.ready", move |_| {
+            let _ = ready_tx.send(());
+        });
         let host = config.host.clone();
         let mut app = nsh_testing::Headless::start(config).unwrap();
-        app.wait_for("text:Starting Maka").unwrap();
+        app.wait_for("role:progressbar[Loading…]").unwrap();
+        assert!(
+            !app.screen().matches("text:Starting Maka").unwrap(),
+            "normal startup view must not render text"
+        );
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("StartupProgressEntry must emit startup.ready once mounted");
 
         host.send(
             "startup.progress",

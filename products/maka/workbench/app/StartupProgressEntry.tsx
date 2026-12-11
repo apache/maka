@@ -110,6 +110,7 @@ function StartupProgressEntry() {
   shell.on('startup.progress', (next: unknown) => {
     state.set(readPayload(next));
   });
+  shell.post('startup.ready');
 
   const barWidth = 220;
   const fillWidth = () => {
@@ -137,9 +138,9 @@ function StartupProgressEntry() {
       }}
       minSize={WINDOW_MIN_SIZE}
       restoreBounds
-      closeOnPress={false}
     >
       <View
+        windowDrag
         style={{
           flex: 1,
           minHeight: 0,
@@ -151,19 +152,17 @@ function StartupProgressEntry() {
         }}
       >
         <BrandMark pulsing={!state().error} />
-        <Text
-          style={{
-            fontSize: fontSizes.title,
-            fontWeight: fontWeights.medium,
-            color: C.text,
-          }}
-        >
-          {state().error
-            ? tr('startup.failed')
-            : state().upgrading
-              ? tr('startup.upgradingDatabase')
-              : tr('startup.starting')}
-        </Text>
+        <If when={Boolean(state().error) || state().upgrading}>
+          <Text
+            style={{
+              fontSize: fontSizes.title,
+              fontWeight: fontWeights.medium,
+              color: C.text,
+            }}
+          >
+            {state().error ? tr('startup.failed') : tr('startup.upgradingDatabase')}
+          </Text>
+        </If>
         <If when={!state().error && state().upgrading && state().total > 0}>
           <View
             style={{
@@ -205,7 +204,7 @@ function StartupProgressEntry() {
           </Text>
           <Button
             accessibilityLabel={tr('Close')}
-            onPress={() => void shell.call('desktop.quit')}
+            onPress={() => shell.post('desktop.quit')}
             style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
             focusStyle={quietFocusStyle()}
           >

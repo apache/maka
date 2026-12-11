@@ -35,56 +35,32 @@ use tokio::{
 };
 
 pub(crate) fn start(target: crate::Target) -> Result<(), String> {
-    let early = match target.root.canonicalize() {
-        Ok(root) => {
-            let Some(guard) = claim("native", &native_root_bytes(&root))? else {
-                return Ok(());
-            };
-            Some((root, guard))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("{}: {error}", target.root.display())),
-    };
-    let runtime = Runtime::new().map_err(|error| error.to_string())?;
-    if let Some((early_root, guard)) = early {
-        let started = std::time::Instant::now();
-        let (connect_tx, mut connect_rx) = tokio::sync::oneshot::channel();
-        let handle = runtime.handle().clone();
-        let expected_root = early_root.clone();
-        runtime.spawn(async move {
-            let _ =
-                connect_tx.send(connect_windows_initial(target, Some(expected_root), handle).await);
-        });
-        if let Some(result) = runtime.block_on(crate::startup_progress::wait_fast(
-            &early_root,
-            &mut connect_rx,
-        )) {
-            let (connection, root, endpoint, epoch) = result?;
-            return run(connection, root, endpoint, epoch, runtime, guard.property());
-        }
-        return run_deferred(early_root, started, connect_rx, runtime, guard.property());
-    }
-    let (host, location, endpoint, epoch) = runtime.block_on(host::connect_resolved(&target))?;
-    let root = location.canonical_path();
-    let Some(guard) = claim("native", &native_root_bytes(root))? else {
+    let early_root = maka_event_log::root::prepare_directory(&target.root)
+        .map_err(|error| format!("{}: {error}", target.root.display()))?;
+    let Some(guard) = claim("native", &native_root_bytes(&early_root))? else {
         return Ok(());
     };
-    let connection =
-        runtime.block_on(Connection::admit(host, &location, runtime.handle().clone()))?;
-    attach_wsl_provider(&connection, root, &target.launcher);
-    run(
-        connection,
-        root.to_owned(),
-        endpoint,
-        epoch,
-        runtime,
-        guard.property(),
-    )
+    let runtime = Runtime::new().map_err(|error| error.to_string())?;
+    let started = std::time::Instant::now();
+    let (connect_tx, mut connect_rx) = tokio::sync::oneshot::channel();
+    let handle = runtime.handle().clone();
+    let expected_root = early_root.clone();
+    runtime.spawn(async move {
+        let _ = connect_tx.send(connect_windows_initial(target, expected_root, handle).await);
+    });
+    if let Some(result) = runtime.block_on(crate::startup_progress::wait_fast(
+        &early_root,
+        &mut connect_rx,
+    )) {
+        let (connection, root, endpoint, epoch) = result?;
+        return run(connection, root, endpoint, epoch, runtime, guard.property());
+    }
+    run_deferred(early_root, started, connect_rx, runtime, guard.property())
 }
 
 async fn connect_windows_initial(
     target: crate::Target,
-    expected_root: Option<std::path::PathBuf>,
+    expected_root: std::path::PathBuf,
     runtime: tokio::runtime::Handle,
 ) -> Result<
     (
@@ -97,9 +73,7 @@ async fn connect_windows_initial(
 > {
     let (host, location, endpoint, epoch) = host::connect_resolved(&target).await?;
     let root = location.canonical_path().to_owned();
-    if let Some(expected) = expected_root
-        && expected.as_os_str() != root.as_os_str()
-    {
+    if expected_root.as_os_str() != root.as_os_str() {
         return Err("desktop root changed during startup".into());
     }
     let connection = Connection::admit(host, &location, runtime).await?;
@@ -145,29 +119,33 @@ fn run_deferred(
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
     let (quit_tx, mut quit_rx) = watch::channel(false);
-    let (startup_config, startup_host) = crate::startup_progress::build_startup_config(
-        &root_path,
-        started,
-        runtime.handle().clone(),
-        shell.exit_sender(),
-    );
+    let (startup_config, startup_host, view_ready_rx) =
+        crate::startup_progress::build_startup_config(
+            &root_path,
+            started,
+            runtime.handle().clone(),
+            shell.exit_sender(),
+        );
     let options = window_options(&shell, property);
     carry_out(requests, &runtime);
     let updater_slot: Arc<std::sync::Mutex<Option<Arc<crate::updater::Controller>>>> =
         Arc::default();
     let updater_store = Arc::clone(&updater_slot);
+    let startup_error: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let startup_error_store = Arc::clone(&startup_error);
     let handle = runtime.handle().clone();
     let coordinator = runtime.spawn(async move {
         let Some(outcome) = crate::startup_progress::await_with_progress(
             root_path,
             started,
             startup_host,
+            view_ready_rx,
             connect_rx,
             &mut quit_rx,
         )
         .await
         else {
-            return;
+            return None;
         };
         let (first, root, endpoint, epoch) = match outcome {
             Ok(connected) => connected,
@@ -176,7 +154,10 @@ fn run_deferred(
                     "maka-desktop-shell: startup failed: {error}"
                 ));
                 eprintln!("maka-desktop-shell: startup failed: {error}");
-                return;
+                *startup_error_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(error);
+                return None;
             }
         };
         let Connection { bindings, config } = first;
@@ -208,9 +189,7 @@ fn run_deferred(
             view.load_with_config(attached);
         });
         serve_reloads(reloading, reload_config, quit_rx).await;
-        if !*updating_rx.borrow() {
-            host::quit(bindings).await;
-        }
+        Some((bindings, updating_rx))
     });
     let result = run_app_with_config(startup_config, options, move |is_active| {
         active.send_replace(is_active);
@@ -218,7 +197,7 @@ fn run_deferred(
     crate::windows::key_mapping::clear_all();
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     let _ = quit_tx.send(true);
-    let _ = runtime.block_on(coordinator);
+    let connected_exit = runtime.block_on(coordinator).ok().flatten();
     let updater_exit = updater_slot
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -226,7 +205,19 @@ fn run_deferred(
     if let Some(updater) = updater_exit {
         updater.wait_for_in_flight_swap();
     }
+    if let Some((bindings, updating_rx)) = connected_exit
+        && !*updating_rx.borrow()
+    {
+        runtime.block_on(host::quit(bindings));
+    }
     runtime.shutdown_background();
+    if let Some(error) = startup_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        return Err(error);
+    }
     if result == std::process::ExitCode::SUCCESS {
         Ok(())
     } else {
