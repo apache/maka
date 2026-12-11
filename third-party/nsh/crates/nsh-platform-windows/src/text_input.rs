@@ -2107,29 +2107,33 @@ fn drop_quietly(surface: &Surface, field: &NshView) {
             .checked_add(1)
             .expect("native focus generation exhausted"),
     );
-    let was_composing = if let Some(input) = input_of(field) {
-        let composing = input.is_composing();
-        input.focused.set(false);
-        input.dragging.set(false);
-        #[cfg(feature = "terminal")]
-        cancel_terminal_preedit(&input);
-        input.composing.set(None);
-        input.with_editor(|e| e.set_focus(false));
-        composing
-    } else {
-        false
-    };
+    // Clear FOCUS before either ImmNotifyIME or RichEdit's WM_KILLFOCUS can
+    // synchronously re-enter text_input::ime().
     FOCUS.with(|f| {
         if let Some(f) = f.borrow_mut().get_mut(&surface.key()) {
             f.view = None;
         }
     });
+    let input = input_of(field);
+    let was_composing = if let Some(input) = &input {
+        let composing = input.is_composing();
+        input.focused.set(false);
+        input.dragging.set(false);
+        #[cfg(feature = "terminal")]
+        cancel_terminal_preedit(input);
+        input.composing.set(None);
+        composing
+    } else {
+        false
+    };
     crate::input::set_state(surface, field, state::FOCUSED, false);
     if was_composing {
-        // Clear focus first so synchronous WM_IME_* callbacks from ImmNotifyIME
-        // cannot re-enter drop_quietly() or emit events, while keeping the IMC
-        // attached until update_ime() detaches it below.
+        // Cancel before RichEdit's WM_KILLFOCUS can commit via CPS_COMPLETE,
+        // while keeping the IMC attached until update_ime() detaches it below.
         notify_composition(surface, field, CPS_CANCEL);
+    }
+    if let Some(input) = &input {
+        input.with_editor(|e| e.set_focus(false));
     }
     update_ime(surface);
     blink::update();
