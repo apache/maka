@@ -913,6 +913,11 @@ impl Host {
                 let result = self.prepare_peer_pairing(options).await;
                 wire::write(&mut output, &Response::PeerPairingInvite(result)).await
             }
+            Request::ListPeerPairings => {
+                authority.local()?;
+                let result = self.list_peer_pairings().await;
+                wire::write(&mut output, &Response::PeerAccess(result)).await
+            }
             Request::ListPeerAccess => {
                 authority.local()?;
                 let result = self.list_peer_access().await;
