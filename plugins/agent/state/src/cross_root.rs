@@ -510,13 +510,19 @@ impl Watch {
     }
 }
 
+pub struct PendingWatch {
+    pub session: String,
+    pub message: String,
+    pub route: Result<Value, String>,
+}
+
 pub struct PendingWatches {
     pub owner: RunOwner,
     pub after: Option<(String, String)>,
 }
 
 impl Query for PendingWatches {
-    type Output = Vec<Watch>;
+    type Output = Vec<PendingWatch>;
 
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
         let (session, message) = self.after.unwrap_or_default();
@@ -533,19 +539,54 @@ impl Query for PendingWatches {
         ])?;
         let mut watches = Vec::new();
         while let Some(row) = rows.next()? {
-            watches.push(Watch {
+            let raw: String = row.get(2)?;
+            watches.push(PendingWatch {
                 session: row.get(0)?,
                 message: row.get(1)?,
-                route: serde_json::from_str(&row.get::<_, String>(2)?)?,
+                route: serde_json::from_str(&raw).map_err(|error| error.to_string()),
             });
         }
         Ok(watches)
     }
 }
 
+pub struct RetireWatch {
+    pub owner: RunOwner,
+    pub session: String,
+    pub message: String,
+}
+
+impl Statement for RetireWatch {
+    type Value = ();
+    type Output = ();
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<()>, StoreError> {
+        let changed = db.execute(
+            "DELETE FROM agent_cross_root_watches WHERE owner=? AND session=? AND message=?",
+            params![
+                serde_json::to_string(&self.owner)?,
+                self.session,
+                self.message
+            ],
+        )? != 0;
+        Ok(Prepared {
+            value: (),
+            changed,
+            notification: Notification::NONE,
+        })
+    }
+
+    fn committed((): ()) {}
+
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
 pub struct PublishCompletion {
     pub owner: RunOwner,
-    pub watch: Watch,
+    pub session: String,
+    pub message: String,
     pub outgoing: Outgoing,
 }
 
@@ -558,8 +599,8 @@ impl Statement for PublishCompletion {
             "DELETE FROM agent_cross_root_watches WHERE owner=? AND session=? AND message=?",
             params![
                 serde_json::to_string(&self.owner)?,
-                self.watch.session,
-                self.watch.message
+                self.session,
+                self.message
             ],
         )? != 0;
         if changed {
