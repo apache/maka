@@ -23,9 +23,8 @@ import {
   Button,
   C,
   captionTextStyle,
+  controlStyle,
   DisclosureChevron,
-  isTouchIdiom,
-  radius,
   readingTextStyle,
 } from './ui';
 import {
@@ -69,13 +68,11 @@ export function UserMessageBody(props: {
             expanded.update((value) => !value);
           }}
           style={{
+            ...controlStyle(),
             alignSelf: 'flex-start',
             flexDirection: 'row',
             alignItems: 'center',
             gap: 6,
-            minHeight: isTouchIdiom() ? 44 : 28,
-            paddingHorizontal: 8,
-            borderRadius: radius(8),
           }}
         >
           <DisclosureChevron open={expanded()} size={14} />
