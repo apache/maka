@@ -1020,9 +1020,15 @@ impl Host {
                     let _gate = self.access_gate.lock().await;
                     let mut sessions = self.sessions.lock().unwrap();
                     sessions.remove(&id);
-                    let stop = sessions.is_empty()
-                        && (!ephemeral_only
-                            || self.options.lifecycle_mode == LifecycleMode::Ephemeral);
+                    let has_local_session = sessions
+                        .values()
+                        .any(|session| matches!(session.principal, Principal::Local));
+                    let stop = if ephemeral_only {
+                        self.options.lifecycle_mode == LifecycleMode::Ephemeral
+                            && !has_local_session
+                    } else {
+                        sessions.is_empty()
+                    };
                     if stop {
                         self.residency.lock().unwrap().paused = true;
                         self.stop.cancel();

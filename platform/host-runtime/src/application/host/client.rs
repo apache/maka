@@ -619,7 +619,7 @@ impl Client {
         self.request_quit(false).await
     }
 
-    /// Close a desktop session, retiring a local candidate when it is the last client.
+    /// Close a desktop session, stopping an ephemeral Host when it is the last local client.
     pub async fn quit_ephemeral(&mut self) -> Result<()> {
         self.request_quit(true).await
     }
