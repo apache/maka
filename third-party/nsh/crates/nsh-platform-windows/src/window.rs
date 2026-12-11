@@ -1595,14 +1595,21 @@ fn handle(
             }
             // A press on its frame, switching to another window, or another app
             // taking the foreground: beyond its root view and the popups, as
-            // the system's menus close.
+            // the system's menus close. Top-level windows already receive
+            // `WM_ACTIVATE(WA_INACTIVE)` on app switch; `WM_ACTIVATEAPP` is
+            // kept only for embedded surfaces whose `root_proc` forwards it.
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
                 crate::popup::press_beyond(surface, hwnd)
             }
-            WM_ACTIVATE if should_dismiss_popups_on_activate(surface, wparam, lparam) => {
+            WM_ACTIVATE
+                if !activation_active(wparam)
+                    && !crate::popup::is_popup_of_host(surface, hwnd, HWND(lparam.0 as _)) =>
+            {
                 crate::popup::press_beyond(surface, hwnd)
             }
-            WM_ACTIVATEAPP if wparam.0 == 0 => crate::popup::press_beyond(surface, hwnd),
+            WM_ACTIVATEAPP if wparam.0 == 0 && !data.top_level && data.window.is_none() => {
+                crate::popup::press_beyond(surface, hwnd)
+            }
             // Its popups are owned by it and go with it.
             WM_DESTROY => crate::popup::clear(surface, hwnd),
             _ => {}
@@ -3096,10 +3103,6 @@ fn activation_active(wparam: WPARAM) -> bool {
     (wparam.0 & 0xffff) != WA_INACTIVE as usize && ((wparam.0 >> 16) & 0xffff) == 0
 }
 
-fn should_dismiss_popups_on_activate(surface: &Surface, wparam: WPARAM, lparam: LPARAM) -> bool {
-    !activation_active(wparam) && !crate::popup::is_popup_of(surface, HWND(lparam.0 as _))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3916,48 +3919,92 @@ mod tests {
     }
 
     #[test]
-    fn wm_activate_dismisses_popups_on_deactivation_except_own_popup() {
-        let view = crate::AppView::new(None, Default::default()).unwrap();
-        let surface = view.surface().clone();
-        // SAFETY: shows the test host window without stealing focus so `popup::sync` opens popups.
+    fn wm_activate_dismisses_popups_once_and_checks_host_ownership() {
+        use nsh_core::desktop::DesktopCommand;
+
+        let _ = crate::popup::take_press_beyond_for_test();
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        // SAFETY: shows the host window without stealing focus so `popup::sync` opens popups.
         unsafe {
-            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE);
         }
-        let overlay = crate::view::NshView::new(78, nsh_core::ViewKind::View);
-        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
-        overlay.state_mut().props.beyond_root = true;
-        overlay.insert_before(&surface.root, None);
-        crate::popup::sync(&surface);
-        let popup_hwnd = crate::popup::exposed(&surface, 78)
-            .expect("popup opened")
-            .hwnd;
+        let host_overlay = crate::view::NshView::new(78, nsh_core::ViewKind::View);
+        host_overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        host_overlay.state_mut().props.beyond_root = true;
+        host_overlay.insert_before(&surface.root, None);
 
-        assert!(!should_dismiss_popups_on_activate(
+        let second_root = crate::view::NshView::new(79, nsh_core::ViewKind::Modal);
+        second_root.insert_before(&surface.root, None);
+        crate::app_window::command(
             &surface,
-            WPARAM(WA_ACTIVE as usize),
-            LPARAM(0)
-        ));
-        assert!(should_dismiss_popups_on_activate(
-            &surface,
-            WPARAM(WA_INACTIVE as usize),
-            LPARAM(0x1234)
-        ));
-        assert!(
-            !should_dismiss_popups_on_activate(
-                &surface,
-                WPARAM(WA_INACTIVE as usize),
-                LPARAM(popup_hwnd.0 as isize)
-            ),
-            "deactivation targeting an own popup must not dismiss it"
+            second_root.id(),
+            Some(&second_root),
+            &DesktopCommand::OpenWindow(Default::default()),
         );
-        assert!(should_dismiss_popups_on_activate(
-            &surface,
-            WPARAM((WA_ACTIVE as usize) | (1 << 16)),
-            LPARAM(0)
-        ));
+        let second_hwnd = crate::app_window::hwnd_of(&surface, second_root.id()).unwrap();
+        // SAFETY: shows the secondary AppWindow without stealing focus.
+        unsafe {
+            let _ = ShowWindow(second_hwnd, SW_SHOWNOACTIVATE);
+        }
+        let second_overlay = crate::view::NshView::new(80, nsh_core::ViewKind::View);
+        second_overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        second_overlay.state_mut().props.beyond_root = true;
+        second_overlay.insert_before(&second_root, None);
 
-        crate::popup::clear(&surface, view.hwnd());
-        // SAFETY: destroys the test's own window synchronously.
-        unsafe { DestroyWindow(view.hwnd()).unwrap() };
+        crate::popup::sync(&surface);
+        let host_popup = crate::popup::exposed(&surface, 78)
+            .expect("host popup opened")
+            .hwnd;
+        let second_popup = crate::popup::exposed(&surface, 80)
+            .expect("second popup opened")
+            .hwnd;
+        let _ = crate::popup::take_press_beyond_for_test();
+
+        // SAFETY: sends activation messages directly to this test's own windows.
+        unsafe {
+            // Deactivating toward this window's own popup must NOT dismiss it.
+            SendMessageW(
+                app.hwnd(),
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(host_popup.0 as isize)),
+            );
+            assert!(crate::popup::take_press_beyond_for_test().is_empty());
+
+            // Deactivating toward another window's popup MUST dismiss this window's popup.
+            SendMessageW(
+                app.hwnd(),
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(second_popup.0 as isize)),
+            );
+            assert_eq!(crate::popup::take_press_beyond_for_test(), vec![ROOT_ID]);
+
+            // App switch sends both `WM_ACTIVATE(WA_INACTIVE, 0)` and `WM_ACTIVATEAPP(0)`:
+            // top-level windows must fire `press_beyond` only once.
+            SendMessageW(
+                second_hwnd,
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                second_hwnd,
+                WM_ACTIVATEAPP,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(
+                crate::popup::take_press_beyond_for_test(),
+                vec![second_root.id()]
+            );
+        }
+
+        crate::popup::clear(&surface, second_hwnd);
+        crate::popup::clear(&surface, app.hwnd());
+        app.stop();
+        // SAFETY: destroys the test's own host window synchronously.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
     }
 }

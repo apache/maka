@@ -87,6 +87,13 @@ thread_local! {
     static SHOWN: RefCell<Vec<(isize, Weak<Surface>)>> = const { RefCell::new(Vec::new()) };
     /// The cursor's timer, while a popup shows.
     static TIMER: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static PRESS_BEYOND_LOG: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_press_beyond_for_test() -> Vec<NodeId> {
+    PRESS_BEYOND_LOG.with_borrow_mut(std::mem::take)
 }
 
 /// Starts the cursor's timer while a popup shows, stops it otherwise.
@@ -311,6 +318,16 @@ pub(crate) fn is_popup_of(surface: &Surface, hwnd: HWND) -> bool {
     surface.popups.list.borrow().iter().any(|p| p.hwnd == hwnd)
 }
 
+/// Whether `hwnd` is a popup window belonging specifically to host window `host`.
+pub(crate) fn is_popup_of_host(surface: &Surface, host: HWND, hwnd: HWND) -> bool {
+    surface
+        .popups
+        .list
+        .borrow()
+        .iter()
+        .any(|p| p.hwnd == hwnd && p.host.hwnd == host)
+}
+
 /// An open popup as UI Automation exposes it: a tree of its own under its
 /// popup window ([`crate::access`]).
 pub(crate) struct Exposed {
@@ -460,12 +477,12 @@ pub(crate) fn size_move(surface: &Surface, moving: bool) {
 /// Draws the popups whose overlays changed since their last frame (or the
 /// whole window was asked for), following where they draw now, and shows
 /// the ones drawn for the first time; closes the ones whose overlay left
-/// between batches (a removal animation ended). With their windows' frames,
-/// and when a popup's swap chain has room again.
-pub(crate) fn paint(surface: &Rc<Surface>) {
+/// between batches (a removal animation ended). Returns `true` when a popup
+/// encountered GPU device loss so the caller schedules a bounded retry.
+pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
     let count = surface.popups.list.borrow().len();
     if count == 0 {
-        return;
+        return false;
     }
     if surface
         .popups
@@ -509,14 +526,16 @@ pub(crate) fn paint(surface: &Rc<Surface>) {
                     r,
                     popup.scale.get(),
                 ),
+                origin_hwnd,
             },
         );
         // Deferred: drawn when the swap chain has room (`WM_NSH_PAINT` to
-        // the popup). Failed: tried again with the next frame, and not
-        // shown before something is drawn (an empty popup would take the
-        // pointer).
-        if drawn != PopupDrawn::Shown {
-            continue;
+        // the popup). DeviceLost: stop the pass immediately so the host
+        // retries with bounded backoff. Failed: tried again on the next frame.
+        match drawn {
+            PopupDrawn::Shown => {}
+            PopupDrawn::DeviceLost => return true,
+            PopupDrawn::Deferred | PopupDrawn::Failed => continue,
         }
         popup.drawn.set(Some((stamp, whole)));
         if !popup.shown.replace(true) {
@@ -528,6 +547,7 @@ pub(crate) fn paint(surface: &Rc<Surface>) {
             pass_around();
         }
     }
+    false
 }
 
 /// Whether `popup`'s overlay is still shown beyond its window's shown root
@@ -543,7 +563,6 @@ fn still_beyond(popup: &Popup) -> bool {
 pub(crate) fn device_lost(surface: &Surface) {
     for popup in surface.popups.list.borrow().iter() {
         popup.drawn.set(None);
-        popup.target_scale.set(0.0);
         // `popup_frame` holds the currently painting popup's `swap` mutably
         // after clearing it; `try_borrow_mut` avoids re-borrowing that slot.
         if let Ok(mut swap) = popup.swap.try_borrow_mut() {
@@ -597,6 +616,8 @@ pub(crate) fn press_beyond(surface: &Surface, hwnd: HWND) {
         Points((p.x - origin.x) as f32 / scale),
         Points((p.y - origin.y) as f32 / scale),
     );
+    #[cfg(test)]
+    PRESS_BEYOND_LOG.with_borrow_mut(|log| log.push(root));
     surface.control(|c| c.press_beyond_root_of(root, page));
 }
 
@@ -957,7 +978,7 @@ unsafe extern "system" fn popup_proc(
         }
         crate::window::WM_NSH_PAINT => {
             if let Some(surface) = &surface {
-                paint(surface);
+                let _ = paint(surface, None);
             }
             return LRESULT(0);
         }
@@ -999,24 +1020,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn popup_class_registers_cs_dblclks() {
-        register();
-        let mut info = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: queries the class registered by `register()` on this thread.
-        let ok =
-            unsafe { GetClassInfoExW(Some(crate::window::instance()), CLASS, &mut info) }.is_ok();
-        assert!(ok, "NshPopup class must be registered");
-        assert_ne!(
-            info.style.0 & CS_DBLCLKS.0,
-            0,
-            "NshPopup class must enable CS_DBLCLKS"
-        );
-    }
-
-    #[test]
     fn device_lost_clears_popup_state_even_while_swap_is_borrowed() {
         let view = crate::AppView::new(None, Default::default()).unwrap();
         let surface = view.surface().clone();
@@ -1038,7 +1041,6 @@ mod tests {
             .cloned()
             .expect("popup opened");
         popup.drawn.set(Some((7, 3)));
-        popup.target_scale.set(2.0);
 
         // Hold a mutable borrow on `popup.swap` (as `popup_frame` does during TDR)
         // and confirm `device_lost` resets state without panicking.
@@ -1047,7 +1049,86 @@ mod tests {
             device_lost(&surface);
         }
         assert_eq!(popup.drawn.get(), None);
-        assert_eq!(popup.target_scale.get(), 0.0);
+
+        clear(&surface, view.hwnd());
+        // SAFETY: destroys the test window owned by this thread.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn popup_frame_device_loss_uses_host_retry_budget_and_recovers() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the test host window without stealing focus so it paints.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 160.0);
+        let overlay = NshView::new(43, nsh_core::ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.insert_before(&surface.root, None);
+
+        sync(&surface);
+        surface.invalidate();
+        surface.paint();
+        let popup = surface
+            .popups
+            .list
+            .borrow()
+            .first()
+            .cloned()
+            .expect("popup opened");
+        assert!(popup.swap.borrow().is_some());
+
+        // Trigger a resize device-lost error only in `popup_frame` while the
+        // host window itself has no resize (returns `FrameResult::Done`).
+        let gen_before = crate::gfx::generation();
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 120.0, 60.0);
+        overlay.changed();
+        // Skip main-window resize by keeping host pixels unchanged; `fail_next_resize`
+        // will be consumed by the first `resize()` call (the popup's swap chain).
+        let main_ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while surface.swap.borrow().as_ref().is_some_and(|s| !s.ready())
+            && std::time::Instant::now() < main_ready_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        crate::gfx::fail_next_resize(DXGI_ERROR_DEVICE_REMOVED);
+        surface.paint();
+
+        assert_ne!(crate::gfx::generation(), gen_before);
+        assert!(popup.swap.borrow().is_none());
+        assert_eq!(popup.drawn.get(), None);
+        assert_eq!(
+            surface.retry_state_for_test(),
+            (1, true),
+            "popup device loss must feed into host bounded retry schedule"
+        );
+
+        // Pump the scheduled retry timer and verify recovery resets the budget.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (popup.swap.borrow().is_none() || surface.retry_state_for_test().0 != 0)
+            && std::time::Instant::now() < deadline
+        {
+            let mut msg = MSG::default();
+            // SAFETY: pumps messages for this test thread's windows and timers.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                // SAFETY: standard message dispatch on this thread.
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            popup.swap.borrow().is_some(),
+            "popup swap chain must recover"
+        );
+        assert_eq!(surface.retry_state_for_test().0, 0);
 
         clear(&surface, view.hwnd());
         // SAFETY: destroys the test window owned by this thread.

@@ -1082,7 +1082,7 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     }
     window.invalid.set(false);
     crate::surface::disarm_retry(window.hwnd, &window.retry_armed);
-    let result = {
+    let mut result = {
         window.painting.set(true);
         let _guard = PaintingGuard(&window.painting);
         let web = window.web.borrow().upgrade();
@@ -1107,6 +1107,13 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
         release_surface(window);
         surface.visibility_changed();
         return;
+    }
+    // Overlays shown beyond it changed with the rest of its tree: their popup
+    // windows draw them before finalizing retry bookkeeping.
+    if result != crate::render::FrameResult::Retry
+        && crate::popup::paint(surface, Some(window.hwnd))
+    {
+        result = crate::render::FrameResult::Retry;
     }
     match result {
         crate::render::FrameResult::Done => {
@@ -1134,9 +1141,6 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
             crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
         }
     }
-    // Overlays shown beyond it changed with the rest of its tree: their popup
-    // windows draw them.
-    crate::popup::paint(surface);
 }
 
 /// The windows of the app's own whose anchored overlays may show in popup
