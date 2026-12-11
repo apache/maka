@@ -199,8 +199,10 @@ pub enum Request {
     RevokePeerAccess {
         peer_id: String,
     },
-    ClearPeerLocalRevocation {
+    SetServerDeviceAccess {
+        roster_id: Uuid,
         peer_id: String,
+        allowed: bool,
     },
     PeerPairingInfo,
     RedeemPeerPairing {
@@ -244,7 +246,7 @@ pub enum Response {
     PeerAccessRevoked,
     Pairing(Result<super::Pairing>),
     Revoked(Result<bool>),
-    PeerLocalRevocationCleared(Result<bool>),
+    ServerDeviceAccessSet(Result<()>),
     ComputerPermissionRequested(Result<()>),
     RemoteAccessStatus(Result<super::remote_access::RemoteAccessStatus>),
     RemoteAccessUpdated(Result<super::remote_access::RemoteAccessConfig>),

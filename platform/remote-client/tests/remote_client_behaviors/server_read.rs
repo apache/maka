@@ -34,6 +34,288 @@ use tokio_rustls::TlsAcceptor;
 const TOKEN: &str = "fixture_member_token";
 
 #[tokio::test]
+async fn server_dial_reports_local_block_only_for_a_current_member() {
+    use maka_host_runtime::{
+        application::host::{
+            Client, PeerAccessSync, PeerId,
+            protocol::{Request, Response},
+        },
+        ipc::LocalListener,
+    };
+    use maka_remote_client::{RemoteClientError, ServerConnection};
+    use maka_remote_transport::{
+        Relay,
+        host::HostPeerTransport,
+        maka_server::{
+            CheckHostDeviceRequest, HeartbeatRequest, InviteRequest, InviteRole, MakaServer,
+            MakaServerClient, MakaServerConfig,
+        },
+        server::RelayTls,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let state = tempfile::tempdir().unwrap();
+        let loopback = "127.0.0.1:0".parse().unwrap();
+        let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: state.path().join("server"),
+            relay_http: None,
+            relay_https: Some(loopback),
+            quic: Some(loopback),
+            api_http: Some(loopback),
+            api_https: None,
+            advertise_host: None,
+            extra_advertise_hosts: Vec::new(),
+            credentials: Some(tls),
+            publish_pin: true,
+            relay_auth_token: None,
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: Vec::new(),
+            web_limits: Default::default(),
+            web_ui: None,
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+        let server_client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+        let admin = ready.admin_token.as_deref().unwrap();
+        let invite = |role| InviteRequest {
+            role,
+            label: None,
+            ttl_secs: 60,
+            max_uses: 1,
+            control: false,
+        };
+        let member = DeviceIdentity::generate().unwrap();
+        let peer = PeerId::new(member.public_key().to_string()).unwrap();
+        let device_invite = server_client
+            .invite(admin, &invite(InviteRole::Device))
+            .await
+            .unwrap();
+        let member_token = server_client
+            .join_device(&device_invite.token, &member, "Traveler".into())
+            .await
+            .unwrap()
+            .device_token;
+        let connection = ServerConnection::save_membership(
+            &state.path().join("member.json"),
+            &ready.server_url,
+            Vec::new(),
+            None,
+            member_token.clone(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let mut fixtures = Vec::new();
+        for name in ["Alpha", "Beta"] {
+            let (dir, host) = super::logs_host().await;
+            let host_invite = server_client
+                .invite(admin, &invite(InviteRole::Host))
+                .await
+                .unwrap();
+            let enrolled = server_client
+                .join_host(
+                    &host_invite.token,
+                    host.device_identity(),
+                    host.root_id().parse().unwrap(),
+                    name.into(),
+                )
+                .await
+                .unwrap();
+            let relay = Relay::new(&ready.relay_urls[0], None, None).unwrap();
+            let transport = HostPeerTransport::bind(&host, &[relay], true)
+                .await
+                .unwrap()
+                .require_directory_grant(server_client.clone(), enrolled.host_token.clone())
+                .unwrap();
+            let routes = transport.wait_for_relay().await.unwrap();
+            server_client
+                .heartbeat(
+                    &enrolled.host_token,
+                    &HeartbeatRequest {
+                        relay_urls: routes,
+                        capabilities: vec!["native-peer".into()],
+                        since_revision: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let (sender, ingress) = HostPeerTransport::ingress();
+            let peer_task = tokio::spawn(transport.serve(sender, cancel.clone(), |_, _| {}));
+            #[cfg(unix)]
+            let socket = dir.path().join("owner.sock");
+            #[cfg(windows)]
+            let socket =
+                std::path::PathBuf::from(format!(r"\\.\pipe\maka-block-{}", uuid::Uuid::new_v4()));
+            let listener = LocalListener::bind(&socket).unwrap();
+            let host_task = tokio::spawn({
+                let host = host.clone();
+                let cancel = cancel.clone();
+                async move {
+                    host.serve_with_peers(listener, None, Some(ingress), cancel)
+                        .await
+                }
+            });
+            let roster_id = uuid::Uuid::new_v4();
+            assert!(
+                host.apply_server_directory(
+                    roster_id,
+                    host.server_directory_generation(),
+                    [(peer.clone(), "Traveler".into())].into(),
+                    None,
+                    BTreeMap::new(),
+                    Vec::new(),
+                )
+                .await
+                .unwrap()
+            );
+            fixtures.push((
+                dir,
+                host,
+                socket,
+                roster_id,
+                peer_task,
+                host_task,
+                enrolled.host_token,
+            ));
+        }
+        let directory = connection.directory().await.unwrap();
+        let alpha = directory
+            .hosts
+            .iter()
+            .find(|host| host.display_name == "Alpha")
+            .unwrap();
+        let beta = directory
+            .hosts
+            .iter()
+            .find(|host| host.display_name == "Beta")
+            .unwrap();
+        let (_, host, socket, roster_id, _, _, host_token) = &fixtures[0];
+        let owner = Client::connect(socket, Some(host.epoch())).await.unwrap();
+        let set = |allowed| {
+            owner.local_owner_control(Request::SetServerDeviceAccess {
+                roster_id: *roster_id,
+                peer_id: peer.as_str().into(),
+                allowed,
+            })
+        };
+        let mut target = CheckHostDeviceRequest {
+            root_id: alpha.root_id.clone(),
+            host_peer_id: alpha.peer_id.clone(),
+            device_peer_id: peer.as_str().to_owned().try_into().unwrap(),
+        };
+        assert!(
+            server_client
+                .check_host_device(&member_token, &target)
+                .await
+                .is_err()
+        );
+        target.host_peer_id = beta.peer_id.clone();
+        assert!(
+            server_client
+                .check_host_device(host_token, &target)
+                .await
+                .is_err()
+        );
+
+        assert!(matches!(
+            set(false).await.unwrap(),
+            Response::ServerDeviceAccessSet(Ok(()))
+        ));
+        assert!(matches!(
+            directory.connect(&member, alpha).await,
+            Err(RemoteClientError::LocalAccessBlocked)
+        ));
+        drop(directory.connect(&member, beta).await.unwrap());
+        let old_generation = host.server_directory_generation();
+        assert!(matches!(
+            set(true).await.unwrap(),
+            Response::ServerDeviceAccessSet(Ok(()))
+        ));
+        assert!(
+            !host
+                .apply_server_directory(
+                    *roster_id,
+                    old_generation,
+                    [(peer.clone(), "Traveler".into())].into(),
+                    None,
+                    BTreeMap::new(),
+                    Vec::new(),
+                )
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            directory.connect(&member, alpha).await,
+            Err(RemoteClientError::PeerAccessRevoked)
+        ));
+        host.sync_peer_access(
+            PeerAccessSync::Snapshot,
+            vec![peer.clone()],
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        drop(directory.connect(&member, alpha).await.unwrap());
+
+        assert!(matches!(
+            set(false).await.unwrap(),
+            Response::ServerDeviceAccessSet(Ok(()))
+        ));
+        server_client
+            .revoke(admin, target.device_peer_id)
+            .await
+            .unwrap();
+        assert!(matches!(
+            directory.connect(&member, alpha).await,
+            Err(RemoteClientError::PeerAccessRevoked)
+        ));
+        assert!(matches!(
+            set(true).await.unwrap(),
+            Response::ServerDeviceAccessSet(Ok(()))
+        ));
+        let current = server_client.directory(host_token).await.unwrap();
+        assert!(current.devices.is_empty());
+        host.sync_peer_access(
+            PeerAccessSync::Snapshot,
+            Vec::new(),
+            BTreeMap::new(),
+            vec![peer.clone()],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            directory.connect(&member, alpha).await,
+            Err(RemoteClientError::PeerAccessRevoked)
+        ));
+
+        let outsider = DeviceIdentity::generate().unwrap();
+        let outsider_peer = PeerId::new(outsider.public_key().to_string()).unwrap();
+        host.grant_peer_access(outsider_peer.clone()).await.unwrap();
+        host.revoke_peer_access(outsider_peer).await.unwrap();
+        assert!(matches!(
+            directory.connect(&outsider, alpha).await,
+            Err(RemoteClientError::PeerAccessRevoked)
+        ));
+        cancel.cancel();
+        for (_, _, _, _, peer_task, host_task, _) in fixtures {
+            peer_task.await.unwrap().unwrap();
+            host_task.await.unwrap().unwrap();
+        }
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn reads_the_directory_and_mirror_over_authenticated_https() {
     let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
     let root: RegisteredRootId = "ab".repeat(32).parse().unwrap();

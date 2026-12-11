@@ -56,7 +56,7 @@ export function HostListNotices(props: {
         const error = () => {
           const connection = state();
           return connection.status === 'error' && connection.error !== disconnect()
-            ? hostConnectionErrorDetail(connection.error, host().mirrored === true)
+            ? hostConnectionErrorDetail(connection.error, connection.serverConnectFailure)
             : undefined;
         };
         const showOfflineNotice = () => {
@@ -91,7 +91,7 @@ export function HostListNotices(props: {
                   tone="warning"
                   title={tr('Computer disconnected')}
                   source={name()}
-                  detail={hostConnectionErrorDetail(reason(), host().mirrored === true)}
+                  detail={reason()}
                   onDismiss={() => dismissDisconnectNotice(rootId)}
                 />
               )}

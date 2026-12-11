@@ -30,7 +30,7 @@ mod store;
 
 pub use client::{
     Attachments, PreparedMutation, ReadResource, RemoteCallHandle, RemoteClientError,
-    RemoteDeploymentRef, RemoteHostConnection, RemoteSubscription,
+    RemoteDeploymentRef, RemoteHostConnection, RemoteSubscription, ServerConnectFailure,
 };
 pub use fleet::{FleetRouter, PreparedRootMutation, RootTransport};
 pub use journal::{OperationState, PendingOperation, PendingOperationJournal};

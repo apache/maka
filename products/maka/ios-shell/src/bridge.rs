@@ -176,7 +176,11 @@ struct Attempt {
 
 enum Admission {
     Connecting(Attempt),
-    Error { reason: String, can_retry: bool },
+    Error {
+        reason: String,
+        can_retry: bool,
+        server_failure: Option<maka_remote_client::ServerConnectFailure>,
+    },
 }
 
 struct Redeeming {
@@ -662,8 +666,13 @@ impl Bridge {
         for (root, admission) in &state.admissions {
             let info = match admission {
                 Admission::Connecting(_) => json!({"status": "connecting"}),
-                Admission::Error { reason, can_retry } => json!({
+                Admission::Error {
+                    reason,
+                    can_retry,
+                    server_failure,
+                } => json!({
                     "status": "error", "error": reason,
+                    "serverConnectFailure": server_failure.map(|failure| failure.code()),
                     "autoReconnect": *can_retry
                         && !state.peer(root).is_some_and(|peer| state.reconnect_paused(root, peer)),
                 }),
@@ -1033,7 +1042,7 @@ impl Bridge {
             .confirm_pairing(pending, id, &cancel, &sas, label)
             .await;
         self.state.lock().await.redeeming.remove(&id);
-        self.finish_admission(&root, id, &cancel, &result, true)
+        self.finish_admission(&root, id, &cancel, &result, true, None)
             .await;
         self.finish_pairing(pairing_id).await;
         result.map(|snapshot| {
@@ -1268,17 +1277,28 @@ impl Bridge {
             let directory = directory.clone();
             dials.spawn(async move {
                 let root: RootId = host.root_id.clone().into();
+                let mut server_failure = maka_remote_client::ServerConnectFailure::Unknown;
                 let result = async {
                     let connection = cancel
                         .run_until_cancelled(directory.connect(&bridge.identity, &host))
                         .await
                         .ok_or("connection cancelled")?
-                        .map_err(error)?;
+                        .map_err(|cause| {
+                            server_failure = cause.server_connect_failure();
+                            error(cause)
+                        })?;
                     bridge.install(id, connection, "quic", None).await
                 }
                 .await;
                 bridge
-                    .finish_admission(root.as_str(), id, &cancel, &result, false)
+                    .finish_admission(
+                        root.as_str(),
+                        id,
+                        &cancel,
+                        &result,
+                        false,
+                        Some(server_failure),
+                    )
                     .await;
             });
         }
@@ -1369,7 +1389,7 @@ impl Bridge {
             self.install(id, connection, "quic", credential).await
         }
         .await;
-        self.finish_admission(root, id, &cancel, &result, can_retry)
+        self.finish_admission(root, id, &cancel, &result, can_retry, None)
             .await;
         result
     }
@@ -1400,7 +1420,7 @@ impl Bridge {
             self.install(id, connection, "websocket", None).await
         }
         .await;
-        self.finish_admission(root, id, &cancel, &result, true)
+        self.finish_admission(root, id, &cancel, &result, true, None)
             .await;
         result
     }
@@ -1412,6 +1432,7 @@ impl Bridge {
         cancel: &CancellationToken,
         result: &Result<Value, String>,
         can_retry: bool,
+        server_failure: Option<maka_remote_client::ServerConnectFailure>,
     ) {
         let Err(reason) = result else {
             return;
@@ -1426,6 +1447,7 @@ impl Bridge {
                     Admission::Error {
                         reason: reason.clone(),
                         can_retry,
+                        server_failure,
                     },
                 );
             }
@@ -1703,6 +1725,7 @@ impl Bridge {
                                 state.admissions.entry(root.to_owned()).or_insert_with(|| Admission::Error {
                                     reason: cause.to_string(),
                                     can_retry: retryable(cause),
+                                    server_failure: None,
                                 });
                             }
                             let mut snapshot = self.snapshot(&state);
@@ -1915,7 +1938,9 @@ fn decode<T: serde::de::DeserializeOwned>(data: Value) -> Result<T, String> {
 fn retryable(cause: &RemoteClientError) -> bool {
     !matches!(
         cause,
-        RemoteClientError::RelayAuth(_) | RemoteClientError::PeerAccessRevoked
+        RemoteClientError::RelayAuth(_)
+            | RemoteClientError::PeerAccessRevoked
+            | RemoteClientError::LocalAccessBlocked
     )
 }
 

@@ -79,6 +79,7 @@ pub struct RootInfo {
     pub state: RootConnectionState,
     pub rtt_ms: Option<u32>,
     pub last_error: Option<String>,
+    pub server_connect_failure: Option<maka_remote_client::ServerConnectFailure>,
     pub connected: bool,
     pub connecting: bool,
     pub mirrored: bool,
@@ -255,6 +256,7 @@ fn apply_directory_if_current(
                 DisconnectedState::Offline
             },
             last_error: None,
+            server_connect_failure: None,
             endpoints: Vec::new(),
             connection: None,
         });
@@ -262,6 +264,9 @@ fn apply_directory_if_current(
         let route_changed = peer_changed
             || root.last_relay_urls != host.relay_urls
             || (!root.server_online && host.online);
+        if route_changed || !host.online {
+            root.server_connect_failure = None;
+        }
         if (peer_changed || !host.online)
             && let Some(connection) = root.connection.take()
         {
@@ -308,6 +313,7 @@ struct Registration {
     next_dial_at: Option<Instant>,
     disconnected: DisconnectedState,
     last_error: Option<String>,
+    server_connect_failure: Option<maka_remote_client::ServerConnectFailure>,
     name: String,
     endpoints: Vec<String>,
     connection: Option<Arc<RemoteRoot>>,
@@ -349,6 +355,7 @@ impl Registration {
             state,
             rtt_ms,
             last_error: self.last_error.clone(),
+            server_connect_failure: self.server_connect_failure,
             connected: self.connection.is_some(),
             connecting: matches!(
                 state,
@@ -645,6 +652,7 @@ impl FleetClient {
             state: RootConnectionState::Local,
             rtt_ms: None,
             last_error: None,
+            server_connect_failure: None,
             connected: true,
             connecting: false,
             mirrored: false,
@@ -1141,7 +1149,11 @@ impl FleetClient {
                     )?;
                 }
                 Err(error) => {
-                    let is_revoked = matches!(error, RemoteClientError::PeerAccessRevoked);
+                    let is_revoked = matches!(
+                        error,
+                        RemoteClientError::PeerAccessRevoked
+                            | RemoteClientError::LocalAccessBlocked
+                    );
                     let err_msg = error.to_string();
                     let mut should_log = false;
                     if self.server_epoch.load(Ordering::Acquire) == expected_epoch {
@@ -1153,6 +1165,7 @@ impl FleetClient {
                         {
                             should_log = root.last_error.as_deref() != Some(err_msg.as_str());
                             root.last_error = Some(err_msg.clone());
+                            root.server_connect_failure = Some(error.server_connect_failure());
                             root.dial_failures = root.dial_failures.saturating_add(1);
                             let shift = root.dial_failures.saturating_sub(1).min(3);
                             let backoff = Duration::from_secs((5u64 << shift).min(30));
@@ -1282,6 +1295,7 @@ impl FleetClient {
             next_dial_at: None,
             disconnected: DisconnectedState::Offline,
             last_error: None,
+            server_connect_failure: None,
             name: name
                 .filter(|name| !name.trim().is_empty())
                 .or_else(|| prev.map(|root| root.name.clone()))
@@ -1315,10 +1329,15 @@ impl FleetClient {
                     root.connection = None;
                     let is_revoked = matches!(
                         &disconnected,
-                        Some(Err(RemoteClientError::PeerAccessRevoked))
+                        Some(Err(RemoteClientError::PeerAccessRevoked
+                            | RemoteClientError::LocalAccessBlocked))
                     );
                     if let Some(Err(err)) = &disconnected {
                         root.last_error = Some(err.to_string());
+                        root.server_connect_failure = root
+                            .server_peer
+                            .as_ref()
+                            .map(|_| err.server_connect_failure());
                     }
                     if disconnected.is_some() && !is_revoked && root.server_peer.is_some() {
                         root.disconnected = DisconnectedState::Reconnecting {

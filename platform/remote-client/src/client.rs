@@ -42,6 +42,20 @@ use tokio::io::{
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use uuid::Uuid;
 
+impl RemoteClientError {
+    pub fn server_connect_failure(&self) -> ServerConnectFailure {
+        match self {
+            Self::LocalAccessBlocked => ServerConnectFailure::LocalAccessBlocked,
+            Self::PeerAccessRevoked => ServerConnectFailure::AccessDenied,
+            Self::Io(error) if error.kind() == io::ErrorKind::TimedOut => {
+                ServerConnectFailure::TimedOut
+            }
+            Self::HostHandshakeFailed(_) => ServerConnectFailure::HandshakeFailed,
+            _ => ServerConnectFailure::Unknown,
+        }
+    }
+}
+
 const HOST_PROTOCOL_VERSION: u32 = 1;
 const RESOURCE_CHUNK_LIMIT: usize = 64 * 1024;
 // Local memory bound for untrusted replies, not a Host wire limit.
@@ -49,6 +63,27 @@ const MAX_CONTROL_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) trait StreamIo: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> StreamIo for S {}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ServerConnectFailure {
+    LocalAccessBlocked,
+    AccessDenied,
+    TimedOut,
+    HandshakeFailed,
+    Unknown,
+}
+
+impl ServerConnectFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::LocalAccessBlocked => "localAccessBlocked",
+            Self::AccessDenied => "accessDenied",
+            Self::TimedOut => "timedOut",
+            Self::HandshakeFailed => "handshakeFailed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
 
 pub(crate) type BoxedStream = Box<dyn StreamIo>;
 
@@ -92,6 +127,10 @@ pub enum RemoteClientError {
     HostRejected(String),
     #[error("peer access revoked")]
     PeerAccessRevoked,
+    #[error("Host disabled access for this device")]
+    LocalAccessBlocked,
+    #[error("Host session handshake failed: {0}")]
+    HostHandshakeFailed(#[source] Box<RemoteClientError>),
     #[error("unknown Host endpoint '{0}'")]
     UnknownEndpoint(String),
     #[error("serialization error: {0}")]
@@ -564,13 +603,8 @@ impl RemoteHostConnection {
             }
         }
         .await;
-        let (connected, anchor) = handshake.map_err(|cause| {
-            if link.access_revoked() {
-                RemoteClientError::PeerAccessRevoked
-            } else {
-                cause
-            }
-        })?;
+        let (connected, anchor) =
+            handshake.map_err(|cause| link.access_denial().unwrap_or(cause))?;
         if connected.version != HOST_PROTOCOL_VERSION
             || connected.epoch.is_nil()
             || connected.session.is_nil()

@@ -187,6 +187,14 @@ pub struct Heartbeat {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CheckHostDeviceRequest {
+    pub root_id: RegisteredRootId,
+    pub host_peer_id: ServerPeerId,
+    pub device_peer_id: ServerPeerId,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RevokeDeviceRequest {
     pub peer_id: ServerPeerId,
 }

@@ -177,12 +177,21 @@ export function hostStatusKind(rootId: string): StatusKind {
   }
 }
 
-export function hostConnectionErrorDetail(error: string, serverManaged: boolean): string {
-  if (!serverManaged) return error;
-  const hint = tr(
-    'Check that the computer is online. Ask its owner to check Settings → Remote Access → Local access blocks for the Peer ID in this iPhone’s Diagnostics. If there is a matching block, the owner can clear it before you retry.',
-  );
-  return `${error}\n\n${hint}`;
+export function hostConnectionErrorDetail(error: string, failure?: string | null): string {
+  switch (failure) {
+    case 'localAccessBlocked':
+      return tr('This computer has blocked this device.');
+    case 'accessDenied':
+      return tr('Access denied.');
+    case 'timedOut':
+      return tr('Connection timed out.');
+    case 'handshakeFailed':
+      return tr('Host session handshake failed.');
+    case 'unknown':
+      return tr('Could not connect.');
+    default:
+      return error;
+  }
 }
 
 export function hostStatusText(rootId: string): string {

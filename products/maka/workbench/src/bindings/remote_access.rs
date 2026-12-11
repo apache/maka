@@ -42,11 +42,17 @@ struct DesktopRemoteAccessStatus {
 }
 
 pub(super) enum Action {
-    Status { invite_id: Option<String> },
+    Status {
+        invite_id: Option<String>,
+    },
     Pair,
     List,
     Revoke(String),
-    ClearLocalRevocation(String),
+    SetServerDeviceAccess {
+        roster_id: uuid::Uuid,
+        peer_id: String,
+        allowed: bool,
+    },
     Update(RemoteAccessUpdate),
     BuiltinServerStatus,
     BuiltinServerInvite(BuiltinServerInviteRequest),
@@ -397,7 +403,15 @@ pub(super) async fn control(
             }),
             Action::List => Request::ListPeerAccess,
             Action::Revoke(peer_id) => Request::RevokePeerAccess { peer_id },
-            Action::ClearLocalRevocation(peer_id) => Request::ClearPeerLocalRevocation { peer_id },
+            Action::SetServerDeviceAccess {
+                roster_id,
+                peer_id,
+                allowed,
+            } => Request::SetServerDeviceAccess {
+                roster_id,
+                peer_id,
+                allowed,
+            },
             Action::Update(update) => Request::UpdateRemoteAccess(update),
             Action::BuiltinServerStatus => Request::BuiltinServerStatus,
             Action::BuiltinServerInvite(req) => Request::BuiltinServerInvite(req),
@@ -427,9 +441,8 @@ pub(super) async fn control(
                     })
                     .collect::<Vec<_>>(),
             ),
-            Response::Revoked(value) | Response::PeerLocalRevocationCleared(value) => {
-                to_value(value?)
-            }
+            Response::Revoked(value) => to_value(value?),
+            Response::ServerDeviceAccessSet(value) => to_value(value?),
             _ => return Err("unexpected Host remote access response".into()),
         }
         .map_err(|error| error.to_string())

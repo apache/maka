@@ -24,7 +24,8 @@ mod peer;
 mod record;
 use crate::{ConfigurationStore, Result, TransactionMode};
 pub use peer::{
-    HostPeerAccess, NewHostPeerPairingInvite, PairingInviteState, PeerAccessSync, PeerGrant, PeerId,
+    HostDevicePolicy, HostPeerAccess, NewHostPeerPairingInvite, PairingInviteState, PeerAccessSync,
+    PeerGrant, PeerId,
 };
 use record::load;
 pub use record::{AccessChange, AccessCreateMode, AccessCredential, CredentialState};

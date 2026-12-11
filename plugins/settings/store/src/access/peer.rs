@@ -165,11 +165,44 @@ impl ConfigurationStore {
         .await
     }
 
-    pub async fn list_host_peer_local_revocations(&self) -> Result<Vec<String>> {
-        self.transaction(TransactionMode::Deferred, |tx| {
+    pub async fn host_peer_locally_revoked(&self, peer: PeerId) -> Result<bool> {
+        self.transaction(TransactionMode::Deferred, move |tx| {
             Ok(tx
-                .prepare_cached("SELECT peer_id FROM host_peer_local_revocations ORDER BY peer_id")?
-                .query_map([], |row| row.get(0))?
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM host_peer_local_revocations WHERE peer_id = ?)",
+                )?
+                .query_row([peer.as_str()], |row| row.get(0))?)
+        })
+        .await
+    }
+
+    pub async fn host_device_policies(
+        &self,
+        peers: Vec<String>,
+        deployment: String,
+    ) -> Result<BTreeMap<String, HostDevicePolicy>> {
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            let peers = serde_json::to_string(&peers)?;
+            Ok(tx
+                .prepare_cached(
+                    "SELECT device.value, block.peer_id IS NOT NULL, grant.peer_id IS NOT NULL
+                 FROM json_each(?1) AS device
+                 LEFT JOIN host_peer_local_revocations AS block ON block.peer_id = device.value
+                 LEFT JOIN host_peer_access AS grant
+                   ON grant.peer_id = device.value AND grant.host_grant = ?2",
+                )?
+                .query_map(params![peers, deployment], |row| {
+                    let blocked: bool = row.get(1)?;
+                    let allowed: bool = row.get(2)?;
+                    let policy = if blocked {
+                        HostDevicePolicy::Blocked
+                    } else if allowed {
+                        HostDevicePolicy::Allowed
+                    } else {
+                        HostDevicePolicy::Pending
+                    };
+                    Ok((row.get(0)?, policy))
+                })?
                 .collect::<rusqlite::Result<_>>()?)
         })
         .await
@@ -262,6 +295,14 @@ fn clear_local_revocation(db: &Connection, peer: &PeerId) -> rusqlite::Result<bo
         .prepare_cached("DELETE FROM host_peer_local_revocations WHERE peer_id = ?")?
         .execute([peer.as_str()])?
         != 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostDevicePolicy {
+    Allowed,
+    Blocked,
+    Pending,
 }
 
 pub struct NewHostPeerPairingInvite {

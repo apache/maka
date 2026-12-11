@@ -862,16 +862,29 @@ impl ServerDirectory {
             let endpoint = PeerEndpoint::bind(identity, &relays, false)
                 .await
                 .map_err(RemoteClientError::Transport)?;
-            let peer = endpoint
-                .connect(&key)
-                .await
-                .map_err(RemoteClientError::Transport)?;
+            let peer = endpoint.connect(&key).await.map_err(|cause| {
+                if cause.is::<maka_remote_transport::LocalAccessBlocked>() {
+                    RemoteClientError::LocalAccessBlocked
+                } else if cause.is::<maka_remote_transport::PeerAccessRevoked>() {
+                    RemoteClientError::PeerAccessRevoked
+                } else if cause.is::<maka_remote_transport::RelayAuthRejected>() {
+                    RemoteClientError::RelayAuth(maka_remote_transport::RelayAuthRejected)
+                } else {
+                    RemoteClientError::Transport(cause)
+                }
+            })?;
             RemoteHostConnection::connect(
                 Link::peer(endpoint, peer),
                 host.root_id.as_str(),
                 identity.public_key().to_string().into(),
             )
             .await
+            .map_err(|cause| match cause {
+                RemoteClientError::LocalAccessBlocked | RemoteClientError::PeerAccessRevoked => {
+                    cause
+                }
+                _ => RemoteClientError::HostHandshakeFailed(Box::new(cause)),
+            })
         };
         tokio::time::timeout(Duration::from_secs(5), dial)
             .await

@@ -80,7 +80,31 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryPeerAccess {
+    Granted,
+    LocallyBlocked,
+    NoGrant,
+}
+
 impl Host {
+    pub async fn directory_peer_access(&self, peer: &PeerId) -> Result<DirectoryPeerAccess> {
+        let _gate = self.access_gate.lock().await;
+        if self.peer_grant(peer).await?.is_some() {
+            return Ok(DirectoryPeerAccess::Granted);
+        }
+        let blocked = self
+            .access
+            .host_peer_locally_revoked(peer.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(if blocked {
+            DirectoryPeerAccess::LocallyBlocked
+        } else {
+            DirectoryPeerAccess::NoGrant
+        })
+    }
+
     pub(super) async fn credential(&self, hash: &str) -> Result<AccessCredential> {
         self.access
             .authenticate_access_credential(hash.into(), now()?)
@@ -226,19 +250,23 @@ impl Host {
         // the caller drops its acknowledgement future.
         tokio::spawn(async move {
             let _gate = host.access_gate.lock().await;
-            let changed = host
-                .access
-                .revoke_host_peer_access(peer_id.clone())
-                .await
-                .map_err(|error| error.to_string())?;
-            if changed {
-                host.fence_revoked_peer(&peer_id);
-            }
-            host.clear_peer_sas(&peer_id);
-            Ok(changed)
+            host.revoke_peer_access_locked(&peer_id).await
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    pub(super) async fn revoke_peer_access_locked(&self, peer: &PeerId) -> Result<bool> {
+        let changed = self
+            .access
+            .revoke_host_peer_access(peer.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        if changed {
+            self.fence_revoked_peer(peer);
+        }
+        self.clear_peer_sas(peer);
+        Ok(changed)
     }
 
     /// Trusted embedding only. Keep the durable delta and live revocations together.
@@ -249,9 +277,6 @@ impl Host {
         hosts: BTreeMap<PeerId, String>,
         revoked: Vec<PeerId>,
     ) -> Result<()> {
-        if !hosts.is_empty() && self.root_ingress_grant.is_none() {
-            return Err("Root ingress grant is required to enroll Host peers".into());
-        }
         if mode == super::PeerAccessSync::Delta
             && devices.is_empty()
             && hosts.is_empty()
@@ -262,22 +287,36 @@ impl Host {
         let host = self.clone();
         tokio::spawn(async move {
             let _gate = host.access_gate.lock().await;
-            if host.stop.is_cancelled() {
-                return Err("Host is closing".into());
-            }
-            let removed = host
-                .access
-                .sync_host_peer_access(host.device_grant.clone(), mode, devices, hosts, revoked)
+            host.sync_peer_access_locked(mode, devices, hosts, revoked)
                 .await
-                .map_err(|error| error.to_string())?;
-            for peer in removed {
-                host.fence_revoked_peer(&peer);
-                host.clear_peer_sas(&peer);
-            }
-            Ok(())
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    pub(super) async fn sync_peer_access_locked(
+        &self,
+        mode: super::PeerAccessSync,
+        devices: Vec<PeerId>,
+        hosts: BTreeMap<PeerId, String>,
+        revoked: Vec<PeerId>,
+    ) -> Result<()> {
+        if self.stop.is_cancelled() {
+            return Err("Host is closing".into());
+        }
+        if !hosts.is_empty() && self.root_ingress_grant.is_none() {
+            return Err("Root ingress grant is required to enroll Host peers".into());
+        }
+        let removed = self
+            .access
+            .sync_host_peer_access(self.device_grant.clone(), mode, devices, hosts, revoked)
+            .await
+            .map_err(|error| error.to_string())?;
+        for peer in removed {
+            self.fence_revoked_peer(&peer);
+            self.clear_peer_sas(&peer);
+        }
+        Ok(())
     }
 
     /// Call under access_gate, after removing the durable grant.

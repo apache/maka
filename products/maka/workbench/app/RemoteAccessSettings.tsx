@@ -254,38 +254,50 @@ function RemoteAccessForm({ owner }: Props) {
           </If>
         </If>
 
-        <If
-          when={
-            live().externalServer ||
-            owner.builtinStatus()?.state === 'running' ||
-            live().locallyRevokedPeerIds.length > 0
-          }
-        >
-          <SettingsSection
-            title={tr('Local access blocks')}
-            note={tr(
-              'Clearing a block affects only this computer. A device can reconnect after sync only if Maka Server still authorizes it.',
-            )}
-          >
-            <If when={live().locallyRevokedPeerIds.length === 0}>
-              <SettingsRow label={tr('No local access blocks')} tone="muted" />
-            </If>
-            <Each of={live().locallyRevokedPeerIds} key={(peerId) => peerId}>
-              {(peerId) => (
+        <If when={live().serverDevices}>
+          {(roster) => (
+            <SettingsSection
+              title={tr('Server devices')}
+              note={tr('Changes apply only to this computer.')}
+            >
+              <If when={roster().error}>
                 <SettingsRow
-                  label={tr('Device Peer ID')}
-                  description={peerId()}
-                  trailing={
-                    <SettingsButton
-                      label={tr('Clear block')}
-                      disabled={owner.anyBusy()}
-                      onPress={() => void owner.clearLocalRevocation(peerId())}
-                    />
-                  }
+                  label={tr('Error')}
+                  description={roster().error ?? undefined}
+                  tone="danger"
                 />
-              )}
-            </Each>
-          </SettingsSection>
+              </If>
+              <If when={roster().devices.length === 0}>
+                <SettingsRow label={tr('No devices enrolled.')} tone="muted" />
+              </If>
+              <Each of={roster().devices} key={(device) => device.peerId}>
+                {(device) => (
+                  <SettingsSwitch
+                    label={device().name}
+                    description={
+                      device().access === 'pending'
+                        ? tr('Waiting for Server authorization…')
+                        : tr('Allow access to this computer')
+                    }
+                    accessibilityLabel={tr('Allow access to this computer for {device}', {
+                      device: device().name,
+                    })}
+                    checked={device().access === 'allowed'}
+                    disabled={
+                      owner.anyBusy() || !!owner.loadError() || device().access === 'pending'
+                    }
+                    onPress={() =>
+                      void owner.setServerDeviceAccess(
+                        roster().rosterId,
+                        device().peerId,
+                        device().access === 'blocked',
+                      )
+                    }
+                  />
+                )}
+              </Each>
+            </SettingsSection>
+          )}
         </If>
         <If when={owner.actionError() && !owner.confirming()}>
           <SettingsProblem message={owner.actionError()} />

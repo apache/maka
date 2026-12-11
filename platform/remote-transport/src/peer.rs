@@ -72,6 +72,7 @@ pub const HOST_ALPN: &[u8] = b"maka/host/v1";
 // A negotiated pre-redeem metadata query; the v1 ticket and redemption wire stay unchanged.
 pub(crate) const PAIRING_INFO_ALPN: &[u8] = b"maka/host/v1/pairing-info";
 pub(crate) const PEER_ACCESS_REVOKED_CODE: u32 = 1;
+pub(crate) const LOCAL_ACCESS_BLOCKED_CODE: u32 = 2;
 
 pub struct Relay {
     config: RelayConfig,
@@ -338,6 +339,11 @@ impl PeerEndpoint {
                         source: ConnectingError::ConnectionError { source, .. },
                         ..
                     } if is_peer_access_revoked(source) => Box::new(PeerAccessRevoked),
+                    ConnectError::Connection { source, .. }
+                    | ConnectError::Connecting {
+                        source: ConnectingError::ConnectionError { source, .. },
+                        ..
+                    } if is_local_access_blocked(source) => Box::new(LocalAccessBlocked),
                     _ => Box::new(cause),
                 }
             })?;
@@ -558,6 +564,13 @@ impl PeerConnection {
             .is_some_and(is_peer_access_revoked)
     }
 
+    pub fn local_access_blocked(&self) -> bool {
+        self.conn
+            .close_reason()
+            .as_ref()
+            .is_some_and(is_local_access_blocked)
+    }
+
     pub async fn closed(&self) -> iroh::endpoint::ConnectionError {
         self.conn.closed().await
     }
@@ -573,6 +586,24 @@ impl std::fmt::Display for PeerAccessRevoked {
 }
 
 impl std::error::Error for PeerAccessRevoked {}
+
+#[derive(Debug)]
+pub struct LocalAccessBlocked;
+
+impl std::fmt::Display for LocalAccessBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Host disabled access for this device")
+    }
+}
+
+impl std::error::Error for LocalAccessBlocked {}
+
+fn is_local_access_blocked(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::ApplicationClosed(close) if u64::from(close.error_code) == u64::from(LOCAL_ACCESS_BLOCKED_CODE)
+    )
+}
 
 fn is_peer_access_revoked(error: &ConnectionError) -> bool {
     let ConnectionError::ApplicationClosed(close) = error else {

@@ -1181,11 +1181,22 @@ impl ApplicationHost {
         remote_access::control(this, remote_access::Action::Revoke(peer_id)).await
     }
 
-    pub async fn clear_local_peer_revocation(
+    pub async fn set_server_device_access(
         this: Instance<Self>,
+        roster_id: String,
         peer_id: String,
+        allowed: bool,
     ) -> Result<JsonValue, String> {
-        remote_access::control(this, remote_access::Action::ClearLocalRevocation(peer_id)).await
+        let roster_id = uuid::Uuid::parse_str(&roster_id).map_err(|error| error.to_string())?;
+        remote_access::control(
+            this,
+            remote_access::Action::SetServerDeviceAccess {
+                roster_id,
+                peer_id,
+                allowed,
+            },
+        )
+        .await
     }
 
     pub async fn builtin_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
