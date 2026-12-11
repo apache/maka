@@ -47,6 +47,95 @@ const DEFAULT_COMPACT_RELEASE_LIMIT: usize = 1024;
 const DEFAULT_COMPACT_VACUUM_STEPS: usize = 256;
 const DEFAULT_COMPACT_VACUUM_PAGES: u32 = 8192;
 const DEFAULT_COMPACT_PACK_STEPS: usize = 256;
+/// Minimum internal B-tree slack before compact_storage runs a full VACUUM.
+/// 64 MiB and >= 25% of live B-tree bytes avoids churning healthy B-trees while
+/// reclaiming multi-gigabyte page slack left by in-place content_packs updates.
+pub const VACUUM_MIN_SLACK_BYTES: u64 = 64 * 1024 * 1024;
+const VACUUM_DISK_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DbstatTableBreakdown {
+    pub available: bool,
+    pub table_bytes: BTreeMap<String, u64>,
+    pub vacuum_reclaimable_bytes: u64,
+}
+
+pub fn full_vacuum_reclaimable_bytes(total_pgsize: u64, unused_bytes: u64) -> u64 {
+    full_vacuum_reclaimable_bytes_with_min(total_pgsize, unused_bytes, VACUUM_MIN_SLACK_BYTES)
+}
+
+fn full_vacuum_reclaimable_bytes_with_min(
+    total_pgsize: u64,
+    unused_bytes: u64,
+    min_slack_bytes: u64,
+) -> u64 {
+    if unused_bytes >= min_slack_bytes
+        && total_pgsize > 0
+        && unused_bytes.saturating_mul(4) >= total_pgsize
+    {
+        unused_bytes
+    } else {
+        0
+    }
+}
+
+/// Available disk bytes for the filesystem containing path (returns None if unavailable).
+#[cfg(unix)]
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is NUL-terminated and stat is valid writable memory.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+/// Available disk bytes for the filesystem containing path (returns None if unavailable).
+#[cfg(windows)]
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free_bytes: u64 = 0;
+    // SAFETY: wide is NUL-terminated UTF-16 and free_bytes is a valid out pointer.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free_bytes)
+}
+
+fn sqlite_temp_dir() -> std::path::PathBuf {
+    std::env::var_os("SQLITE_TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn has_enough_vacuum_disk_space(db_dir: &Path, estimated_compacted_bytes: u64) -> bool {
+    let wal_and_margin = estimated_compacted_bytes
+        .saturating_mul(2)
+        .saturating_add(VACUUM_DISK_HEADROOM_BYTES);
+    let temp_and_margin = estimated_compacted_bytes.saturating_add(VACUUM_DISK_HEADROOM_BYTES);
+    let Some(db_avail) = available_disk_bytes(db_dir) else {
+        return false;
+    };
+    if db_avail < wal_and_margin {
+        return false;
+    }
+    let tmp_dir = sqlite_temp_dir();
+    match available_disk_bytes(&tmp_dir) {
+        Some(tmp_avail) => tmp_avail >= temp_and_margin,
+        None => false,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -178,12 +267,12 @@ impl RootStore {
             .await
     }
 
-    /// Measure page-level SQLite storage via `dbstat` ONLY for tables/indexes matching `include`,
-    /// avoiding multi-gigabyte B-tree walks over excluded tables such as `contents`.
+    /// Measure page-level SQLite storage via a single `dbstat` pass, collecting
+    /// per-table sizes matching `include` and total VACUUM-reclaimable B-tree slack.
     pub async fn storage_database_table_bytes<F>(
         &self,
         include: F,
-    ) -> Result<(bool, BTreeMap<String, u64>), StoreError>
+    ) -> Result<DbstatTableBreakdown, StoreError>
     where
         F: Fn(&str) -> bool + Send + 'static,
     {
@@ -255,6 +344,14 @@ impl RootStore {
     /// Reclaim database space in bounded writer-yielding steps so concurrent
     /// sessions are not starved behind a single long SQLite writer transaction.
     pub async fn compact_storage(&self) -> Result<StorageCompactionReport, StoreError> {
+        self.compact_storage_with_vacuum_min_slack(VACUUM_MIN_SLACK_BYTES)
+            .await
+    }
+
+    async fn compact_storage_with_vacuum_min_slack(
+        &self,
+        min_slack_bytes: u64,
+    ) -> Result<StorageCompactionReport, StoreError> {
         let owner = self.owned_root()?;
         let root_path = owner.canonical_path().to_owned();
         let bytes_before = runtime_db_total_bytes(&root_path).await?;
@@ -410,6 +507,32 @@ impl RootStore {
                 break;
             }
             vacuumed_pages = vacuumed_pages.saturating_add(reclaimed);
+        }
+
+        // In-place updates (such as content_packs replacing blobs with 20B pointers) leave
+        // half-empty B-tree leaf pages that PRAGMA incremental_vacuum cannot reclaim.
+        // Run a physical VACUUM when unused B-tree slack exceeds threshold and disk space permits.
+        if let Some((total_pgsize, unused_bytes)) = self
+            .log
+            .connection
+            .read(|connection| read_dbstat_slack(connection))
+            .await?
+            && full_vacuum_reclaimable_bytes_with_min(total_pgsize, unused_bytes, min_slack_bytes)
+                > 0
+        {
+            let compacted_estimate = total_pgsize.saturating_sub(unused_bytes);
+            let enough_space = tokio::task::spawn_blocking({
+                let dir = root_path.clone();
+                move || has_enough_vacuum_disk_space(&dir, compacted_estimate)
+            })
+            .await
+            .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+            if enough_space {
+                self.log.connection.vacuum_and_reset_storage_feed().await?;
+                // Wait for pre-VACUUM WAL readers so wal_checkpoint(TRUNCATE) can shrink both
+                // the main database file and the WAL immediately.
+                self.log.connection.wait_reader_barrier().await?;
+            }
         }
 
         let (remaining_freelist_bytes, remaining_pending_releases) = self
@@ -649,36 +772,54 @@ fn is_missing_dbstat_vtab(error: &rusqlite::Error) -> bool {
     msg.contains("no such table") && msg.contains("dbstat")
 }
 
+fn read_dbstat_slack(connection: &Connection) -> Result<Option<(u64, u64)>, StoreError> {
+    let mut stmt = match connection.prepare(
+        "SELECT COALESCE(CAST(SUM(pgsize) AS INTEGER), 0), COALESCE(CAST(SUM(unused) AS INTEGER), 0) FROM dbstat",
+    ) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_dbstat_vtab(&err) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let (pgsize, unused): (i64, i64) = stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(Some((pgsize.max(0) as u64, unused.max(0) as u64)))
+}
+
 fn read_filtered_dbstat_table_bytes(
     connection: &Connection,
     include: &dyn Fn(&str) -> bool,
-) -> Result<(bool, BTreeMap<String, u64>), StoreError> {
-    let mut master = connection.prepare(
-        "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND rootpage > 0",
-    )?;
-    let mut target_names = Vec::new();
-    for row in master.query_map([], |row| row.get::<_, String>(0))? {
-        let name = row?;
-        if include(&name) {
-            target_names.push(name);
-        }
-    }
-
-    let mut stmt = match connection
-        .prepare("SELECT COALESCE(CAST(SUM(pgsize) AS INTEGER), 0) FROM dbstat WHERE name = ?1")
-    {
+) -> Result<DbstatTableBreakdown, StoreError> {
+    let mut stmt = match connection.prepare(
+        "SELECT name, CAST(SUM(pgsize) AS INTEGER), CAST(SUM(unused) AS INTEGER) FROM dbstat GROUP BY name",
+    ) {
         Ok(stmt) => stmt,
-        Err(err) if is_missing_dbstat_vtab(&err) => return Ok((false, BTreeMap::new())),
+        Err(err) if is_missing_dbstat_vtab(&err) => return Ok(DbstatTableBreakdown::default()),
         Err(err) => return Err(err.into()),
     };
     let mut map = BTreeMap::new();
-    for name in target_names {
-        let size: i64 = stmt.query_row([name.as_str()], |row| row.get(0))?;
-        if size > 0 {
-            map.insert(name, size as u64);
+    let mut total_pgsize = 0u64;
+    let mut total_unused = 0u64;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (name, size, unused) = row?;
+        let size_u = size.max(0) as u64;
+        let unused_u = unused.max(0) as u64;
+        total_pgsize = total_pgsize.saturating_add(size_u);
+        total_unused = total_unused.saturating_add(unused_u);
+        if size_u > 0 && include(&name) {
+            map.insert(name, size_u);
         }
     }
-    Ok((true, map))
+    Ok(DbstatTableBreakdown {
+        available: true,
+        table_bytes: map,
+        vacuum_reclaimable_bytes: full_vacuum_reclaimable_bytes(total_pgsize, total_unused),
+    })
 }
 
 fn read_installed_packages(
@@ -1693,4 +1834,136 @@ fn directory_file_bytes(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner},
+    };
+    use rusqlite::params;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    #[test]
+    fn full_vacuum_reclaimable_bytes_enforces_size_and_ratio_thresholds() {
+        let min = VACUUM_MIN_SLACK_BYTES;
+        assert_eq!(full_vacuum_reclaimable_bytes(0, 0), 0);
+        // Below 64 MiB absolute floor
+        assert_eq!(full_vacuum_reclaimable_bytes(min, min - 1), 0);
+        // Above 64 MiB but below 25% ratio (healthy B-tree ~15-20% slack)
+        assert_eq!(full_vacuum_reclaimable_bytes(min * 5, min), 0);
+        // Exactly 64 MiB and >= 25% ratio
+        assert_eq!(full_vacuum_reclaimable_bytes(min * 4, min), min);
+        // Production-like 12.8 GiB DB with 4.4 GiB unused (34.5%)
+        let total = 12_800 * 1024 * 1024;
+        let unused = 4_400 * 1024 * 1024;
+        assert_eq!(full_vacuum_reclaimable_bytes(total, unused), unused);
+    }
+
+    #[tokio::test]
+    async fn compact_storage_vacuums_packed_btree_slack_and_resets_tracker_and_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(dir.path(), &RootNamespaces::for_current_account().unwrap()).unwrap(),
+        );
+        let store = RootStore::open(owner, ROOT_MIGRATIONS).await.unwrap();
+
+        // Populate contents with many ~1.5 KiB pseudo-random-prefixed rows so packing into
+        // 20-byte pointers creates substantial internal B-tree leaf slack with zero freelist.
+        let mut expected_rows = Vec::new();
+        let base_gen = store
+            .log
+            .connection
+            .run(|conn| {
+                let tx = conn.transaction()?;
+                let mut rows = Vec::new();
+                for i in 0..4000u32 {
+                    let mut payload = format!("packed-row-{i:06}-").into_bytes();
+                    payload.extend(std::iter::repeat_n(b'x', 220));
+                    let digest = hex::encode(Sha256::digest(&payload));
+                    let id: i64 = tx.query_row(
+                        "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes)
+                         VALUES (?1, ?2, 0, NULL) RETURNING id",
+                        params![digest, payload],
+                        |r| r.get(0),
+                    )?;
+                    rows.push((id, digest, payload));
+                }
+                // Advance ops_cursor_rowid to a high value to verify VACUUM resets it.
+                tx.execute(
+                    "UPDATE content_pack_state SET ops_cursor_rowid = 999999 WHERE singleton = 1",
+                    [],
+                )?;
+                tx.commit()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        expected_rows.extend(base_gen);
+
+        // Flush WAL so bytes_before reflects the full contents B-tree on disk before
+        // compact_storage packs rows in place and VACUUMs the resulting B-tree slack.
+        store
+            .log
+            .connection
+            .run(|conn| {
+                let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let gen_before_vacuum = store.write_generation();
+        let db_path = dir.path().join(root::ROOT_DATABASE);
+        let size_before = fs::metadata(&db_path).unwrap().len();
+
+        // Trigger compact_storage with a 256 KiB test threshold (same >= 25% ratio rule).
+        let report = store
+            .compact_storage_with_vacuum_min_slack(256 * 1024)
+            .await
+            .unwrap();
+        let size_after = fs::metadata(&db_path).unwrap().len();
+
+        assert!(
+            size_after + 512 * 1024 <= size_before,
+            "VACUUM must collapse contents B-tree slack on disk: before={size_before}, after={size_after}, report={report:?}"
+        );
+        assert!(report.reclaimed_bytes > 0);
+        assert_eq!(report.remaining_wal_bytes, 0);
+
+        // Verify storage_feed requires full rescan for any pre-VACUUM generation.
+        assert!(
+            matches!(
+                store.storage_changes_since(gen_before_vacuum),
+                crate::connection::StorageChangesSince::RequiresFullRescan { .. }
+            ),
+            "VACUUM must force AgentStorageTracker full rescan"
+        );
+
+        // Verify ops_cursor_rowid was reset and packed contents read back identically.
+        store
+            .log
+            .connection
+            .read(move |conn| {
+                let ops_cursor: i64 = conn.query_row(
+                    "SELECT ops_cursor_rowid FROM content_pack_state WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(ops_cursor, 0, "VACUUM must reset ops_cursor_rowid");
+                for (id, _digest, expected) in expected_rows.iter().step_by(200) {
+                    let actual: Vec<u8> = conn.query_row(
+                        "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id = ?1",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(&actual, expected);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 }

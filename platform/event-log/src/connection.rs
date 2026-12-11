@@ -1258,6 +1258,38 @@ impl OwnedConnection {
         self.require_open()?;
         self.writer.run(operation).await
     }
+    /// Run a physical VACUUM on the writer actor and invalidate incremental update_hook
+    /// rowid deltas in the same serialized turn (since VACUUM renumbers implicit rowids
+    /// on tables without an INTEGER PRIMARY KEY).
+    pub(crate) async fn vacuum_and_reset_storage_feed(&self) -> Result<(), StoreError> {
+        let feed = Arc::clone(&self.storage_feed);
+        let generation = Arc::clone(&self.write_generation);
+        self.run(move |connection| {
+            connection.execute_batch("VACUUM;")?;
+            let has_pack_state: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='content_pack_state')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_pack_state {
+                connection.execute(
+                    "UPDATE content_pack_state SET ops_cursor_rowid = 0 WHERE singleton = 1",
+                    [],
+                )?;
+            }
+            let mut pending = PendingStorageChanges {
+                requires_full_rescan: true,
+                ..PendingStorageChanges::default()
+            };
+            let next_gen = feed
+                .lock()
+                .expect("writer storage change feed")
+                .commit(&mut pending);
+            generation.store(next_gen, Ordering::Release);
+            Ok(())
+        })
+        .await
+    }
     pub(crate) fn request_shutdown(&self) {
         self.admission.stop();
     }

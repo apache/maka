@@ -73,9 +73,10 @@ mod routes;
 mod storage;
 pub use crate::connection::{StorageChangesSince, StorageRefTable};
 pub use storage::{
-    CheckpointCleanupReport, CheckpointStorageOverview, DatabaseStorageStats,
+    CheckpointCleanupReport, CheckpointStorageOverview, DatabaseStorageStats, DbstatTableBreakdown,
     InstalledPackageStorage, PluginDataStorage, QuickDatabaseStorageStats,
-    SessionCheckpointStorage, StorageCompactionReport,
+    SessionCheckpointStorage, StorageCompactionReport, available_disk_bytes,
+    full_vacuum_reclaimable_bytes,
 };
 
 /// Session and operation handles never extend the lifetime of an idle SQL owner.
