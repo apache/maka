@@ -361,7 +361,8 @@ export function validateSocketModeUrl(
   }
 
   const wsHost = stripHost(wsUrl.hostname);
-  const allowLoopback = options?.allowLoopbackHttp === true && isLoopbackHost(wsHost);
+  const allowLoopback =
+    options?.allowLoopbackHttp === true && isLoopbackHost(apiHost) && isLoopbackHost(wsHost);
   if (allowLoopback) {
     if (wsUrl.protocol !== 'wss:' && wsUrl.protocol !== 'ws:') {
       throw new SlackProtocolError('protocol', 'Socket Mode URL must use wss://');
@@ -921,7 +922,7 @@ export function parseSlackEventsApiPayload(
   const rawThreadTs = typeof event.thread_ts === 'string' ? event.thread_ts.trim() : '';
   const threadTs = rawThreadTs && isValidIdentifier(rawThreadTs) ? rawThreadTs : undefined;
 
-  const conversationId = threadTs ? `${channel}:${threadTs}` : channel;
+  const conversationId = channel;
   const externalMessageId = `${channel}:${ts}`;
   if (!isValidIdentifier(conversationId) || !isValidIdentifier(externalMessageId)) return null;
 

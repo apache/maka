@@ -72,6 +72,17 @@ test('URL validation enforces HTTPS, blocks local/metadata hosts, and anchors So
     }),
     'ws://127.0.0.1:9999/ws',
   );
+  // Even with allowLoopbackHttp enabled, a non-loopback apiBaseUrl must not redirect WS to loopback.
+  assert.throws(() =>
+    proto.validateSocketModeUrl('ws://127.0.0.1:9999/ws', 'https://slack.com/api', {
+      allowLoopbackHttp: true,
+    }),
+  );
+  assert.throws(() =>
+    proto.validateSocketModeUrl('wss://127.0.0.1:9999/ws', 'https://slack.com/api', {
+      allowLoopbackHttp: true,
+    }),
+  );
 });
 
 test('dual credential serialization and diagnostic redaction protect tokens and Socket Mode tickets', () => {
@@ -233,7 +244,27 @@ test('Socket Mode envelope decoding and events_api inbound filtering handle loop
     null,
   );
 
-  // Channel mention stripped & thread_ts routed
+  // Top-level channel @mention and follow-up inside its thread share the same conversationId
+  // so pairing approval and multi-turn session context remain continuous.
+  const topLevelMention = proto.parseSlackEventsApiPayload(
+    {
+      type: 'event_callback',
+      event_id: 'Ev02a',
+      event: {
+        type: 'app_mention',
+        channel: 'C200',
+        user: 'U_USER_2',
+        text: '<@U_BOT_1> start thread',
+        ts: '1700000000.000050',
+      },
+    },
+    'dm_and_mentions',
+    botUid,
+  );
+  assert.equal(topLevelMention?.conversationId, 'C200');
+  assert.equal(topLevelMention?.replyTarget.threadTs, undefined);
+  assert.equal(topLevelMention?.replyTarget.messageTs, '1700000000.000050');
+
   const channelMention = proto.parseSlackEventsApiPayload(
     {
       type: 'event_callback',
@@ -250,9 +281,10 @@ test('Socket Mode envelope decoding and events_api inbound filtering handle loop
     'dm_and_mentions',
     botUid,
   );
-  assert.equal(channelMention?.conversationId, 'C200:1700000000.000050');
+  assert.equal(channelMention?.conversationId, 'C200');
   assert.equal(channelMention?.text, 'summarize please');
   assert.equal(channelMention?.replyTarget.threadTs, '1700000000.000050');
+  assert.equal(channelMention?.replyTarget.messageTs, '1700000002.000200');
 
   // Channel message without mention ignored
   assert.equal(

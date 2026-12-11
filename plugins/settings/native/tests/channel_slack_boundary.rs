@@ -1156,12 +1156,60 @@ async fn slack_channel_host_js_boundary_vault_socket_mode_and_live_ws_shutdown()
         assert!(stub.auth_errors.lock().unwrap().is_empty());
 
         let mut checked_ops_db = false;
+        let mut checked_config_db = false;
         for entry in std::fs::read_dir(root.canonical_path()).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().and_then(|s| s.to_str()) != Some("sqlite") {
                 continue;
             }
+            let is_config_db =
+                path.file_name().and_then(|s| s.to_str()) == Some("configuration-rust.sqlite");
             let conn = rusqlite::Connection::open(&path).unwrap();
+            if is_config_db {
+                // configuration-rust.sqlite owns the Vault plugin_credentials table; assert zero
+                // plaintext tokens leak into any non-Vault channel table.
+                checked_config_db = true;
+                for (table, sql) in [
+                    (
+                        "channel_accounts",
+                        "SELECT CAST(config AS BLOB), CAST(status_detail AS BLOB) FROM channel_accounts",
+                    ),
+                    (
+                        "channel_inbox",
+                        "SELECT CAST(text AS BLOB), CAST(reply_target AS BLOB) FROM channel_inbox",
+                    ),
+                    (
+                        "channel_outbox",
+                        "SELECT CAST(text AS BLOB), CAST(reply_target AS BLOB) FROM channel_outbox",
+                    ),
+                    (
+                        "channel_outbox.last_error",
+                        "SELECT CAST(last_error AS BLOB), CAST(conversation_id AS BLOB) FROM channel_outbox",
+                    ),
+                    (
+                        "channel_pairings",
+                        "SELECT CAST(conversation_id AS BLOB), CAST(sender_id AS BLOB) FROM channel_pairings",
+                    ),
+                ] {
+                    let mut stmt = conn.prepare(sql).unwrap();
+                    let mut rows = stmt.query([]).unwrap();
+                    while let Some(row) = rows.next().unwrap() {
+                        let c0: Option<Vec<u8>> = row.get(0).unwrap_or(None);
+                        let c1: Option<Vec<u8>> = row.get(1).unwrap_or(None);
+                        for col in [c0, c1].into_iter().flatten() {
+                            for secret in [&bot_token, &app_token] {
+                                assert!(
+                                    !col.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                                    "plaintext Slack token leaked into configuration-rust.sqlite:{table}"
+                                );
+                            }
+                        }
+                    }
+                }
+                drop(conn);
+                continue;
+            }
+
             let has_ops: bool = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='application_operations')",
@@ -1169,34 +1217,33 @@ async fn slack_channel_host_js_boundary_vault_socket_mode_and_live_ws_shutdown()
                     |r| r.get(0),
                 )
                 .unwrap_or(false);
-            if !has_ops {
-                continue;
-            }
-            checked_ops_db = true;
-            let mut stmt = conn
-                .prepare("SELECT CAST(request_json AS BLOB), CAST(outcome_json AS BLOB) FROM application_operations")
-                .unwrap();
-            let mut rows = stmt.query([]).unwrap();
-            while let Some(row) = rows.next().unwrap() {
-                let req_bytes: Vec<u8> = row.get(0).unwrap_or_default();
-                let out_bytes: Option<Vec<u8>> = row.get(1).unwrap_or(None);
-                for secret in [&bot_token, &app_token] {
-                    assert!(
-                        !req_bytes
-                            .windows(secret.len())
-                            .any(|w| w == secret.as_bytes()),
-                        "plaintext Slack token leaked into application_operations.request_json"
-                    );
-                    if let Some(ref ob) = out_bytes {
+            if has_ops {
+                checked_ops_db = true;
+                let mut stmt = conn
+                    .prepare("SELECT CAST(request_json AS BLOB), CAST(outcome_json AS BLOB) FROM application_operations")
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let req_bytes: Vec<u8> = row.get(0).unwrap_or_default();
+                    let out_bytes: Option<Vec<u8>> = row.get(1).unwrap_or(None);
+                    for secret in [&bot_token, &app_token] {
                         assert!(
-                            !ob.windows(secret.len()).any(|w| w == secret.as_bytes()),
-                            "plaintext Slack token leaked into application_operations.outcome_json"
+                            !req_bytes
+                                .windows(secret.len())
+                                .any(|w| w == secret.as_bytes()),
+                            "plaintext Slack token leaked into application_operations.request_json"
                         );
+                        if let Some(ref ob) = out_bytes {
+                            assert!(
+                                !ob.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                                "plaintext Slack token leaked into application_operations.outcome_json"
+                            );
+                        }
                     }
                 }
+                drop(rows);
+                drop(stmt);
             }
-            drop(rows);
-            drop(stmt);
             drop(conn);
 
             for candidate in [
@@ -1218,6 +1265,10 @@ async fn slack_channel_host_js_boundary_vault_socket_mode_and_live_ws_shutdown()
         assert!(
             checked_ops_db,
             "must locate and inspect application_operations sqlite database"
+        );
+        assert!(
+            checked_config_db,
+            "must locate and inspect configuration-rust.sqlite non-Vault channel tables"
         );
 
         // Cancel Host while mock Socket Mode WS is still alive to verify P0 bounded shutdown.

@@ -584,7 +584,7 @@ export class SlackAccountWorker {
         const connected = await this.ws.connect(url);
         socketId = connected.socketId;
         if (this.stopped) {
-          await this.ws.close(socketId, 1000, 'worker_stopped').catch(() => {});
+          closePromise = this.ws.close(socketId, 1000, 'worker_stopped').catch(() => {});
           return;
         }
         this.activeSocketId = socketId;
@@ -695,7 +695,7 @@ export class SlackAccountWorker {
         const detail = error instanceof Error ? error.message : 'ws_connection_failed';
         if (!(await this.safeReportStatus(status, detail))) return;
         if (error instanceof SlackProtocolError && error.kind === 'rate_limited') {
-          const retryMs = (error.retryAfterSeconds ?? 1) * 1_000;
+          const retryMs = Math.max(1, error.retryAfterSeconds ?? 1) * 1_000;
           await this.inboundSleeps.sleep(Math.min(this.options.backoffMaxMs, retryMs));
           continue;
         }
@@ -944,8 +944,9 @@ export class SlackAccountWorker {
     }
 
     const threadTs =
-      target.threadTs ??
-      (item.inboxSequence != null && target.channelType !== 'im' ? target.messageTs : undefined);
+      item.inboxSequence != null
+        ? (target.threadTs ?? (target.channelType !== 'im' ? target.messageTs : undefined))
+        : undefined;
 
     const startChunk = Math.min(this.sentChunkProgress.get(item.id) ?? 0, chunks.length);
     for (let idx = startChunk; idx < chunks.length; idx += 1) {
@@ -979,7 +980,7 @@ export class SlackAccountWorker {
             error.kind === 'rate_limited' &&
             !retriedRateLimit
           ) {
-            const waitMs = (error.retryAfterSeconds ?? 1) * 1_000;
+            const waitMs = Math.max(1, error.retryAfterSeconds ?? 1) * 1_000;
             if (waitMs <= this.options.maxInBandRetryAfterMs) {
               retriedRateLimit = true;
               const completed = await this.outboxBackoffSleeps.sleep(waitMs);
@@ -1020,7 +1021,7 @@ export class SlackAccountWorker {
           if (error instanceof SlackProtocolError && error.kind === 'rate_limited') {
             const waitMs = Math.min(
               this.options.backoffMaxMs,
-              (error.retryAfterSeconds ?? 1) * 1_000,
+              Math.max(1, error.retryAfterSeconds ?? 1) * 1_000,
             );
             const completed = await this.outboxBackoffSleeps.sleep(waitMs);
             if (!completed || this.stopped) return false;

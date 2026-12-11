@@ -944,15 +944,41 @@ test('outbox chunks long messages and routes thread_ts for channel replies while
       id: 2,
       accountId: 'acc-1',
       generation: 1,
-      inboxSequence: null,
+      inboxSequence: 6,
       botOutboxSequence: 2,
       chunkIndex: 0,
       conversationId: 'C100',
       senderId: 'U1',
-      replyTarget: { kind: 'slack', channel: 'C100', channelType: 'channel', messageTs: '100.1' },
-      text: 'proactive update',
+      replyTarget: {
+        kind: 'slack',
+        channel: 'C100',
+        channelType: 'channel',
+        threadTs: '100.1',
+        messageTs: '100.2',
+      },
+      text: 'thread reply',
       attempts: 0,
       updatedAt: 2,
+    },
+    {
+      id: 3,
+      accountId: 'acc-1',
+      generation: 1,
+      inboxSequence: null,
+      botOutboxSequence: 3,
+      chunkIndex: 0,
+      conversationId: 'C100',
+      senderId: 'U1',
+      replyTarget: {
+        kind: 'slack',
+        channel: 'C100',
+        channelType: 'channel',
+        threadTs: '100.1',
+        messageTs: '100.2',
+      },
+      text: 'proactive update',
+      attempts: 0,
+      updatedAt: 3,
     },
   ]);
 
@@ -964,18 +990,162 @@ test('outbox chunks long messages and routes thread_ts for channel replies while
     fake.timers,
   );
   await coord.reconcileNow();
-  await waitFor(() => runtime.outboxAcks.length === 2, 'both outbox items delivered');
+  await waitFor(() => ws.events.connects.length === 1, 'ws connected');
+  ws.pushText(1, { type: 'hello' });
+  await waitFor(() => runtime.outboxAcks.length === 3, 'all outbox items delivered');
 
-  const channelReplyChunks = posted.filter((p) => p.text !== 'proactive update');
+  // Top-level channel @mention and follow-up in its thread submit with the same conversationId.
+  ws.pushText(1, {
+    type: 'events_api',
+    envelope_id: 'env-ch-1',
+    payload: {
+      type: 'event_callback',
+      event_id: 'Ev_CH_1',
+      event: {
+        type: 'app_mention',
+        channel: 'C100',
+        user: 'U1',
+        text: '<@U_BOT> first turn',
+        ts: '200.1',
+      },
+    },
+  });
+  ws.pushText(1, {
+    type: 'events_api',
+    envelope_id: 'env-ch-2',
+    payload: {
+      type: 'event_callback',
+      event_id: 'Ev_CH_2',
+      event: {
+        type: 'app_mention',
+        channel: 'C100',
+        user: 'U1',
+        text: '<@U_BOT> second turn in thread',
+        thread_ts: '200.1',
+        ts: '200.2',
+      },
+    },
+  });
+  await waitFor(() => runtime.inbounds.length === 2, 'both channel turns submitted');
+  assert.equal(runtime.inbounds[0].conversationId, 'C100');
+  assert.equal(runtime.inbounds[1].conversationId, 'C100');
+  assert.equal(runtime.inbounds[1].replyTarget.threadTs, '200.1');
+
+  const channelReplyChunks = posted.filter(
+    (p) => p.text !== 'proactive update' && p.text !== 'thread reply',
+  );
   assert.ok(channelReplyChunks.length >= 2, 'long message split into multiple chunks');
   assert.equal(channelReplyChunks.map((p) => p.text).join(''), 'alpha beta gamma delta epsilon');
   for (const chunk of channelReplyChunks) {
     assert.equal(chunk.thread_ts, '100.1', 'inbound channel reply threads under messageTs');
   }
 
+  const threadReply = posted.find((p) => p.text === 'thread reply');
+  assert.equal(threadReply?.thread_ts, '100.1', 'in-thread reply routes to replyTarget.threadTs');
+
   const proactive = posted.find((p) => p.text === 'proactive update');
   assert.ok(proactive);
-  assert.equal(proactive.thread_ts, undefined, 'proactive push must not attach to stale messageTs');
+  assert.equal(
+    proactive.thread_ts,
+    undefined,
+    'proactive push must omit thread_ts even when last replyTarget had threadTs',
+  );
+
+  await coord.cleanup();
+});
+
+test('HTTP 429 Retry-After: 0 enforces at least 1000ms backoff instead of tight-looping', async () => {
+  const bot = syntheticBotToken('ra0');
+  const app = syntheticAppToken('ra0');
+  const secret = proto.serializeSlackCredentials({ botToken: bot, appToken: app });
+  const fake = createFakeTimers();
+  const ws = createMockWs();
+  const runtime = createMockRuntime([makeWorkerAccount()], () => secret);
+
+  let postAttempts = 0;
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/auth.test')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            user_id: 'U_BOT',
+            user: 'maka',
+            team: 'Acme',
+            team_id: 'T1',
+          }),
+        };
+      }
+      if (req.url.endsWith('/apps.connections.open')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=t1' }),
+        };
+      }
+      if (req.url.endsWith('/chat.postMessage')) {
+        postAttempts += 1;
+        if (postAttempts === 1) {
+          return {
+            status: 429,
+            ok: false,
+            headers: { 'retry-after': '0' },
+            body: JSON.stringify({ ok: false, error: 'ratelimited' }),
+          };
+        }
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ ok: true, ts: '1.1' }),
+        };
+      }
+      throw new Error(`unexpected ${req.url}`);
+    },
+  };
+
+  runtime.setOutbox([
+    {
+      id: 77,
+      accountId: 'acc-1',
+      generation: 1,
+      inboxSequence: 1,
+      botOutboxSequence: 1,
+      chunkIndex: 0,
+      conversationId: 'D1',
+      senderId: 'U1',
+      replyTarget: { kind: 'slack', channel: 'D1', channelType: 'im', messageTs: '10.1' },
+      text: 'retry-after zero guard',
+      attempts: 0,
+      updatedAt: 1,
+    },
+  ]);
+
+  const coord = new workerMod.SlackRuntimeCoordinator(
+    runtime.client,
+    http,
+    ws.client,
+    { maxInBandRetryAfterMs: 10_000 },
+    fake.timers,
+  );
+  await coord.reconcileNow();
+  await waitFor(() => postAttempts === 1, 'first 429 Retry-After: 0 hit');
+  await flushMicrotasks();
+  assert.equal(postAttempts, 1, 'Retry-After: 0 must not immediately hot-retry');
+
+  await fake.advanceBy(999);
+  assert.equal(postAttempts, 1, 'Retry-After: 0 must wait full 1000ms floor');
+
+  await fake.advanceBy(1);
+  await waitFor(
+    () => postAttempts === 2 && runtime.outboxAcks.length === 1,
+    'retried after 1000ms',
+  );
+  assert.equal(runtime.outboxAcks[0].outcome, 'delivered');
 
   await coord.cleanup();
 });
